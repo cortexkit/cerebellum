@@ -41,10 +41,12 @@ required-features = ["desk-probe"]
 subc-os = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 windows = { version = "=0.62.2", features = [
+    "ApplicationModel",
     "Foundation",
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
     "Graphics_Imaging",
+    "Management_Deployment",
     "Media_Ocr",
     "Storage_Streams",
     "Win32_Graphics_Direct3D",
@@ -89,7 +91,9 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The OCR probe draws an offscreen GDI bitmap. The scoped UI Automation tests
+# look up their own module handle to register a disposable window class, and the
+# child-window reading test registers hidden frame and content window classes.
+# Only tests need these bindings.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-# The OCR probe draws an offscreen GDI bitmap. The scoped UI
-# Automation tests use LibraryLoader to register their own window class.
 windows-sys = { version = "=0.61.2", features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }

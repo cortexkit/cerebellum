@@ -2,9 +2,14 @@
 mod capture_audit_tests;
 #[path = "tests/capture_cancel_tests.rs"]
 mod capture_cancel_tests;
+#[path = "tests/management_grant_fence.rs"]
+mod management_grant_fence;
+#[path = "tests/scripted_consent_tests.rs"]
+mod scripted_consent_tests;
 #[cfg(takeover_timed_approval_reviewed)]
 #[path = "tests/timed_takeover.rs"]
 mod timed_takeover;
+use crate::cingulate_client::desk::{FileRegistryStore, RaisedCard, RegistryStore};
 use crate::test_support::HANG_GUARD;
 #[tokio::test]
 async fn isolated_plane_without_profile_lifecycle_refuses_rebind_without_touching_data_home() {
@@ -525,9 +530,10 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
     let mut planes = isolated_test_planes(&Arc::new(HealthState::default()));
     planes.management = Arc::new(
         ManagementPlane::new(Arc::new(management::PlatformResolver::new())).with_agent_grants(
-            Arc::new(agent_grants::AgentGrants::in_memory(Some(
-                "machine-test".into(),
-            ))),
+            Arc::new(
+                agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+                    .with_lease_clock(planes.lease_clock.clone()),
+            ),
         ),
     );
     planes.browser = Arc::new(
@@ -642,7 +648,8 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
 
     assert!(planes.consent_test.as_ref().unwrap().answer(
         question_frame.header.corr,
-        cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))
+        cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m",
+            "answered_uptime_ms":planes.management.agent_grants().accepted_uptime_ms()}))
     ));
     assert_eq!(planes.browser.grant_count_for_test().await, 0);
     computer_grants::tests::drain_call(&planes, 4, 1).await;
@@ -1029,7 +1036,8 @@ fn asked_ahead_device_check_planes(service: &Arc<cingulate_client::ScriptedCingu
     let mut planes = open_grant_planes();
     planes.management = Arc::new(
         ManagementPlane::new(Arc::new(NothingRunning)).with_agent_grants(Arc::new(
-            agent_grants::AgentGrants::in_memory(Some("machine-test".into())),
+            agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+                .with_lease_clock(planes.lease_clock.clone()),
         )),
     );
     let planes = planes.with_cingulate(
@@ -1049,6 +1057,52 @@ async fn asked_ahead_device_check_call(planes: &Planes) -> Value {
 }
 
 #[tokio::test]
+async fn management_consent_refusal_uses_grant_store_remedy_only_while_fenced() {
+    use agent_grants::{AgentGrants, FilesystemAgentGrantStorage, LegacyGrantStores};
+
+    let scratch = cortexkit_test_support::ScratchDir::new("fenced-website-consent");
+    let path = scratch.path().join(agent_grants::AGENT_GRANT_STORE_FILE);
+    let marker = path.with_extension("json.pending");
+    let mut planes = open_grant_planes();
+    for (fenced, expected) in [
+        (
+            false,
+            "restore the grant store and machine identity before asking for permission",
+        ),
+        (true, agent_grants::PENDING_GRANT_RECOVERY_REMEDY),
+    ] {
+        let store = if fenced {
+            std::fs::write(&marker, b"unreadable pending write").unwrap();
+            AgentGrants::open(
+                Arc::new(
+                    FilesystemAgentGrantStorage::new(&path)
+                        .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+                ),
+                &LegacyGrantStores::beside(&path),
+                Some("machine-test".into()),
+            )
+        } else {
+            AgentGrants::in_memory(None)
+        };
+        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+        planes.management = Arc::new(
+            ManagementPlane::new(Arc::new(NothingRunning)).with_agent_grants(Arc::new(store)),
+        );
+
+        let reply = asked_ahead_device_check_call(&planes).await;
+        assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+        assert_eq!(
+            reply["detail"]["reason"], "grant_store_unavailable",
+            "{reply}"
+        );
+        assert!(reply.get("ask_id").is_none(), "{reply}");
+        assert_eq!(reply["remedy"], expected, "{reply}");
+    }
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(marker).unwrap(), b"unreadable pending write");
+}
+
+#[tokio::test]
 async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profile_access() {
     use cingulate_client::features::CingulateFeatures;
     use cingulate_client::wire::{CONSENT_ACK, CONSENT_ANSWERS, CONSENT_DETACH, CONSENT_REQUEST};
@@ -1057,6 +1111,7 @@ async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profi
     let service = ScriptedCingulate::new().accept_execution_reports();
     service.report_features(Some(CingulateFeatures {
         card_picks: true,
+        answer_uptime: true,
         ..Default::default()
     }));
     let planes = asked_ahead_device_check_planes(&service);
@@ -1079,11 +1134,13 @@ async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profi
         .unwrap()
         .1;
 
+    let accepted = planes.management.agent_grants().accepted_uptime_ms();
     service
         .then(
             CONSENT_ANSWERS,
             Reply::Result(json!({"records":[{"elicitation_id":"el_checked",
-            "state":"answered","answered_choice_id":"allow_30m"}],"cursor":1})),
+            "state":"answered","answered_choice_id":"allow_30m",
+            "answered_uptime_ms":accepted}],"cursor":1})),
         )
         .then(CONSENT_ACK, Reply::Result(json!({"cursor":1})));
     computer_grants::tests::drain_call(&planes, 4, 1).await;
@@ -1323,16 +1380,14 @@ async fn browser_grants_settled(planes: &Planes) {
     .expect("the question settles");
 }
 
-/// A browser grant question settled by nobody being asked is named on the
+/// A browser grant question settled by nobody being asked is noted for the
 /// next request for the same grant, and no other ending is, while none of
 /// them grants anything.
 ///
-/// The caller's pending reply says to retry once the request has been
-/// answered. For a question nobody was shown that answer never comes, so
-/// the next reply has to say so; silence from a person who was asked is not
-/// reported this way, or the field would only repeat "not answered yet".
+/// The note is bookkeeping only: once the next request's card is put to the
+/// person, its reply says only that it waits, its own id and the next step.
 #[tokio::test]
-async fn a_browser_grant_nobody_was_asked_is_named_on_the_next_request() {
+async fn a_browser_grant_nobody_was_asked_is_noted_for_the_next_request() {
     // The ending, and whether the next request reports it.
     let cases = [
         ("deny", false),
@@ -1346,8 +1401,7 @@ async fn a_browser_grant_nobody_was_asked_is_named_on_the_next_request() {
         let planes = open_grant_planes();
         let (writer, mut rx) = mpsc::channel::<Frame>(8);
         let (first, question) = open_grant_over_wire(&planes, &writer, &mut rx, 80).await;
-        assert_eq!(first["outcome"], "consent_pending", "{first}");
-        assert!(first.get("previous_request").is_none(), "{first}");
+        assert_only_waiting(&first);
         end_question(&planes, &writer, &question, ending).await;
         let first_ask = Some(first["ask_id"].as_str().unwrap().to_string());
         browser_grants_settled(&planes).await;
@@ -1356,27 +1410,38 @@ async fn a_browser_grant_nobody_was_asked_is_named_on_the_next_request() {
             0,
             "{ending} granted something"
         );
+        let noted = noted_unreached(&planes).await;
+        assert_eq!(noted, first_ask.filter(|_| reported), "{ending}");
 
         let (next, _) = open_grant_over_wire(&planes, &writer, &mut rx, 81).await;
-        assert_eq!(next["outcome"], "consent_pending", "{ending}: {next}");
-        if reported {
-            let previous = &next["previous_request"];
-            assert_eq!(previous["ask_id"], json!(first_ask), "{ending}: {next}");
-            assert_eq!(previous["disposition"], "not_put_to_anyone", "{next}");
-            let remedy = previous["remedy"].as_str().unwrap().to_lowercase();
-            for loop_word in ["ask again", "retry", "wait"] {
-                assert!(
-                    !remedy.contains(loop_word),
-                    "a question nobody was shown sends the caller round a loop: {remedy}"
-                );
-            }
-        } else {
-            assert!(
-                next.get("previous_request").is_none(),
-                "{ending} was reported as unreached: {next}"
-            );
-        }
+        assert_only_waiting(&next);
+        assert_eq!(noted_unreached(&planes).await, noted, "{ending}");
     }
+}
+
+/// The conversation's note of an earlier browser grant question for
+/// `open_grant_frame`'s site that nobody was shown.
+async fn noted_unreached(planes: &Planes) -> Option<String> {
+    let conversation = planes.routes.get(4, 1).unwrap().identity.conversation_key;
+    planes
+        .management
+        .unreached_browser_grant_for_test(&conversation, "https://requested.example")
+        .await
+}
+
+/// A waiting website card's reply: its status, its own id and the next step.
+fn assert_only_waiting(reply: &Value) {
+    assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+    let id = reply["ask_id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    assert_eq!(
+        *reply,
+        json!({
+            "ask_id": id,
+            "outcome": "consent_pending",
+            "remedy": "Wait for the person's answer. If the request was stopped, re-read before acting.",
+        })
+    );
 }
 
 /// Every ending of a grant question a browser action is held open on maps
@@ -1426,10 +1491,10 @@ fn each_in_call_grant_ending_has_its_own_decision_and_remedy() {
     }
 }
 
-/// Once a person is reached, the next `browser.open_grant` reply stops
-/// carrying `previous_request` for an earlier question nobody was shown. A
-/// question that could not be sent says nothing about whether a person is
-/// reachable, so `previous_request` keeps naming the earlier one.
+/// Once a person is reached, the conversation's note of an earlier browser
+/// grant question nobody was shown is retired. A question that could not be
+/// sent says nothing about whether a person is reachable, so the note keeps
+/// naming the earlier one. No waiting reply repeats the note.
 #[tokio::test]
 async fn reaching_a_person_retires_the_earlier_unreached_browser_grant_report() {
     let planes = open_grant_planes();
@@ -1442,20 +1507,25 @@ async fn reaching_a_person_retires_the_earlier_unreached_browser_grant_report() 
     closed_rx.close();
     let _ = handle_frame(open_grant_frame(91), &closed, &planes).await;
     browser_grants_settled(&planes).await;
+    let first_ask = Some(first["ask_id"].as_str().unwrap().to_string());
+    assert_eq!(
+        noted_unreached(&planes).await,
+        first_ask,
+        "an undeliverable question retired the note"
+    );
 
     let (second, question) = open_grant_over_wire(&planes, &writer, &mut rx, 92).await;
-    assert_eq!(
-        second["previous_request"]["ask_id"], first["ask_id"],
-        "an undeliverable question retired the report: {second}"
-    );
+    assert_only_waiting(&second);
     end_question(&planes, &writer, &question, "no_answer").await;
     browser_grants_settled(&planes).await;
+    assert_eq!(
+        noted_unreached(&planes).await,
+        None,
+        "a stale unreached note survived reaching a person"
+    );
 
     let (third, _) = open_grant_over_wire(&planes, &writer, &mut rx, 93).await;
-    assert!(
-        third.get("previous_request").is_none(),
-        "a stale unreached report survived reaching a person: {third}"
-    );
+    assert_only_waiting(&third);
 }
 
 /// The refusal names the exact target fact absent from the human disclosure.
@@ -1643,13 +1713,10 @@ async fn an_unsolicited_answer_is_dropped_without_closing_the_route() {
         health: Arc::new(HealthState::default()),
         routes: Arc::new(RouteBindings::new()),
         browser: Arc::new(BrowserPlane::new()),
-        browser_config: None,
         synthetic_browser_dispatch: false,
-        runtime_browser: None,
         sessions: browser_session::BrowserSessions::default(),
         user_browser: user_browser_bridge::UserBrowserBridge::new(),
         lease_clock: Arc::new(cerebellum_core::clock::SystemClock::new()),
-        launch_service: None,
         management: test_management_plane(),
         consent: Arc::new(cingulate_client::desk::ConsentDesk::new(Arc::new(
             consent_drain::UnconfiguredCingulate,
@@ -1675,6 +1742,11 @@ async fn an_unsolicited_answer_is_dropped_without_closing_the_route() {
         call_record_workers: Arc::new(CallRecordWorkers::default()),
         egress_deadlines: Arc::new(ConnectionDeadlines::default()),
         scopes: Arc::new(scope_watch::ScopeRevocation::default()),
+        ..Planes::with_browser_config_journaling(
+            Arc::new(HealthState::default()),
+            None,
+            JournalPersistence::Isolated,
+        )
     };
     for ty in [FrameType::Response, FrameType::Error] {
         let answer = Frame::build(
@@ -1983,26 +2055,71 @@ async fn next_frame(rx: &mut mpsc::Receiver<Frame>) -> Frame {
 /// same file and the same Cingulate, as a restarted module would be.
 pub(super) struct ScriptedConsent {
     pub(super) script: Arc<cingulate_client::ScriptedCingulate>,
-    dir: PathBuf,
+    dir: Arc<ScriptedConsentDir>,
+}
+
+struct ScriptedConsentDir(PathBuf);
+
+impl Drop for ScriptedConsentDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) struct ScriptedConsentStore {
+    registry: FileRegistryStore,
+    // The planes can keep saving after the test has dropped its script handle.
+    _dir: Arc<ScriptedConsentDir>,
+}
+
+impl RegistryStore for ScriptedConsentStore {
+    fn load(&self) -> Result<Vec<RaisedCard>, String> {
+        self.registry.load()
+    }
+
+    fn save(&self, cards: &[RaisedCard]) -> Result<(), String> {
+        self.registry.save(cards)
+    }
 }
 
 impl ScriptedConsent {
     pub(super) fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let dir = std::env::temp_dir().join(format!(
-            "scripted-consent-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self {
-            script: cingulate_client::ScriptedCingulate::new().accept_execution_reports(),
-            dir,
+        Self::in_temp_dir(&std::env::temp_dir(), &NEXT)
+    }
+
+    fn in_temp_dir(root: &std::path::Path, next: &std::sync::atomic::AtomicU64) -> Self {
+        // A previous test process can leave files behind and its PID can be
+        // reused. Never open a registry in a directory we didn't create.
+        loop {
+            let dir = root.join(format!(
+                "scripted-consent-{}-{}",
+                std::process::id(),
+                next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    return Self {
+                        script: cingulate_client::ScriptedCingulate::new()
+                            .accept_execution_reports(),
+                        dir: Arc::new(ScriptedConsentDir(dir)),
+                    };
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create {}: {error}", dir.display()),
+            }
         }
     }
 
-    pub(super) fn store(&self) -> cingulate_client::desk::FileRegistryStore {
-        cingulate_client::desk::FileRegistryStore::new(self.dir.join("cingulate_raised.json"))
+    fn dir(&self) -> &std::path::Path {
+        &self.dir.0
+    }
+
+    pub(super) fn store(&self) -> ScriptedConsentStore {
+        ScriptedConsentStore {
+            registry: FileRegistryStore::new(self.dir().join("cingulate_raised.json")),
+            _dir: Arc::clone(&self.dir),
+        }
     }
 
     /// `planes` with their consent desk raising cards with the script and
@@ -2122,12 +2239,6 @@ impl ScriptedConsent {
             .filter(|(method, _)| method == cingulate_client::wire::CONSENT_REQUEST)
             .map(|(_, params)| params)
             .collect()
-    }
-}
-
-impl Drop for ScriptedConsent {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -2452,8 +2563,8 @@ async fn capture_v4_floor_is_lazy_and_present_remains_v3() {
     cingulate
         .raises("el_cap_floor")
         .answered_in_call("el_cap_floor", "allow");
-    let path = cingulate.dir.join("call_records.jsonl");
-    let floor_path = cingulate.dir.join("format-floor.json");
+    let path = cingulate.dir().join("call_records.jsonl");
+    let floor_path = cingulate.dir().join("format-floor.json");
     let mut planes = cingulate.planes(&fixture);
     planes.calls = Arc::new(CallRecords::open(
         Box::new(
@@ -2543,7 +2654,7 @@ async fn capture_restart_settles_interrupted_and_preserves_retention_and_format(
     cingulate
         .raises("el_cap_restart")
         .answered_in_call("el_cap_restart", "allow");
-    let path = cingulate.dir.join("call_records.jsonl");
+    let path = cingulate.dir().join("call_records.jsonl");
     let store = || {
         CallRecords::open(
             Box::new(FilesystemCallRecordStorage::new(path.clone())),
@@ -2716,7 +2827,7 @@ async fn capture_login_keeps_the_value_out_of_the_reply_the_journal_and_the_ask(
         .raises("el_cap_301")
         .answered_in_call("el_cap_301", "allow");
     let mut planes = cingulate.planes(&fixture);
-    let call_record_path = cingulate.dir.join("call_records.jsonl");
+    let call_record_path = cingulate.dir().join("call_records.jsonl");
     planes.calls = Arc::new(journal::call_records::CallRecords::open(
         Box::new(journal::call_records::FilesystemCallRecordStorage::new(
             call_record_path.clone(),
@@ -2745,7 +2856,10 @@ async fn capture_login_keeps_the_value_out_of_the_reply_the_journal_and_the_ask(
         ]
     );
     let asked = cingulate.cards().remove(0);
-    assert_eq!(asked["prompt"], "Save your ollama.com login for the agent?");
+    assert_eq!(
+        asked["prompt"],
+        "Save your ollama.com login in the Credential Vault?"
+    );
     // The Cingulate card id becomes the deposit's consent reference.
     assert_eq!(
         fixture.vault.request_params()[0]["consent_ref"],
@@ -3643,13 +3757,10 @@ async fn an_unsupported_surface_is_refused_by_name() {
         health: Arc::new(HealthState::default()),
         routes: Arc::new(RouteBindings::new()),
         browser: Arc::new(BrowserPlane::new()),
-        browser_config: None,
         synthetic_browser_dispatch: false,
-        runtime_browser: None,
         sessions: browser_session::BrowserSessions::default(),
         user_browser: user_browser_bridge::UserBrowserBridge::new(),
         lease_clock: Arc::new(cerebellum_core::clock::SystemClock::new()),
-        launch_service: None,
         management: test_management_plane(),
         consent: Arc::new(cingulate_client::desk::ConsentDesk::new(Arc::new(
             consent_drain::UnconfiguredCingulate,
@@ -3677,6 +3788,11 @@ async fn an_unsupported_surface_is_refused_by_name() {
         call_record_workers: Arc::new(CallRecordWorkers::default()),
         egress_deadlines: Arc::new(ConnectionDeadlines::default()),
         scopes: Arc::new(scope_watch::ScopeRevocation::default()),
+        ..Planes::with_browser_config_journaling(
+            Arc::new(HealthState::default()),
+            None,
+            JournalPersistence::Isolated,
+        )
     };
     planes.routes.insert(
         6,
@@ -3749,13 +3865,10 @@ pub(super) fn management_bound_planes_with_admission_facts(
         health: Arc::new(HealthState::default()),
         routes: Arc::new(RouteBindings::new()),
         browser: Arc::new(BrowserPlane::new()),
-        browser_config: None,
         synthetic_browser_dispatch: true,
-        runtime_browser: None,
         sessions: browser_session::BrowserSessions::default(),
         user_browser: user_browser_bridge::UserBrowserBridge::new(),
         lease_clock: Arc::new(cerebellum_core::clock::SystemClock::new()),
-        launch_service: None,
         management: test_management_plane(),
         consent: Arc::new(cingulate_client::desk::ConsentDesk::new(Arc::new(
             consent_drain::UnconfiguredCingulate,
@@ -3783,6 +3896,11 @@ pub(super) fn management_bound_planes_with_admission_facts(
         call_record_workers: Arc::new(CallRecordWorkers::default()),
         egress_deadlines: Arc::new(ConnectionDeadlines::default()),
         scopes: Arc::new(scope_watch::ScopeRevocation::default()),
+        ..Planes::with_browser_config_journaling(
+            Arc::new(HealthState::default()),
+            None,
+            JournalPersistence::Isolated,
+        )
     };
     planes.routes.insert(
         channel,
@@ -4061,6 +4179,11 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             .unwrap()
             + 1;
         assert_eq!(provides.remove(revoke), "grant-revoke/v1");
+        // Version 2 requires the session owner and number alongside the reference.
+        // Check the new tag in place before comparing the historical bytes.
+        assert_eq!(provides[revoke], "private-content-marks/v2");
+        assert!(!provides.iter().any(|tag| tag == "private-content-marks/v1"));
+        provides[revoke] = json!("private-content-marks/v1");
         let index = provides
             .iter()
             .position(|capability| {
@@ -4075,7 +4198,13 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         provides
             .retain(|capability| capability != "operator-app/v1" && capability != "peer-build/v1");
         assert_eq!(before - provides.len(), 2);
-        // The catalog consumer was introduced after the historical HELLO pins.
+        // The catalog consumer and its replacement-check opt-in were introduced
+        // after the historical HELLO pins.
+        let index = provides
+            .iter()
+            .position(|capability| capability == "ck-catalog-consumer-check-replaces/v1")
+            .unwrap();
+        provides.remove(index);
         let index = provides
             .iter()
             .position(|capability| capability == "ck-catalog-consumer-ability/v1")
@@ -4089,6 +4218,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         roles.remove(index);
         let mut removed = 0;
         let mut removed_tools = 0;
+        let mut removed_detect = 0;
         for role in manifest["provides"].as_array_mut().unwrap() {
             if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
                 let before = tools.len();
@@ -4096,6 +4226,10 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                 removed_tools += before - tools.len();
             }
             if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
+                // The fixed digests predate browser detection; keep every other operation.
+                let before = operations.len();
+                operations.retain(|op| op["name"] != "browser.detect");
+                removed_detect += before - operations.len();
                 assert!(operations
                     .iter()
                     .all(|op| !retired.iter().any(|(name, _)| op["name"] == *name)));
@@ -4135,6 +4269,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         }
         assert_eq!(removed, 6);
         assert_eq!(removed_tools, 1);
+        assert_eq!(removed_detect, 1);
         #[cfg(target_os = "linux")]
         let manifest = {
             let mut manifest = manifest;

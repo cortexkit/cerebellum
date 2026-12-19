@@ -20,6 +20,10 @@ use std::path::PathBuf;
 
 use cerebellum_core::format_floor::{floor_path, DurableFormat, FLOOR_TREES};
 
+#[cfg(any(test, windows))]
+pub(crate) const WINDOWS_REBIND_PENDING_FORMAT: DurableFormat =
+    DurableFormat::new("windows-profile-root-rebind-pending", 1);
+
 /// Every format whose reader refuses a newer version, as that reader sees it.
 pub fn readable_formats() -> Vec<DurableFormat> {
     vec![
@@ -28,6 +32,8 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         cerebellum_core::journal::REFUSAL_RING_FORMAT,
         crate::computer_grants::GRANT_STORE_FORMAT,
         crate::agent_grants::AGENT_GRANT_STORE_FORMAT,
+        crate::agent_grants::APP_APPROVAL_EXCEPTIONS_FORMAT,
+        crate::ability_grants::ABILITY_GRANTS_FORMAT,
         crate::open_app_history::LAUNCH_HISTORY_FORMAT,
         crate::browser_standing_grants::STANDING_GRANT_STORE_FORMAT,
         crate::browser_launch::LAUNCH_ENTRY_FORMAT,
@@ -37,7 +43,7 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::journal::call_records::CALL_RECORD_FORMAT,
         crate::cingulate_client::desk::CINGULATE_RAISED_FORMAT,
         #[cfg(windows)]
-        crate::management::windows_rebind_pending::FORMAT,
+        WINDOWS_REBIND_PENDING_FORMAT,
         // Under `browser/`.
         crate::profile::REGISTRY_FORMAT,
         crate::browser_signed_in::SIGNED_IN_FORMAT,
@@ -50,7 +56,7 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         // A separate tree keeps rollback to builds predating this optional
         // store a plain swap: their staging gate ignores this tree's floor.
         crate::private_content::PRIVATE_CONTENT_FORMAT,
-        crate::agent_data::CHECKPOINT_FORMAT,
+        crate::agent_data::CHECKPOINT_READ_FORMAT,
         cerebellum_computer::dispatch::RESTORE_LATENCY_FORMAT,
     ]
 }
@@ -71,9 +77,118 @@ pub fn floor_paths() -> Option<BTreeMap<&'static str, PathBuf>> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
 
-    use super::readable_formats;
+    use super::{readable_formats, DurableFormat, WINDOWS_REBIND_PENDING_FORMAT};
+
+    fn release_formats_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/release/readable-formats.json")
+    }
+
+    fn release_formats_json(formats: impl IntoIterator<Item = DurableFormat>) -> String {
+        let mut versions = BTreeMap::new();
+        let is_letter_or_digit = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        for DurableFormat { name, version } in formats {
+            assert!(
+                (1..=64).contains(&name.len())
+                    && is_letter_or_digit(name.as_bytes()[0])
+                    && name
+                        .bytes()
+                        .all(|b| is_letter_or_digit(b) || matches!(b, b'.' | b'_' | b'-')),
+                "invalid release format name: {name:?}"
+            );
+            assert!(
+                (1..=i32::MAX as u64).contains(&version),
+                "invalid release format version for {name}: {version}"
+            );
+            assert!(
+                versions.insert(name, version).is_none(),
+                "duplicate release format: {name}"
+            );
+        }
+        assert!(!versions.is_empty(), "no release formats");
+        serde_json::to_string_pretty(&versions).expect("serialize release formats") + "\n"
+    }
+
+    fn release_formats_pin() -> String {
+        let formats = readable_formats().into_iter();
+        // The manifest covers every platform. The report used to stage a binary only
+        // lists the readers in that binary, so add the Windows reader on other hosts.
+        #[cfg(not(windows))]
+        let formats = formats.chain([WINDOWS_REBIND_PENDING_FORMAT]);
+        release_formats_json(formats)
+    }
+
+    /// From the repository root, regenerate with:
+    /// `cargo test --locked -p cerebellum --lib durable_formats::tests::write_release_formats_pin -- --ignored --exact`
+    #[test]
+    #[ignore = "writes the release formats pin; opt in to regenerate it"]
+    fn write_release_formats_pin() {
+        std::fs::write(release_formats_path(), release_formats_pin())
+            .expect("write scripts/release/readable-formats.json");
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate release format: reader")]
+    fn release_formats_reject_conflicting_reader_versions() {
+        release_formats_json([
+            DurableFormat::new("reader", 1),
+            DurableFormat::new("reader", 2),
+        ]);
+    }
+
+    #[test]
+    fn release_formats_pin_matches_the_native_reader_union() {
+        let pin = std::fs::read(release_formats_path()).expect("read release formats pin");
+        assert_eq!(
+            std::str::from_utf8(&pin).unwrap(),
+            release_formats_pin(),
+            "run the ignored write_release_formats_pin test to regenerate the pin"
+        );
+
+        let versions: BTreeMap<String, u64> = serde_json::from_slice(&pin).expect("formats object");
+        assert!(!versions.is_empty());
+        for (name, reader) in [
+            (
+                "ability-grants",
+                crate::ability_grants::ABILITY_GRANTS_FORMAT,
+            ),
+            (
+                "app-approval-exceptions",
+                crate::agent_grants::APP_APPROVAL_EXCEPTIONS_FORMAT,
+            ),
+            (
+                "browser-journal-entry",
+                crate::journal::FILL_LOGIN_ENTRY_FORMAT,
+            ),
+            (
+                "windows-profile-root-rebind-pending",
+                WINDOWS_REBIND_PENDING_FORMAT,
+            ),
+        ] {
+            assert_eq!(versions.get(name), Some(&reader.version), "{name}");
+        }
+        assert!(versions["browser-journal-entry"] > crate::journal::BASELINE_ENTRY_FORMAT.version);
+        assert_eq!(
+            readable_formats().contains(&WINDOWS_REBIND_PENDING_FORMAT),
+            cfg!(windows),
+            "the staging report must include the rebind reader only on Windows"
+        );
+    }
+
+    #[test]
+    fn release_formats_include_grant_readers_and_the_browser_journal_ceiling() {
+        let names: BTreeSet<_> = readable_formats()
+            .iter()
+            .map(|format| format.name)
+            .collect();
+        for name in ["ability-grants", "app-approval-exceptions"] {
+            assert!(names.contains(name), "missing release reader: {name}");
+        }
+        assert!(readable_formats().contains(&crate::journal::FILL_LOGIN_ENTRY_FORMAT));
+        assert!(!readable_formats().contains(&crate::journal::BASELINE_ENTRY_FORMAT));
+    }
 
     #[test]
     fn every_format_is_listed_once_under_its_own_name() {

@@ -63,9 +63,11 @@ pub struct VerifiedSignature {
     pub revocation: Revocation,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DiscoveryRoots {
     roots: [(RootKind, Option<PathBuf>); 3],
+    #[cfg(test)]
+    signature_reading: Option<fn(&HeldExecutable) -> SignatureStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,13 +151,17 @@ impl PreparedExecutable {
     pub fn compare_spawn_image(
         &self,
         process: BorrowedHandle<'_>,
+        #[cfg(test)] map_observed_id: impl FnOnce(FileIdentity) -> FileIdentity,
     ) -> Result<FileIdentity, IdentityCheck> {
-        compare_spawn_reading(
-            self.image_id,
-            self.held.read_parent_identity(),
-            self.held.read_native_image_path(),
-            self.held.read_spawned_image(process),
-        )
+        let expected_parent = self.held.read_parent_identity();
+        let expected_path = self.held.read_native_image_path();
+        let actual = self.held.read_spawned_image(process);
+        #[cfg(test)]
+        let actual = actual.map(|mut reading| {
+            reading.identity = map_observed_id(reading.identity);
+            reading
+        });
+        compare_spawn_reading(self.image_id, expected_parent, expected_path, actual)
     }
 }
 
@@ -205,7 +211,22 @@ impl DiscoveryRoots {
                 (RootKind::ProgramFilesX86, program_files_x86),
                 (RootKind::LocalAppData, local_app_data),
             ],
+            #[cfg(test)]
+            signature_reading: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_signature_reading(
+        mut self,
+        read: fn(&HeldExecutable) -> SignatureStatus,
+    ) -> Self {
+        self.signature_reading = Some(read);
+        self
+    }
+
+    pub(crate) fn all_roots_known(&self) -> bool {
+        self.roots.iter().all(|(_, path)| path.is_some())
     }
 
     /// Read the roots from the shell's known-folder table, not from environment
@@ -229,19 +250,31 @@ impl DiscoveryRoots {
         &self,
         config: &crate::browser_config::BrowserConfig,
     ) -> Result<PreparedExecutable, DiscoveryError> {
-        let native = native_pe_machine().map_err(|_| DiscoveryError::NativeMachineUnavailable)?;
         let publisher = config
             .expected_identity
             .as_deref()
             .unwrap_or(CHROME_PUBLISHER);
-        let (candidate, skipped) =
-            self.select(config.executable_path.as_deref(), native, |held| {
-                let signature = check_signature(held.read_signature_status(), publisher)?;
-                let image_id =
-                    file_identity(held.image()).map_err(|_| IdentityCheck::PathUnstable)?;
-                let image_sha256 = image_sha256(held.image()).map_err(|_| IdentityCheck::Digest)?;
-                Ok((held, signature, image_id, image_sha256))
-            })?;
+        self.prepare_executable(config.executable_path.as_deref(), publisher)
+    }
+
+    pub(crate) fn prepare_executable(
+        &self,
+        explicit: Option<&Path>,
+        publisher: &str,
+    ) -> Result<PreparedExecutable, DiscoveryError> {
+        let native = native_pe_machine().map_err(|_| DiscoveryError::NativeMachineUnavailable)?;
+        let (candidate, skipped) = self.select(explicit, native, |held| {
+            #[cfg(test)]
+            let reading = self
+                .signature_reading
+                .map_or_else(|| held.read_signature_status(), |read| read(&held));
+            #[cfg(not(test))]
+            let reading = held.read_signature_status();
+            let signature = check_signature(reading, publisher)?;
+            let image_id = file_identity(held.image()).map_err(|_| IdentityCheck::PathUnstable)?;
+            let image_sha256 = image_sha256(held.image()).map_err(|_| IdentityCheck::Digest)?;
+            Ok((held, signature, image_id, image_sha256))
+        })?;
         let (held, signature, image_id, image_sha256) = candidate;
         let token_elevated = current_process_token_facts()
             .ok_or(DiscoveryError::TokenElevationUnavailable)?

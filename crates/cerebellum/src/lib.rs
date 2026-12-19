@@ -39,6 +39,7 @@ pub mod agent_grants;
 pub mod authorization;
 mod blocking_permits;
 pub mod browser;
+mod browser_choice;
 pub mod browser_config;
 mod browser_consent;
 pub mod browser_crash_reports;
@@ -113,6 +114,7 @@ pub mod doctor;
 #[cfg(all(windows, not(windows_agent_browser_reviewed)))]
 use cortexkit_doctor as _;
 // Executable fixtures assert Unix modes and inode reuse.
+mod broker_scopes;
 mod channel_route;
 #[cfg(all(test, unix))]
 mod content_named_fixture;
@@ -150,6 +152,7 @@ mod management_bounds;
 pub mod manifest;
 #[cfg(test)]
 mod model_view_tests;
+mod module_liveness;
 mod module_runtime;
 pub mod network;
 mod open_app_history;
@@ -195,6 +198,7 @@ mod turn_hints;
 mod turn_stop_vectors;
 mod user_browser;
 pub mod user_browser_bridge;
+mod website_access;
 pub mod wire;
 
 #[cfg(target_os = "macos")]
@@ -1232,10 +1236,7 @@ impl CapabilityWithheld {
     pub const fn remedy(self) -> &'static str {
         match self {
             Self::Unknown => "this module does not provide that capability",
-            Self::BrowserNotConfigured => {
-                "configure browser.executable_path and browser.expected_identity in \
-                 cerebellum.jsonc, then restart this module"
-            }
+            Self::BrowserNotConfigured => browser_choice::launch::OFF_MESSAGE,
             Self::NotAdmitted => {
                 "this capability exists but is not served in this version; do not retry"
             }
@@ -1695,6 +1696,9 @@ fn watch_retained_consent_scopes(planes: &Planes, writer: &mpsc::Sender<Frame>) 
 /// - A lower epoch than one seen is an ended session: refused `scope_ended`,
 ///   the daemon's own code for an epoch that is not the live one, and never
 ///   bound.
+/// - An admitted flow bind acting for another agent than the flow's last bind
+///   at this epoch ends the previous agent's conversation the same way (see
+///   [`scope_watch::ScopeRevocation::note_flow_acting`]).
 ///
 /// Anything that is not a stamped bind passes untouched.
 async fn scope_epoch_admits_bind(
@@ -1712,6 +1716,7 @@ async fn scope_epoch_admits_bind(
     else {
         return Ok(true);
     };
+    let flow_carrier = cerebellum_core::identity::flow_carrier_admitted(&stamp, &principal);
     let conversation_key = if RouteSurface::from_target(&target) == RouteSurface::Tools
         && principal
             .as_ref()
@@ -1721,7 +1726,7 @@ async fn scope_epoch_admits_bind(
             return Ok(true); // Let route.bind refuse it without tracking an epoch.
         }
         Some(cerebellum_core::identity::runner_conversation_key(&stamp))
-    } else if cerebellum_core::identity::flow_carrier_admitted(&stamp, &principal) {
+    } else if flow_carrier {
         cerebellum_core::identity::flow_conversation_key(&stamp)
     } else if cerebellum_core::principal::admits_session_calls(&principal) {
         Some(identity.session)
@@ -1756,7 +1761,7 @@ async fn scope_epoch_admits_bind(
         return Ok(true);
     }
     match planes.scopes.note_bind(&stamp, conversation_key.as_deref()) {
-        scope_watch::BindEpoch::Current => Ok(true),
+        scope_watch::BindEpoch::Current => {}
         scope_watch::BindEpoch::Advanced {
             ended_conversations,
         } => {
@@ -1773,25 +1778,7 @@ async fn scope_epoch_admits_bind(
             // Every lower epoch's session has ended, whether or not a route of
             // it is still bound: forget the cards they raised, here only.
             consent_drain::forget_sessions_before(planes, &stamp);
-            for conversation_key in &ended_conversations {
-                planes
-                    .management
-                    .end_browser_conversation(conversation_key)
-                    .await;
-                planes.management.end_conversation(conversation_key);
-                planes.image_handles.end_conversation(conversation_key);
-                forget_conversation_cards(planes, conversation_key);
-                if let Some(config) = planes.browser_config.as_ref() {
-                    if let Some(finish) = planes.sessions.begin_teardown_route(
-                        conversation_key,
-                        browser_session::BrowserSessionTerminalOutcome::ScopeRevoked,
-                        config,
-                    ) {
-                        tokio::task::spawn_blocking(finish);
-                    }
-                }
-            }
-            Ok(true)
+            scope_watch::end_conversations_at_bind(planes, &ended_conversations).await;
         }
         scope_watch::BindEpoch::Stale { current } => {
             let refusal = build_error_frame(
@@ -1808,9 +1795,17 @@ async fn scope_epoch_admits_bind(
             )
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, refusal).await?;
-            Ok(false)
+            return Ok(false);
         }
     }
+    // A flow re-pointed to another agent, or no longer delegating, at the same
+    // epoch: the previous agent's browser and grants end with its routes.
+    let previous = conversation_key
+        .as_deref()
+        .filter(|_| flow_carrier)
+        .and_then(|key| planes.scopes.note_flow_acting(&stamp, key));
+    scope_watch::end_conversations_at_bind(planes, &previous).await;
+    Ok(true)
 }
 
 /// Forget the consent cards an ended conversation's sessions have open, here
@@ -2014,6 +2009,10 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     #[cfg(target_os = "macos")]
     let cursor_executable = computer_capability::cursor::pin_helper_at_startup();
     let config = ModuleConfig::from_env()?;
+    let data_home = cerebellum_core::platform_dirs::data_home().ok_or_else(|| {
+        ModuleError::Message("an absolute module data home is required for startup".into())
+    })?;
+    let _module_liveness = module_liveness::acquire(&data_home)?;
     record_private_state_tightening();
     record_engram_catalog_write();
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(
@@ -2051,7 +2050,10 @@ pub async fn run_entry_prepared_for_test(
         module_id: DEFAULT_MODULE_ID.into(),
         health: HealthConfig::default(),
         agent_cursor: false,
-        browser: BrowserSurface::Available(browser),
+        browser: browser_choice::BrowserSettings {
+            timing: browser_choice::BrowserTiming::from_config(&browser),
+            choice: browser_choice::BrowserChoice::Explicit(BrowserSurface::Available(browser)),
+        },
     };
     conclude(module_runtime::run(config, prepare, false, registration).await)
 }
@@ -2111,6 +2113,7 @@ struct ShutdownTeardownState {
     user_browser: user_browser_bridge::UserBrowserBridge,
     sessions: browser_session::BrowserSessions,
     browser: Option<BrowserConfig>,
+    agent_grants: Arc<agent_grants::AgentGrants>,
     // Its in-use marker is removed last, once nothing more can be delivered.
     private_content: Arc<private_content::PrivateContent>,
     idle_enforcer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -2130,22 +2133,20 @@ impl Drop for MarkTeardownFinished {
 
 impl ShutdownTeardown {
     fn new(
-        sessions: browser_session::BrowserSessions,
+        planes: &Planes,
         browser: Option<BrowserConfig>,
         idle_enforcer: Option<tokio::task::JoinHandle<()>>,
         cursor: Option<computer_capability::cursor::Coordinator>,
-        user_browser: user_browser_bridge::UserBrowserBridge,
-        private_content: Arc<private_content::PrivateContent>,
-        browser_resumes: Arc<browser_held::Tasks>,
     ) -> Self {
         let (finished, _) = tokio::sync::watch::channel(false);
         Self(Arc::new(ShutdownTeardownState {
-            browser_resumes,
+            browser_resumes: Arc::clone(&planes.browser_resumes),
             cursor,
-            user_browser,
-            sessions,
+            user_browser: planes.user_browser.clone(),
+            sessions: planes.sessions.clone(),
             browser,
-            private_content,
+            agent_grants: Arc::clone(planes.management.agent_grants()),
+            private_content: Arc::clone(&planes.private_content),
             idle_enforcer: std::sync::Mutex::new(idle_enforcer),
             started: std::sync::atomic::AtomicBool::new(false),
             finished,
@@ -2189,6 +2190,9 @@ impl ShutdownTeardown {
                 });
                 let resumes = finished.0.browser_resumes.stop_and_join(resume_deadline);
                 let _ = tokio::join!(browser, resumes);
+                let grants = Arc::clone(&finished.0.agent_grants);
+                let _ =
+                    tokio::task::spawn_blocking(move || grants.retry_cleanup_on_shutdown()).await;
                 // Serving has stopped, so no further reply can be delivered:
                 // a clean ending may now tell the next start that every mark
                 // reached disk. A crash never gets here and leaves the marker.
@@ -2206,7 +2210,7 @@ struct ModuleConfig {
     module_id: String,
     health: HealthConfig,
     agent_cursor: bool,
-    browser: BrowserSurface,
+    browser: browser_choice::BrowserSettings,
 }
 
 impl ModuleConfig {
@@ -2221,7 +2225,7 @@ impl ModuleConfig {
             module_id,
             health: HealthConfig::default(),
             agent_cursor: true,
-            browser: BrowserSurface::NotConfigured,
+            browser: browser_choice::BrowserSettings::default(),
         })
     }
 }
@@ -2229,26 +2233,27 @@ impl ModuleConfig {
 fn prepare_module(
     config: &ModuleConfig,
     prepare: impl FnOnce(&mut Planes),
-    enable_user_bridge: bool,
+    real_module: bool,
 ) -> module_runtime::Prepared {
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    let _ = enable_user_bridge;
     let mut health_config = config.health;
     health_config.in_flight_age_stale_ms = budgets::IN_FLIGHT_AGE_STALE_MS;
     let health_state = Arc::new(HealthState::with_config(health_config));
-    let browser_config = match &config.browser {
-        BrowserSurface::Available(browser) => Some(browser.clone()),
-        BrowserSurface::NotConfigured | BrowserSurface::Refused(_) => None,
-    };
-    let registry = consent_drain::production_registry(enable_user_bridge);
-    let mut planes = Planes::with_browser_config(Arc::clone(&health_state), browser_config.clone())
-        .with_cingulate(
-            Arc::new(cingulate_client::route::DaemonCingulate::supervised(
-                config.connection_file_path.clone(),
-                config.module_id.clone(),
-            )),
-            registry,
-        );
+    let registry = consent_drain::production_registry(real_module);
+    let mut planes = Planes::with_browser_state_impl(
+        health_state,
+        JournalPersistence::for_module(real_module),
+        None,
+        None,
+        browser_choice::PlaneInputs::new(config.browser.clone(), real_module),
+    )
+    .with_cingulate(
+        Arc::new(cingulate_client::route::DaemonCingulate::supervised(
+            config.connection_file_path.clone(),
+            config.module_id.clone(),
+        )),
+        registry,
+    );
+    let browser_config = planes.browser_config.clone();
     planes
         .routes
         .display
@@ -2261,7 +2266,13 @@ fn prepare_module(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
-    if enable_user_bridge {
+    // Private-content queries ask Entorhinal whether a move is still bringing
+    // an agent here. Like the move door above, this route goes to the daemon
+    // this module runs under, so test daemons get it too.
+    planes.agent_data.set_waiting_route(Arc::new(
+        ability_catalog::route::DaemonCatalog::from_config(config),
+    ));
+    if real_module {
         planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(
             config, &planes,
         )));
@@ -2295,7 +2306,7 @@ fn prepare_module(
     // bind the extension listener leaves the Chrome extension disconnected;
     // the daemon-owned browser and browser_use advertisement are unaffected.
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let user_browser_listener = if enable_user_bridge {
+    let user_browser_listener = if real_module {
         user_browser_bridge::BridgeListener::bind(planes.user_browser.clone()).ok()
     } else {
         None
@@ -2310,37 +2321,19 @@ fn prepare_module(
         ));
         cursor.enable(config.agent_cursor);
     }
-    // Recovery publishes the service before module_loop takes the transport, so
-    // an attested orphan from a previous process cannot race a fresh spawn. That
-    // ordering matters on every platform that can launch, not only the first one
-    // that could.
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "linux",
-        all(windows, windows_agent_browser_reviewed)
-    ))]
-    if planes.launch_service.is_none() {
-        if let Some(browser) = browser_config.clone() {
-            // Startup recovery belongs before `module_loop`: once that loop owns
-            // the transport it can serve launch requests, so publishing the
-            // production service any later would let a fresh spawn race an
-            // attested orphan from the previous module process.
-            let service = Arc::new(
-                browser_launch_service::ProductionLaunchService::open_publishing(
-                    browser,
-                    JournalPersistence::Durable,
-                    &planes.management.launch_recovery_registry(),
-                ),
-            );
-            planes.capture.set_launcher(service.clone());
-            planes.launch_service =
-                Some(service as Arc<dyn browser_session::BrowserSessionLauncher>);
-        }
-    }
+    browser_choice::publish_startup(&planes, config.browser.timing, real_module);
     // After launch recovery has terminated any capture browser a previous
-    // module process left running, remove the profiles it left.
+    // module process left running, remove the profiles it left that no
+    // browser uses. The cleanup reads the process table, so it runs on the
+    // blocking pool instead of holding up startup.
+    // Test daemons (`real_module` false) never sweep the production root.
     #[cfg(not(windows))]
-    planes.capture.sweep_at_startup();
+    if real_module {
+        let capture = Arc::clone(&planes.capture);
+        drop(tokio::task::spawn_blocking(move || {
+            capture.sweep_at_startup();
+        }));
+    }
     let idle_enforcer = browser_config.clone().map(|browser| {
         let sessions = planes.sessions.clone();
         let clock = Arc::clone(&planes.lease_clock);
@@ -2361,13 +2354,10 @@ fn prepare_module(
         })
     });
     let teardown = ShutdownTeardown::new(
-        planes.sessions.clone(),
+        &planes,
         browser_config.clone(),
         idle_enforcer,
         planes_cursor(&planes),
-        planes.user_browser.clone(),
-        Arc::clone(&planes.private_content),
-        Arc::clone(&planes.browser_resumes),
     );
     module_runtime::Prepared {
         planes,
@@ -2488,13 +2478,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let teardown = ShutdownTeardown::new(
-        planes.sessions.clone(),
+        &planes,
         browser_config.cloned(),
         idle_enforcer,
         planes_cursor(&planes),
-        planes.user_browser.clone(),
-        Arc::clone(&planes.private_content),
-        Arc::clone(&planes.browser_resumes),
     );
     serve_then_tear_down(read_half, write_half, config, planes, &teardown).await
 }
@@ -3045,7 +3032,11 @@ async fn send_hello(
     body["manifest"] = compose_hello_manifest(
         &config.module_id,
         &default_computer_context(),
-        (!production).then_some(&config.browser),
+        match (&config.browser.choice, production) {
+            (browser_choice::BrowserChoice::Explicit(surface), false) => Some(surface),
+            (_, false) => Some(&BrowserSurface::NotConfigured),
+            (_, true) => None,
+        },
         manifest::build_provenance(),
     );
     let body = serde_json::to_vec(&body).map_err(ModuleError::Json)?;
@@ -3211,13 +3202,17 @@ pub struct Planes {
     drain_notice: Arc<std::sync::OnceLock<(subc_protocol::RouteCloseReason, u64)>>,
     pub routes: Arc<RouteBindings>,
     pub browser: Arc<BrowserPlane>,
+    pub(crate) browser_choice: browser_choice::BrowserChoice,
+    browser_timing: browser_choice::BrowserTiming,
+    #[cfg(test)]
+    browser_detection_for_test: Option<management_dispatch::browser_detect::TestDetector>,
     pub browser_config: Option<BrowserConfig>,
     #[cfg(test)]
     synthetic_browser_dispatch: bool,
     runtime_browser: Option<BrowserSurface>,
     pub sessions: browser_session::BrowserSessions,
     pub user_browser: user_browser_bridge::UserBrowserBridge,
-    pub lease_clock: Arc<cerebellum_core::clock::SystemClock>,
+    lease_clock: Arc<cerebellum_core::clock::SystemClock>,
     pub launch_service: Option<Arc<dyn browser_session::BrowserSessionLauncher>>,
     pub management: Arc<ManagementPlane>,
     /// Cards cerebellum raised and whether their answers have been acted on;
@@ -3297,6 +3292,20 @@ pub enum JournalPersistence {
     Durable,
     /// Held in memory and discarded with the plane. For tests.
     Isolated,
+}
+
+impl JournalPersistence {
+    fn for_module(real_module: bool) -> Self {
+        if real_module {
+            Self::Durable
+        } else {
+            Self::Isolated
+        }
+    }
+
+    fn is_durable(&self) -> bool {
+        *self == Self::Durable
+    }
 }
 
 /// Where a journal that honours [`JournalPersistence`] keeps its state.
@@ -3798,7 +3807,7 @@ async fn handle_route_request(
         return Box::pin(agent_data::handle(&frame, writer, &facts, planes)).await;
     }
     if facts.surface == RouteSurface::Management
-        && !management_dispatch::ability_access::is_phone(facts.principal.as_ref())
+        && !management_dispatch::ability_access::is_paired_device(&facts)
     {
         let body = serde_json::from_slice::<Value>(&frame.body).ok();
         if body
@@ -4145,17 +4154,6 @@ fn session_caller_error(facts: &AcceptedBindFacts) -> ErrorBody {
             "remedy": SESSION_CALLER_NOT_ADMITTED_REMEDY,
         })),
     }
-}
-
-/// The scope union `image.resolve` and `private_content.query` share, for
-/// fixtures checking that one reaches what the other would.
-#[doc(hidden)]
-pub fn private_content_scope_union_for_test(
-    planes: &Planes,
-    scope: &str,
-    parent: Option<&str>,
-) -> Vec<String> {
-    private_content::scope_union(planes, scope, parent)
 }
 
 /// The wall clock the handle fixtures read, so their clock matches the one

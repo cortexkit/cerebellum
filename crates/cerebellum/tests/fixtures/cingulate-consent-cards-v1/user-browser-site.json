@@ -42,7 +42,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Let the agent use https://example.net in your Chrome?",
+  "prompt": "Allow use of https://example.net in your Chrome?",
   "requester_ref": "pf:card-golden",
   "scope": {
     "browser": "user",

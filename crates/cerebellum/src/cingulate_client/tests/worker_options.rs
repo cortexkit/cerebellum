@@ -37,7 +37,9 @@ fn legacy_generic_worker_card_kinds_have_only_thirty_minute_or_single_use_option
         .into_iter()
         .filter(|(kind, ..)| *kind != CardKind::SecretUse)
     {
-        let card = consent_request(kind, &body, deadline, None, None, None).unwrap();
+        let card = FixtureCard::from_body(kind, &body, deadline, None, None)
+            .unwrap()
+            .into_details();
         let ids: Vec<_> = card.params["options"]
             .as_array()
             .unwrap()

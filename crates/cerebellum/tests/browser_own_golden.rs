@@ -9,10 +9,14 @@ use cerebellum::browser::navigation::BrowserSnapshotObservation;
 use cerebellum::browser_config::BrowserConfig;
 use cerebellum::browser_session::*;
 use cerebellum::snapshot_store::{AxRecord, CommittedDocument, SnapshotKind};
-use cerebellum::{handle_tool_request_for_test_with_planes, JournalPersistence, Planes};
+use cerebellum::{
+    handle_tool_request_for_test_with_existing_planes, handle_tool_request_for_test_with_planes,
+    JournalPersistence, Planes,
+};
 use cerebellum_core::health::HealthState;
 use serde_json::{json, Value};
-use subc_protocol::{Flags, Frame, FrameType, Priority};
+use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
+use subc_protocol::{Flags, Frame, FrameType, Principal, Priority};
 
 struct Process;
 impl OwnedBrowserProcess for Process {
@@ -116,7 +120,26 @@ async fn reply(args: Value, ready: bool) -> Vec<u8> {
         .await
         .unwrap();
         output.recv().await.unwrap();
-        let facts = planes.routes.accepted_bind_for_test(7, 1).unwrap();
+        let mut facts = planes.routes.accepted_bind_for_test(7, 1).unwrap();
+        // Stamp the existing route without changing the historical fixture's
+        // browser profile, conversation key or tool response bytes.
+        facts.scope = Some(
+            ScopeStamp::new(
+                Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                },
+                &facts.identity.conversation_key,
+                1,
+                ScopeKind::Head,
+            )
+            .with_owner_authorized(true)
+            .with_attributes(
+                ScopeAttributes::new()
+                    .with_agent_id(Some(facts.identity.agent_project_id.clone()))
+                    .with_delegates(true),
+            ),
+        );
+        planes.routes.insert_for_test(7, 1, facts.clone());
         signed_in
             .record(
                 &facts.identity.agent_project_id,
@@ -136,7 +159,7 @@ async fn reply(args: Value, ready: bool) -> Vec<u8> {
                 &facts.identity.conversation_key,
                 facts.identity.profile_disposition,
                 &config,
-                planes.lease_clock.as_ref(),
+                planes.lease_clock().as_ref(),
                 Box::new(Process),
                 Box::new(Cleanup),
             )
@@ -144,7 +167,7 @@ async fn reply(args: Value, ready: bool) -> Vec<u8> {
         planes.browser = Arc::new(
             cerebellum::browser::BrowserPlane::with_session_gate(
                 planes.sessions.clone(),
-                planes.lease_clock.clone(),
+                planes.lease_clock().clone(),
                 1000,
             )
             .with_grants_installed(cerebellum::authorization::GrantStore::new([
@@ -167,9 +190,15 @@ async fn reply(args: Value, ready: bool) -> Vec<u8> {
             .await
             .unwrap();
     }
-    handle_tool_request_for_test_with_planes(frame(args, 2), &writer, &planes)
-        .await
-        .unwrap();
+    if ready {
+        handle_tool_request_for_test_with_existing_planes(frame(args, 2), &writer, &planes)
+            .await
+            .unwrap();
+    } else {
+        handle_tool_request_for_test_with_planes(frame(args, 2), &writer, &planes)
+            .await
+            .unwrap();
+    }
     let response = output.recv().await.unwrap();
     if UNBOUND_WINDOWS {
         assert_eq!(response.header.ty, FrameType::Error);
@@ -181,12 +210,14 @@ async fn reply(args: Value, ready: bool) -> Vec<u8> {
             "ok",
             "snapshot success fixture"
         );
-        let scope = planes
+        let stamp = planes
             .routes
             .accepted_bind_for_test(7, 1)
             .unwrap()
-            .identity
-            .conversation_key;
+            .scope
+            .unwrap();
+        let scope = ScopeParent::new(stamp.owner.clone(), &stamp.scope_ref, stamp.scope_epoch);
+        assert!(planes.scopes.control.connect(&writer));
         let bind = subc_protocol::session::ModuleControlRequest::RouteBind {
             route_channel: 9,
             epoch: 1,
@@ -207,7 +238,7 @@ async fn reply(args: Value, ready: bool) -> Vec<u8> {
             (0, serde_json::to_value(bind).unwrap()),
             (
                 9,
-                json!({"method":"private_content.query", "params":{"scope_ref":scope}}),
+                json!({"method":"private_content.query", "params":{"scope":scope}}),
             ),
         ] {
             let frame = Frame::build(
@@ -222,6 +253,36 @@ async fn reply(args: Value, ready: bool) -> Vec<u8> {
             cerebellum::handle_frame_for_test(frame, &writer, &planes)
                 .await
                 .unwrap();
+            if channel == 9 {
+                let describe = output.recv().await.unwrap();
+                assert_eq!(
+                    (describe.header.ty, describe.header.channel),
+                    (FrameType::Request, 0),
+                    "{}",
+                    String::from_utf8_lossy(&describe.body)
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&describe.body).unwrap(),
+                    json!({"op":"scope.describe","owner":scope.owner,"ref":scope.scope_ref}),
+                );
+                let answer = Frame::build(
+                    FrameType::Response,
+                    cerebellum::control_flags(),
+                    0,
+                    0,
+                    describe.header.corr,
+                    serde_json::to_vec(&json!({
+                        "op":"scope.describe", "status":"live", "scope_epoch":stamp.scope_epoch,
+                        "owner_synced":true, "owner_configured":true,
+                        "daemon_incarnation":"test", "scope":stamp,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                cerebellum::handle_frame_for_test(answer, &writer, &planes)
+                    .await
+                    .unwrap();
+            }
             let reply = output.recv().await.unwrap();
             assert_eq!(reply.header.ty, FrameType::Response);
             if channel == 9 {

@@ -78,8 +78,7 @@ fn module_child_entry() {
         PathBuf::from(connection),
         browser.clone(),
         move |planes| {
-            // Present so the module does not open the production launch
-            // service, which would touch the real launch journal.
+            // These seeded sessions need teardown, not a real browser launch.
             planes.launch_service = Some(Arc::new(RefusingLauncher));
             for route in ROUTES {
                 let _ = planes.sessions.acquire_launch_slot(route);
@@ -89,7 +88,7 @@ fn module_child_entry() {
                         route,
                         ProfileDisposition::Durable,
                         &browser,
-                        planes.lease_clock.as_ref(),
+                        planes.lease_clock().as_ref(),
                         Box::new(MarkerProcess {
                             route,
                             markers: markers.clone(),

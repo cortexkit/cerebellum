@@ -6,10 +6,11 @@ use super::{
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{Apply, Ending, RaisedCard};
 use crate::cingulate_client::live_call::{LiveCall, SessionKey};
+use crate::durable_formats::WINDOWS_REBIND_PENDING_FORMAT as FORMAT;
 use crate::profile::windows_rebind::is_private_staging_name;
 use crate::profile::RebindRefusal;
 use crate::windows_launch::data_root::DataRootError;
-use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
+use cerebellum_core::format_floor::FormatFloor;
 use cerebellum_windows::profile_fs::{HeldRoot, OpenError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,8 +21,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-const DIRECTORY: &str = "windows-profile-root-rebind-pending";
-pub(crate) const FORMAT: DurableFormat = DurableFormat::new(DIRECTORY, 1);
+const DIRECTORY: &str = FORMAT.name;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const NO_DEADLINE: u64 = u64::MAX;
 const PREVIEW_FILE: &str = "pending.json";
@@ -524,7 +524,7 @@ fn save_question(
 pub(crate) mod fixture {
     use super::*;
     use crate::cingulate_client::{
-        card::{consent_request, CardKind},
+        card::CardRequest,
         desk::{
             ApplyFailed, CardLifecycle, ConsentDesk, DrainReport, FileRegistryStore, RegistryStore,
             CINGULATE_RAISED_FILE,
@@ -676,15 +676,9 @@ pub(crate) mod fixture {
         let desk = ConsentDesk::new(Arc::new(peer)).with_clock(Arc::new(move || now));
         let live = live();
         let mut session = desk.session(&live).await.unwrap();
-        let request = consent_request(
-            CardKind::ProfileReidentification,
-            &question.body,
-            question.deadline,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let request =
+            CardRequest::profile_reidentification(&question.body, question.deadline, None, None)
+                .unwrap();
         let raised_id = session.raise(request, &question.subject()).await.unwrap();
         assert_eq!(raised_id, ask_id);
         let card = desk.raised(ask_id).unwrap();

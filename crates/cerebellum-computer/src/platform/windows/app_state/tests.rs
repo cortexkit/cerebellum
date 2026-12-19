@@ -39,6 +39,7 @@ fn windows_running_instances_refuse_a_blocked_sibling_of_the_same_principal() {
         display_name: "Fixture".into(),
         generation: 10,
         session_writable: false,
+        package: None,
     };
     let blocked = |app: &LiveIdentity| app.image_name == "Alfonso.exe";
     let reading = |pid, identity| RunningIdentity {

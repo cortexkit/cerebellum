@@ -72,11 +72,40 @@ fn text<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 }
 
 /// What happened, for outcomes that say more than "it worked". `None` for a
-/// plain success, which needs no line at all.
+/// plain success, which needs no line at all, and for a refusal whose remedy
+/// already says what was observed.
 fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
+    use crate::browser_choice::launch::{OFF_MESSAGE, STABLE_ABSENT_MESSAGE, UNVERIFIED_MESSAGE};
+
     let target = text(object, "target");
+    let reason = text(object, "reason").or_else(|| {
+        object
+            .get("detail")
+            .and_then(|detail| text_of(detail, "reason"))
+    });
     Some(match code {
         "ok" | "completed" | "ready" => return None,
+        "identity_unverifiable" | "executable_identity_mismatch" => UNVERIFIED_MESSAGE.into(),
+        "executable_missing" => match text(object, "reason") {
+            Some(reason @ (OFF_MESSAGE | STABLE_ABSENT_MESSAGE | UNVERIFIED_MESSAGE)) => reason.into(),
+            _ => "Executable missing.".into(),
+        },
+        // Keep the code for programs. A failed focus check doesn't tell us
+        // whether the field is secure.
+        "secure_field_refused" if reason == Some("focus_unreadable") => {
+            "Could not check the focused field.".into()
+        }
+        // These person checks saw a focus, window or value change, or input
+        // while the app was in front, none of which shows who caused it. The
+        // remedy names what was seen, so no line blames the person.
+        "state_changed_by_person"
+            if matches!(
+                reason,
+                Some("focus_changed" | "window_changed" | "input_seen" | "readback_mismatch")
+            ) && text(object, "remedy").is_some_and(|remedy| !remedy.trim().is_empty()) =>
+        {
+            return None
+        }
         "consent_pending" => match text(object, "ask_id") {
             Some(ask) => format!("Waiting for the person to answer a consent question (ask_id {ask})."),
             None => "Waiting for the person to answer a consent question.".into(),
@@ -287,11 +316,11 @@ fn cause_meaning(code: &str) -> Option<String> {
     };
     Some(match code.split('.').collect::<Vec<_>>().as_slice() {
         ["input", event, kind] => format!(
-            "a trusted {event} event in {}, outside the agent's own input",
+            "a trusted {event} event in {}, outside the Fonso's own input",
             frame(kind)?
         ),
         ["navigation", kind] => {
-            format!("a navigation of {} the agent did not start", frame(kind)?)
+            format!("a navigation of {} the Fonso did not start", frame(kind)?)
         }
         ["unrecognized"] => "the extension sent a code outside the known vocabulary".into(),
         ["unknown"] => "the extension did not say what moved the interaction epoch".into(),
@@ -563,12 +592,7 @@ pub(super) fn facts(
     }
     let remedy = text(object, "remedy")
         .filter(|remedy| !remedy.trim().is_empty())
-        .or(match outcome {
-            Some("identity_unverifiable" | "executable_identity_mismatch") => Some(
-                "Verify the browser executable and correct browser.executable_path or browser.expected_identity in Cerebellum's settings, then restart the module",
-            ),
-            _ => None,
-        });
+        .filter(|remedy| !lines.iter().any(|line| line == *remedy));
     if let Some(remedy) = remedy {
         // Some remedies are only the next call's name, `close`.
         if remedy.trim().contains(char::is_whitespace) {
@@ -600,7 +624,7 @@ pub(super) fn facts(
         lines.push("Input was dispatched to the person's browser.".into());
     }
     if text(object, "browser") == Some("user") {
-        // The tab handle and interaction epoch identify a tab the agent can use and whether its page has changed.
+        // The tab handle identifies a tab the agent can use.
         if let Some(connected) = object.get("connected").and_then(Value::as_bool) {
             lines.push(if connected {
                 "The Chrome extension is connected.".into()
@@ -615,12 +639,7 @@ pub(super) fn facts(
                     };
                     let claimed = text_of(tab, "claim") == Some("claimed_by_this_route");
                     let claim = if claimed { "claimed" } else { "not claimed" };
-                    match tab.get("interaction_epoch").and_then(Value::as_u64) {
-                        Some(epoch) => lines.push(format!(
-                            "Available tab {handle} is {claim} (interaction epoch {epoch})."
-                        )),
-                        None => lines.push(format!("Available tab {handle} is {claim}.")),
-                    }
+                    lines.push(format!("Available tab {handle} is {claim}."));
                 }
             } else {
                 lines.push("No tabs are available. Ask the person to move a tab into the Agent group or hand one over with the toolbar button.".into());
@@ -740,10 +759,15 @@ pub(super) fn facts(
     if let Some(unavailable) = object.get("image_unavailable") {
         if let Some(reason) = text_of(unavailable, "reason") {
             let detail = unavailable.get("detail");
-            let bound_ms = detail.and_then(|detail| detail["bound_ms"].as_u64());
-            lines.push(image_unavailable_line(reason, bound_ms));
+            lines.push(image_unavailable_line(reason, detail));
             if let Some(detail) = detail {
-                if let Some(stage) = text_of(detail, "stage") {
+                // The before- and after-capture stages are already in the line
+                // above. Their codes say `covered` even when visibility was
+                // only unreadable, so they are left to the structured copy.
+                let stage = text_of(detail, "stage").filter(|stage| {
+                    !matches!(*stage, "covered_before_capture" | "covered_after_capture")
+                });
+                if let Some(stage) = stage {
                     lines.push(match text_of(detail, "prepare_error") {
                         Some(kind) => format!("Image withholding stage: {stage} ({kind})."),
                         None => format!("Image withholding stage: {stage}."),
@@ -890,7 +914,9 @@ fn refusal_lines(object: &Map<String, Value>, code: &str, lines: &mut Vec<String
             lines.push(format!("Field: {field}."));
         }
         if let Some(reason) = text(object, "reason") {
-            lines.push(format!("Reason: {}.", words(reason)));
+            if !lines.iter().any(|line| line == reason) {
+                lines.push(format!("Reason: {}.", words(reason)));
+            }
         }
     }
     if !matches!(code, "no_running_app_named" | "ambiguous_app") {
@@ -948,10 +974,42 @@ fn refusal_lines(object: &Map<String, Value>, code: &str, lines: &mut Vec<String
     }
 }
 
-/// The fronting limit is per call, not a quota. Name it only when the read
-/// reports the limit it used.
-fn image_unavailable_line(reason: &str, bound_ms: Option<u64>) -> String {
+/// Why the picture is missing, in words. The fronting limit is per call, not
+/// a quota, and is named only when the read reports the limit it used.
+///
+/// `window_covered_may_be_stale` is the code for every picture that could not
+/// be shown to match the window as it is now. A cover is only one way that
+/// happens (the check can also be unreadable, or fail to prepare), so the
+/// line names the check that failed, and when it ran, never a cover.
+fn image_unavailable_line(reason: &str, detail: Option<&Value>) -> String {
+    let stage = detail.and_then(|detail| text_of(detail, "stage"));
+    if reason == "window_covered_may_be_stale" {
+        return match stage {
+            Some("covered_before_capture") => {
+                "No image: the check before capture could not confirm that the whole window was \
+                 visible, so no picture was taken."
+            }
+            Some("covered_after_capture") => {
+                "No image: the check after capture could not confirm that the whole window was \
+                 visible, so the picture was withheld."
+            }
+            Some("dock_witness") => {
+                "No image: the Dock check before capture failed, and the whole window could not \
+                 be confirmed visible, so no picture was taken."
+            }
+            Some("prepare_failed") => {
+                "No image: the visibility check could not be prepared before the app was brought \
+                 forward, so no picture was taken."
+            }
+            _ => {
+                "No image: the picture could not be confirmed to show the window as it is now, so \
+                 it was withheld."
+            }
+        }
+        .into();
+    }
     if reason == "fronting_bound_exceeded" {
+        let bound_ms = detail.and_then(|detail| detail["bound_ms"].as_u64());
         return match bound_ms {
             Some(bound) => format!(
                 "No image: the app took longer than {bound} ms to come to the front and be \
@@ -1004,17 +1062,32 @@ mod tests {
     }
 
     #[test]
-    fn launch_identity_refusals_point_to_browser_settings() {
-        for outcome in ["identity_unverifiable", "executable_identity_mismatch"] {
-            let reply = json!({"outcome": outcome});
-            let facts = fact_lines(reply);
-            assert!(
-                facts
-                    .iter()
-                    .any(|line| line.contains("browser.expected_identity")
-                        && line.contains("restart the module")),
+    fn launch_refusals_explain_off_absence_and_verification_once() {
+        let off = "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use.";
+        let absent = "The stable version of Google Chrome wasn’t found on this computer. Install it, then try again.";
+        let unverified = "Couldn’t verify Google Chrome on this computer. Check the Chrome installation before trying again.";
+        for (outcome, reason, remedy, expected) in [
+            ("executable_missing", Some(off), None, off),
+            ("executable_missing", Some(absent), None, absent),
+            ("identity_unverifiable", Some(unverified), None, unverified),
+            (
+                "identity_unverifiable",
+                Some("configured_digest_invalid"),
+                Some(unverified),
+                unverified,
+            ),
+            ("executable_identity_mismatch", None, None, unverified),
+        ] {
+            let facts = fact_lines(json!({"outcome":outcome, "reason":reason, "remedy":remedy}));
+            assert_eq!(
+                facts.iter().filter(|line| line.contains(expected)).count(),
+                1,
                 "{facts:?}"
             );
+            assert!(facts
+                .iter()
+                .all(|line| !line.contains("browser.expected_identity")
+                    && !line.contains("browser.executable_path")));
         }
     }
 
@@ -1045,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_image_explanation_preserves_reason_and_names_the_withholding_stage() {
+    fn stale_image_explanation_names_the_failed_check_and_the_withholding_stage() {
         let lines = fact_lines(json!({
             "outcome": "completed",
             "image_unavailable": {
@@ -1053,7 +1126,14 @@ mod tests {
                 "detail": {"stage": "prepare_failed", "prepare_error": "dock_capture_lookup"}
             }
         }));
-        assert!(lines.contains(&"No image: window covered may be stale.".into()));
+        assert!(
+            lines.contains(
+                &"No image: the visibility check could not be prepared before the app was \
+                  brought forward, so no picture was taken."
+                    .into()
+            ),
+            "{lines:#?}"
+        );
         assert!(lines
             .contains(&"Image withholding stage: prepare_failed (dock_capture_lookup).".into()));
     }

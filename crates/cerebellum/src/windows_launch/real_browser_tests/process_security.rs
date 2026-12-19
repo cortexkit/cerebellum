@@ -60,7 +60,6 @@ enum Request {
     },
     Production {
         module: PathBuf,
-        chrome: PathBuf,
     },
     Sibling {
         pid: u32,
@@ -278,13 +277,7 @@ fn check_job_children(
 fn windows_browser_real_production_entry_restricts_dup_handle() {
     let exe = std::env::var_os("CK_WINDOWS_CEREBELLUM_FIXTURE")
         .expect("CI must supply the built production ck-cerebellum");
-    let chrome = std::env::var_os("CK_WINDOWS_BROWSER_CHROME")
-        .expect("CI must supply installed Chrome for the production snapshot");
-    let readings = run_medium_helper(Request::Production {
-        module: exe.into(),
-        chrome: chrome.into(),
-    })
-    .unwrap();
+    let readings = run_medium_helper(Request::Production { module: exe.into() }).unwrap();
     report_targets(&readings.targets);
     let post_close = readings
         .post_close_threads
@@ -499,8 +492,8 @@ fn process_access_helper() {
             children: children.into_iter().map(observe_child_access).collect(),
             ..ProbeReadings::default()
         }),
-        Request::Production { module, chrome } => {
-            check_production(&home, module, &chrome).map_err(|error| error.to_string())
+        Request::Production { module } => {
+            check_production(&home, module).map_err(|error| error.to_string())
         }
         Request::Sibling { pid, threads_only } => if threads_only {
             check_threads(pid, None, true)
@@ -678,7 +671,7 @@ fn read_response(home: &Path) -> ProbeReply {
     serde_json::from_slice(&bytes).map_err(|error| format!("invalid helper response: {error}"))?
 }
 
-fn check_production(home: &Path, exe: PathBuf, chrome: &Path) -> io::Result<ProbeReadings> {
+fn check_production(home: &Path, exe: PathBuf) -> io::Result<ProbeReadings> {
     use subc_os::registration_channel::{RegistrationPipe, DAEMON_PID_ENV, REGISTRATION_PIPE_ENV};
     use subc_transport::{connection_file, ConnectionInfo, Endpoint};
 
@@ -754,7 +747,6 @@ fn check_production(home: &Path, exe: PathBuf, chrome: &Path) -> io::Result<Prob
         .block_on(production_session::launch_and_close(
             &mut registration,
             hello_corr,
-            chrome,
         ))
         .map_err(|error| module_fixture_error(&mut module.0, &stderr, error))?;
     let mut threads = sibling_probe(home.join("sibling-after-close"), module.0.id(), true)

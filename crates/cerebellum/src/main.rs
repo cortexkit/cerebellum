@@ -24,13 +24,13 @@ fn print_version() {
 /// that cannot start: the person reading the usage may have no connection file.
 fn print_usage() {
     let usage = concat!(
-        "ck-cerebellum: browser and desktop control for agents. The CortexKit daemon starts it, not people.\n",
+        "ck-cerebellum: browser and desktop control for Fonsos and their workers. The CortexKit daemon starts it, not people.\n",
         "Usage: ck-cerebellum --subc <connection-file> [options]\n",
         "  --subc <connection-file>  Use the daemon connection file (required to run).\n",
         "  --version                 Print the version and exit.\n",
         "  --manifest                Print the module manifest as JSON and exit.\n",
         "  doctor ...                Check the browser setup without starting the module; see 'ck-cerebellum doctor --help'.\n",
-        "  --agent-cursor            Run the agent cursor helper (started by the module itself).\n",
+        "  --agent-cursor            Run the helper that draws the Fonso's cursor (started by the module itself).\n",
         "  --help, -h                Print this usage and exit."
     );
     println!("{usage}");

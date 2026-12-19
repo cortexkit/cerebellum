@@ -12,10 +12,13 @@ jobs:
   windows-browser:
     name: Windows browser (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: pwsh
     # The Arm runner can take 75 minutes on a slow day with every test passing
     # (run 49577965653 was cancelled in its final case check).
     timeout-minutes: 95
-    strategy:
+    strategy: &windows-targets
       fail-fast: false
       matrix:
         include:
@@ -92,6 +95,8 @@ jobs:
           Remove-Item -LiteralPath $warmProfile -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Key unbound workspace tests
+        env:
+          EXPECT_CHROME_TOOL_ADMISSION: disabled
         run: |
           $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
           ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace') | Tee-Object (Join-Path $env:RUNNER_TEMP 'unbound.log')
@@ -124,6 +129,7 @@ jobs:
 
       - name: Key bound workspace tests
         env:
+          EXPECT_CHROME_TOOL_ADMISSION: agent-only
           CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
         run: |
@@ -136,7 +142,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
         run: |
           if (-not (Test-Path -LiteralPath $env:CK_WINDOWS_BROWSER_CHROME -PathType Leaf)) {
-            throw 'Native Chrome is required even before real-browser cases are added'
+            throw 'NOT VERIFIED: native Chrome is unavailable for the real-browser cases'
           }
           $cargoWorkspace = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -148,7 +154,7 @@ jobs:
           $expected = @{}
           foreach ($line in Get-Content .github/windows-executed-cases.txt) {
             if ($line -match '^\s*(#|$)') { continue }
-            if ($line -cnotmatch '^(unbound|bound|real|headful|desk-x64|desk-arm64) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
+            if ($line -cnotmatch '^(unbound|bound|real|headful|lifecycle|desk-x64|desk-arm64) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
               throw "Invalid Windows case: $line"
             }
             $phase, $case = $Matches[1], $Matches[2]
@@ -158,16 +164,20 @@ jobs:
             if ($expected[$phase] -ccontains $case) { throw "Duplicate case: $line" }
             $expected[$phase] += @($case)
           }
-          foreach ($phase in 'unbound', 'bound') {
+          foreach ($phase in 'unbound', 'bound', 'real') {
             if (-not $expected[$phase]) { throw "No $phase cases in the checked-in file" }
           }
+          if ($expected.lifecycle.Count -ne 6) { throw 'Expected six launch-attempt lifecycle cases' }
           $report = Join-Path $env:RUNNER_TEMP 'windows-executed-cases.txt'
           New-Item -ItemType File -Path $report | Out-Null
           # The native Windows test matrix in tests.yml checks the desk phases.
-          foreach ($phase in 'unbound', 'bound', 'real', 'headful') {
+          foreach ($phase in 'unbound', 'bound', 'lifecycle', 'real', 'headful') {
             if (-not $expected.ContainsKey($phase)) { continue }
             $log = Join-Path $env:RUNNER_TEMP "$phase.log"
-            if ($prefixes.ContainsKey($phase)) {
+            if ($phase -eq 'lifecycle') {
+              ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '-p', 'cerebellum', '--features', 'cerebellum-windows/spawn-test-fixtures', '--lib', 'tool_dispatch::browser_lifecycle_tests::') | Tee-Object $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } elseif ($prefixes.ContainsKey($phase)) {
               $captureFixture = $null
               try {
                 $env:CK_WINDOWS_BROWSER_HEADFUL_CI = $null
@@ -229,6 +239,132 @@ jobs:
           if ($refusals.Count -ne 1) { throw 'Expected one disallowed-methods error at the fixture call' }
           exit 0
 
+  # The six handoff configurations rebuild the library for each set of keys.
+  # They check which calls the module admits without connecting to Chrome,
+  # so they can run alongside the tests that launch the browser.
+  windows-handoff:
+    name: Windows tab handoff (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy: *windows-targets
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Require a native Rust host
+        run: |
+          if (-not ((rustc -vV) -contains 'host: ${{ matrix.target }}')) {
+            throw 'Expected a native Rust host: ${{ matrix.target }}'
+          }
+
+      # The native messaging tests use the bridge directly. Exercise the tool's
+      # own gate too, with a disposable public key and no test bridge features.
+      - name: Check Chrome handoff through browser_use
+        env:
+          CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION: windows-user-browser-review-test
+          CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY: 4c12342204a41aba4f3db1b0bed4cf61d843a6dd0888cfc406aa231e74a2f966
+        run: |
+          $cases = @(
+            'windows_withheld::tests::windows_user_browser_flat_admission_matches_build_reviews_and_key',
+            'browser_choice::tests::real_module_advertises_the_build_not_the_choice'
+          )
+          function Test-Handoff([string]$expected) {
+            $env:EXPECT_CHROME_TOOL_ADMISSION = $expected
+            foreach ($case in $cases) {
+              $lines = cargo test --locked -p cerebellum --no-default-features --lib $case -- --exact --color never
+              $lines | Write-Host
+              if ($LASTEXITCODE -ne 0 -or $lines -cnotcontains "test $case ... ok") {
+                throw "Missing or failed browser_use handoff check ($expected): $case"
+              }
+            }
+          }
+          $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
+          Test-Handoff disabled
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target/windows-browser-key-bound'
+          $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = 'windows-browser-ci'
+          Test-Handoff both
+          $lines = cargo test --locked -p cerebellum --test it browser_use_fill_login_refuses_the_persons_browser -- --color never
+          $lines | Write-Host
+          if ($LASTEXITCODE -ne 0 -or -not ($lines -cmatch '^test \S+::browser_use_fill_login_refuses_the_persons_browser \.\.\. ok$')) {
+            throw 'Missing or failed own-browser-only fill check with Chrome handoff enabled'
+          }
+          $env:CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION = $null
+          Test-Handoff agent-only
+          $env:CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION = 'ci-unreviewed'
+          Test-Handoff agent-only
+          $env:CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION = 'windows-user-browser-review-test'
+          # This is the right length but does not encode an Ed25519 point.
+          $env:CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY = '0200000000000000000000000000000000000000000000000000000000000000'
+          Test-Handoff agent-only
+          $env:CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY = $null
+          Test-Handoff agent-only
+
+  # Packaged apps (Settings, Calculator) on the hosted runners. These run as
+  # an administrator with UAC turned off, so every process gets an elevated,
+  # high-integrity token and Windows keeps no limited token to start a
+  # medium-integrity one from. The checks that need medium integrity (open_app
+  # on a closed packaged app, Settings and Calculator verified, read and
+  # pressed, or Calculator refused as unreadable) can't run here at all; they
+  # run in the desk check's --packaged-apps phase on a VM with UAC on. This
+  # job runs the package readings, which need no particular token, and the
+  # product's refusal of an elevated process. The refusal check is built with
+  # the desk-probe feature so it prints the package check's step trace.
+  windows-packaged-apps:
+    name: Windows packaged apps (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy: *windows-targets
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Require a native Rust host
+        run: |
+          if (-not ((rustc -vV) -contains 'host: ${{ matrix.target }}')) {
+            throw 'Expected a native Rust host: ${{ matrix.target }}'
+          }
+      # A test's own println can land between "test <name> ... " and "ok"
+      # under --nocapture, so each check below reads the summary line.
+      - name: Package readings
+        run: |
+          $cases = @(
+            'package_facts::tests::the_settings_registration_reads_as_a_system_package_under_the_windows_folder',
+            'package_facts::tests::an_unknown_full_name_is_an_error_not_a_registration',
+            'window_identity_facts::tests::direct_children_report_owner_and_class_but_not_grandchildren'
+          )
+          foreach ($case in $cases) {
+            $lines = cargo test --locked -p cerebellum-windows --lib $case -- --exact --nocapture --color never
+            $lines | Write-Host
+            if ($LASTEXITCODE -ne 0 -or -not ($lines -cmatch '^test result: ok\. 1 passed; 0 failed;')) {
+              throw "Missing or failed package reading: $case"
+            }
+          }
+      # The runner is elevated with no limited token, so this checks only the
+      # product's refusal of an elevated process. It fails, rather than
+      # passing, if a runner ever gives the job a medium-integrity token.
+      - name: An elevated process is refused packaged apps
+        run: |
+          $policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          Write-Host "UAC: EnableLUA=$($policy.EnableLUA) ConsentPromptBehaviorAdmin=$($policy.ConsentPromptBehaviorAdmin)"
+          $case = 'computer_capability::windows_app_state_tests::packaged::native_an_elevated_process_is_refused_and_never_verifies_settings'
+          $lines = cargo test --locked -p cerebellum --lib --features desk-probe $case -- --exact --ignored --nocapture --test-threads=1 --color never
+          $lines | Write-Host
+          if ($LASTEXITCODE -ne 0 -or -not ($lines -cmatch '^test result: ok\. 1 passed; 0 failed;')) {
+            throw "Missing or failed elevated refusal check: $case"
+          }
+
   macos-pins:
     name: macOS browser pins
     runs-on: macos-latest
@@ -242,3 +378,22 @@ jobs:
         run: cargo test --locked -p cerebellum --lib catalog_preserves_flat_definition_bytes
       - name: Conformance pins
         run: cargo test --locked -p cerebellum --test conformance
+      - name: Browser lifecycle tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/browser-lifecycle.log"
+          cargo test --locked -p cerebellum --lib tool_dispatch::browser_lifecycle_tests:: -- --color never | tee "$log"
+          count=0
+          while read -r phase test_case; do
+            [[ $phase == lifecycle ]] || continue
+            if ! grep -Fxq "test $test_case ... ok" "$log"; then
+              echo "Missing macOS browser lifecycle case: $test_case" >&2
+              exit 1
+            fi
+            count=$((count + 1))
+          done < .github/windows-executed-cases.txt
+          if [[ $count -ne 6 ]]; then
+            echo 'Expected six launch-attempt lifecycle cases' >&2
+            exit 1
+          fi

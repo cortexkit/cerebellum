@@ -2,10 +2,10 @@
 //! share HELLO's flat definitions; pulls read only the verified custodian's log.
 
 use crate::*;
-use cortexkit_role_tool_provider::call::SchemaPin;
+use cortexkit_role_tool_provider::call::{SchemaPin, VersionedSchemaPin};
 use cortexkit_role_tool_provider::catalog::{
     check_capability_guides, composition_digest, schema_digest, select_direct, select_tools,
-    session_capabilities, CatalogAnswer, CatalogRequest, CatalogTool, Reply,
+    session_capabilities, CatalogAnswer, CatalogRequest, CatalogTool, Reply, ToolVersion,
 };
 use cortexkit_role_tool_provider::describe::{Major, RoleDescribe};
 use cortexkit_role_tool_provider::late_results::{AckRequest, LateResultsRequest};
@@ -17,8 +17,18 @@ use cortexkit_role_tool_provider::{
 use serde_json::Map;
 use subc_protocol::call_mode::CallMode;
 
+pub(crate) mod argument_check;
 mod capability_guides;
 mod views;
+
+const INITIAL_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
+// A tool's minor version rises whenever its description text changes, even
+// when its input schema, and so the schema pins callers send with their calls,
+// stay the same. Browser Use reached 1.4.0 with a
+// description-only change. Computer Use stays at 1.0.0: its description has
+// not changed, and the capability guides are catalog text outside any tool
+// definition, so a guide edit alone does not bump a tool.
+const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 4, 0);
 
 pub(crate) fn view_replies() -> Vec<(String, Vec<u8>)> {
     views::published_replies()
@@ -70,20 +80,23 @@ fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<Catal
             flat_tools::computer_tool(computer_names),
             capability_guides::COMPUTER_TAG,
             budgets::COMPUTER_REPLY_MAX_MS,
+            INITIAL_TOOL_VERSION,
         ),
         (
             flat_tools::browser_tool(browser_names),
             capability_guides::BROWSER_TAG,
             budgets::BROWSER_REPLY_MAX_MS,
+            BROWSER_TOOL_VERSION,
         ),
         (
             Some(flat_tools::ability_tool()),
             flat_tools::ABILITY_USE_CAPABILITY,
             budgets::BROWSER_REPLY_MAX_MS,
+            INITIAL_TOOL_VERSION,
         ),
     ]
     .into_iter()
-    .filter_map(|(tool, tag, max_ms)| {
+    .filter_map(|(tool, tag, max_ms, version)| {
         let tool = tool?;
         let tags = if tag == flat_tools::ABILITY_USE_CAPABILITY {
             vec![tag.to_string()]
@@ -101,6 +114,7 @@ fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<Catal
             1,
             tool.schema,
         )
+        .with_version(version)
         .with_capabilities(tags)
         .with_reply(Reply::new(max_ms));
         if tag == flat_tools::ABILITY_USE_CAPABILITY {
@@ -314,7 +328,7 @@ pub(crate) fn check_tool_call(
     let pin = match object.get("schema_pin") {
         None => None,
         Some(Value::String(value)) => Some(
-            SchemaPin::parse(value)
+            VersionedSchemaPin::parse(value)
                 .map_err(|error| errors::invalid_request("schema_pin", error.to_string()))?,
         ),
         Some(_) => {
@@ -324,7 +338,7 @@ pub(crate) fn check_tool_call(
             ))
         }
     };
-    if pin.as_ref().is_some_and(|pin| pin.tool != name) {
+    if pin.as_ref().is_some_and(|pin| pin.tool() != name) {
         return Err(errors::invalid_request(
             "schema_pin",
             "pin names another tool",
@@ -346,27 +360,69 @@ pub(crate) fn check_tool_call(
         );
     };
     if let Some(pin) = pin {
-        let (code, expected, current) = if pin.schema_digest != tool.schema_digest {
-            (
-                "tool_schema_changed",
-                json!(pin.schema_digest),
-                json!(tool.schema_digest),
-            )
-        } else if pin.semantics != tool.semantics {
-            (
-                "tool_semantics_changed",
-                json!(pin.semantics),
-                json!(tool.semantics),
-            )
-        } else {
-            return Ok(());
-        };
-        return Err(
-            ErrorBody::new(code, "the tool no longer honors this schema pin")
-                .with_detail(json!({"tool":name,"expected":expected,"current":current})),
-        );
+        check_admitted_pin(&tool, &pin, object.get("arguments"))?;
     }
     Ok(())
+}
+
+fn check_admitted_pin(
+    tool: &CatalogTool,
+    pin: &VersionedSchemaPin,
+    arguments: Option<&Value>,
+) -> Result<(), ErrorBody> {
+    let digest_changed = match pin {
+        VersionedSchemaPin::Tp2(pin) => {
+            let VersionedSchemaPin::Tp2(current) = tool.schema_pin() else {
+                unreachable!("served catalog tools declare a version");
+            };
+            if pin.major != current.major {
+                let expected = pin.encode().expect("the request pin has been parsed");
+                let current = current.encode().expect("the current pin is valid");
+                return Err(errors::tool_major_changed(&tool.name, &expected, &current));
+            }
+            pin.schema_digest != current.schema_digest
+        }
+        VersionedSchemaPin::Tp1(pin) => {
+            let current = legacy_pin(tool);
+            let digest_changed = pin.schema_digest != current.schema_digest;
+            if pin != &current && !views::shipped_legacy_pins().contains(pin) {
+                let (code, expected, current) = if digest_changed {
+                    (
+                        errors::TOOL_SCHEMA_CHANGED,
+                        json!(pin.schema_digest),
+                        json!(current.schema_digest),
+                    )
+                } else {
+                    (
+                        errors::TOOL_SEMANTICS_CHANGED,
+                        json!(pin.semantics),
+                        json!(current.semantics),
+                    )
+                };
+                return Err(
+                    ErrorBody::new(code, "the tool no longer honors this schema pin").with_detail(
+                        json!({"tool":tool.name,"expected":expected,"current":current}),
+                    ),
+                );
+            }
+            digest_changed
+        }
+        _ => {
+            return Err(errors::invalid_request(
+                "schema_pin",
+                "unsupported pin scheme",
+            ))
+        }
+    };
+    if digest_changed {
+        argument_check::check_arguments(arguments, &tool.input_schema)
+            .map_err(|error| malformed(&error.field, error.reason_code))?;
+    }
+    Ok(())
+}
+
+fn legacy_pin(tool: &CatalogTool) -> SchemaPin {
+    SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
 }
 
 /// A role op's refusal of a malformed request, sent as an `ERROR` frame as the
@@ -627,6 +683,7 @@ mod tests {
             JournalPersistence::Isolated,
         );
         let mut call = json!({"name":"computer_use", "arguments":{"action":"list_apps"}});
+        let mut versioned = call.clone();
         for reviewed in [true, false] {
             if !reviewed {
                 context.inputs.linux.semantic = None;
@@ -658,10 +715,14 @@ mod tests {
                 assert!(actions.contains(&json!("list_apps")));
                 assert!(actions.contains(&json!("read_state")));
                 assert!(!actions.contains(&json!("type")));
-                assert_eq!(
-                    &listed.expect("missing from tool.catalog")["input_schema"],
-                    schema
-                );
+                let listed = listed.expect("missing from tool.catalog");
+                assert_eq!(&listed["input_schema"], schema);
+                let tool: CatalogTool = serde_json::from_value(listed.clone()).unwrap();
+                assert_eq!(tool.version, Some(ToolVersion::new(1, 0, 0)));
+                let pin = tool.schema_pin();
+                assert!(matches!(pin, VersionedSchemaPin::Tp2(_)));
+                versioned["schema_pin"] = json!(pin.encode().unwrap());
+                check_tool_call(versioned.as_object().unwrap(), &planes).unwrap();
                 check_tool_call(call.as_object().unwrap(), &planes).unwrap();
                 call["schema_pin"] =
                     json!(
@@ -676,6 +737,8 @@ mod tests {
                 // The old pin cannot re-enable a tool omitted by the new build.
                 let error = check_tool_call(call.as_object().unwrap(), &planes).unwrap_err();
                 assert_eq!(error.code, errors::TOOL_DISABLED);
+                let error = check_tool_call(versioned.as_object().unwrap(), &planes).unwrap_err();
+                assert_eq!(error.code, errors::TOOL_DISABLED);
             }
         }
     }
@@ -685,7 +748,7 @@ mod tests {
         (
             "browser.use/v1",
             [
-                "cb16c60bee290ac6babf16eac611369d574c26b556fb39a3af21c9ced086cb03",
+                "5f4f1e705ada4fc2422e565b756d6ac7e03cfbf19cf6afd2660024bc8f61c7af",
                 "b4cbaccc52a7367754918b1d93f438a32692afaca9fbd94bd92e5c0b55ffa506",
                 "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
             ],
@@ -693,7 +756,7 @@ mod tests {
         (
             "computer.use/v1",
             [
-                "90a201ddf41f1fd27f8cfae7aaeeb43742ff3a6e13038d93c7509dd1e0c21fce",
+                "c8e03289d574ed5cc96599e8c9cd9bc3d4c89da2d6ea3f7c6c8d4fb063a23d40",
                 "7a1d0521b4e11d320162b23022f7ef422b29ef04b31caf5f763b5f9dd1d2aabc",
                 "0ededd64bf00f229ea8f5814df87d10fbc0a62f7c291aae0d9e80e1c859bff68",
             ],
@@ -854,7 +917,7 @@ mod tests {
                 let bytes = serde_json::to_vec(&json!({"name":definition.name,"description":definition.description,"input_schema":definition.input_schema})).unwrap();
                 let frozen = match definition.name.as_str() {
                     "browser_use" => {
-                        "60051896ce111416fe0d041cc765413ad83c4f24a322cc5b2f3fca274c5740bf"
+                        "4694cfceee9a123f0e37e3bc7a0ebcfa416ff83af7f6f26da8d1a3a2124fce28"
                     }
                     "computer_use" if !pointer_fronting => {
                         "76491f4fde457660f1697f85a3eddc3df244b6008c3ed0751afb2dad8da28b11"
@@ -916,5 +979,439 @@ mod tests {
             "ability":{"type":"string"}, "action":{"type":"string"}, "input":{"type":"object"}},
             "required":["ability", "action", "input"], "additionalProperties":false})
         );
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use cortexkit_role_tool_provider::call::ToolMajorPin;
+    use std::collections::BTreeSet;
+
+    const OTHER_DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SENTINEL: &str = "reject-without-echoing-this-argument";
+
+    fn major_pin(name: &str, digest: &str, major: u64) -> String {
+        ToolMajorPin::new(name, digest, major).encode().unwrap()
+    }
+
+    fn call(name: &str, pin: Option<&str>, arguments: Option<&Value>) -> Map<String, Value> {
+        let mut call = Map::from_iter([("name".to_owned(), json!(name))]);
+        if let Some(pin) = pin {
+            call.insert("schema_pin".to_owned(), json!(pin));
+        }
+        if let Some(arguments) = arguments {
+            call.insert("arguments".to_owned(), arguments.clone());
+        }
+        call
+    }
+
+    fn planes(browser_enabled: bool) -> Planes {
+        let health = Arc::new(HealthState::new());
+        if browser_enabled {
+            Planes::new(health).with_synthetic_browser_dispatch()
+        } else {
+            Planes::with_browser_config_journaling(health, None, JournalPersistence::Isolated)
+        }
+    }
+
+    fn assert_error(error: &ErrorBody, code: &str, detail: Value) {
+        assert_eq!(error.code, code);
+        assert_eq!(error.detail.as_ref(), Some(&detail));
+        assert!(!serde_json::to_string(error).unwrap().contains(SENTINEL));
+    }
+
+    fn assert_argument_error(error: &ErrorBody, field: &str, reason_code: &str) {
+        assert_error(
+            error,
+            errors::INVALID_REQUEST,
+            json!({"field":field,"reason_code":reason_code}),
+        );
+    }
+
+    #[test]
+    fn pin_shape_and_name_precede_tool_availability_and_major() {
+        let planes = planes(false);
+        let invalid = json!({"action":SENTINEL});
+        for pin in [
+            json!("tp2:browser_use:bad-digest:1"),
+            json!(major_pin("computer_use", OTHER_DIGEST, 2)),
+            json!(SchemaPin::new("computer_use", OTHER_DIGEST, 1)
+                .encode()
+                .unwrap()),
+            json!(42),
+        ] {
+            let mut request = call("browser_use", None, Some(&invalid));
+            request.insert("schema_pin".to_owned(), pin);
+            let error = check_tool_call(&request, &planes).unwrap_err();
+            assert_eq!(error.code, errors::INVALID_REQUEST);
+            assert_eq!(error.detail.unwrap()["field"], "schema_pin");
+        }
+        for (name, code) in [
+            ("browser_use", errors::TOOL_DISABLED),
+            ("computer_use", errors::TOOL_DISABLED),
+            ("absent_tool", errors::UNKNOWN_TOOL),
+        ] {
+            // A well-formed pin cannot turn an unserved tool into a served one.
+            let pin = major_pin(name, OTHER_DIGEST, 2);
+            let error =
+                check_tool_call(&call(name, Some(&pin), Some(&invalid)), &planes).unwrap_err();
+            assert_error(&error, code, json!({"tool":name}));
+        }
+    }
+
+    #[test]
+    fn ability_keeps_legacy_refusals_and_accepts_compatible_versioned_input() {
+        let planes = planes(false);
+        let tool = definitions(&[], &[]).pop().unwrap();
+        let exact_legacy = legacy_pin(&tool).encode().unwrap();
+        assert_eq!(
+            exact_legacy,
+            "tp1:ability_use:e6a408382d79f8b1bba8b6afeb45bb4682a90d31df31a21d1daf26b7d3555220:1"
+        );
+        let name = &tool.name;
+        let invalid = json!({"ability":"a","action":"b","input":SENTINEL});
+        for (digest, code, expected, current) in [
+            (
+                OTHER_DIGEST,
+                errors::TOOL_SCHEMA_CHANGED,
+                json!(OTHER_DIGEST),
+                json!(tool.schema_digest),
+            ),
+            (
+                &tool.schema_digest,
+                errors::TOOL_SEMANTICS_CHANGED,
+                json!(2),
+                json!(1),
+            ),
+        ] {
+            let pin = SchemaPin::new(name, digest, 2).encode().unwrap();
+            let error =
+                check_tool_call(&call(name, Some(&pin), Some(&invalid)), &planes).unwrap_err();
+            assert_error(
+                &error,
+                code,
+                json!({"tool":name,"expected":expected,"current":current}),
+            );
+        }
+
+        let current = major_pin(name, &tool.schema_digest, 1);
+        for pin in [None, Some(exact_legacy.as_str()), Some(current.as_str())] {
+            check_tool_call(&call(name, pin, Some(&invalid)), &planes).unwrap();
+        }
+
+        let compatible = major_pin(name, OTHER_DIGEST, 1);
+        let valid = json!({"ability":"a","action":"b","input":{"any":[null, true, {"depth":1}]}});
+        check_tool_call(&call(name, Some(&compatible), Some(&valid)), &planes).unwrap();
+        let error =
+            check_tool_call(&call(name, Some(&compatible), Some(&invalid)), &planes).unwrap_err();
+        assert_argument_error(&error, "arguments.input", "wrong_type");
+
+        let incompatible = major_pin(name, OTHER_DIGEST, 2);
+        let error =
+            check_tool_call(&call(name, Some(&incompatible), Some(&invalid)), &planes).unwrap_err();
+        assert_error(
+            &error,
+            errors::TOOL_MAJOR_CHANGED,
+            json!({"tool":name,"expected":incompatible,"current":current}),
+        );
+    }
+
+    fn browser_names() -> Vec<String> {
+        browser_tools().into_iter().map(|tool| tool.name).collect()
+    }
+
+    fn computer_names(click: bool, drag: bool) -> Vec<String> {
+        cerebellum_computer::audit::ComputerCapability::ALL
+            .into_iter()
+            .map(|capability| capability.capability_id().to_owned())
+            .filter(|name| crate::computer_capability::servable(name).is_some())
+            .filter(|name| click || name != "computer.takeover_click")
+            .filter(|name| drag || name != "computer.takeover_drag")
+            .collect()
+    }
+
+    #[test]
+    fn live_admission_and_current_computer_schema_do_not_depend_on_warm_up() {
+        let enabled = planes(true);
+        let disabled = planes(false);
+        let name = "browser_use";
+        let compatible = major_pin(name, OTHER_DIGEST, 1);
+        let bad_browser = call(name, Some(&compatible), Some(&json!({"action":SENTINEL})));
+        let cold_enabled = check_tool_call(&bad_browser, &enabled).unwrap_err();
+        let cold_disabled = check_tool_call(&bad_browser, &disabled).unwrap_err();
+        assert_argument_error(&cold_enabled, "arguments.action", "unsupported_value");
+        assert_error(&cold_disabled, errors::TOOL_DISABLED, json!({"tool":name}));
+
+        let name = "computer_use";
+        let compatible = VersionedSchemaPin::Tp2(ToolMajorPin::new(name, OTHER_DIGEST, 1));
+        let incompatible = VersionedSchemaPin::Tp2(ToolMajorPin::new(name, OTHER_DIGEST, 2));
+        let click_args = json!({"action":"takeover_click"});
+        let shared = json!({"action":"wait","timeout_ms":100});
+        let invalid = json!({"action":42});
+        let cold_tool = definitions(&[], &computer_names(false, true)).remove(0);
+        let cold_major = check_admitted_pin(&cold_tool, &incompatible, Some(&invalid)).unwrap_err();
+        let cold_click =
+            check_admitted_pin(&cold_tool, &compatible, Some(&click_args)).unwrap_err();
+
+        // Use the common definitions on Linux, where no desktop is admitted.
+        for (click, drag) in [(false, true), (true, true), (false, false), (false, true)] {
+            let tool = definitions(&[], &computer_names(click, drag)).remove(0);
+            assert_eq!(tool.name, name);
+            let current = major_pin(name, &tool.schema_digest, 1);
+            let error = check_admitted_pin(&tool, &incompatible, Some(&invalid)).unwrap_err();
+            assert_error(
+                &error,
+                errors::TOOL_MAJOR_CHANGED,
+                json!({"tool":name,"expected":incompatible.encode().unwrap(),"current":current}),
+            );
+            if !click && drag {
+                assert_error(&error, &cold_major.code, cold_major.detail.clone().unwrap());
+            } else {
+                assert_ne!(error.detail, cold_major.detail);
+            }
+            check_admitted_pin(&tool, &compatible, Some(&shared)).unwrap();
+            let error = check_admitted_pin(&tool, &compatible, Some(&invalid)).unwrap_err();
+            assert_argument_error(&error, "arguments.action", "wrong_type");
+            for (allowed, arguments) in [
+                (click, click_args.clone()),
+                (drag, json!({"action":"takeover_drag"})),
+            ] {
+                let result = check_admitted_pin(&tool, &compatible, Some(&arguments));
+                if allowed {
+                    result.unwrap();
+                } else {
+                    assert_argument_error(
+                        &result.unwrap_err(),
+                        "arguments.action",
+                        "unsupported_value",
+                    );
+                }
+            }
+            let error = check_tool_call(&bad_browser, &disabled).unwrap_err();
+            assert_error(
+                &error,
+                &cold_disabled.code,
+                cold_disabled.detail.clone().unwrap(),
+            );
+            let error = check_tool_call(&bad_browser, &enabled).unwrap_err();
+            assert_error(
+                &error,
+                &cold_enabled.code,
+                cold_enabled.detail.clone().unwrap(),
+            );
+        }
+        let error = check_admitted_pin(&cold_tool, &compatible, Some(&click_args)).unwrap_err();
+        assert_error(&error, &cold_click.code, cold_click.detail.unwrap());
+    }
+
+    #[test]
+    fn browser_precheck_reports_exact_path_and_reason_only_for_a_different_digest() {
+        let planes = planes(true);
+        let name = "browser_use";
+        let tool = definitions(&browser_names(), &[]).remove(0);
+        let compatible = major_pin(name, OTHER_DIGEST, 1);
+        let current = major_pin(name, &tool.schema_digest, 1);
+        let legacy = legacy_pin(&tool).encode().unwrap();
+        let invalid = json!({"action":SENTINEL});
+        for pin in [None, Some(current.as_str()), Some(legacy.as_str())] {
+            check_tool_call(&call(name, pin, Some(&invalid)), &planes).unwrap();
+        }
+        let valid = json!({
+            "action":"snapshot", "role_filter":["button"], "wait_for_ms":1,
+            "point":{"x":0,"y":1}, "clear_first":false
+        });
+        check_tool_call(&call(name, Some(&compatible), Some(&valid)), &planes).unwrap();
+
+        let arguments = [
+            (None, "arguments.action", "missing_field"),
+            (Some(json!(SENTINEL)), "arguments", "wrong_type"),
+            (
+                Some(json!({"aaa":SENTINEL})),
+                "arguments.action",
+                "missing_field",
+            ),
+            (
+                Some(json!({"zzz":SENTINEL,"action":"status","aaa":SENTINEL})),
+                "arguments.aaa",
+                "unknown_field",
+            ),
+            (Some(invalid), "arguments.action", "unsupported_value"),
+            (
+                Some(json!({"action":"status","point":{"y":false,"x":0.5}})),
+                "arguments.point.x",
+                "wrong_type",
+            ),
+            (
+                Some(json!({"action":"status","point":{"aaa":SENTINEL}})),
+                "arguments.point.x",
+                "missing_field",
+            ),
+            (
+                Some(json!({"action":"status","tab":""})),
+                "arguments.tab",
+                "out_of_range",
+            ),
+            (
+                Some(json!({"action":"status","role_filter":["a".repeat(129)]})),
+                "arguments.role_filter.0",
+                "out_of_range",
+            ),
+            (
+                Some(json!({"action":"status","severity_tier":0})),
+                "arguments.severity_tier",
+                "out_of_range",
+            ),
+            (
+                Some(json!({"action":"status","severity_tier":5})),
+                "arguments.severity_tier",
+                "out_of_range",
+            ),
+            (
+                Some(json!({"action":"status","origins":[]})),
+                "arguments.origins",
+                "out_of_range",
+            ),
+            (
+                Some(json!({"action":"status","origins":vec![false; 257]})),
+                "arguments.origins",
+                "out_of_range",
+            ),
+            (
+                Some(
+                    json!({"action":"status","hazards":["credential_form_submit","credential_form_submit",SENTINEL]}),
+                ),
+                "arguments.hazards.2",
+                "unsupported_value",
+            ),
+        ];
+        for (arguments, field, reason) in arguments {
+            let error =
+                check_tool_call(&call(name, Some(&compatible), arguments.as_ref()), &planes)
+                    .unwrap_err();
+            assert_argument_error(&error, field, reason);
+        }
+
+        let duplicate = json!({"action":"status","hazards":["credential_form_submit","credential_form_submit"]});
+        assert!(argument_check::matches_schema(
+            &duplicate,
+            &tool.input_schema
+        ));
+        let error =
+            check_tool_call(&call(name, Some(&compatible), Some(&duplicate)), &planes).unwrap_err();
+        assert_argument_error(&error, "arguments.hazards.1", "unsupported_value");
+    }
+
+    #[test]
+    fn union_precheck_reports_the_first_type_matching_branch_failure() {
+        let schema = json!({"type":"object","properties":{"target":{"oneOf":[
+            {"type":"boolean"},
+            {"anyOf":[
+                {"type":"string","enum":["first"]},
+                {"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}
+            ]},
+            {"type":"string","maxLength":8}
+        ]}}});
+        let tool = CatalogTool::new("example", schema_digest(&schema).unwrap(), 1, schema)
+            .with_version(INITIAL_TOOL_VERSION);
+        let pin = VersionedSchemaPin::Tp2(ToolMajorPin::new(&tool.name, OTHER_DIGEST, 1));
+        for value in [json!(false), json!("second"), json!({"id":1})] {
+            let arguments = json!({"target":value});
+            check_admitted_pin(&tool, &pin, Some(&arguments)).unwrap();
+            assert!(argument_check::matches_schema(
+                &arguments,
+                &tool.input_schema
+            ));
+        }
+        for (value, field, reason) in [
+            (json!(SENTINEL), "arguments.target", "unsupported_value"),
+            (json!(42), "arguments.target", "wrong_type"),
+            (json!({"id":SENTINEL}), "arguments.target.id", "wrong_type"),
+        ] {
+            let error =
+                check_admitted_pin(&tool, &pin, Some(&json!({"target":value}))).unwrap_err();
+            assert_argument_error(&error, field, reason);
+        }
+    }
+
+    // Unlike the matcher, this rejects schema shapes rather than just values.
+    // A new validation keyword must not silently become an ignored annotation.
+    fn assert_supported_schema(schema: &Value) -> BTreeSet<&str> {
+        let object = schema.as_object().unwrap();
+        for union in ["anyOf", "oneOf"] {
+            if let Some(branches) = object.get(union) {
+                assert_eq!(object.len(), 1, "union has sibling rules: {schema}");
+                let branches = branches.as_array().unwrap();
+                assert!(!branches.is_empty(), "empty union: {schema}");
+                let mut types = BTreeSet::new();
+                for branch in branches {
+                    for kind in assert_supported_schema(branch) {
+                        assert!(
+                            types.insert(kind) || union == "anyOf",
+                            "overlapping oneOf types: {schema}"
+                        );
+                    }
+                }
+                return types;
+            }
+        }
+
+        let kind = schema["type"].as_str().unwrap();
+        let rules: &[&str] = match kind {
+            "string" => &["minLength", "maxLength"],
+            "integer" | "number" => &["minimum", "maximum"],
+            "array" => &["items", "minItems", "maxItems", "uniqueItems"],
+            "object" => &["properties", "required", "additionalProperties"],
+            "boolean" | "null" => &[],
+            _ => panic!("unsupported schema type: {schema}"),
+        };
+        for (key, value) in object {
+            assert!(
+                matches!(key.as_str(), "type" | "enum" | "default")
+                    || rules.contains(&key.as_str()),
+                "unsupported schema rule {key}: {schema}"
+            );
+            match key.as_str() {
+                "enum" => assert!(!value.as_array().unwrap().is_empty()),
+                "minLength" | "maxLength" | "minItems" | "maxItems" => assert!(value.is_u64()),
+                "minimum" | "maximum" => assert!(value.is_number()),
+                "uniqueItems" | "additionalProperties" => assert!(value.is_boolean()),
+                "properties" => {
+                    for property in value.as_object().unwrap().values() {
+                        assert_supported_schema(property);
+                    }
+                }
+                "required" => {
+                    for member in value.as_array().unwrap() {
+                        assert!(schema["properties"].get(member.as_str().unwrap()).is_some());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if kind == "array" {
+            assert_supported_schema(&schema["items"]);
+        }
+        if kind == "number" {
+            BTreeSet::from(["number", "integer"])
+        } else {
+            BTreeSet::from([kind])
+        }
+    }
+
+    #[test]
+    fn current_flat_declarations_stay_within_the_supported_schema_grammar() {
+        use cortexkit_role_tool_provider::catalog::structural_schema;
+
+        let browser = browser_names();
+        for (click, drag) in [(false, true), (true, true), (false, false)] {
+            let tools = definitions(&browser, &computer_names(click, drag));
+            assert_eq!(tools.len(), 3);
+            for tool in tools {
+                let schema = structural_schema(&tool.input_schema);
+                assert_eq!(schema["type"], "object", "{} root", tool.name);
+                assert_supported_schema(&schema);
+            }
+        }
     }
 }

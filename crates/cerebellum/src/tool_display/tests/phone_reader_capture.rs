@@ -5,12 +5,12 @@ use crate::event_publish::{
 };
 use crate::journal::call_records::{Begin, ConsentEnding, ScopeIdentity};
 use cortexkit_role_tool_provider::{
-    call::SchemaPin,
+    call::{SchemaPin, ToolMajorPin, VersionedSchemaPin},
     views::{ViewEntry, ViewsReply, ViewsRequest},
 };
 use std::path::{Path, PathBuf};
 
-const PRIMARY_VIEW_LABEL: &str = "catalog-91c70fc8_template-revision-10";
+const PRIMARY_VIEW_LABEL: &str = "catalog-91c70fc8_template-revision-11";
 
 fn served_pin(tool_name: &str) -> String {
     let tool = match tool_name {
@@ -44,7 +44,7 @@ fn capture_path(output: &Path, prefix: &str, suffix: &str) -> PathBuf {
     ))
 }
 
-fn provider_views() -> Vec<(SchemaPin, Vec<u8>)> {
+fn provider_views() -> Vec<(VersionedSchemaPin, Vec<u8>)> {
     tool_provider::view_replies()
         .into_iter()
         .map(|(pin, bytes)| {
@@ -72,7 +72,7 @@ fn provider_views() -> Vec<(SchemaPin, Vec<u8>)> {
                 ),
                 PRIMARY_VIEW_LABEL
             );
-            (SchemaPin::parse(&pin).unwrap(), bytes)
+            (VersionedSchemaPin::parse(&pin).unwrap(), bytes)
         })
         .collect()
 }
@@ -84,7 +84,12 @@ fn phone_reader_capture_labels_match_served_views() {
         .map(|(pin, _)| pin.encode().unwrap())
         .collect();
     for tool in ["browser_use", "computer_use"] {
-        assert!(pins.contains(&served_pin(tool)), "missing view for {tool}");
+        let legacy = served_pin(tool);
+        let digest = SchemaPin::parse(&legacy).unwrap().schema_digest;
+        let versioned = ToolMajorPin::new(tool, digest, 1).encode().unwrap();
+        for pin in [legacy, versioned] {
+            assert!(pins.contains(&pin), "missing view for {pin}");
+        }
     }
 }
 
@@ -98,6 +103,10 @@ fn export_phone_reader_provider_views() {
         .expect("set CK_PHONE_READER_VIEW_OUTPUT to an empty capture directory");
     std::fs::create_dir_all(&output).unwrap();
     for (pin, bytes) in provider_views() {
+        // The existing sample filenames record a legacy pin's semantics revision.
+        let VersionedSchemaPin::Tp1(pin) = pin else {
+            continue;
+        };
         for label in ["primary", "currently-served"] {
             let filename = format!(
                 "tool-views_{label}_{PRIMARY_VIEW_LABEL}_{}_{}_semantics-{}.json",

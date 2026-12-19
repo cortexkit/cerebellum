@@ -65,8 +65,7 @@ fn snapshot_and_ref_reuse_is_scoped_to_route_tab_and_connection() {
 }
 
 use crate::cingulate_client::desk::FileRegistryStore;
-use crate::cingulate_client::live_call::LiveCall;
-use crate::cingulate_client::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
+use crate::cingulate_client::route::CingulateOpener;
 use crate::cingulate_client::wire;
 use crate::cingulate_client::{Reply, ScriptedCingulate};
 use crate::user_browser_bridge::{Message, MessageBody};
@@ -122,6 +121,7 @@ struct DoubleState {
     incomplete_frame_coverage: bool,
     human_before_input: bool,
     human_after_input: bool,
+    human_after_char_plan: bool,
     popup: bool,
     popup_once_on_metadata: bool,
     new_tab_link: bool,
@@ -213,6 +213,7 @@ struct DoubleState {
     hang_method: Option<&'static str>,
     hang_action: Option<&'static str>,
     hang_attach: bool,
+    pause_flattened_reply: Option<website_reader::PauseFlattenedReply>,
     ignore_cancel: bool,
     stop_after_plan: Option<usize>,
     cancel_on_stop: bool,
@@ -261,89 +262,7 @@ fn same_url_push_state(tab: &DoubleTab) -> Value {
 }
 
 use action_replies::{extension_revision, stamp_revision};
-
-/// Cingulate as the site-card tests need it: every card is answered at once
-/// with the choice the current call was given, and the cards it was sent are
-/// kept for the tests to read. A withdrawn card reads as withdrawn.
-struct SiteCingulate {
-    state: Arc<Mutex<DoubleState>>,
-    decision: Mutex<String>,
-    cards: Mutex<Vec<Value>>,
-    answers: Mutex<Vec<Value>>,
-    features: Mutex<crate::cingulate_client::features::CingulateFeatures>,
-}
-
-struct SiteCingulateRoute(Arc<SiteCingulate>);
-
-impl CingulateOpener for Arc<SiteCingulate> {
-    fn open<'a>(
-        &'a self,
-        _live: &'a LiveCall,
-    ) -> BoxFuture<'a, Result<Box<dyn CingulateRoute>, CallError>> {
-        let route = SiteCingulateRoute(Arc::clone(self));
-        Box::pin(async move { Ok(Box::new(route) as Box<dyn CingulateRoute>) })
-    }
-}
-
-impl CingulateRoute for SiteCingulateRoute {
-    fn features(&self) -> Option<crate::cingulate_client::features::CingulateFeatures> {
-        Some(*self.0.features.lock().unwrap())
-    }
-
-    fn call<'a>(
-        &'a mut self,
-        method: &'a str,
-        params: Value,
-    ) -> BoxFuture<'a, Result<Value, CallError>> {
-        Box::pin(async move {
-            let id = params["elicitation_id"].clone();
-            match method {
-                wire::CONSENT_REQUEST => {
-                    let mut cards = self.0.cards.lock().unwrap();
-                    cards.push(params);
-                    let mut state = self.0.state.lock().unwrap();
-                    if state.human_during_card {
-                        state.human_during_card = false;
-                        for tab in state.tabs.values_mut().filter(|tab| tab.owner.is_some()) {
-                            tab.interaction += 1;
-                        }
-                    }
-                    if state.remove_group_on_card {
-                        state.remove_group_on_card = false;
-                        state.tabs.get_mut("handed").unwrap().group = false;
-                    }
-                    Ok(json!({"elicitation_id": format!("el_site_{}", cards.len())}))
-                }
-                wire::CONSENT_AWAIT => {
-                    let delay = self.0.state.lock().unwrap().consent_delay;
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
-                    let choice = self.0.decision.lock().unwrap().clone();
-                    let answer =
-                        json!({"elicitation_id":id,"state":"answered","answered_choice_id":choice});
-                    self.0.answers.lock().unwrap().push(answer.clone());
-                    Ok(answer)
-                }
-                wire::CONSENT_ANSWERS => {
-                    let answers = self.0.answers.lock().unwrap();
-                    Ok(json!({"records":*answers,"cursor":answers.len()}))
-                }
-                wire::CONSENT_ACK => {
-                    let mut answers = self.0.answers.lock().unwrap();
-                    let cursor = params["cursor"].as_u64().unwrap() as usize;
-                    answers.drain(..cursor);
-                    Ok(params)
-                }
-                wire::CONSENT_WITHDRAW => Ok(json!({"elicitation_id":id,"state":"withdrawn"})),
-                wire::CONSENT_REPORT_EXECUTION => Ok(
-                    json!({"elicitation_id":id,"state":"answered","execution":params["execution"]}),
-                ),
-                _ => panic!("a site card made an unexpected Cingulate call: {method}"),
-            }
-        })
-    }
-}
+use site_cingulate::SiteCingulate;
 
 struct Fixture {
     planes: Arc<Planes>,
@@ -383,12 +302,15 @@ impl Fixture {
     }
 
     fn with_cingulate(opener: Option<Arc<dyn CingulateOpener>>) -> Self {
-        Self::with_agent_grants(
-            opener,
-            Some(Arc::new(crate::agent_grants::AgentGrants::in_memory(Some(
-                "test-machine".into(),
-            )))),
-        )
+        let clock = Arc::new(crate::browser_standing_grants::ManualWallClock::at(
+            crate::wall_clock_ms(),
+        ));
+        let grants = crate::agent_grants::AgentGrants::in_memory(Some("test-machine".into()))
+            .with_clock(clock.clone())
+            .with_test_website_clock();
+        let fixture = Self::with_agent_grants(opener, Some(Arc::new(grants)));
+        *fixture.site.clock.lock().unwrap() = Some(clock);
+        fixture
     }
 
     fn with_agent_grants(
@@ -403,6 +325,15 @@ impl Fixture {
         agent_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
         recordable_user_store: bool,
     ) -> Self {
+        Self::with_saved_cards(opener, agent_grants, recordable_user_store, &[])
+    }
+
+    fn with_saved_cards(
+        opener: Option<Arc<dyn CingulateOpener>>,
+        agent_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
+        recordable_user_store: bool,
+        saved_cards: &[RaisedCard],
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let registry = std::env::temp_dir().join(format!(
             "user-browser-cards-{}-{}",
@@ -411,20 +342,15 @@ impl Fixture {
         ));
         std::fs::create_dir_all(&registry).unwrap();
         let state = Arc::new(Mutex::new(DoubleState::default()));
-        let site = Arc::new(SiteCingulate {
-            state: Arc::clone(&state),
-            decision: Mutex::new(String::new()),
-            cards: Mutex::new(Vec::new()),
-            answers: Mutex::new(Vec::new()),
-            features: Mutex::default(),
-        });
+        let site = Arc::new(SiteCingulate::new(Arc::clone(&state)));
         let opener = opener.unwrap_or_else(|| Arc::new(Arc::clone(&site)));
+        let registry_store = Arc::new(FileRegistryStore::new(registry.join("registry.json")));
+        if !saved_cards.is_empty() {
+            crate::cingulate_client::desk::RegistryStore::save(&*registry_store, saved_cards)
+                .unwrap();
+        }
         let mut planes =
-            crate::isolated_test_planes(&Arc::new(cerebellum_core::health::HealthState::new()))
-                .with_cingulate(
-                    opener,
-                    Arc::new(FileRegistryStore::new(registry.join("registry.json"))),
-                );
+            crate::isolated_test_planes(&Arc::new(cerebellum_core::health::HealthState::new()));
         if recordable_user_store {
             let grants = Arc::new(StandingBrowserGrants::open(
                 Arc::new(crate::browser_standing_grants::InMemoryStandingGrantStorage::new()),
@@ -440,6 +366,13 @@ impl Fixture {
                 .with_agent_grants(grants),
             );
         }
+        // The desk takes its clock from planes.management when it registers the bridge.
+        let planes = planes.with_cingulate(opener, registry_store);
+        // The site double accepts answers on this computer, so it reports the
+        // suspend-inclusive clock of the grant store that will apply them.
+        let uptime = planes.management.unified_agent_grants().cloned();
+        site.features.lock().unwrap().answer_uptime = uptime.is_some();
+        *site.uptime.lock().unwrap() = uptime;
         let planes = Arc::new(planes);
         for channel in [1, 2] {
             let frame = tool_frame(channel, 1, json!({"action":"status"}));
@@ -582,7 +515,17 @@ impl Fixture {
                                 epoch,
                                 body,
                             };
-                            if delay.is_zero() {
+                            let pause = state
+                                .pause_flattened_reply
+                                .as_mut()
+                                .and_then(|pause| pause.on_plan(&command));
+                            if let Some((observed, resume)) = pause {
+                                tokio::spawn(async move {
+                                    observed.notify_one();
+                                    resume.notified().await;
+                                    bridge.receive_for_policy_test(reply);
+                                });
+                            } else if delay.is_zero() {
                                 bridge.receive_for_policy_test(reply);
                             } else {
                                 tokio::spawn(async move {
@@ -591,8 +534,14 @@ impl Fixture {
                                 });
                             }
                         }
-                        if input && state.human_after_input {
+                        if input && state.human_after_input
+                            || state.human_after_char_plan
+                                && command["commands"].as_array().is_some_and(|commands| {
+                                    commands.iter().any(type_replacement::is_char)
+                                })
+                        {
                             state.human_after_input = false;
+                            state.human_after_char_plan = false;
                             state
                                 .tabs
                                 .get_mut(command["tab"].as_str().unwrap())
@@ -971,6 +920,7 @@ fn execute(
     // earlier plan are disabled again, as in Chrome.
     let mut dom_enabled = false;
     let mut keyboard_focus = None;
+    let mut typed_char_plan = false;
     for command in commands {
         let method = command["method"].as_str().unwrap();
         if let Some(backend) = command["params"]["focusBackendNodeId"].as_u64() {
@@ -1221,15 +1171,20 @@ fn execute(
                 }
                 json!({"result":{"value":focused}})
             }
-            "Input.insertText" => {
-                state.inputs.push(method.into());
+            "Input.insertText" | "Input.dispatchKeyEvent"
+                if method == "Input.insertText" || type_replacement::is_char(command) =>
+            {
+                if method == "Input.insertText" {
+                    state.inputs.push(method.into());
+                } else if !std::mem::replace(&mut typed_char_plan, true) {
+                    state.inputs.push("Input.dispatchKeyEvent(char)".into());
+                }
                 if state.typed_selected {
                     state.typed_value.clear();
                     state.typed_caret = 0;
                 }
                 let text = command["params"]["text"].as_str().unwrap();
-                let caret = state.typed_caret;
-                state.typed_value.insert_str(caret, text);
+                state.typed_value.insert_str(state.typed_caret, text);
                 state.typed_caret += text.len();
                 state.typed_selected = false;
                 json!({})
@@ -1265,7 +1220,9 @@ fn execute(
             | "Emulation.setFocusEmulationEnabled" => json!({}),
             _ => panic!("unexpected CDP method: {method}"),
         };
-        if (method == "Input.insertText" || command["params"]["type"] == "keyUp")
+        if (method == "Input.insertText"
+            || type_replacement::is_char(command)
+            || command["params"]["type"] == "keyUp")
             && keyboard_focus.take().is_some()
             && state.type_lose_focus_after_input
         {
@@ -3473,39 +3430,6 @@ fn user_result_envelopes_are_closed_and_target_tagged() {
 }
 
 #[tokio::test]
-async fn user_browser_typing_never_sends_text_key_events() {
-    let fixture = Fixture::new();
-    let tab = fixture.claim(1).await;
-    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
-    let (reply, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Message"),"text":"hello","clear_first":true}), "allow_30m").await;
-    assert_eq!(reply["outcome"], "ok", "{reply}");
-    let state = fixture.state.lock().unwrap();
-    let commands: Vec<_> = state
-        .commands
-        .iter()
-        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
-        .collect();
-    assert_eq!(
-        commands
-            .iter()
-            .filter(|command| command["method"] == "Input.insertText"
-                && command["params"]["text"] == "hello")
-            .count(),
-        1,
-        "text must be inserted by the attributed CDP method"
-    );
-    for command in commands {
-        if command["method"] == "Input.dispatchKeyEvent" {
-            assert!(
-                command["params"].get("text").is_none()
-                    && command["params"].get("unmodifiedText").is_none(),
-                "text-bearing key events cannot be attributed to the agent"
-            );
-        }
-    }
-}
-
-#[tokio::test]
 async fn user_target_preserves_unattended_flow_admission() {
     let fixture = Fixture::new();
     let mut facts = fixture.planes.routes.get(1, 1).unwrap();
@@ -3862,7 +3786,7 @@ async fn the_drain_leaves_a_held_site_card_and_withdraws_an_abandoned_one() {
         )
         .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
     {
-        let _held = SiteCardHold::enter(&planes.user_browser_cards, &card.subject);
+        let _held = SiteCardHold::enter(&planes.user_browser_cards, &card.elicitation_id);
         crate::computer_grants::tests::drain_call(&planes, 1, 1).await;
     }
     assert_eq!(
@@ -3911,8 +3835,10 @@ mod frame_privacy;
 mod native_select;
 mod observer_wait;
 mod person_check;
+mod site_cingulate;
 mod type_combobox;
 mod type_replacement;
+mod website_reader;
 
 #[tokio::test]
 async fn same_origin_child_click_routes_to_the_verified_frame_without_a_new_card() {
@@ -4008,7 +3934,7 @@ async fn inherited_origin_child_text_field_is_classified_before_typing() {
         .unwrap()
         .inputs
         .iter()
-        .any(|method| method == "Input.insertText"));
+        .any(|method| method == "Input.dispatchKeyEvent(char)"));
 }
 
 #[tokio::test]
@@ -4121,12 +4047,12 @@ async fn cross_origin_child_typing_requires_its_own_origin_card() {
     assert!(state
         .inputs
         .iter()
-        .any(|method| method == "Input.insertText"));
+        .any(|method| method == "Input.dispatchKeyEvent(char)"));
     for command in state
         .commands
         .iter()
         .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
-        .filter(|command| command["method"] == "Input.insertText")
+        .filter(|command| type_replacement::is_char(command))
     {
         assert_eq!(command["frame_id"], "foreign");
         assert_eq!(command["session_id"], "child-target");
@@ -4832,7 +4758,7 @@ async fn child_click_and_type_pass_through_the_mutating_dispatch_gate() {
         let expected = if action == "click" {
             "Input.dispatchMouseEvent"
         } else {
-            "Input.insertText"
+            "Input.dispatchKeyEvent(char)"
         };
         assert!(state.inputs.iter().any(|method| method == expected));
     }
@@ -5243,16 +5169,13 @@ async fn the_settlement_note_prints_on_a_tabs_first_read_after_each_claim() {
         second_text.contains("Go"),
         "the page itself still prints: {second_text}"
     );
-    // Only the settlement text lines go: both structured replies say the settlement
-    // was not observed, and apart from the snapshot's identity they match.
+    // Only the settlement text lines go: neither structured reply repeats the
+    // fixed note, and apart from the snapshot's identity they match.
     for reply in [&first, &second] {
         let structured = &reply["structuredContent"];
         assert_eq!(structured["outcome"], "ok", "{reply}");
-        assert_eq!(structured["settled"], false, "{reply}");
-        assert_eq!(
-            structured["settlement_reason"],
-            "Page settlement is not observed on the person's browser."
-        );
+        assert!(structured.get("settled").is_none(), "{reply}");
+        assert!(structured.get("settlement_reason").is_none(), "{reply}");
         assert!(crate::browser::validate_user_browser_result("snapshot", structured).is_ok());
     }
     assert_eq!(
@@ -5337,8 +5260,8 @@ async fn concurrent_reads_omit_the_note_only_on_a_tabs_second_read() {
     assert_eq!(other["structuredContent"]["outcome"], "ok", "{other}");
     assert!(!content_text(&again).contains(SETTLEMENT_NOTE), "{again}");
     assert!(content_text(&other).contains(SETTLEMENT_NOTE), "{other}");
-    assert_eq!(again["structuredContent"]["settled"], false);
-    assert_eq!(other["structuredContent"]["settled"], false);
+    assert!(again["structuredContent"].get("settled").is_none());
+    assert!(other["structuredContent"].get("settled").is_none());
 }
 
 /// The person's-browser screenshot leaves with a handle whose bytes are exactly

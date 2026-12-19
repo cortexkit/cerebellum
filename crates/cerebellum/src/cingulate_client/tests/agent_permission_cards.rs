@@ -19,7 +19,7 @@ fn holder(head: bool) -> GrantHolder {
     }
 }
 
-fn exported() -> Vec<(String, CardRequest)> {
+fn exported() -> Vec<(String, FixtureCard)> {
     let mut result = Vec::new();
     for head in [true, false] {
         let prefix = if head { "head" } else { "worker" };
@@ -94,6 +94,7 @@ fn exported() -> Vec<(String, CardRequest)> {
                         secret_use_approval: false,
                         card_picks: false,
                         card_presence: false,
+                        answer_uptime: false,
                     },
                 );
                 result.push((
@@ -345,11 +346,14 @@ fn danger_vectors_exercise_the_production_mapper_and_local_verdict() {
             serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).unwrap())
                 .unwrap();
         let params = &vector["request"];
-        let mapped = consent_request(
+        // The vendored vectors carry `app_30m` and `app_always`, which no
+        // cerebellum producer emits and the app-control builder refuses. Map
+        // them without the family checks so this test still exercises the
+        // shared mapper's option-group, default and expiry rules.
+        let mapped = FixtureCard::from_wire_vector(
             CardKind::AppControl,
             &json!({"params":params}),
             Duration::from_secs(60),
-            None,
             None,
             None,
         );
@@ -369,26 +373,12 @@ fn mapper_refuses_a_grant_default_or_expiry_allow() {
     let (_, _, body, deadline) = todays_cards().remove(0);
     let mut grant_default = body.clone();
     grant_default["params"]["default"] = json!("allow_30m");
-    assert!(consent_request(
-        CardKind::WebsiteAccessInCall,
-        &grant_default,
-        deadline,
-        None,
-        None,
-        None
-    )
-    .is_err());
+    assert!(
+        GrantCardRequest::website_access_in_call(&grant_default, deadline, None, None).is_err()
+    );
     let mut expiry_allow = body;
     expiry_allow["params"]["on_expiry"] = json!("allow");
-    assert!(consent_request(
-        CardKind::WebsiteAccessInCall,
-        &expiry_allow,
-        deadline,
-        None,
-        None,
-        None
-    )
-    .is_err());
+    assert!(GrantCardRequest::website_access_in_call(&expiry_allow, deadline, None, None).is_err());
 }
 
 #[test]
@@ -522,9 +512,13 @@ fn user_browser_each_site_cards_never_offer_all_sites_or_danger() {
 async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_filing() {
     // Both site lifetimes stay origin-scoped on a non-default port, so the
     // second answer replaces the same subject rather than adding a domain.
-    let store = Arc::new(crate::agent_grants::AgentGrants::in_memory(Some(
-        "machine-test".into(),
-    )));
+    let clock = Arc::new(crate::browser_standing_grants::ManualWallClock::at(100));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    let store = Arc::new(
+        crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+            .with_clock(clock.clone())
+            .with_lease_clock(uptime.clone()),
+    );
     let plane = crate::management::ManagementPlane::new(Arc::new(
         crate::management::PlatformResolver::new(),
     ))
@@ -542,7 +536,7 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
             "https://example.com:8443"
         };
         let choices: Vec<&str> = std::iter::once(temporary).chain(permanent).collect();
-        let mut id = None;
+        let mut grant_id = None;
         let before = store.live_rows(None, store.now_ms()).unwrap().len();
         for (round, choice) in choices.iter().enumerate() {
             let (_, mut question) = plane
@@ -565,15 +559,65 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                     .iter()
                     .any(|option| option["id"].as_str().unwrap().contains("always")));
             }
-            plane.record_prepared_consent(question, &question.ask_id);
+            let hold = Arc::new(TestHold(AtomicBool::new(true)));
+            let live = LiveCall::new(
+                Some(&stamp("worker-golden", Some(identity.agent_id()))),
+                hold,
+            )
+            .unwrap();
+            let service = ScriptedCingulate::new();
+            service.then(
+                "consent.request",
+                Reply::Result(json!({"elicitation_id":question.ask_id})),
+            );
+            let desk = ConsentDesk::new(Arc::new(service));
+            let mut session = desk.session(&live).await.unwrap();
+            let subject = question.subject();
+            let card = request_for(
+                CardKind::WebsiteAccessInAdvance,
+                &question.body,
+                question.deadline,
+            )
+            .grant();
+            let observed = plane
+                .begin_agent_website(
+                    &desk,
+                    live.session(),
+                    question,
+                    &subject,
+                    &session.delivered_grant_ids(&card),
+                )
+                .unwrap()
+                .unwrap();
+            let id = session
+                .raise_grant(card, &subject, &store, false)
+                .await
+                .unwrap();
+            plane
+                .register_agent_website(question, desk.raised(&id).unwrap(), observed)
+                .unwrap();
+            clock.advance_ms(1);
+            uptime.advance_ms(1);
+            let record = Record::parse(json!({"elicitation_id":id,"state":"answered",
+                "answered_choice_id":choice,"answered_at_ms":store.now_ms(),
+                "answered_uptime_ms":uptime.now_ms()}))
+            .unwrap()
+            .received_at(
+                store.arrival_uptime_ns(),
+                super::super::features::test_answer_uptime(),
+            );
             let result = plane
-                .settle_browser_grant_outcome(
-                    &question.ask_id,
+                .settle_browser_grant_sync(
+                    &id,
                     Some(&Ending::Granted {
                         choice_id: (*choice).into(),
                     }),
+                    Some(crate::management::WebsiteAnswer {
+                        desk: &desk,
+                        record: &record,
+                    }),
                 )
-                .await;
+                .unwrap();
             assert!(
                 matches!(
                     result,
@@ -591,10 +635,10 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                             == temporary.contains("all_sites")
                 })
                 .unwrap();
-            if let Some(id) = &id {
+            if let Some(id) = &grant_id {
                 assert_eq!(&row.id, id);
             } else {
-                id = Some(row.id.clone());
+                grant_id = Some(row.id.clone());
             }
             assert_eq!(row.expires_at_ms.is_none(), round == 1);
             if round == 0 {
@@ -639,4 +683,36 @@ async fn stripped_profile_danger_answers_never_mint_a_row() {
         crate::management::BrowserGrantSettlement::UnrecognizedAnswer
     );
     assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
+}
+
+/// A reply read during a call carries the elapsed reading taken when it
+/// arrived, and keeps it however long the record waits to be applied. A desk
+/// without the grant store's clock records none, and never makes one up.
+#[tokio::test]
+async fn an_in_call_reply_keeps_the_elapsed_reading_of_its_arrival() {
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    for clocked in [true, false] {
+        let service = ScriptedCingulate::new();
+        service.then(
+            "consent.get",
+            Reply::Result(json!({"elicitation_id":"el_read","state":"pending"})),
+        );
+        let mut desk = ConsentDesk::new(Arc::new(service));
+        if clocked {
+            desk = desk.with_receipt_clock(Some(uptime.clone()));
+        }
+        let live = LiveCall::new(
+            Some(&stamp("worker-golden", Some("agent-golden"))),
+            Arc::new(TestHold(AtomicBool::new(true))),
+        )
+        .unwrap();
+        let mut session = desk.session(&live).await.unwrap();
+        uptime.set_ms(7);
+        let record = session.get("el_read").await.unwrap();
+        uptime.advance_ms(5);
+        let kept = record.clone();
+        let expected = clocked.then_some(7_000_000);
+        assert_eq!(record.received_uptime_ns, expected, "clocked={clocked}");
+        assert_eq!(kept.received_uptime_ns, expected, "clocked={clocked}");
+    }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser_choice::launch::{browser_launch_prerequisite, no_launch_service_refusal};
 
 #[cfg(test)]
 mod browser_lifecycle_tests;
@@ -546,7 +547,13 @@ pub(super) async fn handle_keyed_tool_request_inner(
             return Ok(());
         }
         if let Some(refusal) = action_route_refusal(action, &facts) {
-            return refusal.send(writer, (ver, channel, epoch, corr)).await;
+            return refusal
+                .send(
+                    writer,
+                    (ver, channel, epoch, corr),
+                    planes.management.agent_grants(),
+                )
+                .await;
         }
     } else if !matches!(
         &begun,
@@ -593,7 +600,15 @@ pub(super) async fn handle_keyed_tool_request_inner(
                 let result =
                     match crate::ability_use::check_replay(planes, agent, &body, stamp).await {
                         Ok(Some(refusal)) => refusal,
-                        Ok(None) => body.get("structuredContent").cloned().unwrap_or(body),
+                        Ok(None) => {
+                            let mut result = body.get("structuredContent").cloned().unwrap_or(body);
+                            crate::permission_cards::finalize_fenced_reply(
+                                &mut result,
+                                planes.management.agent_grants(),
+                                crate::permission_cards::GrantReply::OtherConsent,
+                            );
+                            result
+                        }
                         Err(error) => {
                             return crate::tool_provider::send_error(
                                 error,
@@ -620,27 +635,36 @@ pub(super) async fn handle_keyed_tool_request_inner(
             .await;
         }
         Begin::Replay(reply) => {
+            use crate::permission_cards::{finalize_fenced_reply, GrantRecovery, GrantReply};
+
             // A reconnect can change its declared result reader without changing
             // the recorded action. Adapt only the encoding, never execute again.
-            let wants_content = || {
-                tool_result::RESULT_BIND
-                    .try_with(|binding| {
-                        binding.as_ref().is_some_and(|(_, bind)| {
-                            cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
-                                bind.consumer_capabilities(),
-                            )
-                        })
+            let wants_content = tool_result::RESULT_BIND
+                .try_with(|binding| {
+                    binding.as_ref().is_some_and(|(_, bind)| {
+                        cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
+                            bind.consumer_capabilities(),
+                        )
                     })
-                    .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            let kind = match reply.action.as_ref() {
+                Some(call_records::ReplayAction::Management(method)) => {
+                    management_dispatch::grant_reply_kind(method)
+                }
+                _ => GrantReply::Detect,
             };
             #[cfg(any(test, feature = "desk-probe"))]
             let original_len = reply.picture_text_original_len();
             #[cfg(any(test, feature = "desk-probe"))]
-            if let Some(len) = original_len.filter(|_| !wants_content()) {
-                let Some(legacy) = legacy_picture_text_projection(&reply, len) else {
+            if let Some(len) = original_len.filter(|_| !wants_content) {
+                let Some(mut legacy) = legacy_picture_text_projection(&reply, len) else {
                     return send_result_not_retained(writer, (ver, channel, epoch, corr), None)
                         .await;
                 };
+                // The projection is regenerated anyway, so grant fields are
+                // finalized on it exactly as on any other replayed reply.
+                finalize_fenced_reply(&mut legacy, planes.management.agent_grants(), kind);
                 return private_content::send_reply(
                     planes,
                     &facts,
@@ -656,53 +680,48 @@ pub(super) async fn handle_keyed_tool_request_inner(
             let adapt = flat_tool;
             #[cfg(any(test, feature = "desk-probe"))]
             let adapt = adapt && original_len.is_none();
-            if adapt {
-                if let Some(result) = reply.result() {
-                    if result.get("held").is_some() {
-                        let legacy = result.get("structuredContent").cloned().unwrap_or(result);
-                        return call_context::CALL_KEY
-                            .scope(
-                                call_key.clone(),
-                                private_content::send_reply(
-                                    planes,
-                                    &facts,
-                                    private_content::replay_plane(&legacy),
-                                    writer,
-                                    (ver, channel, epoch, corr),
-                                    legacy,
-                                ),
-                            )
-                            .await;
-                    }
-                    let is_content = result.get("content").is_some()
-                        && result.get("structuredContent").is_some();
-                    if is_content != wants_content() {
-                        let legacy = result.get("structuredContent").cloned().unwrap_or(result);
-                        return private_content::send_reply(
-                            planes,
-                            &facts,
-                            private_content::replay_plane(&legacy),
-                            writer,
-                            (ver, channel, epoch, corr),
-                            legacy,
-                        )
-                        .await;
-                    }
-                }
-            }
-            let response = reply.readdressed(ver, channel, epoch, corr);
-            if response.header.ty == FrameType::Response {
-                if let Ok(delivered) = serde_json::from_slice::<Value>(&response.body) {
-                    private_content::mark_delivered(
+            if let Some(mut result) = reply.result() {
+                let was_held = adapt && result.get("held").is_some();
+                let is_content =
+                    result.get("content").is_some() && result.get("structuredContent").is_some();
+                let structured = if is_content {
+                    &mut result["structuredContent"]
+                } else {
+                    &mut result
+                };
+                let updated =
+                    finalize_fenced_reply(structured, planes.management.agent_grants(), kind)
+                        == GrantRecovery::Updated;
+
+                // If the grant store needs recovery or the caller changes
+                // readers, regenerate the rendered text from the reply being
+                // served. Leave the recorded reply unchanged. Grant recovery
+                // takes precedence over keeping a supplemented reply's frame:
+                // a stale grant field must never be served again.
+                if updated || was_held || (adapt && is_content != wants_content) {
+                    let legacy = std::mem::take(structured);
+                    let send_reply = private_content::send_reply(
                         planes,
                         &facts,
-                        private_content::replay_plane(&delivered),
-                        &delivered,
-                    )
-                    .await;
+                        private_content::replay_plane(&legacy),
+                        writer,
+                        (ver, channel, epoch, corr),
+                        legacy,
+                    );
+                    if was_held {
+                        return call_context::CALL_KEY.scope(call_key, send_reply).await;
+                    }
+                    return send_reply.await;
                 }
+                private_content::mark_delivered(
+                    planes,
+                    &facts,
+                    private_content::replay_plane(&result),
+                    &result,
+                )
+                .await;
             }
-            return send(writer, response).await;
+            return send(writer, reply.readdressed(ver, channel, epoch, corr)).await;
         }
         Begin::InFlight => {
             return send_route_error(
@@ -1025,6 +1044,7 @@ pub(super) fn refused_before_dispatch(reply: &Frame) -> bool {
                     body["detail"]["reason"].as_str(),
                     Some(
                         "flow_carrier_not_admitted"
+                            | "run_parent_not_linked"
                             | "unattended_flow"
                             | "takeover_not_for_flows"
                             | "agent_run"
@@ -1540,7 +1560,11 @@ async fn refuse_tool_admission(
             return Ok(false);
         }
         ActionRouteRefusal::Capability
-            .send(writer, (ver, channel, epoch, corr))
+            .send(
+                writer,
+                (ver, channel, epoch, corr),
+                planes.management.agent_grants(),
+            )
             .await?;
     }
     Ok(true)
@@ -1581,7 +1605,7 @@ fn replay_action(
 }
 
 enum ActionRouteRefusal {
-    Reply(Value),
+    Reply(Value, crate::permission_cards::GrantReply),
     Capability,
     Provider(ErrorBody),
 }
@@ -1591,9 +1615,11 @@ impl ActionRouteRefusal {
         self,
         writer: &mpsc::Sender<Frame>,
         (ver, channel, epoch, corr): (u8, u16, u32, u64),
+        store: &agent_grants::AgentGrants,
     ) -> Result<(), ModuleError> {
         match self {
-            Self::Reply(reply) => {
+            Self::Reply(mut reply, kind) => {
+                crate::permission_cards::finalize_fenced_reply(&mut reply, store, kind);
                 send_tool_response(writer, ver, channel, epoch, corr, reply).await
             }
             Self::Provider(error) => {
@@ -1619,19 +1645,22 @@ fn action_route_refusal(
     action: &journal::call_records::ReplayAction,
     facts: &AcceptedBindFacts,
 ) -> Option<ActionRouteRefusal> {
+    use crate::permission_cards::GrantReply;
     use journal::call_records::ReplayAction;
     match action {
         ReplayAction::NoDispatch => None,
         ReplayAction::Plane(name) => plane_action_route_refusal(facts, name)
             .or_else(|| browser_control_route_refusal(facts, name))
-            .map(ActionRouteRefusal::Reply),
+            .map(|reply| ActionRouteRefusal::Reply(reply, GrantReply::Detect)),
         ReplayAction::UserBrowser { action, capability } => {
             user_browser_call_mode_refusal(facts, &json!(action))
                 .map(ActionRouteRefusal::Provider)
                 .or_else(|| user_browser_route_refusal(facts, capability.as_deref()))
         }
         ReplayAction::Management(method) => {
-            management_dispatch::action_route_refusal(facts, method).map(ActionRouteRefusal::Reply)
+            management_dispatch::action_route_refusal(facts, method).map(|reply| {
+                ActionRouteRefusal::Reply(reply, management_dispatch::grant_reply_kind(method))
+            })
         }
     }
 }
@@ -1698,8 +1727,9 @@ fn user_browser_route_refusal(
     facts: &AcceptedBindFacts,
     capability: Option<&str>,
 ) -> Option<ActionRouteRefusal> {
+    use crate::permission_cards::GrantReply;
     if let Some(refusal) = unattended_flow_refusal(facts) {
-        return Some(ActionRouteRefusal::Reply(refusal));
+        return Some(ActionRouteRefusal::Reply(refusal, GrantReply::Detect));
     }
     let capability = capability?;
     // The selector cannot widen route admission. open_tab and claim_tab
@@ -1709,7 +1739,7 @@ fn user_browser_route_refusal(
     }
     browser_control_route_refusal(facts, capability).map(|mut refusal| {
         refusal["browser"] = json!("user");
-        ActionRouteRefusal::Reply(refusal)
+        ActionRouteRefusal::Reply(refusal, GrantReply::Detect)
     })
 }
 
@@ -1981,7 +2011,13 @@ pub(super) async fn handle_tool_request_inner(
     }) = translated.as_ref()
     {
         if let Some(refusal) = user_browser_route_refusal(&accepted_facts, capability.as_deref()) {
-            return refusal.send(writer, (ver, channel, epoch, corr)).await;
+            return refusal
+                .send(
+                    writer,
+                    (ver, channel, epoch, corr),
+                    planes.management.agent_grants(),
+                )
+                .await;
         }
         call.commit_point_follows();
         // Claims, snapshots, refs and the extension's own route bookkeeping
@@ -2117,12 +2153,40 @@ pub(super) async fn serve_browser_with_consent(
     arguments: &Value,
     park_limit: Duration,
 ) -> Result<Value, cerebellum_computer::platform::vocabulary::CapabilityResultValidationError> {
+    let mut reply = serve_browser_with_consent_inner(
+        planes,
+        facts,
+        conversation_key,
+        request,
+        capability,
+        arguments,
+        park_limit,
+    )
+    .await?;
+    if let Some(store) = planes.management.unified_agent_grants() {
+        browser::apply_pending_grant_recovery_remedy(&mut reply, store);
+    }
+    Ok(reply)
+}
+
+async fn serve_browser_with_consent_inner(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    conversation_key: &str,
+    request: (u16, u32, u64),
+    capability: browser::BrowserCapability,
+    arguments: &Value,
+    park_limit: Duration,
+) -> Result<Value, cerebellum_computer::platform::vocabulary::CapabilityResultValidationError> {
     let attempt = || {
         authorization::with_flow(
             facts.flow_id.is_some(),
             authorization::with_standing_caller(
                 standing_caller(facts),
-                Box::pin(planes.browser.serve(&facts.identity, capability, arguments)),
+                browser::with_grant_reply_store(
+                    planes.management.unified_agent_grants().cloned(),
+                    Box::pin(planes.browser.serve(&facts.identity, capability, arguments)),
+                ),
             ),
         )
     };
@@ -2236,7 +2300,10 @@ pub(super) async fn serve_browser_with_consent(
         permission_scope::minting_holder(facts),
         approvals.browser_all_sites,
     ) {
-        error.apply_to_reply(&mut reply);
+        error.apply_to_reply(
+            &mut reply,
+            planes.management.unified_agent_grants().map(Arc::as_ref),
+        );
         return planes.browser.finish_reply(capability.name(), reply);
     }
     use cingulate_client::desk::{Ending, InCall, LetGo};
@@ -2278,7 +2345,7 @@ pub(super) async fn serve_browser_with_consent(
         &planes.consent,
         &live,
         &mut session,
-        cingulate_client::card::CardKind::WebsiteAccessInCall,
+        browser_consent::WebsiteTiming::InCall,
         &question,
         detached,
         approvals.device_check,
@@ -2297,7 +2364,7 @@ pub(super) async fn serve_browser_with_consent(
             return planes.browser.finish_reply(capability.name(), reply);
         }
     };
-    pending["ask_id"] = json!(id);
+    question.note_pending(&id, &mut pending);
     if detached {
         pending["context"] = reply["context"].clone();
         return planes.browser.finish_reply(capability.name(), pending);
@@ -2374,7 +2441,8 @@ pub(super) async fn serve_browser_with_consent(
                         settled,
                         management::BrowserGrantSettlement::NotRecorded { .. }
                             | management::BrowserGrantSettlement::UnknownAsk
-                    ) {
+                    ) || matches!(ending, Ending::Granted { .. })
+                    {
                         "unavailable"
                     } else {
                         in_call_grant_decision(ending)
@@ -2386,9 +2454,12 @@ pub(super) async fn serve_browser_with_consent(
                 InCall::Pending { .. } => unreachable!(),
             };
             reply["detail"]["decision"] = json!(decision);
-            if let Some(remedy) = in_call_grant_remedy(decision) {
-                reply["remedy"] = json!(remedy);
-            }
+            apply_in_call_grant_remedy(
+                &mut reply,
+                decision,
+                &settled,
+                planes.management.agent_grants(),
+            );
             planes.browser.finish_reply(capability.name(), reply)
         }
     }
@@ -2420,6 +2491,23 @@ pub(super) fn standing_offer_agent(facts: &AcceptedBindFacts) -> Option<&str> {
 /// ignored would send the caller to wait for an answer that cannot come.
 pub(super) fn in_call_grant_decision(ending: &cingulate_client::desk::Ending) -> &'static str {
     browser_consent::word(ending, management::BROWSER_GRANT_DECLINE)
+}
+
+/// Apply the reply advice for a finished in-call grant question. A fenced
+/// store takes priority over every ending; otherwise the decision selects its
+/// corresponding advice.
+pub(crate) fn apply_in_call_grant_remedy(
+    reply: &mut Value,
+    decision: &str,
+    _settled: &management::BrowserGrantSettlement,
+    store: &crate::agent_grants::AgentGrants,
+) {
+    if browser::apply_pending_grant_recovery_remedy(reply, store) {
+        return;
+    }
+    if let Some(remedy) = in_call_grant_remedy(decision) {
+        reply["remedy"] = json!(remedy);
+    }
 }
 
 /// What the caller should do after each [`in_call_grant_decision`]. It replaces
@@ -2507,8 +2595,11 @@ pub(super) async fn handle_browser_control(
                 return json!({"outcome": "no_profile", "profile_disposition": "none"});
             }
             let Some(config) = planes.browser_config.as_ref() else {
-                return browser_launch_prerequisite(planes.runtime_browser.as_ref())
-                    .unwrap_or_else(|| json!({"outcome":"internal_failure"}));
+                return browser_launch_prerequisite(
+                    &planes.browser_choice,
+                    planes.runtime_browser.as_ref(),
+                )
+                .unwrap_or_else(|| json!({"outcome":"internal_failure"}));
             };
             let browser_session_id = match planes.sessions.acquire_launch_slot_for_profile(
                 &accepted.identity.conversation_key,
@@ -2524,75 +2615,74 @@ pub(super) async fn handle_browser_control(
                 browser_session::LaunchSlot::Acquired { browser_session_id } => browser_session_id,
                 browser_session::LaunchSlot::Refused(refusal) => return refusal,
             };
-            let launch = if let Some(refusal) =
-                browser_launch_prerequisite(planes.runtime_browser.as_ref())
+            let _slot = planes
+                .sessions
+                .guard_launch_attempt(&accepted.identity.conversation_key, &browser_session_id);
+            if let Some(refusal) =
+                browser_launch_prerequisite(&planes.browser_choice, planes.runtime_browser.as_ref())
             {
-                Err(refusal)
-            } else if let Some(service) = planes.launch_service.clone() {
-                let accepted = accepted.clone();
-                let id = browser_session_id.clone();
-                let invocation = crate::grant_enforcement::current_invocation();
-                match tokio::task::spawn_blocking(move || {
-                    // The launcher can start after waiting in the blocking
-                    // pool. Check the invocation at the point it can launch.
-                    if invocation.is_some_and(|guard| guard.check().is_err()) {
-                        return Err(json!({"outcome":"launch_cancelled"}));
-                    }
-                    let holder = accepted
-                        .flow_id
-                        .as_ref()
-                        .map_or_else(cortexkit_resource_busy::Holder::head, |flow_id| {
-                            cortexkit_resource_busy::Holder::flow(flow_id.clone())
-                        });
-                    profile_custody::with_lease_holder(holder, || service.launch(&accepted, &id))
-                })
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(json!({"outcome": "internal_failure"})),
-                }
-            } else if config.executable_path.is_none() {
-                Err(json!({"outcome": "executable_missing"}))
-            } else if let Some(path) = config
-                .executable_path
-                .as_ref()
-                .filter(|path| !path.is_file())
-            {
-                Err(json!({"outcome": "executable_missing", "expected_path": path}))
-            } else {
-                // No launcher exists, and the configuration is correct -- the
-                // executable is present and is a file. Every other arm of this
-                // chain names something the operator got wrong; this one is
-                // reached BECAUSE they got it right, so blaming profile storage
-                // sent them to check a disk that was never involved. The build
-                // simply has no launcher wired for this platform.
-                Err(json!({
-                    "outcome": "browser_launch_unsupported",
-                    "reason": "this build has no browser launcher for this platform",
-                    "platform": std::env::consts::OS,
-                }))
-            };
-            match launch {
-                Ok(browser) => {
-                    publish_browser_launch(
-                        planes,
-                        &accepted.identity,
-                        config,
-                        &browser_session_id,
-                        browser,
-                    )
-                    .await
-                }
-                Err(outcome) => {
-                    planes
-                        .sessions
-                        .abandon_launch_slot(&accepted.identity.conversation_key);
-                    outcome
-                }
+                return refusal;
             }
+            let Some(service) = planes.launch_service.clone() else {
+                return no_launch_service_refusal(&planes.browser_choice, config);
+            };
+            start_browser_launch(planes, accepted, config, &browser_session_id, service)
+                .await
+                .unwrap_or_else(|_| json!({"outcome":"internal_failure"}))
         }
         _ => json!({"outcome": "internal_failure"}),
     }
+}
+
+fn start_browser_launch(
+    planes: &Planes,
+    accepted: &AcceptedBindFacts,
+    config: &BrowserConfig,
+    session_id: &str,
+    service: Arc<dyn browser_session::BrowserSessionLauncher>,
+) -> tokio::task::JoinHandle<Value> {
+    let invocation = crate::grant_enforcement::current_invocation();
+    let identity = accepted.identity.clone();
+    let accepted = accepted.clone();
+    let config = config.clone();
+    let worker_config = config.clone();
+    let id = session_id.to_owned();
+    let session_id = id.clone();
+    let planes = planes.clone();
+    let launch = tokio::task::spawn_blocking(move || {
+        let holder = accepted
+            .flow_id
+            .as_ref()
+            .map_or_else(cortexkit_resource_busy::Holder::head, |flow_id| {
+                cortexkit_resource_busy::Holder::flow(flow_id.clone())
+            });
+        profile_custody::with_lease_holder(holder, || {
+            service.launch_cancellable(&accepted, &id, &|| {
+                invocation
+                    .as_ref()
+                    .is_some_and(|guard| guard.check().is_err())
+            })
+        })
+        .map(|browser| browser_session::PendingBrowser::new(browser, &worker_config))
+    });
+    // Dropping the caller releases its provisional slot, not responsibility
+    // for the process the blocking launcher may still return.
+    tokio::spawn(async move {
+        match launch
+            .await
+            .unwrap_or_else(|_| Err(json!({"outcome":"internal_failure"})))
+        {
+            Ok(browser) => {
+                publish_browser_launch(&planes, &identity, &config, &session_id, browser).await
+            }
+            Err(outcome) => {
+                planes
+                    .sessions
+                    .abandon_launch_attempt(&identity.conversation_key, &session_id);
+                outcome
+            }
+        }
+    })
 }
 
 async fn publish_browser_launch(
@@ -2600,44 +2690,22 @@ async fn publish_browser_launch(
     identity: &cerebellum_core::identity::RouteIdentity,
     config: &BrowserConfig,
     session_id: &str,
-    browser: browser_session::LaunchedBrowser,
+    mut browser: browser_session::PendingBrowser,
 ) -> Value {
-    let browser_session::LaunchedBrowser {
-        process,
-        cleanup,
-        executable_identity_checkpoints,
-    } = browser;
+    let executable_identity_checkpoints = browser.executable_identity_checkpoints;
     let key = &identity.conversation_key;
     let clock = planes.lease_clock.as_ref();
     let established = planes
         .browser
         .publish_session_context(identity.clone(), session_id, || {
-            planes.sessions.try_establish_ready(
-                key,
-                identity.profile_disposition,
-                config,
-                clock,
-                process,
-                cleanup,
-            )
+            browser.establish(&planes.sessions, identity, session_id, config, clock)
         })
         .await;
     let (id, lease, cancelled) = match established {
         Ok(ready) => ready,
-        Err(browser) => {
-            #[cfg(all(windows, windows_agent_browser_reviewed))]
-            let refusal = tokio::task::spawn_blocking(move || {
-                crate::browser_launch_service::reap_unpublished(browser)
-            })
-            .await
-            .unwrap_or_else(|_| json!({"outcome":"internal_failure"}));
-            #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
-            let refusal = {
-                drop(browser);
-                json!({"outcome": "internal_failure"})
-            };
-            planes.sessions.abandon_launch_slot(key);
-            planes.browser.end_session_context(key, session_id).await;
+        Err(()) => {
+            let refusal = browser.reap().await;
+            planes.sessions.abandon_launch_attempt(key, session_id);
             return refusal;
         }
     };
@@ -2661,29 +2729,6 @@ async fn publish_browser_launch(
     })
 }
 
-/// Report the configured executable's state only on the path that starts a
-/// browser process. Attached sessions and the Chrome extension do not use it.
-fn browser_launch_prerequisite(surface: Option<&BrowserSurface>) -> Option<Value> {
-    match surface? {
-        BrowserSurface::NotConfigured => Some(json!({
-            "outcome":"executable_missing",
-            "reason":"Configure browser.executable_path and browser.expected_identity in Cerebellum's settings, then restart the module.",
-        })),
-        BrowserSurface::Refused(error) => Some(json!({
-            "outcome":"identity_unverifiable", "reason_code":error.reason.reason_code(),
-            "reason":"Correct the browser executable and its expected identity in Cerebellum's settings, then restart the module.",
-        })),
-        BrowserSurface::Available(config) => match config.executable_path.as_deref() {
-            Some(path) if path.is_file() => None,
-            Some(path) => Some(json!({
-                "outcome":"executable_missing", "expected_path":path,
-                "reason":"Make the configured browser executable available or correct browser.executable_path in Cerebellum's settings.",
-            })),
-            None => browser_launch_prerequisite(Some(&BrowserSurface::NotConfigured)),
-        },
-    }
-}
-
 pub(super) fn flow_consent_refusal(reason: &str) -> Value {
     json!({"outcome": "consent_unavailable", "detail": {"reason": reason},
         "remedy": "an unattended flow cannot ask a person; configure its owner's standing grants"})
@@ -2695,18 +2740,33 @@ pub(super) fn agent_run_consent_refusal() -> Value {
 }
 
 /// A scope stamp carrying `flow_id` marks a flow (see `AcceptedBindFacts::flow_id`).
-/// Only a route that passes `flow_carrier_admitted` may act for it; every other
-/// route carrying such a stamp is refused before capability dispatch.
+/// The carrier must have been admitted at bind, and no call, tool or
+/// management, may start on a stamp with a pending, ended or inconsistent
+/// parent link.
 pub(super) fn session_flow_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
-    facts
-        .scope
-        .as_ref()
-        .filter(|stamp| stamp.attributes.flow_id.is_some() && facts.flow_id.is_none())
-        .map(|_| {
-            json!({
-                "outcome": "consent_unavailable",
-                "detail": {"reason": "flow_carrier_not_admitted"},
-                "remedy": "open the flow route through authorized reserved:basal",
-            })
-        })
+    let stamp = facts.scope.as_ref()?;
+    if stamp.attributes.flow_id.is_some() && facts.flow_id.is_none() {
+        return Some(json!({
+            "outcome": "consent_unavailable",
+            "detail": {"reason": "flow_carrier_not_admitted"},
+            "remedy": "open the flow route through authorized reserved:basal",
+        }));
+    }
+    flow_parent_refusal(facts)
+}
+
+/// The refusal for a route whose flow stamp has a pending, ended or
+/// inconsistent parent link, whoever holds the route. Bind refuses such a
+/// stamp on every surface; this is the same check again at dispatch.
+pub(super) fn flow_parent_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
+    let stamp = facts.scope.as_ref()?;
+    if !cerebellum_core::identity::flow_parent_not_admitted(stamp) {
+        return None;
+    }
+    let refusal = crate::codemode::ParentRefusal::NotLinked;
+    Some(json!({
+        "outcome": "consent_unavailable",
+        "detail": {"reason": refusal.code()},
+        "remedy": refusal.message(),
+    }))
 }

@@ -3,11 +3,12 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 
 use super::{row, GrantRow, Rows, StoreError};
 
-const FORMAT: u64 = 1;
+pub(crate) const ABILITY_GRANTS_FORMAT: DurableFormat = DurableFormat::new("ability-grants", 1);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,10 +61,14 @@ impl Filesystem {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Rows::new()),
             Err(error) => return Err(StoreError::Read(error)),
         };
-        let mut decoder = serde_json::Deserializer::from_slice(&bytes);
+        Self::decode(&bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Rows, StoreError> {
+        let mut decoder = serde_json::Deserializer::from_slice(bytes);
         let document: Document = row::object(&mut decoder).map_err(StoreError::Malformed)?;
         decoder.end().map_err(StoreError::Malformed)?;
-        if document.format != FORMAT {
+        if document.format != ABILITY_GRANTS_FORMAT.version {
             return Err(StoreError::UnsupportedFormat(document.format));
         }
         let mut rows = Rows::new();
@@ -75,9 +80,14 @@ impl Filesystem {
         Ok(rows)
     }
 
+    #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+    pub(super) fn validate_snapshot(bytes: &[u8]) -> Result<(), StoreError> {
+        Self::decode(bytes).map(drop)
+    }
+
     pub(super) fn save(&self, rows: &Rows) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(&DocumentRef {
-            format: FORMAT,
+            format: ABILITY_GRANTS_FORMAT.version,
             rows: rows.values().collect(),
         })
         .map_err(|error| StoreError::Write(io::Error::other(error)))?;
@@ -101,7 +111,7 @@ impl Filesystem {
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        cerebellum_core::private_fs::create_dir_all(directory)?;
+        cerebellum_core::private_fs::create_dir_all_durable(directory)?;
         let file = cerebellum_core::private_fs::create_new_file(&temporary)?;
         let written = (|| {
             self.write(file, bytes)?;

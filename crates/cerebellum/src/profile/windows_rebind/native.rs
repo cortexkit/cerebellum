@@ -236,6 +236,16 @@ impl ProfileRegistry {
         expected: Option<&WindowsRebindReport>,
     ) -> Result<Inspected, RebindRefusal> {
         let document = self.read_rebind_document()?;
+        self.inspect_windows_rebind_document(root, private, document, expected)
+    }
+
+    fn inspect_windows_rebind_document(
+        &self,
+        root: &windows_fs::HeldRoot,
+        private: &PrivateDirectories,
+        document: RegistryDocument,
+        expected: Option<&WindowsRebindReport>,
+    ) -> Result<Inspected, RebindRefusal> {
         let DocumentRootIdentity::Windows(old_identity) = &document.managed_root_identity;
         let new_identity = self
             .current_root_identity()
@@ -322,6 +332,18 @@ impl ProfileRegistry {
             profile_holds: holds,
             profiles_parent: parent,
         })
+    }
+
+    #[cfg(windows_agent_browser_reviewed)]
+    pub(in crate::profile) fn preview_windows_rebind_snapshot(
+        &self,
+        document: RegistryDocument,
+    ) -> Result<WindowsRebindReport, RebindRefusal> {
+        let private = PrivateDirectories::read()?;
+        let root = self.windows_rebind_root(&private)?;
+        Ok(self
+            .inspect_windows_rebind_document(&root, &private, document, None)?
+            .report)
     }
 
     pub(in crate::profile) fn preview_windows_rebind(

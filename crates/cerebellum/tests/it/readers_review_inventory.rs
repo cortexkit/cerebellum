@@ -1044,6 +1044,7 @@ mod dep_info {
 
     #[test]
     fn every_release_compile_input_in_the_repository_is_bound() {
+        const FDA_OPEN_HOOK: &str = "crates/cerebellum-macos/src/ability_store/fda/checked_open.rs";
         let root = workspace_root();
         let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("readers-dep-info");
         fs::create_dir_all(&target_dir).unwrap();
@@ -1066,13 +1067,20 @@ mod dep_info {
                     }
                 }
             }
+            let mut compiles_fda_open_hook = false;
             for file in release.dep_info {
                 for input in inputs(&file) {
                     if let Some(input) = repository_input(&root, &target_dir, &input) {
+                        compiles_fda_open_hook |= input == Path::new(FDA_OPEN_HOOK);
                         repository_inputs.insert(input);
                     }
                 }
             }
+            assert_eq!(
+                compiles_fda_open_hook,
+                *package == "cerebellum-ability-fda",
+                "the SQLite syscall hook must only compile into the FDA helper ({package})"
+            );
         }
         for known in [
             "crates/cerebellum-ability-fda/src/main.rs",

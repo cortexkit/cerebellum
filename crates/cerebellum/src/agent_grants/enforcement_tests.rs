@@ -21,7 +21,11 @@ fn worker(scope_ref: &str) -> GrantHolder {
 fn store() -> (Arc<AgentGrants>, Arc<ManualWallClock>) {
     let clock = Arc::new(ManualWallClock::at(100));
     (
-        Arc::new(AgentGrants::in_memory(Some("machine".into())).with_clock(clock.clone())),
+        Arc::new(
+            AgentGrants::in_memory(Some("machine".into()))
+                .with_clock(clock.clone())
+                .with_test_website_clock(),
+        ),
         clock,
     )
 }
@@ -118,7 +122,7 @@ fn most_specific_row_and_browser_target_are_selected_independent_of_store_order(
             rows.reverse();
         }
         for row in rows {
-            store.upsert(row, 100).unwrap();
+            store.seed_grant(row, 100).unwrap();
         }
         assert_eq!(
             store
@@ -151,7 +155,7 @@ fn most_specific_row_and_browser_target_are_selected_independent_of_store_order(
             GrantSubject::Domain("example.com".into())
         );
         let user_id = store
-            .upsert(
+            .seed_grant(
                 row(
                     head(),
                     GrantSubject::Origin("https://example.com".into()),
@@ -177,14 +181,23 @@ fn most_specific_row_and_browser_target_are_selected_independent_of_store_order(
 #[tokio::test]
 async fn browser_commit_rechecks_revocation_expiry_tier_and_hazards_of_the_same_id() {
     for change in ["revoke", "expire", "tier", "hazard"] {
-        let (store, clock) = store();
+        let clock = Arc::new(ManualWallClock::at(100));
+        let uptime = crate::agent_grants::TestWebsiteClock::new();
+        let store = Arc::new(
+            AgentGrants::in_memory(Some("machine".into()))
+                .with_clock(clock.clone())
+                .with_lease_clock(uptime.clone()),
+        );
         let mut initial = row(
             head(),
             GrantSubject::Origin("https://example.com".into()),
             Some(BrowserTarget::AgentProfile),
         );
         initial.hazards = vec![crate::authorization::HazardClass::CredentialFormSubmit];
-        let id = store.upsert(initial.clone(), 100).unwrap();
+        if change != "expire" {
+            initial.expires_at_ms = None;
+        }
+        let id = store.seed_grant(initial.clone(), 100).unwrap();
         let grants = GrantStore::default().with_agent_grants(store.clone());
         let decision = with_standing_caller(Some(StandingCaller { holder: head() }), async {
             grants
@@ -205,7 +218,13 @@ async fn browser_commit_rechecks_revocation_expiry_tier_and_hazards_of_the_same_
             "revoke" => {
                 store.revoke(&id, 100).unwrap();
             }
-            "expire" => clock.advance_ms(1_800_000),
+            "expire" => {
+                // Wall time passing the row's label ends nothing; the elapsed
+                // lease reaching its end does.
+                clock.advance_ms(1_800_000);
+                assert!(grants.commit(&decision).is_ok());
+                uptime.advance_ms(1_800_000);
+            }
             "tier" => {
                 initial.max_level = 2;
                 assert_eq!(store.upsert(initial, 100).unwrap(), id);
@@ -228,7 +247,7 @@ async fn browser_commit_rechecks_revocation_expiry_tier_and_hazards_of_the_same_
 fn all_sites_never_covers_private_origins_or_sensitive_hazards_and_unsigned_apps_grant_nothing() {
     let (store, _) = store();
     store
-        .upsert(
+        .seed_grant(
             row(
                 head(),
                 GrantSubject::AllSites,
@@ -439,7 +458,7 @@ async fn unified_authorization_ignores_conversation_grants_and_requires_the_boun
     .await
     .is_err());
     store
-        .upsert(
+        .seed_grant(
             row(
                 head(),
                 GrantSubject::Origin("https://example.com".into()),

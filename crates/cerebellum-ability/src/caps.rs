@@ -24,15 +24,22 @@ fn char_bytes(c: char) -> usize {
 
 /// Keep the longest character-aligned prefix within the serialized byte cap.
 pub fn cut_string(value: &mut String, cap: usize) -> bool {
+    let len = string_prefix(value, cap).len();
+    let cut = len < value.len();
+    value.truncate(len);
+    cut
+}
+
+/// Borrow the longest character-aligned prefix within the serialized byte cap.
+pub fn string_prefix(value: &str, cap: usize) -> &str {
     let mut bytes = 0;
     for (index, c) in value.char_indices() {
         bytes += char_bytes(c);
         if bytes > cap {
-            value.truncate(index);
-            return true;
+            return &value[..index];
         }
     }
-    false
+    value
 }
 
 pub(crate) fn optional_string(value: &mut Option<String>, cap: usize) -> bool {

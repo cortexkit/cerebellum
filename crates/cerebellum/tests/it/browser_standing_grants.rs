@@ -97,6 +97,7 @@ struct Browser {
     login_step: Arc<AtomicUsize>,
     checkbox_page: Arc<AtomicBool>,
     checked: Arc<AtomicBool>,
+    native_field: Arc<Mutex<Option<&'static str>>>,
     frames: Arc<Mutex<Vec<FrameDocument>>>,
     readable_frames: Arc<Mutex<Vec<FrameDocument>>>,
 }
@@ -170,6 +171,7 @@ impl OwnedBrowserProcess for Process {
         _: u64,
     ) -> Result<BrowserSnapshotObservation, NavigationDriveError> {
         let origin = canonical_origin_from_url(origin).unwrap();
+        let input_type = self.0.native_field.lock().unwrap().unwrap_or("text");
         let targets = [
             (
                 "Button",
@@ -193,7 +195,7 @@ impl OwnedBrowserProcess for Process {
                     NodeIdentityInput::new("target", "frame-main", 44),
                     TargetKind::Input,
                 )
-                .input_type("text"),
+                .input_type(input_type),
             ),
             (
                 "Submit",
@@ -446,8 +448,8 @@ impl OwnedBrowserProcess for Process {
         })
     }
 
-    /// Every point is on the submit button of a sign-in form, so a click
-    /// there carries the credential form-submit hazard.
+    /// Points hit the native field when configured, otherwise the submit
+    /// button of a sign-in form that has a password field.
     fn classify_point(
         &mut self,
         _: &str,
@@ -458,6 +460,19 @@ impl OwnedBrowserProcess for Process {
     ) -> Result<Result<NonTypeClassificationRecord, ClassificationUnavailable>, NavigationDriveError>
     {
         let origin = canonical_origin_from_url(document_url).expect("the page has an origin");
+        if let Some(input_type) = *self.0.native_field.lock().unwrap() {
+            let target = ElementClassificationInput::new(
+                NodeIdentityInput::new("target", "frame-main", 44),
+                TargetKind::Input,
+            )
+            .input_type(input_type);
+            return Ok(Ok(classify_click(&NonTypeClassificationInput::new(
+                document_epoch,
+                target,
+                origin,
+            ))
+            .unwrap()));
+        }
         let target = ElementClassificationInput::new(
             NodeIdentityInput::new("target", "frame-main", 42),
             TargetKind::Button,
@@ -530,11 +545,8 @@ impl SessionCleanup for Cleanup {
 // ---------------------------------------------------------------------------
 
 /// A standing grant store on [`MACHINE`] over `storage`, stamped by `clock`.
-fn store_over(
-    storage: impl AgentGrantStorage + 'static,
-    clock: &ManualWallClock,
-) -> Arc<AgentGrants> {
-    permission_support::store(Arc::new(storage), MACHINE, Arc::new(clock.clone()))
+fn store_over(storage: impl AgentGrantStorage + 'static, clock: &ManualWallClock) -> AgentGrants {
+    permission_support::open_store(Arc::new(storage), MACHINE, Arc::new(clock.clone()))
 }
 
 struct Fixture {
@@ -553,12 +565,12 @@ impl Fixture {
         Self::with_store(store, clock)
     }
 
-    fn with_store(store: Arc<AgentGrants>, clock: ManualWallClock) -> Self {
+    fn with_store(store: AgentGrants, clock: ManualWallClock) -> Self {
         Self::with_login_store(store, clock, None)
     }
 
     fn with_login_store(
-        store: Arc<AgentGrants>,
+        store: AgentGrants,
         clock: ManualWallClock,
         signed_in: Option<Arc<cerebellum::browser_signed_in::SignedInDomains>>,
     ) -> Self {
@@ -572,6 +584,7 @@ impl Fixture {
             None,
             Some(Arc::clone(&signed_in)),
         );
+        let store = Arc::new(store.with_plane_clock(&planes));
         planes = permission_support::attach(planes, store.clone(), Some(signed_in.clone()));
         planes.launch_service = Some(Arc::new(browser.clone()));
         Self {
@@ -919,6 +932,17 @@ const ALL_OPTIONS: [&str; 5] = [
 // The card and its answers
 // ---------------------------------------------------------------------------
 
+// Approval times have millisecond precision. Align the paused clock before
+// checking exact deadlines so no fractional millisecond is charged to delivery.
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+fn pause_at_millisecond(planes: &Planes) {
+    use cerebellum_core::clock::MonotonicClock;
+    let clock = planes.lease_clock();
+    clock.pause_for_test();
+    let fraction = clock.suspend_inclusive_now().as_nanos() % 1_000_000;
+    clock.advance_for_test(Duration::from_nanos(1_000_000 - fraction));
+}
+
 /// Each offered answer writes exactly its named row; an unoffered answer writes none.
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
@@ -930,6 +954,7 @@ async fn each_answered_option_mints_exactly_its_row() {
         .enumerate()
     {
         let mut fixture = Fixture::new();
+        pause_at_millisecond(&fixture.planes);
         let route = fixture
             .route(Session::primary("conversation-mapping", AGENT).asking())
             .await;
@@ -1119,14 +1144,12 @@ async fn the_card_offers_only_what_the_session_and_request_allow() {
 async fn own_browser_decline_only_cards_refuse_before_explicit_or_in_call_consent() {
     for no_holder in [true, false] {
         let clock = ManualWallClock::at(1_700_000_000_000);
-        let store = Arc::new(
-            AgentGrants::in_memory(if no_holder {
-                Some(MACHINE.into())
-            } else {
-                None
-            })
-            .with_clock(Arc::new(clock.clone())),
-        );
+        let store = AgentGrants::in_memory(if no_holder {
+            Some(MACHINE.into())
+        } else {
+            None
+        })
+        .with_clock(Arc::new(clock.clone()));
         let mut fixture = Fixture::with_store(store, clock);
         let route = fixture
             .route(Session {
@@ -1373,6 +1396,7 @@ async fn a_standing_row_never_covers_a_hazard_it_does_not_list() {
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn the_thirty_minute_all_sites_row_expires() {
     let mut fixture = Fixture::new();
+    pause_at_millisecond(&fixture.planes);
     let asking = fixture
         .route(Session::primary("c-short", AGENT).asking())
         .await;
@@ -1387,15 +1411,25 @@ async fn the_thirty_minute_all_sites_row_expires() {
         .await;
     assert_authorized(&reply, "the answered navigation");
 
+    fixture.clock.advance_ms(ALL_SITES_SHORT_GRANT_MS - 1);
+    fixture
+        .planes
+        .lease_clock()
+        .advance_for_test(Duration::from_millis(ALL_SITES_SHORT_GRANT_MS - 1));
+    // Opening the second browser before the jump would also trigger its
+    // 30-second idle timeout, hiding the permission boundary under test.
     let route = fixture
         .route(Session::primary("c-short-later", AGENT))
         .await;
-    fixture.clock.advance_ms(ALL_SITES_SHORT_GRANT_MS - 1);
     assert_authorized(
         &fixture.navigate(&route, "https://example.org/").await,
         "one millisecond before expiry",
     );
     fixture.clock.advance_ms(1);
+    fixture
+        .planes
+        .lease_clock()
+        .advance_for_test(Duration::from_millis(1));
     assert_refused(
         &fixture.navigate(&route, "https://example.org/").await,
         "at expiry",
@@ -1755,7 +1789,7 @@ async fn a_row_bound_to_another_machine_grants_nothing() {
         None,
         "el_elsewhere",
     );
-    let restored = permission_support::store(
+    let restored = permission_support::open_store(
         Arc::new(storage),
         "another-machine",
         Arc::new(clock.clone()),
@@ -1994,7 +2028,7 @@ async fn observed_fixture_login(
     let sessions = &fixture.planes.sessions;
     // Present already read the scripted credential step at handover, so the
     // first poll can observe its disappearance and the new session cookie.
-    let closed = sessions.poll_handoff(conversation, 1, 100, fixture.planes.lease_clock.as_ref());
+    let closed = sessions.poll_handoff(conversation, 1, 100, fixture.planes.lease_clock().as_ref());
     assert!(
         matches!(closed, HandoffPollResult::Closed(ref close) if close.outcome == HandoffOutcome::LoginObserved),
         "{closed:?}"
@@ -2068,6 +2102,81 @@ async fn baseline_public_reads_and_ordinary_clicks_need_no_card() {
             "{row}"
         );
         assert_eq!(row["format_version"], "ck-browser-journal/v8");
+    }
+}
+
+async fn native_field_pointer_requires_edit(kind: &'static str, action: &str) {
+    use cerebellum::authorization::{COMPOSE, MUTATE_REVERSIBLE};
+    use cerebellum::browser::Operation;
+    use cerebellum::browser_signed_in::SignedInDomains;
+
+    let mut fixture = Fixture::new();
+    *fixture.browser.native_field.lock().unwrap() = Some(kind);
+    let route = fixture
+        .route(Session::primary("c-native-field", AGENT))
+        .await;
+    let snapshot = public_snapshot(&fixture, &route, PUBLIC).await;
+    let args = if action == "browser.click_point" {
+        let shot = fixture.call(&route, "browser.screenshot", json!({})).await;
+        assert_authorized(&shot, "native field screenshot");
+        json!({"snapshot_id":shot["snapshot_id"],"x_px":0,"y_px":0,
+            "image_width_px":shot["image_width_px"],"image_height_px":shot["image_height_px"]})
+    } else {
+        json!({"snapshot_id":snapshot["snapshot_id"],"ref":named_ref(&snapshot, "Text")})
+    };
+    let mut args = args;
+    args["intent"] = json!("click the field");
+    args["severity"] = json!({"tier":COMPOSE,"credential":false,"financial":false});
+
+    let profile = SignedInDomains::profile_name(&route.identity);
+    assert!(!fixture.signed_in.is_signed_in(AGENT, &profile, PUBLIC));
+    for (phase, allowed) in [("public baseline", true), ("Browse", false), ("Edit", true)] {
+        if phase == "Browse" {
+            fixture.signed_in.record(AGENT, &profile, PUBLIC).unwrap();
+            fixture.seed(AGENT, GrantSubject::Origin(PUBLIC.into()), COMPOSE, &[]);
+        } else if phase == "Edit" {
+            fixture.seed(
+                AGENT,
+                GrantSubject::Origin(PUBLIC.into()),
+                MUTATE_REVERSIBLE,
+                &[],
+            );
+        }
+        let log_start = fixture.planes.browser.operation_log().await.len();
+        let reply = fixture.call(&route, action, args.clone()).await;
+        let log = fixture.planes.browser.operation_log().await;
+        let posts: Vec<_> = log[log_start..]
+            .iter()
+            .map(|(_, op)| op)
+            .filter(|op| matches!(op, Operation::CdpInputPress | Operation::CdpInputRelease))
+            .collect();
+        let case = format!("{phase}: {kind} {action}");
+        if allowed {
+            assert_authorized(&reply, &case);
+            assert_eq!(
+                posts,
+                [&Operation::CdpInputPress, &Operation::CdpInputRelease]
+            );
+        } else {
+            assert!(posts.is_empty(), "{case} posted pointer input: {reply}");
+            assert_refused(&reply, &case);
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn native_field_click_requires_edit_after_sign_in() {
+    for kind in ["number", "search"] {
+        native_field_pointer_requires_edit(kind, "browser.click").await;
+    }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn native_field_click_point_requires_edit_after_sign_in() {
+    for kind in ["number", "search"] {
+        native_field_pointer_requires_edit(kind, "browser.click_point").await;
     }
 }
 
@@ -2281,7 +2390,7 @@ async fn baseline_login_record_survives_plane_restart() {
     let path = scratch.join("browser/signed-in-domains.json");
     let floor_path = scratch.join("browser/format-floor.json");
     let clock = ManualWallClock::at(1_700_000_000_000);
-    let store = store_over(InMemoryAgentGrantStorage::default(), &clock);
+    let storage = InMemoryAgentGrantStorage::default();
     let signed_in = Arc::new(
         cerebellum::browser_signed_in::SignedInDomains::open(path.clone())
             .with_format_floor(cerebellum_core::format_floor::FormatFloor::at(&floor_path)),
@@ -2289,8 +2398,11 @@ async fn baseline_login_record_survives_plane_restart() {
     assert!(!path.exists());
     assert!(!floor_path.exists());
     {
-        let mut fixture =
-            Fixture::with_login_store(Arc::clone(&store), clock.clone(), Some(signed_in));
+        let mut fixture = Fixture::with_login_store(
+            store_over(storage.clone(), &clock),
+            clock.clone(),
+            Some(signed_in),
+        );
         let route = fixture
             .route(Session::primary("c-login-before", AGENT).asking())
             .await;
@@ -2334,7 +2446,7 @@ async fn baseline_login_record_survives_plane_restart() {
         );
     }
     let mut restarted = Fixture::with_login_store(
-        store,
+        store_over(storage, &clock),
         clock,
         Some(Arc::new(
             cerebellum::browser_signed_in::SignedInDomains::open(path),

@@ -85,6 +85,8 @@ mod named_pipe;
 mod named_pipe_server;
 #[cfg(windows)]
 mod ocr;
+#[cfg(windows)]
+mod package_facts;
 #[cfg(any(windows, test))]
 mod path_names;
 #[cfg(any(windows, test))]
@@ -204,6 +206,10 @@ pub use named_pipe_server::create_named_pipe_instance;
 #[cfg(windows)]
 pub use ocr::{recognize_picture_text, OcrLine, OcrTextPass, OcrWordRect};
 #[cfg(windows)]
+pub use package_facts::{
+    current_user_package_display_names, current_user_package_registration, PackageRegistrationFacts,
+};
+#[cfg(windows)]
 pub use path_names::read_normalized_path_order;
 #[cfg(all(windows, feature = "picture-text-fixture"))]
 pub use picture_text_fixture::picture_text_fixture_bgra;
@@ -231,8 +237,8 @@ pub use token_facts::{
 };
 #[cfg(windows)]
 pub use window_identity_facts::{
-    child_window_numbers, desktop_window_numbers, window_identity_facts, windows_system_directory,
-    WindowIdentityFacts,
+    child_window_numbers, desktop_window_numbers, direct_child_window_owners,
+    window_identity_facts, windows_system_directory, ChildWindowOwner, WindowIdentityFacts,
 };
 #[cfg(windows)]
 pub use window_state_facts::{
@@ -243,8 +249,8 @@ pub use window_state_facts::{
 #[cfg(target_os = "windows")]
 pub use windows::{
     current_session_provenance, enumerate_top_level_windows, enumerated_window_visibility,
-    process_start_time, retain_process_handle, retain_process_handle_for_image, ProcessHandleError,
-    ProcessStartTime, RetainedProcessHandle, WindowVisibility,
+    process_start_time, retain_process_handle, retain_process_handle_for_image, session_lock_flag,
+    ProcessHandleError, ProcessStartTime, RetainedProcessHandle, WindowVisibility,
 };
 
 // Pure data, so it is reachable wherever the readers that carry it are.

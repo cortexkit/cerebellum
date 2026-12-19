@@ -10,6 +10,108 @@ pub(super) fn focus_only(plan: &Value) -> bool {
     })
 }
 
+async fn native_field_pointer_grant(kind: &str, action: &str, level: u8, allowed: bool) {
+    use super::website_reader::{recovered, store_at, ORIGIN, T};
+    use crate::agent_grants::{BrowserTarget, GrantSubject};
+
+    let (store, _) = store_at(T);
+    let fixture = recovered(&store, &[]);
+    {
+        let mut state = fixture.state.lock().unwrap();
+        let mut capture = dom(false, false, false, false);
+        capture["nodes"][3]["attributes"] = json!(["type", kind]);
+        state.dom_override = Some(capture);
+        // The hit test excludes browser-internal elements. A hit on the spinner
+        // or clear button returns the input's node id, not the internal control.
+        state.hit_backend = Some(4);
+    }
+    super::agent_enforcement::seed_level(
+        &store,
+        BrowserTarget::UserBrowser,
+        GrantSubject::Origin(ORIGIN.into()),
+        level,
+    );
+    let tab = fixture.claim(1).await;
+    let args = if action == "click_point" {
+        let (image, cards) = fixture
+            .call(
+                1,
+                json!({"browser":"user","action":"screenshot","tab":tab}),
+                "deny",
+            )
+            .await;
+        assert_eq!(image["outcome"], "ok", "{image}");
+        assert!(cards.is_empty());
+        json!({"browser":"user","action":"click_point","tab":tab,"snapshot_id":image["snapshot_id"],
+            "point":{"x":0,"y":0},"image_width_px":image["image_width_px"],"image_height_px":image["image_height_px"],
+            "intent":"click the field","severity":{"tier":2,"credential":false,"financial":false}})
+    } else {
+        let (read, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert_eq!(read["outcome"], "ok", "{read}");
+        assert!(cards.is_empty());
+        click(&tab, &read, &reference(&read, "Message"))
+    };
+    let (reply, cards) = fixture.call(1, args, "deny").await;
+    let state = fixture.state.lock().unwrap();
+    let mouse: Vec<_> = state
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .filter(|command| command["method"] == "Input.dispatchMouseEvent")
+        .collect();
+    if allowed {
+        assert_eq!(reply["outcome"], "ok", "{kind} {action}: {reply}");
+        assert!(cards.is_empty(), "{kind} {action}: {cards:?}");
+        assert_eq!(reply["input_dispatched"], true, "{reply}");
+        assert_eq!(mouse.len(), 2, "{kind} {action}: {mouse:?}");
+        assert_eq!(mouse[0]["params"]["type"], "mousePressed");
+        assert_eq!(mouse[0]["params"]["clickTarget"]["backendNodeId"], 4);
+        assert_eq!(mouse[1]["params"]["type"], "mouseReleased");
+    } else {
+        assert!(mouse.is_empty(), "Browse posted {kind} {action}: {mouse:?}");
+        assert_eq!(reply["input_dispatched"], false, "{reply}");
+        assert_eq!(
+            reply["reason"], "consent_declined",
+            "{kind} {action}: {reply}"
+        );
+        assert_eq!(cards.len(), 1);
+    }
+}
+
+async fn native_field_pointer_requires_edit(kind: &str, action: &str) {
+    use crate::authorization::{COMPOSE, MUTATE_REVERSIBLE};
+
+    native_field_pointer_grant(kind, action, MUTATE_REVERSIBLE, true).await;
+    native_field_pointer_grant(kind, action, COMPOSE, false).await;
+}
+
+#[tokio::test]
+async fn native_number_click_requires_edit() {
+    native_field_pointer_requires_edit("number", "click").await;
+}
+
+#[tokio::test]
+async fn native_number_click_point_requires_edit() {
+    native_field_pointer_requires_edit("number", "click_point").await;
+}
+
+#[tokio::test]
+async fn native_search_click_requires_edit() {
+    native_field_pointer_requires_edit("search", "click").await;
+}
+
+#[tokio::test]
+async fn native_search_click_point_requires_edit() {
+    native_field_pointer_requires_edit("search", "click_point").await;
+}
+
+#[tokio::test]
+async fn native_field_text_focus_still_allows_browse() {
+    for action in ["click", "click_point"] {
+        native_field_pointer_grant("text", action, crate::authorization::COMPOSE, true).await;
+    }
+}
+
 #[tokio::test]
 async fn an_unpainted_tab_refuses_before_measuring_or_dispatching_click_input() {
     let fixture = Fixture::new();
@@ -62,7 +164,7 @@ async fn outdated_extension_refuses_before_focus_or_physical_input() {
 }
 
 #[tokio::test]
-async fn guarded_navigation_never_dispatches_to_a_legacy_extension() {
+async fn guarded_navigation_dispatches_only_at_revision_thirty_five() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     for found in [
@@ -72,7 +174,17 @@ async fn guarded_navigation_never_dispatches_to_a_legacy_extension() {
         Some(24),
         Some(25),
         Some(26),
+        Some(27),
+        Some(28),
+        Some(29),
+        Some(30),
+        Some(31),
+        Some(32),
+        Some(33),
+        Some(34),
+        Some(36),
         None,
+        Some(35),
     ] {
         fixture.state.lock().unwrap().extension_revision = Some(found);
         let reply = invoke(
@@ -87,23 +199,29 @@ async fn guarded_navigation_never_dispatches_to_a_legacy_extension() {
             }),
             None,
         )
-        .await
-        .unwrap_err();
+        .await;
+        if found == Some(35) {
+            assert!(reply.is_ok(), "revision 35 must reach Dispatch: {reply:?}");
+            assert_eq!(sent(&fixture, "cdp").len(), 1);
+            continue;
+        }
         assert!(
             sent(&fixture, "cdp").is_empty(),
-            "the guarded plan reached Dispatch"
+            "the guarded plan reached Dispatch at revision {found:?}"
         );
-        assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+        let reply = reply.unwrap_err();
+        let expected = if found == Some(36) {
+            "extension_newer"
+        } else {
+            "extension_outdated"
+        };
+        assert_eq!(reply["reason"], expected, "{reply}");
         assert_eq!(
             reply["detail"]["extension_revision"],
             json!(found),
             "{reply}"
         );
-        assert_eq!(
-            reply["detail"]["required_revision"],
-            revision::NAVIGATION_GUARD_MIN_REVISION,
-            "{reply}"
-        );
+        assert_eq!(reply["detail"]["required_revision"], 35, "{reply}");
         assert_eq!(reply["input_dispatched"], false, "{reply}");
         assert!(
             reply["remedy"].as_str().unwrap().contains("reload"),

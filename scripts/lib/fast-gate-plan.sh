@@ -199,6 +199,11 @@ lifecycle_sources = (
 )
 doctor_entry_sources = ("lib.rs", "main.rs", "doctor.rs")
 standalone_sources = {
+    # Compiles the macOS launcher, its path functions and the launcher fixture
+    # from these library files, and runs the hardened-runtime signing cases.
+    "ability_helper_signing": (
+        "lib.rs", "ability_helper*", "ability_source.rs", "login_capture/mod.rs", "test_support.rs",
+    ),
     "bridge_peer_ci": ("lib.rs", "main.rs", "user_browser_bridge*"),
     "browser_own_golden": browser_sources + dispatch_sources,
     "browser_session_wire": browser_sources + dispatch_sources,
@@ -275,6 +280,24 @@ for suite, patterns in windows_dependency_sources.items():
         for path in files
     ):
         selected_suites.add(("cerebellum", suite))
+
+# The signing suite runs the real macOS launch, code-signing, sandbox, socket
+# and peer checks and the real helper server. A change to one of those alone
+# must still run it on the Mac.
+signing_dependency_sources = {
+    "crates/cerebellum-macos/src/": (
+        "lib.rs", "launch.rs", "code_signing.rs", "network_sandbox.rs", "inherited_socket.rs",
+        "peer_attestation.rs", "process_table.rs",
+    ),
+    "crates/cerebellum-ability/src/": ("lib.rs", "helper_server*"),
+}
+if "ability_helper_signing" in cerebellum_tests and any(
+    path.startswith(prefix)
+    and any(fnmatchcase(path.removeprefix(prefix), pattern) for pattern in patterns)
+    for path in files
+    for prefix, patterns in signing_dependency_sources.items()
+):
+    selected_suites.add(("cerebellum", "ability_helper_signing"))
 
 # The observer gauge is implemented in the macOS dependency, not in its
 # cerebellum consumer. A dependency-only change must still exercise that gauge.

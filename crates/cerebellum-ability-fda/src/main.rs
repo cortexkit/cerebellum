@@ -51,6 +51,7 @@ fn serve() -> ExitCode {
         return ExitCode::from(2);
     };
 
+    cerebellum_macos::ability_store::initialize_fda_sqlite();
     Server::new(
         transport,
         SystemClock,

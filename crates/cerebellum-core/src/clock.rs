@@ -2,12 +2,12 @@
 //!
 //! Health derives ages as `now - instant` from a single monotonic clock
 //! sample. Production uses [`SystemClock`] (a thin wrapper over
-//! [`std::time::Instant::now`]); tests use [`FakeClock`] for deterministic,
+//! [`std::time::Instant::now`]); tests use `FakeClock` for deterministic,
 //! driven advancement. Both implement [`MonotonicClock`].
 //!
 //! A [`MonoInstant`] is nanoseconds since the clock's own epoch. The system
-//! clock's epoch is the process start; the fake clock's epoch is its
-//! construction. Two instants from the *same clock* subtract to a non-negative
+//! clock's epoch is its construction; the fake clock starts at zero.
+//! Two instants from the *same clock* subtract to a non-negative
 //! duration under monotonic ordering; instants from different clocks are not
 //! comparable (the dispatch state and health lane always share one clock).
 //! Ages saturate at zero if a fake or platform clock violates monotonic
@@ -29,9 +29,8 @@ impl MonoInstant {
 
     /// The raw nanoseconds since the clock's epoch.
     pub fn as_nanos(&self) -> u64 {
-        // `Duration::as_nanos` returns `u128`; clamp to u64. A u64 of nanoseconds
-        // is ~584 years, so this is safe for any realistic monotonic session.
-        self.0.as_nanos() as u64
+        // A saturated deadline must not wrap back to the start of the clock.
+        u64::try_from(self.0.as_nanos()).unwrap_or(u64::MAX)
     }
 
     /// Reconstruct a [`MonoInstant`] from nanoseconds since the clock epoch.
@@ -164,11 +163,13 @@ impl MonotonicClock for SystemClock {
 /// A deterministic fake monotonic clock for tests. The clock starts at an
 /// arbitrary epoch (zero) and advances only when [`FakeClock::advance`] is
 /// called, so tests drive health boundaries exactly without sleeping.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Default)]
 pub struct FakeClock {
     offset: Duration,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl FakeClock {
     /// Create a fake clock at epoch zero.
     pub fn new() -> Self {
@@ -187,6 +188,7 @@ impl FakeClock {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl MonotonicClock for FakeClock {
     fn now(&self) -> MonoInstant {
         self.instant()
@@ -197,6 +199,16 @@ impl MonotonicClock for FakeClock {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn nanoseconds_clamp_instead_of_wrapping_to_the_clock_epoch() {
+        let last = MonoInstant::from_nanos(u64::MAX);
+        assert_eq!(last.as_nanos(), u64::MAX);
+        let later = last.saturating_add(Duration::from_nanos(1));
+        assert!(later > last);
+        assert_eq!(later.as_nanos(), u64::MAX);
+        assert_eq!(MonoInstant::from_nanos(1).as_nanos(), 1);
+    }
 
     /// Two clocks never agree about one lease, so a module must keep ONE.
     ///

@@ -1162,6 +1162,7 @@ async fn an_unknown_held_state_reaches_the_caller_unflattened() {
         json!({
             "outcome": "held_state_unknown",
             "posts_returned": 2,
+            "remedy": "Some input may have reached the app. Check the field before typing again.",
             "containment_rung": "global_none",
             // Present even on a refusal: false here means nothing established
             // that the target was fronted, which is not the same claim as the
@@ -1189,6 +1190,10 @@ async fn an_unknown_held_state_reaches_the_caller_unflattened() {
         }));
     let reply = serve(&plane, "computer.type", type_request(), &management, &clock).await;
     assert_eq!(reply["outcome"], "dispatch_failed");
+    assert_eq!(
+        reply["remedy"],
+        "Some input may have reached the app. Check the field before typing again."
+    );
 }
 
 /// Intent is journaled before dispatch and finalised before the caller is

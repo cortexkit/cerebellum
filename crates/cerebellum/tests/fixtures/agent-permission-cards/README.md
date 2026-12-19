@@ -58,7 +58,11 @@ cards with danger options, were accepted by Cingulate 0.6.0's production
 This records receiver acceptance for the phone release; the local shape checks
 alone cannot establish it. Validation used Cingulate commit `9986456` and
 Cerebellum export `05142d0b1d2ee1593dd114c170734f0c0ac14d7a`. Subsequent fixture
-and retained-operation routing changes preserve those JSON bytes.
+and retained-operation routing changes preserve those JSON bytes. A later
+wording change, naming Fonso and the Fonso browser instead of the agent,
+changed only `title`, `prompt`, `target.label` and fact `value` strings; it
+kept every key, id, option and scope byte, so the files' shape is the one
+validated above, but their current bytes were not themselves re-validated.
 
 The two `user-browser-ordinary` exports are new and need receiver-side validation
 in CKIOS; the earlier receiver acceptance above does not cover these new files.

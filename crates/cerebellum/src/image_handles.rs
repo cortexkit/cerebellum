@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::broker_scopes::Requested;
 use crate::scope_watch::{ScopeKey, ScopeRevocation};
 
 /// How long a handle resolves after its capture. Resolving never extends it.
@@ -113,6 +114,7 @@ struct Entry {
     mime: &'static str,
     sha256: String,
     scope: ScopeKey,
+    agent_id: Option<String>,
     borrowed_head: Option<ScopeKey>,
     conversation_key: String,
     expires_ms: u64,
@@ -122,6 +124,7 @@ struct Entry {
 /// whose end drops it, and the wall-clock moment its 15 minutes start.
 pub(crate) struct Capture {
     pub(crate) scope: ScopeKey,
+    agent_id: Option<String>,
     pub(crate) borrowed_head: Option<ScopeKey>,
     pub(crate) conversation_key: String,
     pub(crate) now_ms: u64,
@@ -150,6 +153,7 @@ pub(crate) fn mint_reply(
     };
     let capture = Capture {
         scope: ScopeKey::from_stamp(scope),
+        agent_id: scope.attributes.agent_id.clone(),
         borrowed_head,
         conversation_key: facts.identity.conversation_key.clone(),
         now_ms: crate::wall_clock_ms(),
@@ -317,6 +321,7 @@ impl ImageHandles {
             mime: image.mime,
             sha256,
             scope: capture.scope.clone(),
+            agent_id: capture.agent_id.clone(),
             borrowed_head: capture.borrowed_head.clone(),
             conversation_key: capture.conversation_key.clone(),
             expires_ms: capture.now_ms.saturating_add(LIFETIME.as_millis() as u64),
@@ -327,28 +332,33 @@ impl ImageHandles {
         Some(handle)
     }
 
-    /// Fetch only if the broker covers the capture's ref and the daemon
-    /// confirms the stamped capture epoch and any borrowed head are live.
+    /// Compare the stored identities first, without releasing any bytes. A
+    /// run may name a head capture, never the reverse. Only the supervisor
+    /// can confirm that this really is the run's head.
     pub(crate) async fn resolve_live(
         &self,
         handle: &str,
-        refs: &[&str],
+        request: &Requested,
         scopes: &ScopeRevocation,
         deadline: Option<tokio::time::Instant>,
     ) -> Option<Resolved> {
-        let (source, head) = self.read_matching(handle, refs, crate::wall_clock_ms(), |entry| {
-            (entry.scope.clone(), entry.borrowed_head.clone())
-        })?;
-        let keys = std::iter::once(&source).chain(head.as_ref());
-        scopes.with_current_capture_epochs(keys.clone(), || ())?;
-        for key in keys.clone() {
-            if !scopes.describe_live_capture(key, deadline).await {
-                return None;
-            }
-        }
-        scopes
-            .with_current_capture_epochs(keys, || {
-                self.read_matching(handle, refs, crate::wall_clock_ms(), |entry| {
+        let (source, head) = self.read_entry(handle, crate::wall_clock_ms(), |entry| {
+            let own = request.scope.is_exactly(&entry.scope);
+            let in_scope = match &entry.borrowed_head {
+                Some(held) => own && request.parent.as_ref().is_some_and(|p| p.is_exactly(held)),
+                None => {
+                    own || request
+                        .parent
+                        .as_ref()
+                        .is_some_and(|p| p.is_exactly(&entry.scope))
+                }
+            };
+            in_scope.then(|| (entry.scope.clone(), entry.borrowed_head.clone()))
+        })??;
+        let verified = request.verify(scopes, deadline).await.ok()?;
+        verified
+            .read(|| {
+                self.read_entry(handle, crate::wall_clock_ms(), |entry| {
                     // Exact owner spelling: `ScopeKey`'s own equality reads the
                     // retired `prefrontal-core` as `prefrontal`.
                     let same_head = match (&entry.borrowed_head, &head) {
@@ -356,7 +366,14 @@ impl ImageHandles {
                         (None, None) => true,
                         _ => false,
                     };
-                    (entry.scope.is_exactly(&source) && same_head).then(|| resolved(entry))
+                    // A global automation has no Fonso. It can fetch only its
+                    // own capture, and only while it still has no Fonso. The
+                    // verifier requires a shared nonempty ID for parent access.
+                    (entry.scope.is_exactly(&source)
+                        && same_head
+                        && entry.agent_id.as_deref() == verified.agent_id()
+                        && verified.agent_id() != Some(""))
+                    .then(|| resolved(entry))
                 })
                 .flatten()
             })
@@ -366,13 +383,15 @@ impl ImageHandles {
     /// Inspect retained fixture bytes without claiming live daemon authority.
     #[doc(hidden)]
     pub fn resolve_for_test(&self, handle: &str, refs: &[&str], now_ms: u64) -> Option<Resolved> {
-        self.read_matching(handle, refs, now_ms, resolved)
+        self.read_entry(handle, now_ms, |entry| {
+            refs.contains(&entry.scope.scope_ref.as_str())
+                .then(|| resolved(entry))
+        })?
     }
 
-    fn read_matching<T>(
+    fn read_entry<T>(
         &self,
         handle: &str,
-        refs: &[&str],
         now_ms: u64,
         read: impl FnOnce(&Entry) -> T,
     ) -> Option<T> {
@@ -381,20 +400,7 @@ impl ImageHandles {
         }
         let mut state = self.lock();
         state.expire(now_ms);
-        let entry = state.entries.get(handle)?;
-        let mut authorized = false;
-        for scope_ref in refs {
-            // No early exit, so the work does not depend on which scope
-            // matched. The compared strings are the caller's and the entry's
-            // own, never the person's page.
-            if *scope_ref == entry.scope.scope_ref {
-                authorized = true;
-            }
-        }
-        if !authorized {
-            return None;
-        }
-        Some(read(entry))
+        state.entries.get(handle).map(read)
     }
 
     /// Drops every handle captured under `conversation`. Called when the

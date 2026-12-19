@@ -290,6 +290,11 @@ impl<'a> PlaneCall<'a> {
             Some(refusal) => refusal,
             None => handle_browser_control(name, arguments, self.facts, self.planes).await,
         };
+        let result = if name == crate::browser_session::BROWSER_LAUNCH {
+            crate::browser_choice::launch::explain_refusal(result, &self.planes.browser_choice)
+        } else {
+            result
+        };
         SeamOutcome::from_plane(
             self.planes.browser.finish_reply(name, result),
             None,
@@ -366,9 +371,13 @@ impl<'a> PlaneCall<'a> {
             }
             PlaneDispatch::Legacy { name, arguments } => (name, arguments),
         };
-        if let Some(refusal) =
+        if let Some(mut refusal) =
             crate::tool_dispatch::plane_action_route_refusal(accepted_facts, name)
         {
+            browser::apply_pending_grant_recovery_remedy(
+                &mut refusal,
+                planes.management.agent_grants(),
+            );
             return SeamOutcome::reply(refusal, None);
         }
         if browser_session::CONTROL_TOOLS.contains(&name) {

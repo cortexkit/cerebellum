@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use crate::cingulate_client::card::{consent_request, CardKind};
+use crate::cingulate_client::card::{CardKind, CardRequest, GrantCardRequest};
 use crate::cingulate_client::desk::{
     Apply, ApplyFailed, ConsentDesk, DeskSession, Ending as CardEnding, InCall, LetGo, NoCard,
     RaisedCard,
@@ -275,6 +275,28 @@ impl FilesystemGrantStorage {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Decode an existing store snapshot without opening or changing its file.
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<GrantStoreState, GrantStoreError> {
+        let value: Value =
+            serde_json::from_slice(bytes).map_err(|error| GrantStoreError::Corrupt {
+                detail: error.to_string(),
+            })?;
+        // The version is read before the records, so a file from a newer build
+        // is reported as a version this build does not read rather than as
+        // corruption: the remedy differs (run the newer build, not repair).
+        let Some(version) = value.get("version").and_then(Value::as_u64) else {
+            return Err(GrantStoreError::Corrupt {
+                detail: "version is missing or is not an unsigned integer".to_string(),
+            });
+        };
+        if version != GRANT_STORE_FORMAT.version {
+            return Err(GrantStoreError::UnknownVersion { found: version });
+        }
+        serde_json::from_value(value).map_err(|error| GrantStoreError::Corrupt {
+            detail: error.to_string(),
+        })
+    }
 }
 
 impl GrantStorage for FilesystemGrantStorage {
@@ -297,24 +319,7 @@ impl GrantStorage for FilesystemGrantStorage {
                 })
             }
         }
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|error| GrantStoreError::Corrupt {
-                detail: error.to_string(),
-            })?;
-        // The version is read before the records, so a file from a newer build
-        // is reported as a version this build does not read rather than as
-        // corruption: the remedy differs (run the newer build, not repair).
-        let Some(version) = value.get("version").and_then(Value::as_u64) else {
-            return Err(GrantStoreError::Corrupt {
-                detail: "version is missing or is not an unsigned integer".to_string(),
-            });
-        };
-        if version != GRANT_STORE_FORMAT.version {
-            return Err(GrantStoreError::UnknownVersion { found: version });
-        }
-        serde_json::from_value(value).map_err(|error| GrantStoreError::Corrupt {
-            detail: error.to_string(),
-        })
+        Self::decode_snapshot(&bytes)
     }
 
     fn save(&self, state: &GrantStoreState) -> Result<(), GrantStoreError> {
@@ -387,24 +392,70 @@ pub fn this_machine_uuid() -> Option<String> {
     }
 }
 
-/// The last load result of the operator's durable store, for the health reply.
+/// Whether the operator's durable store can currently serve grants.
 ///
 /// Process-wide because the health lane reads only atomics; only the
 /// filesystem store opened by a running module reports here.
 const STORE_STATE_NOT_OPENED: u8 = 0;
 const STORE_STATE_LOADED: u8 = 1;
 const STORE_STATE_UNREADABLE: u8 = 2;
+const STORE_STATE_RECOVERY_REQUIRED: u8 = 3;
+const STORE_STATE_CLEANUP_PENDING: u8 = 4;
 
 static DURABLE_STORE_STATE: AtomicU8 = AtomicU8::new(STORE_STATE_NOT_OPENED);
 
 /// The health reply's `computerGrantStore`: whether "always" grants are in
-/// force (`loaded`), withheld because the store could not be read
+/// force (`loaded`), withheld because the store could not be read or recovered
 /// (`unreadable`), or the store has not been opened in this process.
 pub fn durable_grant_store_health() -> &'static str {
+    durable_grant_store_health_report().0
+}
+
+pub(crate) fn durable_grant_store_health_report() -> (&'static str, Option<&'static str>) {
     match DURABLE_STORE_STATE.load(Ordering::Acquire) {
-        STORE_STATE_LOADED => "loaded",
-        STORE_STATE_UNREADABLE => "unreadable",
-        _ => "not_opened",
+        STORE_STATE_LOADED => ("loaded", None),
+        STORE_STATE_UNREADABLE => ("unreadable", None),
+        STORE_STATE_RECOVERY_REQUIRED => (
+            "unreadable",
+            Some(crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY),
+        ),
+        STORE_STATE_CLEANUP_PENDING => ("loaded", Some("grant cleanup pending")),
+        _ => ("not_opened", None),
+    }
+}
+
+pub(crate) fn note_durable_grant_store_health(
+    available: bool,
+    pending: Option<crate::agent_grants::PendingGrantHealth>,
+) {
+    use crate::agent_grants::PendingGrantHealth;
+    let status = match (available, pending) {
+        (true, Some(PendingGrantHealth::ConfirmedWideningCleanup)) => STORE_STATE_CLEANUP_PENDING,
+        (true, _) => STORE_STATE_LOADED,
+        (false, Some(PendingGrantHealth::RecoveryRequired)) => STORE_STATE_RECOVERY_REQUIRED,
+        (false, _) => STORE_STATE_UNREADABLE,
+    };
+    DURABLE_STORE_STATE.store(status, Ordering::Release);
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn preserve_durable_grant_store_health_for_test() -> impl Drop {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    struct RestoreState {
+        previous: u8,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for RestoreState {
+        fn drop(&mut self) {
+            DURABLE_STORE_STATE.store(self.previous, Ordering::Release);
+        }
+    }
+    let guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    RestoreState {
+        previous: DURABLE_STORE_STATE.load(Ordering::Acquire),
+        _guard: guard,
     }
 }
 
@@ -476,6 +527,19 @@ impl AppIdentity {
         #[cfg(target_os = "linux")]
         if !self.ad_hoc
             && cerebellum_linux::identity::is_package_subject(&self.designated_requirement)
+        {
+            return true;
+        }
+        // A Windows package that passed the package check (Store or System
+        // signed, protected files): the requirement binds its family,
+        // application and publisher, which survive the package's updates.
+        // Only that check builds a requirement of this shape; classic Windows
+        // programs carry no lasting signer.
+        #[cfg(any(windows, test))]
+        if !self.ad_hoc
+            && cerebellum_computer::platform::windows_principal::is_package_requirement(
+                &self.designated_requirement,
+            )
         {
             return true;
         }
@@ -1321,7 +1385,7 @@ impl ComputerGrants {
             crate::agent_grants::AgentGrants::open_durable(machine_uuid)
                 .unwrap_or_else(crate::agent_grants::AgentGrants::unavailable),
         );
-        Self::note_durable_store_health(&grants);
+        grants.note_durable_store_health();
         Self::in_memory().with_agent_grants(grants)
     }
 
@@ -2008,16 +2072,14 @@ impl ComputerGrants {
                         subject: key.clone(),
                     };
                     let body = new_card();
-                    let kind = match request.capability {
-                        LoginCapability::ImportLogin => CardKind::LoginImport,
-                        LoginCapability::CaptureLogin => CardKind::LoginCapture,
+                    let build = match request.capability {
+                        LoginCapability::ImportLogin => CardRequest::login_import,
+                        LoginCapability::CaptureLogin => CardRequest::login_capture,
                     };
-                    let card = match consent_request(
-                        kind,
+                    let card = match build(
                         &body,
                         crate::consent_card::LOGIN_CARD_LIFETIME,
                         request.carrier.requester_ref().as_deref(),
-                        None,
                         None,
                     ) {
                         Ok(card) => card,
@@ -2169,6 +2231,28 @@ impl ComputerGrants {
         !lock(&self.state).login_answers.is_empty()
     }
 
+    /// Remember that the person refused `bundle` for `conversation_key`, as a
+    /// "deny for this conversation" answer would. For test fixtures.
+    #[doc(hidden)]
+    pub fn remember_conversation_app_deny_for_test(&self, conversation_key: &str, bundle: &str) {
+        lock(&self.state)
+            .conversation_app_denies
+            .insert((conversation_key.to_owned(), bundle.to_owned()));
+    }
+
+    /// Whether a refusal of `bundle` is remembered for `conversation_key`.
+    /// For tests.
+    #[doc(hidden)]
+    pub fn remembers_conversation_app_deny_for_test(
+        &self,
+        conversation_key: &str,
+        bundle: &str,
+    ) -> bool {
+        lock(&self.state)
+            .conversation_app_denies
+            .contains(&(conversation_key.to_owned(), bundle.to_owned()))
+    }
+
     /// Wait for the desk's answer or the elected caller's stored effect.
     #[allow(clippy::too_many_arguments)]
     async fn wait_on_card(
@@ -2296,12 +2380,12 @@ impl ComputerGrants {
         crate::permission_cards::require_grant_choice(&body, caller.holder.as_ref()).map_err(
             |error| ConsentRefusal::Unavailable {
                 reason: error.reason(),
-                remedy: error.remedy(),
+                remedy: error.remedy(Some(&self.agent_grants)),
             },
         )?;
-        let kind = match need {
-            GrantNeed::App { .. } => CardKind::AppControl,
-            GrantNeed::Takeover => CardKind::Takeover,
+        let build = match need {
+            GrantNeed::App { .. } => GrantCardRequest::app_control,
+            GrantNeed::Takeover => GrantCardRequest::takeover,
         };
         let deadline = match need {
             GrantNeed::App { .. } => APP_QUESTION_DEADLINE,
@@ -2338,22 +2422,13 @@ impl ComputerGrants {
         {
             card.elicitation_id
         } else {
-            let card = consent_request(
-                kind,
-                &body,
-                deadline,
-                carrier.requester_ref().as_deref(),
-                None,
-                None,
-            )
-            .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?
-            .with_device_check(device_check);
-            (if crate::codemode::active() {
-                session.raise_detached(card, &key).await
-            } else {
-                session.raise(card, &key).await
-            })
-            .map_err(|ending| card_refusal(&ending))?
+            let card = build(&body, deadline, carrier.requester_ref().as_deref(), None)
+                .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?
+                .with_device_check(device_check);
+            session
+                .raise_grant(card, &key, &self.agent_grants, crate::codemode::active())
+                .await
+                .map_err(|ending| card_refusal(&ending))?
         };
         let (settled_tx, settled) = watch::channel(None);
         let (completion_tx, completion) = watch::channel(false);
@@ -2544,8 +2619,9 @@ impl ComputerGrants {
                 },
                 Err(_) => Settlement::Ended {
                     reason: "grant_not_recorded",
-                    remedy:
+                    remedy: self.agent_grants.pending_recovery_remedy().unwrap_or(
                         "the permission could not be stored; retry after repairing the grant store",
+                    ),
                 },
             },
             Some(DENY) => {
@@ -2787,7 +2863,7 @@ fn question_body_for_scope(
         ),
         GrantNeed::Takeover => (
             "Allow mouse and keyboard control".to_string(),
-            "Let the agent control your mouse and keyboard?".to_string(),
+            "Allow control of your mouse and keyboard?".to_string(),
             Target {
                 kind: TargetKind::Machine,
                 label: "your mouse and keyboard".into(),
@@ -2946,7 +3022,7 @@ mod consent_card_tests {
                 r#"{"effect":"grant","id":"allow_once","label":"Allow this takeover once"},"#,
                 r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_30m","label":"Use the whole computer for 30 minutes"},"#,
                 r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer"},"#,
-                r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Let the agent control your mouse and keyboard?","scope":{"takeover":"machine"},"#,
+                r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Allow control of your mouse and keyboard?","scope":{"takeover":"machine"},"#,
                 r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}}"#,
             ),
         );

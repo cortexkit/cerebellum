@@ -221,14 +221,15 @@ test("toolbar and context menu hand over and take back only the named tab", asyn
   await worker.bridge.disconnecting;
 });
 
-test("worker restart recovers only its recorded group and rotates handles", async () => {
+test("worker restart recovers only its recorded group and keeps its handles", async () => {
   const f = await setup();
   const { AgentTabs } = await import("../tabs.mjs");
   const restarted = new AgentTabs(f.chrome);
   await restarted.ready;
   const tabs = await restarted.list();
   assert.equal(tabs.length, 1);
-  assert.notEqual(tabs[0].tab, f.record.handle);
+  // An agent may hold the handle across the restart; it must keep naming the tab.
+  assert.equal(tabs[0].tab, f.record.handle);
   assert.equal(restarted.tabs.has(1), false);
   assert.ok(f.chrome.calls.some(call => call[0] === "query" && call[1].groupId === 7));
 });

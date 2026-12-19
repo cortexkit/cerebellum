@@ -1,0 +1,114 @@
+//! Rollback harness for the version-3 reader at 758f75145.
+
+use super::*;
+use std::fs;
+
+const NOW: u64 = 1_000_000_000;
+const DELIVERY: &str = "unrelated-delivery";
+const ALL: [&str; 3] = ["person_browser", "desktop_app", "signed_in_site"];
+
+fn floor_at(version: u64) -> Value {
+    json!({"version":1,"floors":{"private-content-marks":version}})
+}
+
+fn seed(bytes: &[u8], floor: &[u8]) -> (Scratch, Arc<PrivateContent>) {
+    let scratch = Scratch::new();
+    let path = scratch.path();
+    let floor_path = path.with_file_name("format-floor.json");
+    let marker = path.with_file_name("private-content-running.json");
+    fs::write(&path, bytes).unwrap();
+    fs::write(&floor_path, floor).unwrap();
+    assert!(!marker.exists());
+
+    let store = Arc::new(PrivateContent::open_at(path.clone(), NOW));
+    store.set_write_deadline(HANG_GUARD);
+    assert!(marker.is_file());
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert_eq!(fs::read(floor_path).unwrap(), floor);
+    (scratch, store)
+}
+
+#[tokio::test]
+async fn historical_reader_refuses_v4_without_rewriting_marks_or_floor() {
+    let floor = include_bytes!("format-floor.json");
+    for bytes in [
+        include_bytes!("v4-populated.json").as_slice(),
+        include_bytes!("v4-empty.json").as_slice(),
+    ] {
+        let (scratch, store) = seed(bytes, floor);
+        let path = scratch.path();
+        let closed = json!({"private_content":true,"sources":ALL});
+        assert_eq!(store.health(), "unreadable");
+        assert_eq!(store.answer(&[DELIVERY], NOW), closed);
+
+        store
+            .mark_at(DELIVERY, Retention::Head, Source::DesktopApp, NOW)
+            .await;
+        assert_eq!(store.health(), "unreadable");
+        assert_eq!(store.answer(&["still-unrelated"], NOW), closed);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            fs::read(path.with_file_name("format-floor.json")).unwrap(),
+            floor
+        );
+    }
+}
+
+#[tokio::test]
+async fn historical_reader_keeps_legacy_categories_and_write_formats() {
+    for (bytes, version, legacy_ref, source) in [
+        (
+            include_bytes!("v1-control.json").as_slice(),
+            1,
+            "legacy-v1",
+            "person_browser",
+        ),
+        (
+            include_bytes!("v2-control.json").as_slice(),
+            2,
+            "legacy-v2",
+            "desktop_app",
+        ),
+        (
+            include_bytes!("v3-control.json").as_slice(),
+            3,
+            "legacy-v3",
+            "signed_in_site",
+        ),
+    ] {
+        let floor = floor_at(version).to_string();
+        let (scratch, store) = seed(bytes, floor.as_bytes());
+        let marked = json!({"private_content":true,"sources":[source]});
+        let clean = json!({"private_content":false,"sources":[]});
+        assert_eq!(store.health(), "loaded");
+        assert_eq!(store.answer(&[legacy_ref], NOW), marked);
+        assert_eq!(store.answer(&[DELIVERY], NOW), clean);
+
+        store
+            .mark_at(DELIVERY, Retention::Head, Source::DesktopApp, NOW)
+            .await;
+        assert_eq!(store.health(), "loaded");
+        let path = scratch.path();
+        let mut expected: Value = serde_json::from_slice(bytes).unwrap();
+        if version == 1 {
+            expected = json!({"version":2,"heads":expected["scopes"],"runs":{}});
+        }
+        expected["heads"][DELIVERY] = json!({"desktop_app":NOW});
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, expected);
+        let floor = fs::read(path.with_file_name("format-floor.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&floor).unwrap(),
+            floor_at(version.max(2))
+        );
+
+        store.shut_down_cleanly_at(NOW);
+        let reopened = PrivateContent::open_at(path, NOW);
+        assert_eq!(reopened.health(), "loaded");
+        assert_eq!(reopened.answer(&[legacy_ref], NOW), marked);
+        assert_eq!(
+            reopened.answer(&[DELIVERY], NOW),
+            json!({"private_content":true,"sources":["desktop_app"]})
+        );
+    }
+}

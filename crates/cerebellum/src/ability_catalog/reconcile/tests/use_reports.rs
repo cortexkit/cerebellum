@@ -5,9 +5,10 @@ use std::{
 
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
-use super::{grant_effects::seed, *};
+use super::{fixture_io::catalog_io, grant_effects::seed, *};
 use crate::ability_catalog::{
     marker_watch::test_bus::{Driver, FakeBus},
+    module_load::TEST_COMPILE_SLOT,
     Consumer,
 };
 
@@ -228,6 +229,19 @@ impl Rig {
         (tokio::spawn(watch), driver)
     }
 
+    async fn start_isolated_watch(&self, phase: &str) -> (JoinHandle<()>, Driver) {
+        let (watch, mut bus) = self.watching();
+        // Spawned tasks do not inherit the fixture's task-local compile slot.
+        let slot = TEST_COMPILE_SLOT.with(|slot| *slot);
+        let task = tokio::spawn(TEST_COMPILE_SLOT.scope(slot, watch));
+        wait_for_watch_attempt(&mut bus, phase).await;
+        assert!(
+            self.install.installed(ROOT),
+            "{phase}: fixture is not installed"
+        );
+        (task, bus)
+    }
+
     fn watching(&self) -> (impl Future<Output = ()> + Send + 'static, Driver) {
         let (bus, driver) = FakeBus::new(true);
         let consumer = Consumer {
@@ -259,11 +273,15 @@ impl Rig {
     }
 
     async fn report(&mut self, method: &str) -> Value {
+        self.report_in_phase(method, "reporting uses").await
+    }
+
+    async fn report_in_phase(&mut self, method: &str, phase: &str) -> Value {
         let (actual, params) = timeout(WAIT, self.sent.recv())
             .await
-            .unwrap_or_else(|_| panic!("expected {method}, but watch sent no report"))
+            .unwrap_or_else(|_| panic!("{phase}: expected {method}, but watch sent no report"))
             .unwrap();
-        assert_eq!(actual, method, "{params}");
+        assert_eq!(actual, method, "{phase}: {params}");
         params
     }
 
@@ -287,10 +305,22 @@ async fn stop(task: JoinHandle<()>) {
     assert!(task.await.unwrap_err().is_cancelled());
 }
 
+async fn wait_for_watch_attempt(bus: &mut Driver, phase: &str) {
+    let attempt = timeout(crate::test_support::HANG_GUARD, bus.opened.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{phase}: watch did not attempt the marker subscription"))
+        .unwrap_or_else(|| panic!("{phase}: watch closed before the marker subscription"));
+    assert!(attempt.is_none(), "the fake marker subscription is refused");
+}
+
 #[tokio::test]
 async fn last_clear_failure_converges_on_reconnect() {
+    catalog_io!(last_clear_failure_converges()).await;
+}
+
+async fn last_clear_failure_converges() {
     let mut rig = Rig::new(false, true);
-    let (task, bus) = rig.watch();
+    let (task, mut bus) = rig.start_isolated_watch("initial connection").await;
     rig.report(SYNC).await;
     let agent = user(1);
     rig.on(ROOT, &agent);
@@ -305,6 +335,7 @@ async fn last_clear_failure_converges_on_reconnect() {
     assert_eq!(rig.index().len(), 1);
     rig.no_report().await;
     bus.replacements.send(1).unwrap();
+    wait_for_watch_attempt(&mut bus, "after connection replacement").await;
     let sync = rig.report(SYNC).await;
     assert_eq!(sync["users"], json!([{"kind":"agent","id":agent}]));
     assert_eq!(sync["uses"], json!([]));
@@ -314,8 +345,12 @@ async fn last_clear_failure_converges_on_reconnect() {
 
 #[tokio::test]
 async fn lost_set_reply_then_offline_turn_off_and_restart_clears_index() {
+    catalog_io!(lost_set_reply_and_restart()).await;
+}
+
+async fn lost_set_reply_and_restart() {
     let mut rig = Rig::new(false, true);
-    let (task, _bus) = rig.watch();
+    let (task, _bus) = rig.start_isolated_watch("initial connection").await;
     rig.report(SYNC).await;
     let agent = user(1);
     rig.fault(SET, Fault::LostReply);
@@ -328,7 +363,7 @@ async fn lost_set_reply_then_offline_turn_off_and_restart_clears_index() {
     assert_eq!(rig.index().len(), 1);
     stop(task).await;
     rig.install = rig.home.load();
-    let (task, _bus) = rig.watch();
+    let (task, _bus) = rig.start_isolated_watch("after restart").await;
     let sync = rig.report(SYNC).await;
     assert_eq!(sync["users"], json!([{"kind":"agent","id":agent}]));
     assert_eq!(sync["uses"], json!([]));
@@ -338,16 +373,8 @@ async fn lost_set_reply_then_offline_turn_off_and_restart_clears_index() {
 
 #[tokio::test(start_paused = true)]
 async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
-    use crate::ability_catalog::module_load::TEST_COMPILE_SLOT;
     static COMPILE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-    async fn wait_for_watch_attempt(bus: &mut Driver) {
-        let attempt = timeout(crate::test_support::HANG_GUARD, bus.opened.recv())
-            .await
-            .expect("watch did not reach the marker subscription after refreshing installations")
-            .expect("watch closed before attempting the marker subscription");
-        assert!(attempt.is_none(), "the fake marker subscription is refused");
-    }
     let mut rig = Rig::new(false, false);
     let (watch, mut bus) = rig.watching();
     // A paused clock can expire the refresh while a test on another runtime
@@ -355,7 +382,7 @@ async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
     let task = tokio::spawn(TEST_COMPILE_SLOT.scope(&COMPILE_SLOT, watch));
     // The marker subscription is attempted after the installation read, so the
     // short report guard does not also have to cover reconciliation.
-    wait_for_watch_attempt(&mut bus).await;
+    wait_for_watch_attempt(&mut bus, "initial connection").await;
     assert!(
         rig.install.installed(ROOT),
         "startup refresh did not install the reporting fixture"
@@ -378,7 +405,7 @@ async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
     rig.fault(SYNC, Fault::HoldReply(sync_reply.clone()));
     bus.replacements.send(1).unwrap();
     release.notify_one();
-    wait_for_watch_attempt(&mut bus).await;
+    wait_for_watch_attempt(&mut bus, "after connection replacement").await;
     rig.report(SYNC).await;
     let after_sync = user(3);
     rig.on(ROOT, &after_sync);
@@ -459,12 +486,31 @@ async fn missing_user_is_dropped_and_live_users_converge_without_reconnect() {
     stop(task).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stale_clear_does_not_report_blocked_ready_reinstall() {
+    static BUSY_COMPILE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
     let mut rig = Rig::new(false, true);
     rig.peer.route.ack = Err(CallError::Refused(BLOCKED.into(), None));
-    let (task, bus) = rig.watch();
-    rig.report(SYNC).await;
+    // Model another compile holding the slot past the short report deadline,
+    // without depending on work or timing in another test.
+    let busy = BUSY_COMPILE_SLOT.try_acquire().unwrap();
+    let (watch, mut bus) = rig.watching();
+    let task = tokio::spawn(TEST_COMPILE_SLOT.scope(&BUSY_COMPILE_SLOT, watch));
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(2 * WAIT).await;
+        drop(busy);
+    });
+    // The marker subscription follows the refresh, so the report wait only
+    // measures reporting, not the cold installation.
+    wait_for_watch_attempt(&mut bus, "initial connection").await;
+    assert!(
+        rig.install.installed(ROOT),
+        "startup refresh did not install the reporting fixture"
+    );
+    rig.report_in_phase(SYNC, "initial connection").await;
+    release.await.unwrap();
+    tokio::time::resume();
     let agent = user(1);
     rig.on(ROOT, &agent);
     rig.report(SET).await;
@@ -494,7 +540,9 @@ async fn stale_clear_does_not_report_blocked_ready_reinstall() {
         "inc"
     );
     bus.replacements.send(1).unwrap();
-    let sync = rig.report(SYNC).await;
+    let sync = rig
+        .report_in_phase(SYNC, "after connection replacement")
+        .await;
     assert_eq!(sync["seen"], json!([]));
     assert_eq!(sync["uses"], json!([]));
     rig.no_report().await;

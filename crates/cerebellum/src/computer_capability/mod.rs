@@ -1073,9 +1073,15 @@ where
         // served row that returns pixels.
         make_backend: impl FnOnce(&cerebellum_computer::platform::ProcessGrant) -> B,
     ) -> Result<Value, CapabilityResultValidationError> {
+        let grant_store = Arc::clone(context.management.agent_grants());
+        let finish = |capability: ComputerCapability, reply: Value| {
+            let mut reply = reply;
+            crate::browser::apply_pending_grant_recovery_remedy(&mut reply, &grant_store);
+            self.finish_reply(capability, reply)
+        };
         #[cfg(any(target_os = "linux", windows))]
         if let Some(reply) = self.unqueued_platform_precheck(capability, arguments).await {
-            return self.finish_reply(capability.capability(), reply);
+            return finish(capability.capability(), reply);
         }
         let settings = self.app_use.settings_for_call();
         #[cfg(not(target_os = "linux"))]
@@ -1097,12 +1103,12 @@ where
                 }
                 _ => reply,
             };
-            return self.finish_reply(capability.capability(), reply);
+            return finish(capability.capability(), reply);
         }
         let admitted = match self.serialize(capability, arguments, &mut context).await {
             Ok(admitted) => admitted,
             Err(refusal) => {
-                return self.finish_reply(
+                return finish(
                     capability.capability(),
                     serialize::queued_refusal(capability, arguments, refusal),
                 );
@@ -1117,7 +1123,7 @@ where
         // action and the observation or release that follows it.
         let capability_id = capability.capability().capability_id();
         let Some(permits) = self.serializer.permits.try_call() else {
-            return self.finish_reply(
+            return finish(
                 capability.capability(),
                 serialize::refused_in_queue(
                     capability,
@@ -1130,7 +1136,7 @@ where
             .quarantine
             .busy(None, None, admitted.app.as_deref())
         {
-            return self.finish_reply(
+            return finish(
                 capability.capability(),
                 serialize::refused_in_queue(
                     capability,
@@ -1187,7 +1193,7 @@ where
                 ),
                 _ => screen_locked_reply(),
             };
-            return self.finish_reply(capability.capability(), reply);
+            return finish(capability.capability(), reply);
         }
         let grant_cancel = context.cancel.clone();
         let front_identity = context.identity.clone();
@@ -1376,7 +1382,7 @@ where
                     .or_insert_with(|| fronting::Fronting::untouched(app_use).to_value());
             }
         }
-        self.finish_reply(capability.capability(), reply)
+        finish(capability.capability(), reply)
     }
 
     /// Journal a foreground front whose action ended before writing a row of
@@ -2906,13 +2912,15 @@ fn running_apps_text(apps: &[RunningApp]) -> String {
 fn unreadable_application_reply(error: AppStateReadError) -> Value {
     let remedy = match error {
         AppStateReadError::AccessibilityNotPermitted => {
-            "On macOS, this module may not read other applications' accessibility trees; the \
-             Accessibility permission must be granted to it again"
+            permissions::running_accessibility_regrant_remedy()
         }
-        AppStateReadError::UnsupportedOnPlatform => "this platform has no application-state reader",
+        AppStateReadError::UnsupportedOnPlatform => {
+            "this platform has no application-state reader".to_string()
+        }
         AppStateReadError::TargetGone | AppStateReadError::Unreadable => {
             "the application did not answer; read again, and if it keeps not answering it may \
              be busy or hung"
+                .to_string()
         }
     };
     json!({
@@ -4957,6 +4965,8 @@ mod cancel_wire_tests {
 
 #[cfg(test)]
 mod outcome_tests;
+#[cfg(test)]
+mod refusal_text_tests;
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod future_size_tests;

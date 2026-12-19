@@ -14,22 +14,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
+use cerebellum_core::format_floor::{read_floors, DurableFormat, FormatFloor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
+mod activated;
+pub(crate) use activated::Activated;
 mod agent_marks;
+mod delivery;
+mod format;
+mod recorder;
+use format::SessionKey;
+#[cfg(test)]
+mod format_tests;
 
 pub(crate) const QUERY: &str = "private_content.query";
-pub(crate) const CAPABILITY: &str = "private-content-marks/v1";
-/// Agent attribution and imported agent marks require version 3. Unattributed
-/// writes still use version 2, leaving rollback possible until attribution is used.
-pub const PRIVATE_CONTENT_FORMAT: DurableFormat = DurableFormat::new("private-content-marks", 3);
+pub(crate) const CAPABILITY: &str = "private-content-marks/v2";
+/// Highest readable format. Writes retain the loaded version and physical floor.
+pub const PRIVATE_CONTENT_FORMAT: DurableFormat = DurableFormat::new("private-content-marks", 4);
 const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 const REFRESH_MS: u64 = 60 * 60 * 1000;
-const FILE_NAME: &str = "private-content-marks.json";
+pub(crate) const FILE_NAME: &str = "private-content-marks.json";
 /// Present while a process that may deliver content is running; removed only
 /// by a clean shutdown that persisted every mark it made.
 const MARKER_NAME: &str = "private-content-running.json";
@@ -52,7 +59,8 @@ const SOURCES: [Source; 3] = [
 ];
 
 /// How long a scope's mark is kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Retention {
     /// A head agent (or another long-lived agent scope) keeps what it read in
     /// its context for its whole life, so its marks never expire. There is
@@ -71,6 +79,16 @@ enum Mark {
 }
 
 impl Mark {
+    fn new(now: u64, agent: Option<&str>) -> Self {
+        match agent.filter(|id| !id.is_empty()) {
+            Some(agent_id) => Self::Attributed {
+                at_ms: now,
+                agent_id: agent_id.to_owned(),
+            },
+            None => Self::Legacy(now),
+        }
+    }
+
     fn time(&self) -> u64 {
         match self {
             Self::Legacy(time) => *time,
@@ -96,6 +114,8 @@ struct Document {
     runs: Marks,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     agents: BTreeMap<String, BTreeSet<Source>>,
+    #[serde(skip)]
+    sessions: format::Sessions,
 }
 
 /// The first stored shape: one map, every entry kept 24 hours.
@@ -128,11 +148,10 @@ impl Document {
         }
     }
 
-    fn sources<'a>(&'a self, scope: &'a str) -> impl Iterator<Item = Source> + 'a {
+    fn legacy_hit(&self, scope: &str) -> bool {
         [&self.heads, &self.runs]
             .into_iter()
-            .filter_map(move |marks| marks.get(scope))
-            .flat_map(|marks| marks.keys().copied())
+            .any(|rows| rows.get(scope).is_some_and(|marks| !marks.is_empty()))
     }
 
     /// Adds every mark of `other`, keeping the later time of a shared mark.
@@ -141,12 +160,7 @@ impl Document {
             for (scope, sources) in other.marks(retention) {
                 let mine = self.marks_mut(retention).entry(scope.clone()).or_default();
                 for (source, time) in sources {
-                    let entry = mine.entry(*source).or_insert_with(|| time.clone());
-                    if time.agent() != entry.agent() {
-                        *entry = Mark::Legacy(time.time().max(entry.time()));
-                    } else if time.time() > entry.time() {
-                        *entry = time.clone();
-                    }
+                    merge_mark(mine, *source, time);
                 }
             }
         }
@@ -156,7 +170,17 @@ impl Document {
                 .or_default()
                 .extend(sources);
         }
+        self.sessions.merge(&other.sessions);
         self.version = self.version.max(other.version);
+    }
+}
+
+fn merge_mark(marks: &mut BTreeMap<Source, Mark>, source: Source, incoming: &Mark) {
+    let existing = marks.entry(source).or_insert_with(|| incoming.clone());
+    if incoming.agent() != existing.agent() {
+        *existing = Mark::Legacy(incoming.time().max(existing.time()));
+    } else if incoming.time() > existing.time() {
+        *existing = incoming.clone();
     }
 }
 
@@ -173,7 +197,15 @@ fn load(path: &Path) -> io::Result<Option<Document>> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid());
     }
-    let value: Value = serde_json::from_slice(&bytes)?;
+    decode(&bytes).map(Some)
+}
+
+fn decode(bytes: &[u8]) -> io::Result<Document> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid private-content marks");
+    if format::requires_v4(bytes)? {
+        return format::read_v4(bytes).map_err(Into::into);
+    }
+    let value: Value = serde_json::from_slice(bytes)?;
     let document = match value.get("version").and_then(Value::as_u64) {
         // Read as head marks, which never expire: version 1 did not record
         // whether a scope was a head, and a head's marks must not lapse.
@@ -214,35 +246,158 @@ fn load(path: &Path) -> io::Result<Option<Document>> {
     {
         return Err(invalid());
     }
-    Ok(Some(document))
+    Ok(document)
 }
 
-/// Written atomically, owner-only: a temporary file, synced, renamed over the
-/// target, then the directory synced.
+/// Validate an existing snapshot without opening or changing its file.
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+pub(crate) fn validate_snapshot(bytes: &[u8]) -> io::Result<()> {
+    decode(bytes).map(drop)
+}
+
+#[derive(Debug)]
+pub(crate) enum ReplaceError {
+    /// The target was not replaced.
+    BeforeRename(io::Error),
+    /// The target may have been replaced, but the result is not confirmed
+    /// durable. Recover the surviving image before publishing it.
+    AfterRename(io::Error),
+}
+
+/// Write an owner-only file atomically, without distinguishing the phase of
+/// a failure. A failed directory sync still returns its original I/O error.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let directory = path.parent().expect("private-content directory");
-    let temporary = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = (|| -> io::Result<()> {
-        cerebellum_core::private_fs::create_dir_all(directory)?;
-        let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
-        // Windows cannot open a directory for syncing; its replace is the
-        // durability boundary, as it is for the format floor writer.
-        #[cfg(unix)]
-        File::open(directory)?.sync_all()?;
-        Ok(())
-    })();
-    if written.is_err() {
+    replace_atomically(path, bytes, sync_directory).map_err(|error| match error {
+        ReplaceError::BeforeRename(error) | ReplaceError::AfterRename(error) => error,
+    })
+}
+
+/// Write and sync an owner-only temporary file, then rename it over the
+/// target. The caller supplies its directory sync so it can also use the
+/// same sync to recover durability after a rename.
+pub(crate) fn replace_atomically(
+    path: &Path,
+    bytes: &[u8],
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), ReplaceError> {
+    let directory = path
+        .parent()
+        .expect("directory of an atomically written file");
+    rename_into_place(path, directory, bytes)?;
+    sync_parent(directory).map_err(ReplaceError::AfterRename)
+}
+
+fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
+    cerebellum_core::private_fs::create_dir_all_durable(directory)
+        .map_err(ReplaceError::BeforeRename)?;
+    let (temporary, mut file) = loop {
+        let temporary = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match cerebellum_core::private_fs::create_new_file(&temporary) {
+            Ok(file) => break (temporary, file),
+            // A crash can strand a temporary file. Leave it alone, including
+            // when the OS has reused the old process ID.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(ReplaceError::BeforeRename(error)),
+        }
+    };
+    // On Windows File::sync_all calls FlushFileBuffers for this open temp.
+    let prepared = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = prepared
+        .map_err(ReplaceError::BeforeRename)
+        .and_then(|()| rename_prepared(&temporary, path));
+    if matches!(result, Err(ReplaceError::BeforeRename(_))) {
         let _ = fs::remove_file(temporary);
     }
-    written
+    result
+}
+
+#[cfg(not(windows))]
+fn rename_prepared(temporary: &Path, path: &Path) -> Result<(), ReplaceError> {
+    fs::rename(temporary, path).map_err(ReplaceError::BeforeRename)
+}
+
+#[cfg(windows)]
+fn rename_prepared(temporary: &Path, path: &Path) -> Result<(), ReplaceError> {
+    cerebellum_windows::profile_fs::rename_write_through(temporary, path, true)
+        .map_err(|error| windows_rename_failure(temporary, error))
+}
+
+#[cfg(windows)]
+fn windows_rename_failure(temporary: &Path, error: io::Error) -> ReplaceError {
+    // A write-through failure alone does not establish that the namespace
+    // is unchanged. Only a source that is still present proves that here.
+    match temporary.try_exists() {
+        Ok(true) => ReplaceError::BeforeRename(error),
+        Ok(false) | Err(_) => ReplaceError::AfterRename(error),
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_move_error_with_a_vanished_temp_has_an_unknown_outcome() {
+    let home = format_tests::Scratch::new();
+    let target = home.marks();
+    let temp = target.with_extension("tmp");
+    fs::write(&temp, b"new image").unwrap();
+    let error = || io::Error::other("injected write-through failure");
+    assert!(matches!(
+        windows_rename_failure(&temp, error()),
+        ReplaceError::BeforeRename(_)
+    ));
+    rename_prepared(&temp, &target).unwrap();
+    assert!(matches!(
+        windows_rename_failure(&temp, error()),
+        ReplaceError::AfterRename(_)
+    ));
+    assert_eq!(fs::read(target).unwrap(), b"new image");
+}
+
+/// Make the entries of `directory` durable. Windows cannot open a directory
+/// for syncing; its replace is the durability boundary, as it is for the
+/// format floor writer, so there only a test fault can make this fail.
+pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    directory_faults::check(directory)?;
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
+/// Deterministic directory sync faults for tests, keyed by directory so tests
+/// running in parallel never see each other's faults.
+#[cfg(test)]
+pub(crate) mod directory_faults {
+    use std::{
+        collections::BTreeMap,
+        io,
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    static FAILING: Mutex<BTreeMap<PathBuf, io::ErrorKind>> = Mutex::new(BTreeMap::new());
+
+    /// Every later sync of `directory` fails with `kind` until [`clear`].
+    pub(crate) fn fail(directory: &Path, kind: io::ErrorKind) {
+        FAILING.lock().unwrap().insert(directory.to_owned(), kind);
+    }
+
+    pub(crate) fn clear(directory: &Path) {
+        FAILING.lock().unwrap().remove(directory);
+    }
+
+    pub(super) fn check(directory: &Path) -> io::Result<()> {
+        match FAILING.lock().unwrap().get(directory) {
+            Some(kind) => Err(io::Error::new(*kind, "injected directory fault")),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The in-use marker. A successor that finds it answers every query as marked
@@ -258,10 +413,9 @@ struct Marker {
     started_ms: u64,
     fail_closed_until_ms: u64,
     /// Written only by a clean shutdown that persisted every mark it made
-    /// while an inherited window was still open. The successor then honours
-    /// just the recorded window instead of starting a new one, so restarts
-    /// inside a window do not extend it for good. Builds that predate the
-    /// field ignore it and read the same recorded window.
+    /// while an inherited window was still open. The successor uses the
+    /// recorded bounds, including 24 hours from this process's start, rather
+    /// than adding 24 hours from discovery. Older readers use the same bounds.
     #[serde(default, skip_serializing_if = "is_false")]
     clean_shutdown: bool,
 }
@@ -324,10 +478,19 @@ struct State {
     /// Some mark made by this process may not be on disk, so a clean shutdown
     /// keeps the in-use marker.
     unpersisted: bool,
+    // A snapshot can clear pending writes only if no newer write came due.
+    write_generation: u64,
+    // A delivery with no key cannot be represented even after disk repair.
+    keyless: bool,
     /// A previous process left its in-use marker: answer everything marked
     /// until then.
     inherited_until_ms: u64,
     started_ms: u64,
+    /// The label categories activated moves made effective, per agent, as the
+    /// agent-data checkpoint last read them. Kept apart from `document`, so
+    /// the label file never stores them. `None` while that checkpoint can't
+    /// be read: every query then answers marked. See [`activated`].
+    activated: Option<activated::Activated>,
 }
 
 impl State {
@@ -340,15 +503,20 @@ impl State {
             load_failed: false,
             marker_missing: false,
             unpersisted: false,
+            write_generation: 0,
+            keyless: false,
             inherited_until_ms: 0,
             started_ms,
+            activated: Some(activated::Activated::new()),
         }
     }
 
     fn fails_closed(&self, now: u64) -> bool {
         self.write_failed
+            || self.keyless
             || self.marker_missing
             || self.load_failed
+            || self.activated.is_none()
             || now < self.inherited_until_ms
     }
 }
@@ -363,6 +531,12 @@ pub(crate) struct PrivateContent {
     write_deadline_ms: AtomicU64,
     #[cfg(test)]
     pub(crate) write_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    pub(crate) before_parent_fence: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    delivery_clock: Option<Arc<AtomicU64>>,
+    #[cfg(test)]
+    pub(crate) after_write_snapshot: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl PrivateContent {
@@ -375,11 +549,30 @@ impl PrivateContent {
             write_deadline_ms: AtomicU64::new(crate::budgets::PRIVATE_CONTENT_WRITE.cap_ms),
             #[cfg(test)]
             write_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_parent_fence: Mutex::new(None),
+            #[cfg(test)]
+            delivery_clock: None,
+            #[cfg(test)]
+            after_write_snapshot: Mutex::new(None),
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_delivery_clock(&mut self, clock: Arc<AtomicU64>) {
+        self.delivery_clock = Some(clock);
+    }
+
+    fn delivery_now(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.delivery_clock {
+            return clock.load(Ordering::Relaxed);
+        }
+        crate::wall_clock_ms()
+    }
+
     pub(crate) fn production() -> Self {
-        match cerebellum_core::platform_dirs::data_home() {
+        let store = match cerebellum_core::platform_dirs::data_home() {
             Some(home) => Self::open(
                 cerebellum_core::format_floor::module_directory(&home)
                     .join("private-content")
@@ -392,7 +585,12 @@ impl PrivateContent {
                 store.state.lock().unwrap().marker_missing = true;
                 store
             }
-        }
+        };
+        // Startup reads the move checkpoint's activated labels right after
+        // this (see `agent_data::Participant::publish_view_at_start`); until
+        // then no query can clear a session.
+        store.publish_activated(None);
+        store
     }
 
     /// Opens the store at startup, before the first route is served: loads
@@ -445,7 +643,9 @@ impl PrivateContent {
     pub(crate) fn health(&self) -> &'static str {
         let state = self.state.lock().unwrap();
         let now = crate::wall_clock_ms();
-        if state.write_failed || state.marker_missing || state.load_failed {
+        if state.activated.is_none() {
+            "activated_view_unavailable"
+        } else if state.write_failed || state.marker_missing || state.load_failed || state.keyless {
             "unreadable"
         } else if now < state.inherited_until_ms {
             "unclean_shutdown"
@@ -458,9 +658,9 @@ impl PrivateContent {
     /// the in-use marker only when every mark this process made reached the
     /// file and no earlier unclean shutdown's window is still open. With every
     /// mark persisted but a window open, it records the clean shutdown and
-    /// that window, so the next start keeps answering marked until the window
-    /// ends and no longer. Otherwise the running marker stays and the next
-    /// start treats it as a crash.
+    /// that window. The start time in the marker can extend the next reader's
+    /// window (see `Marker::recorded_until`). Otherwise the running marker
+    /// stays and the next start treats it as a crash.
     pub(crate) fn shut_down_cleanly(&self) {
         self.shut_down_cleanly_at(crate::wall_clock_ms());
     }
@@ -470,7 +670,15 @@ impl PrivateContent {
             return;
         };
         let state = self.state.lock().unwrap();
-        if state.unpersisted || state.write_failed || state.marker_missing || state.load_failed {
+        // A missed write deadline always leaves the running marker, even if a
+        // later write repairs the store for this process's queries.
+        if state.unpersisted
+            || state.failures != 0
+            || state.write_failed
+            || state.marker_missing
+            || state.load_failed
+            || state.keyless
+        {
             return;
         }
         if now < state.inherited_until_ms {
@@ -491,14 +699,55 @@ impl PrivateContent {
     pub(crate) fn state_for_test(&self) -> (Vec<String>, Vec<String>) {
         let state = self.state.lock().unwrap();
         (
-            state.document.heads.keys().cloned().collect(),
-            state.document.runs.keys().cloned().collect(),
+            state
+                .document
+                .heads
+                .keys()
+                .cloned()
+                .chain(
+                    state
+                        .document
+                        .sessions
+                        .heads
+                        .keys()
+                        .map(|key| key.scope_ref.clone()),
+                )
+                .collect(),
+            state
+                .document
+                .runs
+                .keys()
+                .cloned()
+                .chain(
+                    state
+                        .document
+                        .sessions
+                        .runs
+                        .keys()
+                        .map(|key| key.scope_ref.clone()),
+                )
+                .collect(),
         )
     }
 
     #[cfg(test)]
-    pub(crate) fn write_idle(&self) -> bool {
-        self.workers.available() == 1
+    pub(crate) async fn wait_for_writer(&self) {
+        tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+            loop {
+                drop(self.workers.acquire().await);
+                {
+                    let state = self.state.lock().unwrap();
+                    if !state.unpersisted || state.write_failed {
+                        break;
+                    }
+                }
+                // A propagation may have scheduled a write whose task has
+                // not yet taken the permit.
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("private-content writer did not finish");
     }
 
     /// A shared build server's disk can take longer than the production
@@ -513,31 +762,13 @@ impl PrivateContent {
 
     #[cfg(test)]
     pub(crate) fn answer(&self, scopes: &[&str], now: u64) -> Value {
-        self.answer_agents(scopes, &[], now)
-    }
-
-    fn answer_agents(&self, scopes: &[&str], agents: &[Option<String>], now: u64) -> Value {
         let mut state = self.state.lock().unwrap();
         prune(&mut state.document, now);
-        let mut sources: BTreeSet<_> =
-            if state.fails_closed(now) || agents.iter().any(Option::is_none) {
-                SOURCES.into_iter().collect()
-            } else {
-                scopes
-                    .iter()
-                    .flat_map(|scope| state.document.sources(scope))
-                    .collect()
-            };
-        for agent in agents.iter().flatten() {
-            if let Some(marks) = state.document.agents.get(agent) {
-                sources.extend(marks);
-            }
+        if state.fails_closed(now) || scopes.iter().any(|scope| state.document.legacy_hit(scope)) {
+            recorder::closed_answer()
+        } else {
+            json!({"private_content": false, "sources": []})
         }
-        // Broca's v1 decoder accepts only these three source words.
-        if sources.remove(&Source::Unattributed) {
-            sources.extend(SOURCES);
-        }
-        json!({"private_content": !sources.is_empty(), "sources": sources})
     }
 
     /// Marks one scope directly. Replies mark through `mark_delivered`.
@@ -570,10 +801,12 @@ impl PrivateContent {
 
     /// Records the marks in memory. Returns the failure count to write
     /// against when the file must be written, `None` when it need not be.
+    #[cfg(test)]
     fn record(&self, targets: &[(String, Retention)], sources: &[Source], now: u64) -> Option<u64> {
         self.record_agent(targets, sources, now, None)
     }
 
+    #[cfg(test)]
     fn record_agent(
         &self,
         targets: &[(String, Retention)],
@@ -581,62 +814,10 @@ impl PrivateContent {
         now: u64,
         agent: Option<&str>,
     ) -> Option<u64> {
-        let mut state = self.state.lock().unwrap();
-        prune(&mut state.document, now);
-        let mut needed = false;
-        for (scope, retention) in targets {
-            for source in sources {
-                let previous = state
-                    .document
-                    .marks(*retention)
-                    .get(scope)
-                    .and_then(|marks| marks.get(source));
-                // An old unattributed read must not become somebody's private
-                // read by inference. Conflicting ownership also stays unknown.
-                let agent = agent
-                    .filter(|id| !id.is_empty())
-                    .filter(|id| previous.is_none_or(|mark| mark.agent() == Some(*id)));
-                state
-                    .document
-                    .marks_mut(*retention)
-                    .entry(scope.clone())
-                    .or_default()
-                    .insert(
-                        *source,
-                        match agent {
-                            Some(agent_id) => Mark::Attributed {
-                                at_ms: now,
-                                agent_id: agent_id.to_owned(),
-                            },
-                            None => Mark::Legacy(now),
-                        },
-                    );
-                if agent.is_some() {
-                    state.document.version = 3;
-                }
-                // Memory always holds the newest timestamp, but the file is
-                // rewritten only for a new (scope, source) pair or, for a run,
-                // when the persisted timestamp is at least an hour old, so
-                // repeated reads do not each wait on the disk. After a crash a
-                // run's mark can therefore expire up to an hour early against
-                // its 24-hour retention. Head marks never expire, so once on
-                // disk they never need rewriting.
-                let saved = state
-                    .persisted
-                    .marks(*retention)
-                    .get(scope)
-                    .and_then(|marks| marks.get(source));
-                needed |= match (retention, saved) {
-                    (_, None) => true,
-                    (_, Some(saved)) if saved.agent() != agent => true,
-                    (Retention::Head, Some(_)) => false,
-                    (Retention::Run, Some(saved)) => now.saturating_sub(saved.time()) >= REFRESH_MS,
-                };
-            }
-        }
-        self.path.as_ref()?;
-        let repairable = state.write_failed || state.marker_missing || state.load_failed;
-        (needed || repairable).then_some(state.failures)
+        targets.iter().fold(None, |pending, (scope, retention)| {
+            self.record_legacy(scope, *retention, sources, now, agent)
+                .or(pending)
+        })
     }
 
     async fn write(self: &Arc<Self>, failures: u64, now: u64) -> bool {
@@ -661,7 +842,7 @@ impl PrivateContent {
                             hook();
                         }
                     }
-                    let written = store.persist(failures);
+                    let written = store.persist(failures, now);
                     if written.is_err() {
                         store.extend_marker(now);
                     }
@@ -704,7 +885,7 @@ impl PrivateContent {
 
     /// Writes the current document atomically. `failures` is the failure
     /// count seen when the mark that needed this write was recorded.
-    fn persist(&self, failures: u64) -> io::Result<()> {
+    fn persist(&self, failures: u64, now: u64) -> io::Result<()> {
         let path = self.path.as_ref().expect("durable marks path");
         if self.state.lock().unwrap().load_failed {
             // The file's marks were never read. Read them now, or leave the
@@ -712,7 +893,9 @@ impl PrivateContent {
             // every scope it recorded.
             let loaded = load(path)?;
             let mut state = self.state.lock().unwrap();
-            if let Some(loaded) = loaded {
+            if let Some(mut loaded) = loaded {
+                prune(&mut loaded, now);
+                prune(&mut state.document, now);
                 state.document.merge(&loaded);
                 state.persisted = loaded;
             }
@@ -733,8 +916,25 @@ impl PrivateContent {
             )?;
             self.state.lock().unwrap().marker_missing = false;
         }
-        let document = self.state.lock().unwrap().document.clone();
-        let bytes = serde_json::to_vec(&document).expect("marks serialize");
+        let floor = read_floors(self.floor.path().expect("durable floor path"))
+            .map_err(io::Error::other)?;
+        let version = floor.get(PRIVATE_CONTENT_FORMAT.name).copied().unwrap_or(0);
+        PRIVATE_CONTENT_FORMAT
+            .refuse_newer(version)
+            .map_err(io::Error::other)?;
+        let (mut document, generation) = {
+            let state = self.state.lock().unwrap();
+            (state.document.clone(), state.write_generation)
+        };
+        #[cfg(test)]
+        {
+            let hook = self.after_write_snapshot.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        document.version = document.version.max(version);
+        let bytes = format::write_document(&document)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(io::Error::other("private-content marks exceed size limit"));
         }
@@ -748,12 +948,16 @@ impl PrivateContent {
         // Recorded while still holding the writer permit, so the persisted
         // copy always matches the newest file on disk.
         let mut state = self.state.lock().unwrap();
+        state.document.version = state.document.version.max(document.version);
         state.persisted = document;
         // If another mark's write failed or timed out after this mark read the
         // failure count, this write does not clear the failed state; the next
         // write, which reads the updated count, can.
         if state.failures == failures {
             state.write_failed = false;
+            if state.write_generation == generation {
+                state.unpersisted = false;
+            }
         }
         Ok(())
     }
@@ -765,6 +969,7 @@ fn prune(document: &mut Document, now: u64) {
         sources.retain(|_, mark| now.saturating_sub(mark.time()) < RETENTION_MS);
         !sources.is_empty()
     });
+    document.sessions.prune(now);
 }
 
 /// Browser reply fields that never carry page or screen content. Paths name
@@ -971,38 +1176,6 @@ pub(crate) async fn send_reply(
     crate::send(writer, response).await
 }
 
-/// Codemode runs and flows keep their marks 24 hours; heads and other agent
-/// scopes keep theirs for life. An unstamped route counts as a head.
-fn retention(stamp: &subc_protocol::scope::ScopeStamp) -> Retention {
-    if stamp.attributes.run_id.is_some()
-        || stamp.attributes.flow_id.is_some()
-        || stamp.kind == subc_protocol::scope::ScopeKind::Ephemeral
-    {
-        Retention::Run
-    } else {
-        Retention::Head
-    }
-}
-
-/// The scopes a reply delivered to `facts` marks: the calling scope, and the
-/// parent it names. A run's or flow's output returns to the agent that started
-/// it, so that agent's scope holds the content too, and its other runs inherit
-/// the mark through it. The parent named by the stamp is marked whatever its
-/// link state: marking a scope that did not receive the content only costs a
-/// consent card, while missing the real head would leak.
-fn mark_targets(facts: &AcceptedBindFacts) -> Vec<(String, Retention)> {
-    let Some(stamp) = facts.scope.as_ref() else {
-        return vec![(facts.identity.conversation_key.clone(), Retention::Head)];
-    };
-    let mut targets = vec![(stamp.scope_ref.clone(), retention(stamp))];
-    if let Some(parent) = &stamp.parent {
-        if parent.scope_ref != stamp.scope_ref {
-            targets.push((parent.scope_ref.clone(), Retention::Head));
-        }
-    }
-    targets
-}
-
 pub(crate) async fn mark_delivered(
     planes: &Planes,
     facts: &AcceptedBindFacts,
@@ -1061,47 +1234,9 @@ pub(crate) async fn write_delivery_marks(
     if sources.is_empty() {
         return;
     }
-    let now = crate::wall_clock_ms();
-    let mut pending = None;
-    for target in mark_targets(facts) {
-        let agent = facts
-            .scope
-            .as_ref()
-            .filter(|stamp| stamp.scope_ref == target.0)
-            .and_then(|stamp| stamp.attributes.agent_id.clone())
-            .or_else(|| agent_marks::bound_agent(planes, &target.0));
-        if let Some(failures) =
-            planes
-                .private_content
-                .record_agent(&[target], sources, now, agent.as_deref())
-        {
-            pending = Some(failures);
-        }
-    }
-    if let Some(failures) = pending {
+    let now = planes.private_content.delivery_now();
+    if let Some(failures) = delivery::record(planes, facts, sources, now) {
         planes.private_content.write(failures, now).await;
-    }
-}
-
-impl PrivateContent {
-    /// Copies a run's marks to the parent Broca names for it, so the parent
-    /// and its other runs answer marked too. The answer never waits for the
-    /// copy to reach the file.
-    fn propagate(self: &Arc<Self>, scope: &str, parent: &str, now: u64) {
-        let sources: Vec<Source> = {
-            let mut state = self.state.lock().unwrap();
-            prune(&mut state.document, now);
-            let mine: BTreeSet<_> = state.document.sources(scope).collect();
-            mine.into_iter().collect()
-        };
-        if sources.is_empty() || scope == parent {
-            return;
-        }
-        if let Some(failures) = self.record(&[(parent.to_owned(), Retention::Head)], &sources, now)
-        {
-            let store = Arc::clone(self);
-            tokio::spawn(async move { store.write(failures, now).await });
-        }
     }
 }
 
@@ -1142,89 +1277,17 @@ pub(crate) async fn handle(
         )
         .await;
     }
-    let parsed = (|| {
-        let params = request
-            .get("params")
-            .and_then(Value::as_object)
-            .ok_or(("params", "wrong_type"))?;
-        if let Some(field) = params
-            .keys()
-            .find(|field| !matches!(field.as_str(), "scope_ref" | "parent_scope_ref"))
-        {
-            return Err((field.as_str(), "unknown_field"));
-        }
-        let scope = match params.get("scope_ref") {
-            Some(Value::String(scope)) if !scope.is_empty() => scope.as_str(),
-            Some(Value::String(_)) => return Err(("scope_ref", "empty_value")),
-            Some(_) => return Err(("scope_ref", "wrong_type")),
-            None => return Err(("scope_ref", "missing_field")),
-        };
-        let parent = match params.get("parent_scope_ref") {
-            Some(Value::String(scope)) if !scope.is_empty() => Some(scope.as_str()),
-            Some(Value::String(_)) => return Err(("parent_scope_ref", "empty_value")),
-            Some(_) => return Err(("parent_scope_ref", "wrong_type")),
-            None => None,
-        };
-        Ok((scope, parent))
-    })();
-    let (scope, parent) = match parsed {
+    let scopes = match crate::broker_scopes::Requested::query(request) {
         Ok(parsed) => parsed,
         Err((field, reason)) => {
             return crate::send_invalid_request_response(
-                writer, ver, channel, epoch, corr, field, reason,
+                writer, ver, channel, epoch, corr, &field, reason,
             )
             .await
         }
     };
-    let scopes = scope_union(planes, scope, parent);
-    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let reply = agent_marks::query(planes, &scopes).await;
     crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await
-}
-
-/// The scopes a query for `scope` covers.
-///
-/// Both Broca operations answer from this one union: `private_content.query`
-/// asks whether any of these scopes read private content, and `image.resolve`
-/// lets a handle captured under any of them be fetched if its stamped epoch
-/// is still live. The union describes reach, not a scope's liveness.
-///
-/// The union is the requested scope; for every route bound with that scope ref
-/// whose linked head still resolves, that head's scope; and the parent Broca
-/// names, for a run that never opened a cerebellum route (for example, source
-/// pasted after a head's read). A run's marks are copied to that named parent
-/// on the way, so its other runs inherit them.
-pub(crate) fn scope_union(planes: &Planes, scope: &str, parent: Option<&str>) -> Vec<String> {
-    let now = crate::wall_clock_ms();
-    let runs: Vec<_> = planes
-        .routes
-        .inner
-        .read()
-        .unwrap()
-        .values()
-        .filter_map(|facts| facts.scope.as_ref())
-        .filter(|stamp| stamp.scope_ref == scope)
-        .cloned()
-        .collect();
-    let mut scopes: Vec<String> = vec![scope.to_owned()];
-    for run in &runs {
-        if let Some(head) = planes
-            .routes
-            .run_head(run)
-            .ok()
-            .and_then(|head| head.scope.map(|stamp| stamp.scope_ref))
-        {
-            scopes.push(head);
-        }
-        if let Some(parent) = &run.parent {
-            scopes.push(parent.scope_ref.clone());
-        }
-    }
-    if let Some(parent) = parent {
-        planes.private_content.propagate(scope, parent, now);
-        scopes.push(parent.to_owned());
-    }
-    scopes
 }
 
 #[cfg(test)]
@@ -1272,10 +1335,8 @@ mod marker_tests {
         assert!(!marked(&successor, found + DAY));
     }
 
-    /// A clean shutdown inside an inherited window records that window, and
-    /// the next start honours exactly it rather than opening a new day. A
-    /// crash after that start still extends the window from when its marker
-    /// is found.
+    /// The process that first discovers a crash records its own start plus
+    /// one day. A later crash extends the window from its discovery.
     #[test]
     fn a_clean_shutdown_keeps_only_its_window_and_a_later_crash_extends_it() {
         let scratch = scratch();
@@ -1305,6 +1366,29 @@ mod marker_tests {
         assert!(marked(&fourth, window + 1));
         assert!(marked(&fourth, found + DAY - 1));
         assert!(!marked(&fourth, found + DAY));
+    }
+
+    #[test]
+    fn a_second_clean_handoff_can_extend_the_window_from_the_previous_start() {
+        let scratch = scratch();
+        let path = scratch.0.join(FILE_NAME);
+        drop(PrivateContent::open_at(path.clone(), 1_000));
+        let found = 2_000;
+        let first = PrivateContent::open_at(path.clone(), found);
+        first.shut_down_cleanly_at(found + 10);
+        drop(first);
+
+        let hour = 3_600_000;
+        let second_start = found + 2 * hour;
+        let second = PrivateContent::open_at(path.clone(), second_start);
+        assert!(marked(&second, second_start));
+        second.shut_down_cleanly_at(second_start + 10);
+        drop(second);
+
+        let next = PrivateContent::open_at(path, found + 3 * hour);
+        assert!(marked(&next, found + DAY));
+        assert!(marked(&next, second_start + DAY - 1));
+        assert!(!marked(&next, second_start + DAY));
     }
 
     /// A build from before the clean-shutdown field reads its marker with
@@ -1337,7 +1421,7 @@ mod marker_tests {
 #[cfg(test)]
 mod growth_tests {
     use super::*;
-    use subc_protocol::scope::{ScopeKind, ScopeParent, ScopeStamp};
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 
     struct Scratch(PathBuf);
 
@@ -1352,13 +1436,21 @@ mod growth_tests {
     /// retire them without making historical privacy queries answer public.
     #[tokio::test]
     async fn audit_worker_head_growth_reaches_the_cap_and_then_fails_closed() {
+        const EIGHT_MIB: u64 = 8 * 1024 * 1024;
+        assert_eq!(MAX_BYTES, EIGHT_MIB);
         let scratch = Scratch(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../../target/scratch/private-content-growth-{}-{}",
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         )));
         cerebellum_core::private_fs::create_dir_all(&scratch.0).unwrap();
-        let store = Arc::new(PrivateContent::open_at(scratch.0.join(FILE_NAME), 1));
+        let path = scratch.0.join(FILE_NAME);
+        fs::write(
+            &path,
+            br#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#,
+        )
+        .unwrap();
+        let store = Arc::new(PrivateContent::open_at(path.clone(), 1));
         // This test is about the size cap, not the write deadline: a loaded
         // test run can take longer than the production deadline to fsync,
         // which would fail the store closed for the wrong reason.
@@ -1366,52 +1458,85 @@ mod growth_tests {
         let principal = subc_protocol::Principal::Reserved {
             module_id: "prefrontal".into(),
         };
-        let mut facts = AcceptedBindFacts::from_bind(
-            &subc_protocol::BindIdentity::new("fixture", "conversation"),
-            Some(principal.clone()),
-            None,
-            None,
-            &subc_protocol::RouteTarget::ManagementSurface {
-                module_id: "cerebellum".into(),
-            },
-        )
-        .with_scope(Some(
-            ScopeStamp::new(principal.clone(), "worker", 1, ScopeKind::Worker)
-                .with_parent(Some(ScopeParent::new(principal, "head", 1))),
-        ));
+        let mut stamp = ScopeStamp::new(principal, "worker", 0, ScopeKind::Worker)
+            .with_attributes(ScopeAttributes::new().with_agent_id(Some("agent".into())));
+        let retention = delivery::retention(&stamp);
+        assert_eq!(retention, Retention::Head);
 
-        for range in [0..100, 100..100_000] {
-            let mut targets = Vec::new();
-            for worker in range.clone() {
-                facts.scope.as_mut().unwrap().scope_ref =
-                    format!("worker:agent-0123456789abcdef:task-{worker:032x}");
-                let worker_targets = mark_targets(&facts);
-                assert!(worker_targets
-                    .iter()
-                    .all(|(_, retention)| *retention == Retention::Head));
-                targets.extend(worker_targets);
-            }
-            let failures = store.record(&targets, &[Source::SignedInSite], 1).unwrap();
-            assert_eq!(
-                store.state.lock().unwrap().document.heads.len(),
-                range.end + 1
-            );
-            if range.end == 100 {
-                store.write(failures, 1).await;
-                assert_eq!(store.answer(&["unmarked"], 1)["private_content"], false);
-            } else {
-                let error = store.persist(failures).unwrap_err();
-                assert_eq!(error.to_string(), "private-content marks exceed size limit");
-                store.write(failures, 1).await;
-            }
+        let record = |stamp: &ScopeStamp| {
+            store.record_exact(
+                &SessionKey::from_stamp(stamp).unwrap(),
+                retention,
+                &[Source::SignedInSite],
+                1,
+                Some("agent"),
+            )
+        };
+        let worker_ref = |worker| format!("worker:agent-0123456789abcdef:task-{worker:032x}");
+        let mut failures = None;
+        for worker in 0..100 {
+            stamp.scope_ref = worker_ref(worker);
+            failures = record(&stamp);
         }
+        assert!(store.write(failures.unwrap(), 1).await);
+        let mut probe = stamp.clone();
+        for worker in 0..100 {
+            probe.scope_ref = worker_ref(worker);
+            assert_eq!(
+                store.answer_exact_at(&probe, 1)["sources"],
+                json!(["signed_in_site"]),
+                "worker {worker}"
+            );
+        }
+        let original = stamp.clone();
+        let original_size = fs::metadata(&path).unwrap().len();
+
+        // Reusing an opaque ref does not bound its permanent history: each
+        // epoch adds a row. Measure one row on disk, then use equally wide
+        // epoch numbers so the next row after the last fitting one overflows.
+        let first = 100_000;
+        stamp.scope_epoch = first;
+        assert!(store.write(record(&stamp).unwrap(), 1).await);
+        let size = fs::metadata(&path).unwrap().len();
+        assert!(size > original_size);
+        let row_bytes = size - original_size;
+        let remaining = (EIGHT_MIB - size) / row_bytes;
+        assert!(remaining > 0);
+        let over_limit = first + remaining + 1;
+        assert!(over_limit < 1_000_000);
+        for epoch in first + 1..over_limit {
+            stamp.scope_epoch = epoch;
+            failures = record(&stamp);
+        }
+        assert!(store.write(failures.unwrap(), 1).await);
+        let before = fs::read(&path).unwrap();
+        assert_eq!(before.len() as u64, size + remaining * row_bytes);
+        assert!(before.len() as u64 <= EIGHT_MIB);
+        assert!(before.len() as u64 + row_bytes > EIGHT_MIB);
         let later = 1 + RETENTION_MS * 3;
+        for retained in [&original, &stamp] {
+            assert_eq!(
+                store.answer_exact_at(retained, later)["sources"],
+                json!(["signed_in_site"])
+            );
+        }
+        stamp.scope_epoch = over_limit;
+        assert_eq!(store.answer_exact_at(&stamp, later)["sources"], json!([]));
+        let floor = scratch.0.join("format-floor.json");
+        let prior_floor = fs::read(&floor).unwrap();
+        let failures = record(&stamp).unwrap();
+        let error = store.persist(failures, 1).unwrap_err();
+        assert_eq!(error.to_string(), "private-content marks exceed size limit");
+        assert!(!store.write(failures, 1).await);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(floor).unwrap(), prior_floor);
+        assert_eq!(store.health(), "unreadable");
         let answer = store.answer(&["unmarked"], later);
         assert_eq!(answer["private_content"], true);
         assert_eq!(answer["sources"], serde_json::to_value(SOURCES).unwrap());
         let state = store.state.lock().unwrap();
-        assert_eq!(state.document.heads.len(), 100_001);
-        assert!(state.document.runs.is_empty());
+        assert_eq!(state.document.sessions.heads.len() as u64, 102 + remaining);
+        assert!(state.document.sessions.runs.is_empty());
         assert!(state.write_failed);
     }
 }

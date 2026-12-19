@@ -1,0 +1,81 @@
+{
+  "queries": [
+    {
+      "answer": {
+        "private_content": true,
+        "sources": [
+          "desktop_app"
+        ]
+      },
+      "fonso": "agent-x",
+      "session": "probe"
+    }
+  ],
+  "requests": [
+    {
+      "method": "agent_data.status",
+      "params": {
+        "cutId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      },
+      "result": {
+        "step": "exported"
+      }
+    },
+    {
+      "method": "agent_data.prepare",
+      "params": {
+        "cutId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      },
+      "result": {
+        "external": [],
+        "items": []
+      }
+    },
+    {
+      "method": "agent_data.export",
+      "params": {
+        "cutId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      },
+      "result": {
+        "items": []
+      }
+    },
+    {
+      "method": "agent_data.diverged",
+      "params": {
+        "cutId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "refs": [
+          {
+            "ref": "agent-x",
+            "ref_kind": "agent"
+          }
+        ]
+      },
+      "result": {
+        "refs": [
+          {
+            "state": "advanced"
+          }
+        ]
+      }
+    }
+  ]
+}

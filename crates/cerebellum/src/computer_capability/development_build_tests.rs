@@ -562,7 +562,7 @@ async fn other_callers_operator_refusals_remain_byte_identical() {
     let expected = serde_json::to_vec(&json!({
         "outcome":"authorization_denied",
         "reason":"operator_app_blocked",
-        "remedy":"The agent may not use this app, because it confirms the person's own actions; nothing was read or done in it, and nobody was asked. No agent may use it, so ask the person to act in the app themselves.",
+        "remedy":"The Fonso may not use this app, because it confirms the person's own actions; nothing was read or done in it, and nobody was asked. No Fonso may use it, so ask the person to act in the app themselves.",
         "screen_lock_state":"unknown",
     })).unwrap();
     for caller in [head(OTHER_AGENT), unattested, worker] {
@@ -1022,4 +1022,81 @@ async fn list_apps_shows_development_builds_to_ckdesk_alone() {
         expected.sort();
         assert_eq!(listed, expected, "{caller:?}: {reply}");
     }
+}
+
+/// Windows shell, sign-in, lock and protection surfaces are refused by name
+/// before any process is resolved or grant looked up, even when one is
+/// running and verifiable; an ordinary packaged app still reaches resolution.
+#[tokio::test]
+async fn windows_protected_surfaces_are_refused_before_any_grant_lookup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Counting {
+        resolved: AtomicUsize,
+        code: AtomicUsize,
+    }
+    struct Resolver(Arc<Counting>);
+    impl TargetResolver for Resolver {
+        fn resolve(&self, bundle_identity: &str) -> TargetResolution {
+            self.0.resolved.fetch_add(1, Ordering::SeqCst);
+            // Every target would resolve, so only an earlier refusal stops it.
+            TargetResolution::Resolved(ProcessGrant {
+                pid: 7200,
+                bundle_identity: bundle_identity.into(),
+                process_generation_evidence: "generation-7200".into(),
+            })
+        }
+        fn app_code(&self, _: &ProcessGrant) -> Arc<dyn AppCode> {
+            self.0.code.fetch_add(1, Ordering::SeqCst);
+            Arc::new(InjectedCode::new(Ok(support::team_identity(
+                support::FIXTURE_TEAM,
+            ))))
+        }
+    }
+
+    for target in [
+        "win-package:Microsoft.LockApp_cw5n1h2txyewy!WindowsDefaultLockScreen",
+        "win-package:Microsoft.AAD.BrokerPlugin_cw5n1h2txyewy!App",
+        "win-package:Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy!App",
+        "win-package:Microsoft.CredDialogHost_cw5n1h2txyewy!App",
+        "win-package:Microsoft.AccountsControl_cw5n1h2txyewy!App",
+        "win-package:Microsoft.Windows.SecHealthUI_cw5n1h2txyewy!SecHealthUI",
+        "SearchHost.exe",
+        r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe",
+    ] {
+        let counting = Arc::new(Counting::default());
+        let mut rig = rig();
+        rig.management = Arc::new(ManagementPlane::new(Arc::new(Resolver(counting.clone()))));
+        let reply = rig
+            .serve_as(
+                &head("ordinary-agent"),
+                "computer.read_state",
+                json!({"target": target}),
+            )
+            .await;
+        assert_refused(&reply, target);
+        assert_eq!(counting.resolved.load(Ordering::SeqCst), 0, "{target}");
+        assert_eq!(counting.code.load(Ordering::SeqCst), 0, "{target}");
+    }
+
+    let settings =
+        "win-package:windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+    let counting = Arc::new(Counting::default());
+    let mut rig = rig();
+    rig.management = Arc::new(ManagementPlane::new(Arc::new(Resolver(counting.clone()))));
+    // Deny any question, so the call ends whether or not one is asked.
+    let carrier = ScriptedCarrier::answering(&["deny"]);
+    let reply = rig
+        .serve(
+            "computer.read_state",
+            json!({"target": settings}),
+            asking(head("ordinary-agent"), &carrier),
+        )
+        .await;
+    assert_ne!(reply["reason"], "operator_app_blocked", "{reply}");
+    assert!(
+        counting.resolved.load(Ordering::SeqCst) > 0,
+        "Settings never reached resolution: {reply}"
+    );
 }

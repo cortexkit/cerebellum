@@ -10,6 +10,14 @@
 //! `powershell -NoProfile -File windows-desk-run.ps1 -Binary C:\staging\windows_desk_check.exe -Approved`.
 //! The runner starts the probe unelevated as the console user and returns the
 //! private log; do not start the executable as SYSTEM or from a remote session.
+//!
+//! With `--packaged-apps` (the runner's `-PackagedApps`), the probe instead
+//! runs the packaged-app phase, which needs no person: close Settings and
+//! Calculator first. It checks open_app's refusal of a closed packaged app,
+//! then opens Settings and Calculator itself, runs the package check, reads
+//! and presses one control in each, and closes them. These checks need a
+//! medium-integrity process on a desktop with UAC on, which GitHub's hosted
+//! Windows runners can't provide.
 //! Build it with `build-windows-desk-check-arm64.sh` on the Windows build host.
 
 #[cfg(not(all(windows, feature = "desk-probe")))]

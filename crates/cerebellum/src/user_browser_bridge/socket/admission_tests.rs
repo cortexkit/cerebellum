@@ -36,6 +36,37 @@ impl Drop for PrivateDirectory {
     }
 }
 
+#[tokio::test]
+async fn failed_data_ancestor_sync_prevents_bridge_socket_bind() {
+    use cerebellum_core::private_fs::durable_directory_test::with_failed_sync;
+
+    let home = PrivateDirectory::new();
+    let cortexkit = home.0.join("cortexkit");
+    let parent = cortexkit.join("run/cerebellum");
+    let socket = parent.join("b.sock");
+    let bind = || test_listener(UserBrowserBridge::new(), &socket, true);
+
+    for ancestor in [&cortexkit, &home.0] {
+        let error = with_failed_sync(ancestor, bind)
+            .err()
+            .unwrap_or_else(|| panic!("the bridge bound without syncing {ancestor:?}"));
+        assert_eq!(error.to_string(), "injected directory sync failure");
+        assert!(
+            !cortexkit.exists(),
+            "a retry must not reuse the unsynced tree"
+        );
+    }
+
+    let _listener = bind().unwrap();
+    let directory = std::fs::symlink_metadata(&parent).unwrap();
+    assert_eq!(directory.uid(), current_uid());
+    assert_eq!(directory.mode() & 0o777, 0o700);
+    assert!(std::fs::symlink_metadata(socket)
+        .unwrap()
+        .file_type()
+        .is_socket());
+}
+
 #[derive(Default)]
 struct Pause {
     released: Mutex<bool>,
@@ -322,8 +353,8 @@ async fn stalled_parent_check_shares_verifier_capacity_and_cannot_admit_after_ti
 #[test]
 fn subc_eof_finishes_teardown_and_runtime_drop_with_a_stalled_verifier() {
     use crate::{
-        serve_until_disconnect, BrowserSurface, Flags, FrameType, HealthConfig, HealthState,
-        JournalPersistence, ModuleConfig, Planes, Priority, DEFAULT_MODULE_ID,
+        serve_until_disconnect, Flags, FrameType, HealthConfig, HealthState, JournalPersistence,
+        ModuleConfig, Planes, Priority, DEFAULT_MODULE_ID,
     };
     use std::sync::mpsc::TryRecvError;
     use tokio::sync::oneshot;
@@ -348,7 +379,7 @@ fn subc_eof_finishes_teardown_and_runtime_drop_with_a_stalled_verifier() {
                 module_id: DEFAULT_MODULE_ID.into(),
                 health: HealthConfig::default(),
                 agent_cursor: false,
-                browser: BrowserSurface::NotConfigured,
+                browser: crate::browser_choice::BrowserSettings::default(),
             };
             let planes = Planes::with_browser_config_journaling(
                 Arc::new(HealthState::with_config(config.health)),

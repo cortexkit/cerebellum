@@ -210,7 +210,32 @@ pub(super) async fn handle_control_request(
             role_versions: _,
             call_mode,
         } => {
+            use cerebellum_core::identity::{PairedBind, PAIRED_DEVICE_CARRIER};
             let surface = RouteSurface::from_target(&target);
+            // Only paired management routes distinguish an absent stamp from
+            // an unreadable one. Keep the extra check off ordinary tool binds.
+            let peer = if surface == RouteSurface::Management
+                && matches!(&principal, Some(subc_protocol::Principal::Reserved { module_id })
+                    if module_id == PAIRED_DEVICE_CARRIER)
+            {
+                PairedBind::peer_stamps(&frame.body)
+            } else {
+                serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(&frame.body).ok()
+            };
+            let paired = if surface == RouteSurface::Management {
+                PairedBind::classify(&principal, &identity, peer.as_ref(), scope.as_ref())
+            } else {
+                PairedBind::NotPaired
+            };
+            if paired == PairedBind::Refused {
+                return send_principal_denied(
+                    writer,
+                    frame.header.ver,
+                    frame.header.corr,
+                    &principal,
+                )
+                .await;
+            }
             let catalog_consumer = surface == RouteSurface::CatalogConsumer;
             if catalog_consumer && !ability_catalog::caller_admitted(principal.as_ref()) {
                 let error = ability_catalog::caller_forbidden();
@@ -260,6 +285,27 @@ pub(super) async fn handle_control_request(
             } else {
                 false
             };
+            // A flow under a pending, ended or inconsistent parent link binds on
+            // no surface. Management serves session reads and narrowing
+            // operations, so admitting it there would act under the same
+            // unavailable parent that the tool surface refuses. The code matches
+            // the refusal a call on such a route gets at dispatch.
+            if scope
+                .as_ref()
+                .is_some_and(cerebellum_core::identity::flow_parent_not_admitted)
+            {
+                let refusal = crate::codemode::ParentRefusal::NotLinked;
+                return send_route_error(
+                    writer,
+                    frame.header.ver,
+                    0,
+                    0,
+                    frame.header.corr,
+                    refusal.code(),
+                    refusal.message(),
+                )
+                .await;
+            }
             // Basal needs verified flow delegation or a resolved codemode head.
             // Cingulate may bind only to
             // this module's management surface, where its calls are limited to
@@ -309,7 +355,7 @@ pub(super) async fn handle_control_request(
                 && !private_content::bind_admitted(&principal, &target)
                 && !crate::agent_data::bind_admitted(&principal, &target)
                 && !catalog_consumer
-                && !management_dispatch::ability_access::bind_admitted(&principal, &target)
+                && !management_dispatch::ability_access::bind_admitted(paired, &target)
                 && !view_reader
             {
                 return send_principal_denied(
@@ -385,12 +431,11 @@ pub(super) async fn handle_control_request(
             // delegation. Retaining it also lets call records name the scope
             // and lets its owner withdraw calls when the scope is revoked.
             .with_scope(scope);
-            if let Ok(peer) =
-                serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(&frame.body)
-            {
+            if let Some(peer) = peer {
                 accepted_facts.operator_app = peer.operator_app;
                 accepted_facts.peer_build = peer.peer_build;
             }
+            accepted_facts.paired_device = paired.device();
             accepted_facts.call_mode =
                 call_mode.unwrap_or(subc_protocol::call_mode::CallMode::Classic);
             if let Some(head) = head {
@@ -625,6 +670,8 @@ async fn send_principal_denied(
 /// The bus connection tracker can degrade health. When the agent-cursor helper
 /// has a PID, health checks its OS process-start time without querying the helper.
 pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleControlResponse {
+    let (grant_store_health, grant_store_detail) =
+        computer_grants::durable_grant_store_health_report();
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(serde_json::Value::Object(metrics)),
         ..
@@ -755,7 +802,7 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         );
         metrics.insert(
             "computerGrantStore".to_string(),
-            serde_json::Value::from(computer_grants::durable_grant_store_health()),
+            serde_json::Value::from(grant_store_health),
         );
         metrics.insert(
             "openAppLaunchHistory".to_string(),
@@ -834,6 +881,9 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             "frontingRestoreExpiredAtWriteInternal".to_string(),
             json!(crate::terminal_arbiter::restore_preparation::expired_internal()),
         );
+    }
+    if let Some(detail) = grant_store_detail {
+        degrade_health(&mut report, detail);
     }
     event_publish::gauges().annotate_health(&mut report);
     report

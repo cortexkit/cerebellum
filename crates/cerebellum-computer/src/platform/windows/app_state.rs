@@ -27,6 +27,7 @@ use super::identity::{
 use super::launch::{script_host, LaunchInventory};
 
 mod actions;
+mod package_names;
 mod uia;
 mod wait;
 pub(super) mod windows;
@@ -904,6 +905,16 @@ impl AppStateSource for WindowsAppStateSource {
             .as_ref()
             .map(|launch| launch.listed_for_open_app(timeout, target))
             .unwrap_or_default()
+    }
+
+    fn registered_package_names(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<String>, AppStateReadError> {
+        package_names::package_names_within(
+            timeout,
+            cerebellum_windows::current_user_package_display_names,
+        )
     }
 
     fn bundle_signature(&self, app: &InstalledApp) -> Result<BundleSignature, AppStateReadError> {

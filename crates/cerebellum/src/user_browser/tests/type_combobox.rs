@@ -103,7 +103,7 @@ async fn combobox_focus_adds_harmless_form_controls_and_receives_text() {
     let reply = type_search(&fixture).await;
     assert_eq!(reply["outcome"], "ok", "{reply}");
     let state = fixture.state.lock().unwrap();
-    assert_eq!(state.inputs, ["DOM.focus", "Input.insertText"]);
+    assert_eq!(state.inputs, ["DOM.focus", "Input.dispatchKeyEvent(char)"]);
     assert_eq!(state.typed_value, "rust language");
     assert_eq!(state.type_resolved_backend, 4);
 }
@@ -253,7 +253,7 @@ async fn combobox_popup_focus_changes_receive_text_in_the_same_node() {
     let state = fixture.state.lock().unwrap();
     assert_eq!(state.typed_value, "rust language");
     assert_eq!(state.type_resolved_backend, 4);
-    assert_eq!(state.inputs, ["DOM.focus", "Input.insertText"]);
+    assert_eq!(state.inputs, ["DOM.focus", "Input.dispatchKeyEvent(char)"]);
     assert!(state.type_capture_after_focus.is_none());
     assert_eq!(
         state.dom_override.as_ref().unwrap()["nodes"][3]["backendNodeId"],
@@ -275,7 +275,7 @@ async fn combobox_popup_and_same_url_push_state_after_focus_receive_text() {
     let state = fixture.state.lock().unwrap();
     assert_eq!(state.typed_value, "rust language");
     assert_eq!(state.type_resolved_backend, 4);
-    assert_eq!(state.inputs, ["DOM.focus", "Input.insertText"]);
+    assert_eq!(state.inputs, ["DOM.focus", "Input.dispatchKeyEvent(char)"]);
     let history = state.history.as_ref().unwrap();
     assert_eq!(history["currentIndex"], 1);
     assert_ne!(history["entries"][0]["id"], history["entries"][1]["id"]);

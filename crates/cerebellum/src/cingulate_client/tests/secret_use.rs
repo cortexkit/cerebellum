@@ -1,4 +1,5 @@
 use super::*;
+use crate::cingulate_client::card::CardRequest;
 use crate::cingulate_client::desk::{Ending, SecretUseRefusal};
 use crate::cingulate_client::features::CingulateFeatures;
 
@@ -70,15 +71,7 @@ fn request() -> CardRequest {
         "../../../tests/vectors/secret-use-v1/consent.request.secret_use.json"
     ))
     .unwrap();
-    consent_request(
-        CardKind::SecretUse,
-        &json!({"params": params}),
-        Duration::from_secs(123),
-        Some("not-sent"),
-        Some("not-sent"),
-        Some("not-sent"),
-    )
-    .unwrap()
+    CardRequest::secret_use(&json!({"params": params})).unwrap()
 }
 
 fn answer(decision: &str) -> Value {
@@ -98,13 +91,14 @@ fn dedicated_filing_stays_closed_for_every_generic_feature_combination() {
     for option_group in [false, true] {
         for single_use in [false, true] {
             for no_expiry in [false, true] {
-                let card = request().for_features(CingulateFeatures {
+                let card = request().into_details().for_features(CingulateFeatures {
                     option_group,
                     single_use,
                     no_expiry,
                     secret_use_approval: true,
                     card_picks: false,
                     card_presence: false,
+                    answer_uptime: false,
                 });
                 assert_eq!(serde_json::to_vec(&card.params).unwrap(), expected);
             }
@@ -118,30 +112,15 @@ fn dedicated_filing_stays_closed_for_every_generic_feature_combination() {
         "expires_in_ms",
         "late_execution",
         "requester_ref",
+        "at_console",
     ] {
-        let mut params = request().params;
+        let mut params = request().into_details().params;
         params[extra] = json!("forbidden");
-        assert!(consent_request(
-            CardKind::SecretUse,
-            &json!({"params": params}),
-            Duration::ZERO,
-            None,
-            None,
-            None
-        )
-        .is_err());
+        assert!(CardRequest::secret_use(&json!({"params": params})).is_err());
     }
-    let mut params = request().params;
+    let mut params = request().into_details().params;
     params["kind"] = json!("consent");
-    assert!(consent_request(
-        CardKind::SecretUse,
-        &json!({"params": params}),
-        Duration::ZERO,
-        None,
-        None,
-        None
-    )
-    .is_err());
+    assert!(CardRequest::secret_use(&json!({"params": params})).is_err());
 }
 
 #[tokio::test]

@@ -1,0 +1,13 @@
+diff --git a/crates/cerebellum/tests/support/private_content_marks.rs b/crates/cerebellum/tests/support/private_content_marks.rs
+--- a/crates/cerebellum/tests/support/private_content_marks.rs
++++ b/crates/cerebellum/tests/support/private_content_marks.rs
+@@ -3,8 +3,9 @@
+ use crate::*;
+ use private_content::{PrivateContent, ReplyPlane, Retention, Source};
+ use std::future::Future;
+ use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
+ use subc_protocol::{Principal, RouteTarget};
+ use test_support::HANG_GUARD;
+
++#[path = "../vectors/private-content-marks-v4/historical_reader.rs.in"] mod rollback_historical;
+ const FIXTURE_AGENT: &str = "fixture-agent";

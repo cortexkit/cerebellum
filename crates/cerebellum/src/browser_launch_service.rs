@@ -1,5 +1,12 @@
 //! Production browser launch composition from accepted route facts.
 
+mod automatic;
+mod capture;
+mod control_launch;
+#[cfg(test)]
+pub(crate) use automatic::Hooks as AutomaticHooks;
+pub(crate) use control_launch::ChosenLaunchService;
+
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -42,7 +49,6 @@ use crate::browser_session::{
     SessionCleanupOutcome,
 };
 use crate::cdp::{CdpFrameDecoder, CdpTransport};
-use crate::login_capture::CapturePresentError;
 use crate::profile::{
     DispatchCommitmentToken, InvocationToken, JournalReservationHandle, ProfileLifecycle,
     RegistryConfig, RegistryError,
@@ -82,6 +88,10 @@ fn process_control_failure(
 #[cfg(test)]
 #[path = "browser_launch_service_reap_tests.rs"]
 mod failed_reap_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "browser_launch_service_mac_reap_tests.rs"]
+mod mac_reap_tests;
 
 fn map_poisoned_mutex<T>(
     result: Result<T, std::sync::PoisonError<T>>,
@@ -265,9 +275,39 @@ impl ProductionLaunchService {
         persistence: crate::JournalPersistence,
         registry: &crate::launch_recovery::LaunchRecoveryRegistry,
     ) -> Self {
+        Self::open_publishing_with_journal(config, persistence, registry, || {
+            open_launch_journal(persistence)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_publishing_with_test_journal(
+        config: BrowserConfig,
+        persistence: crate::JournalPersistence,
+        registry: &crate::launch_recovery::LaunchRecoveryRegistry,
+        storage: cerebellum_core::journal::InMemoryJournalStorage,
+    ) -> Self {
+        assert!(persistence == crate::JournalPersistence::Isolated);
+        Self::open_publishing_with_journal(config, persistence, registry, || {
+            DurableLaunchJournal::open(
+                launch_journal_config(),
+                crate::PlaneJournalStorage::InMemory(storage),
+            )
+        })
+    }
+
+    fn open_publishing_with_journal(
+        config: BrowserConfig,
+        persistence: crate::JournalPersistence,
+        registry: &crate::launch_recovery::LaunchRecoveryRegistry,
+        open_journal: impl FnOnce() -> Result<
+            ProductionLaunchJournal,
+            cerebellum_core::journal::BindingError,
+        >,
+    ) -> Self {
         let profile_root = ProfileStateRoot::for_persistence(persistence);
         let service = Self::open_with_recovery(config, profile_root, |config, profile_root| {
-            match open_launch_journal(persistence) {
+            match open_journal() {
                 Ok(mut journal) => {
                     let mut process = ProductionOrphanProcessControl {
                         reap_deadline: Duration::from_millis(config.termination_grace_period_ms),
@@ -371,149 +411,6 @@ impl ProductionLaunchService {
         Ok(held.profile_directory)
     }
 
-    pub fn launch(
-        &self,
-        accepted: &AcceptedBindFacts,
-        browser_session_id: &str,
-    ) -> Result<ReadyProductionBrowser, Value> {
-        self.require_recovered_startup()?;
-        let Some(executable) = self.config.executable_path.as_ref() else {
-            return Err(json!({"outcome": "executable_missing"}));
-        };
-        if !executable.is_file() {
-            return Err(json!({
-                "outcome": "executable_missing",
-                "expected_path": executable,
-            }));
-        }
-        let expected = self.config.expected_identity.as_deref().ok_or_else(|| {
-            json!({
-                "outcome": "internal_failure",
-                "stage": "expected_identity",
-            })
-        })?;
-        let (expected_identity, pre_spawn_identity_verification) =
-            verify_configured_executable(executable, expected)?;
-        let HeldLaunchProfile {
-            profile_directory,
-            holder_id,
-            profile_uuid,
-            arguments,
-            rollback,
-        } = self.take_launch_profile(accepted, browser_session_id)?;
-        let route = LaunchRouteIdentity {
-            principal: accepted
-                .principal
-                .as_ref()
-                .map(|principal| format!("{principal:?}"))
-                .unwrap_or_default(),
-            conversation_key: accepted.identity.conversation_key.clone(),
-            agent_project_id: accepted.identity.agent_project_id.clone(),
-            session_kind: accepted.identity.session_kind,
-        };
-        let (environment, crash_reports) = match prepare_launch_environment(&profile_directory) {
-            Ok(prepared) => prepared,
-            Err(refusal) => return Err(cleanup_before_spawn(rollback.clone(), refusal)),
-        };
-        let request = AttestedLaunchRequest {
-            launch_attempt_id: browser_session_id.to_string(),
-            holder_id,
-            route,
-            profile: LaunchProfileIdentity {
-                profile_uuid,
-                canonical_profile_path: path_bytes(&profile_directory),
-                disposition: LaunchProfile::Registry(accepted.identity.profile_disposition),
-            },
-            executable: executable.clone(),
-            arguments,
-            environment,
-            verified_executable_identity: expected_identity,
-            pre_spawn_identity_verification,
-        };
-        let (command_parent, command_child) = match pipe_pair("command") {
-            Ok(pair) => pair,
-            Err(outcome) => return Err(cleanup_before_spawn(rollback.clone(), outcome)),
-        };
-        let (response_parent, response_child) = match pipe_pair("response") {
-            Ok(pair) => pair,
-            Err(outcome) => return Err(cleanup_before_spawn(rollback.clone(), outcome)),
-        };
-        #[cfg(target_os = "macos")]
-        let mut launcher =
-            MacOsProcessLauncher::new(command_child.as_raw_fd(), response_child.as_raw_fd());
-        #[cfg(target_os = "linux")]
-        let mut launcher =
-            LinuxProcessLauncher::new(command_child.as_raw_fd(), response_child.as_raw_fd());
-        let pipe = match UnixCdpPipe::new(command_parent, response_parent) {
-            Ok(pipe) => pipe,
-            Err(_) => {
-                return Err(cleanup_before_spawn(
-                    rollback.clone(),
-                    json!({
-                        "outcome": "internal_failure",
-                        "stage": "spawn_preparation",
-                        "pipe": "cdp",
-                    }),
-                ))
-            }
-        };
-        let mut journal_guard = self.journal.lock().map_err(|_| {
-            cleanup_before_spawn(
-                rollback.clone(),
-                crate::browser_session::internal_failure_reply("launch_journal_lock"),
-            )
-        })?;
-        let journal = journal_guard.as_mut().ok_or_else(|| {
-            json!({
-                "outcome": "internal_failure",
-                "stage": "launch_journal",
-            })
-        })?;
-        let mut clock = SystemLaunchClock;
-        let mut readiness_rollback = rollback.clone();
-        let launch_started_at = SystemTime::now();
-        let ready = launch_attested_to_readiness_with(
-            journal,
-            &mut launcher,
-            &request,
-            pipe,
-            NonZeroU64::new(self.config.launch_handshake_deadline_ms)
-                .expect("validated browser duration is positive"),
-            &mut clock,
-            &mut readiness_rollback,
-        )
-        .map_err(map_readiness_error)?;
-        drop(journal_guard);
-
-        Ok(ReadyProductionBrowser {
-            attestation: ready.attestation,
-            process: Some(ready.process),
-            pipe: Some(ready.pipe),
-            transport: Some(ready.transport),
-            decoder: Some(ready.decoder),
-            cleanup: Some(ProductionSessionCleanup {
-                reap_recovery: Some(SessionRecovery {
-                    evidence: Arc::clone(&self.recovery),
-                    durable_project: (accepted.identity.profile_disposition
-                        == ProfileDisposition::Durable)
-                        .then(|| accepted.identity.agent_project_id.clone()),
-                    journal_settled: false,
-                    cleanup_result: None,
-                }),
-                journal: Arc::clone(&self.journal),
-                launch_attempt_id: browser_session_id.to_string(),
-                terminal_outcome: None,
-                persistence: ProfilePersistenceCheck {
-                    disposition: accepted.identity.profile_disposition,
-                    profile_directory,
-                    launch_started_at,
-                },
-                profile: rollback,
-                crash_reports,
-            }),
-        })
-    }
-
     /// Open the registry and take custody of the profile a launch for
     /// `accepted` uses, returning it with the rollback that gives both back.
     ///
@@ -523,6 +420,22 @@ impl ProductionLaunchService {
         &self,
         accepted: &AcceptedBindFacts,
         browser_session_id: &str,
+    ) -> Result<HeldLaunchProfile, Value> {
+        self.take_launch_profile_checked(
+            accepted,
+            browser_session_id,
+            || Ok(()),
+            #[cfg(test)]
+            |_, _, _, _| {},
+        )
+    }
+
+    fn take_launch_profile_checked(
+        &self,
+        accepted: &AcceptedBindFacts,
+        browser_session_id: &str,
+        before_custody: impl FnOnce() -> Result<(), Value>,
+        #[cfg(test)] acquired: impl FnOnce(bool, &Path, &Path, &str),
     ) -> Result<HeldLaunchProfile, Value> {
         // A head not acting for its agent has no durable profile authority.
         if accepted.agent_project_id_attested
@@ -611,6 +524,7 @@ impl ProductionLaunchService {
             .map_or_else(cortexkit_resource_busy::Holder::head, |flow_id| {
                 cortexkit_resource_busy::Holder::flow(flow_id.clone())
             });
+        before_custody()?;
         let prepared = crate::profile_custody::with_lease_holder(holder, || {
             bound.acquire_and_prepare(key, &invocation, &reservation, &context)
         })
@@ -625,6 +539,8 @@ impl ProductionLaunchService {
             .map_err(|outcome| outcome.as_json())?;
         let profile_directory = opened.profile_directory().to_path_buf();
         let holder_id = opened.holder_id().as_str().to_string();
+        #[cfg(test)]
+        acquired(freshly_created, &root, &profile_directory, &holder_id);
         let Some(profile_uuid) = lifecycle_guard
             .current_open(&accepted.identity.conversation_key)
             .profile_uuid
@@ -693,316 +609,8 @@ impl BrowserSessionLauncher for ProductionLaunchService {
         accepted: &AcceptedBindFacts,
         browser_session_id: &str,
     ) -> Result<LaunchedBrowser, Value> {
-        ProductionLaunchService::launch(self, accepted, browser_session_id)
+        self.launch_explicit(accepted, browser_session_id)
             .map(ReadyProductionBrowser::into_parts)
-    }
-}
-
-/// The launch composition for `browser.capture_login`, and only for it.
-///
-/// It keeps what makes a launch trustworthy -- the executable identity check,
-/// the barred spawn and attestation recorded in the launch journal, and CDP
-/// readiness -- and leaves out the profile registry: the throwaway profile
-/// lives in the capture directory, which is excluded from backups, while the
-/// registry root is not. The one relaxation is the profile directory, admitted
-/// only through `capture_user_data_dir_admitted`.
-impl crate::login_capture::CaptureLauncher for ProductionLaunchService {
-    fn launch_capture(
-        &self,
-        accepted: &AcceptedBindFacts,
-        launch_attempt_id: &str,
-        placement: &crate::login_capture::CapturePlacement,
-    ) -> Result<
-        Box<dyn crate::login_capture::CaptureBrowser>,
-        crate::login_capture::CaptureLaunchRefusal,
-    > {
-        self.launch_capture_browser(accepted, launch_attempt_id, placement)
-            .map_err(|refusal| crate::login_capture::CaptureLaunchRefusal {
-                stage: refusal
-                    .get("stage")
-                    .or_else(|| refusal.get("outcome"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("launch")
-                    .to_string(),
-            })
-    }
-}
-
-impl ProductionLaunchService {
-    fn launch_capture_browser(
-        &self,
-        accepted: &AcceptedBindFacts,
-        launch_attempt_id: &str,
-        placement: &crate::login_capture::CapturePlacement,
-    ) -> Result<Box<dyn crate::login_capture::CaptureBrowser>, Value> {
-        self.require_recovered_startup()?;
-        let Some(executable) = self.config.executable_path.as_ref() else {
-            return Err(json!({"outcome": "executable_missing"}));
-        };
-        if !executable.is_file() {
-            return Err(json!({"outcome": "executable_missing"}));
-        }
-        let expected =
-            self.config.expected_identity.as_deref().ok_or_else(
-                || json!({"outcome": "internal_failure", "stage": "expected_identity"}),
-            )?;
-        let (expected_identity, pre_spawn_identity_verification) =
-            verify_configured_executable(executable, expected)?;
-
-        let profile_directory = placement.profile_directory().to_path_buf();
-        let crash_dumps_directory = profile_directory.join("crash-dumps");
-        let arguments = browser_launch_arguments(&profile_directory, &crash_dumps_directory);
-        let argument_text = arguments
-            .iter()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        if !crate::custody::capture_user_data_dir_admitted(
-            &argument_text,
-            placement.root(),
-            &profile_directory,
-        ) {
-            return Err(json!({"outcome": "internal_failure", "stage": "capture_profile_path"}));
-        }
-        if !crate::custody::arguments_are_quarantinable(&argument_text) {
-            return Err(json!({"outcome": "internal_failure", "stage": "argument_quarantine"}));
-        }
-        let (environment, crash_reports) = prepare_launch_environment(&profile_directory)?;
-
-        let request = AttestedLaunchRequest {
-            launch_attempt_id: launch_attempt_id.to_string(),
-            holder_id: launch_attempt_id.to_string(),
-            route: LaunchRouteIdentity {
-                principal: accepted
-                    .principal
-                    .as_ref()
-                    .map(|principal| format!("{principal:?}"))
-                    .unwrap_or_default(),
-                conversation_key: accepted.identity.conversation_key.clone(),
-                agent_project_id: accepted.identity.agent_project_id.clone(),
-                session_kind: accepted.identity.session_kind,
-            },
-            profile: LaunchProfileIdentity {
-                profile_uuid: launch_attempt_id.to_string(),
-                canonical_profile_path: path_bytes(&profile_directory),
-                disposition: LaunchProfile::Capture,
-            },
-            executable: executable.clone(),
-            arguments,
-            environment,
-            verified_executable_identity: expected_identity,
-            pre_spawn_identity_verification,
-        };
-        let (command_parent, command_child) = pipe_pair("command")?;
-        let (response_parent, response_child) = pipe_pair("response")?;
-        #[cfg(target_os = "macos")]
-        let mut launcher =
-            MacOsProcessLauncher::new(command_child.as_raw_fd(), response_child.as_raw_fd());
-        #[cfg(target_os = "linux")]
-        let mut launcher =
-            LinuxProcessLauncher::new(command_child.as_raw_fd(), response_child.as_raw_fd());
-        let pipe = UnixCdpPipe::new(command_parent, response_parent)
-            .map_err(|_| json!({"outcome": "internal_failure", "stage": "spawn_preparation"}))?;
-        let handshake_deadline = NonZeroU64::new(self.config.launch_handshake_deadline_ms)
-            .ok_or_else(|| json!({"outcome": "internal_failure", "stage": "handshake_deadline"}))?;
-        let mut journal_guard = map_poisoned_mutex(self.journal.lock(), "launch_journal_lock")?;
-        let journal = journal_guard
-            .as_mut()
-            .ok_or_else(|| json!({"outcome": "internal_failure", "stage": "launch_journal"}))?;
-        let mut clock = SystemLaunchClock;
-        // The capture directory is the capture's to delete, on every path, so
-        // a failed launch has no profile custody to roll back here.
-        let mut rollback = NoCaptureRollback;
-        let ready = launch_attested_to_readiness_with(
-            journal,
-            &mut launcher,
-            &request,
-            pipe,
-            handshake_deadline,
-            &mut clock,
-            &mut rollback,
-        )
-        .map_err(map_readiness_error)?;
-        drop(journal_guard);
-
-        Ok(Box::new(ProductionCaptureBrowser {
-            process: ProductionProcess {
-                process: Some(ready.process),
-                driver: Some(CdpNavigationDriver::new(
-                    ready.pipe,
-                    ready.transport,
-                    ready.decoder,
-                )),
-                reaped: false,
-                shutdown_kill: Arc::default(),
-            },
-            journal: Arc::clone(&self.journal),
-            launch_attempt_id: launch_attempt_id.to_string(),
-            grace_period: Duration::from_millis(self.config.termination_grace_period_ms),
-            closed: false,
-            crash_reports,
-        }))
-    }
-}
-
-struct NoCaptureRollback;
-
-impl crate::browser_launch_readiness::FailedLaunchRollback for NoCaptureRollback {
-    fn rollback(
-        &mut self,
-        _failure: &crate::browser_launch_readiness::ProfileStartupIndeterminate,
-    ) -> Result<(), crate::browser_launch::PlatformLaunchError> {
-        Ok(())
-    }
-}
-
-/// The CDP context key a capture browser's single page is driven under.
-const CAPTURE_CONTEXT_KEY: &str = "browser.capture_login";
-
-struct ProductionCaptureBrowser {
-    process: ProductionProcess,
-    journal: SharedLaunchJournal,
-    launch_attempt_id: String,
-    grace_period: Duration,
-    closed: bool,
-    /// Deleted when the capture browser is closed; see [`CrashReportDirectory`].
-    crash_reports: Option<CrashReportDirectory>,
-}
-
-fn capture_drive<T>(
-    result: Result<T, NavigationDriveError>,
-) -> Result<T, crate::login_capture::CaptureDriveError> {
-    result.map_err(|_| crate::login_capture::CaptureDriveError)
-}
-
-impl crate::login_capture::CaptureBrowser for ProductionCaptureBrowser {
-    fn navigate(
-        &mut self,
-        url: &str,
-        deadline_ms: u64,
-    ) -> Result<(), crate::login_capture::CaptureDriveError> {
-        capture_drive(self.process.navigate(
-            CAPTURE_CONTEXT_KEY,
-            url,
-            NavigationWait::None,
-            deadline_ms,
-            &mut Tracker::default(),
-        ))
-    }
-
-    fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError> {
-        capture_drive(self.process.present(CAPTURE_CONTEXT_KEY, deadline_ms)).map_err(Into::into)
-    }
-
-    fn main_frame_url(
-        &mut self,
-        deadline_ms: u64,
-    ) -> Result<String, crate::login_capture::CaptureDriveError> {
-        capture_drive(
-            self.process
-                .main_frame_url(CAPTURE_CONTEXT_KEY, deadline_ms),
-        )
-    }
-
-    fn has_credential_field(
-        &mut self,
-        deadline_ms: u64,
-    ) -> Result<bool, crate::login_capture::CaptureDriveError> {
-        capture_drive(
-            self.process
-                .has_credential_field(CAPTURE_CONTEXT_KEY, deadline_ms),
-        )
-    }
-
-    fn cookie_names_for_origin(
-        &mut self,
-        origin: &str,
-        deadline_ms: u64,
-    ) -> Result<std::collections::BTreeSet<String>, crate::login_capture::CaptureDriveError> {
-        capture_drive(self.process.cookie_names_for_origin(
-            CAPTURE_CONTEXT_KEY,
-            origin,
-            deadline_ms,
-        ))
-    }
-
-    fn cookie_request_header(
-        &mut self,
-        url: &str,
-        deadline_ms: u64,
-    ) -> Result<
-        Result<crate::login_capture::CookieHeader, crate::login_capture::CookieHeaderError>,
-        crate::login_capture::CaptureDriveError,
-    > {
-        let driver = self
-            .process
-            .driver
-            .as_mut()
-            .ok_or(crate::login_capture::CaptureDriveError)?;
-        capture_drive(driver.cookie_request_header_for_url(CAPTURE_CONTEXT_KEY, url, deadline_ms))
-    }
-
-    fn verify_session(
-        &mut self,
-        url: &str,
-        deadline_ms: u64,
-    ) -> Result<crate::login_capture::SessionProbe, crate::login_capture::CaptureDriveError> {
-        let driver = self
-            .process
-            .driver
-            .as_mut()
-            .ok_or(crate::login_capture::CaptureDriveError)?;
-        capture_drive(driver.load_in_background_tab(url, deadline_ms))
-    }
-
-    fn liveness(&mut self) -> crate::browser_launch::BrowserProcessLiveness {
-        match self.process.process.as_ref() {
-            Some(process) => {
-                platform_generation_liveness(BrowserProcessGeneration::from(process.generation()))
-            }
-            // The child was already reaped, so it has certainly gone.
-            None => crate::browser_launch::BrowserProcessLiveness::Gone,
-        }
-    }
-
-    fn close(&mut self) -> Result<(), crate::login_capture::CaptureDriveError> {
-        if self.closed {
-            return Ok(());
-        }
-        let reaped = match self
-            .process
-            .request_graceful_termination_with_budget(self.grace_period)
-            .and_then(|remaining| self.process.wait_for_exit(remaining))
-        {
-            Ok(true) => self.process.wait_until_reaped(),
-            _ => self.process.force_terminate(),
-        };
-        // The launch record is closed whatever the reap did, so a failed reap
-        // is not also reported as a launch nobody finished.
-        let recorded = ProductionSessionCleanup::finalize_journal(
-            &self.journal,
-            &self.launch_attempt_id,
-            &mut Some(BrowserSessionTerminalOutcome::Closed),
-        );
-        // The crash-report directory is deleted whether or not the reap
-        // succeeded, and a failure to delete it is reported with the others
-        // rather than dropped.
-        let crash_reports_deleted = self
-            .crash_reports
-            .take()
-            .map_or(Ok(()), CrashReportDirectory::remove);
-        self.closed = true;
-        match (reaped, recorded, crash_reports_deleted) {
-            (Ok(()), Ok(()), Ok(())) => Ok(()),
-            _ => Err(crate::login_capture::CaptureDriveError),
-        }
-    }
-}
-
-impl Drop for ProductionCaptureBrowser {
-    /// A capture that ends without closing its browser (a panicked task) must
-    /// not leave the browser running with a live session in it.
-    fn drop(&mut self) {
-        let _ = crate::login_capture::CaptureBrowser::close(self);
     }
 }
 
@@ -1062,35 +670,6 @@ pub fn browser_launch_environment(
         OsString::from(crate::browser_crash_reports::BREAKPAD_DUMP_LOCATION),
         crash_reports.path().as_os_str().to_os_string(),
     )]
-}
-
-/// A launch's environment, and the crash-report directory it names (macOS
-/// only), which the launch's session cleanup deletes.
-type PreparedLaunchEnvironment = (Vec<(OsString, OsString)>, Option<CrashReportDirectory>);
-
-/// A launch's environment, with the crash-report directory it names (macOS),
-/// or the refusal when no directory safe from backup could be made. The
-/// directory is deleted when the returned value is dropped, so a launch that
-/// fails after this does not leave it behind.
-#[cfg(target_os = "macos")]
-fn prepare_launch_environment(
-    profile_directory: &Path,
-) -> Result<PreparedLaunchEnvironment, Value> {
-    let crash_reports = CrashReportDirectory::create()
-        .map_err(crate::browser_crash_reports::CrashReportRefusal::launch_refusal)?;
-    Ok((
-        browser_launch_environment(profile_directory, &crash_reports),
-        Some(crash_reports),
-    ))
-}
-
-/// Linux needs no crash-report directory of its own; see its
-/// [`browser_launch_environment`].
-#[cfg(target_os = "linux")]
-fn prepare_launch_environment(
-    profile_directory: &Path,
-) -> Result<PreparedLaunchEnvironment, Value> {
-    Ok((browser_launch_environment(profile_directory), None))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1532,7 +1111,7 @@ fn release_orphan_profile_custody_at<P: SupervisorLivenessProbe>(
 
 /// [`retake_orphan_profile_custody_at`] for tests that only need to know it
 /// succeeded.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 fn retain_orphan_profile_custody_at<P: SupervisorLivenessProbe>(
     root: &Path,
     intent: &crate::browser_launch::AuthorizedLaunchIntent,
@@ -2076,14 +1655,22 @@ impl OwnedBrowserProcess for ProductionProcess {
             .process
             .take()
             .ok_or(ProcessControlFailure::new(ProcessControlStep::ReapWait))?;
+        // Callers arrive here after seeing the browser exit or killing it, so
+        // macOS takes the bounded reap that cannot hang on a live browser.
+        // Every macOS failure is returned, even after the shutdown killer ran:
+        // there it only signals, which proves neither death nor reap.
+        #[cfg(target_os = "macos")]
+        process
+            .reap_exited()
+            .map_err(|error| process_control_failure(ProcessControlStep::ReapWait, error))?;
+        // Linux's shutdown killer reaps the child itself, so a failed wait
+        // after it confirmed this generation dead has nothing left to reap.
+        #[cfg(target_os = "linux")]
         if let Err(error) = process.wait() {
             if !self.shutdown_kill.dead.load(Ordering::Acquire) {
                 return Err(process_control_failure(ProcessControlStep::ReapWait, error));
             }
         }
-        // A failed wait after the shutdown killer confirmed this generation
-        // dead means the child was already reaped (Linux reaps inside the
-        // kill), so there is nothing left to wait for.
         self.reaped = true;
         Ok(())
     }
@@ -2476,10 +2063,9 @@ fn browser_data_root() -> Result<PathBuf, ()> {
     // every later one fails identically — a permanent refusal that no test can
     // see, because every fixture supplies a directory it made itself.
     //
-    // Not created at boot: a module that never launches a browser has no reason
-    // to leave a directory behind, and the failure to create is reported at the
-    // moment a caller asked for something that needs it.
-    cerebellum_core::private_fs::create_dir_all(&root).map_err(|_| ())?;
+    // Startup recovery can open the browser tree even before the first launch.
+    // If it creates the module directory, flush its entry in cortexkit too.
+    cerebellum_core::private_fs::create_dir_all_durable(&root).map_err(|_| ())?;
     Ok(root)
 }
 
@@ -2860,7 +2446,8 @@ mod executable_identity_launch_tests {
             ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
             |_, _| (None, None, Vec::new()),
         );
-        let refusal = match service.launch(&accepted_facts(Path::new("/tmp")), "session-1") {
+        let refusal = match service.launch_explicit(&accepted_facts(Path::new("/tmp")), "session-1")
+        {
             Err(refusal) => refusal,
             Ok(_) => panic!("launch proceeded without a configured expected identity"),
         };
@@ -2887,7 +2474,8 @@ mod executable_identity_launch_tests {
             ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
             |_, _| (None, None, Vec::new()),
         );
-        let refusal = match service.launch(&accepted_facts(Path::new("/tmp")), "session-1") {
+        let refusal = match service.launch_explicit(&accepted_facts(Path::new("/tmp")), "session-1")
+        {
             Err(refusal) => refusal,
             Ok(_) => panic!("launch proceeded without an executable identity"),
         };
@@ -3504,7 +3092,7 @@ mod profile_persistence_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod orphan_recovery_tests {
     use super::*;
     use crate::browser_launch::{
@@ -4014,10 +3602,148 @@ mod orphan_recovery_tests {
         );
     }
 
+    #[test]
+    fn off_start_publishes_the_same_journal_open_failure_as_automatic() {
+        use crate::browser_choice::{
+            publish_startup_with,
+            startup_tests::{startup, startup_planes},
+        };
+        use crate::launch_recovery::{ClearRefusal, LaunchRecoveryRegistry};
+        use cerebellum_core::journal::FilesystemJournalStorage;
+
+        let invalid_journal = TestRoot::new("journal-is-a-directory");
+        let open = |config, registry: &LaunchRecoveryRegistry| {
+            let service = ProductionLaunchService::open_publishing_with_journal(
+                config,
+                crate::JournalPersistence::Isolated,
+                registry,
+                || {
+                    DurableLaunchJournal::open(
+                        launch_journal_config(),
+                        crate::PlaneJournalStorage::Filesystem(FilesystemJournalStorage::new(
+                            &invalid_journal.0,
+                        )),
+                    )
+                },
+            );
+            assert_eq!(
+                service.startup_failure,
+                Some(BrowserLaunchRecoveryFailure::JournalOpen)
+            );
+            service.require_recovered_startup()
+        };
+        let automatic = startup(Some("automatic"), 700);
+        let automatic_failure = open(
+            automatic.timing.into_pathless_config(),
+            &LaunchRecoveryRegistry::new(),
+        );
+        let disabled = startup(None, 700);
+        let planes = startup_planes(disabled.clone(), true);
+        publish_startup_with(
+            &planes,
+            disabled.timing,
+            true,
+            |config, persistence, registry| {
+                assert!(persistence.is_durable());
+                assert_eq!(open(config, registry), automatic_failure);
+            },
+        );
+        assert_eq!(
+            planes
+                .management
+                .launch_recovery_registry()
+                .preview("project-1", None),
+            Err(ClearRefusal::NotRetained)
+        );
+        assert!(planes.launch_service.is_none());
+    }
+
+    #[tokio::test]
+    async fn off_start_reaps_a_recorded_orphan_and_publishes_clear_state() {
+        use crate::browser_choice::{
+            publish_startup_with,
+            startup_tests::{startup, startup_planes},
+        };
+        use crate::launch_recovery::ClearRefusal;
+
+        let disabled = startup(None, 700);
+        let planes = startup_planes(disabled.clone(), true);
+        assert_eq!(
+            planes
+                .management
+                .launch_recovery_registry()
+                .preview("project-1", None),
+            Err(ClearRefusal::NotReady)
+        );
+        let mut reaped = false;
+        struct TrackReap<'a>(&'a mut bool);
+        impl OrphanBrowserProcessControl for TrackReap<'_> {
+            fn observed_start_time_micros(
+                &mut self,
+                pid: u32,
+            ) -> Result<Option<u64>, OrphanProcessControlFailure> {
+                assert_eq!(pid, 4242);
+                Ok(Some(ORPHAN_START_TIME))
+            }
+            fn terminate_and_reap(
+                &mut self,
+                generation: BrowserProcessGeneration,
+            ) -> Result<(), OrphanProcessControlFailure> {
+                assert_eq!(
+                    (generation.pid, generation.start_time_micros),
+                    (4242, ORPHAN_START_TIME)
+                );
+                *self.0 = true;
+                Ok(())
+            }
+        }
+        publish_startup_with(
+            &planes,
+            disabled.timing,
+            true,
+            |config, persistence, registry| {
+                assert!(persistence.is_durable());
+                assert!(config.executable_path.is_none() && config.expected_identity.is_none());
+                let service = ProductionLaunchService::open_with_recovery(
+                    config,
+                    ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
+                    |_, root| {
+                        let path = root.resolve().unwrap();
+                        let intent = installed_durable_claim(&path);
+                        let storage = dispatched_launch_journal(&intent);
+                        let mut journal = DurableLaunchJournal::open(
+                            launch_journal_config(),
+                            crate::PlaneJournalStorage::InMemory(storage),
+                        )
+                        .unwrap();
+                        let (failure, retained) =
+                            recover_and_retain(&mut journal, &mut TrackReap(&mut reaped), root);
+                        assert_eq!(failure, None);
+                        assert!(retained.is_empty());
+                        assert!(journal.active_launch_record(1).unwrap().is_none());
+                        assert_eq!(lock_count(&path), 0);
+                        (Some(journal), failure, retained)
+                    },
+                );
+                assert!(registry.publish(service.recovery.clone()));
+            },
+        );
+        assert!(reaped);
+        assert!(planes.launch_service.is_none());
+        let (reply, question) = planes
+            .management
+            .open_launch_recovery_clear("project-1", None, true)
+            .await;
+        assert!(question.is_none());
+        assert_eq!(reply["reason"], "not_retained");
+    }
+
     /// An operator's clear of a launch record startup recovery kept, driven
     /// through the launch service's own recovery, launch path and custody, and
     /// the management plane's question and answer.
     mod launch_recovery_clear {
+        mod pathless;
+
         use super::*;
         use crate::browser_launch::{
             ExecutableIdentityChain, ExecutableIdentityCheckpoints, ExecutableIdentityClaim,
@@ -4808,7 +4534,7 @@ mod orphan_recovery_tests {
             assert!(reply["params"]["facts"][1]["value"]
                 .as_str()
                 .unwrap()
-                .starts_with("No running program is using the agent's browser profile"));
+                .starts_with("No running program is using the Fonso browser profile"));
         }
 
         #[tokio::test]

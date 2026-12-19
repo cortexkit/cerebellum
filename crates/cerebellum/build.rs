@@ -11,6 +11,7 @@
 
 #[path = "../build-provenance.rs"]
 mod build_provenance;
+mod readers_review_binding;
 mod readers_review_paths;
 #[path = "../release-cargo-config.rs"]
 mod release_cargo_config;
@@ -71,9 +72,10 @@ fn bind_macos_ability_readers_review() {
 
 /// A reviewed readers key names the reviewed commit as `<name>@<sha>`. That
 /// commit must be an ancestor of the commit being built, and none of the
-/// reviewed paths may differ from it, committed or not. release-build.sh
-/// checks the ancestry too; checking here as well means a build that skips
-/// the script cannot carry a stale key either.
+/// reviewed paths may differ from it, committed or not, except for the one
+/// binding line in release-build.sh (see `check_reviewed_release_script`).
+/// release-build.sh checks the ancestry too; checking here as well means a
+/// build that skips the script cannot carry a stale key either.
 fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
     let sha = revision
         .rsplit_once('@')
@@ -105,7 +107,13 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
         .iter()
         .map(|(path, _)| format!(":(top,exclude,literal){path}"))
         .collect();
-    let mut paths = vec![toolchain.as_str()];
+    // release-build.sh is compared on its own below, with its binding line
+    // set aside, so leave it out of the exact Git comparison.
+    let release_script = format!(
+        ":(top,exclude,literal){}",
+        readers_review_binding::RELEASE_SCRIPT
+    );
+    let mut paths = vec![toolchain.as_str(), release_script.as_str()];
     paths.extend(exclusions.iter().map(String::as_str));
     for path in readers_review_paths::reviewed_paths() {
         paths.push(path);
@@ -136,7 +144,81 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
             "the reviewed reader paths changed after {commit}; the key is stale until they are reviewed again"
         ));
     }
+    check_reviewed_release_script(&commit)
+}
+
+/// Binding the readers key writes its export line into release-build.sh after
+/// the reviewed commit, so that script cannot be compared byte for byte. Every
+/// version a build could read (the commit being built, the index and the
+/// working tree) must keep the reviewed file mode and match the reviewed text
+/// apart from that one line; `readers_review_binding` decides what the line
+/// may look like.
+fn check_reviewed_release_script(commit: &str) -> Result<(), String> {
+    let script = readers_review_binding::RELEASE_SCRIPT;
+    let stale = |detail: &str| {
+        format!(
+            "{script} changed after {commit} beyond the readers binding line ({detail}); the key is stale until it is reviewed again"
+        )
+    };
+    let pathspec = format!(":(top,literal){script}");
+    // `git diff --raw` lists a mode change, deletion or type change as well
+    // as a content change; only a content change in the same mode may pass
+    // on to the text comparison.
+    let sides: [&[&str]; 3] = [&[commit, "HEAD"], &["--cached", commit], &[commit]];
+    for side in sides {
+        let mut args = vec!["diff", "--raw", "--no-renames", "--no-ext-diff"];
+        args.extend_from_slice(side);
+        args.extend(["--", pathspec.as_str()]);
+        let raw = git_capture(&args)
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .ok_or_else(|| stale("Git could not compare it"))?;
+        for line in raw.lines() {
+            let fields: Vec<_> = line
+                .split('\t')
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect();
+            let same_mode_edit = matches!(
+                fields.as_slice(),
+                [old, new, _, _, "M"] if old.strip_prefix(':') == Some(*new)
+            );
+            if !same_mode_edit {
+                return Err(stale("its mode or type changed, or it was removed"));
+            }
+        }
+    }
+    let reviewed = git_blob(&format!("{commit}:{script}"))
+        .ok_or_else(|| stale("it cannot be read at the reviewed commit"))?;
+    let head =
+        git_blob(&format!("HEAD:{script}")).ok_or_else(|| stale("it cannot be read at HEAD"))?;
+    let index = git_blob(&format!(":0:{script}"))
+        .ok_or_else(|| stale("it cannot be read from the index"))?;
+    let root = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(|manifest| std::path::Path::new(&manifest).join("../.."))
+        .unwrap_or_else(|| std::path::PathBuf::from("../.."));
+    let path = root.join(script);
+    let working = std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|_| std::fs::read_to_string(&path).ok())
+        .ok_or_else(|| stale("the working tree copy is not a readable regular file"))?;
+    for current in [head, index, working] {
+        readers_review_binding::release_script_matches_review(&reviewed, &current)
+            .map_err(stale)?;
+    }
     Ok(())
+}
+
+/// The exact bytes of a Git object, without the trimming `git_output` does.
+fn git_blob(object: &str) -> Option<String> {
+    let output = git_capture(&["cat-file", "blob", object]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
 }
 
 fn git_command(args: &[&str]) -> std::process::Command {

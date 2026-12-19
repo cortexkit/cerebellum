@@ -217,6 +217,16 @@ mod macos {
             query: &dyn BackupExclusionQuery,
             deadline: Duration,
         ) -> Result<Self, CrashReportRefusal> {
+            Self::create_bounded(query, deadline, None)
+        }
+
+        /// The query gets its own limit, but directory creation also spends
+        /// time from the launch budget. Never start a fresh budget after it.
+        pub(crate) fn create_bounded(
+            query: &dyn BackupExclusionQuery,
+            query_limit: Duration,
+            launch_deadline: Option<Instant>,
+        ) -> Result<Self, CrashReportRefusal> {
             static SEQUENCE: AtomicU64 = AtomicU64::new(0);
             let parent =
                 crash_reports_parent().map_err(|_| CrashReportRefusal::DirectoryUnavailable)?;
@@ -239,7 +249,9 @@ mod macos {
             // Checked on the directory itself, after it exists and before the
             // browser can write anything into it. On refusal it is dropped,
             // which deletes it.
-            check_excluded_from_backup(query, directory.path(), deadline)?;
+            let end = Instant::now() + query_limit;
+            let deadline = launch_deadline.map_or(end, |launch| launch.min(end));
+            check_excluded_until(query, directory.path(), deadline)?;
             Ok(directory)
         }
     }
@@ -272,25 +284,40 @@ mod macos {
         path: &Path,
         deadline: Duration,
     ) -> Result<(), CrashReportRefusal> {
-        let deadline = Instant::now() + deadline;
+        check_excluded_until(query, path, Instant::now() + deadline)
+    }
+
+    fn check_excluded_until(
+        query: &dyn BackupExclusionQuery,
+        path: &Path,
+        deadline: Instant,
+    ) -> Result<(), CrashReportRefusal> {
+        if Instant::now() >= deadline {
+            return Err(CrashReportRefusal::ExclusionCheckTimedOut);
+        }
         let mut command = query.command(path);
-        let mut child = crate::launch_nonce::without_launch_nonce(&mut command)
+        crate::launch_nonce::without_launch_nonce(&mut command)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        if Instant::now() >= deadline {
+            return Err(CrashReportRefusal::ExclusionCheckTimedOut);
+        }
+        let mut child = command
             .spawn()
             .map_err(|_| CrashReportRefusal::ExclusionCheckFailed)?;
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
                         let _ = child.kill();
                         std::thread::sleep(EXCLUSION_CHECK_POLL_INTERVAL);
                         let _ = child.try_wait();
                         return Err(CrashReportRefusal::ExclusionCheckTimedOut);
                     }
-                    std::thread::sleep(EXCLUSION_CHECK_POLL_INTERVAL);
+                    std::thread::sleep(remaining.min(EXCLUSION_CHECK_POLL_INTERVAL));
                 }
                 Err(_) => return Err(CrashReportRefusal::ExclusionCheckFailed),
             }
@@ -298,6 +325,9 @@ mod macos {
         let output = child
             .wait_with_output()
             .map_err(|_| CrashReportRefusal::ExclusionCheckFailed)?;
+        if Instant::now() >= deadline {
+            return Err(CrashReportRefusal::ExclusionCheckTimedOut);
+        }
         if !output.status.success() {
             return Err(CrashReportRefusal::ExclusionCheckFailed);
         }
@@ -520,6 +550,35 @@ mod macos {
                     EXCLUSION_CHECK_DEADLINE
                 ),
                 Err(CrashReportRefusal::BackedUp)
+            );
+        }
+
+        #[test]
+        fn a_spent_launch_budget_starts_no_backup_query() {
+            let query = ScriptedQuery::excluded();
+            let result = CrashReportDirectory::create_with(&query, Duration::ZERO);
+            assert!(
+                query.asked.lock().unwrap().is_none(),
+                "the backup command was prepared after the launch budget expired"
+            );
+            assert_eq!(
+                result.map(drop),
+                Err(CrashReportRefusal::ExclusionCheckTimedOut)
+            );
+        }
+
+        #[test]
+        fn the_query_limit_cannot_extend_the_launch_deadline() {
+            let query = ScriptedQuery::excluded();
+            let result = CrashReportDirectory::create_bounded(
+                &query,
+                EXCLUSION_CHECK_DEADLINE,
+                Some(Instant::now()),
+            );
+            assert!(query.asked.lock().unwrap().is_none());
+            assert_eq!(
+                result.map(drop),
+                Err(CrashReportRefusal::ExclusionCheckTimedOut)
             );
         }
 

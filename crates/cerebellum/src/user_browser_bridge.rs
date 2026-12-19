@@ -1165,5 +1165,10 @@ mod socket;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub(super) fn windows_build_admits() -> bool {
+    windows::verified_build_key().is_some()
+}
+
 #[cfg(test)]
 mod tests;

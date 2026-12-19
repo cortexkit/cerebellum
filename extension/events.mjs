@@ -168,7 +168,7 @@ export class BrowserEvents {
         state.frames?.close();
         void state.navigationGuard?.close().catch(() => {});
         state.navigationNetwork?.close();
-        this.epochs.endAction(state.actionWindow);
+        this.epochs.endAction(state.inputAction);
       }
     });
     console.info("Agent group listeners registered: tabs.onUpdated, tabs.onMoved, tabGroups.onUpdated; status reconciliation enabled");

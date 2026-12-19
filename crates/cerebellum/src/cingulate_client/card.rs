@@ -2,7 +2,7 @@
 //!
 //! The browser, computer and login card builders render a `{"params": ...}`
 //! body. This adapter preserves the phone's display text and choices while
-//! converting ordinary kinds to Cingulate's generic consent request, whose schema
+//! converting most kinds to Cingulate's generic consent request, whose schema
 //! rejects unknown fields. For those kinds the differences are:
 //!
 //! - `expires_in_ms` preserves the legacy deadline for older servers. Feature
@@ -24,14 +24,18 @@
 //! may be added to that filing.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::time::Duration;
 
 use cerebellum_ability::package::Package;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::ability_grants::{card_picks::OfferedPicks, card_text};
 
 use super::{subject, wire};
+
+#[cfg(test)]
+pub(crate) mod fixtures;
 
 /// Local card families. SecretUse files `kind: "secret_use"`; the others file
 /// generic `kind: "consent"` cards.
@@ -85,9 +89,44 @@ impl CardKind {
     }
 }
 
-/// A card ready to raise, and what cerebellum needs to read its answer.
+/// Every grant option id a takeover card may carry: exactly the takeover
+/// choices `ComputerGrants::offered_choices` produces. A computer-grants test
+/// builds each holder's takeover card through this check, in every build
+/// profile. Answers to older cards that carried other ids are read elsewhere;
+/// this list governs only what is sent.
+pub(crate) const TAKEOVER_GRANT_CHOICES: [&str; 3] =
+    ["allow_once", "computer_30m", "computer_always"];
+
+/// A card that does not use the unified agent-grant store.
+/// Ability approval, for example, uses a separate store.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CardRequest {
+pub struct CardRequest(CardDetails);
+
+/// A card that must check the unified agent-grant store before sending, even
+/// if the card also offers a one-call choice.
+///
+/// ```compile_fail,E0308
+/// use cerebellum::cingulate_client::{card::GrantCardRequest, desk::DeskSession};
+///
+/// async fn send(session: &mut DeskSession<'_>, card: GrantCardRequest) {
+///     session.raise(card, "app").await.unwrap();
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use cerebellum::cingulate_client::{card::GrantCardRequest, desk::DeskSession};
+///
+/// async fn send(session: &mut DeskSession<'_>, card: GrantCardRequest) {
+///     session.raise_detached(card, "app").await.unwrap();
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantCardRequest(CardDetails);
+
+/// Shared request and answer metadata. A request exposes these fields for
+/// reading, but cannot be built or relabelled by editing them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardDetails {
     pub kind: CardKind,
     /// The `consent.request` params, exactly as sent.
     pub params: Value,
@@ -100,18 +139,62 @@ pub struct CardRequest {
     pub next_steps: BTreeMap<String, String>,
 }
 
-impl CardRequest {
-    pub(crate) fn with_device_check(mut self, required: bool) -> Self {
-        if required && self.kind != CardKind::SecretUse {
-            self.params["require_presence"] = Value::Bool(true);
-        }
-        self
-    }
-
+impl CardDetails {
     pub(crate) fn requires_device_check(&self) -> bool {
         self.params["require_presence"] == Value::Bool(true)
     }
 }
+
+// Every exposed generic consent builder fixes both the local kind and the
+// request type; the shared wire adapter is private to this module.
+macro_rules! consent_builders {
+    ($request:ident { $($builder:ident => $kind:ident),+ $(,)? }) => {
+        impl $request {
+            $(pub fn $builder(
+                body: &Value,
+                deadline: Duration,
+                requester_ref: Option<&str>,
+                dedup_key: Option<&str>,
+            ) -> Result<Self, NotACard> {
+                map_consent(CardKind::$kind, body, deadline, requester_ref, dedup_key).map(Self)
+            })+
+
+            pub(crate) fn with_device_check(mut self, required: bool) -> Self {
+                if required && self.kind != CardKind::SecretUse {
+                    self.0.params["require_presence"] = Value::Bool(true);
+                }
+                self
+            }
+
+            pub(crate) fn into_details(self) -> CardDetails {
+                self.0
+            }
+        }
+
+        impl Deref for $request {
+            type Target = CardDetails;
+
+            fn deref(&self) -> &CardDetails {
+                &self.0
+            }
+        }
+    };
+}
+
+consent_builders!(CardRequest {
+    login_import => LoginImport,
+    login_capture => LoginCapture,
+    profile_reidentification => ProfileReidentification,
+    stuck_profile_clearance => StuckProfileClearance,
+});
+
+consent_builders!(GrantCardRequest {
+    website_access_in_call => WebsiteAccessInCall,
+    website_access_in_advance => WebsiteAccessInAdvance,
+    app_control => AppControl,
+    takeover => Takeover,
+    user_browser_site => UserBrowserSite,
+});
 
 /// Build the request and its deduplication key from the package and offer. The
 /// requester contract has no preselection field. The request omits
@@ -131,7 +214,7 @@ pub fn ability_turn_on(
     let (publisher, _) = ability.split_once('/').expect("validated publisher scope");
     let acts = ability_acts(package);
     let subject = subject::ability_turn_on(agent_id, ability, package.reach_digest(), acts);
-    let card = CardRequest {
+    let card = CardRequest(CardDetails {
         kind: CardKind::AbilityTurnOn,
         params: json!({
             "kind": wire::KIND_CONSENT,
@@ -156,7 +239,7 @@ pub fn ability_turn_on(
         grant_ids: vec!["allow".into()],
         decline_id: "decline".into(),
         next_steps: BTreeMap::new(),
-    }
+    })
     .with_device_check(true);
     (subject, card)
 }
@@ -174,7 +257,7 @@ pub(crate) fn catalog_ability_turn_on(
     // The desk checks the full dedup key as the registry subject, so it can
     // distinguish an update or reinstall even when the reach is unchanged.
     let key = format!("{subject}#{}#{}", identity.version, identity.incarnation);
-    card.params["dedup_key"] = json!(&key);
+    card.0.params["dedup_key"] = json!(&key);
     (key, card)
 }
 
@@ -193,29 +276,240 @@ pub(crate) fn ability_acts(package: &Package) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotACard(pub &'static str);
 
-/// Turn a rendered card body into a Cingulate request. Dedicated SecretUse
-/// bodies are validated and passed through without any generic metadata.
-///
-/// `at_console` is the answering-machine constraint Cingulate defines: the
-/// card can then be answered only at the daemon's own console. Production
-/// passes `None` for every kind, takeover included. No answering surface at
-/// the console exists yet, the phone cannot satisfy the constraint (so a
-/// takeover card carrying it could never be approved), and nothing tells
-/// cerebellum the daemon's machine id that the value must match.
-pub fn consent_request(
-    kind: CardKind,
-    body: &Value,
-    deadline: Duration,
-    requester_ref: Option<&str>,
-    dedup_key: Option<&str>,
-    at_console: Option<&str>,
-) -> Result<CardRequest, NotACard> {
-    let mut params = body
-        .get("params")
+fn body_params(body: &Value) -> Result<serde_json::Map<String, Value>, NotACard> {
+    body.get("params")
         .and_then(Value::as_object)
         .cloned()
-        .ok_or(NotACard("the body has no params object"))?;
-    if kind == CardKind::SecretUse {
+        .ok_or(NotACard("the body has no params object"))
+}
+
+/// Check the fields that distinguish one generic consent family from another.
+/// The shared adapter otherwise checks only invariants common to every card,
+/// which would let a builder relabel another family's target, scope and picks.
+fn validate_family(kind: CardKind, params: &Map<String, Value>) -> Result<(), NotACard> {
+    let scope = params.get("scope").and_then(Value::as_object);
+    let valid = match kind {
+        CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance => {
+            target_is(params, "site")
+                && scope.is_some_and(|scope| {
+                    has_keys(scope, &["origins", "tier"], &["hazards"])
+                        && string_array(scope, "origins", true)
+                        && integer(scope, "tier")
+                        && optional_string_array(scope, "hazards")
+                })
+                && options_are(
+                    params,
+                    "deny",
+                    &[
+                        "allow_30m",
+                        "allow_origin_always",
+                        "allow_all_sites_30m",
+                        "allow_all_sites_always",
+                    ],
+                )
+        }
+        CardKind::AppControl => {
+            target_is(params, "app")
+                && scope.is_some_and(|scope| {
+                    has_keys(scope, &["app"], &["team_id", "apple_anchored"])
+                        && non_empty_string(scope, "app")
+                        && (!scope.contains_key("team_id") || non_empty_string(scope, "team_id"))
+                        && (!scope.contains_key("apple_anchored")
+                            || scope["apple_anchored"].as_bool().is_some())
+                })
+                && app_options_are(params)
+        }
+        CardKind::Takeover => {
+            scope.is_some_and(|scope| {
+                let whole_machine = target_is(params, "machine")
+                    && has_keys(scope, &["takeover"], &[])
+                    && scope["takeover"] == "machine";
+                let timed_app = target_is(params, "app")
+                    && has_keys(scope, &["app", "takeover", "duration_ms"], &[])
+                    && non_empty_string(scope, "app")
+                    && scope["takeover"] == "mouse"
+                    && integer(scope, "duration_ms");
+                whole_machine || timed_app
+            }) && takeover_options_are(params)
+        }
+        CardKind::UserBrowserSite => {
+            target_is(params, "site")
+                && scope.is_some_and(|scope| {
+                    has_keys(
+                        scope,
+                        &["browser", "origins", "severity_tier", "hazards"],
+                        &[],
+                    ) && scope["browser"] == "user"
+                        && string_array(scope, "origins", true)
+                        && integer(scope, "severity_tier")
+                        && string_array(scope, "hazards", false)
+                })
+                && options_are(
+                    params,
+                    "deny",
+                    &[
+                        "allow_30m",
+                        "allow_origin_always",
+                        "allow_all_sites_30m",
+                        "allow_all_sites_always",
+                    ],
+                )
+        }
+        CardKind::LoginImport => {
+            target_is(params, "site")
+                && scope.is_some_and(|scope| {
+                    has_keys(scope, &["origin"], &[]) && non_empty_string(scope, "origin")
+                })
+                && options_are_where(params, "deny", |id| {
+                    id == "hand_off"
+                        || id
+                            .strip_prefix("transfer:")
+                            .is_some_and(|browser| !browser.is_empty())
+                })
+        }
+        CardKind::LoginCapture => {
+            target_is(params, "site")
+                && scope.is_some_and(|scope| {
+                    has_keys(scope, &["credential_domain", "account"], &[])
+                        && non_empty_string(scope, "credential_domain")
+                        && non_empty_string(scope, "account")
+                })
+                && options_are(params, "deny", &["allow"])
+        }
+        CardKind::ProfileReidentification => {
+            target_is(params, "machine")
+                && scope.is_some_and(|scope| {
+                    has_keys(scope, &["old_identity", "new_identity", "generation"], &[])
+                        && object(scope, "old_identity")
+                        && object(scope, "new_identity")
+                        && integer(scope, "generation")
+                })
+                && options_are(params, "deny", &["allow"])
+        }
+        CardKind::StuckProfileClearance => {
+            target_is(params, "machine")
+                && scope.is_some_and(|scope| {
+                    has_keys(scope, &["profile_uuid", "sequence"], &[])
+                        && non_empty_string(scope, "profile_uuid")
+                        && integer(scope, "sequence")
+                })
+                && options_are(params, "keep", &["clear"])
+        }
+        CardKind::SecretUse | CardKind::AbilityTurnOn => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(NotACard("the body does not match the card family"))
+    }
+}
+
+fn target_is(params: &Map<String, Value>, kind: &str) -> bool {
+    params
+        .get("target")
+        .and_then(Value::as_object)
+        .is_some_and(|target| {
+            has_keys(target, &["kind", "label"], &[])
+                && target["kind"] == kind
+                && non_empty_string(target, "label")
+        })
+}
+
+fn has_keys(object: &Map<String, Value>, required: &[&str], optional: &[&str]) -> bool {
+    required.iter().all(|key| object.contains_key(*key))
+        && object
+            .keys()
+            .all(|key| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
+}
+
+fn non_empty_string(object: &Map<String, Value>, key: &str) -> bool {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+}
+
+fn integer(object: &Map<String, Value>, key: &str) -> bool {
+    object.get(key).and_then(Value::as_u64).is_some()
+}
+
+fn object(object: &Map<String, Value>, key: &str) -> bool {
+    object.get(key).and_then(Value::as_object).is_some()
+}
+
+fn string_array(object: &Map<String, Value>, key: &str, non_empty: bool) -> bool {
+    object
+        .get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|values| {
+            (!non_empty || !values.is_empty())
+                && values
+                    .iter()
+                    .all(|value| value.as_str().is_some_and(|value| !value.is_empty()))
+        })
+}
+
+fn optional_string_array(object: &Map<String, Value>, key: &str) -> bool {
+    !object.contains_key(key) || string_array(object, key, false)
+}
+
+/// An app card offers either the app grants or, on a process card, only
+/// `allow_running_app`. That choice approves one running process, and its
+/// answer is honoured only for a process subject. The payload of a process
+/// card has the same target and scope as any other app card, so the card is
+/// told apart the way `ComputerGrants` builds it: for a process subject the
+/// whole choice list is replaced by that one grant and the decline. Offered
+/// next to any other grant, it is a choice no producer makes.
+fn app_options_are(params: &Map<String, Value>) -> bool {
+    options_are(
+        params,
+        "deny",
+        &[
+            "allow_30m",
+            "allow_always",
+            "allow_once",
+            "computer_30m",
+            "computer_always",
+        ],
+    ) || options_are(params, "deny", &["allow_running_app"])
+}
+
+fn takeover_options_are(params: &Map<String, Value>) -> bool {
+    options_are(params, "deny", &TAKEOVER_GRANT_CHOICES)
+}
+
+fn options_are(params: &Map<String, Value>, decline: &str, grants: &[&str]) -> bool {
+    options_are_where(params, decline, |id| grants.contains(&id))
+}
+
+fn options_are_where(
+    params: &Map<String, Value>,
+    decline: &str,
+    is_grant: impl Fn(&str) -> bool,
+) -> bool {
+    params
+        .get("options")
+        .and_then(Value::as_array)
+        .is_some_and(|options| {
+            options.iter().all(|option| {
+                option.as_object().is_some_and(|option| {
+                    let id = option.get("id").and_then(Value::as_str);
+                    let effect = option.get("effect").and_then(Value::as_str);
+                    match (id, effect) {
+                        (Some(id), Some("grant")) => is_grant(id),
+                        (Some(id), Some("decline")) => id == decline,
+                        _ => false,
+                    }
+                })
+            })
+        })
+}
+
+impl CardRequest {
+    /// Validate and pass through the dedicated `secret_use` body, without adding
+    /// any metadata from the generic consent schema.
+    pub fn secret_use(body: &Value) -> Result<Self, NotACard> {
+        let params = body_params(body)?;
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Filing {
@@ -245,16 +539,55 @@ pub fn consent_request(
         {
             return Err(NotACard("invalid secret_use item"));
         }
-        return Ok(CardRequest {
-            kind,
+        Ok(Self(CardDetails {
+            kind: CardKind::SecretUse,
             params: Value::Object(params),
             grant_ids: vec!["allow".into()],
             decline_id: "decline".into(),
             next_steps: BTreeMap::new(),
-        });
+        }))
     }
+}
+
+/// Turn a rendered generic consent body into request and answer metadata.
+fn map_consent(
+    kind: CardKind,
+    body: &Value,
+    deadline: Duration,
+    requester_ref: Option<&str>,
+    dedup_key: Option<&str>,
+) -> Result<CardDetails, NotACard> {
+    let params = body_params(body)?;
+    validate_family(kind, &params)?;
+    map_consent_params(kind, params, deadline, requester_ref, dedup_key)
+}
+
+/// Adapt a Cingulate wire vector for desk lifecycle tests. Those tests reuse
+/// one generic body under each local kind to focus on protocol lifecycle, not
+/// payload validation. Production generic builders use `map_consent` instead.
+#[cfg(test)]
+fn map_wire_vector(
+    kind: CardKind,
+    body: &Value,
+    deadline: Duration,
+    requester_ref: Option<&str>,
+    dedup_key: Option<&str>,
+) -> Result<CardDetails, NotACard> {
+    map_consent_params(kind, body_params(body)?, deadline, requester_ref, dedup_key)
+}
+
+fn map_consent_params(
+    kind: CardKind,
+    mut params: Map<String, Value>,
+    deadline: Duration,
+    requester_ref: Option<&str>,
+    dedup_key: Option<&str>,
+) -> Result<CardDetails, NotACard> {
     if params.get("kind").and_then(Value::as_str) != Some(wire::KIND_CONSENT) {
         return Err(NotACard("the body is not a consent card"));
+    }
+    if params.contains_key("at_console") {
+        return Err(NotACard("the body contains at_console"));
     }
     params.remove("requestedSchema");
     params.remove("call_key");
@@ -319,10 +652,7 @@ pub fn consent_request(
     if let Some(key) = dedup_key {
         params.insert("dedup_key".into(), Value::from(key));
     }
-    if let Some(machine) = at_console {
-        params.insert("at_console".into(), Value::from(machine));
-    }
-    Ok(CardRequest {
+    Ok(CardDetails {
         kind,
         params: Value::Object(params),
         grant_ids,

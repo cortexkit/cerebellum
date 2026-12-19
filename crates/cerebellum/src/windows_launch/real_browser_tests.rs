@@ -775,7 +775,7 @@ fn reviewed_discovery_config(home: &Path) -> BrowserConfig {
     };
     let config_file = home.join("cerebellum.jsonc");
     let operator = json!({"browser": {
-        "expected_identity": {"windows_publisher":"Google LLC"},
+        "mode": "automatic",
         "launch_handshake_deadline_ms": 20_000
     }});
     fs::write(&config_file, operator.to_string()).unwrap();
@@ -795,13 +795,16 @@ fn reviewed_discovery_config(home: &Path) -> BrowserConfig {
         vec![],
         ConfigStatus::Active,
     );
-    let crate::BrowserSurface::Available(config) =
-        crate::settings::StartupSettings::from_view(&view)
-            .unwrap()
-            .browser
-    else {
-        panic!("an operator browser block without executable_path must admit discovery");
-    };
+    let browser = crate::settings::StartupSettings::from_view(&view)
+        .unwrap()
+        .browser;
+    assert_eq!(
+        browser.choice,
+        crate::browser_choice::BrowserChoice::Automatic {
+            product: crate::browser_choice::BrowserProduct::ChromeStable,
+        }
+    );
+    let config = browser.timing.into_pathless_config();
     assert_eq!(config.executable_path, None);
     config
 }

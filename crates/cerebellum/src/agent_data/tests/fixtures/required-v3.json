@@ -1,0 +1,13 @@
+[
+  "proof-staged-pending-import",
+  "converted-legacy-pending-import",
+  "nonempty-activation",
+  "empty-activation",
+  "abort",
+  "replay-proof-staged-pending-import",
+  "replay-converted-legacy-pending-import",
+  "replay-nonempty-activation",
+  "replay-empty-activation",
+  "replay-abort",
+  "diverged"
+]

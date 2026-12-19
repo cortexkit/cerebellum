@@ -1,11 +1,13 @@
 use std::fs::File;
 use std::path::PathBuf;
 
+use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 
 use super::{storage::save_private_atomic, AgentGrantStoreError};
 
-const VERSION: u64 = 1;
+pub(crate) const APP_APPROVAL_EXCEPTIONS_FORMAT: DurableFormat =
+    DurableFormat::new("app-approval-exceptions", 1);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -30,7 +32,7 @@ pub(super) struct AppApprovalExceptions {
 impl AppApprovalExceptions {
     fn empty() -> State {
         State {
-            version: VERSION,
+            version: APP_APPROVAL_EXCEPTIONS_FORMAT.version,
             exceptions: Vec::new(),
         }
     }
@@ -50,7 +52,7 @@ impl AppApprovalExceptions {
                     detail: error.to_string(),
                 })
                 .and_then(|state| {
-                    if state.version != VERSION {
+                    if state.version != APP_APPROVAL_EXCEPTIONS_FORMAT.version {
                         return Err(AgentGrantStoreError::UnknownVersion {
                             found: state.version,
                         });
@@ -120,7 +122,7 @@ impl AppApprovalExceptions {
 
     fn save(&mut self, exceptions: Vec<Exception>) -> Result<(), AgentGrantStoreError> {
         let next = State {
-            version: VERSION,
+            version: APP_APPROVAL_EXCEPTIONS_FORMAT.version,
             exceptions,
         };
         if let Some(path) = self.path.as_deref() {

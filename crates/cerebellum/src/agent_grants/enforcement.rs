@@ -16,6 +16,8 @@ use super::{
     GrantHolder, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
 };
 
+pub(super) mod classification;
+
 #[derive(Clone)]
 pub enum GrantDemand {
     Browser {
@@ -101,9 +103,9 @@ impl GrantDemand {
     }
 }
 
-/// Owned by the admitted action and rechecked at its commit boundary. An
-/// in-place replacement is checked against the original demand, not its old
-/// tier/hazard fields and not a freshly selected substitute row.
+/// Owned by the admitted action and rechecked at its commit boundary. A
+/// temporary website use stays tied to its issuance. Other uses recheck an
+/// in-place replacement against the original demand, not a substitute row.
 #[derive(Clone)]
 pub struct GrantUse {
     inner: Arc<GrantUseState>,
@@ -113,12 +115,14 @@ struct GrantUseState {
     store: Arc<AgentGrants>,
     row: AgentGrant,
     demand: GrantDemand,
+    issuance: Option<Arc<super::WebsiteDeadline>>,
 }
 
 impl PartialEq for GrantUse {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner.store, &other.inner.store)
             && self.inner.row == other.inner.row
+            && self.inner.same_issuance(other.inner.issuance.as_ref())
             && match (&self.inner.demand, &other.inner.demand) {
                 (
                     GrantDemand::Browser {
@@ -145,6 +149,23 @@ impl PartialEq for GrantUse {
 }
 impl Eq for GrantUse {}
 
+impl GrantUseState {
+    fn same_issuance(&self, current: Option<&Arc<super::WebsiteDeadline>>) -> bool {
+        match (self.issuance.as_ref(), current) {
+            (None, None) => true,
+            (Some(selected), Some(current)) => Arc::ptr_eq(selected, current),
+            _ => false,
+        }
+    }
+
+    fn usable(&self, state: &super::GrantState, row: &AgentGrant, now: u64) -> bool {
+        let issuance = state.websites.issuance(row);
+        (!row.temporary_website() || issuance.is_some())
+            && self.same_issuance(issuance)
+            && self.store.usable_row(row, now)
+    }
+}
+
 impl std::fmt::Debug for GrantUse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GrantUse")
@@ -159,24 +180,26 @@ impl GrantUse {
     }
 
     pub fn is_live(&self) -> bool {
+        let store = &self.inner.store;
         loop {
-            let current = lock(&self.inner.store.state)
-                .as_ref()
-                .ok()
-                .and_then(|state| {
-                    state
+            let current = {
+                let mut state = lock(&store.state);
+                let now = store.now_ms();
+                if self.inner.issuance.is_some() {
+                    state.websites.refresh(store);
+                }
+                state.stored.as_ref().ok().and_then(|stored| {
+                    stored
                         .grants
                         .iter()
                         .find(|row| {
                             row.id == self.inner.row.id
                                 && row.holder == self.inner.row.holder
-                                && row.is_usable(
-                                    self.inner.store.now_ms(),
-                                    self.inner.store.machine_uuid.as_deref(),
-                                )
+                                && self.inner.usable(&state, row, now)
                         })
                         .cloned()
-                });
+                })
+            };
             let Some(current) = current else {
                 return false;
             };
@@ -185,43 +208,48 @@ impl GrantUse {
             if !self.inner.demand.covers(&current) {
                 return false;
             }
-            let state = lock(&self.inner.store.state);
-            let Ok(state) = state.as_ref() else {
+            let mut state = lock(&store.state);
+            let now = store.now_ms();
+            if self.inner.issuance.is_some() {
+                state.websites.refresh(store);
+            }
+            let Ok(stored) = state.stored.as_ref() else {
                 return false;
             };
-            if state.grants.iter().any(|row| row == &current) {
-                return current.is_usable(
-                    self.inner.store.now_ms(),
-                    self.inner.store.machine_uuid.as_deref(),
-                );
+            if stored.grants.contains(&current) {
+                return self.inner.usable(&state, &current, now);
             }
         }
     }
 
-    pub(crate) async fn invalidated(&self) {
+    pub(crate) async fn invalidated_if(&self, is_live: impl Fn() -> bool) {
         let mut changed = self.inner.store.changed.subscribe();
         let mut clock_changed = self.inner.store.clock.subscribe();
         loop {
-            if !self.is_live() {
+            if !is_live() {
                 return;
             }
-            // The deadline is recomputed from wall time after each wake, so
-            // clock adjustments cannot extend the row. The short recheck also
-            // observes injected clocks that have no asynchronous notifier.
-            let expires = lock(&self.inner.store.state)
-                .as_ref()
-                .ok()
-                .and_then(|state| {
-                    state
-                        .grants
-                        .iter()
-                        .find(|row| {
-                            row.id == self.inner.row.id && row.holder == self.inner.row.holder
-                        })
-                        .and_then(|row| row.expires_at_ms)
-                });
-            let remaining =
-                expires.map_or(1000, |end| end.saturating_sub(self.inner.store.now_ms()));
+            // Keep the existing recheck while an action is active. A temporary
+            // website use wakes when its elapsed lease ends, so a wall clock
+            // set forward can neither end it early nor make this loop spin.
+            // Other uses wake at their row's wall expiry.
+            let remaining = match &self.inner.issuance {
+                Some(deadline) => self.inner.store.website_remaining_ms(deadline),
+                None => lock(&self.inner.store.state)
+                    .stored
+                    .as_ref()
+                    .ok()
+                    .and_then(|state| {
+                        state
+                            .grants
+                            .iter()
+                            .find(|row| {
+                                row.id == self.inner.row.id && row.holder == self.inner.row.holder
+                            })
+                            .and_then(|row| row.expires_at_ms)
+                    })
+                    .map_or(1000, |end| end.saturating_sub(self.inner.store.now_ms())),
+            };
             tokio::select! {
                 _ = changed.changed() => {},
                 _ = async { match clock_changed.as_mut() { Some(clock) => { let _ = clock.changed().await; }, None => std::future::pending().await } } => {},
@@ -252,7 +280,7 @@ impl LegacyGrantSource for EmptyLegacy {
 impl AgentGrants {
     pub fn unavailable(error: AgentGrantStoreError) -> Self {
         let store = Self::in_memory(None);
-        *lock(&store.state) = Err(error);
+        lock(&store.state).stored = Err(error);
         store
     }
     pub fn in_memory(machine_uuid: Option<String>) -> Self {
@@ -291,32 +319,46 @@ impl AgentGrants {
         &self,
         id: &str,
         now_ms: u64,
-        requested_at_ms: Option<u64>,
-    ) -> Result<(crate::permissions::RevokeOutcome, bool, Option<String>), AgentGrantStoreError>
-    {
+        _requested_at_ms: Option<u64>,
+        on_whole_computer_withdrawal: impl FnOnce(&str),
+    ) -> Result<(crate::permissions::RevokeOutcome, bool), AgentGrantStoreError> {
         use crate::permissions::RevokeOutcome;
         // Serialize use registration with durable revocation. Work that has
         // finished while the write was pending is not reported as stopping;
         // a later registration cannot start effects under the removed row.
         let active = lock(&self.active);
-        let mut outcome = RevokeOutcome::NotFound;
         let mut whole_computer_agent = None;
-        self.revoke_matching_inner(now_ms, requested_at_ms.is_none(), |row| {
-            if row.id != id {
-                return false;
-            }
-            outcome = RevokeOutcome::for_live_row(row.granted_at_ms, requested_at_ms);
-            if outcome == RevokeOutcome::Revoked && row.subject == GrantSubject::WholeComputer {
-                whole_computer_agent = Some(row.holder.agent_id().to_owned());
-            }
-            outcome == RevokeOutcome::Revoked
-        })?;
-        let stopping = outcome == RevokeOutcome::Revoked
+        let mut applied = false;
+        // A wall stamp can come from another clock or straddle a clock
+        // setback. It cannot prove a grant was accepted after the revoke.
+        let result = self.revoke_matching_inner(
+            now_ms,
+            true,
+            |row| {
+                if row.id != id {
+                    return false;
+                }
+                if row.subject == GrantSubject::WholeComputer {
+                    whole_computer_agent = Some(row.holder.agent_id().to_owned());
+                }
+                true
+            },
+            || applied = true,
+        );
+        let stopping = applied
             && active
                 .iter()
                 .filter_map(std::sync::Weak::upgrade)
                 .any(|call| call.uses_row(id));
-        Ok((outcome, stopping, whole_computer_agent))
+        drop(active);
+        if let (true, Some(agent)) = (applied, whole_computer_agent) {
+            on_whole_computer_withdrawal(&agent);
+        }
+        let removed = result?;
+        if removed.is_empty() {
+            return Ok((RevokeOutcome::NotFound, false));
+        }
+        Ok((RevokeOutcome::Revoked, stopping))
     }
 
     pub fn authorize(
@@ -348,13 +390,15 @@ impl AgentGrants {
                 }
             });
         }
-        row.map(|row| GrantUse {
+        row.map(|(row, issuance)| GrantUse {
             inner: Arc::new(GrantUseState {
                 store: Arc::clone(self),
                 row,
                 demand,
+                issuance,
             }),
         })
+        .filter(|used| used.inner.issuance.is_none() || used.is_live())
     }
 
     pub(crate) fn reusable(&self, row: &AgentGrant) -> bool {
@@ -385,18 +429,24 @@ impl AgentGrants {
         holder: &GrantHolder,
         demand: &GrantDemand,
         eligible: impl Fn(&AgentGrant) -> bool,
-    ) -> Option<AgentGrant> {
+    ) -> Option<super::LiveGrant> {
+        let target = match demand {
+            GrantDemand::Browser { target, .. } => Some(*target),
+            GrantDemand::App { .. } | GrantDemand::Takeover => None,
+        };
         let rows = self
-            .live_rows(Some(holder.agent_id()), self.now_ms())
+            .live_grants(self.now_ms(), |row| {
+                row.holder == *holder && row.browser_target == target
+            })
             .ok()?;
         rows.into_iter()
-            .filter(|row| {
-                row.holder == *holder
-                    && eligible(row)
-                    && row.is_usable(self.now_ms(), self.machine_uuid.as_deref())
+            .filter(|(row, _)| {
+                eligible(row)
+                    && (row.temporary_website()
+                        || row.is_usable(self.now_ms(), self.machine_uuid.as_deref()))
                     && demand.covers(row)
             })
-            .max_by(|left, right| {
+            .max_by(|(left, _), (right, _)| {
                 specificity(&left.subject)
                     .cmp(&specificity(&right.subject))
                     .then_with(|| right.id.cmp(&left.id))

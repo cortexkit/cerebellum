@@ -142,6 +142,7 @@ pub const DIALOG_DISMISS_PHASE_MS: u64 = 30_000;
 pub const CLICK_CANDIDATES_PHASE_MS: u64 = 30_000;
 pub const FRAME_POINT_PHASE_MS: u64 = 30_000;
 pub const BROWSER_LAUNCH_MS: u64 = 30_000;
+pub const BROWSER_DETECT_MS: u64 = 10_000;
 pub const TERMINATION_GRACE_MS: u64 = 5_000;
 pub const EXIT_OBSERVATION_MS: u64 = 5_000;
 pub const TEARDOWN_MS: u64 = TERMINATION_GRACE_MS + EXIT_OBSERVATION_MS;
@@ -989,7 +990,13 @@ budget!(
     [("store", STORE_MS, 1)]
 );
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 25] = [
+budget!(
+    MANAGEMENT_DETECT_BROWSER,
+    management::DETECT_BROWSER,
+    [("detect", BROWSER_DETECT_MS, 1)]
+);
+
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 26] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
@@ -1008,6 +1015,7 @@ pub const MANAGEMENT_ACTIONS: [ActionBudget; 25] = [
     MANAGEMENT_REBIND_PROFILE_ROOT,
     MANAGEMENT_CAPTURE_LOGIN,
     MANAGEMENT_CLEAR_LAUNCH_RECOVERY,
+    MANAGEMENT_DETECT_BROWSER,
     MANAGEMENT_REVOKE_ACCESS,
     MANAGEMENT_REVOKE_GRANT,
     MANAGEMENT_LIST_GRANTS,
@@ -1177,7 +1185,7 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 25] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 26] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -1216,6 +1224,7 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 25] = [
         BROWSER_QUEUE_WAIT_LIMIT_MS,
         0,
     ),
+    management_limits(MANAGEMENT_DETECT_BROWSER, 0, 0),
     management_limits(MANAGEMENT_REVOKE_ACCESS, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
     management_limits(MANAGEMENT_REVOKE_GRANT, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
     management_limits(MANAGEMENT_LIST_GRANTS, 0, 0),
@@ -1568,6 +1577,7 @@ mod tests {
                 PREFLIGHT_MS + 2 * STORE_MS,
             ),
             (MANAGEMENT_REVOKE_ACCESS, 2 * STORE_MS),
+            (MANAGEMENT_DETECT_BROWSER, 10_000),
             (MANAGEMENT_REVOKE_GRANT, 2 * STORE_MS),
             (MANAGEMENT_LIST_GRANTS, 2 * STORE_MS),
             (MANAGEMENT_PERMISSIONS_LIST, STORE_MS + RESOLUTION_LIMIT_MS),
@@ -1589,6 +1599,23 @@ mod tests {
         for (budget, total) in expected {
             assert_eq!(budget.work_ms, total, "{}", budget.action);
         }
+        assert_eq!(
+            MANAGEMENT_ACTIONS.map(|budget| budget.action),
+            management::OPERATIONS
+        );
+        let [detect] = MANAGEMENT_ACTIONS
+            .iter()
+            .filter(|budget| budget.action == "browser.detect")
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("expected one browser.detect budget")
+        };
+        assert_eq!(detect.phases.len(), 1);
+        assert_eq!(detect.phases[0].cap_ms, 10_000);
+        assert_eq!(detect.phases[0].count, 1);
+        assert!(FLAT_MANAGEMENT_ACTIONS
+            .iter()
+            .all(|budget| budget.action != "browser.detect"));
     }
 
     #[test]
@@ -1778,6 +1805,7 @@ mod tests {
                 0,
             ),
             (management::REVOKE_ACCESS, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
+            (management::DETECT_BROWSER, 0, 0),
             (management::REVOKE_GRANT, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
             (management::LIST_GRANTS, 0, 0),
             (crate::permissions::LIST, 0, 0),
@@ -1793,6 +1821,17 @@ mod tests {
             (ability_access::GUIDES, 0, 0),
         ];
         assert_eq!(expected.len(), management::OPERATIONS.len());
+        assert_eq!(
+            MANAGEMENT_LIMITS.map(|limits| limits.method),
+            management::OPERATIONS
+        );
+        assert_eq!(
+            MANAGEMENT_LIMITS
+                .iter()
+                .filter(|limits| limits.method == "browser.detect")
+                .count(),
+            1
+        );
         assert_eq!(expected.len(), MANAGEMENT_LIMITS.len());
         for (method, queue, park) in expected {
             let limits = management::call_limits(method).unwrap();

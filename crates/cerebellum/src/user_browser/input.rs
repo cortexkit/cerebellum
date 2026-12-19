@@ -1,8 +1,53 @@
+use super::agent_enforcement::SiteUse;
 use super::*;
 use crate::action_result_line::Line;
 use crate::browser::keys::Key;
 
 pub(super) const NATIVE_SELECT_METHOD: &str = "Extension.chooseNativeOption";
+const TYPING_BATCH_LIMIT: usize = 255; // One slot in the 256-command plan is for focus emulation.
+
+fn typing_command_width(command: &Value) -> usize {
+    if command["method"] != "Input.dispatchKeyEvent" {
+        return 0;
+    }
+    match command["params"]["type"].as_str() {
+        Some("char") => 1,
+        Some("rawKeyDown") if command["params"].get("commands").is_some() => 2,
+        _ => 0,
+    }
+}
+
+fn append_typing_steps(steps: &mut Vec<Value>, text: &str) {
+    let mut scalars = text.chars().peekable();
+    while let Some(scalar) = scalars.next() {
+        let editor_command = match scalar {
+            '\t' => "insertTab",
+            '\r' | '\n' => {
+                if scalar == '\r' {
+                    scalars.next_if_eq(&'\n');
+                }
+                "insertLineBreak"
+            }
+            _ => {
+                // One scalar fits Chrome's UTF-16 key buffer, even as part of a larger grapheme.
+                steps.push(command(
+                    "Input.dispatchKeyEvent",
+                    json!({"type":"char","text":scalar.to_string()}),
+                ));
+                continue;
+            }
+        };
+        // A neutral key invokes only the editing command, not Tab traversal or Enter submission.
+        steps.push(command(
+            "Input.dispatchKeyEvent",
+            json!({"type":"rawKeyDown","key":"Unidentified","commands":[editor_command]}),
+        ));
+        steps.push(command(
+            "Input.dispatchKeyEvent",
+            json!({"type":"keyUp","key":"Unidentified"}),
+        ));
+    }
+}
 
 pub(super) async fn input(
     context: &Context<'_>,
@@ -162,11 +207,12 @@ async fn input_inner(
         // Classification reads the frame; it does not perform the declared
         // action. Ask for that action only after its hazards are known, so a
         // form submit gets one correctly disclosed higher-risk approval.
-        .authorize_with_peer(
+        .authorize_site(
             &input_origin,
             Severity::new(authorization::OBSERVE, false, false),
             BTreeSet::new(),
             peer,
+            SiteUse::Classification,
         )
         .await?;
     let mut classification_commands = flattened_document();
@@ -340,11 +386,27 @@ async fn input_inner(
             [classification.activation_destination_origin.clone(), None],
         )
     };
+    let severity = severity.maximum(authorization::site_input_floor(
+        if action == "type" {
+            Action::Type
+        } else {
+            authorized_action
+        },
+        Some(&classification),
+        key,
+        native_option,
+    ));
     let once = if read_grant.covers(&input_origin, severity, &hazards) {
         read_grant
     } else {
         context
-            .authorize_with_peer(&input_origin, severity, hazards.clone(), peer)
+            .authorize_site(
+                &input_origin,
+                severity,
+                hazards.clone(),
+                peer,
+                SiteUse::Upgrade(read_grant.classification.as_ref()),
+            )
             .await?
     };
     let mut destination_grants = BTreeMap::new();
@@ -526,7 +588,10 @@ async fn input_inner(
                 "Runtime.callFunctionOn",
                 json!({"functionDeclaration":declaration,"returnByValue":true}),
             ));
-            steps.push(command("Input.insertText", json!({"text":args["text"]})));
+            append_typing_steps(
+                &mut steps,
+                args["text"].as_str().expect("validated type text"),
+            );
         }
     } else {
         let (x, y) = position.unwrap();
@@ -543,7 +608,7 @@ async fn input_inner(
     let mut after_focus = false;
     let mut selected = None;
     let mut settled = false;
-    let mut steps = steps.into_iter();
+    let mut steps = steps.into_iter().peekable();
     while let Some(mut step) = steps.next() {
         let just_focused = std::mem::take(&mut after_focus);
         if !context.granted_with_peer(&input_origin, severity, &hazards, Some(&once), peer)
@@ -647,7 +712,8 @@ async fn input_inner(
             }
         } else {
             let keypress = key.is_some() && step["method"] == "Input.dispatchKeyEvent";
-            if (action == "type" && step["method"] == "Input.insertText") || keypress {
+            let typing_width = typing_command_width(&step);
+            if typing_width > 0 || keypress {
                 // Focus emulation can run page handlers. Reclassify after this
                 // preparation; only the extension's in-plan check can authorize input.
                 typing::confirm_focus(context, tab, &snapshot, &frame, &identity, &policy())
@@ -673,11 +739,22 @@ async fn input_inner(
             commands.push(step);
             if !keyboard || keypress {
                 commands.extend(steps.by_ref());
+            } else if typing_width > 0 {
+                if typing_width == 2 {
+                    commands.push(steps.next().expect("neutral editor key release"));
+                }
+                while let Some(next) = steps.peek() {
+                    let width = typing_command_width(next);
+                    if width == 0 || commands.len() + width > TYPING_BATCH_LIMIT + 1 {
+                        break;
+                    }
+                    commands.extend(steps.by_ref().take(width));
+                }
             }
             commands
         };
         for step in &mut commands {
-            if step["method"] == "Input.insertText"
+            if typing_command_width(step) > 0
                 || step["method"] == "Input.dispatchKeyEvent" && step["params"]["type"] == "keyDown"
             {
                 step["params"]["focusBackendNodeId"] = json!(identity.backend_node_id);
@@ -689,7 +766,7 @@ async fn input_inner(
                 .any(|command| command["method"] == "DOM.focus");
         let inserts_text = commands
             .iter()
-            .any(|command| command["method"] == "Input.insertText");
+            .any(|command| typing_command_width(command) > 0);
         let outcome = context
             .cdp_with_navigation_policy(
                 tab,

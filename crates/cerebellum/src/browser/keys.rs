@@ -90,6 +90,7 @@ impl Key {
                                 | "color"
                         )
                     ) => {}
+            Self::Enter if record.native_multiline => {}
             Self::Enter | Self::Escape | Self::Tab | Self::ShiftTab => return None,
         }
         crate::classification::type_field_reason(record)
@@ -269,6 +270,18 @@ mod tests {
         );
         assert_eq!(select.fingerprint(), without_tag.fingerprint());
         assert_eq!(select, without_tag);
+    }
+
+    #[test]
+    fn enter_refuses_multiline_credential_and_payment_fields() {
+        for (token, reason) in [
+            ("one-time-code", "credential_field"),
+            ("cc-number", "payment_field"),
+        ] {
+            let target = field("textarea", &["autocomplete", token]);
+            assert_eq!(Key::Enter.field_refusal(&target), Some(reason));
+            assert!(!Key::Enter.matches_classification(&target, &target));
+        }
     }
 
     #[test]

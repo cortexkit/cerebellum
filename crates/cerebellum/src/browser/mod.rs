@@ -652,6 +652,10 @@ fn grant_can_name_origin(origin: &str) -> bool {
     crate::classification::canonical_grant_origin(origin).as_deref() == Some(origin)
 }
 
+pub(crate) use crate::permission_cards::apply_pending_grant_recovery_remedy;
+mod grant_replies;
+pub(crate) use grant_replies::with_grant_reply_store;
+
 /// The remedy for a refusal a new grant could cure. It must agree with
 /// whether `grant_request` below produced arguments, because the remedy
 /// points at them.
@@ -759,7 +763,7 @@ fn navigate_reply(tracker: &Tracker, should_settle: bool) -> Value {
             response["suggested_filename"] = json!(filename);
         }
         response["remedy"] = json!(
-            "the download was blocked because the agent's own browser does not save files; choose an in-page action that does not start a download"
+            "the download was blocked because the Fonso browser does not save files; choose an in-page action that does not start a download"
         );
     } else if should_settle && !loaded {
         response["outcome"] = json!("not_settled");
@@ -2413,30 +2417,7 @@ impl BrowserPlane {
                 }
                 value
             }
-            Err(error) => {
-                let mut object = Map::new();
-                object.insert("outcome".into(), Value::String(error.outcome().into()));
-                object.insert("remedy".into(), Value::String(error.remedy()));
-                object.insert("context".into(), context);
-                if let Some(detail) = error.detail() {
-                    object.insert("detail".into(), detail);
-                }
-                if let BrowserError::SessionStateUnavailable = error {
-                    object.insert(
-                        "stage".into(),
-                        Value::String(crate::browser_session::BROWSER_SESSION_LOCK_STAGE.into()),
-                    );
-                }
-                if let BrowserError::HumanInControl {
-                    origin,
-                    expires_in_ms,
-                } = error
-                {
-                    object.insert("origin".into(), Value::String(origin));
-                    object.insert("expires_in_ms".into(), json!(expires_in_ms));
-                }
-                Value::Object(object)
-            }
+            Err(error) => grant_replies::error_reply(error, context),
         }
     }
 
@@ -3678,28 +3659,23 @@ impl BrowserPlane {
         };
         let authorization = {
             let grants = self.grants.lock().await;
-            let request = AuthorizationRequest::click_point(
+            let profile_name = crate::browser_signed_in::SignedInDomains::profile_name(identity);
+            let mut request = AuthorizationRequest::click_point(
                 &identity.conversation_key,
                 requested_severity,
                 snapshot_id,
                 &identity.agent_project_id,
                 &classification,
             );
+            request.signed_in_profile = &profile_name;
+            let origin = origin_from_url(&source_origin);
+            let network = frame_document
+                .as_ref()
+                .map(|frame| frame.network)
+                .or_else(|| source_document.as_ref().map(|document| document.network))
+                .unwrap_or_default();
             grants
-                .authorize_document(
-                    request,
-                    &origin_from_url(&source_origin),
-                    frame_document
-                        .as_ref()
-                        .map(|frame| frame.network)
-                        .unwrap_or_else(|| {
-                            source_document
-                                .as_ref()
-                                .map(|document| document.network)
-                                .unwrap_or_default()
-                        })
-                        .is_public(&origin_from_url(&source_origin)),
-                )
+                .authorize_document(request, &origin, network.is_public(&origin))
                 .and_then(|decision| {
                     grants
                         .commit(&decision)
@@ -3824,18 +3800,7 @@ impl BrowserPlane {
         let mut state = self.state.lock().await;
         if let Some(events) = state.late_events.get_mut(&identity.conversation_key) {
             if let Some(event) = events.pop_front() {
-                let outcome = event.outcome();
-                let remedy = event.remedy();
-                let detail = match event {
-                    LateEvent::NavigationPolicyRejected { reason_code } => {
-                        json!({"reason_code":reason_code})
-                    }
-                    LateEvent::AuthorizationDenied { reason } => json!({"reason":reason}),
-                    _ => json!({}),
-                };
-                return Ok(
-                    json!({"outcome":outcome,"remedy":remedy,"detail":detail,"url_final":Value::Null,"lifecycle":[],"inflight_count":0}),
-                );
+                return Ok(grant_replies::late_event_reply(event));
             }
         }
         let context = state
@@ -7943,7 +7908,7 @@ mod tests {
         // branches must never change the bytes agents are shown.
         assert_eq!(
             crate::manifest::sha256_hex(&bytes),
-            "60051896ce111416fe0d041cc765413ad83c4f24a322cc5b2f3fca274c5740bf"
+            "4694cfceee9a123f0e37e3bc7a0ebcfa416ff83af7f6f26da8d1a3a2124fce28"
         );
     }
 

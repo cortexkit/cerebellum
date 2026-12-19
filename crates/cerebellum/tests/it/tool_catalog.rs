@@ -13,8 +13,8 @@
 use crate::support::HANG_GUARD;
 use cerebellum::{BrowserConfig, JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
-use cortexkit_role_tool_provider::call::SchemaPin;
-use cortexkit_role_tool_provider::catalog::{schema_digest, CatalogAnswer};
+use cortexkit_role_tool_provider::call::{SchemaPin, VersionedSchemaPin};
+use cortexkit_role_tool_provider::catalog::{schema_digest, CatalogAnswer, ToolVersion};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_protocol::session::ModuleControlRequest;
@@ -24,6 +24,8 @@ use subc_protocol::{
 use tokio::sync::mpsc;
 
 mod vectors;
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+mod versions;
 
 fn planes(configured: bool) -> Planes {
     Planes::with_browser_config_journaling(
@@ -314,7 +316,7 @@ async fn tool_views_are_advertised_and_match_catalog_pins() {
         };
         assert_eq!(view.record_schema.name, "cerebellum_call");
         // A catalog change also raises the revision so readers replace retained views.
-        assert_eq!(view.template_revision, 10, "{}", tool.name);
+        assert_eq!(view.template_revision, 11, "{}", tool.name);
         assert!(view.reads.is_empty());
         assert_eq!(view.template["row"]["profile"], "tool_row");
         assert_eq!(view.template["page"]["profile"], "tool_page");
@@ -363,6 +365,7 @@ async fn catalog_matches_hello_and_digest_is_stable() {
         assert_eq!(tools.pop().unwrap()["name"], "ability_use");
         let browser = tools.first_mut().unwrap();
         assert_eq!(browser["name"], "browser_use");
+        assert!(browser.as_object_mut().unwrap().remove("version").is_some());
         browser_definition_history::restore_browser_definition_before_readback(browser);
         browser["schema_digest"] = json!(schema_digest(&browser["input_schema"]).unwrap());
         legacy["generation"] = json!("");
@@ -402,6 +405,8 @@ async fn catalog_matches_hello_and_digest_is_stable() {
         .collect();
     assert_eq!(flat.len(), full.tools.len());
     for tool in &full.tools {
+        assert!(matches!(tool.schema_pin(), VersionedSchemaPin::Tp2(_)));
+        assert_eq!(tool.version, Some(expected_tool_version(&tool.name)));
         let old = flat.iter().find(|old| old["name"] == tool.name).unwrap();
         assert_eq!(
             serde_json::to_vec(&old["schema"]).unwrap(),
@@ -473,6 +478,13 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
     assert_eq!(names, ["computer_use", "browser_use", "ability_use"]);
     #[cfg(not(any(target_os = "macos", windows)))]
     assert_eq!(names, ["browser_use", "ability_use"]);
+    for tool in entries {
+        assert_eq!(
+            tool["version"],
+            json!(expected_tool_version(tool["name"].as_str().unwrap()))
+        );
+        assert_eq!(tool["semantics"], 1);
+    }
     let reversed: Vec<_> = names.iter().rev().collect();
     let all_direct = catalog(
         &planes,
@@ -553,6 +565,14 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
         body(&digest_only),
         json!({"generation":empty["generation"],"catalog_digest":empty["catalog_digest"]})
     );
+}
+
+fn expected_tool_version(name: &str) -> ToolVersion {
+    match name {
+        "browser_use" => ToolVersion::new(1, 4, 0),
+        "computer_use" | "ability_use" => ToolVersion::new(1, 0, 0),
+        _ => panic!("unexpected catalog tool: {name}"),
+    }
 }
 
 #[tokio::test]

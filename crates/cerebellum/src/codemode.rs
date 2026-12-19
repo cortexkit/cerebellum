@@ -368,7 +368,7 @@ pub(crate) fn user_browser_route(
 }
 
 /// Keep direct head calls and linked runs behind the same admission checks.
-fn admitted_head_scope(facts: &AcceptedBindFacts) -> Option<&ScopeStamp> {
+pub(crate) fn admitted_head_scope(facts: &AcceptedBindFacts) -> Option<&ScopeStamp> {
     facts.scope.as_ref().filter(|stamp| {
         stamp.kind == ScopeKind::Head
             && stamp.owner_authorized

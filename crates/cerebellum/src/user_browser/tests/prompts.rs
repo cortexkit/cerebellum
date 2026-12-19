@@ -141,7 +141,9 @@ async fn explicit_handoff_blocks_only_actions_until_resumed_or_the_prompt_clears
 async fn navigation_waiting_for_consent_cannot_dispatch_after_present() {
     let (called, entered) = tokio::sync::oneshot::channel();
     let (release, reply) = tokio::sync::oneshot::channel();
-    let script = ScriptedCingulate::new().accept_execution_reports();
+    let script = ScriptedCingulate::new()
+        .accept_execution_reports()
+        .advertise_answer_uptime();
     script
         .then(
             wire::CONSENT_REQUEST,
@@ -178,10 +180,15 @@ async fn navigation_waiting_for_consent_cannot_dispatch_after_present() {
     .unwrap();
     let presented: Value = serde_json::from_slice(&replies.recv().await.unwrap().body).unwrap();
     assert_eq!(presented["outcome"], "presented", "{presented}");
+    let store = f.planes.management.agent_grants();
+    let answered_at = store.now_ms();
     release
-        .send(
-            json!({"elicitation_id":"el_nav","state":"answered","answered_choice_id":"allow_30m"}),
-        )
+        .send(super::website_reader::answer_accepted(
+            store,
+            "el_nav",
+            "allow_30m",
+            Some(answered_at),
+        ))
         .unwrap();
     let reply = f.finish(pending).await;
     assert_eq!(reply["reason"], "human_in_control", "{reply}");

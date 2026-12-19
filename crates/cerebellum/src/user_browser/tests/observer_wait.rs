@@ -92,6 +92,9 @@ async fn a_navigation_page_read_waits_for_an_observer_lost_during_the_capture() 
     fixture.state.lock().unwrap().observer_loss_on_capture = 2;
     let (reply, _) = fixture.call(1, navigate_and_read(&tab), "allow_30m").await;
     assert_eq!(reply["outcome"], "ok", "{reply}");
+    // An ok navigation adds no caution of its own (acting needs a read's refs
+    // anyway), so its only remedy is the sign-in prompt its page read found.
+    assert_eq!(reply["remedy"], reply["read_page"]["remedy"], "{reply}");
     let read = &reply["read_page"];
     assert_eq!(read["outcome"], "ok", "{reply}");
     assert!(

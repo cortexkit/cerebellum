@@ -2,8 +2,7 @@ use super::*;
 use crate::egress::{drain_writer, ConnectionDeadlines};
 use crate::{
     browser, build_error_frame, computer, handle_frame, management, route_limits, run_connection,
-    write_frame, BrowserSurface, HealthConfig, ModuleConfig, EGRESS_BUFFER, HELLO_CORR,
-    PROTOCOL_VERSION,
+    write_frame, HealthConfig, ModuleConfig, EGRESS_BUFFER, HELLO_CORR, PROTOCOL_VERSION,
 };
 use std::future::Future;
 use std::path::PathBuf;
@@ -600,7 +599,7 @@ async fn successful_enqueue_is_not_delivery_and_never_writer_fails_connection() 
         module_id: "egress-test".into(),
         health: HealthConfig::DEFAULT,
         agent_cursor: false,
-        browser: BrowserSurface::NotConfigured,
+        browser: crate::browser_choice::BrowserSettings::default(),
     };
     let arrival = tokio::time::Instant::now();
     let (_, reply_ms) = route_limits(&request(), &planes);
@@ -802,7 +801,7 @@ async fn below_floor_and_waiting_producers_fail_connection_by_deadline() {
         module_id: "egress-test".into(),
         health: HealthConfig::DEFAULT,
         agent_cursor: false,
-        browser: BrowserSurface::NotConfigured,
+        browser: crate::browser_choice::BrowserSettings::default(),
     };
     let arrival = tokio::time::Instant::now();
     // One byte per second is below the declared floor and leaves more than
