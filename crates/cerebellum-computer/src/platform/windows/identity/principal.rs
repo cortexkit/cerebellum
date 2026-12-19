@@ -190,15 +190,74 @@ impl FromStr for Principal {
 }
 
 /// These image names are never principals even when the signature is valid.
+///
+/// Sign-in, lock and protection surfaces must not be driven by an agent, even
+/// with the person's approval: the shell hosts below by image name, because
+/// `SearchHost.exe` and `TextInputHost.exe` share a package family with other
+/// components, and the packaged surfaces in [`PROTECTED_PACKAGES`] by package.
 pub fn shell_image(name: &str) -> bool {
     [
         "explorer.exe",
         "ApplicationFrameHost.exe",
         "StartMenuExperienceHost.exe",
         "ShellExperienceHost.exe",
+        "SearchHost.exe",
+        "TextInputHost.exe",
     ]
     .iter()
     .any(|shell| name.eq_ignore_ascii_case(shell))
+}
+
+/// The packaged lock screen, sign-in and account prompts, and Windows
+/// Security, by the package name that starts their family name.
+const PROTECTED_PACKAGES: &[&str] = &[
+    "Microsoft.LockApp",
+    "Microsoft.AAD.BrokerPlugin",
+    "Microsoft.Windows.CloudExperienceHost",
+    "Microsoft.CredDialogHost",
+    "Microsoft.AccountsControl",
+    "Microsoft.Windows.SecHealthUI",
+];
+
+/// Whether a package family (`<name>_<publisher id>`) is one of
+/// [`PROTECTED_PACKAGES`]. The publisher id is ignored, so a same-named
+/// package from any publisher is refused too.
+pub fn protected_package(family: &str) -> bool {
+    let name = family.rsplit_once('_').map_or(family, |(name, _)| name);
+    PROTECTED_PACKAGES
+        .iter()
+        .any(|protected| name.eq_ignore_ascii_case(protected))
+}
+
+/// Whether a Windows principal names a shell, sign-in, lock or protection
+/// surface: a program with a [`shell_image`] name or a [`protected_package`].
+pub fn protected_surface(principal: &Principal) -> bool {
+    match principal {
+        Principal::Packaged { family, .. } => protected_package(family),
+        other => other.executable().is_some_and(shell_image),
+    }
+}
+
+const PUBLISHER_LINE: &str = "\npublisher=";
+
+/// The requirement an approval of a verified package binds to: its
+/// `win-package:` principal and its publisher. A same-named package from
+/// another publisher does not satisfy it.
+pub fn package_requirement(principal: &Principal, publisher: &str) -> Option<String> {
+    (matches!(principal, Principal::Packaged { .. }) && !publisher.trim().is_empty())
+        .then(|| format!("{principal}{PUBLISHER_LINE}{publisher}"))
+}
+
+/// Whether `requirement` has the shape `package_requirement` produces. Only
+/// the package check produces one; this reads the shape, not a verification.
+pub fn is_package_requirement(requirement: &str) -> bool {
+    requirement
+        .split_once(PUBLISHER_LINE)
+        .is_some_and(|(principal, publisher)| {
+            !publisher.trim().is_empty()
+                && !publisher.contains('\n')
+                && matches!(principal.parse(), Ok(Principal::Packaged { .. }))
+        })
 }
 
 #[cfg(test)]
@@ -232,6 +291,76 @@ mod tests {
             assert_eq!(encoded.parse(), Ok(principal));
             assert!(encoded.replace("%2F", "%2f").parse::<Principal>().is_err());
             assert!(encoded.replace("%2F", "/").parse::<Principal>().is_err());
+        }
+    }
+
+    #[test]
+    fn sign_in_lock_and_protection_packages_are_protected_from_any_publisher() {
+        for family in [
+            "Microsoft.LockApp_cw5n1h2txyewy",
+            "Microsoft.AAD.BrokerPlugin_cw5n1h2txyewy",
+            "Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy",
+            "Microsoft.CredDialogHost_cw5n1h2txyewy",
+            "Microsoft.AccountsControl_cw5n1h2txyewy",
+            "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy",
+            "microsoft.lockapp_0000000000000",
+        ] {
+            assert!(protected_package(family), "{family}");
+            assert!(protected_surface(&Principal::Packaged {
+                family: family.into(),
+                application: "App".into(),
+            }));
+        }
+        for family in [
+            "windows.immersivecontrolpanel_cw5n1h2txyewy",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe",
+            "Microsoft.LockAppX_cw5n1h2txyewy",
+            "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
+        ] {
+            assert!(!protected_package(family), "{family}");
+        }
+        for image in ["SearchHost.exe", "textinputhost.exe", "explorer.exe"] {
+            assert!(shell_image(image), "{image}");
+            assert!(protected_surface(&Principal::Unsigned {
+                sha256: [0; 32],
+                image_name: image.into(),
+            }));
+        }
+        assert!(!shell_image("SystemSettings.exe"));
+    }
+
+    #[test]
+    fn package_requirements_bind_the_publisher() {
+        let calculator = Principal::Packaged {
+            family: "Microsoft.WindowsCalculator_8wekyb3d8bbwe".into(),
+            application: "App".into(),
+        };
+        let microsoft = package_requirement(&calculator, "CN=Microsoft Corporation").unwrap();
+        assert_eq!(
+            microsoft,
+            "win-package:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App\npublisher=CN=Microsoft Corporation"
+        );
+        assert!(is_package_requirement(&microsoft));
+        assert_ne!(
+            package_requirement(&calculator, "CN=Someone Else").unwrap(),
+            microsoft
+        );
+        assert_eq!(package_requirement(&calculator, " "), None);
+        let signed = Principal::Signed {
+            root: [1; 32],
+            cn: "Publisher".into(),
+            organization: String::new(),
+            program: "app.exe".into(),
+        };
+        assert_eq!(package_requirement(&signed, "CN=Publisher"), None);
+        for not_a_package in [
+            calculator.to_string(),
+            format!("{signed}\npublisher=CN=Publisher"),
+            format!("{calculator}\npublisher="),
+            format!("{microsoft}\nextra"),
+            "identifier \"com.example\" and anchor apple generic".into(),
+        ] {
+            assert!(!is_package_requirement(&not_a_package), "{not_a_package}");
         }
     }
 }

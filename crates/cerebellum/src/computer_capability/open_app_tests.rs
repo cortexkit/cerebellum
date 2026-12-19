@@ -906,6 +906,11 @@ async fn windows_open_app_withholds_package_only_target_even_with_whole_computer
             "packaged candidate was admitted: {reply}"
         );
         assert_eq!(reply["installed_list"], "complete");
+        assert_eq!(
+            reply["remedy"],
+            "Browser and Computer Use can't open packaged Windows apps such as Calculator. Ask the person to open it, then try again.",
+            "{reply}"
+        );
         assert_eq!(questions, 0);
         assert!(desk.state().opens.is_empty());
     }

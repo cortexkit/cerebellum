@@ -83,6 +83,8 @@ mod launch_facts;
 mod named_pipe;
 #[cfg(windows)]
 mod named_pipe_server;
+#[cfg(windows)]
+mod package_facts;
 #[cfg(any(windows, test))]
 mod path_names;
 #[cfg(any(windows, test))]
@@ -196,6 +198,10 @@ pub use named_pipe::{
 #[cfg(windows)]
 pub use named_pipe_server::create_named_pipe_instance;
 #[cfg(windows)]
+pub use package_facts::{
+    current_user_package_display_names, current_user_package_registration, PackageRegistrationFacts,
+};
+#[cfg(windows)]
 pub use path_names::read_normalized_path_order;
 #[cfg(windows)]
 pub use pointer_facts::{
@@ -221,8 +227,8 @@ pub use token_facts::{
 };
 #[cfg(windows)]
 pub use window_identity_facts::{
-    child_window_numbers, desktop_window_numbers, window_identity_facts, windows_system_directory,
-    WindowIdentityFacts,
+    child_window_numbers, desktop_window_numbers, direct_child_window_owners,
+    window_identity_facts, windows_system_directory, ChildWindowOwner, WindowIdentityFacts,
 };
 #[cfg(windows)]
 pub use window_state_facts::{

@@ -34,6 +34,7 @@ use crate::allowing_cingulate::AllowingCingulate;
 
 mod fixture;
 mod handoff;
+mod packaged;
 mod rows;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -279,6 +280,33 @@ impl Probe {
         args: Value,
         stop: bool,
     ) -> Result<Value> {
+        let began = Instant::now();
+        let reply = Box::pin(self.reply(run, name, args, stop)).await;
+        let mut summary = reply.clone();
+        if let Some(fields) = summary.as_object_mut() {
+            if let Some(tree) = fields.remove("state_text") {
+                fields.insert(
+                    "state_text_bytes".into(),
+                    json!(tree.as_str().map_or(0, str::len)),
+                );
+            }
+            if let Some(image) = fields.get_mut("image").and_then(Value::as_object_mut) {
+                image.remove("data_b64");
+            }
+        }
+        let cards = std::mem::take(&mut *self.route.cards().lock().unwrap());
+        run.line(format_args!(
+            "  {label} {name} elapsed_ms={} reply={summary} cards={}",
+            began.elapsed().as_millis(),
+            json!(cards)
+        ))?;
+        run.trace_lines()?;
+        Ok(reply)
+    }
+
+    /// Serve one computer call and return its reply without logging it. Its
+    /// trace steps stay in `run.trace` and its cards in `route.cards()`.
+    async fn reply(&self, run: &mut Run, name: &'static str, args: Value, stop: bool) -> Value {
         let identity = JournalIdentity {
             witness: cerebellum_core::dispatch_witness::DispatchWitness::armed(),
             principal: CALLER.into(),
@@ -295,7 +323,6 @@ impl Probe {
             self.drain.clone(),
             None,
         );
-        let began = Instant::now();
         // An unoptimized build gives every awaited future its own stack slot
         // in each enclosing poll frame, so an unboxed serve future would be
         // copied into this call, every row function and the runtime's
@@ -320,26 +347,7 @@ impl Probe {
             })
             .await;
         run.image_phase = image_phase;
-        let mut summary = reply.clone();
-        if let Some(fields) = summary.as_object_mut() {
-            if let Some(tree) = fields.remove("state_text") {
-                fields.insert(
-                    "state_text_bytes".into(),
-                    json!(tree.as_str().map_or(0, str::len)),
-                );
-            }
-            if let Some(image) = fields.get_mut("image").and_then(Value::as_object_mut) {
-                image.remove("data_b64");
-            }
-        }
-        let cards = std::mem::take(&mut *self.route.cards().lock().unwrap());
-        run.line(format_args!(
-            "  {label} {name} elapsed_ms={} reply={summary} cards={}",
-            began.elapsed().as_millis(),
-            json!(cards)
-        ))?;
-        run.trace_lines()?;
-        Ok(reply)
+        reply
     }
 }
 
@@ -350,9 +358,18 @@ impl Probe {
 /// poll frames in this unoptimized build, so it gets twice the worker stack.
 const CHECK_STACK_BYTES: usize = 4 * 1024 * 1024;
 
-/// Poll `rows::check` through a multi-threaded runtime on a thread of its own
-/// with the given stack.
-fn run_check(run: &mut Run, stack_bytes: usize) -> Result<()> {
+/// Which unattended run the desk script asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The launch, state, element, capture and fronting rows.
+    Checklist,
+    /// `--packaged-apps`: the packaged-app rows in `packaged.rs`.
+    PackagedApps,
+}
+
+/// Poll the phase's checks through a multi-threaded runtime on a thread of
+/// its own with the given stack.
+fn run_check(run: &mut Run, stack_bytes: usize, phase: Phase) -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let check = std::thread::Builder::new()
             .name("windows-desk-check".into())
@@ -362,9 +379,11 @@ fn run_check(run: &mut Run, stack_bytes: usize) -> Result<()> {
                     .enable_all()
                     .build()
                     .map_err(|error| error.to_string())?;
-                runtime
-                    .block_on(rows::check(run))
-                    .map_err(|error| error.to_string())
+                match phase {
+                    Phase::Checklist => runtime.block_on(rows::check(run)),
+                    Phase::PackagedApps => runtime.block_on(packaged::check(run)),
+                }
+                .map_err(|error| error.to_string())
             })?;
         check
             .join()
@@ -382,16 +401,22 @@ pub(super) fn main() -> i32 {
 }
 
 fn run_approved() -> i32 {
-    let operator_handoff = match env::args().nth(1).as_deref() {
-        Some("--operator-handoff") if env::args().nth(2).is_none() => true,
+    let only_argument = env::args().nth(2).is_none();
+    let (operator_handoff, phase) = match env::args().nth(1).as_deref() {
+        Some("--operator-handoff") if only_argument => (true, Phase::Checklist),
+        Some("--packaged-apps") if only_argument => (false, Phase::PackagedApps),
         Some(mode) => return fixture::helper(mode),
-        None => false,
+        None => (false, Phase::Checklist),
     };
     let Ok(mut run) = Run::prepare(operator_handoff) else {
         return 2;
     };
     let result = (|| -> Result<()> {
-        run.line(format_args!("Windows console desk check commit={COMMIT}; production Windows assembly with isolated journal storage"))?;
+        let phase_name = match phase {
+            Phase::Checklist => "checklist",
+            Phase::PackagedApps => "packaged-apps",
+        };
+        run.line(format_args!("Windows console desk check commit={COMMIT} phase={phase_name}; production Windows assembly with isolated journal storage"))?;
         if COMMIT.len() != 40 || !COMMIT.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("build with a full CK_WINDOWS_DESK_COMMIT".into());
         }
@@ -403,7 +428,7 @@ fn run_approved() -> i32 {
                 return Err("wrong review binding for this checklist".into());
             }
         }
-        run_check(&mut run, CHECK_STACK_BYTES)
+        run_check(&mut run, CHECK_STACK_BYTES, phase)
     })();
     if let Err(error) = result.and_then(|()| run.trace_lines().map_err(Into::into)) {
         use crate::setup::Checkpoint;
@@ -456,6 +481,7 @@ mod tests {
             checkpoints: Default::default(),
             image_phase: None,
         };
-        run_check(&mut run, PROBE_LAYERS_STACK_BYTES).expect("the launch rows ran to their end");
+        run_check(&mut run, PROBE_LAYERS_STACK_BYTES, Phase::Checklist)
+            .expect("the launch rows ran to their end");
     }
 }
