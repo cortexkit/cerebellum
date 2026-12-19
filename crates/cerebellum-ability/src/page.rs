@@ -10,6 +10,7 @@ use crate::{
     items::{GroupKind, Item},
     order::{matches_since_ms, sort_items, sort_key, SortKey},
     schema::{DEFAULT_LIMIT, MAX_LIMIT},
+    tokens::{ScopeCheck, COVERING_SCOPE_MEMBER},
     BoundScope, Token, ValidatedArgs, ValidationError,
 };
 use serde::Serialize;
@@ -90,11 +91,53 @@ pub fn validate_result(
     {
         return Err(invalid());
     }
-    let mut items = items
-        .into_iter()
-        .map(|item| Item::from_json(operation.item_kind, item))
-        .collect::<Result<Vec<_>, _>>()?;
-    check_page_scope(scope, &items)?;
+    let mut items = match token.info().scope_check {
+        ScopeCheck::Containers => {
+            let items = items
+                .into_iter()
+                .map(|item| Item::from_json(operation.item_kind, item))
+                .collect::<Result<Vec<_>, _>>()?;
+            check_page_scope(scope, &items)?;
+            items
+        }
+        // The host cannot map the bound rules to records; it checks that the
+        // source names a bound id covering each item, then drops that member.
+        ScopeCheck::Covering { .. } => items
+            .into_iter()
+            .map(|mut item| {
+                let covering = item
+                    .as_object_mut()
+                    .and_then(|item| item.remove(COVERING_SCOPE_MEMBER))
+                    .ok_or_else(|| ValidationError::new(COVERING_SCOPE_MEMBER, "missing"))?;
+                if !covering.as_str().is_some_and(|id| scope.contains(id)) {
+                    return Err(ValidationError::new(
+                        "items",
+                        "source page contains an out-of-scope item",
+                    ));
+                }
+                Item::from_json(operation.item_kind, item)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    // The host can still check that a list of one container's records holds
+    // only that container's records.
+    if let (ScopeCheck::Covering { .. }, Some(requested)) = (
+        token.info().scope_check,
+        args.as_json()
+            .get(token.info().scope_key)
+            .and_then(Value::as_str),
+    ) {
+        if items.iter().any(|item| {
+            !TaggedItem::from_item(item.clone())
+                .container_ids
+                .contains(requested)
+        }) {
+            return Err(ValidationError::new(
+                "items",
+                "source page contains another container's item",
+            ));
+        }
+    }
     for item in &mut items {
         item.normalize()?;
     }
@@ -134,7 +177,13 @@ pub fn build_page(
     let context = CursorContext::for_call(token, op, args, scope)?;
     let last = context.seek(args.cursor())?;
     let op = token.operation(op).expect("context checked operation");
-    for key in ["conversation", "mailbox"] {
+    // A covering-scope source has already refused a container outside its
+    // rules; its scope ids are not container ids.
+    let container_keys: &[&str] = match token.info().scope_check {
+        ScopeCheck::Containers => &["conversation", "mailbox"],
+        ScopeCheck::Covering { .. } => &[],
+    };
+    for &key in container_keys {
         if let Some(id) = args.as_json().get(key).and_then(serde_json::Value::as_str) {
             if !scope.binds_container(id) {
                 return Err(ValidationError::new(
@@ -171,6 +220,31 @@ pub fn build_page(
         sort_key,
     )?;
     Ok(ItemPage { items, next_cursor })
+}
+
+/// The reply value of a covering-scope source's page: each item gets the
+/// `scope` member naming the bound id that covers it, which the host checks
+/// and removes in `validate_result`. `cover` must name an id of the call's
+/// bound scope for every item.
+pub fn covering_page_value(
+    scope: &BoundScope,
+    page: ItemPage,
+    cover: impl Fn(&Item) -> Option<String>,
+) -> Result<Value, ValidationError> {
+    let mut items = Vec::with_capacity(page.items.len());
+    for item in &page.items {
+        let covering = cover(item)
+            .filter(|id| scope.contains(id))
+            .ok_or_else(|| ValidationError::new(COVERING_SCOPE_MEMBER, "not bound"))?;
+        let mut value = json!(item);
+        value[COVERING_SCOPE_MEMBER] = json!(covering);
+        items.push(value);
+    }
+    let mut value = json!({"items": items});
+    if let Some(cursor) = page.next_cursor {
+        value["next_cursor"] = json!(cursor);
+    }
+    Ok(value)
 }
 
 /// Where a list call resumes, for a store that orders and limits in its own
@@ -640,6 +714,11 @@ mod tests {
                 }
             }
             assert_eq!(seen, ["a", "b", "c"]);
+            // Only container scopes name the requested container. A covering
+            // scope's source refuses a chat outside its picks itself.
+            if token.info().scope_check != ScopeCheck::Containers {
+                continue;
+            }
             let invalid = validate_args(token, "messages.list", &json!({key: "unbound"})).unwrap();
             let never_read = std::iter::from_fn(|| -> Option<TaggedItem> {
                 panic!("unbound container must not read a source")
@@ -766,11 +845,11 @@ mod tests {
                 .into_iter()
                 .rev()
                 .map(|(id, label, account)| ScopeChoice {
-                    detail: None,
                     id: id.into(),
                     label: label.into(),
                     kind: None,
                     account: account.map(str::to_owned),
+                    detail: None,
                 })
         };
         let mut actual = Vec::new();
@@ -818,7 +897,6 @@ mod tests {
     fn choices_obey_byte_bound_label_cap_and_skip_overlong_ids_before_paging() {
         let source = || {
             (0..205).map(|n| ScopeChoice {
-                detail: None,
                 id: if n == 0 {
                     "x".repeat(2049)
                 } else {
@@ -827,6 +905,7 @@ mod tests {
                 label: "\0".repeat(1000),
                 account: None,
                 kind: None,
+                detail: None,
             })
         };
         let mut cursor = None;
@@ -892,5 +971,131 @@ mod tests {
             [scoped(with_id(&inside, &"i".repeat(2049)), "bound")]
         )
         .is_err());
+    }
+
+    fn conversation(id: &str, covering: Option<Value>) -> Value {
+        let mut value = json!({"id": id, "title": null, "participants": [],
+            "last_message_ms": null, "truncated": []});
+        if let Some(covering) = covering {
+            value["scope"] = covering;
+        }
+        value
+    }
+
+    #[test]
+    fn covering_scope_results_must_name_a_bound_pick_for_every_item() {
+        let people = validate_scope(
+            Token::Messages,
+            &json!({"conversation": ["p:ada", "h:+15551234567"]}),
+        )
+        .unwrap();
+        let args = validate_args(Token::Messages, "conversations.list", &json!({})).unwrap();
+        let result = |scope: &BoundScope, items: Vec<Value>| {
+            validate_result(
+                Token::Messages,
+                "conversations.list",
+                &args,
+                scope,
+                json!({"items": items}),
+            )
+        };
+        // The host forwards the items without the covering member.
+        assert_eq!(
+            result(
+                &people,
+                vec![
+                    conversation("a", Some(json!("p:ada"))),
+                    conversation("b", Some(json!("h:+15551234567")))
+                ]
+            )
+            .unwrap(),
+            json!({"items": [conversation("a", None), conversation("b", None)]})
+        );
+        // An unpicked person, "all" when only people are picked, a missing or
+        // malformed member each refuse the whole page.
+        for refused in [
+            Some(json!("p:bob")),
+            Some(json!("all")),
+            None,
+            Some(json!(1)),
+            Some(json!(["p:ada"])),
+        ] {
+            let items = vec![
+                conversation("a", Some(json!("p:ada"))),
+                conversation("c", refused.clone()),
+            ];
+            assert!(result(&people, items).is_err(), "{refused:?}");
+        }
+        let all = validate_scope(Token::Messages, &json!({"conversation": ["all"]})).unwrap();
+        assert!(result(&all, vec![conversation("a", Some(json!("all")))]).is_ok());
+        assert!(result(&all, vec![conversation("a", Some(json!("p:ada")))]).is_err());
+
+        // A list of one chat's messages may hold only that chat's messages.
+        let args = validate_args(
+            Token::Messages,
+            "messages.list",
+            &json!({"conversation": "a"}),
+        )
+        .unwrap();
+        let message = |conversation: &str| {
+            json!({"items": [{"id": "m", "conversation": conversation, "sent_ms": null,
+                "from_me": null, "sender": null, "text": null, "text_state": "absent",
+                "truncated": [], "scope": "p:ada"}]})
+        };
+        assert!(validate_result(
+            Token::Messages,
+            "messages.list",
+            &args,
+            &people,
+            message("a")
+        )
+        .is_ok());
+        assert!(validate_result(
+            Token::Messages,
+            "messages.list",
+            &args,
+            &people,
+            message("other")
+        )
+        .is_err());
+
+        // A container scope keeps its own check; the member is not part of
+        // its items.
+        let lists = validate_scope(Token::Reminders, &json!({"list": ["bound"]})).unwrap();
+        let args = validate_args(Token::Reminders, "reminders.list", &json!({})).unwrap();
+        let reminder = json!({"id": "r", "list": "bound", "title": null, "notes": null,
+            "due_ms": null, "completed": null, "completed_ms": null, "truncated": []});
+        let mut tagged = reminder.clone();
+        tagged["scope"] = json!("bound");
+        for (item, accepted) in [(reminder, true), (tagged, false)] {
+            assert_eq!(
+                validate_result(
+                    Token::Reminders,
+                    "reminders.list",
+                    &args,
+                    &lists,
+                    json!({"items": [item]})
+                )
+                .is_ok(),
+                accepted
+            );
+        }
+    }
+
+    #[test]
+    fn a_covering_page_tags_each_item_and_refuses_an_unbound_tag() {
+        let people = validate_scope(Token::Messages, &json!({"conversation": ["p:ada"]})).unwrap();
+        let page = || ItemPage {
+            items: vec![
+                Item::from_json(crate::ItemKind::Conversation, conversation("a", None)).unwrap(),
+            ],
+            next_cursor: Some("next".into()),
+        };
+        assert_eq!(
+            covering_page_value(&people, page(), |_| Some("p:ada".into())).unwrap(),
+            json!({"items": [conversation("a", Some(json!("p:ada")))], "next_cursor": "next"})
+        );
+        assert!(covering_page_value(&people, page(), |_| Some("p:bob".into())).is_err());
+        assert!(covering_page_value(&people, page(), |_| None).is_err());
     }
 }

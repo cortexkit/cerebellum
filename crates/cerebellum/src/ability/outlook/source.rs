@@ -260,11 +260,11 @@ impl ReadAccess for Access {
             .into_iter()
             .filter_map(|folder| {
                 folder.id.encode().ok().map(|id| serving::ScopeChoice {
-                    detail: None,
                     id,
                     label: folder.title.unwrap_or_default(),
                     account: folder.store_display_name,
                     kind: (token == Token::Contacts).then_some(GroupKind::Account),
+                    detail: None,
                 })
             })
             .collect())

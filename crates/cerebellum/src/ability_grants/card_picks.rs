@@ -2,7 +2,9 @@
 
 use std::{collections::BTreeMap, future::Future, sync::Arc};
 
-use cerebellum_ability::{canonical::canonical_json_bytes, page::ScopeChoice, Platform, Token};
+use cerebellum_ability::{
+    canonical::canonical_json_bytes, page::ScopeChoice, tokens::ScopeCheck, Platform, Token,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -82,8 +84,24 @@ pub struct Section {
     pub min: usize,
     pub max: usize,
     pub options: Vec<PickOption>,
+    /// Option ids to preselect when nothing is picked yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub default: Vec<String>,
+    /// Option ids that must be the only pick in this section when picked.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclusive: Vec<String>,
+    /// The apps offer a search box that filters `options` by label and detail.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub searchable: bool,
+    /// Shown when `options` holds no person entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub empty: Option<&'static str>,
     item_noun: &'static str,
 }
+
+/// The most options a section offers. A covering-scope source caps its own
+/// listing first (by recent activity); this keeps the apps' bound regardless.
+pub const MAX_SECTION_OPTIONS: usize = 1_000;
 
 #[derive(Clone, Debug, Serialize, Eq, PartialEq)]
 pub struct PickOption {
@@ -207,10 +225,19 @@ struct Sections {
     targets: BTreeMap<&'static str, BTreeMap<String, Target>>,
 }
 
+/// The optional section members; only covering-scope stores set them.
+#[derive(Default)]
+struct SectionShape {
+    default: Vec<String>,
+    exclusive: Vec<String>,
+    searchable: bool,
+}
+
 impl Sections {
     fn add(
         &mut self,
         section_kind: SectionKind,
+        shape: SectionShape,
         entries: impl Iterator<Item = (PickOption, Target)>,
     ) -> bool {
         let (options, targets): (Vec<_>, BTreeMap<_, _>) = entries
@@ -241,6 +268,10 @@ impl Sections {
             min: 0,
             max: options.len(),
             options,
+            default: shape.default,
+            exclusive: shape.exclusive,
+            searchable: shape.searchable,
+            empty: text.empty,
             item_noun: text.item_noun,
         });
         self.targets.insert(key, targets);
@@ -300,6 +331,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
     apps.sort_unstable_by(|a, b| a.title.cmp(&b.title));
     sections.add(
         SectionKind::Apps,
+        SectionShape::default(),
         apps.into_iter().enumerate().filter_map(|(index, app)| {
             use card_text::AppIdentity::*;
             let identity = match platform {
@@ -322,6 +354,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
     sites.sort_unstable();
     sections.add(
         SectionKind::Sites,
+        SectionShape::default(),
         sites.into_iter().enumerate().map(|(index, site)| {
             (
                 PickOption {
@@ -333,10 +366,28 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             )
         }),
     );
-    for (token, choices) in listings {
+    for (token, mut choices) in listings {
+        let mut shape = SectionShape::default();
+        if let ScopeCheck::Covering { all } = token.info().scope_check {
+            // The rule covering everything comes first, then the rest by name.
+            choices.sort_by(|a, b| {
+                (b.id == all)
+                    .cmp(&(a.id == all))
+                    .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+                    .then_with(|| a.label.cmp(&b.label))
+                    .then_with(|| a.id.as_bytes().cmp(b.id.as_bytes()))
+            });
+            choices.truncate(MAX_SECTION_OPTIONS);
+            if choices.iter().any(|choice| choice.id == all) {
+                shape.default = vec![store_option_id(token, all)];
+                shape.exclusive = shape.default.clone();
+            }
+            shape.searchable = true;
+        }
         let labels = card_text::store_options(&choices);
         if !sections.add(
             SectionKind::Store(token, platform),
+            shape,
             choices.into_iter().zip(labels).map(|(choice, label)| {
                 (
                     PickOption {

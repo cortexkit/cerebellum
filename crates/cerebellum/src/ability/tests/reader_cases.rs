@@ -2,11 +2,11 @@ use super::*;
 
 fn choice(id: &str, label: &str, account: Option<&str>) -> ScopeChoice {
     ScopeChoice {
-        detail: None,
         id: id.into(),
         label: label.into(),
         account: account.map(str::to_owned),
         kind: None,
+        detail: None,
     }
 }
 

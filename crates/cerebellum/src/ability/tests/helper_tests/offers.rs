@@ -197,11 +197,11 @@ async fn reads_every_helper_page_and_disambiguates_across_page_boundaries() {
         Some(1),
         None,
         ["a", "b"].map(|id| ScopeChoice {
-            detail: None,
             id: id.into(),
             label: "Work".into(),
             account: None,
             kind: None,
+            detail: None,
         }),
     )
     .unwrap()

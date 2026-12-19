@@ -69,6 +69,33 @@ pub(crate) fn tables(token: Token) -> Option<&'static [Table]> {
     }
 }
 
+/// Contacts, read only to name the people the person has chats with:
+/// `AddressBook-v22.abcddb`, the Core Data store the Contacts app keeps in
+/// `~/Library/Application Support/AddressBook/` and in each account folder
+/// `Sources/<id>/` below it. A card's id and name parts, and its phone numbers
+/// and email addresses, are the only values read. Phone and email rows point at
+/// their card's `Z_PK` through `ZOWNER`. Source: the schema as read by
+/// github.com/nbramia/LifeOS scripts/apple_data_export.py.
+pub(crate) const CONTACTS: &[Table] = &[
+    table!(ZABCDRECORD: Z_PK, ZUNIQUEID, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION),
+    table!(ZABCDPHONENUMBER: ZOWNER, ZFULLNUMBER),
+    table!(ZABCDEMAILADDRESS: ZOWNER, ZADDRESS),
+];
+
+/// The Contacts store's file name, at the AddressBook root and in each source.
+pub(crate) const CONTACTS_DATABASE: &str = "AddressBook-v22.abcddb";
+
+/// Each phone number and email address with its card. Rows of a card that is
+/// not a person (a group) never own an address, so the join leaves them out.
+/// ?1 is one more than the most rows the reader accepts.
+pub(crate) const CONTACT_ADDRESSES: &str =
+    "SELECT r.ZUNIQUEID, r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, v.address, r.Z_PK
+    FROM (SELECT ZOWNER AS owner, ZFULLNUMBER AS address FROM main.ZABCDPHONENUMBER
+        UNION ALL SELECT ZOWNER, ZADDRESS FROM main.ZABCDEMAILADDRESS) v
+    JOIN main.ZABCDRECORD r ON r.Z_PK = v.owner
+    WHERE v.address IS NOT NULL AND r.ZUNIQUEID IS NOT NULL
+    LIMIT ?1";
+
 pub(crate) fn recognizes(reader: &SqliteReader, token: Token) -> SqliteResult<bool> {
     match tables(token) {
         Some(tables) => recognizes_tables(reader, tables),
@@ -175,26 +202,65 @@ fn has_unique_rowids(reader: &SqliteReader, table: &'static str) -> SqliteResult
     Ok(!separate_key)
 }
 
+/// One row per chat and membership row: the chat's guid, title, identifier,
+/// service, the member's handle id, the last-message date, and whether a
+/// membership row is present (a chat without members still has one row,
+/// with no membership row).
 macro_rules! chats {
-    ($last_date:literal, $where:literal) => {
+    ($last_date:expr, $join:expr, $where:expr) => {
         concat!(
             "SELECT c.guid, c.display_name, c.chat_identifier, c.service_name, h.id, ",
             $last_date,
-            " FROM main.chat c
+            ", ch.chat_id IS NOT NULL FROM main.chat c
               LEFT JOIN main.chat_handle_join ch ON ch.chat_id = c.ROWID
               LEFT JOIN main.handle h ON h.ROWID = ch.handle_id ",
+            $join,
             $where,
             " ORDER BY c.ROWID"
         )
     };
 }
 
-pub(crate) const CHAT_CHOICES: &str = chats!("NULL", "");
+/// The latest dated message of every chat, computed once for all chats.
+macro_rules! chat_last_dates {
+    () => {
+        "(SELECT cm.chat_id AS chat_id, max(m.date) AS last FROM main.chat_message_join cm
+            JOIN main.message m ON m.ROWID = cm.message_id
+            WHERE m.date <> 0 GROUP BY cm.chat_id)"
+    };
+}
+
+/// Every chat with its participants, one row per participant. ?1 is one more
+/// than the most rows the reader accepts.
+pub(crate) const CHAT_LIST: &str = concat!(
+    chats!(
+        "d.last",
+        concat!(
+            "LEFT JOIN ",
+            chat_last_dates!(),
+            " d ON d.chat_id = c.ROWID "
+        ),
+        ""
+    ),
+    " LIMIT ?1"
+);
 pub(crate) const CHAT_BY_GUID: &str = chats!(
     "(SELECT max(m.date) FROM main.chat_message_join cm
         JOIN main.message m ON m.ROWID = cm.message_id
         WHERE cm.chat_id = c.ROWID AND m.date <> 0)",
+    "",
     "WHERE c.guid = ?1 COLLATE BINARY"
+);
+/// Each chat participant once, with the latest dated message among the chats
+/// they are in. ?1 is one more than the most rows the reader accepts.
+pub(crate) const CHAT_PARTICIPANTS: &str = concat!(
+    "SELECT h.id, max(d.last) FROM main.chat_handle_join ch
+    JOIN main.handle h ON h.ROWID = ch.handle_id
+    LEFT JOIN ",
+    chat_last_dates!(),
+    " d ON d.chat_id = ch.chat_id
+    WHERE h.id IS NOT NULL AND h.id <> ''
+    GROUP BY h.id COLLATE BINARY LIMIT ?1"
 );
 pub(crate) const MAILBOX_CHOICES: &str = "SELECT url FROM main.mailboxes";
 pub(crate) const MAILBOX_BY_URL: &str =
@@ -207,8 +273,6 @@ pub(crate) const ACCOUNT_BY_IDENTIFIER: &str = "SELECT a.ZACCOUNTDESCRIPTION, a.
         (SELECT CASE WHEN count(*) = 1 THEN max(p.ZACCOUNTDESCRIPTION) END
             FROM main.ZACCOUNT p WHERE p.Z_PK = a.ZPARENTACCOUNT)
     FROM main.ZACCOUNT a WHERE a.ZIDENTIFIER = ?1 COLLATE BINARY LIMIT 2";
-pub(crate) const CHAT_GUID_EXISTS: &str =
-    "SELECT guid FROM main.chat WHERE guid = ?1 COLLATE BINARY LIMIT 2";
 
 /// One page of a chat's messages, ordered and cut in SQL so a long chat is
 /// never loaded whole. Every expression mirrors `build_page`, which still runs
@@ -220,8 +284,11 @@ pub(crate) const CHAT_GUID_EXISTS: &str =
 /// - ?3 is 1 when a cursor resumes the list, with its last key in ?4 (time,
 ///   NULL when absent) and ?5 (id); only rows strictly after that key follow.
 /// - ?6 is one more than the page limit, so the page knows a next one exists.
-pub const MESSAGES_PAGE_IN_CHAT: &str =
-    "SELECT guid, date, is_from_me, handle, text, body, chat FROM (
+///
+/// `VISIBLE` is replaced by the condition, if any, that limits the chat's
+/// messages to the ones the picks let the reader return (see
+/// `messages_page_in_chat`). Rows it hides are never read or counted.
+const MESSAGES_PAGE_IN_CHAT: &str = "SELECT guid, date, is_from_me, handle, text, body, chat FROM (
     SELECT m.guid AS guid, m.date AS date, m.is_from_me AS is_from_me, h.id AS handle,
         m.text AS text, m.attributedBody AS body, c.guid AS chat,
         CASE WHEN m.date IS NULL OR m.date = 0 THEN NULL
@@ -230,7 +297,7 @@ pub const MESSAGES_PAGE_IN_CHAT: &str =
     JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
     JOIN main.message m ON m.ROWID = cm.message_id
     LEFT JOIN main.handle h ON h.ROWID = m.handle_id
-    WHERE c.guid = ?1 COLLATE BINARY)
+    WHERE c.guid = ?1 COLLATE BINARY VISIBLE)
   WHERE (?2 IS NULL OR (sort_ms IS NOT NULL AND sort_ms >= ?2))
     AND (?3 = 0
       OR (?4 IS NOT NULL AND (sort_ms < ?4 OR sort_ms IS NULL
@@ -238,6 +305,51 @@ pub const MESSAGES_PAGE_IN_CHAT: &str =
       OR (?4 IS NULL AND sort_ms IS NULL AND guid > ?5 COLLATE BINARY))
   ORDER BY sort_ms IS NULL, sort_ms DESC, guid COLLATE BINARY
   LIMIT ?6";
+
+/// The placeholder in a chat query for the visible-messages condition.
+const VISIBLE: &str = "VISIBLE";
+
+/// The visible-messages condition for message rows `m` when a chat's readers
+/// may see only some senders: the person's own messages and messages whose
+/// sender handle row is one of `senders`. A message with no sender row is
+/// hidden. `None` shows every message.
+pub(crate) fn visible_condition(senders: Option<&[i64]>) -> String {
+    match senders {
+        None => String::new(),
+        Some(senders) => {
+            let list: Vec<_> = senders.iter().map(i64::to_string).collect();
+            format!(
+                "AND (m.is_from_me = 1 OR m.handle_id IN ({}))",
+                list.join(", ")
+            )
+        }
+    }
+}
+
+/// `MESSAGES_PAGE_IN_CHAT` with a condition from `visible_condition`.
+pub(crate) fn messages_page_in_chat(visible: &str) -> String {
+    MESSAGES_PAGE_IN_CHAT.replace(VISIBLE, visible)
+}
+
+/// The latest dated message of one chat (?1, its guid) among those a
+/// condition from `visible_condition` shows.
+pub(crate) fn chat_last_visible_date(visible: &str) -> String {
+    "SELECT max(m.date) FROM main.chat c
+    JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
+    JOIN main.message m ON m.ROWID = cm.message_id
+    WHERE c.guid = ?1 COLLATE BINARY AND m.date <> 0 VISIBLE"
+        .replace(VISIBLE, visible)
+}
+
+/// Each sender handle row of a chat's (?1, its guid) messages other than the
+/// person's own, with the handle's id; this includes people who have since
+/// left the chat. ?2 is one more than the most rows the reader accepts.
+pub(crate) const CHAT_SENDERS: &str = "SELECT DISTINCT m.handle_id, h.id FROM main.chat c
+    JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
+    JOIN main.message m ON m.ROWID = cm.message_id
+    LEFT JOIN main.handle h ON h.ROWID = m.handle_id
+    WHERE c.guid = ?1 COLLATE BINARY AND m.is_from_me IS NOT 1
+    LIMIT ?2";
 
 // Rows the index flags as deleted are awaiting expunge, not mail the person
 // keeps. The column comes from the reverse-engineered schema; a NULL is read as

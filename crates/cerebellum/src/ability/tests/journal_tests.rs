@@ -38,11 +38,11 @@ async fn entries_pin_the_reader_policy_shape_identity_and_counts() {
         Data {
             items: vec![item(Token::Calendar, "item-secret", "bound")],
             choices: vec![ScopeChoice {
-                detail: None,
                 id: "choice-secret".into(),
                 label: "label-secret".into(),
                 account: None,
                 kind: None,
+                detail: None,
             }],
             ..Default::default()
         },
@@ -131,11 +131,11 @@ async fn planted_content_and_private_container_ids_never_reach_entries() {
                     items: vec![value],
                     containers: [id.to_owned()].into(),
                     choices: vec![ScopeChoice {
-                        detail: None,
                         id: MARKER.into(),
                         label: MARKER.into(),
                         account: None,
                         kind: (token == Token::Contacts).then_some(GroupKind::Group),
+                        detail: None,
                     }],
                     ..Default::default()
                 },

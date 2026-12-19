@@ -475,11 +475,11 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
         |_| None,
         |_| async {
             Ok(vec![ScopeChoice {
-                detail: None,
                 id: "live".into(),
                 label: "Live".into(),
                 account: None,
                 kind: None,
+                detail: None,
             }])
         },
     )

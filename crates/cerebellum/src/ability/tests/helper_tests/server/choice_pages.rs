@@ -105,11 +105,11 @@ fn cut(mut account: String) -> String {
 
 fn choice(id: impl Into<String>, label: impl Into<String>, account: Option<String>) -> ScopeChoice {
     ScopeChoice {
-        detail: None,
         id: id.into(),
         label: label.into(),
         kind: None,
         account,
+        detail: None,
     }
 }
 

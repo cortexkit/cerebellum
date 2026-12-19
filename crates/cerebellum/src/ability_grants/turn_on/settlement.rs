@@ -33,6 +33,8 @@ pub enum Settlement {
     NoPicks,
     NotOffered,
     TooManyPicks,
+    /// An option that must be the only pick in its section was picked with others.
+    ExclusiveConflict,
     AbilityChanged,
     Ineligible(&'static str),
     StoreUnavailable,
@@ -45,6 +47,7 @@ impl Settlement {
             Self::NoPicks => "no_picks",
             Self::NotOffered => "not_offered",
             Self::TooManyPicks => "too_many_picks",
+            Self::ExclusiveConflict => "exclusive_conflict",
             Self::AbilityChanged => "ability_changed",
             Self::Ineligible(code) => code,
             Self::StoreUnavailable => "store_unavailable",
@@ -79,6 +82,14 @@ pub fn map_picks(
             if !seen.insert(id) {
                 return Err(Settlement::NotOffered);
             }
+        }
+        if ids.len() > 1
+            && ids.iter().any(|id| section.exclusive.contains(id))
+            && ids.iter().all(|id| offer.target(key, id).is_some())
+        {
+            return Err(Settlement::ExclusiveConflict);
+        }
+        for id in ids {
             any = true;
             match offer.target(key, id).ok_or(Settlement::NotOffered)? {
                 Target::App(title) => picks.apps.push(title.clone()),

@@ -218,11 +218,11 @@ async fn validation_refuses_before_sending_a_check() {
         let mut choices = f.choices.lock().unwrap();
         *choices = (0..65)
             .map(|id| ScopeChoice {
-                detail: None,
                 id: format!("source-{id}"),
                 label: format!("Calendar {id}"),
                 account: None,
                 kind: None,
+                detail: None,
             })
             .collect();
     }

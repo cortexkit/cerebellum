@@ -42,10 +42,33 @@ pub struct Operation {
     pub args_kind: ArgsKind,
 }
 
+/// How a token's bound scope ids relate to the records a read returns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScopeCheck {
+    /// Scope ids are container ids (calendars, lists, groups, mailboxes,
+    /// chats). The host checks a requested container and each returned item's
+    /// own containers against them.
+    Containers,
+    /// Scope ids name rules that only the source can resolve, on every read,
+    /// into records: for Messages, the people whose chats may be read. The
+    /// host cannot map them to records, so the source refuses a requested
+    /// container outside the rules as an unknown one, and every item it returns
+    /// carries a `scope` member naming the bound id that covers it. The host
+    /// checks that member against the bound ids and removes it.
+    ///
+    /// `all` is the id that covers every record. It is preselected and must
+    /// be the only pick in its section.
+    Covering { all: &'static str },
+}
+
+/// The member a covering-scope source adds to each returned item.
+pub const COVERING_SCOPE_MEMBER: &str = "scope";
+
 #[derive(Clone, Copy, Debug)]
 pub struct TokenInfo {
     pub token: Token,
     pub scope_key: &'static str,
+    pub scope_check: ScopeCheck,
     pub ops: &'static [Operation],
 }
 
@@ -72,6 +95,7 @@ pub const TOKENS: [TokenInfo; 5] = [
     TokenInfo {
         token: Token::Calendar,
         scope_key: "calendar",
+        scope_check: ScopeCheck::Containers,
         ops: &[
             list("calendars.list", ItemKind::Container, ArgsKind::Empty),
             list("events.list", ItemKind::Event, ArgsKind::Window),
@@ -81,6 +105,7 @@ pub const TOKENS: [TokenInfo; 5] = [
     TokenInfo {
         token: Token::Reminders,
         scope_key: "list",
+        scope_check: ScopeCheck::Containers,
         ops: &[
             list("lists.list", ItemKind::Container, ArgsKind::Empty),
             list("reminders.list", ItemKind::Reminder, ArgsKind::Reminders),
@@ -90,6 +115,7 @@ pub const TOKENS: [TokenInfo; 5] = [
     TokenInfo {
         token: Token::Contacts,
         scope_key: "group",
+        scope_check: ScopeCheck::Containers,
         ops: &[
             list("groups.list", ItemKind::Group, ArgsKind::Empty),
             list("contacts.list", ItemKind::Contact, ArgsKind::Contacts),
@@ -99,6 +125,9 @@ pub const TOKENS: [TokenInfo; 5] = [
     TokenInfo {
         token: Token::Messages,
         scope_key: "conversation",
+        // Picks are people (or every chat); the FDA helper resolves them
+        // against Contacts and chat.db on each read.
+        scope_check: ScopeCheck::Covering { all: "all" },
         ops: &[
             list(
                 "conversations.list",
@@ -111,6 +140,7 @@ pub const TOKENS: [TokenInfo; 5] = [
     TokenInfo {
         token: Token::Mail,
         scope_key: "mailbox",
+        scope_check: ScopeCheck::Containers,
         ops: &[
             list("mailboxes.list", ItemKind::Mailbox, ArgsKind::Empty),
             list("messages.list", ItemKind::MailSummary, ArgsKind::Mailbox),
@@ -182,6 +212,16 @@ mod tests {
                 ("cap/contacts.read@1", "group"),
                 ("cap/messages.read@1", "conversation"),
                 ("cap/mail.read@1", "mailbox"),
+            ]
+        );
+        assert_eq!(
+            TOKENS.map(|t| t.scope_check),
+            [
+                ScopeCheck::Containers,
+                ScopeCheck::Containers,
+                ScopeCheck::Containers,
+                ScopeCheck::Covering { all: "all" },
+                ScopeCheck::Containers,
             ]
         );
         let expected: &[&[&str]] = &[

@@ -135,6 +135,18 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let choice = |id: &str| ScopeChoice {
+            id: id.into(),
+            label: "Work".into(),
+            account: None,
+            kind: None,
+            detail: None,
+        };
+        Self::on(Platform::Linux, vec![choice("live"), choice("other")])
+    }
+
+    /// A settings fixture whose personal stores all list `choices`.
+    fn on(platform: Platform, choices: Vec<ScopeChoice>) -> Self {
         let home = ScratchDir::new("ability-access-management");
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
         let management = Arc::get_mut(&mut planes.management).unwrap();
@@ -142,25 +154,10 @@ impl Fixture {
             home.path(),
             Some("machine".into()),
         )));
-        let choices = Arc::new(Mutex::new(vec![
-            ScopeChoice {
-                detail: None,
-                id: "live".into(),
-                label: "Work".into(),
-                account: None,
-                kind: None,
-            },
-            ScopeChoice {
-                detail: None,
-                id: "other".into(),
-                label: "Work".into(),
-                account: None,
-                kind: None,
-            },
-        ]));
+        let choices = Arc::new(Mutex::new(choices));
         let source_calls = Arc::new(AtomicUsize::new(0));
         management.abilities = crate::ability::AbilityPlane::for_access_tests(
-            Platform::Linux,
+            platform,
             choices.clone(),
             source_calls.clone(),
         );
