@@ -115,7 +115,7 @@ Native option selection requires revision 8; other operations still accept revis
 unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
 asking the person to reload the extension in `chrome://extensions`. Guarded plans
-require revision 34 at Attach, before Dispatch. Raise both
+require revision 35 at Attach, before Dispatch. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes; a test compares them. The manifest
 `version` is not this revision: Chrome keeps running whichever unpacked copy it
@@ -130,7 +130,11 @@ The result tables below omit `extension_revision`.
 | `close` | none | `{connection_epoch}` |
 | `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean}` |
 
-`tab` is an opaque string, never a Chrome tab id. Status lists only this route's
+`tab` is a short handle, never a Chrome tab id: `t-` and six lowercase base32
+characters (`a`-`z`, `2`-`7`), such as `t-k3f9q2`. Handles are not secrets,
+but they never name two tabs: the extension keeps every handle it minted since
+it was loaded in `storage.session` (which survives a worker restart) and draws
+again on a collision. Revision 34 and earlier minted UUIDs. Status lists only this route's
 claims and unclaimed handed tabs, not another route's claims or unclaimed
 agent-opened tabs. Closing drops/rotates old handles. Agent-opened tabs remain in
 the group; handed tabs are ungrouped. No close path closes Chrome or a tab.

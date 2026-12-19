@@ -7,6 +7,11 @@ const STORAGE_KEY = "agentGroup";
 const LOCAL_KEY = "agentGroupRecord";
 const GROUP_TITLE = "Agent";
 const GROUP_COLOR = "blue";
+// Every tab handle minted since the extension was loaded. storage.session
+// outlives a worker restart, so a restarted worker never mints a handle an
+// agent may still hold for a different tab.
+const HANDLES_KEY = "agentHandles";
+const HANDLE_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 
 export class AgentTabs {
   #group = null;
@@ -24,6 +29,8 @@ export class AgentTabs {
     this.adopting = new Map();
     this.browserStarted = false;
     this.readopted = false;
+    this.issuedHandles = new Set();
+    this.randomBytes = bytes => crypto.getRandomValues(bytes);
     this.ready = this.restore();
   }
 
@@ -42,14 +49,32 @@ export class AgentTabs {
     this.custodyChanged();
   }
 
+  // A short tab handle, `t-` and six base32 characters. Handles are not
+  // secrets (status lists them); they only must never name two tabs. A draw
+  // that equals any handle minted since the extension was loaded, current or
+  // retired, is drawn again.
+  mintHandle() {
+    let handle;
+    do {
+      // 256 is a multiple of 32, so each character is uniform.
+      const bytes = this.randomBytes(new Uint8Array(6));
+      handle = `t-${Array.from(bytes, byte => HANDLE_ALPHABET[byte & 31]).join("")}`;
+    } while (this.issuedHandles.has(handle));
+    this.issuedHandles.add(handle);
+    void this.chrome.storage.session.set({ [HANDLES_KEY]: [...this.issuedHandles] });
+    return handle;
+  }
+
   remember(tabId, kind) {
-    const record = { handle: crypto.randomUUID(), kind };
+    const record = { handle: this.mintHandle(), kind };
     this.tabs.set(tabId, record);
     this.custodyChanged();
     return record;
   }
 
   async restore() {
+    const issued = (await this.chrome.storage.session.get(HANDLES_KEY))[HANDLES_KEY];
+    for (const handle of Array.isArray(issued) ? issued : []) this.issuedHandles.add(handle);
     const saved = (await this.chrome.storage.session.get(STORAGE_KEY))[STORAGE_KEY];
     // Only a session store that was never written means a fresh extension
     // load; an explicit null means this load already has no group.
@@ -153,8 +178,11 @@ export class AgentTabs {
 
   async join(tabId, kind) {
     this.joining.add(tabId);
-    try { return await this.joinTab(tabId, kind); }
-    finally { this.joining.delete(tabId); }
+    try {
+      // Its new handle must be checked against those restored from storage.
+      await this.ready;
+      return await this.joinTab(tabId, kind);
+    } finally { this.joining.delete(tabId); }
   }
 
   async joinTab(tabId, kind) {

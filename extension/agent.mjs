@@ -214,7 +214,7 @@ export class Agent {
         const tab = await this.chrome.tabs.get(tabId).catch(() => null);
         if (tab?.groupId === this.tabs.group?.id) await this.chrome.tabs.ungroup(tabId);
       } else {
-        record.handle = crypto.randomUUID();
+        record.handle = this.tabs.mintHandle();
       }
     }
     await this.tabs.save();
@@ -236,7 +236,7 @@ export class Agent {
       probeReadDiagnostic("baseline_cleared", { tabId, reason: "released", baselinePresent: this.baselines.has(tabId) });
       this.baselines.delete(tabId);
       const record = this.tabs.tabs.get(tabId);
-      if (record && record.kind !== "handed") record.handle = crypto.randomUUID();
+      if (record && record.kind !== "handed") record.handle = this.tabs.mintHandle();
     }
     await this.tabs.save();
   }
