@@ -451,6 +451,7 @@ async fn a_covering_store_section_offers_all_first_preselected_exclusive_and_sea
             "key":"conversation", "kind":"ability.store.conversation",
             "label":"Chats it may read", "min":0, "max":4, "item_noun":"conversation",
             "default":[id("all")], "exclusive":[id("all")], "searchable":true,
+            "empty":"No chats yet.",
             "options":[
                 {"id":id("all"), "label":"All chats"},
                 {"id":id("h:+15550000002"), "label":"+15550000002"},
@@ -461,7 +462,7 @@ async fn a_covering_store_section_offers_all_first_preselected_exclusive_and_sea
     );
     // A container section carries none of the optional members.
     let calendar = section("calendar");
-    for member in ["default", "exclusive", "searchable"] {
+    for member in ["default", "exclusive", "searchable", "empty"] {
         assert!(calendar.get(member).is_none(), "{member}");
     }
     assert!(calendar["options"][0].get("detail").is_none());

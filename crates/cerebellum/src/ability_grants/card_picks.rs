@@ -93,6 +93,9 @@ pub struct Section {
     /// The apps offer a search box that filters `options` by label and detail.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub searchable: bool,
+    /// Shown when `options` holds no person entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub empty: Option<&'static str>,
     item_noun: &'static str,
 }
 
@@ -266,6 +269,7 @@ impl Sections {
             default: shape.default,
             exclusive: shape.exclusive,
             searchable: shape.searchable,
+            empty: text.empty,
             item_noun: text.item_noun,
         });
         self.targets.insert(key, targets);

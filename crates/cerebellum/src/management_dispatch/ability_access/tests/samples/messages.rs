@@ -1,7 +1,8 @@
 //! Messages picks for Desktop and the phone, recorded through the real
 //! management handler with synthetic people: a choices reply with a large
-//! searchable section, a grant of "All chats", a grant of three people, and
-//! the `exclusive_conflict` refusal.
+//! searchable section, a grant of "All chats", a grant of three people, the
+//! `exclusive_conflict` refusal, and an old-reader control (the choices reply
+//! without the optional members, and a grant built from it).
 //!
 //! To record, set `CEREBELLUM_RECORD_ABILITY_SAMPLES` to a directory; the test
 //! writes the files there instead of checking them. Copy them into
@@ -147,6 +148,7 @@ async fn messages_people_picks_match_the_recorded_samples() {
     assert_eq!(section["default"], json!([all]));
     assert_eq!(section["exclusive"], json!([all]));
     assert_eq!(section["searchable"], true);
+    assert_eq!(section["empty"], "No chats yet.");
     let labels: Vec<_> = options[1..]
         .iter()
         .map(|option| option["label"].as_str().unwrap().to_lowercase())
@@ -209,5 +211,41 @@ async fn messages_people_picks_match_the_recorded_samples() {
         record.file(&format!("{name}.reply"), &body);
         assert_eq!(saved_picks(&f), saved, "{name}");
     }
+
+    // A reader that predates the optional members sees the same reply without
+    // them, and a grant it builds from that reply still succeeds.
+    let mut old = reply.clone();
+    for section in old["result"]["sections"].as_array_mut().unwrap() {
+        let section = section.as_object_mut().unwrap();
+        for member in ["default", "exclusive", "searchable", "empty"] {
+            assert!(section.remove(member).is_some(), "{member}");
+        }
+        for option in section["options"].as_array_mut().unwrap() {
+            option.as_object_mut().unwrap().remove("detail");
+        }
+    }
+    record.file(
+        "choices.old-reader.reply",
+        &serde_json::to_vec(&old).unwrap(),
+    );
+    let options = &old["result"]["sections"][0]["options"];
+    let request = serde_json::to_vec(&json!({"method": GRANT, "params": {
+        "agent_id": AGENT, "ability": MESSAGES,
+        "reach_digest": old["result"]["reach_digest"],
+        "picks": {"conversation": [options[1]["id"], options[2]["id"]]}}}))
+    .unwrap();
+    record.file("grant.old-reader.request", &request);
+    crate::handle_frame(frame(&request), &writer, &f.planes)
+        .await
+        .unwrap();
+    let corr = grant::confirmation(&mut outgoing, "Turn on Messages for this Fonso").await;
+    grant::allow(&f, corr);
+    let body = response(&mut outgoing).await;
+    record.file("grant.old-reader.reply", &body);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"result": {"state": "granted"}})
+    );
+    assert_eq!(saved_picks(&f), ["h:+15550100000", "h:+15550100001"]);
     assert!(outgoing.try_recv().is_err());
 }

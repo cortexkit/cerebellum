@@ -634,6 +634,11 @@ async fn messages_since_filters_before_paging_and_unbound_container_never_reads_
         assert_eq!(page["items"][0]["id"], "edge");
         assert!(page.get("next_cursor").is_none());
         let calls = source.calls.load(Ordering::SeqCst);
+        // Only a container scope lets the host refuse an unpicked container
+        // itself; a Messages source refuses a chat outside its people.
+        if token.info().scope_check != cerebellum_ability::tokens::ScopeCheck::Containers {
+            continue;
+        }
         for container in ["outside", "unknown"] {
             request["params"]["args"][token.info().scope_key] = json!(container);
             assert_refusal(

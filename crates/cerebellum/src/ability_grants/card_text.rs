@@ -29,6 +29,9 @@ pub(super) enum SectionKind {
 pub(super) struct SectionText {
     pub label: &'static str,
     pub item_noun: &'static str,
+    /// Shown when the section lists nobody to pick beyond a rule covering
+    /// everything ("All chats").
+    pub empty: Option<&'static str>,
 }
 
 impl SectionKind {
@@ -42,7 +45,14 @@ impl SectionKind {
             Self::Store(Token::Messages) => ("Chats it may read", "conversation"),
             Self::Store(Token::Mail) => ("Mailboxes it may read", "mailbox"),
         };
-        SectionText { label, item_noun }
+        SectionText {
+            label,
+            item_noun,
+            empty: match self {
+                Self::Store(Token::Messages) => Some("No chats yet."),
+                _ => None,
+            },
+        }
     }
 }
 
