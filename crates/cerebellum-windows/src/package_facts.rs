@@ -49,17 +49,17 @@ fn optional_path(value: windows::core::Result<HSTRING>) -> io::Result<Option<Pat
 /// Keep this process's multithreaded COM apartment alive for the rest of the
 /// process, before the first package lookup.
 ///
-/// The `windows` crate keeps the package manager's activation factory in a
-/// static once it has been made, for the life of the process. A thread that
-/// never initialized COM can still make it, by joining the multithreaded
-/// apartment that another thread opened, and then nothing here holds that
-/// apartment. Other readers in this crate open and close their own apartment
-/// around each call, so the apartment can end while the factory stays
-/// stored: COM then unloads the DLL that implements it, and the next lookup
-/// calls into unloaded code and the process dies with an access violation.
-/// Holding one apartment reference for good, which the `windows` crate itself
-/// takes when a call finds no apartment at all, keeps the factory valid. The
-/// usage cookie is deliberately never released.
+/// The lookups run on threads that never initialize COM, such as the
+/// package-name thread and the identity worker. Such a thread joins the
+/// multithreaded apartment implicitly when another thread has opened it, but
+/// holds no reference to it, and the `windows` crate then stores the package
+/// manager's activation factory without taking one either. Other readers in
+/// this crate open and close their own apartment around each call, so the
+/// apartment can end while a lookup is still using it, and the process dies
+/// with an access violation. Holding one apartment reference for good,
+/// which the `windows` crate itself takes when a call finds no apartment at
+/// all, keeps every lookup inside a live apartment. The usage cookie is
+/// deliberately never released.
 fn hold_multithreaded_apartment() -> io::Result<()> {
     static HELD: Mutex<bool> = Mutex::new(false);
     let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
