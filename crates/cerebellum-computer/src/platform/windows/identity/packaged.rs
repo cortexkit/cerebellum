@@ -27,6 +27,8 @@ pub const SIGNATURE_KIND_SYSTEM: i32 = 4;
 pub const FRAME_CLASS: &str = "ApplicationFrameWindow";
 /// The class of the app's own content window inside such a frame.
 pub const CORE_WINDOW_CLASS: &str = "Windows.UI.Core.CoreWindow";
+/// The program that draws those frames, in the Windows `System32` folder.
+pub const FRAME_HOST_IMAGE: &str = "ApplicationFrameHost.exe";
 
 /// Why a packaged app that was found running cannot be used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -391,6 +393,24 @@ pub fn claimed_principal(handle: &HandlePackage) -> Option<Principal> {
         family: family.to_owned(),
         application: application.to_owned(),
     })
+}
+
+/// Whether `image` is Windows' own frame host,
+/// `<windows_directory>\System32\ApplicationFrameHost.exe`. Any program can
+/// create a window of the frame's class and place another app's content
+/// window inside it, so a frame is attributed to the app it shows only when
+/// this program owns the frame.
+pub fn frame_host_image(image: &str, windows_directory: &str) -> bool {
+    let (Some(image), Some(windows)) =
+        (DrivePath::parse(image), DrivePath::parse(windows_directory))
+    else {
+        return false;
+    };
+    let depth = windows.names.len();
+    image.names.len() == depth + 2
+        && image.inside(&windows)
+        && image.names[depth].eq_ignore_ascii_case("System32")
+        && image.names[depth + 1].eq_ignore_ascii_case(FRAME_HOST_IMAGE)
 }
 
 /// One direct child window of a frame: its number, owner and class.

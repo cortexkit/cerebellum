@@ -604,3 +604,38 @@ fn a_frame_without_exactly_one_foreign_core_window_has_no_content_owner() {
         assert_eq!(frame_content(10, &children), None, "{children:?}");
     }
 }
+
+#[test]
+fn only_the_system_frame_host_owns_a_frame() {
+    let windows = r"C:\Windows";
+    for image in [
+        r"C:\Windows\System32\ApplicationFrameHost.exe",
+        r"\\?\C:\Windows\System32\ApplicationFrameHost.exe",
+        r"c:\windows\system32\applicationframehost.exe",
+    ] {
+        assert!(frame_host_image(image, windows), "{image}");
+    }
+    assert!(frame_host_image(
+        r"D:\WinNT\System32\ApplicationFrameHost.exe",
+        r"D:\WinNT\"
+    ));
+    for image in [
+        r"C:\Users\me\AppData\Local\Temp\ApplicationFrameHost.exe",
+        r"C:\Windows\SysWOW64\ApplicationFrameHost.exe",
+        r"C:\Windows\System32\Sub\ApplicationFrameHost.exe",
+        r"C:\Windows\System32\ApplicationFrameHost.exe.evil.exe",
+        r"C:\WindowsEvil\System32\ApplicationFrameHost.exe",
+        r"D:\Windows\System32\ApplicationFrameHost.exe",
+        r"C:\Windows\System32\..\Temp\ApplicationFrameHost.exe",
+        r"\\server\share\Windows\System32\ApplicationFrameHost.exe",
+        "ApplicationFrameHost.exe",
+        "",
+    ] {
+        assert!(!frame_host_image(image, windows), "{image}");
+    }
+    // An unreadable Windows folder proves nothing.
+    assert!(!frame_host_image(
+        r"C:\Windows\System32\ApplicationFrameHost.exe",
+        ""
+    ));
+}
