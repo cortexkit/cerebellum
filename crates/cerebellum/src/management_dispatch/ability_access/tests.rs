@@ -1,6 +1,8 @@
 use super::*;
 
 mod grant;
+mod grant_items;
+mod grant_items_vectors;
 mod paired_devices;
 mod samples;
 

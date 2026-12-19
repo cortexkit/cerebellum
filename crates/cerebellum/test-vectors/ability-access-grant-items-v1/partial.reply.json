@@ -1,0 +1,1 @@
+{"result":{"items":[{"ability":"@cortexkit/ability-calendar","refusal":{"outcome":"ability_changed"}},{"ability":"@example/ability-notes","state":"granted"},{"ability":"@cortexkit/ability-reminders","state":"granted"}]}}

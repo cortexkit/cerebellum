@@ -541,6 +541,7 @@ fn build_with_browser_config_and_provenance(
                 cortexkit_role_agent_data::PROVIDES.to_string(),
                 crate::ability_catalog::CAPABILITY.to_string(),
                 crate::ability_catalog::REPLACES_CAPABILITY.to_string(),
+                crate::management_dispatch::ability_access::GRANT_ITEMS_CAPABILITY.to_string(),
                 SCOPE_ADMISSION_CAPABILITY.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
