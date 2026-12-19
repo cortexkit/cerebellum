@@ -179,8 +179,8 @@ impl NoCard {
             }
             Self::GrantStoreUnavailable { remedy } => Some(remedy),
             Self::CallEnded => None,
-            Self::DeviceCheckUnsupported => Some("This approval needs a device check. Update Cingulate to a version that supports device checks on consent cards."),
-            Self::AbilityCardUnsupported => Some("Update Cingulate to a version that supports choices and device checks on consent cards."),
+            Self::DeviceCheckUnsupported => Some("This approval needs you to verify it's you. Update Cingulate to a version that can ask you to verify it's you on consent cards."),
+            Self::AbilityCardUnsupported => Some("Update Cingulate to a version that supports choices on consent cards and can ask you to verify it's you."),
             Self::AbilityCardBusy => Some(crate::ability_grants::card_text::BUSY_REMEDY),
             Self::SecretUseRefused(_) => Some("Cingulate must advertise secret-use-approval/v1 and admit the dedicated vault approval; update Cingulate or report the refusal"),
         }

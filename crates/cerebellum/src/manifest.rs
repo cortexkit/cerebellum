@@ -383,7 +383,7 @@ fn self_signals() -> Vec<SelfSignalDeclaration> {
             effect: SelfSignalEffect::Observe,
             anchored_to: SignalAnchor::FixedInterval,
             cadence: Some(SignalCadence::Derived {
-                source: "half of health.dispatch_heartbeat_stale_ms".to_string(),
+                source: "half of the fixed stuck-action threshold".to_string(),
             }),
             // No external surface: the effect is confined to this process's own
             // health reading, so naming a domain would invent a reach it has not.
@@ -405,8 +405,8 @@ fn self_signals() -> Vec<SelfSignalDeclaration> {
             effect: SelfSignalEffect::Mutate,
             anchored_to: SignalAnchor::FixedInterval,
             cadence: Some(SignalCadence::Derived {
-                source: "minimum of browser.browser_idle_timeout_ms, \
-                         browser.browser_exit_observation_deadline_ms, and 50ms"
+                source: "minimum of the browser.browser_idle_timeout_minutes setting, \
+                         the fixed browser exit check time, and 50ms"
                     .to_string(),
             }),
             domain: Some("browser-session".to_string()),

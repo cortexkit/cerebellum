@@ -1591,7 +1591,10 @@ async fn safety_level_agent_browser_prioritizes_all_sites_and_sends_device_check
     consent.script.report_features(None);
     let refused = decode(exchange(&planes, 8, 2, request.clone()).await);
     assert_eq!(refused["outcome"], "consent_unavailable", "{refused}");
-    assert!(refused["remedy"].as_str().unwrap().contains("device check"));
+    assert!(refused["remedy"]
+        .as_str()
+        .unwrap()
+        .contains("verify it's you"));
     assert!(!consent
         .script
         .methods()
