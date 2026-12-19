@@ -83,16 +83,20 @@ test("a Date.now() that does not tick within 3 ms refuses the stamp", t => {
   assert.ok(latest - start > 3 && latest - start <= 3.25, latest - start);
 });
 
-// Stalls the thread for 1.5 ms right after the given number of Date.now()
-// reads that saw a new value, as a preempted thread does.
-function stallAfterTicks(s, stalls) {
+// Stalls the thread for stallMs right after the given number of Date.now()
+// reads that saw a new value, as a preempted thread does. Returns a record of
+// the last performance.now() value the sentinel read.
+function stallAfterTicks(s, stalls, stallMs = 1.5) {
   let last;
+  const reads = { latest: undefined };
   s.clocks.onRead = (kind, value) => {
+    if (kind === "performance") reads.latest = value;
     if (kind !== "date") return 0;
     const ticked = last !== undefined && value !== last;
     last = value;
-    return ticked && stalls-- > 0 ? 1.5 : 0;
+    return ticked && stalls-- > 0 ? stallMs : 0;
   };
+  return reads;
 }
 
 test("a stall after Date.now() ticks discards that tick and waits for the next clean one", t => {
@@ -110,6 +114,56 @@ test("a stall after every tick within 3 ms refuses the stamp", t => {
   const s = sentinel({ wallFractionMs: 0.5 });
   stallAfterTicks(s, Infinity);
   refused(convert(s));
+});
+
+// The bracket around a tick is the time from the performance.now() read before
+// the last unchanged Date.now() read to the read just after the changed one.
+// Here performance.now() reads cost 1/64 ms, so an unstalled bracket is
+// 2/64 ms and a stall after the changed Date.now() read adds to it. The wall
+// clock is placed so that the first tick comes 0.001 ms after an unchanged
+// Date.now() read at 60000.5 ms of monotonic time: that tick's error is then
+// almost the whole bracket less one read.
+function bracketed(bracketMs) {
+  const s = sentinel({ wallFractionMs: 0.499 });
+  s.clocks.performanceReadMs = 1 / 64;
+  const reads = stallAfterTicks(s, 1, bracketMs - 2 / 64);
+  return { result: convert(s), reads };
+}
+
+test("a tick bracketed within 0.15 ms is used", t => {
+  t.mock.method(Date, "now", () => wall);
+  const { result, reads } = bracketed(0.15);
+  within(result, 2);
+  // The first tick, at about 60000.5 ms, ended the measurement.
+  assert.ok(reads.latest < 60_000.75, reads.latest);
+});
+
+test("a tick bracketed within 0.25 ms is discarded for the next clean tick", t => {
+  // Accepting this tick would put the offset about 0.23 ms off.
+  t.mock.method(Date, "now", () => wall);
+  const { result, reads } = bracketed(0.25);
+  within(result, 1);
+  // The measurement ran on to the next tick, about 1 ms later.
+  assert.ok(reads.latest > 60_001.5, reads.latest);
+});
+
+// Ticks come every millisecond. Every tick before the given time is stalled
+// for 0.5 ms and discarded, so the first clean one comes 2.9 or 3.1 ms after
+// the measurement starts at 60000.125 ms of monotonic time.
+function cleanTickAt(afterStartMs) {
+  const s = sentinel({ wallFractionMs: 1 - ((0.125 + afterStartMs) % 1) });
+  stallAfterTicks(s, Math.floor(afterStartMs), 0.5);
+  return convert(s);
+}
+
+test("a clean tick 2.9 ms into the measurement is used", t => {
+  t.mock.method(Date, "now", () => wall);
+  within(cleanTickAt(2.9), 2);
+});
+
+test("no clean tick within 3 ms refuses the stamp even when one comes at 3.1 ms", t => {
+  t.mock.method(Date, "now", () => wall);
+  refused(cleanTickAt(3.1));
 });
 
 test("a wall clock step during the measurement is not taken for a tick", t => {
