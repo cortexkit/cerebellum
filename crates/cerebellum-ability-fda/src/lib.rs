@@ -457,13 +457,24 @@ fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope)
         Err(_) => return Err(FAILED),
     };
     let fetch = i64::try_from(limit + 1).map_err(|_| FAILED)?;
-    let params = (id, since, resumes, after_ms, after_id.as_deref(), fetch);
     let mut items = Vec::new();
     match token {
-        Token::Messages => reader.query(manifest::MESSAGES_PAGE_IN_CHAT, params, |row| {
-            items.push(Item::Message(chat_message(row)?));
-            Ok(())
-        }),
+        Token::Messages => reader.query(
+            manifest::MESSAGES_PAGE_IN_CHAT,
+            (
+                id,
+                since,
+                resumes,
+                after_ms,
+                after_id.as_deref(),
+                fetch,
+                manifest::MAX_BODY_BYTES,
+            ),
+            |row| {
+                items.push(Item::Message(chat_message(row)?));
+                Ok(())
+            },
+        ),
         Token::Mail => {
             let mut summaries: Vec<MailSummary> = Vec::new();
             let recipients = i64::try_from(cerebellum_ability::caps::ADDRESS_ENTRIES + 1)
@@ -564,6 +575,9 @@ fn chat_message(row: &SqliteRow<'_>) -> SqliteResult<Message> {
         let mut truncated = Vec::new();
         mark_cut(&mut truncated, "text", cut);
         (text, TextState::Ok, truncated)
+    } else if row.get::<_, bool>(7)? {
+        // The page query left out a body it could not read whole.
+        (None, TextState::Undecodable, Vec::new())
     } else {
         match row.get_ref(5)?.as_blob_or_null() {
             Ok(Some(body)) => {
@@ -897,7 +911,7 @@ mod tests {
         let address = "é".repeat(ENTRY_BYTES);
         reader
             .query(
-                "SELECT 'id', NULL, 0, ?1, ?2, NULL, 'chat'",
+                "SELECT 'id', NULL, 0, ?1, ?2, NULL, 'chat', 0",
                 (&address, &text),
                 |row| {
                     let message = chat_message(row)?;
@@ -1690,6 +1704,82 @@ mod tests {
 
     fn stale() -> Value {
         json!({"type":"error","code":"ability_scope_stale"})
+    }
+
+    #[test]
+    fn a_message_too_large_to_read_is_undecodable_and_the_rest_of_its_page_reads() {
+        // The reader's SQLite refuses values and sort records over 256 KiB.
+        const OVER_LIMIT: usize = 256 * 1024 + 1;
+        let fx = Fixture::new();
+        let chat = fx.database(CHAT_DB, Token::Messages);
+        chat.execute_batch(
+            "INSERT INTO chat VALUES (1, 'c', NULL, 'fallback', 'SMS');
+             INSERT INTO message VALUES
+                (1, 'newest', 5000000000, 0, NULL, 'first', NULL),
+                (2, 'huge-body', 4000000000, 0, NULL, NULL, NULL),
+                (3, 'huge-text-body', 3000000000, 0, NULL, NULL, NULL),
+                (4, 'text-and-body', 2000000000, 1, NULL, NULL, NULL),
+                (5, 'decoded', 1000000000, 1, NULL, NULL, NULL),
+                (6, 'oldest', 500000000, 0, NULL, 'last', NULL);
+             INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6);",
+        )
+        .unwrap();
+        chat.execute(
+            "UPDATE message SET attributedBody = zeroblob(?1) WHERE ROWID = 2",
+            [OVER_LIMIT],
+        )
+        .unwrap();
+        // A body stored as text, which `length` cannot measure without reading.
+        chat.execute(
+            "UPDATE message SET attributedBody = ?1 WHERE ROWID = 3",
+            ["x".repeat(OVER_LIMIT)],
+        )
+        .unwrap();
+        // Each value fits on its own, but not both in one sort record.
+        let half = 150 * 1024;
+        chat.execute(
+            "UPDATE message SET text = ?1, attributedBody = zeroblob(?2) WHERE ROWID = 4",
+            ("y".repeat(half), half),
+        )
+        .unwrap();
+        let archive = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+\x05hello\x86\x84\x02iI\x01\x05\x92\x84\x84\x84\x0cNSDictionary\x00\x94\x84\x01i\x00\x86\x86";
+        chat.execute(
+            "UPDATE message SET attributedBody = ?1 WHERE ROWID = 5",
+            [archive.as_slice()],
+        )
+        .unwrap();
+        drop(chat);
+        let mut helper = fx.start();
+        let message = |id: &str, sent_ms: i64, from_me: bool, text: Value, state: &str| {
+            json!({"id":id,"conversation":"c","sent_ms":sent_ms,"from_me":from_me,
+                   "sender":null,"text":text,"text_state":state,"truncated":[]})
+        };
+        let mut cut = message(
+            "text-and-body",
+            978307202000,
+            true,
+            json!("y".repeat(FREE_TEXT_BYTES)),
+            "ok",
+        );
+        cut["truncated"] = json!(["text"]);
+        assert_eq!(
+            host_result(
+                &mut helper,
+                Token::Messages,
+                "messages.list",
+                json!({"conversation":"c"}),
+                json!({"conversation":["c"]})
+            ),
+            json!({"items":[
+                message("newest", 978307205000, false, json!("first"), "ok"),
+                message("huge-body", 978307204000, false, Value::Null, "undecodable"),
+                message("huge-text-body", 978307203000, false, Value::Null, "undecodable"),
+                cut,
+                message("decoded", 978307201000, true, json!("hello"), "ok"),
+                message("oldest", 978307200500, false, json!("last"), "ok"),
+            ]})
+        );
+        helper.close();
     }
 
     /// Follow `next_cursor` through a whole list and return each page's ids.
