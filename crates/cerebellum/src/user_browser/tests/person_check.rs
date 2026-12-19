@@ -129,7 +129,7 @@ async fn a_stopped_type_prints_the_signal_that_stopped_it() {
     for (reaction, signal) in [
         (
             PageReaction::ExecCommand,
-            "Signal: input.input.main (a trusted input event in the main frame, outside the agent's own input).",
+            "Signal: input.input.main (a trusted input event in the main frame, outside the Fonso's own input).",
         ),
         (
             PageReaction::Reload,
@@ -141,7 +141,7 @@ async fn a_stopped_type_prints_the_signal_that_stopped_it() {
         ),
         (
             PageReaction::PersonKey,
-            "Signal: input.keydown.main (a trusted keydown event in the main frame, outside the agent's own input).",
+            "Signal: input.keydown.main (a trusted keydown event in the main frame, outside the Fonso's own input).",
         ),
         (
             PageReaction::ForeignCause,

@@ -336,7 +336,7 @@ impl FillRefusal {
     pub(super) fn remedy(self) -> &'static str {
         match self {
             Self::Origin { .. } => "a saved login goes only into fields whose frames are https and share one origin; choose the fields of such a form from a fresh snapshot",
-            Self::LoginUnavailable => "this agent cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this agent for this site",
+            Self::LoginUnavailable => "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site",
             Self::VaultUnavailable => "the vault could not be reached; retry later, and report it if it persists",
             Self::Aborted { insertion_attempted: false, .. } => "the login was not filled and no values were sent to the page; take a fresh snapshot before retrying",
             Self::Aborted { insertion_attempted: true, .. } => "the login could not be completely filled; the page remains protected because some values may have reached it; reload or navigate the page itself before retrying",

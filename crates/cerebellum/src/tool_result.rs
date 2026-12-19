@@ -1083,7 +1083,7 @@ mod tests {
                     DISPATCHED_REMEDY,
                     "Input was dispatched to the person's browser.",
                     "Reason: state changed by person.",
-                    "Signal: input.keydown.main (a trusted keydown event in the main frame, outside the agent's own input).",
+                    "Signal: input.keydown.main (a trusted keydown event in the main frame, outside the Fonso's own input).",
                 ],
             ),
             (
@@ -1095,7 +1095,7 @@ mod tests {
                     "Refused.",
                     "Read again.",
                     "Reason: state changed by person.",
-                    "Signal: input.pointerdown.subframe (a trusted pointerdown event in a child frame, outside the agent's own input).",
+                    "Signal: input.pointerdown.subframe (a trusted pointerdown event in a child frame, outside the Fonso's own input).",
                 ],
             ),
             (
@@ -1107,7 +1107,7 @@ mod tests {
                     "Refused.",
                     "Read again.",
                     "Reason: state changed by person.",
-                    "Signal: navigation.main (a navigation of the main frame the agent did not start).",
+                    "Signal: navigation.main (a navigation of the main frame the Fonso did not start).",
                 ],
             ),
             (
@@ -1176,7 +1176,7 @@ mod tests {
             [[
                 "The page read was not taken: state changed by person.",
                 "Read again.",
-                "Signal: input.wheel.main (a trusted wheel event in the main frame, outside the agent's own input).",
+                "Signal: input.wheel.main (a trusted wheel event in the main frame, outside the Fonso's own input).",
                 "tab: tab-1",
             ]
             .join("\n")]
@@ -1546,7 +1546,7 @@ mod tests {
             (
                 refusal(
                     "authorization_denied",
-                    "this agent cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this agent for this site",
+                    "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site",
                     json!({"reason_code": "login_unavailable"}),
                 ),
                 vec!["Reason: login unavailable."],

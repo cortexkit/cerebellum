@@ -518,8 +518,8 @@ pub(super) fn admits_development_build(
 }
 
 const OPERATOR_APP_REMEDY: &str =
-    "The agent may not use this app, because it confirms the person's own \
-    actions; nothing was read or done in it, and nobody was asked. No agent may \
+    "The Fonso may not use this app, because it confirms the person's own \
+    actions; nothing was read or done in it, and nobody was asked. No Fonso may \
     use it, so ask the person to act in the app themselves.";
 
 /// The refusal every action answers for an operator app.

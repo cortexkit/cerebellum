@@ -569,7 +569,7 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
 
 fn expected_tool_version(name: &str) -> ToolVersion {
     match name {
-        "browser_use" => ToolVersion::new(1, 3, 0),
+        "browser_use" => ToolVersion::new(1, 4, 0),
         "computer_use" | "ability_use" => ToolVersion::new(1, 0, 0),
         _ => panic!("unexpected catalog tool: {name}"),
     }

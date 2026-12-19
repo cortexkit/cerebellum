@@ -5,7 +5,7 @@ release keys unset. The test simulates a Fonso’s own session, not a worker or
 an automation. The session data names Prefrontal as the service that authorized it.
 The fixture configures a browser and admits only `computer.wait` for the computer
 tool. No desktop or browser is opened. The samples show the catalog envelope,
-including `browser_use` at `1.3.0` and `computer_use` at `1.0.0`. The selected
+including `browser_use` at `1.4.0` and `computer_use` at `1.0.0`. The selected
 `ability_use` is at `1.0.0` but is not direct in these samples. The examples do
 not prescribe release action lists.
 

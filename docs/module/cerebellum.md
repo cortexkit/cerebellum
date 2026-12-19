@@ -108,7 +108,7 @@ Platform availability:
 | | Fonso's own browser | Your Chrome | Desktop apps |
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
-| Windows | Available in builds that record a completed review for the agent browser | Available in builds that record a completed review for personal Chrome tabs | Available in builds that record a completed review for Windows desktop apps |
+| Windows | Available in builds that record a completed review for the Fonso browser | Available in builds that record a completed review for personal Chrome tabs | Available in builds that record a completed review for Windows desktop apps |
 | Linux (X11) | Yes | Built; enabled when its security review key is bound | Partly; see below |
 | Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Partly; see below |
 
@@ -239,7 +239,7 @@ An action starts posting when the dispatch worker begins its input sequence, aft
 
 ### `/browser/mode`
 
-**Agent browser.** Choose **Automatic** to find and verify Google Chrome Stable when an agent needs a browser, or **Off** to disable the agent's own browser. Changes apply after the module restarts. The default is Off: existing installations without an explicit mode become Off at the first restart after upgrade. New installations are set to Automatic by setup. Off doesn't affect tabs you hand over from your own Chrome.
+**Fonso browser.** Choose **Automatic** to find and verify Google Chrome Stable when a Fonso needs a browser, or **Off** to disable the Fonso browser. Changes apply after the module restarts. The default is Off: existing installations without an explicit mode become Off at the first restart after upgrade. New installations are set to Automatic by setup. Off doesn't affect tabs you hand over from your own Chrome.
 
 ### `/browser/website_approval`
 
@@ -298,7 +298,7 @@ Browser and Computer Use adds no `ck` subcommand. Its programs have a few option
 
 ### `ck doctor`
 
-On Windows builds that record a completed security review for the agent browser, `ck doctor` checks for leftover agent browser sessions regardless of mode. It checks installation permissions only when the user settings file says Automatic, even if an edit is still waiting for a restart. It doesn't start Chrome, report a missing installation, or edit settings. Possible findings:
+On Windows builds that record a completed security review for the Fonso browser, `ck doctor` checks for leftover Fonso browser sessions regardless of mode. It checks installation permissions only when the user settings file says Automatic, even if an edit is still waiting for a restart. It doesn't start Chrome, report a missing installation, or edit settings. Possible findings:
 
 - "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not."
 - "Couldn't check whether programs running as you can change your Chrome install."

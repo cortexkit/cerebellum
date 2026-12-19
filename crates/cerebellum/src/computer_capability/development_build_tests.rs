@@ -562,7 +562,7 @@ async fn other_callers_operator_refusals_remain_byte_identical() {
     let expected = serde_json::to_vec(&json!({
         "outcome":"authorization_denied",
         "reason":"operator_app_blocked",
-        "remedy":"The agent may not use this app, because it confirms the person's own actions; nothing was read or done in it, and nobody was asked. No agent may use it, so ask the person to act in the app themselves.",
+        "remedy":"The Fonso may not use this app, because it confirms the person's own actions; nothing was read or done in it, and nobody was asked. No Fonso may use it, so ask the person to act in the app themselves.",
         "screen_lock_state":"unknown",
     })).unwrap();
     for caller in [head(OTHER_AGENT), unattested, worker] {

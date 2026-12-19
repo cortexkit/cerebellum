@@ -41,8 +41,8 @@ const WORDING: &[Wording] = &[
     },
     Wording {
         id: PROFILE_UNIDENTIFIED,
-        summary: "The agent browser's profile folder was moved or restored, so the agent browser won't open it until you confirm it.",
-        step: Some("Accept the moved folder as the agent browser's own profile folder."),
+        summary: "The Fonso browser's profile folder was moved or restored, so the Fonso browser won't open it until you confirm it.",
+        step: Some("Accept the moved folder as the Fonso browser's own profile folder."),
     },
     Wording {
         id: STORE_UNREADABLE,

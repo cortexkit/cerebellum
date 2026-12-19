@@ -236,7 +236,7 @@ fn versioned_views_match_each_supported_flat_schema_and_reuse_its_kept_reply() {
             .find(|tool| tool.name == live.name)
             .unwrap();
         let version = if computer.is_empty() {
-            ToolVersion::new(1, 3, 0)
+            ToolVersion::new(1, 4, 0)
         } else {
             ToolVersion::new(1, 0, 0)
         };
