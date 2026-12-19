@@ -143,12 +143,14 @@ impl Fixture {
         )));
         let choices = Arc::new(Mutex::new(vec![
             ScopeChoice {
+                detail: None,
                 id: "live".into(),
                 label: "Work".into(),
                 account: None,
                 kind: None,
             },
             ScopeChoice {
+                detail: None,
                 id: "other".into(),
                 label: "Work".into(),
                 account: None,

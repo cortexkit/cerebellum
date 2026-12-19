@@ -95,6 +95,7 @@ fn package() -> Package {
 
 fn choice(id: &str) -> ScopeChoice {
     ScopeChoice {
+        detail: None,
         id: id.into(),
         label: format!("Calendar {id}"),
         account: None,

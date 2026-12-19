@@ -532,7 +532,7 @@ fn validate_choices(
             let choice = choice.as_object().ok_or(Refusal::SourceFailed)?;
             if choice
                 .keys()
-                .any(|key| !matches!(key.as_str(), "id" | "label" | "kind" | "account"))
+                .any(|key| !matches!(key.as_str(), "id" | "label" | "detail" | "kind" | "account"))
             {
                 return Err(Refusal::SourceFailed);
             }
@@ -564,7 +564,18 @@ fn validate_choices(
                         .ok_or(Refusal::SourceFailed)
                 })
                 .transpose()?;
+            let detail = choice
+                .get("detail")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|detail| detail.len() <= CHOICE_LABEL_BYTES)
+                        .map(str::to_owned)
+                        .ok_or(Refusal::SourceFailed)
+                })
+                .transpose()?;
             Ok(ScopeChoice {
+                detail,
                 id: id.into(),
                 label: label.into(),
                 kind,

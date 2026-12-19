@@ -33,6 +33,9 @@ pub struct ItemPage {
 pub struct ScopeChoice {
     pub id: String,
     pub label: String,
+    /// A second line shown under the label, such as a Mail account's address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     #[serde(skip_serializing)]
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,7 +136,7 @@ pub fn build_page(
     let op = token.operation(op).expect("context checked operation");
     for key in ["conversation", "mailbox"] {
         if let Some(id) = args.as_json().get(key).and_then(serde_json::Value::as_str) {
-            if !scope.contains(id) {
+            if !scope.binds_container(id) {
                 return Err(ValidationError::new(
                     key,
                     "requested container is not bound",
@@ -247,6 +250,9 @@ pub fn build_choices_page(
     qualify_choice_labels(&mut choices);
     for choice in &mut choices {
         caps::cut_string(&mut choice.label, CHOICE_LABEL_BYTES);
+        if let Some(detail) = &mut choice.detail {
+            caps::cut_string(detail, CHOICE_LABEL_BYTES);
+        }
     }
     choices.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
     let (choices, next_cursor) =
@@ -711,6 +717,37 @@ mod tests {
     }
 
     #[test]
+    fn a_mail_account_scope_pages_its_mailboxes_but_refuses_junk_before_reading() {
+        let scope = validate_scope(Token::Mail, &json!({"mailbox": ["acct"]})).unwrap();
+        let summary = |id: &str, mailbox: &str| {
+            TaggedItem::from_item(Item::MailSummary(MailSummary {
+                id: id.into(),
+                mailbox: mailbox.into(),
+                ..Default::default()
+            }))
+        };
+        let list = |mailbox: &str| {
+            let args = json!({"mailbox": mailbox});
+            build_page(
+                Token::Mail,
+                "messages.list",
+                &validate_args(Token::Mail, "messages.list", &args).unwrap(),
+                &scope,
+                [summary("1", mailbox), summary("2", "imap://acct/Junk")],
+            )
+        };
+        let page = list("imap://acct/INBOX").unwrap();
+        assert_eq!(page.items.iter().map(Item::id).collect::<Vec<_>>(), ["1"]);
+        for refused in [
+            "imap://acct/Junk",
+            "imap://acct/Spam/Old",
+            "imap://other/INBOX",
+        ] {
+            assert_eq!(list(refused).unwrap_err().field, "mailbox", "{refused}");
+        }
+    }
+
+    #[test]
     fn choices_qualify_only_resolvable_names_across_page_boundaries() {
         let source = [
             ("01", " Work ", Some("iCloud")),
@@ -729,6 +766,7 @@ mod tests {
                 .into_iter()
                 .rev()
                 .map(|(id, label, account)| ScopeChoice {
+                    detail: None,
                     id: id.into(),
                     label: label.into(),
                     kind: None,
@@ -780,6 +818,7 @@ mod tests {
     fn choices_obey_byte_bound_label_cap_and_skip_overlong_ids_before_paging() {
         let source = || {
             (0..205).map(|n| ScopeChoice {
+                detail: None,
                 id: if n == 0 {
                     "x".repeat(2049)
                 } else {

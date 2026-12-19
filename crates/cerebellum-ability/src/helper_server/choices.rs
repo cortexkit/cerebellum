@@ -21,6 +21,8 @@ struct Choice {
     id: String,
     label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     kind: Option<GroupKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     account: Option<String>,
@@ -51,6 +53,7 @@ pub(super) fn choice_page(
     for ScopeChoice {
         id,
         mut label,
+        mut detail,
         kind,
         mut account,
     } in source()?
@@ -62,13 +65,18 @@ pub(super) fn choice_page(
             return Err(ErrorCode::AbilitySourceFailed);
         }
         caps::cut_string(&mut label, CHOICE_LABEL_BYTES);
-        // The host refuses a longer account, which only ever qualifies a label.
+        // The host refuses a longer detail or account. The account only ever
+        // qualifies a label.
+        if let Some(detail) = &mut detail {
+            caps::cut_string(detail, CHOICE_LABEL_BYTES);
+        }
         if let Some(account) = &mut account {
             caps::cut_string(account, CHOICE_LABEL_BYTES);
         }
         choices.push(Choice {
             id,
             label,
+            detail,
             kind,
             account,
         });

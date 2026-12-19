@@ -216,6 +216,7 @@ impl ReadAccess for Access {
             .sources(token)?
             .into_iter()
             .map(|s| serving::ScopeChoice {
+                detail: None,
                 id: s.uid,
                 label: s.label,
                 account: s.account,

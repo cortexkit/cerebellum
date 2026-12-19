@@ -59,6 +59,7 @@ impl StatusSource for FakeStore {
         self.steps.lock().unwrap().push("choices");
         Ok(["first", "second"]
             .map(|id| ScopeChoice {
+                detail: None,
                 id: id.into(),
                 label: id.into(),
                 account: None,

@@ -1029,6 +1029,7 @@ async fn helper_choices_repage_with_accounts_and_fail_closed_on_invalid_pages() 
         Some(1),
         None,
         ["a", "b"].map(|id| ScopeChoice {
+            detail: None,
             id: id.into(),
             label: "Work".into(),
             kind: None,
@@ -1130,6 +1131,7 @@ async fn helper_choices_cap_each_account_and_the_bytes_one_enumeration_holds() {
     let id = |index: usize| format!("{index:06}{}", "x".repeat(2042));
     let cursor_choices: Vec<_> = (0..PAGE * PAGES)
         .map(|index| ScopeChoice {
+            detail: None,
             id: id(index),
             label: "Work".into(),
             kind: None,
@@ -1200,6 +1202,7 @@ async fn helper_delayed_choice_pages_share_one_source_budget() {
 
     let token = Token::Contacts;
     let choices = ["a", "b"].map(|id| ScopeChoice {
+        detail: None,
         id: id.into(),
         label: id.into(),
         kind: Some(cerebellum_ability::items::GroupKind::Group),

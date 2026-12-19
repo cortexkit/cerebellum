@@ -134,6 +134,7 @@ async fn every_choice_section_serializes_its_singular_item_noun() {
         |_| None,
         |_| {
             ready(Ok(vec![ScopeChoice {
+                detail: None,
                 id: "work".into(),
                 label: "Work".into(),
                 kind: None,
@@ -157,7 +158,7 @@ async fn every_choice_section_serializes_its_singular_item_noun() {
             (Some("ability.sites"), Some("site")),
             (Some("ability.store.calendar"), Some("calendar")),
             (Some("ability.store.group"), Some("contact group")),
-            (Some("ability.store.mailbox"), Some("mailbox")),
+            (Some("ability.store.mailbox"), Some("account")),
             (Some("ability.store.conversation"), Some("conversation")),
             (Some("ability.store.list"), Some("reminder list")),
         ]
@@ -202,6 +203,7 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
         |_| None,
         |token| {
             ready(Ok(vec![ScopeChoice {
+                detail: None,
                 id: format!("{}_id", token.info().scope_key),
                 label: "Work".into(),
                 kind: None,
@@ -214,7 +216,7 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
     for ((section, token), (key, label)) in offer.card_picks.sections.iter().zip(tokens).zip([
         ("calendar", "Calendars it may read"),
         ("group", "Contact groups it may read"),
-        ("mailbox", "Mailboxes it may read"),
+        ("mailbox", "Accounts it may read"),
         ("conversation", "Chats it may read"),
         ("list", "Reminder lists it may read"),
     ]) {
@@ -237,6 +239,83 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
             })
         );
     }
+}
+
+#[tokio::test]
+async fn mail_offers_accounts_on_macos_and_outlook_folders_on_windows() {
+    let reach = Reach {
+        stores: vec![Token::Mail.as_str().into()],
+        ..reach()
+    };
+    for (platform, label, noun) in [
+        (Platform::MacOs, "Accounts it may read", "account"),
+        (Platform::Windows, "Mailboxes it may read", "mailbox"),
+    ] {
+        let offer = build(
+            &reach,
+            platform,
+            |_| None,
+            |_| {
+                ready(Ok(vec![ScopeChoice {
+                    detail: None,
+                    id: "work".into(),
+                    label: "Work".into(),
+                    kind: None,
+                    account: None,
+                }]))
+            },
+        )
+        .await
+        .unwrap();
+        let sections = serde_json::to_value(&offer.card_picks).unwrap();
+        assert_eq!(sections["sections"][0]["label"], label);
+        assert_eq!(sections["sections"][0]["item_noun"], noun);
+    }
+}
+
+#[tokio::test]
+async fn a_choice_detail_rides_on_its_option_and_is_absent_otherwise() {
+    let reach = Reach {
+        stores: vec![Token::Calendar.as_str().into(), Token::Mail.as_str().into()],
+        ..reach()
+    };
+    let offer = build(
+        &reach,
+        Platform::MacOs,
+        |_| None,
+        |token| {
+            ready(Ok(vec![ScopeChoice {
+                detail: (token == Token::Mail).then(|| "person@example.com".into()),
+                id: "work".into(),
+                label: "Work".into(),
+                kind: None,
+                account: None,
+            }]))
+        },
+    )
+    .await
+    .unwrap();
+    let sections = serde_json::to_value(&offer.card_picks).unwrap();
+    let options: Vec<_> = sections["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|section| (section["key"].clone(), section["options"][0].clone()))
+        .collect();
+    assert_eq!(
+        options,
+        [
+            (
+                json!("calendar"),
+                json!({"id": store_option_id(Token::Calendar, "work"), "label": "Work"})
+            ),
+            (
+                json!("mailbox"),
+                json!({"id": store_option_id(Token::Mail, "work"), "label": "Work",
+                    "detail": "person@example.com"})
+            ),
+        ]
+    );
 }
 
 #[test]
@@ -264,6 +343,7 @@ async fn duplicate_store_options_refuse_the_whole_offer() {
         ..reach()
     };
     let choice = |label: &str| ScopeChoice {
+        detail: None,
         id: "same-id".into(),
         label: label.into(),
         account: None,
@@ -311,6 +391,7 @@ async fn digest_ignores_the_display_only_item_noun() {
         |_| None,
         |_| {
             ready(Ok(vec![ScopeChoice {
+                detail: None,
                 id: "work".into(),
                 label: "Work".into(),
                 kind: None,
@@ -367,6 +448,7 @@ async fn every_item_noun_matches_cingulates_grammar() {
         |_| None,
         |_| {
             ready(Ok(vec![ScopeChoice {
+                detail: None,
                 id: "work".into(),
                 label: "Work".into(),
                 kind: None,

@@ -472,7 +472,7 @@ fn check_message_scope(
         let id = args.as_json()[token.info().scope_key]
             .as_str()
             .expect("validated message container");
-        if !scope.contains(id) {
+        if !scope.binds_container(id) {
             return Err(Refusal::OutOfScope);
         }
     }

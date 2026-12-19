@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use cerebellum_ability::{page::ScopeChoice, Token};
+use cerebellum_ability::{page::ScopeChoice, Platform, Token};
 
 use super::{LinuxIdentity, MacosIdentity, WindowsIdentity};
 use crate::{
@@ -23,7 +23,9 @@ pub const SETUP_REMEDY: &str = "Finish setting this up on the computer, then try
 pub(super) enum SectionKind {
     Apps,
     Sites,
-    Store(Token),
+    /// A personal store on the given platform. The platform decides what Mail
+    /// offers: accounts on macOS, Outlook folders on Windows.
+    Store(Token, Platform),
 }
 
 pub(super) struct SectionText {
@@ -36,11 +38,12 @@ impl SectionKind {
         let (label, item_noun) = match self {
             Self::Apps => ("Apps it may use", "app"),
             Self::Sites => ("Sites it may open", "site"),
-            Self::Store(Token::Calendar) => ("Calendars it may read", "calendar"),
-            Self::Store(Token::Reminders) => ("Reminder lists it may read", "reminder list"),
-            Self::Store(Token::Contacts) => ("Contact groups it may read", "contact group"),
-            Self::Store(Token::Messages) => ("Chats it may read", "conversation"),
-            Self::Store(Token::Mail) => ("Mailboxes it may read", "mailbox"),
+            Self::Store(Token::Calendar, _) => ("Calendars it may read", "calendar"),
+            Self::Store(Token::Reminders, _) => ("Reminder lists it may read", "reminder list"),
+            Self::Store(Token::Contacts, _) => ("Contact groups it may read", "contact group"),
+            Self::Store(Token::Messages, _) => ("Chats it may read", "conversation"),
+            Self::Store(Token::Mail, Platform::MacOs) => ("Accounts it may read", "account"),
+            Self::Store(Token::Mail, _) => ("Mailboxes it may read", "mailbox"),
         };
         SectionText { label, item_noun }
     }

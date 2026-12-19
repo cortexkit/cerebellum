@@ -275,6 +275,7 @@ async fn choices_are_sorted_paged_capped_and_only_groups_have_kind() {
         let kind = (token == Token::Contacts).then_some(GroupKind::Account);
         let choices = ["z".into(), "é".into(), "a".into(), "x".repeat(2049)]
             .map(|id| ScopeChoice {
+                detail: None,
                 id,
                 label: "é".repeat(600),
                 account: None,

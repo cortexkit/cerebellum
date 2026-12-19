@@ -29,6 +29,8 @@ const USAGE: &str = "usage: macos_abilities_desk_check status | cleanup-check | 
 const HALF_WINDOW_MS: i64 = 46 * 24 * 60 * 60 * 1_000;
 const MAX_GETS: usize = 5;
 const MAIL_COUNT_OP: &str = "desk.mailbox_counts";
+/// Mailboxes checked per Mail account, so a large account stays a short check.
+const MAX_MAILBOXES: usize = 20;
 type Verdict<T = ()> = Result<T, &'static str>;
 
 #[derive(Clone, Copy)]
@@ -267,39 +269,31 @@ impl Driver {
         line(out, format_args!("containers: {}", choices.len()))?;
         let mut all_passed = true;
         for (index, choice) in choices.into_iter().enumerate() {
+            let index = index + 1;
+            if token == Token::Mail {
+                all_passed &= self
+                    .read_mail_account(now_ms, index, &choice.id, out)
+                    .await?;
+                continue;
+            }
             let mut counts = ReadCounts::default();
-            let mut index_count = 0;
-            let mut index_count_ok = false;
             let passed = match self.bind(token, &choice.id) {
-                Ok(guard) => {
-                    let result = self
-                        .read_container(token, now_ms, &choice.id, &guard, &mut counts)
-                        .await;
-                    if token == Token::Mail {
-                        if let Ok(count) = self.mail_index_count(&guard).await {
-                            index_count = count;
-                            index_count_ok = true;
-                        }
-                    }
-                    result.is_ok() && (token != Token::Mail || index_count_ok)
-                }
+                Ok(guard) => self
+                    .read_container(token, now_ms, &choice.id, &guard, &mut counts)
+                    .await
+                    .is_ok(),
                 Err(_) => false,
             };
-            let index = index + 1;
             let ReadCounts {
                 listed,
                 more,
                 matched,
-                bodies,
                 texts,
+                ..
             } = counts;
             let more = u8::from(more);
             let verdict = if passed { "pass" } else { "fail" };
             match token {
-                Token::Mail => {
-                    let index_count_ok = u8::from(index_count_ok);
-                    line(out, format_args!("container {index}: listed={listed} more={more} matched={matched} bodies={bodies} index={index_count} index_ok={index_count_ok} {verdict}"))?;
-                }
                 Token::Messages => line(out, format_args!("container {index}: listed={listed} more={more} text={texts} {verdict}"))?,
                 _ => line(out, format_args!("container {index}: listed={listed} more={more} matched={matched} {verdict}"))?,
             }
@@ -310,6 +304,68 @@ impl Driver {
         } else {
             Err("container check failed")
         }
+    }
+
+    /// A Mail pick is an account. Check each mailbox the account lists, up to
+    /// `MAX_MAILBOXES`: its first page, gets, and the index count. The account
+    /// passes when it lists at least one mailbox and every checked one passes.
+    async fn read_mail_account(
+        &self,
+        now_ms: i64,
+        index: usize,
+        account: &str,
+        out: &mut impl Write,
+    ) -> Verdict<bool> {
+        let token = Token::Mail;
+        let listed = match self.bind(token, account) {
+            Ok(guard) => self
+                .call(token, "mailboxes.list", json!({}), &guard)
+                .await
+                .ok()
+                .and_then(|page| {
+                    page["items"].as_array().map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .map(|mailboxes| (guard, mailboxes)),
+            Err(_) => None,
+        };
+        let Some((guard, mailboxes)) = listed else {
+            line(out, format_args!("container {index}: mailboxes=0 fail"))?;
+            return Ok(false);
+        };
+        let mut all_passed = !mailboxes.is_empty();
+        let verdict = if all_passed { "listed" } else { "fail" };
+        line(
+            out,
+            format_args!("container {index}: mailboxes={} {verdict}", mailboxes.len()),
+        )?;
+        for (number, mailbox) in mailboxes.iter().take(MAX_MAILBOXES).enumerate() {
+            let number = number + 1;
+            let mut counts = ReadCounts::default();
+            let result = self
+                .read_container(token, now_ms, mailbox, &guard, &mut counts)
+                .await;
+            let index_count = self.mail_index_count(&guard, mailbox).await;
+            let passed = result.is_ok() && index_count.is_ok();
+            let index_ok = u8::from(index_count.is_ok());
+            let index_count = index_count.unwrap_or(0);
+            let ReadCounts {
+                listed,
+                more,
+                matched,
+                bodies,
+                ..
+            } = counts;
+            let more = u8::from(more);
+            let verdict = if passed { "pass" } else { "fail" };
+            line(out, format_args!("mailbox {index}.{number}: listed={listed} more={more} matched={matched} bodies={bodies} index={index_count} index_ok={index_ok} {verdict}"))?;
+            all_passed &= passed;
+        }
+        Ok(all_passed)
     }
 
     async fn read_container(
@@ -374,9 +430,11 @@ impl Driver {
         Ok(())
     }
 
-    async fn mail_index_count(&self, guard: &InvocationGuard) -> Verdict<u64> {
+    async fn mail_index_count(&self, guard: &InvocationGuard, mailbox: &str) -> Verdict<u64> {
         // The signed desk helper handles the count itself; the driver never
         // opens the Envelope Index. The regular list/get calls stay unchanged.
+        // The scope is the picked account; the helper counts one of its
+        // readable mailboxes and refuses any other.
         guard.check().map_err(|error| error.code())?;
         let [id] = guard
             .reach()
@@ -392,7 +450,7 @@ impl Driver {
                 Request::Call {
                     token: Token::Mail,
                     op: MAIL_COUNT_OP.into(),
-                    args: json!({}),
+                    args: json!({"mailbox": mailbox}),
                     scope: json!({"mailbox":[id]}),
                 },
                 Instant::now() + SOURCE_LIMIT,
@@ -1069,10 +1127,13 @@ mod tests {
         }
     }
 
+    /// A mailbox of the picked Mail account `BOUND`.
+    const MAILBOX: &str = "imap://picked-id/INBOX";
+
     fn summary(id: &str) -> Value {
         json!(MailSummary {
             id: id.into(),
-            mailbox: BOUND.into(),
+            mailbox: MAILBOX.into(),
             subject: Some("fixture subject".into()),
             ..MailSummary::default()
         })
@@ -1086,7 +1147,7 @@ mod tests {
         };
         json!(MailMessage {
             id: id.into(),
-            mailbox: BOUND.into(),
+            mailbox: MAILBOX.into(),
             subject: Some("fixture subject".into()),
             body,
             body_state,
@@ -1095,7 +1156,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mail_reads_gets_in_order_and_ignores_only_body_truncation() {
+    async fn mail_reads_each_mailbox_of_the_picked_account_and_ignores_only_body_truncation() {
         let token = Token::Mail;
         let mut fetched = mail(
             "second",
@@ -1112,8 +1173,13 @@ mod tests {
             if mismatch {
                 fetched["subject"] = json!("changed despite matching id");
             }
-            let mut replies = read_replies(token, vec![summary("first"), summary("second")]);
+            let mut replies = read_replies(
+                token,
+                vec![json!({"id":MAILBOX, "title":"INBOX", "account":"Fixture", "truncated":[]})],
+            );
             replies.extend([
+                granted(token),
+                response(json!({"items":[summary("first"), summary("second")]})),
                 granted(token),
                 response(json!({"item":mail("first", None)})),
                 granted(token),
@@ -1125,24 +1191,53 @@ mod tests {
                 arm(&driver, &["read", "mail"]).await,
                 (
                     expect,
-                    format!("containers: 1\ncontainer 1: listed=2 more=0 {output}\n")
+                    format!(
+                        "containers: 1\ncontainer 1: mailboxes=1 listed\n\
+                         mailbox 1.1: listed=2 more=0 {output}\n"
+                    )
                 )
             );
-            let mut expected = read_trace(
-                token,
-                "mailbox",
-                "messages.list",
-                json!({"mailbox":BOUND, "limit":100}),
-            );
+            let mut expected = read_trace(token, "mailbox", "mailboxes.list", json!({"limit":100}));
+            expected.extend([
+                request_status(unit(token), &[token]),
+                request_call(
+                    token,
+                    "messages.list",
+                    json!({"mailbox":MAILBOX, "limit":100}),
+                    "mailbox",
+                ),
+            ]);
             for id in ["first", "second"] {
                 expected.extend([
                     request_status(unit(token), &[token]),
                     request_call(token, "messages.get", json!({"id":id}), "mailbox"),
                 ]);
             }
-            expected.push(request_call(token, MAIL_COUNT_OP, json!({}), "mailbox"));
+            expected.push(request_call(
+                token,
+                MAIL_COUNT_OP,
+                json!({"mailbox":MAILBOX}),
+                "mailbox",
+            ));
             assert_trace(&fake, &expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_mail_account_without_mailboxes_fails_its_check() {
+        let token = Token::Mail;
+        let (driver, fake) = token_driver(token, read_replies(token, vec![]));
+        assert_eq!(
+            arm(&driver, &["read", "mail"]).await,
+            (
+                Err("container check failed"),
+                "containers: 1\ncontainer 1: mailboxes=0 fail\n".into()
+            )
+        );
+        assert_trace(
+            &fake,
+            &read_trace(token, "mailbox", "mailboxes.list", json!({"limit":100})),
+        );
     }
 
     #[tokio::test]

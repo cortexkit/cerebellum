@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 
-use crate::{schema, tokens::Token, ValidationError};
+use crate::{mailboxes, schema, tokens::Token, ValidationError};
 
 pub const MAX_BOUND_IDS: usize = 64;
 
@@ -30,6 +30,19 @@ impl BoundScope {
     }
     pub fn contains(&self, id: &str) -> bool {
         self.ids.contains(id)
+    }
+    /// Whether a container named in a call's arguments is reachable. A Mail
+    /// scope names accounts: an Apple Mail mailbox is bound when its account
+    /// is, and a junk, spam or trash mailbox never is (see `mailboxes`).
+    /// Every other container must be bound by its own id.
+    pub fn binds_container(&self, id: &str) -> bool {
+        if self.token != Token::Mail {
+            return self.contains(id);
+        }
+        if mailboxes::is_excluded(id) {
+            return false;
+        }
+        self.contains(id) || mailboxes::readable_account(id).is_some_and(|a| self.contains(&a))
     }
     pub fn is_subset_of(&self, other: &Self) -> bool {
         self.token == other.token && self.ids.is_subset(&other.ids)
@@ -92,6 +105,23 @@ mod tests {
                 64
             );
         }
+    }
+
+    #[test]
+    fn a_mail_scope_binds_the_readable_mailboxes_of_its_accounts() {
+        let scope =
+            validate_scope(Token::Mail, &json!({"mailbox": ["acct", "folder-id"]})).unwrap();
+        assert!(scope.binds_container("imap://acct/INBOX"));
+        assert!(scope.binds_container("imap://acct/Added/Later"));
+        assert!(!scope.binds_container("imap://acct/Junk"));
+        assert!(!scope.binds_container("imap://acct/Trash/Old"));
+        assert!(!scope.binds_container("imap://other/INBOX"));
+        // An opaque folder id (Outlook) is bound only by itself.
+        assert!(scope.binds_container("folder-id"));
+        assert!(!scope.binds_container("other-folder"));
+        // Other tokens never widen a container to its account.
+        let calendar = validate_scope(Token::Calendar, &json!({"calendar": ["acct"]})).unwrap();
+        assert!(!calendar.binds_container("imap://acct/INBOX"));
     }
 
     #[test]

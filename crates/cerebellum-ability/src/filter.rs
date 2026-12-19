@@ -2,7 +2,7 @@
 
 use crate::{
     items::{Contact, Item},
-    BoundScope, ValidationError,
+    mailboxes, BoundScope, ValidationError,
 };
 use std::collections::BTreeSet;
 
@@ -29,8 +29,9 @@ impl TaggedItem {
             Item::Reminder(v) => vec![v.list.clone()],
             Item::Contact(v) => v.groups.clone(),
             Item::Message(v) => vec![v.conversation.clone()],
-            Item::MailSummary(v) => vec![v.mailbox.clone()],
-            Item::MailMessage(v) => vec![v.mailbox.clone()],
+            Item::MailSummary(v) => mailbox_tags(&v.mailbox),
+            Item::MailMessage(v) => mailbox_tags(&v.mailbox),
+            Item::Mailbox(v) => mailbox_tags(&v.id),
             _ => vec![item.id().to_owned()],
         };
         Self::new(item, ids)
@@ -43,6 +44,19 @@ impl TaggedItem {
         ids.extend(account);
         Self::new(Item::Contact(contact), ids)
     }
+}
+
+/// A mail record is tagged with its mailbox and, for an Apple Mail mailbox
+/// URL, the account the mailbox belongs to, because a Mail grant names
+/// accounts. A junk, spam or trash mailbox gets no tag at all, so no scope
+/// ever reaches it. See `mailboxes` for both rules.
+fn mailbox_tags(mailbox: &str) -> Vec<String> {
+    if mailboxes::is_excluded(mailbox) {
+        return Vec::new();
+    }
+    let mut tags = vec![mailbox.to_owned()];
+    tags.extend(mailboxes::readable_account(mailbox));
+    tags
 }
 
 pub fn retain_in_scope(scope: &BoundScope, mut tagged: TaggedItem) -> Option<Item> {
@@ -114,6 +128,48 @@ mod tests {
                 scoped_get(&scope, None).unwrap(),
                 scoped_get(&scope, Some(TaggedItem::new(item, ["outside".into()]))).unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn mail_records_are_reached_through_their_account_but_never_in_junk_or_trash() {
+        use crate::items::{MailSummary, Mailbox};
+        let scope = validate_scope(
+            Token::Mail,
+            &json!({"mailbox": ["acct", "imap://other/Junk"]}),
+        )
+        .unwrap();
+        let summary = |mailbox: &str| {
+            Item::MailSummary(MailSummary {
+                id: "1".into(),
+                mailbox: mailbox.into(),
+                ..Default::default()
+            })
+        };
+        let mailbox = |id: &str| {
+            Item::Mailbox(Mailbox {
+                id: id.into(),
+                ..Default::default()
+            })
+        };
+        for item in [
+            summary("imap://acct/INBOX"),
+            summary("imap://acct/Folder/Added%20Later"),
+            mailbox("imap://acct/INBOX"),
+        ] {
+            assert!(retain_in_scope(&scope, TaggedItem::from_item(item.clone())).is_some());
+            check_page_scope(&scope, &[item]).unwrap();
+        }
+        // Even a scope naming the Junk mailbox itself does not reach it.
+        for item in [
+            summary("imap://acct/Junk"),
+            summary("imap://acct/Trash/2024"),
+            summary("imap://other/Junk"),
+            mailbox("imap://acct/%5BGmail%5D/Spam"),
+            summary("imap://elsewhere/INBOX"),
+        ] {
+            assert!(retain_in_scope(&scope, TaggedItem::from_item(item.clone())).is_none());
+            assert!(check_page_scope(&scope, &[item]).is_err());
         }
     }
 

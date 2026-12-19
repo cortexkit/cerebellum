@@ -1,8 +1,10 @@
 # Mail (namespace `mail`)
 
 Reads the person's mailboxes and mail. It can't send, move or change
-anything. You only see the mailboxes the person picked when they turned Mail
-on for you; mail in other mailboxes never appears.
+anything. You only see what the person picked when they turned Mail on for
+you; mail elsewhere never appears. On a Mac they pick accounts: you see every
+mailbox of those accounts, including ones added later, except Junk, Spam and
+Trash. On Windows they pick Outlook folders.
 
 Call it from a codemode program. `tools.mail.<operation>` sends `ability_use`
 with ability `@cortexkit/ability-mail` and the action in brackets, and returns
@@ -60,12 +62,12 @@ A failed call throws; `e.code` says why.
 
 - `ability_grant_required` or `ability_off`: Mail is not on for you. Ask the
   person to turn it on in your settings in Alfonso.
-- `ability_out_of_reach`: the person picked no mailboxes, or `mailbox` is one
-  they didn't pick. Use ids from `mailboxes.list`.
+- `ability_out_of_reach`: the person picked nothing, or `mailbox` is outside
+  their picks (or is Junk, Spam or Trash). Use ids from `mailboxes.list`.
 - `ability_item_not_found`: the message doesn't exist or is outside the
   person's picks.
-- `ability_scope_stale`: a picked mailbox was deleted. Ask the person to
-  update their picks.
+- `ability_scope_stale`: a picked account or mailbox was removed. Ask the
+  person to update their picks.
 - `ability_input_invalid` or `ability_args_invalid`: fix the input.
 - `ability_source_failed`, `ability_source_timeout`: the mail app could not
   answer. Try again later.

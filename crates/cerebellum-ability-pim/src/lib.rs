@@ -299,6 +299,7 @@ fn contact_choices(source: &impl ContactSource) -> Result<Vec<ScopeChoice>> {
                 ContactContainer::Account(_) => None,
             };
             Ok(ScopeChoice {
+                detail: None,
                 id: container.id(),
                 kind: Some(container.kind()),
                 label: container.name(),
@@ -392,6 +393,7 @@ fn contact_call(
 
 fn calendar_choice(calendar: CalendarReading) -> ScopeChoice {
     ScopeChoice {
+        detail: None,
         id: calendar.identifier,
         label: calendar.title,
         account: calendar.source_title,

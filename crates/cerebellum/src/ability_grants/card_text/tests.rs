@@ -107,6 +107,7 @@ fn store_labels_reserve_source_names_and_disambiguate_in_source_order() {
             .iter()
             .enumerate()
             .map(|(i, (label, account))| ScopeChoice {
+                detail: None,
                 id: i.to_string(),
                 label: (*label).into(),
                 account: account.map(str::to_owned),

@@ -89,6 +89,10 @@ pub struct Section {
 pub struct PickOption {
     pub id: String,
     pub label: String,
+    /// A second line under the label, such as a Mail account's address. Absent
+    /// for options without one, so their serialized bytes are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,7 +229,7 @@ impl Sections {
         let (key, kind) = match section_kind {
             SectionKind::Apps => ("apps", "ability.apps".into()),
             SectionKind::Sites => ("sites", "ability.sites".into()),
-            SectionKind::Store(token) => {
+            SectionKind::Store(token, _) => {
                 let key = token.info().scope_key;
                 (key, format!("ability.store.{key}"))
             }
@@ -308,6 +312,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                 PickOption {
                     id: index.to_string(),
                     label: card_text::app_option(identity, name.as_deref()),
+                    detail: None,
                 },
                 Target::App(app.title.clone()),
             ))
@@ -322,6 +327,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                 PickOption {
                     id: index.to_string(),
                     label: site.clone(),
+                    detail: None,
                 },
                 Target::Site(site.clone()),
             )
@@ -330,12 +336,13 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
     for (token, choices) in listings {
         let labels = card_text::store_options(&choices);
         if !sections.add(
-            SectionKind::Store(token),
+            SectionKind::Store(token, platform),
             choices.into_iter().zip(labels).map(|(choice, label)| {
                 (
                     PickOption {
                         id: store_option_id(token, &choice.id),
                         label,
+                        detail: choice.detail,
                     },
                     Target::Store {
                         token,

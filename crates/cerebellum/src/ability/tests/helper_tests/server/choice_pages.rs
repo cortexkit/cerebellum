@@ -105,6 +105,7 @@ fn cut(mut account: String) -> String {
 
 fn choice(id: impl Into<String>, label: impl Into<String>, account: Option<String>) -> ScopeChoice {
     ScopeChoice {
+        detail: None,
         id: id.into(),
         label: label.into(),
         kind: None,
@@ -133,6 +134,29 @@ async fn offer(choices: Vec<ScopeChoice>) -> (Result<Vec<ScopeChoice>, PickError
         )
         .await;
     (result, calls)
+}
+
+#[tokio::test]
+async fn a_choice_detail_crosses_the_helper_boundary_cut_to_the_label_bound() {
+    let long = format!("{}é", "x".repeat(CHOICE_LABEL_BYTES - 1));
+    let mut with_detail = choice("a", "Work", None);
+    with_detail.detail = Some("work@example.test".into());
+    let mut long_detail = choice("b", "Home", None);
+    long_detail.detail = Some(long);
+    let (result, _) = offer(vec![with_detail, long_detail, choice("c", "Plain", None)]).await;
+    let details: Vec<_> = result
+        .unwrap()
+        .into_iter()
+        .map(|choice| (choice.id, choice.detail))
+        .collect();
+    assert_eq!(
+        details,
+        [
+            ("a".to_owned(), Some("work@example.test".to_owned())),
+            ("b".to_owned(), Some("x".repeat(CHOICE_LABEL_BYTES - 1))),
+            ("c".to_owned(), None),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -270,6 +294,7 @@ async fn choices_default_to_one_hundred_and_continue_with_a_changed_limit() {
     let choices: Arc<[ScopeChoice]> = (0..101)
         .rev()
         .map(|n| ScopeChoice {
+            detail: None,
             kind: Some(GroupKind::Group),
             ..choice(format!("g:{n:03}"), "Group", (n == 0).then(String::new))
         })

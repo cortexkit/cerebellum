@@ -1,12 +1,17 @@
-//! The parts of the public, reverse-engineered chat.db and Envelope Index
-//! schemas that the reader uses. Additional tables and columns are immaterial.
-//! Sources: github.com/johnlarkin1/imessage-schema, the Envelope Index schema
-//! at kb.macfor.io/docs/communication/mail/envelope-index, and the on-disk
-//! layout in redpop/apple-mail-mcp's docs/architecture.md (Reading a body).
+//! The parts of the public, reverse-engineered chat.db, Envelope Index and
+//! Accounts4 schemas that the reader uses. Additional tables and columns are
+//! immaterial. Sources: github.com/johnlarkin1/imessage-schema, the Envelope
+//! Index schema at kb.macfor.io/docs/communication/mail/envelope-index, the
+//! on-disk layout in redpop/apple-mail-mcp's docs/architecture.md (Reading a
+//! body), and the same document's Account names section for Accounts4.
 
 use std::path::PathBuf;
 
-use cerebellum_ability::{ids::apple_nanoseconds_to_unix_ms, Token};
+use cerebellum_ability::{
+    ids::apple_nanoseconds_to_unix_ms,
+    mailboxes::{self, MailboxUrl},
+    Token,
+};
 use cerebellum_macos::ability_store::{SqliteReader, SqliteResult};
 
 pub(crate) struct Table {
@@ -48,6 +53,14 @@ const MAIL: &[Table] = &[
 // The mail page query also selects these rows by ROWID, without declaring it.
 const RECIPIENTS: Table = table!(recipients: message, address, type, position);
 
+/// `~/Library/Accounts/Accounts4.sqlite`, read only to name Mail's accounts.
+/// A mailbox URL's authority is the account's `ZIDENTIFIER`.
+/// `ZACCOUNTDESCRIPTION` is the name Mail shows, `ZUSERNAME` the address, and
+/// `ZPARENTACCOUNT` the `Z_PK` of the account whose name a nameless Mail
+/// account (such as an iCloud or Google mail child account) is shown under.
+pub(crate) const ACCOUNTS: &[Table] = &[table!(ZACCOUNT:
+    Z_PK, ZIDENTIFIER, ZACCOUNTDESCRIPTION, ZUSERNAME, ZPARENTACCOUNT)];
+
 pub(crate) fn tables(token: Token) -> Option<&'static [Table]> {
     match token {
         Token::Messages => Some(MESSAGES),
@@ -57,9 +70,13 @@ pub(crate) fn tables(token: Token) -> Option<&'static [Table]> {
 }
 
 pub(crate) fn recognizes(reader: &SqliteReader, token: Token) -> SqliteResult<bool> {
-    let Some(tables) = tables(token) else {
-        return Ok(false);
-    };
+    match tables(token) {
+        Some(tables) => recognizes_tables(reader, tables),
+        None => Ok(false),
+    }
+}
+
+pub(crate) fn recognizes_tables(reader: &SqliteReader, tables: &[Table]) -> SqliteResult<bool> {
     // SQLite's BINARY collation compares in the database's encoding. Page
     // seek and sort must use the same UTF-8 byte order as the Rust cursor.
     let mut utf8 = false;
@@ -182,6 +199,14 @@ pub(crate) const CHAT_BY_GUID: &str = chats!(
 pub(crate) const MAILBOX_CHOICES: &str = "SELECT url FROM main.mailboxes";
 pub(crate) const MAILBOX_BY_URL: &str =
     "SELECT url FROM main.mailboxes WHERE url = ?1 COLLATE BINARY";
+
+/// One Mail account's name, address and parent account name, by the account
+/// id in a mailbox URL. Up to two rows, so a repeated identifier is seen as
+/// ambiguous. The parent name counts only when exactly one row has that key.
+pub(crate) const ACCOUNT_BY_IDENTIFIER: &str = "SELECT a.ZACCOUNTDESCRIPTION, a.ZUSERNAME,
+        (SELECT CASE WHEN count(*) = 1 THEN max(p.ZACCOUNTDESCRIPTION) END
+            FROM main.ZACCOUNT p WHERE p.Z_PK = a.ZPARENTACCOUNT)
+    FROM main.ZACCOUNT a WHERE a.ZIDENTIFIER = ?1 COLLATE BINARY LIMIT 2";
 pub(crate) const CHAT_GUID_EXISTS: &str =
     "SELECT guid FROM main.chat WHERE guid = ?1 COLLATE BINARY LIMIT 2";
 
@@ -216,29 +241,20 @@ pub const MESSAGES_PAGE_IN_CHAT: &str =
 
 // Rows the index flags as deleted are awaiting expunge, not mail the person
 // keeps. The column comes from the reverse-engineered schema; a NULL is read as
-// not deleted.
-macro_rules! mail_summaries {
-    ($where:literal) => {
-        concat!(
-            "SELECT m.ROWID, b.url, m.date_received,
+// not deleted. The caller checks that the row's mailbox is bound and readable.
+pub(crate) const MAIL_BY_ID: &str = "SELECT m.ROWID, b.url, m.date_received,
         a.address, a.comment, s.subject, m.read, m.flagged
     FROM main.messages m
     JOIN main.mailboxes b ON b.ROWID = m.mailbox
     LEFT JOIN main.addresses a ON a.ROWID = m.sender
     LEFT JOIN main.subjects s ON s.ROWID = m.subject
-    WHERE b.url = ?1 COLLATE BINARY AND (m.deleted IS NULL OR m.deleted = 0)",
-            $where
-        )
-    };
-}
-
-pub(crate) const MAIL_BY_ID_IN_MAILBOX: &str = mail_summaries!(" AND m.ROWID = ?2");
+    WHERE m.ROWID = ?1 AND (m.deleted IS NULL OR m.deleted = 0)";
 
 /// One page of a mailbox's summaries with their To and Cc recipients, in one
 /// statement (one snapshot, no query per message). The parameters and the
 /// ordering follow `MESSAGES_PAGE_IN_CHAT`; `sort_ms` is `mail_date_ms` (zero,
 /// NULL and seconds whose milliseconds overflow are absent) and ties order by
-/// the decimal id's bytes. The first eight columns match `MAIL_BY_ID_IN_MAILBOX`;
+/// the decimal id's bytes. The first eight columns match `MAIL_BY_ID`;
 /// each message repeats once per retained recipient, in recipient order. ?7
 /// limits To and Cc independently, with one extra row to mark truncation.
 pub(crate) const MAIL_PAGE_IN_MAILBOX: &str =
@@ -293,37 +309,78 @@ pub fn mail_date_ms(raw: i64) -> Option<i64> {
     raw.checked_mul(1_000)
 }
 
-struct MailboxUrl<'a> {
-    scheme: &'a str,
-    authority: &'a str,
-    path: &'a str,
+/// The mailbox's own name: its decoded path, `None` when it does not decode.
+pub(crate) fn mailbox_title(url: &str) -> Option<String> {
+    mailboxes::percent_decode(mailboxes::parse(url)?.path)
 }
 
-fn mailbox_url(url: &str) -> Option<MailboxUrl<'_>> {
-    let (scheme, tail) = url.split_once("://")?;
-    let mut scheme_bytes = scheme.bytes();
-    if !scheme_bytes.next()?.is_ascii_alphabetic()
-        || !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        return None;
+/// An account's row in Accounts4, read by `ACCOUNT_BY_IDENTIFIER`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AccountRow {
+    pub description: Option<String>,
+    pub username: Option<String>,
+    pub parent_description: Option<String>,
+}
+
+/// The label and detail a Mail account is offered under. The label is the
+/// name Mail shows (the account's description, else its parent account's),
+/// and the detail is the account's address. Without a name the label comes
+/// from the URL: its user name or host for an old `user@host` URL, else the
+/// kind of account, never the account's internal identifier. Local
+/// mailboxes are "On My Mac", as Mail calls them.
+pub(crate) fn account_label(
+    url: &MailboxUrl<'_>,
+    row: Option<&AccountRow>,
+) -> (String, Option<String>) {
+    fn present(text: &Option<String>) -> Option<&str> {
+        text.as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
     }
-    let tail = tail.split(['?', '#']).next()?;
-    let (authority, path) = tail.split_once('/').unwrap_or((tail, ""));
-    Some(MailboxUrl {
-        scheme,
-        authority,
-        path,
-    })
+    let row = row.cloned().unwrap_or_default();
+    let label = present(&row.description)
+        .or(present(&row.parent_description))
+        .map(str::to_owned)
+        .unwrap_or_else(|| fallback_account_label(url));
+    let detail = present(&row.username)
+        .filter(|username| *username != label)
+        .map(str::to_owned);
+    (label, detail)
 }
 
-pub(crate) fn mailbox_label(url: &str) -> Option<(String, String)> {
-    let url = mailbox_url(url)?;
-    let account = if url.authority.is_empty() {
-        url.scheme
-    } else {
-        url.authority
+fn fallback_account_label(url: &MailboxUrl<'_>) -> String {
+    // RFC 5092: an IMAP URL's user part may carry ";AUTH=" and a password
+    // after ":"; neither belongs in a label.
+    let (user, host) = match url.authority.rsplit_once('@') {
+        Some((user, host)) => (user.split([';', ':']).next(), host),
+        None => (None, url.authority),
     };
-    Some((percent_decode(url.path)?, account.to_owned()))
+    let host = host.split(':').next().unwrap_or_default();
+    let named = user
+        .and_then(mailboxes::percent_decode)
+        .filter(|user| !user.trim().is_empty())
+        .or_else(|| {
+            mailboxes::percent_decode(host).filter(|host| host.contains('.') && !is_uuid(host))
+        });
+    if let Some(name) = named {
+        return name.trim().to_owned();
+    }
+    match url.scheme.to_ascii_lowercase().as_str() {
+        "local" => "On My Mac",
+        "imap" => "IMAP account",
+        "pop" => "POP account",
+        "ews" => "Exchange account",
+        _ => "Mail account",
+    }
+    .to_owned()
+}
+
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 /// A route from one Envelope Index row, relative to the selected V<n> root.
@@ -338,7 +395,7 @@ impl EmlxLocation {
     /// An empty authority does not identify a disk account. Never guess one
     /// by scanning the root or matching a mailbox name in another account.
     pub fn from_row(url: &str, rowid: i64) -> Option<Self> {
-        let url = mailbox_url(url)?;
+        let url = mailboxes::parse(url)?;
         if rowid <= 0 || url.path.is_empty() {
             return None;
         }
@@ -351,12 +408,7 @@ impl EmlxLocation {
 
     /// The full and partial paths for a UUID entry of the exact mailbox.
     pub fn files_in_store(&self, store: &str) -> Option<(PathBuf, PathBuf)> {
-        if store.len() != 36
-            || !store.bytes().enumerate().all(|(i, b)| match i {
-                8 | 13 | 18 | 23 => b == b'-',
-                _ => b.is_ascii_hexdigit(),
-            })
-        {
+        if !is_uuid(store) {
             return None;
         }
         let mut dir = self.mailbox_dir.join(store).join("Data");
@@ -373,22 +425,7 @@ impl EmlxLocation {
 }
 
 fn path_component(value: &str) -> Option<String> {
-    let decoded = percent_decode(value)?;
+    let decoded = mailboxes::percent_decode(value)?;
     (!matches!(decoded.as_str(), "" | "." | "..") && !decoded.contains(['/', '\0']))
         .then_some(decoded)
-}
-
-fn percent_decode(text: &str) -> Option<String> {
-    let mut input = text.bytes();
-    let mut decoded = Vec::with_capacity(text.len());
-    while let Some(byte) = input.next() {
-        decoded.push(if byte == b'%' {
-            let high = char::from(input.next()?).to_digit(16)?;
-            let low = char::from(input.next()?).to_digit(16)?;
-            (high * 16 + low) as u8
-        } else {
-            byte
-        });
-    }
-    String::from_utf8(decoded).ok()
 }

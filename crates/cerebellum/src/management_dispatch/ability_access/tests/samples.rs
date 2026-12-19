@@ -157,6 +157,7 @@ async fn parameter_and_pick_refusals_match_the_wire_samples() {
     }
     *f.choices.lock().unwrap() = (0..65)
         .map(|id| ScopeChoice {
+            detail: None,
             id: format!("source-{id}"),
             label: format!("Calendar {id}"),
             account: None,
