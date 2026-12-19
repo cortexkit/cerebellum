@@ -16,8 +16,8 @@ impl Fixture {
     fn new() -> Self {
         let mut nonce = [0; 16];
         getrandom::getrandom(&mut nonce).unwrap();
-        let root = PathBuf::from(format!(
-            "/tmp/cerebellum-doctor-stores-{:032x}",
+        let root = scratch_parent().join(format!(
+            "cerebellum-doctor-stores-{:032x}",
             u128::from_ne_bytes(nonce)
         ));
         fs::create_dir(&root).unwrap();
@@ -29,8 +29,12 @@ impl Fixture {
         cerebellum_core::format_floor::module_directory(self.doctor.data_home.as_path())
     }
 
+    /// The file under the module directory, joined one name at a time so a
+    /// Windows path uses only `\` separators, as the doctor's reads and evidence do.
     fn path(&self, relative: &str) -> PathBuf {
-        self.module().join(relative)
+        relative
+            .split('/')
+            .fold(self.module(), |path, name| path.join(name))
     }
 
     fn write(&self, relative: &str, bytes: impl AsRef<[u8]>) {
@@ -72,7 +76,8 @@ impl Fixture {
             PrepareResult, ProfileLifecycle, RegistryConfig,
         };
         let root = self.path("browser");
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(self.module()).unwrap();
+        create_profile_root(&root);
         let mut lifecycle = ProfileLifecycle::open_with_config(
             &root,
             RegistryConfig {
@@ -110,12 +115,43 @@ impl Fixture {
         let root = self.path("browser");
         let displaced = self.path("browser-old");
         fs::rename(&root, &displaced).unwrap();
-        fs::create_dir(&root).unwrap();
+        create_profile_root(&root);
         for entry in fs::read_dir(&displaced).unwrap() {
             let entry = entry.unwrap();
             fs::rename(entry.path(), root.join(entry.file_name())).unwrap();
         }
         fs::remove_dir(displaced).unwrap();
+    }
+}
+
+/// Create a browser profile root the way the module does. On Windows the module
+/// creates it with an owner-only DACL through `HeldManagedRoot`, and the Windows
+/// rebind preview refuses a root without that DACL, so a root made with
+/// `fs::create_dir` would never be reported as needing a rebind.
+fn create_profile_root(path: &Path) {
+    #[cfg(windows)]
+    drop(crate::profile::HeldManagedRoot::open_windows(path, true).unwrap());
+    #[cfg(not(windows))]
+    fs::create_dir(path).unwrap();
+}
+
+/// Unix uses `/tmp`. On Windows `/tmp` has no drive letter, so it is not an
+/// absolute path and the doctor's Windows reads refuse it. Use the system
+/// temporary folder there in the plain `C:\...` form a real data home such as
+/// `%LOCALAPPDATA%` has: canonicalizing turns a short `RUNNER~1` style name into
+/// the long name the doctor's reads compare against, and the `\\?\` prefix that
+/// canonicalizing adds is dropped again.
+fn scratch_parent() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let canonical = std::env::temp_dir().canonicalize().unwrap();
+        let forms =
+            cerebellum_windows::identity::checked_path_forms(canonical.as_os_str()).unwrap();
+        PathBuf::from(forms.spawn())
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/tmp")
     }
 }
 

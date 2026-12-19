@@ -324,10 +324,21 @@ fn data_path(path: impl AsRef<Path>) -> Evidence {
         "path",
         EvidenceValue::Path {
             category: PathCategory::Data,
-            path: path.as_ref().to_string_lossy().into_owned(),
+            path: native_separators(path.as_ref())
+                .to_string_lossy()
+                .into_owned(),
         },
     )
     .expect("synthetic or runner data path")
+}
+
+/// Rebuild `path` from its components. The relative paths in this file are
+/// written with `/`, and on Windows joining one onto a plain `C:\...` data home
+/// keeps that `/` inside the path. The Windows no-follow reader refuses a name
+/// containing `/`, so every read would fail; rebuilding writes `\` throughout.
+/// On Unix only `.` components and repeated separators can change.
+fn native_separators(path: &Path) -> std::path::PathBuf {
+    path.components().collect()
 }
 
 fn not_found(result: &io::Result<Vec<u8>>) -> bool {
@@ -384,7 +395,7 @@ fn read_data_file(data_home: &Path, relative: &Path, limit: u64) -> io::Result<V
         return Err(io::ErrorKind::InvalidInput.into());
     }
     #[cfg(windows)]
-    let path = data_home.join(relative);
+    let path = native_separators(&data_home.join(relative));
     #[cfg(windows)]
     return cerebellum_windows::profile_fs::read_bounded_no_follow(&path, limit);
     #[cfg(unix)]

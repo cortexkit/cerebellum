@@ -519,7 +519,12 @@ fn handoff_ticks_coalesce_and_expiry_cannot_be_completed_by_a_late_poll() {
             .send(another.poll_handoff("route", generation, 1000, &another_clock))
             .unwrap()
     });
-    let early_tick = tick.recv_timeout(Duration::from_millis(50));
+    // A tick that arrives while another poll is in progress answers Open at
+    // once, without queueing behind it. Wait for that answer, however late
+    // its thread runs, before releasing the active poll. A tick that queued
+    // instead does not answer within the guard, and the assertion below
+    // fails.
+    let early_tick = tick.recv_timeout(GUARD);
     assert_eq!(
         recovered(sessions.active_cell("route").unwrap().unwrap().meta()).pending_operations,
         1
