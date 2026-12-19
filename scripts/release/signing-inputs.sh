@@ -41,8 +41,8 @@ case "$bound" in yes | no) ;; *) usage ;; esac
 [ -n "$binary" ] || usage
 
 root="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." >/dev/null && pwd -P)"
-module_entitlements="$root/crates/cerebellum/resources/ck-cerebellum-app-commands.entitlements.plist"
-module_info_plist="$root/crates/cerebellum/resources/ck-cerebellum-Info.plist"
+module_entitlements="$root/crates/cerebellum/resources/app-commands.entitlements.plist"
+module_info_plist="$root/crates/cerebellum/resources/module.Info.plist"
 pim_entitlements="$root/crates/cerebellum-ability-pim/entitlements.plist"
 
 entitlements=

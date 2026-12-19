@@ -22,8 +22,8 @@ REPO="$(cd -P -- "$SCRIPT_DIR/.." >/dev/null && pwd -P)"
 CHECK="$REPO/scripts/check-placed-hardening.sh"
 STAGE="$REPO/scripts/stage.sh"
 RESOURCES="$REPO/crates/cerebellum/resources"
-MODULE_ENTITLEMENTS="$RESOURCES/ck-cerebellum-app-commands.entitlements.plist"
-MODULE_INFO_PLIST="$RESOURCES/ck-cerebellum-Info.plist"
+MODULE_ENTITLEMENTS="$RESOURCES/app-commands.entitlements.plist"
+MODULE_INFO_PLIST="$RESOURCES/module.Info.plist"
 PIM_ENTITLEMENTS="$REPO/crates/cerebellum-ability-pim/entitlements.plist"
 
 # Physical path, so the answers compare equal on hosts where /tmp is a link.
@@ -97,9 +97,9 @@ on="$(tree_with_switch true)"
 off="$(tree_with_switch false)"
 inputs_on="$on/scripts/release/signing-inputs.sh"
 inputs_off="$off/scripts/release/signing-inputs.sh"
-on_entitlements="$on/crates/cerebellum/resources/ck-cerebellum-app-commands.entitlements.plist"
-off_entitlements="$off/crates/cerebellum/resources/ck-cerebellum-app-commands.entitlements.plist"
-on_info="$on/crates/cerebellum/resources/ck-cerebellum-Info.plist"
+on_entitlements="$on/crates/cerebellum/resources/app-commands.entitlements.plist"
+off_entitlements="$off/crates/cerebellum/resources/app-commands.entitlements.plist"
+on_info="$on/crates/cerebellum/resources/module.Info.plist"
 
 expect_lines "key bound: the module is signed with the Apple Events entitlement" \
   "$off_entitlements" "$inputs_off" entitlements yes ck-cerebellum

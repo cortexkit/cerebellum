@@ -60,7 +60,7 @@ fn bind_app_commands_review() {
 }
 
 /// Whether a macOS ck-cerebellum built with the app-commands key embeds
-/// `resources/ck-cerebellum-Info.plist`. macOS shows that file's
+/// `resources/module.Info.plist`. macOS shows that file's
 /// NSAppleEventsUsageDescription in the prompt that asks the person to let
 /// the module control Mail; without a usage description a hardened program
 /// is refused (-1743) and no prompt appears.
@@ -76,7 +76,7 @@ fn bind_app_commands_review() {
 const EMBED_MODULE_INFO_PLIST: bool = false;
 
 fn bind_module_info_plist() {
-    const PLIST: &str = "resources/ck-cerebellum-Info.plist";
+    const PLIST: &str = "resources/module.Info.plist";
     println!("cargo:rerun-if-changed={PLIST}");
     let bound = std::env::var("CEREBELLUM_APP_COMMANDS_REVIEW_REVISION")
         .is_ok_and(|revision| !revision.trim().is_empty());

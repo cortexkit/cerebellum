@@ -48,7 +48,7 @@ desk_new_dir() {
 # usage text and every other key stay as the module ships them.
 desk_info_plist() {
   local repo="$1" output="$2" name="$3" identifier="${4:-}"
-  python3 - "$repo/crates/cerebellum/resources/ck-cerebellum-Info.plist" "$output" "$name" "$identifier" <<'PY'
+  python3 - "$repo/crates/cerebellum/resources/module.Info.plist" "$output" "$name" "$identifier" <<'PY'
 import plistlib, sys
 
 source, output, name, identifier = sys.argv[1:5]
@@ -93,7 +93,7 @@ desk_build_example() {
 desk_sign_and_check() {
   local repo="$1" binary="$2" identifier="$3"
   shift 3
-  local entitlements="$repo/crates/cerebellum/resources/ck-cerebellum-app-commands.entitlements.plist"
+  local entitlements="$repo/crates/cerebellum/resources/app-commands.entitlements.plist"
   codesign --force --sign "$DESK_IDENTITY" --options runtime --identifier "$identifier" \
     --entitlements "$entitlements" "$binary" || return 1
   "$repo/scripts/check-placed-hardening.sh" --entitlements "$entitlements" "$@" "$binary"
