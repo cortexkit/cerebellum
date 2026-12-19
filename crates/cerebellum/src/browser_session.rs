@@ -5698,22 +5698,24 @@ mod tests {
         clock.advance(Duration::from_millis(config().browser_idle_timeout_ms));
         let expiry_sessions = sessions.clone();
         let expiry_clock = clock.clone();
-        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
         let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
             result_tx
                 .send(expiry_sessions.expire_idle("route", &expiry_clock, &config()))
                 .unwrap();
         });
-        started_rx.recv().unwrap();
-        let early_result = result_rx.recv_timeout(Duration::from_millis(100));
+        // Expiry refuses at once while an operation is pending; it never
+        // waits for the operation. So wait for its answer, however late its
+        // thread runs, and finish the operation only afterwards. An expiry
+        // that waited for the operation instead does not answer within the
+        // guard, and the assertion below fails.
+        let result = result_rx.recv_timeout(HANG_GUARD);
         guard.finish();
-        if early_result.is_err() {
+        if result.is_err() {
             let _ = result_rx.recv_timeout(HANG_GUARD);
         }
         assert!(
-            matches!(early_result, Ok(false)),
+            matches!(result, Ok(false)),
             "idle expiry did not refuse while an accepted operation was pending"
         );
     }
@@ -7240,6 +7242,12 @@ mod tests {
         let closing = sessions.clone();
         let id = session.id.clone();
         let close = in_thread(move || closing.close("route", &id, &config()));
+        // Present is refused only if close has marked the session terminal
+        // before present's driver calls end. Not having returned yet does not
+        // prove close has got that far: on a busy machine its thread may not
+        // have run at all. So wait for the terminal mark itself before
+        // letting present's calls through.
+        sessions.wait_until_terminal_for_test("route");
         assert_still_running(&close, "close under a present in progress");
         call_gate.open();
         assert_eq!(
