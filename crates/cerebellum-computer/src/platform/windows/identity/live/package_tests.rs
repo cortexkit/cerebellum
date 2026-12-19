@@ -20,7 +20,6 @@ fn windows_refused_package_never_resolves_to_a_grant() {
         PackageRefusal::ExternalLocation,
         PackageRefusal::FilesWritable,
         PackageRefusal::StatusBad,
-        PackageRefusal::FilesUnreadable,
     ] {
         let inventory = IdentityInventory {
             refused: vec![refused(refusal)],

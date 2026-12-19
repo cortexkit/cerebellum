@@ -518,7 +518,6 @@ mod tests {
             PackageRefusal::ExternalLocation,
             PackageRefusal::FilesWritable,
             PackageRefusal::StatusBad,
-            PackageRefusal::FilesUnreadable,
         ] {
             let inventory = IdentityInventory {
                 apps: vec![fixture(1, 1, "other.exe", "Other")],
@@ -640,6 +639,20 @@ mod tests {
             app_identity(&other).unwrap().designated_requirement,
             requirement.designated_requirement
         );
+        // Nor does another family with the same display name and publisher:
+        // the display name is never what an approval is matched on.
+        let mut lookalike = packaged(12, "CN=Microsoft Corporation").identity;
+        lookalike.principal = Principal::Packaged {
+            family: "Microsoft.WindowsCalculator_abcdefghjkmnp".into(),
+            application: "App".into(),
+        };
+        assert_eq!(lookalike.display_name, identity.display_name);
+        lookalike.generation = identity.generation;
+        assert_ne!(
+            app_identity(&lookalike).unwrap().designated_requirement,
+            requirement.designated_requirement
+        );
+        assert!(!lookalike.matches_grant(&identity.grant(12)));
         // A classic signed program stays without a lasting signer.
         assert!(!app_identity(&fixture(11, 1, "one.exe", "One").identity)
             .unwrap()
