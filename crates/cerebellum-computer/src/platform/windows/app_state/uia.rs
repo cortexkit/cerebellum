@@ -261,7 +261,14 @@ impl<'a> UiWindow<'a> {
             return Err(ReadError::Unsupported);
         }
         current(self.process, self.generation)?;
-        self.confirm()
+        self.confirm()?;
+        // Read last, right before the action is sent: the person may have
+        // locked the screen since the call was admitted, and UI Automation
+        // still reaches a locked session's apps.
+        if crate::platform::windows::session_lock_state() == Some(true) {
+            return Err(ReadError::Locked);
+        }
+        Ok(())
     }
 
     pub fn press(&self, element: &UiaElementRef, key: &ElementKey) -> ReadResult<()> {

@@ -44,9 +44,15 @@ pub(super) enum ReadError {
     Bound,
     Unsupported,
     Unreadable,
+    /// The console session is locked, or its lock state could not be read,
+    /// right before an action would have been sent.
+    Locked,
 }
 
 type ReadResult<T> = Result<T, ReadError>;
+
+/// The refusal word an action that met a locked screen at dispatch carries.
+pub const SCREEN_LOCKED: &str = "screen_locked";
 
 fn instances_for_principal(
     inventory: IdentityInventory,
@@ -113,6 +119,7 @@ impl From<ReadError> for ElementActionError {
             ReadError::Gone | ReadError::Replaced => Self::Gone,
             ReadError::Permission | ReadError::NotInspectable => Self::NotPermitted,
             ReadError::Unsupported => Self::Unsupported,
+            ReadError::Locked => Self::PlatformRefused(SCREEN_LOCKED),
             _ => Self::Failed,
         }
     }

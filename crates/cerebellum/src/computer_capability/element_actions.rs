@@ -1383,6 +1383,12 @@ where
             }
             return reply;
         }
+        // The screen locked, or its state became unreadable, between the
+        // admission and the action: nothing was sent.
+        #[cfg(windows)]
+        Err(ElementActionError::PlatformRefused(
+            cerebellum_computer::platform::windows::app_state::SCREEN_LOCKED,
+        )) => ("screen_locked", super::screen_locked_reply()),
         Err(_) => (
             "no_press_action",
             json!({
@@ -1649,6 +1655,21 @@ where
             .outcome(token, reply["outcome"].as_str().expect("refusal outcome"))
             .is_err()
         {
+            return audit_unavailable_reply(true);
+        }
+        return reply;
+    }
+    #[cfg(windows)]
+    if written
+        == Err(ElementActionError::PlatformRefused(
+            cerebellum_computer::platform::windows::app_state::SCREEN_LOCKED,
+        ))
+    {
+        // The screen locked, or its state became unreadable, between the
+        // admission and the write: nothing was sent.
+        let reply =
+            windows_background::apply(background_change, journal, super::screen_locked_reply());
+        if journal.outcome(token, "screen_locked").is_err() {
             return audit_unavailable_reply(true);
         }
         return reply;
