@@ -9,6 +9,7 @@ fn card(uid: &str, name: Option<&str>, addresses: &[&str]) -> Card {
             .iter()
             .map(|address| (*address).to_owned())
             .collect(),
+        ambiguous: false,
     }
 }
 
@@ -21,6 +22,10 @@ fn participant(handle: &str, last_date: Option<i64>) -> Participant {
 
 fn ids(ids: &[&str]) -> BTreeSet<String> {
     ids.iter().map(|id| (*id).to_owned()).collect()
+}
+
+fn handles(handles: &[&str]) -> Vec<String> {
+    handles.iter().map(|handle| (*handle).to_owned()).collect()
 }
 
 /// (id, label, detail) of each offered choice, in order.
@@ -37,6 +42,27 @@ fn offered(choices: &[ScopeChoice]) -> Vec<(&str, &str, Option<&str>)> {
         .collect()
 }
 
+/// Whether a card holding `written` groups and authorizes the chat with
+/// `handle`, checked through both the pick list and the read-time rule.
+fn card_matches(written: &str, handle: &str) -> bool {
+    let cards = [card("A:ABPerson", Some("Ada"), &[written])];
+    let listed = choices(&cards, vec![participant(handle, None)]);
+    let grouped = listed.iter().any(|choice| choice.id == "p:A:ABPerson");
+    let rule = Rule::resolve(&ids(&["p:A:ABPerson"]), &cards).unwrap();
+    let covered = rule.covering(&handles(&[handle])).is_some();
+    assert_eq!(grouped, covered, "{written} vs {handle}");
+    if !grouped {
+        // A handle no card matches is offered by itself.
+        assert!(
+            listed
+                .iter()
+                .any(|choice| choice.id == format!("h:{handle}")),
+            "{handle}"
+        );
+    }
+    grouped
+}
+
 #[test]
 fn all_chats_is_the_covering_id_the_messages_token_declares() {
     assert_eq!(
@@ -46,45 +72,71 @@ fn all_chats_is_the_covering_id_the_messages_token_declares() {
 }
 
 #[test]
-fn phone_numbers_match_across_e164_local_and_written_forms() {
-    let matches = |a: &str, b: &str| Address::parse(a).matches(&Address::parse(b));
-    for (handle, written) in [
-        ("+15551234567", "(555) 123-4567"),
-        ("+15551234567", "1-555-123-4567"),
-        ("+15551234567", "+1 555 123 4567"),
-        ("+15551234567", "\u{202a}+1 (555) 123-4567\u{202c}"),
-        ("+447700900123", "07700 900123"),
-        ("+447700900123", "0044 7700 900123"),
-        ("5551234567", "+1 (555) 123-4567"),
-        ("15551234567", "555.123.4567"),
+fn a_card_number_matches_only_the_same_number_written_differently() {
+    for (written, handle) in [
+        ("+1 (555) 123-4567", "+15551234567"),
+        ("+1 555.123.4567", "+15551234567"),
+        (
+            "\u{202a}+1\u{a0}555\u{2011}123\u{2011}4567\u{202c}",
+            "+15551234567",
+        ),
+        ("(555) 123-4567", "5551234567"),
+        ("07700 900123", "07700900123"),
+        ("0044 7700 900123", "00447700900123"),
         ("33733", "33733"),
         ("Friend@Example.com", "friend@example.COM"),
         ("urn:biz:fixture", "urn:biz:fixture"),
     ] {
-        assert!(matches(handle, written), "{handle} vs {written}");
-        assert!(matches(written, handle), "{written} vs {handle}");
-        assert_eq!(
-            Address::parse(handle).bucket(),
-            Address::parse(written).bucket(),
-            "{handle} vs {written}"
-        );
+        assert!(card_matches(written, handle), "{written} vs {handle}");
     }
-    for (handle, written) in [
-        // Different numbers, or a different country's full number.
-        ("+15551234567", "(555) 123-4568"),
-        ("+15551234567", "+44 555 123 4567"),
-        // Short codes only match exactly, never as a suffix.
-        ("33733", "+1 33733"),
-        ("+14733733", "33733"),
-        // A country code is at most three digits.
-        ("+12345551234567", "5551234567"),
-        // Letters mean it is not a number Messages stores.
-        ("+18003569377", "1-800-FLOWERS"),
+}
+
+#[test]
+fn no_country_trunk_prefix_or_extension_is_inferred() {
+    for (written, handle) in [
+        // A local number never stands for an international one, in any country.
+        ("(555) 123-4567", "+15551234567"),
+        ("5551234567", "+445551234567"),
+        ("07700 900123", "+447700900123"),
+        ("0044 7700 900123", "+447700900123"),
+        ("1-555-123-4567", "+15551234567"),
+        // Different countries.
+        ("+1 555 123 4567", "+445551234567"),
+        // Short numbers only match exactly.
+        ("33733", "+133733"),
+        ("+1 33733", "33733"),
+        // Extensions, dialling codes and pauses are not separators.
+        ("+1 555 123 4567 ext 89", "+15551234567"),
+        ("+15551234567;89", "+15551234567"),
+        ("+15551234567,89", "+15551234567"),
+        ("*67 +1 555 123 4567", "+15551234567"),
+        ("#31#5551234567", "5551234567"),
+        ("+1 555/123 4567", "+15551234567"),
+        ("1-800-FLOWERS", "+18003569377"),
         ("friend@example.com", "friend@example.org"),
-        ("+15551234567", "friend@example.com"),
     ] {
-        assert!(!matches(handle, written), "{handle} vs {written}");
-        assert!(!matches(written, handle), "{written} vs {handle}");
+        assert!(!card_matches(written, handle), "{written} vs {handle}");
+    }
+}
+
+#[test]
+fn a_local_number_on_a_card_authorizes_neither_country_s_number() {
+    let cards = [card("L:ABPerson", Some("Local"), &["5551234567"])];
+    let participants = vec![
+        participant("+15551234567", None),
+        participant("+445551234567", None),
+    ];
+    assert_eq!(
+        offered(&choices(&cards, participants)),
+        [
+            ("all", "All chats", None),
+            ("h:+15551234567", "+15551234567", None),
+            ("h:+445551234567", "+445551234567", None),
+        ]
+    );
+    let rule = Rule::resolve(&ids(&["p:L:ABPerson"]), &cards).unwrap();
+    for handle in ["+15551234567", "+445551234567"] {
+        assert_eq!(rule.covering(&handles(&[handle])), None, "{handle}");
     }
 }
 
@@ -94,7 +146,7 @@ fn a_card_groups_all_its_participant_addresses_into_one_person() {
         card(
             "A:ABPerson",
             Some("Ada Lovelace"),
-            &["(555) 123-4567", "ada@example.com", "+1 555 000 0000"],
+            &["+1 (555) 123-4567", "ada@example.com", "+1 555 000 0000"],
         ),
         card("B:ABPerson", Some("Bob"), &["+44 7700 900123"]),
         // A card with no participant address is no one to pick.
@@ -115,7 +167,7 @@ fn a_card_groups_all_its_participant_addresses_into_one_person() {
             (
                 "p:A:ABPerson",
                 "Ada Lovelace",
-                Some("(555) 123-4567, ada@example.com")
+                Some("+1 (555) 123-4567, ada@example.com")
             ),
             ("p:B:ABPerson", "Bob", Some("+44 7700 900123")),
         ]
@@ -158,7 +210,7 @@ fn unmatched_participants_are_people_labelled_by_their_handle() {
 fn copies_of_one_card_in_two_accounts_are_offered_once() {
     let cards = [
         card("Z:ABPerson", Some("Ada"), &["+1 555 123 4567"]),
-        card("A:ABPerson", Some("Ada"), &["(555) 123-4567"]),
+        card("A:ABPerson", Some("Ada"), &["+1 (555) 123-4567"]),
         // Same name, different chats: a different person.
         card("M:ABPerson", Some("Ada"), &["ada@example.com"]),
     ];
@@ -176,11 +228,38 @@ fn copies_of_one_card_in_two_accounts_are_offered_once() {
             (
                 "p:A:ABPerson",
                 "Ada",
-                Some("(555) 123-4567, +1 555 123 4567")
+                Some("+1 (555) 123-4567, +1 555 123 4567")
             ),
             ("p:M:ABPerson", "Ada", Some("ada@example.com")),
         ]
     );
+}
+
+#[test]
+fn an_ambiguous_card_id_is_neither_offered_nor_resolved() {
+    let mut twice = card("D:ABPerson", Some("Dup"), &["+15551234567"]);
+    twice.ambiguous = true;
+    let cards = [twice];
+    assert_eq!(
+        offered(&choices(&cards, vec![participant("+15551234567", None)])),
+        [
+            ("all", "All chats", None),
+            ("h:+15551234567", "+15551234567", None),
+        ]
+    );
+    assert!(matches!(
+        Rule::resolve(&ids(&["p:D:ABPerson"]), &cards),
+        Err(Unresolved::Stale)
+    ));
+    // Two cards under one id are just as ambiguous.
+    let cards = [
+        card("D:ABPerson", Some("Dup"), &["+15551234567"]),
+        card("D:ABPerson", Some("Other"), &["+445551234567"]),
+    ];
+    assert!(matches!(
+        Rule::resolve(&ids(&["p:D:ABPerson"]), &cards),
+        Err(Unresolved::Stale)
+    ));
 }
 
 #[test]
@@ -211,15 +290,12 @@ fn chosen_people_cover_their_chats_and_groups_only_when_everyone_else_is_chosen(
         card(
             "A:ABPerson",
             Some("Ada"),
-            &["(555) 123-4567", "ada@example.com"],
+            &["+1 (555) 123-4567", "ada@example.com"],
         ),
         card("B:ABPerson", Some("Bob"), &["+44 7700 900123"]),
     ];
-    let chat = |participants: &[&str]| -> Vec<String> {
-        participants.iter().map(|p| (*p).to_owned()).collect()
-    };
     let rule = Rule::resolve(&ids(&["p:A:ABPerson", "h:+15550001111"]), &cards).unwrap();
-    let covering = |participants: &[&str]| rule.covering(&chat(participants));
+    let covering = |participants: &[&str]| rule.covering(&handles(participants));
     // One-to-one chats with a chosen person, by any of the card's addresses,
     // including a chat that did not exist when the person was picked.
     assert_eq!(covering(&["+15551234567"]).as_deref(), Some("p:A:ABPerson"));
@@ -236,31 +312,36 @@ fn chosen_people_cover_their_chats_and_groups_only_when_everyone_else_is_chosen(
         covering(&["+15551234567", "+15550001111"]).as_deref(),
         Some("h:+15550001111")
     );
-    // A group with anyone else, someone else's chat, and a chat with no
-    // other participant are not covered.
+    // A mixed group with anyone else, including a number that only looks like
+    // a chosen one in another country, is not covered; nor is someone else's
+    // chat or a chat with no other participant.
     assert_eq!(covering(&["+15551234567", "+447700900123"]), None);
+    assert_eq!(covering(&["+15551234567", "+445551234567"]), None);
     assert_eq!(covering(&["+447700900123"]), None);
     assert_eq!(covering(&[]), None);
 
     let all = Rule::resolve(&ids(&["all"]), &[]).unwrap();
-    assert_eq!(all.covering(&chat(&[])).as_deref(), Some("all"));
+    assert_eq!(all.covering(&handles(&[])).as_deref(), Some("all"));
     assert_eq!(
-        all.covering(&chat(&["+447700900123"])).as_deref(),
+        all.covering(&handles(&["+447700900123"])).as_deref(),
         Some("all")
     );
 }
 
 #[test]
-fn a_picked_card_that_is_gone_or_an_unknown_pick_is_stale() {
+fn bound_picks_that_do_not_resolve_are_refused() {
     let cards = [card("A:ABPerson", Some("Ada"), &["+15551234567"])];
-    assert!(matches!(
-        Rule::resolve(&ids(&["p:Gone:ABPerson"]), &cards),
-        Err(Stale)
-    ));
-    assert!(matches!(
-        Rule::resolve(&ids(&["chat-guid"]), &cards),
-        Err(Stale)
-    ));
+    for (picks, refusal) in [
+        (&["p:Gone:ABPerson"][..], Unresolved::Stale),
+        (&["chat-guid"][..], Unresolved::Stale),
+        (&["all", "p:A:ABPerson"][..], Unresolved::Mixed),
+        (&["all", "h:+15551234567"][..], Unresolved::Mixed),
+    ] {
+        assert!(
+            matches!(Rule::resolve(&ids(picks), &cards), Err(ref e) if *e == refusal),
+            "{picks:?}"
+        );
+    }
     assert!(!needs_cards(&ids(&["all", "p:A:ABPerson"])));
     assert!(!needs_cards(&ids(&["h:+15551234567"])));
     assert!(needs_cards(&ids(&["p:A:ABPerson"])));

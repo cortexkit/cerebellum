@@ -9,18 +9,19 @@
 //! a new chat with a picked person is included and a group chat is included
 //! only when everyone else in it was picked.
 //!
-//! Matching addresses. An address with `@` is an email address, compared
-//! without case. Anything else is a phone number when it has at least three
-//! ASCII digits and no letters: every character other than a digit or one
-//! leading `+` is a separator, and a leading `00` stands for `+`. Messages
-//! stores most phone handles in E.164 (`+15551234567`), while a card may hold
-//! a local form (`(555) 123-4567`, `07700 900123`). Two numbers match when:
-//! - both are international and their digits are equal; or
-//! - after dropping one leading trunk `0` from a local number, the digits are
-//!   equal, or one is the other with a country code of one to three digits in
-//!   front and the shorter has at least seven digits.
+//! Matching addresses is exact, because a match decides whose messages may be
+//! read:
+//! - An address with `@` is an email address, compared without ASCII case.
+//! - A phone number is `+` (only as its first character) and ASCII digits,
+//!   once the presentation separators are removed: spaces, hyphens, periods,
+//!   parentheses and bidirectional text marks. Every digit is kept, trunk
+//!   zeros and a leading `00` included, and no country is inferred, so
+//!   `(555) 123-4567` matches only a handle `5551234567`, never
+//!   `+15551234567`. A card should hold the number as Messages stores it.
+//! - Anything else, such as a number with an extension or `*`, `#`, `,` or
+//!   `;`, or a business chat id, matches only exactly the same text.
 //!
-//! Any other participant (for example a business chat id) matches only itself.
+//! A participant no card matches exactly is offered by its handle.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -36,8 +37,6 @@ const PERSON: &str = "p:";
 const HANDLE: &str = "h:";
 /// The pick list holds at most 1,000 options, "All chats" included.
 pub(crate) const MAX_PEOPLE: usize = 999;
-/// A phone number's last digits, enough to group candidates for matching.
-const BUCKET_DIGITS: usize = 7;
 
 /// One Contacts card, with the phone numbers and email addresses written on it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,6 +44,9 @@ pub(crate) struct Card {
     pub(crate) uid: String,
     pub(crate) name: Option<String>,
     pub(crate) addresses: Vec<String>,
+    /// More than one Contacts record has this card's id. Which one a pick
+    /// means is unknown, so the card is neither offered nor resolved.
+    pub(crate) ambiguous: bool,
 }
 
 /// The card's display name: given and family name, else its organization.
@@ -69,65 +71,45 @@ pub(crate) fn card_name(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Phone {
-    digits: String,
-    international: bool,
+/// Characters that only lay out a phone number.
+fn is_separator(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\u{a0}'
+            | '\u{2007}'
+            | '\u{202f}'
+            | '-'
+            | '\u{2010}'
+            | '\u{2011}'
+            | '.'
+            | '('
+            | ')'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
-impl Phone {
-    fn parse(text: &str) -> Option<Self> {
-        let mut digits = String::new();
-        let mut plus = false;
-        for c in text.chars() {
-            if c.is_ascii_digit() {
-                digits.push(c);
-            } else if c == '+' && digits.is_empty() && !plus {
-                plus = true;
-            } else if c == '+' || c.is_alphanumeric() {
-                return None;
-            }
-        }
-        let (digits, international) = match digits.strip_prefix("00") {
-            Some(rest) if !plus => (rest.to_owned(), true),
-            _ => (digits, plus),
-        };
-        (digits.len() >= 3).then_some(Self {
-            digits,
-            international,
-        })
-    }
-
-    /// The digits without a local trunk prefix (one leading `0`).
-    fn national(&self) -> &str {
-        if self.international {
-            &self.digits
-        } else {
-            self.digits.strip_prefix('0').unwrap_or(&self.digits)
+/// A phone number's `+` and digits, or `None` when `text` holds anything
+/// but those and separators.
+fn phone_number(text: &str) -> Option<String> {
+    let mut number = String::new();
+    for c in text.chars() {
+        if c.is_ascii_digit() || (c == '+' && number.is_empty()) {
+            number.push(c);
+        } else if !is_separator(c) {
+            return None;
         }
     }
-
-    fn matches(&self, other: &Self) -> bool {
-        if self.international && other.international {
-            return self.digits == other.digits;
-        }
-        let (a, b) = (self.national(), other.national());
-        a == b || with_country_code(a, b) || with_country_code(b, a)
-    }
+    number.bytes().any(|b| b.is_ascii_digit()).then_some(number)
 }
 
-/// `long` is `short` with a country code of one to three digits in front.
-fn with_country_code(long: &str, short: &str) -> bool {
-    short.len() >= BUCKET_DIGITS
-        && long.len() > short.len()
-        && long.len() - short.len() <= 3
-        && long.ends_with(short)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The exact matching key of a participant handle or a card's address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Address {
     Email(String),
-    Phone(Phone),
+    Phone(String),
     Other(String),
 }
 
@@ -135,64 +117,12 @@ impl Address {
     fn parse(text: &str) -> Self {
         let text = text.trim();
         if text.contains('@') {
-            Self::Email(text.to_lowercase())
-        } else if let Some(phone) = Phone::parse(text) {
-            Self::Phone(phone)
+            Self::Email(text.to_ascii_lowercase())
+        } else if let Some(number) = phone_number(text) {
+            Self::Phone(number)
         } else {
             Self::Other(text.to_owned())
         }
-    }
-
-    /// Two matching addresses always share this key.
-    fn bucket(&self) -> String {
-        match self {
-            Self::Email(address) => format!("e:{address}"),
-            Self::Phone(phone) => {
-                let national = phone.national();
-                let tail = national.len().saturating_sub(BUCKET_DIGITS);
-                format!("t:{}", &national[tail..])
-            }
-            Self::Other(text) => format!("o:{text}"),
-        }
-    }
-
-    fn matches(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Phone(a), Self::Phone(b)) => a.matches(b),
-            (Self::Email(a), Self::Email(b)) | (Self::Other(a), Self::Other(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-/// Addresses grouped by `bucket`, so a participant is compared only with the
-/// addresses that could match it.
-struct Book<'a, T> {
-    buckets: HashMap<String, Vec<(Address, &'a str, T)>>,
-}
-
-impl<'a, T: Copy> Book<'a, T> {
-    fn new(entries: impl IntoIterator<Item = (&'a str, T)>) -> Self {
-        let mut buckets: HashMap<_, Vec<_>> = HashMap::new();
-        for (written, owner) in entries {
-            let address = Address::parse(written);
-            buckets
-                .entry(address.bucket())
-                .or_default()
-                .push((address, written, owner));
-        }
-        Self { buckets }
-    }
-
-    /// Each entry matching `participant`, as written, with its owner.
-    fn matching(&self, participant: &str) -> impl Iterator<Item = (&'a str, T)> + '_ {
-        let address = Address::parse(participant);
-        self.buckets
-            .get(&address.bucket())
-            .into_iter()
-            .flatten()
-            .filter(move |(candidate, _, _)| candidate.matches(&address))
-            .map(|(_, written, owner)| (*written, *owner))
     }
 }
 
@@ -216,23 +146,25 @@ type CardMatches<'a> = (BTreeSet<&'a str>, BTreeSet<String>, Option<i64>);
 /// The pick list: "All chats", then one option per person. When there are
 /// more than `MAX_PEOPLE` people, the most recently active are kept.
 pub(crate) fn choices(cards: &[Card], participants: Vec<Participant>) -> Vec<ScopeChoice> {
-    let book = Book::new(cards.iter().enumerate().flat_map(|(index, card)| {
-        card.addresses
-            .iter()
-            .map(move |address| (address.as_str(), index))
-    }));
+    let mut book: HashMap<Address, Vec<(&str, usize)>> = HashMap::new();
+    for (index, card) in cards.iter().enumerate().filter(|(_, card)| !card.ambiguous) {
+        for written in &card.addresses {
+            book.entry(Address::parse(written))
+                .or_default()
+                .push((written, index));
+        }
+    }
     let mut matched: BTreeMap<usize, CardMatches<'_>> = BTreeMap::new();
     let mut people = Vec::new();
     for Participant { handle, last_date } in participants {
-        let mut found = false;
-        for (written, card) in book.matching(&handle) {
-            found = true;
+        let owners = book.get(&Address::parse(&handle));
+        for &(written, card) in owners.into_iter().flatten() {
             let entry = matched.entry(card).or_default();
             entry.0.insert(written);
             entry.1.insert(handle.clone());
             entry.2 = entry.2.max(last_date);
         }
-        if !found {
+        if owners.is_none() {
             people.push(Person {
                 id: format!("{HANDLE}{handle}"),
                 label: handle,
@@ -269,8 +201,8 @@ pub(crate) fn choices(cards: &[Card], participants: Vec<Participant>) -> Vec<Sco
     people.retain(|person| person.id.len() <= MAX_ID_BYTES);
     if people.len() > MAX_PEOPLE {
         people.sort_by(|a, b| {
-            (b.last_date.is_some(), b.last_date)
-                .cmp(&(a.last_date.is_some(), a.last_date))
+            b.last_date
+                .cmp(&a.last_date)
                 .then_with(|| a.id.as_bytes().cmp(b.id.as_bytes()))
         });
         people.truncate(MAX_PEOPLE);
@@ -310,56 +242,87 @@ pub(crate) fn needs_cards(ids: &BTreeSet<String>) -> bool {
 /// The bound picks, resolved against the current cards.
 pub(crate) enum Rule {
     All,
-    /// Each picked id with the addresses it stands for.
-    People(Vec<(String, Address)>),
+    /// Each picked id for each address it stands for.
+    People(HashMap<Address, BTreeSet<String>>),
 }
 
-/// A picked card or pick form that no longer resolves.
+/// Why bound picks can't be resolved.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Stale;
+pub(crate) enum Unresolved {
+    /// A picked card is gone or no longer has one record, or a pick has a
+    /// form this reader doesn't make; picking again fixes it.
+    Stale,
+    /// "All chats" was bound together with other picks, which a grant never
+    /// saves.
+    Mixed,
+}
 
 impl Rule {
-    pub(crate) fn resolve(ids: &BTreeSet<String>, cards: &[Card]) -> Result<Self, Stale> {
+    pub(crate) fn resolve(ids: &BTreeSet<String>, cards: &[Card]) -> Result<Self, Unresolved> {
         if ids.contains(ALL_CHATS) {
-            return Ok(Self::All);
-        }
-        let by_uid: HashMap<_, _> = cards.iter().map(|card| (card.uid.as_str(), card)).collect();
-        let mut addresses = Vec::new();
-        for id in ids {
-            if let Some(uid) = id.strip_prefix(PERSON) {
-                let card = by_uid.get(uid).ok_or(Stale)?;
-                addresses.extend(
-                    card.addresses
-                        .iter()
-                        .map(|address| (id.clone(), Address::parse(address))),
-                );
-            } else if let Some(handle) = id.strip_prefix(HANDLE) {
-                addresses.push((id.clone(), Address::parse(handle)));
+            return if ids.len() == 1 {
+                Ok(Self::All)
             } else {
-                return Err(Stale);
+                Err(Unresolved::Mixed)
+            };
+        }
+        let mut by_uid: HashMap<&str, Option<&Card>> = HashMap::new();
+        for card in cards {
+            // Two cards under one id are as ambiguous as one marked so.
+            by_uid
+                .entry(card.uid.as_str())
+                .and_modify(|seen| *seen = None)
+                .or_insert((!card.ambiguous).then_some(card));
+        }
+        let mut addresses: HashMap<Address, BTreeSet<String>> = HashMap::new();
+        for id in ids {
+            let picked: Vec<&str> = if let Some(uid) = id.strip_prefix(PERSON) {
+                let card = by_uid
+                    .get(uid)
+                    .copied()
+                    .flatten()
+                    .ok_or(Unresolved::Stale)?;
+                card.addresses.iter().map(String::as_str).collect()
+            } else if let Some(handle) = id.strip_prefix(HANDLE) {
+                vec![handle]
+            } else {
+                return Err(Unresolved::Stale);
+            };
+            for address in picked {
+                addresses
+                    .entry(Address::parse(address))
+                    .or_default()
+                    .insert(id.clone());
             }
         }
         Ok(Self::People(addresses))
     }
 
+    /// The smallest bound id covering a handle, if any. Every handle is
+    /// covered by "All chats".
+    pub(crate) fn covering_handle(&self, handle: &str) -> Option<&str> {
+        match self {
+            Self::All => Some(ALL_CHATS),
+            Self::People(addresses) => addresses
+                .get(&Address::parse(handle))
+                .and_then(|ids| ids.first())
+                .map(String::as_str),
+        }
+    }
+
     /// The bound id covering a chat with these other participants, if the
     /// rule covers it: for picked people, every participant must be covered.
     pub(crate) fn covering(&self, participants: &[String]) -> Option<String> {
-        let Self::People(addresses) = self else {
+        if matches!(self, Self::All) {
             return Some(ALL_CHATS.to_owned());
-        };
+        }
         if participants.is_empty() {
             return None;
         }
         let mut covering: Option<&str> = None;
         for participant in participants {
-            let participant = Address::parse(participant);
-            let first = addresses
-                .iter()
-                .filter(|(_, address)| address.matches(&participant))
-                .map(|(id, _)| id.as_str())
-                .min()?;
-            covering = Some(covering.map_or(first, |id| id.min(first)));
+            let id = self.covering_handle(participant)?;
+            covering = Some(covering.map_or(id, |smallest| smallest.min(id)));
         }
         covering.map(str::to_owned)
     }

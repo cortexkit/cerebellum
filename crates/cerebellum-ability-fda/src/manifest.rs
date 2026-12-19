@@ -76,7 +76,7 @@ pub(crate) const CONTACTS_DATABASE: &str = "AddressBook-v22.abcddb";
 /// not a person (a group) never own an address, so the join leaves them out.
 /// ?1 is one more than the most rows the reader accepts.
 pub(crate) const CONTACT_ADDRESSES: &str =
-    "SELECT r.ZUNIQUEID, r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, v.address
+    "SELECT r.ZUNIQUEID, r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, v.address, r.Z_PK
     FROM (SELECT ZOWNER AS owner, ZFULLNUMBER AS address FROM main.ZABCDPHONENUMBER
         UNION ALL SELECT ZOWNER, ZADDRESS FROM main.ZABCDEMAILADDRESS) v
     JOIN main.ZABCDRECORD r ON r.Z_PK = v.owner
@@ -259,8 +259,11 @@ pub(crate) const MAILBOX_BY_URL: &str =
 /// - ?3 is 1 when a cursor resumes the list, with its last key in ?4 (time,
 ///   NULL when absent) and ?5 (id); only rows strictly after that key follow.
 /// - ?6 is one more than the page limit, so the page knows a next one exists.
-pub const MESSAGES_PAGE_IN_CHAT: &str =
-    "SELECT guid, date, is_from_me, handle, text, body, chat FROM (
+///
+/// `VISIBLE` is replaced by the condition, if any, that limits the chat's
+/// messages to the ones the picks let the reader return (see
+/// `messages_page_in_chat`). Rows it hides are never read or counted.
+const MESSAGES_PAGE_IN_CHAT: &str = "SELECT guid, date, is_from_me, handle, text, body, chat FROM (
     SELECT m.guid AS guid, m.date AS date, m.is_from_me AS is_from_me, h.id AS handle,
         m.text AS text, m.attributedBody AS body, c.guid AS chat,
         CASE WHEN m.date IS NULL OR m.date = 0 THEN NULL
@@ -269,7 +272,7 @@ pub const MESSAGES_PAGE_IN_CHAT: &str =
     JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
     JOIN main.message m ON m.ROWID = cm.message_id
     LEFT JOIN main.handle h ON h.ROWID = m.handle_id
-    WHERE c.guid = ?1 COLLATE BINARY)
+    WHERE c.guid = ?1 COLLATE BINARY VISIBLE)
   WHERE (?2 IS NULL OR (sort_ms IS NOT NULL AND sort_ms >= ?2))
     AND (?3 = 0
       OR (?4 IS NOT NULL AND (sort_ms < ?4 OR sort_ms IS NULL
@@ -277,6 +280,51 @@ pub const MESSAGES_PAGE_IN_CHAT: &str =
       OR (?4 IS NULL AND sort_ms IS NULL AND guid > ?5 COLLATE BINARY))
   ORDER BY sort_ms IS NULL, sort_ms DESC, guid COLLATE BINARY
   LIMIT ?6";
+
+/// The placeholder in a chat query for the visible-messages condition.
+const VISIBLE: &str = "VISIBLE";
+
+/// The visible-messages condition for message rows `m` when a chat's readers
+/// may see only some senders: the person's own messages and messages whose
+/// sender handle row is one of `senders`. A message with no sender row is
+/// hidden. `None` shows every message.
+pub(crate) fn visible_condition(senders: Option<&[i64]>) -> String {
+    match senders {
+        None => String::new(),
+        Some(senders) => {
+            let list: Vec<_> = senders.iter().map(i64::to_string).collect();
+            format!(
+                "AND (m.is_from_me = 1 OR m.handle_id IN ({}))",
+                list.join(", ")
+            )
+        }
+    }
+}
+
+/// `MESSAGES_PAGE_IN_CHAT` with a condition from `visible_condition`.
+pub(crate) fn messages_page_in_chat(visible: &str) -> String {
+    MESSAGES_PAGE_IN_CHAT.replace(VISIBLE, visible)
+}
+
+/// The latest dated message of one chat (?1, its guid) among those a
+/// condition from `visible_condition` shows.
+pub(crate) fn chat_last_visible_date(visible: &str) -> String {
+    "SELECT max(m.date) FROM main.chat c
+    JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
+    JOIN main.message m ON m.ROWID = cm.message_id
+    WHERE c.guid = ?1 COLLATE BINARY AND m.date <> 0 VISIBLE"
+        .replace(VISIBLE, visible)
+}
+
+/// Each sender handle row of a chat's (?1, its guid) messages other than the
+/// person's own, with the handle's id; this includes people who have since
+/// left the chat. ?2 is one more than the most rows the reader accepts.
+pub(crate) const CHAT_SENDERS: &str = "SELECT DISTINCT m.handle_id, h.id FROM main.chat c
+    JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
+    JOIN main.message m ON m.ROWID = cm.message_id
+    LEFT JOIN main.handle h ON h.ROWID = m.handle_id
+    WHERE c.guid = ?1 COLLATE BINARY AND m.is_from_me IS NOT 1
+    LIMIT ?2";
 
 // Rows the index flags as deleted are awaiting expunge, not mail the person
 // keeps. The column comes from the reverse-engineered schema; a NULL is read as

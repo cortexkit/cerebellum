@@ -4,8 +4,11 @@ Reads the person's message conversations on this Mac. It can't send or change
 anything. When the person turned Messages on for you, they chose either all
 chats or only chats with people they picked. With picked people you see their
 one-to-one chats, and a group chat only when everyone else in it is someone
-they picked; other conversations never appear. The choice is applied on every
-call, so a new chat with a picked person shows up without asking again.
+they picked; other conversations never appear. In those chats you see the
+person's own messages and messages from people they picked; messages from
+someone who has left a group, or from an unknown sender, are left out. The
+choice is applied on every call, so a new chat with a picked person shows up
+without asking again.
 
 Call it from a codemode program. `tools.messages.<operation>` sends
 `ability_use` with ability `@cortexkit/ability-messages` and the action in
