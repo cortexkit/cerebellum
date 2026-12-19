@@ -508,7 +508,7 @@ jobs:
               image="$wrapper/$binary$suffix"
               if [[ "$RUNNER_OS" == macOS ]]; then
                 if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-                  # Exactly the entitlements and Info.plist the signing step used for this binary.
+                  # Exactly the entitlements the signing step used for this binary, and an Info.plist only where it may have one.
                   if [[ -z "${app_commands:-}" ]]; then
                     app_commands=$(cd .. && source scripts/release/clean-env.sh && release_build --app-commands-bound)
                   fi

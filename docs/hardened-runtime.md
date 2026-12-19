@@ -13,7 +13,11 @@ hardened copy.
   `scripts/check-placed-hardening.sh <placed path>` on the placed file and
   refuses the placement if it exits non-zero. The script only reads the
   signature. It checks every architecture slice for the `runtime` flag and
-  for the absence of `get-task-allow`, and names each problem it finds.
+  for the absence of `get-task-allow`, and names each problem it finds. It
+  also refuses an embedded Info.plist on the module: macOS showed the
+  Automation prompt to the hardened module without a usage text, and a
+  bundle identifier could re-file the person's path-keyed Accessibility,
+  Screen Recording and Input Monitoring grants under that identifier.
 - `scripts/check-placed-hardening.test.sh` proves both outcomes on ad hoc
   signed scratch binaries, and `scripts/rust-test-gate.sh` runs it on macOS.
 

@@ -1,9 +1,10 @@
 //! Attended Apple Mail rehearsal. Workers build this example but never run it.
 //!
 //! Build and sign it with `scripts/desk-build-mail.sh`, which gives it the
-//! release module's Apple Events entitlement and Info.plist under its own
-//! identifier, and prints how to launch it as responsible for itself, so the
-//! Automation prompt names this program rather than the terminal.
+//! release module's Apple Events entitlement under its own identifier, with no
+//! Info.plist, like the module, and prints how to launch it as responsible
+//! for itself, so the Automation prompt names this program rather than the
+//! terminal.
 //!
 //! Requires CK_DESK_PROBE_APPROVED=1 and a private XDG_DATA_HOME under
 //! /tmp/cereb-desk. Use `--from ADDRESS` to select an enabled Mail sender.

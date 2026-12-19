@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Proofs that ck-cerebellum is signed with exactly the entitlements and
-# Info.plist its build calls for, and that check-placed-hardening.sh refuses
-# anything else:
+# Proofs that ck-cerebellum is signed with exactly the entitlements its build
+# calls for and embeds no Info.plist, and that check-placed-hardening.sh
+# refuses anything else:
 #   - with the app-commands key bound, the Apple Events entitlement is
-#     required, and so is the bound Info.plist while build.rs embeds it;
-#   - with the key unbound, no entitlement and no Info.plist are allowed.
+#     required;
+#   - with the key unbound, no entitlement is allowed;
+#   - either way the module may not embed an Info.plist. Only the PIM and FDA
+#     helpers may, through --allow-info-plist, which allows nothing else.
 #
 # The answers of scripts/release/signing-inputs.sh are checked on any host.
 # The signature proofs need macOS codesign and a C compiler; they sign small
@@ -21,9 +23,8 @@ SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd -P)
 REPO="$(cd -P -- "$SCRIPT_DIR/.." >/dev/null && pwd -P)"
 CHECK="$REPO/scripts/check-placed-hardening.sh"
 STAGE="$REPO/scripts/stage.sh"
-RESOURCES="$REPO/crates/cerebellum/resources"
-MODULE_ENTITLEMENTS="$RESOURCES/app-commands.entitlements.plist"
-MODULE_INFO_PLIST="$RESOURCES/module.Info.plist"
+INPUTS="$REPO/scripts/release/signing-inputs.sh"
+MODULE_ENTITLEMENTS="$REPO/crates/cerebellum/resources/app-commands.entitlements.plist"
 PIM_ENTITLEMENTS="$REPO/crates/cerebellum-ability-pim/entitlements.plist"
 
 # Physical path, so the answers compare equal on hosts where /tmp is a link.
@@ -77,85 +78,38 @@ expect_lines() {
   fi
 }
 
-# A copy of the files signing-inputs.sh reads, with build.rs's Info.plist
-# switch set to <true|false>, so both positions are proven whichever one the
-# tree is in.
-tree_with_switch() {
-  local tree="$TMP_DIR/tree-$1"
-  mkdir -p "$tree/scripts/release" "$tree/crates/cerebellum/resources" "$tree/crates/cerebellum-ability-pim"
-  cp "$REPO/scripts/release/signing-inputs.sh" "$tree/scripts/release/"
-  cp "$MODULE_ENTITLEMENTS" "$MODULE_INFO_PLIST" "$tree/crates/cerebellum/resources/"
-  cp "$PIM_ENTITLEMENTS" "$tree/crates/cerebellum-ability-pim/"
-  sed -E "s/^const EMBED_MODULE_INFO_PLIST: bool = (true|false);$/const EMBED_MODULE_INFO_PLIST: bool = $1;/" \
-    "$REPO/crates/cerebellum/build.rs" > "$tree/crates/cerebellum/build.rs"
-  printf '%s\n' "$tree"
-}
-
 # --- What the signer and the check are told, on any host. ---
 
-on="$(tree_with_switch true)"
-off="$(tree_with_switch false)"
-inputs_on="$on/scripts/release/signing-inputs.sh"
-inputs_off="$off/scripts/release/signing-inputs.sh"
-on_entitlements="$on/crates/cerebellum/resources/app-commands.entitlements.plist"
-off_entitlements="$off/crates/cerebellum/resources/app-commands.entitlements.plist"
-on_info="$on/crates/cerebellum/resources/module.Info.plist"
-
 expect_lines "key bound: the module is signed with the Apple Events entitlement" \
-  "$off_entitlements" "$inputs_off" entitlements yes ck-cerebellum
+  "$MODULE_ENTITLEMENTS" "$INPUTS" entitlements yes ck-cerebellum
 expect_lines "key unbound: the module is signed with no entitlements" \
-  "" "$inputs_off" entitlements no ck-cerebellum
-expect_lines "key bound, Info.plist switched on: entitlement and bound Info.plist required" \
+  "" "$INPUTS" entitlements no ck-cerebellum
+expect_lines "key bound: the entitlement is required, and no Info.plist is allowed" \
   "--entitlements
-$on_entitlements
---info-plist
-$on_info" "$inputs_on" check-args yes ck-cerebellum
-expect_lines "key bound, Info.plist switched off: entitlement required, no Info.plist allowed" \
-  "--entitlements
-$off_entitlements
---no-info-plist" "$inputs_off" check-args yes ck-cerebellum
-for tree in "$on" "$off"; do
-  expect_lines "key unbound (switch ${tree##*-}): no entitlements and no Info.plist allowed" \
-    "--no-info-plist" "$tree/scripts/release/signing-inputs.sh" check-args no ck-cerebellum
-done
+$MODULE_ENTITLEMENTS" "$INPUTS" check-args yes ck-cerebellum
+expect_lines "key unbound: no entitlements and no Info.plist are allowed" \
+  "" "$INPUTS" check-args no ck-cerebellum
 for bound in yes no; do
-  expect_lines "PIM keeps its own entitlements (key bound: $bound)" \
+  expect_lines "PIM keeps its own entitlements and Info.plist (key bound: $bound)" \
     "--entitlements
-$off/crates/cerebellum-ability-pim/entitlements.plist" "$inputs_off" check-args "$bound" ck-cerebellum-pim
-  for binary in ck-cerebellum-native-host ck-cerebellum-fda; do
-    expect_lines "$binary carries nothing (key bound: $bound)" \
-      "" "$inputs_off" check-args "$bound" "$binary"
-  done
+$PIM_ENTITLEMENTS
+--allow-info-plist" "$INPUTS" check-args "$bound" ck-cerebellum-pim
+  expect_lines "FDA keeps its own Info.plist and no entitlements (key bound: $bound)" \
+    "--allow-info-plist" "$INPUTS" check-args "$bound" ck-cerebellum-fda
+  expect_lines "the native host carries nothing (key bound: $bound)" \
+    "" "$INPUTS" check-args "$bound" ck-cerebellum-native-host
 done
-expect "an unknown query is a usage error" 2 "usage:" "$inputs_off" sign yes ck-cerebellum
+expect "an unknown query is a usage error" 2 "usage:" "$INPUTS" sign yes ck-cerebellum
 expect "a bound state other than yes or no is a usage error" 2 "usage:" \
-  "$inputs_off" entitlements maybe ck-cerebellum
-sed -i.bak '/^const EMBED_MODULE_INFO_PLIST/d' "$off/crates/cerebellum/build.rs"
-expect "a missing Info.plist switch is refused, not guessed" 2 \
-  "must state exactly one" "$inputs_off" check-args yes ck-cerebellum
-mv "$off/crates/cerebellum/build.rs.bak" "$off/crates/cerebellum/build.rs"
-cp "$off/crates/cerebellum/build.rs" "$TMP_DIR/build.rs.off"
-printf 'const EMBED_MODULE_INFO_PLIST: bool = true;\n' >> "$off/crates/cerebellum/build.rs"
-expect "two Info.plist switches are refused, not guessed" 2 \
-  "must state exactly one" "$inputs_off" check-args yes ck-cerebellum
-mv "$TMP_DIR/build.rs.off" "$off/crates/cerebellum/build.rs"
-expect "this tree's build.rs states its Info.plist switch once" 0 "--entitlements" \
-  "$REPO/scripts/release/signing-inputs.sh" check-args yes ck-cerebellum
+  "$INPUTS" entitlements maybe ck-cerebellum
 
-# The reviewed files themselves: exactly one entitlement, and an Info.plist
-# whose identifier is the module's signing identifier, so a bound plist
-# cannot give the module a second name.
+# The reviewed entitlements file grants exactly one entitlement.
 expect "the module's entitlements plist grants Apple Events and nothing else" 0 "" \
   python3 -c 'import plistlib, sys
 e = plistlib.load(open(sys.argv[1], "rb"))
 ok = e == {"com.apple.security.automation.apple-events": True}
 sys.exit(0 if ok and type(e["com.apple.security.automation.apple-events"]) is bool else 1)' \
   "$MODULE_ENTITLEMENTS"
-expect "the module's Info.plist names the signing identifier and has a usage text" 0 "" \
-  python3 -c 'import plistlib, sys
-i = plistlib.load(open(sys.argv[1], "rb"))
-sys.exit(0 if i.get("CFBundleIdentifier") == "ck-cerebellum"
-         and i.get("NSAppleEventsUsageDescription") else 1)' "$MODULE_INFO_PLIST"
 expect "stage.sh signs the module with the identifier ck-cerebellum" 0 "" \
   grep -q '^DEPLOYED_NAME="ck-cerebellum"$' "$STAGE"
 
@@ -178,87 +132,97 @@ else
     printf 'int main(void) { return 0; }\n' |
       cc -x c -o "$path" - ${link[@]+"${link[@]}"}
   }
-  # A copy of <fixture> at <path>, ad hoc signed hardened with the remaining
-  # codesign options.
+  # A copy of <fixture> at <path>, ad hoc signed hardened under <identifier>
+  # with the remaining codesign options.
   signed() {
-    local source="$1" path="$2"
-    shift 2
+    local source="$1" path="$2" identifier="$3"
+    shift 3
     cp "$source" "$path"
-    codesign --force --sign - --identifier ck-cerebellum --options runtime "$@" "$path" 2>/dev/null
+    codesign --force --sign - --identifier "$identifier" --options runtime "$@" "$path" 2>/dev/null
   }
-  # check-placed-hardening.sh with the options signing-inputs.sh gives. An
-  # unanswered question is a failure here, never a check run without options.
+  # check-placed-hardening.sh with the options signing-inputs.sh gives for
+  # <binary name>. An unanswered question is a failure here, never a check run
+  # without options.
   check_as() {
-    local inputs="$1" bound="$2" binary="$3" args=() arg answer
-    answer="$("$inputs" check-args "$bound" ck-cerebellum)" || return 3
+    local bound="$1" name="$2" binary="$3" args=() arg answer
+    answer="$("$INPUTS" check-args "$bound" "$name")" || return 3
     while IFS= read -r arg; do
       [ -z "$arg" ] || args+=("$arg")
     done <<< "$answer"
     "$CHECK" ${args[@]+"${args[@]}"} "$binary"
   }
 
-  other_info="$TMP_DIR/other-Info.plist"
-  python3 - "$MODULE_INFO_PLIST" "$other_info" <<'PY'
+  # The kind of Info.plist someone might add to the module: a usage text and
+  # the module's identifier.
+  module_info="$TMP_DIR/module-Info.plist"
+  python3 - "$module_info" <<'PY'
 import plistlib, sys
-info = plistlib.load(open(sys.argv[1], "rb"))
-info["NSAppleEventsUsageDescription"] = "Different words."
-plistlib.dump(info, open(sys.argv[2], "wb"))
+plistlib.dump({
+    "CFBundleIdentifier": "ck-cerebellum",
+    "NSAppleEventsUsageDescription": "Lets the module control Mail.",
+}, open(sys.argv[1], "wb"))
 PY
   fixture "$TMP_DIR/plain"
-  fixture "$TMP_DIR/with-info" "$MODULE_INFO_PLIST"
-  fixture "$TMP_DIR/other-info" "$other_info"
+  fixture "$TMP_DIR/with-info" "$module_info"
+  fixture "$TMP_DIR/pim-source" "$REPO/crates/cerebellum-ability-pim/Info.plist"
+  fixture "$TMP_DIR/fda-source" "$REPO/crates/cerebellum-ability-fda/Info.plist"
 
-  signed "$TMP_DIR/plain" "$TMP_DIR/bound-plain" --entitlements "$MODULE_ENTITLEMENTS"
-  signed "$TMP_DIR/plain" "$TMP_DIR/unbound-plain"
-  signed "$TMP_DIR/with-info" "$TMP_DIR/bound-info" --entitlements "$MODULE_ENTITLEMENTS"
-  signed "$TMP_DIR/with-info" "$TMP_DIR/unentitled-info"
-  signed "$TMP_DIR/other-info" "$TMP_DIR/bound-other-info" --entitlements "$MODULE_ENTITLEMENTS"
+  signed "$TMP_DIR/plain" "$TMP_DIR/bound-plain" ck-cerebellum --entitlements "$MODULE_ENTITLEMENTS"
+  signed "$TMP_DIR/plain" "$TMP_DIR/unbound-plain" ck-cerebellum
+  signed "$TMP_DIR/with-info" "$TMP_DIR/bound-info" ck-cerebellum --entitlements "$MODULE_ENTITLEMENTS"
+  signed "$TMP_DIR/with-info" "$TMP_DIR/unentitled-info" ck-cerebellum
+  signed "$TMP_DIR/pim-source" "$TMP_DIR/pim" ck-cerebellum-pim --entitlements "$PIM_ENTITLEMENTS"
+  signed "$TMP_DIR/fda-source" "$TMP_DIR/fda" ck-cerebellum-fda
 
-  # Key bound, Info.plist switched on: both are required.
-  expect "key bound: entitlement and the bound Info.plist pass" 0 \
-    "bound Info.plist exactly as in" check_as "$inputs_on" yes "$TMP_DIR/bound-info"
+  # Key bound: the entitlement, and no Info.plist.
+  expect "key bound: the entitlement without an Info.plist passes" 0 \
+    "no Info.plist" check_as yes ck-cerebellum "$TMP_DIR/bound-plain"
   expect "key bound: a module signed without the entitlement is refused" 1 \
-    "expected exactly the entitlements in" check_as "$inputs_on" yes "$TMP_DIR/unentitled-info"
-  expect "key bound: a module without the Info.plist is refused" 1 \
-    "has no embedded Info.plist; expected exactly the bound Info.plist" \
-    check_as "$inputs_on" yes "$TMP_DIR/bound-plain"
-  expect "key bound: another usage text is refused" 1 \
-    "expected exactly the bound Info.plist" check_as "$inputs_on" yes "$TMP_DIR/bound-other-info"
-
-  # Key bound, Info.plist switched off: the entitlement alone.
-  expect "key bound, switch off: the entitlement without an Info.plist passes" 0 \
-    "no Info.plist" check_as "$inputs_off" yes "$TMP_DIR/bound-plain"
-  expect "key bound, switch off: a module signed without the entitlement is refused" 1 \
     "carries no entitlements; expected exactly the entitlements in" \
-    check_as "$inputs_off" yes "$TMP_DIR/unbound-plain"
-  expect "key bound, switch off: an embedded Info.plist is refused" 1 \
-    "has an embedded Info.plist; expected none" check_as "$inputs_off" yes "$TMP_DIR/bound-info"
+    check_as yes ck-cerebellum "$TMP_DIR/unbound-plain"
+  expect "key bound: an embedded Info.plist is refused" 1 \
+    "has an embedded Info.plist; expected none" check_as yes ck-cerebellum "$TMP_DIR/bound-info"
 
   # Key unbound: nothing is allowed.
-  for tree in "$inputs_on" "$inputs_off"; do
-    expect "key unbound: no entitlement and no Info.plist pass" 0 \
-      "no entitlements, no Info.plist" check_as "$tree" no "$TMP_DIR/unbound-plain"
-    expect "key unbound: the Apple Events entitlement is refused" 1 \
-      "carries com.apple.security.automation.apple-events; expected an empty entitlement dictionary" \
-      check_as "$tree" no "$TMP_DIR/bound-plain"
-    expect "key unbound: an embedded Info.plist is refused" 1 \
-      "has an embedded Info.plist; expected none" check_as "$tree" no "$TMP_DIR/unentitled-info"
-  done
+  expect "key unbound: no entitlement and no Info.plist pass" 0 \
+    "no entitlements, no Info.plist" check_as no ck-cerebellum "$TMP_DIR/unbound-plain"
+  expect "key unbound: the Apple Events entitlement is refused" 1 \
+    "carries com.apple.security.automation.apple-events; expected an empty entitlement dictionary" \
+    check_as no ck-cerebellum "$TMP_DIR/bound-plain"
+  expect "key unbound: an embedded Info.plist is refused" 1 \
+    "has an embedded Info.plist; expected none" check_as no ck-cerebellum "$TMP_DIR/unentitled-info"
 
-  # Without an Info.plist option the check keeps its earlier behaviour, which
-  # the reader helpers rely on: their own Info.plist is not examined here.
-  expect "no Info.plist option leaves an embedded Info.plist unexamined" 0 \
-    "runtime flag set, no entitlements)" "$CHECK" "$TMP_DIR/unentitled-info"
-  expect "--info-plist and --no-info-plist together are a usage error" 2 "usage:" \
-    "$CHECK" --info-plist "$MODULE_INFO_PLIST" --no-info-plist "$TMP_DIR/bound-info"
+  # The check refuses an Info.plist unless it is told otherwise, and only the
+  # helpers are told otherwise.
+  for bound in yes no; do
+    expect "the PIM helper with its Info.plist passes (key bound: $bound)" 0 \
+      "Info.plist allowed and not examined" check_as "$bound" ck-cerebellum-pim "$TMP_DIR/pim"
+    expect "the FDA helper with its Info.plist passes (key bound: $bound)" 0 \
+      "Info.plist allowed and not examined" check_as "$bound" ck-cerebellum-fda "$TMP_DIR/fda"
+  done
+  expect "the native host may not embed an Info.plist" 1 \
+    "has an embedded Info.plist; expected none" \
+    check_as no ck-cerebellum-native-host "$TMP_DIR/unentitled-info"
+  expect "a helper's Info.plist without --allow-info-plist is refused" 1 \
+    "has an embedded Info.plist; expected none" \
+    "$CHECK" --entitlements "$PIM_ENTITLEMENTS" "$TMP_DIR/pim"
+  expect "no option at all refuses an embedded Info.plist" 1 \
+    "has an embedded Info.plist; expected none" "$CHECK" "$TMP_DIR/fda"
+  expect "--allow-info-plist allows no entitlements" 1 \
+    "expected an empty entitlement dictionary" "$CHECK" --allow-info-plist "$TMP_DIR/pim"
+  expect "--allow-info-plist given twice is a usage error" 2 "usage:" \
+    "$CHECK" --allow-info-plist --allow-info-plist "$TMP_DIR/fda"
 
   # stage.sh passes the same options to the same check.
   expect "stage.sh refuses a key-bound module signed without the entitlement" 1 \
     "REFUSING TO STAGE: the signed binary is not hardened." \
-    "$STAGE" --check-hardening-only "$TMP_DIR/unbound-plain" --entitlements "$MODULE_ENTITLEMENTS" --no-info-plist
+    "$STAGE" --check-hardening-only "$TMP_DIR/unbound-plain" --entitlements "$MODULE_ENTITLEMENTS"
+  expect "stage.sh refuses a module with an embedded Info.plist" 1 \
+    "has an embedded Info.plist; expected none" \
+    "$STAGE" --check-hardening-only "$TMP_DIR/bound-info" --entitlements "$MODULE_ENTITLEMENTS"
   expect "stage.sh accepts a key-bound module signed with the entitlement" 0 \
     "hardening gate passed: $TMP_DIR/bound-plain" \
-    "$STAGE" --check-hardening-only "$TMP_DIR/bound-plain" --entitlements "$MODULE_ENTITLEMENTS" --no-info-plist
+    "$STAGE" --check-hardening-only "$TMP_DIR/bound-plain" --entitlements "$MODULE_ENTITLEMENTS"
 fi
 
 # A run that checked nothing prints nothing alarming, so the count is part of

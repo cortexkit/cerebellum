@@ -482,49 +482,10 @@ fn direct(reply: &Desc) -> Result<Desc, MailError> {
     reply.get(DIRECT).map_err(|_| MailError::BadReply)
 }
 
-/// What one Apple Event to another app returned, for the attended Automation
-/// permission measurement (`examples/ae_permission_probe.rs`).
-#[cfg(feature = "desk-probe")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PermissionProbe {
-    /// AESendMessage's status: 0, or an error such as -1743 (not permitted).
-    pub status: i32,
-    /// Whether a reply event came back.
-    pub replied: bool,
-}
-
-/// Ask the running TextEdit for its name, the one read-only event the
-/// Automation measurement sends. It uses the same send mode as every Mail
-/// event, so macOS treats it as it would treat the module. `None` when
-/// TextEdit is not running exactly once or the event cannot be built.
-#[cfg(feature = "desk-probe")]
-pub fn probe_text_edit_name() -> Option<PermissionProbe> {
-    // Room for the person to read and answer the permission prompt.
-    const TIMEOUT: Duration = Duration::from_secs(120);
-    let pid = running_pid_of("com.apple.TextEdit").ok()??;
-    let name = wire::property(wire::root().ok()?, native::code(b"pnam")).ok()?;
-    let event = wire::read(pid, name).ok()?;
-    let ticks = Ticks::within(TIMEOUT)?;
-    Some(match event.send(ticks, || {}) {
-        Ok(reply) => PermissionProbe {
-            status: 0,
-            replied: reply.kind() == native::code(b"aevt"),
-        },
-        Err(status) => PermissionProbe {
-            status,
-            replied: false,
-        },
-    })
-}
-
 fn running_pid() -> Result<Option<i32>, MailError> {
-    running_pid_of(BUNDLE)
-}
-
-fn running_pid_of(bundle: &str) -> Result<Option<i32>, MailError> {
     autoreleasepool(|_| {
         let class = AnyClass::get(c"NSRunningApplication").ok_or(MailError::IdentityChanged)?;
-        let bundle = NSString::from_str(bundle);
+        let bundle = NSString::from_str(BUNDLE);
         // SAFETY: documented class query for running processes only. The class,
         // string, and retained result live through the following reads.
         let apps: Retained<NSArray<AnyObject>> =

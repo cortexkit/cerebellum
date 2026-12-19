@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Refuse a ck-cerebellum binary that is not signed with hardened runtime, or
-# whose signature carries other entitlements or another Info.plist than its
-# build should.
+# whose signature carries other entitlements than its build should, or that
+# embeds an Info.plist it should not.
 #
 # Usage: scripts/check-placed-hardening.sh [--entitlements <plist>]
-#          [--info-plist <plist> | --no-info-plist] <path to binary>
+#          [--allow-info-plist] <path to binary>
 #
 # With --entitlements, the signed entitlements must equal that plist exactly,
 # keys and values. Without it, the signature must carry no entitlements at
@@ -13,10 +13,14 @@
 # Apple Events entitlement for ck-cerebellum in a build with the Mail
 # commands.
 #
-# With --info-plist, every slice must embed an Info.plist equal to that plist
-# and the signature must bind it. With --no-info-plist, no slice may embed
-# one. With neither, the Info.plist is not examined.
-#
+# No slice may embed an Info.plist unless --allow-info-plist is given. Only
+# the PIM and FDA helpers are given it: they ship their own Info.plist, which
+# this check leaves unexamined. The module must not embed one. macOS showed
+# the Automation prompt for a hardened module with the Apple Events
+# entitlement and no Info.plist, so it needs no usage text, and a bundle
+# identifier could make macOS file the person's Accessibility, Screen
+# Recording and Input Monitoring grants under that identifier instead of the
+# module's path, so the existing grants would stop applying.
 # WHY. Without hardened runtime, or with get-task-allow, any other program
 # running as the same user can attach a debugger to the module and read its
 # memory -- including the launch secret it holds. This was measured: `lldb -p`
@@ -44,13 +48,12 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 [--entitlements <xml-plist>] [--info-plist <xml-plist> | --no-info-plist] <path to binary>" >&2
+  echo "usage: $0 [--entitlements <xml-plist>] [--allow-info-plist] <path to binary>" >&2
   exit 2
 }
 
 expected_entitlements=
-expected_info_plist=
-info_plist_rule=unchecked
+info_plist_allowed=no
 while [ "$#" -gt 1 ]; do
   case "$1" in
     --entitlements)
@@ -58,15 +61,9 @@ while [ "$#" -gt 1 ]; do
       expected_entitlements="$2"
       shift 2
       ;;
-    --info-plist)
-      [ "$info_plist_rule" = unchecked ] && [ -n "${2:-}" ] || usage
-      info_plist_rule=required
-      expected_info_plist="$2"
-      shift 2
-      ;;
-    --no-info-plist)
-      [ "$info_plist_rule" = unchecked ] || usage
-      info_plist_rule=absent
+    --allow-info-plist)
+      [ "$info_plist_allowed" = no ] || usage
+      info_plist_allowed=yes
       shift
       ;;
     *) usage ;;
@@ -76,12 +73,10 @@ if [ "$#" -ne 1 ] || [ -z "$1" ] || [ "${1#--}" != "$1" ]; then
   usage
 fi
 binary="$1"
-for plist in "$expected_entitlements" "$expected_info_plist"; do
-  if [ -n "$plist" ] && [ ! -f "$plist" ]; then
-    echo "CANNOT CHECK HARDENING: $plist is not a file." >&2
-    exit 2
-  fi
-done
+if [ -n "$expected_entitlements" ] && [ ! -f "$expected_entitlements" ]; then
+  echo "CANNOT CHECK HARDENING: $expected_entitlements is not a file." >&2
+  exit 2
+fi
 
 if ! command -v codesign >/dev/null 2>&1 || ! command -v lipo >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
   echo "CANNOT CHECK HARDENING: codesign, lipo and python3 are required." >&2
@@ -100,13 +95,11 @@ fi
 
 problems=0
 
-# The Info.plist rule for one slice. The embedded copy is read from the
-# slice's __TEXT,__info_plist section, where the linker's -sectcreate put it,
-# and compared with the expected file as plist values. codesign -dv reports
-# whether the signature binds it: `Info.plist entries=N` or
-# `Info.plist=not bound`. An embedded plist the signature does not bind is
-# refused too, because macOS would not trust it.
-check_info_plist() {
+# Refuse an Info.plist in one slice. The linker's -sectcreate puts an
+# embedded Info.plist in the slice's __TEXT,__info_plist section, which is
+# read here directly. codesign -dv must agree that there is none, by
+# reporting `Info.plist=not bound`.
+refuse_info_plist() {
   local arch="$1" info="$2" where="$binary [$1]" slice bound found
   slice="$scratch/slice-$arch"
   # lipo -thin refuses a file that is not universal; such a file is the slice.
@@ -115,68 +108,29 @@ check_info_plist() {
   fi
   bound="$(printf '%s\n' "$info" | sed -n -E 's/^Info\.plist( entries=[0-9]+|=not bound)$/\1/p')"
   if found="$(python3 -c '
-import plistlib, struct, sys
+import struct, sys
 
-def embedded_info_plist(path):
-    with open(path, "rb") as image:
-        data = image.read()
-    if data[:4] != b"\xcf\xfa\xed\xfe":
-        sys.exit("not a 64-bit Mach-O slice")
-    ncmds = struct.unpack_from("<I", data, 16)[0]
-    offset, found = 32, []
-    for _ in range(ncmds):
-        command, size = struct.unpack_from("<II", data, offset)
-        if command == 0x19:  # LC_SEGMENT_64
-            sections = struct.unpack_from("<I", data, offset + 64)[0]
-            for index in range(sections):
-                section = offset + 72 + index * 80
-                name, segment = struct.unpack_from("<16s16s", data, section)
-                if (segment.rstrip(b"\0"), name.rstrip(b"\0")) == (b"__TEXT", b"__info_plist"):
-                    length, start = struct.unpack_from("<QI", data, section + 40)
-                    found.append(data[start:start + length])
-        offset += size
-    if len(found) > 1:
-        sys.exit("more than one embedded Info.plist")
-    return found[0] if found else None
-
-# Python considers True, 1 and 1.0 equal; plists give them distinct types.
-def same_plist_value(actual, expected):
-    if type(actual) is not type(expected):
-        return False
-    if isinstance(actual, dict):
-        return actual.keys() == expected.keys() and all(
-            same_plist_value(actual[key], expected[key]) for key in actual
-        )
-    if isinstance(actual, list):
-        return len(actual) == len(expected) and all(
-            same_plist_value(a, e) for a, e in zip(actual, expected)
-        )
-    return actual == expected
-
-embedded = embedded_info_plist(sys.argv[1])
-if embedded is None:
-    print("no embedded Info.plist")
-    sys.exit(0 if not sys.argv[2] else 1)
-if not sys.argv[2]:
-    print("an embedded Info.plist")
-    sys.exit(1)
-try:
-    actual = plistlib.loads(embedded)
-    with open(sys.argv[2], "rb") as reviewed:
-        expected = plistlib.loads(reviewed.read())
-except Exception as error:
-    sys.exit(f"an unreadable Info.plist ({error})")
-if not isinstance(actual, dict):
-    sys.exit("an embedded Info.plist that is not a dictionary")
-print("an embedded Info.plist with " + (", ".join(sorted(actual)) or "no keys"))
-sys.exit(0 if same_plist_value(actual, expected) else 1)
-' "$slice" "$expected_info_plist" 2>&1)"; then
-    case "$info_plist_rule:$bound" in
-      "required: entries="* | "absent:=not bound") return 0 ;;
-    esac
-    echo "WRONG INFO.PLIST: $where has $found, but codesign -dv reports Info.plist${bound:-: no Info.plist line}." >&2
-  elif [ "$info_plist_rule" = required ]; then
-    echo "WRONG INFO.PLIST: $where has $found; expected exactly the bound Info.plist in $expected_info_plist." >&2
+with open(sys.argv[1], "rb") as image:
+    data = image.read()
+if data[:4] != b"\xcf\xfa\xed\xfe":
+    sys.exit("not a 64-bit Mach-O slice")
+ncmds = struct.unpack_from("<I", data, 16)[0]
+offset, found = 32, 0
+for _ in range(ncmds):
+    command, size = struct.unpack_from("<II", data, offset)
+    if command == 0x19:  # LC_SEGMENT_64
+        sections = struct.unpack_from("<I", data, offset + 64)[0]
+        for index in range(sections):
+            name, segment = struct.unpack_from("<16s16s", data, offset + 72 + index * 80)
+            if (segment.rstrip(b"\0"), name.rstrip(b"\0")) == (b"__TEXT", b"__info_plist"):
+                found += 1
+    offset += size
+if found:
+    sys.exit("an embedded Info.plist")
+print("no embedded Info.plist")
+' "$slice" 2>&1)"; then
+    [ "$bound" = "=not bound" ] && return 0
+    echo "WRONG INFO.PLIST: $where has $found, but codesign -dv reports Info.plist${bound:-: no Info.plist line}; expected none." >&2
   else
     echo "WRONG INFO.PLIST: $where has $found; expected none." >&2
   fi
@@ -283,7 +237,7 @@ if not same_plist_value(entitlements, expected):
     problems=$((problems + 1))
   fi
 
-  if [ "$info_plist_rule" != unchecked ] && ! check_info_plist "$arch" "$info"; then
+  if [ "$info_plist_allowed" = no ] && ! refuse_info_plist "$arch" "$info"; then
     problems=$((problems + 1))
   fi
 done
@@ -297,9 +251,10 @@ if [ -n "$expected_entitlements" ]; then
 else
   granted="no entitlements"
 fi
-case "$info_plist_rule" in
-  required) granted="$granted, bound Info.plist exactly as in $expected_info_plist" ;;
-  absent) granted="$granted, no Info.plist" ;;
-esac
+if [ "$info_plist_allowed" = yes ]; then
+  granted="$granted, Info.plist allowed and not examined"
+else
+  granted="$granted, no Info.plist"
+fi
 echo "hardened: $binary (slices: $(printf '%s' "$archs" | tr '\n' ' '); runtime flag set, $granted)"
 finished=1

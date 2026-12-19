@@ -24,9 +24,12 @@
 # The PIM helper keeps its own entitlements plist. Every other binary is
 # signed with none.
 #
-# Exit status: 0 with the answer on stdout, 2 on a usage error or when
-# crates/cerebellum/build.rs no longer states its Info.plist switch in the
-# form read below.
+# Only the PIM and FDA helpers may embed an Info.plist (their own). The
+# module embeds none: macOS asks the person for Automation without a usage
+# text, and a bundle identifier could re-file the module's existing
+# path-keyed grants under that identifier.
+#
+# Exit status: 0 with the answer on stdout, 2 on a usage error.
 set -euo pipefail
 
 usage() {
@@ -42,7 +45,6 @@ case "$bound" in yes | no) ;; *) usage ;; esac
 
 root="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." >/dev/null && pwd -P)"
 module_entitlements="$root/crates/cerebellum/resources/app-commands.entitlements.plist"
-module_info_plist="$root/crates/cerebellum/resources/module.Info.plist"
 pim_entitlements="$root/crates/cerebellum-ability-pim/entitlements.plist"
 
 entitlements=
@@ -57,24 +59,6 @@ if [ "$query" = entitlements ]; then
 fi
 
 [ -z "$entitlements" ] || printf '%s\n' --entitlements "$entitlements"
-[ "$binary" = ck-cerebellum ] || exit 0
-
-# build.rs embeds the module's Info.plist only in a build with the app
-# commands, and only while this switch is on. Read the switch from the file
-# that acts on it rather than restating it here, and refuse to guess when
-# the line has changed form.
-switch="$(sed -n -E 's/^const EMBED_MODULE_INFO_PLIST: bool = (true|false);$/\1/p' \
-  "$root/crates/cerebellum/build.rs")"
-case "$switch" in
-  true | false) ;;
-  *)
-    echo "CANNOT DECIDE: crates/cerebellum/build.rs must state exactly one" >&2
-    echo "'const EMBED_MODULE_INFO_PLIST: bool = true|false;' line." >&2
-    exit 2
-    ;;
+case "$binary" in
+  ck-cerebellum-pim | ck-cerebellum-fda) printf '%s\n' --allow-info-plist ;;
 esac
-if [ "$bound" = yes ] && [ "$switch" = true ]; then
-  printf '%s\n' --info-plist "$module_info_plist"
-else
-  printf '%s\n' --no-info-plist
-fi
