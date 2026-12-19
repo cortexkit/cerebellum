@@ -42,6 +42,9 @@ pub(crate) struct PictureTextWorkerTest {
     pub(crate) sleep: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
     pub(crate) capture: RefCell<Option<WindowImageCapture>>,
     pub(crate) prepare_background: bool,
+    /// Mark the read's fronting hooks so a restore that is not a picture
+    /// read's is decided inline on the bracket thread, as on Windows.
+    pub(crate) restore_inline: bool,
 }
 
 #[cfg(test)]

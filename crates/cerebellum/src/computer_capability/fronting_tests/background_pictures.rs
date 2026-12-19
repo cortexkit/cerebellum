@@ -502,6 +502,10 @@ async fn recognize_in_read_scope<T>(
         })),
         sleep: Some(Arc::new(move |delay| *now.lock().unwrap() += delay)),
         prepare_background: true,
+        // Decide restores that are not a picture read's inline, as Windows
+        // does, so a picture read here must still record a failed restore
+        // through the restore worker rather than unwind the read.
+        restore_inline: true,
         ..Default::default()
     };
     fixture.job.passes = Some(passes.clone());

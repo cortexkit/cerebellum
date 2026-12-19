@@ -352,20 +352,27 @@ where
             .state(cerebellum_computer::platform::PermissionService::ScreenRecording)
             == PermissionLiveness::Live;
         #[cfg(test)]
-        let (test_now, test_sleep, synthetic_capture, picture_job, prepare_test_background) =
-            crate::tool_result::PICTURE_TEXT_TEST
-                .try_with(|fixture| {
-                    (
-                        fixture.now.clone(),
-                        fixture.sleep.clone(),
-                        fixture.capture.take().map(|capture| {
-                            picture_text::SyntheticCapture(capture, fixture.job.recorder.clone())
-                        }),
-                        Some(fixture.job.clone()),
-                        fixture.prepare_background,
-                    )
-                })
-                .unwrap_or_default();
+        let (
+            test_now,
+            test_sleep,
+            synthetic_capture,
+            picture_job,
+            prepare_test_background,
+            test_restore_inline,
+        ) = crate::tool_result::PICTURE_TEXT_TEST
+            .try_with(|fixture| {
+                (
+                    fixture.now.clone(),
+                    fixture.sleep.clone(),
+                    fixture.capture.take().map(|capture| {
+                        picture_text::SyntheticCapture(capture, fixture.job.recorder.clone())
+                    }),
+                    Some(fixture.job.clone()),
+                    fixture.prepare_background,
+                    fixture.restore_inline,
+                )
+            })
+            .unwrap_or_default();
         let source = self.app_state_source.clone();
         let read_grant = grant.clone();
         let expand_menus =
@@ -794,7 +801,7 @@ where
                         input_follows: false,
                     };
                     if let Ok(parts) = self.prepare_image_front(call, &admission).await {
-                        image_hooks = Some(fronting::CellHooks::new(parts));
+                        image_hooks = Some(fronting::CellHooks::picture(parts));
                     }
                 }
                 Some(ReadBackend::Linux(LinuxReadBackend {
@@ -878,7 +885,7 @@ where
                 input_follows: false,
             };
             match self.prepare_image_front(call, &admission).await {
-                Ok(parts) => image_hooks = Some(fronting::CellHooks::new(parts)),
+                Ok(parts) => image_hooks = Some(fronting::CellHooks::picture(parts)),
                 Err(prepared) => {
                     if let Some(change) = prepared.change {
                         let mut refusal =
@@ -892,6 +899,12 @@ where
                         prepared.stop,
                     ));
                 }
+            }
+        }
+        #[cfg(test)]
+        if test_restore_inline {
+            if let Some(hooks) = &image_hooks {
+                hooks.restore_inline_for_test();
             }
         }
         // What the read's row records of the front, as far as it is known

@@ -907,8 +907,14 @@ impl ObligationParts {
 
 #[derive(Default)]
 struct HooksState {
+    /// The hooks serve a picture read; see [`CellHooks::picture`].
     #[cfg(any(windows, test))]
-    windows_picture: bool,
+    picture: bool,
+    /// Test-only: decide a restore that is not a picture read's inline on
+    /// the bracket thread, as Windows does, so other platforms can run the
+    /// Windows owner path.
+    #[cfg(test)]
+    restore_inline: bool,
     report: Option<cerebellum_computer::dispatch::BracketReport>,
     parts: Option<ObligationParts>,
     cell: Option<Arc<RestoreCell>>,
@@ -967,11 +973,24 @@ impl CellHooks {
         })))
     }
 
-    #[cfg(any(windows, test))]
-    pub(super) fn windows_picture(parts: ObligationParts) -> Self {
+    /// Hooks for a picture read. On every platform its restore decision runs
+    /// on the scoped restore worker, which records a failed or panicking
+    /// restore. Decided inline, a panic would unwind through the capture and
+    /// leave the read's audit row unfinalized, so the whole read would be
+    /// withheld as unrecorded.
+    pub(super) fn picture(parts: ObligationParts) -> Self {
         let hooks = Self::new(parts);
-        hooks.state().windows_picture = true;
+        #[cfg(any(windows, test))]
+        {
+            hooks.state().picture = true;
+        }
         hooks
+    }
+
+    /// Decide a restore that is not a picture read's inline, as Windows does.
+    #[cfg(test)]
+    pub(super) fn restore_inline_for_test(&self) {
+        self.state().restore_inline = true;
     }
 
     #[cfg(windows)]
@@ -1026,11 +1045,15 @@ impl CellHooks {
                 restore_ms: None,
             };
         };
-        // The Windows picture owner joins a restore worker so a failed
+        // Other Windows owners restore on the thread that requested the
+        // front: Windows has no thread-local accessibility budget to reset.
+        // A picture read's owner always joins a restore worker, so a failed
         // restore is recorded instead of unwinding the capture.
         let scoped = !cfg!(windows);
+        #[cfg(test)]
+        let scoped = scoped && !self.state().restore_inline;
         #[cfg(any(windows, test))]
-        let scoped = scoped || self.state().windows_picture;
+        let scoped = scoped || self.state().picture;
         let decided = if scoped {
             decide_with_restore_budget(&cell)
         } else {
