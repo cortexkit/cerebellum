@@ -158,7 +158,7 @@ checks=$((checks + 1))
 status=0
 output=$(env -i PATH="$release_path" HOME="$scratch/machine-home"$'\nBASH_FUNC_cargo%%=not-a-function' \
   /bin/bash --noprofile --norc scripts/release-build.sh --readers-bound 2>&1) || status=$?
-if [[ $status != 0 || $output != no ]]; then
+if [[ $status != 0 || $output != "no"$'\n'"$RELEASE_SUCCESS_MARKER" ]]; then
   printf 'Expected a direct run to accept a function-like line in an allowed value, got status %s:\n%s\n' \
     "$status" "$output" >&2
   failures=$((failures + 1))
