@@ -253,7 +253,7 @@ An action starts posting when the dispatch worker begins its input sequence, aft
 
 ### `/approvals/device_check`
 
-**Device check for approvals.** When `true`, approving website access, app access, or mouse and keyboard control requires verifying it's you on your device. If the approval service cannot require that check, the card is not sent. Default `false`. Saved sign-in approvals still require a check. Applies to the next call.
+**Verify it's you for approvals.** When `true`, approving website access, app access, or mouse and keyboard control asks you to verify it's you on your device. If the approval service cannot ask for that, the approval card is not shown. Default `false`. Saved sign-in approvals always ask you to verify it's you. Applies to the next call.
 
 ### `/browser/executable_path`
 

@@ -109,8 +109,8 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             json!({
                 "open": {"value": false, "line": "Approve with a tap"},
                 "balanced": {"value": false, "line": "Approve with a tap"},
-                "careful": {"value": true, "line": "Approve with Face ID or Touch ID"},
-                "locked": {"value": true, "line": "Approve with Face ID or Touch ID"},
+                "careful": {"value": true, "line": "Verify it's you to approve"},
+                "locked": {"value": true, "line": "Verify it's you to approve"},
             }),
         ),
     ] {

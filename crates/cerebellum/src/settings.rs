@@ -222,7 +222,7 @@ fn schema_declaration() -> Value {
     let each_site = ("each_site", "Each new website asks you");
     let each_chrome_site = ("each_site", "Each new website in your Chrome asks you");
     let tap = (false, "Approve with a tap");
-    let device_check = (true, "Approve with Face ID or Touch ID");
+    let device_check = (true, "Verify it's you to approve");
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Browser and desktop control",
@@ -267,7 +267,7 @@ fn schema_declaration() -> Value {
             })),
             "approvals": group("Approvals", json!({
                 "device_check": bounded_approval(
-                    "Device check for approvals",
+                    "Verify it's you for approvals",
                     "Verify it's you when approving website access, app access, or mouse and keyboard control.",
                     json!([false, true]),
                     json!(false),
