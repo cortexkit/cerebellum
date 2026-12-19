@@ -446,7 +446,7 @@ mod name_match_tests {
     #[test]
     fn an_accessibility_regrant_remedy_names_macos() {
         let reply = unreadable_application_reply(AppStateReadError::AccessibilityNotPermitted);
-        assert_eq!(reply["remedy"], "On macOS, this module may not read other applications' accessibility trees; the Accessibility permission must be granted to it again");
+        assert_eq!(reply["remedy"], format!("On macOS, this module may not read other applications' accessibility trees; the {} permission must be granted to it again", crate::computer_capability::permissions::running_accessibility_pane_name()));
     }
 
     #[test]

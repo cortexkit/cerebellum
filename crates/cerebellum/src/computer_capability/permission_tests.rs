@@ -408,7 +408,10 @@ mod wire {
                 #[cfg(target_os = "macos")]
                 {
                     let label = match permission {
-                        "accessibility" => "Accessibility",
+                        "accessibility" => {
+                            crate::computer_capability::permissions::running_accessibility_pane_name(
+                            )
+                        }
                         "input_monitoring" => "Input Monitoring",
                         "screen_recording" => "Screen Recording",
                         _ => panic!("unknown permission {permission}"),
@@ -729,5 +732,47 @@ fn linux_unmeasured_down_gestures_are_withheld_even_with_all_reviews_bound() {
     for row in [TakeoverClick, TakeoverDrag] {
         assert!(!Keys::row_reviewed(row, all_reviews_bound, false));
         assert!(Keys::row_reviewed(row, all_reviews_bound, true));
+    }
+}
+
+mod accessibility_pane {
+    use crate::computer_capability::permissions::accessibility_pane_name;
+
+    #[test]
+    fn macos_26_names_the_accessibility_pane() {
+        assert_eq!(accessibility_pane_name(Some(26)), "Accessibility");
+    }
+
+    #[test]
+    fn macos_27_names_the_renamed_pane() {
+        assert_eq!(
+            accessibility_pane_name(Some(27)),
+            "Device Control and Data Access"
+        );
+    }
+
+    #[test]
+    fn macos_28_keeps_the_renamed_pane() {
+        assert_eq!(
+            accessibility_pane_name(Some(28)),
+            "Device Control and Data Access"
+        );
+    }
+
+    #[test]
+    fn an_unread_version_names_both_panes() {
+        assert_eq!(
+            accessibility_pane_name(None),
+            "Device Control and Data Access (called Accessibility before macOS 27)"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn other_platforms_keep_the_accessibility_wording() {
+        assert_eq!(
+            crate::computer_capability::permissions::running_accessibility_pane_name(),
+            "Accessibility"
+        );
     }
 }
