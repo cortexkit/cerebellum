@@ -1062,6 +1062,7 @@ async fn windows_protected_surfaces_are_refused_before_any_grant_lookup() {
         "win-package:Microsoft.CredDialogHost_cw5n1h2txyewy!App",
         "win-package:Microsoft.AccountsControl_cw5n1h2txyewy!App",
         "win-package:Microsoft.Windows.SecHealthUI_cw5n1h2txyewy!SecHealthUI",
+        "win-package:Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI",
         "SearchHost.exe",
         r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe",
     ] {

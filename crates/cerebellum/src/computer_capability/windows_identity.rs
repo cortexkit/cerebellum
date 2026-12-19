@@ -583,6 +583,7 @@ mod tests {
                 "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy",
                 "Windows Security",
             ),
+            ("Microsoft.SecHealthUI_8wekyb3d8bbwe", "Windows Security"),
         ] {
             let inventory = IdentityInventory {
                 apps: vec![package(20, family, display)],

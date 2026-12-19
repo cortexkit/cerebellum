@@ -209,7 +209,9 @@ pub fn shell_image(name: &str) -> bool {
 }
 
 /// The packaged lock screen, sign-in and account prompts, and Windows
-/// Security, by the package name that starts their family name.
+/// Security, by the package name that starts their family name. Windows
+/// Security is `Microsoft.Windows.SecHealthUI` on Windows 10 and
+/// `Microsoft.SecHealthUI` on Windows 11; both stay listed.
 const PROTECTED_PACKAGES: &[&str] = &[
     "Microsoft.LockApp",
     "Microsoft.AAD.BrokerPlugin",
@@ -217,6 +219,7 @@ const PROTECTED_PACKAGES: &[&str] = &[
     "Microsoft.CredDialogHost",
     "Microsoft.AccountsControl",
     "Microsoft.Windows.SecHealthUI",
+    "Microsoft.SecHealthUI",
 ];
 
 /// Whether a package family (`<name>_<publisher id>`) is one of
@@ -303,6 +306,7 @@ mod tests {
             "Microsoft.CredDialogHost_cw5n1h2txyewy",
             "Microsoft.AccountsControl_cw5n1h2txyewy",
             "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy",
+            "Microsoft.SecHealthUI_8wekyb3d8bbwe",
             "microsoft.lockapp_0000000000000",
         ] {
             assert!(protected_package(family), "{family}");

@@ -335,6 +335,46 @@ jobs:
           if (-not ((rustc -vV) -contains 'host: ${{ matrix.target }}')) {
             throw 'Expected a native Rust host: ${{ matrix.target }}'
           }
+      # Windows renames some protected surfaces between releases: Windows
+      # Security is Microsoft.Windows.SecHealthUI on Windows 10 and
+      # Microsoft.SecHealthUI on Windows 11. Print every package family on the
+      # runner, and fail if the Windows 11 name of a protected surface is
+      # installed here but missing from PROTECTED_PACKAGES. Windows PowerShell
+      # runs this step because PowerShell 7 can't always load the Appx module.
+      - name: Protected package inventory
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Get-Content -Raw 'crates/cerebellum-computer/src/platform/windows/identity/principal.rs'
+          $block = [regex]::Match($source, '(?s)const PROTECTED_PACKAGES: &\[&str\] = &\[(.*?)\];')
+          if (-not $block.Success) { throw 'PROTECTED_PACKAGES not found in principal.rs' }
+          $listed = @([regex]::Matches($block.Groups[1].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+          if ($listed.Count -eq 0) { throw 'PROTECTED_PACKAGES read as empty' }
+          Write-Host "PROTECTED_PACKAGES: $($listed -join ', ')"
+          $packages = @(Get-AppxPackage -AllUsers)
+          if ($packages.Count -eq 0) { throw 'Get-AppxPackage returned no packages' }
+          $families = @($packages | ForEach-Object { $_.PackageFamilyName } | Sort-Object -Unique)
+          Write-Host "Package families on this runner ($($families.Count)):"
+          $families | ForEach-Object { Write-Host "  $_" }
+          $names = @($packages | ForEach-Object { $_.Name } | Sort-Object -Unique)
+          # The Windows 11 package name of each protected surface.
+          $windows11 = @(
+            'Microsoft.LockApp',
+            'Microsoft.AAD.BrokerPlugin',
+            'Microsoft.Windows.CloudExperienceHost',
+            'Microsoft.CredDialogHost',
+            'Microsoft.AccountsControl',
+            'Microsoft.SecHealthUI'
+          )
+          foreach ($name in $windows11) {
+            $present = $names -contains $name
+            $protected = $listed -contains $name
+            Write-Host "$name present=$present protected=$protected"
+          }
+          $missing = @($windows11 | Where-Object { ($names -contains $_) -and -not ($listed -contains $_) })
+          if ($missing.Count -gt 0) {
+            throw "Installed on this runner but not in PROTECTED_PACKAGES: $($missing -join ', ')"
+          }
       # A test's own println can land between "test <name> ... " and "ok"
       # under --nocapture, so each check below reads the summary line.
       - name: Package readings
