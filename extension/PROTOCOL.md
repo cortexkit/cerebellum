@@ -642,16 +642,19 @@ from key-down. Tab, Escape and other non-text keys declare no defaults.
 The sentinel matches and consumes at event time. Expected fields stay in
 extension memory for the mark's lifetime, and the bound elements and event
 objects stay only until the anchor is cleared. History and
-notifications contain only sequence, observation time, kind and either, for a
-consumed expectation, its opaque mark ID or, from revision 33, a closed miss
+notifications contain only sequence, observation time, kind and, for a
+consumed expectation, its opaque mark ID. In the probe build only, the worker
+sets `diagnostics: true` on its marks, and while the latest mark carries it
+an unattributed event also carries a closed miss
 code: `no_mark` (no mark was open), `undeclared` (no open expectation of its
 kind), `fields` (code, key, button or point differed), `stamp` (outside the
 stamp window), `derived` (the anchor, target or derived-event rule failed) or
 `no_anchor` (the anchor was already cleared). While a mark with a stamp is
 open, a missed event also carries `offsetTenthsMs`, its `timeStamp` minus the
-stamp in tenths of a millisecond, clamped to one minute. The worker writes the
-miss fields only to the probe build's `input_unattributed` diagnostic, for an
-event counted during a plan, and never to a reply. The worker credits only a
+stamp in tenths of a millisecond, clamped to one minute. Outside the probe,
+history never times the person's events against the agent's marks. The worker
+writes the miss fields only to the probe build's `input_unattributed`
+diagnostic, for an event counted during a plan, and never to a reply. The worker credits only a
 mark it dispatched in the current action for that frame, sentinel identity and
 continuity. Missing history refuses input rather than hiding it. Cause codes
 stay `input.<event>.<main|subframe>`.

@@ -313,6 +313,54 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
                                                     "differences": differences})
     if failures:
         raise AssertionError("Input origin predicates failed:\n" + "\n".join(failures))
+    # Each stamped kind's errors under both conversions, for callers that
+    # compare runs (the clock step probe).
+    return {"performanceTimeOrigin": stamp_errors, "dateNowMinusPerformanceNow": converted_errors}
+
+
+def prepare_tab(call, target, exited, wait_for, url=None):
+    """Attach to a tab, load the listener into an isolated world and wait for it.
+
+    With a URL, first navigate the tab there and wait for the new document.
+    """
+    session = call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+
+    def page(method, params):
+        return call(method, params, session_id=session)
+
+    if url is not None:
+        navigated = page("Page.navigate", {"url": url})
+        if navigated.get("errorText"):
+            raise RuntimeError(f"Could not open {url}: {navigated['errorText']}")
+        loaded = f"location.href === {json.dumps(url)} && document.readyState === 'complete'"
+        wait_for(f"{url} to load", lambda: page("Runtime.evaluate", {"expression": loaded, "returnByValue": True})
+                 .get("result", {}).get("value") is True, exited, 10)
+    page("Page.bringToFront", {})
+    page("Emulation.setFocusEmulationEnabled", {"enabled": True})
+    frame_id = page("Page.getFrameTree", {})["frameTree"]["frame"]["id"]
+    context = page("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": "cerebellum-input-origin-probe"})["executionContextId"]
+
+    def evaluate(expression):
+        result = page("Runtime.evaluate", {"expression": expression, "contextId": context,
+                                           "awaitPromise": True, "returnByValue": True})
+        if "exceptionDetails" in result:
+            raise RuntimeError(f"Input origin listener evaluation failed: {result['exceptionDetails']}")
+        return result["result"].get("value")
+
+    wait_for("the input origin fixture body", lambda: evaluate("Boolean(document.body)"), exited, 5)
+    evaluate(Path(__file__).with_name("input-origin-listener.js").read_text(encoding="utf-8"))
+    ready = "document.visibilityState === 'visible' && document.elementFromPoint(40, 35)?.id === 'pointer'"
+    wait_for("the input origin fixture viewport", lambda: evaluate(ready), exited, 10)
+    return session, page, evaluate
+
+
+def wait_for_stamp_age(evaluate, exited, wait_for):
+    """Wait until the document is older than the backdated stamps."""
+    # A document younger than the stamp can clamp its relative event time
+    # at zero even if Chrome passed the requested timestamp to the renderer.
+    age_ms = evaluate("performance.now()")
+    ready_at = time.monotonic() + max(0, STAMP_AGE_SECONDS + 1 - age_ms / 1000)
+    wait_for("a document older than the backdated stamp", lambda: time.monotonic() >= ready_at, exited, STAMP_AGE_SECONDS + 5)
 
 
 def run(call, exited, wait_for, send_os_input):
@@ -323,33 +371,8 @@ def run(call, exited, wait_for, send_os_input):
     emit("Input origin browser", call("Browser.getVersion", {}, timeout=180))
     target = call("Target.createTarget", {"url": "about:blank"})["targetId"]
     try:
-        session = call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
-
-        def page(method, params):
-            return call(method, params, session_id=session)
-
-        page("Page.bringToFront", {})
-        page("Emulation.setFocusEmulationEnabled", {"enabled": True})
-        frame_id = page("Page.getFrameTree", {})["frameTree"]["frame"]["id"]
-        context = page("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": "cerebellum-input-origin-probe"})["executionContextId"]
-
-        def evaluate(expression):
-            result = page("Runtime.evaluate", {"expression": expression, "contextId": context,
-                                               "awaitPromise": True, "returnByValue": True})
-            if "exceptionDetails" in result:
-                raise RuntimeError(f"Input origin listener evaluation failed: {result['exceptionDetails']}")
-            return result["result"].get("value")
-
-        wait_for("the input origin fixture body", lambda: evaluate("Boolean(document.body)"), exited, 5)
-        evaluate(Path(__file__).with_name("input-origin-listener.js").read_text(encoding="utf-8"))
-        ready = "document.visibilityState === 'visible' && document.elementFromPoint(40, 35)?.id === 'pointer'"
-        wait_for("the input origin fixture viewport", lambda: evaluate(ready), exited, 10)
-
-        # A document younger than the stamp can clamp its relative event time
-        # at zero even if Chrome passed the requested timestamp to the renderer.
-        age_ms = evaluate("performance.now()")
-        ready_at = time.monotonic() + max(0, STAMP_AGE_SECONDS + 1 - age_ms / 1000)
-        wait_for("a document older than the backdated stamp", lambda: time.monotonic() >= ready_at, exited, STAMP_AGE_SECONDS + 5)
+        session, page, evaluate = prepare_tab(call, target, exited, wait_for)
+        wait_for_stamp_age(evaluate, exited, wait_for)
         emit("Input origin setup", {"documentAgeMs": evaluate("performance.now()"),
                                     "backdateSeconds": STAMP_AGE_SECONDS, "captureTailMs": 100,
                                     "beforeMessageChannelClear": "MessageChannel callback has not run; not a task ID",

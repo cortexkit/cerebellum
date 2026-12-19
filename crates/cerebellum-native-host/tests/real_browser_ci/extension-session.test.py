@@ -308,5 +308,102 @@ class InputOriginTests(unittest.TestCase):
         self.assertNotIn("wheel", comparison["kinds"])
 
 
+class ClockStepTests(unittest.TestCase):
+    def test_measures_each_tab_around_an_accepted_step_and_steps_back_what_moved(self):
+        import clock_step_probe
+
+        offset = {"ms": 0.0}
+        printed = []
+
+        class Clock:
+            def __init__(self):
+                self.steps = []
+                self.restored = False
+
+            def stop_sync(self):
+                return {"stoppedUnits": ["chrony.service"]}
+
+            def step(self, seconds):
+                self.steps.append(seconds)
+                # The first step does not take, as if a time service undid it.
+                if len(self.steps) > 1:
+                    offset["ms"] += seconds * 1000
+                return {"status": 0}
+
+            def restore_sync(self):
+                self.restored = True
+                return []
+
+        class Browser:
+            def __init__(self):
+                self.targets = 0
+                self.renderers = [10]
+                self.navigated = []
+
+            def __call__(self, method, params, *, timeout=5, session_id=None):
+                if method == "Target.createTarget":
+                    self.targets += 1
+                    return {"targetId": f"tab-{self.targets}"}
+                if method == "Target.attachToTarget":
+                    return {"sessionId": f"session-{params['targetId']}"}
+                if method == "Page.navigate":
+                    self.navigated.append(params["url"])
+                    self.renderers.append(10 + len(self.navigated))
+                    return {"frameId": "main"}
+                if method == "Page.getFrameTree":
+                    return {"frameTree": {"frame": {"id": "main"}}}
+                if method == "Page.createIsolatedWorld":
+                    return {"executionContextId": 1}
+                if method == "SystemInfo.getProcessInfo":
+                    return {"processInfo": [{"type": "renderer", "id": pid} for pid in self.renderers]}
+                if method == "Runtime.evaluate":
+                    expression = params["expression"]
+                    if "contextId" not in params:
+                        return {"result": {"value": True}}
+                    if expression == "inputOriginProbe.collect()":
+                        value = {"rows": [], "anchorRow": None, "anchorWindowOpen": False}
+                    elif expression == "performance.now()":
+                        value = 40_000
+                    elif "timeOriginMs" in expression:
+                        value = {"timeOriginMs": 1.0}
+                    else:
+                        value = True
+                    return {"result": {"value": value}}
+                return {}
+
+            def burst(self, commands, *, session_id, timeout=5):
+                return [{} for _ in commands]
+
+        clock = Clock()
+        browser = Browser()
+        with patch.object(clock_step_probe, "wall_minus_monotonic_ms", lambda: offset["ms"]), \
+                patch.object(clock_step_probe.time, "sleep"), \
+                patch("builtins.print", lambda line, **_: printed.append(line)):
+            clock_step_probe.run(browser, lambda: False, lambda description, ready, exited, timeout: None, clock)
+
+        self.assertEqual(clock.steps[:2], [0.05, -0.05])
+        self.assertAlmostEqual(clock.steps[-1], 0.05)
+        self.assertTrue(clock.restored)
+        summary = json.loads(next(line for line in printed if line.startswith("Clock step summary: ")).split(": ", 1)[1])
+        self.assertEqual([attempt["observedMs"] for attempt in summary["stepAttempts"]], [0, -50])
+        self.assertEqual([row["label"] for row in summary["measurements"]], [
+            "tab-a-before-step", "tab-a-after-step", "tab-b-after-step", "tab-a-late", "tab-b-late",
+            "tab-a-new-document-after-step"])
+        self.assertEqual([row["wallStepSinceBaselineMs"] for row in summary["measurements"]][:2], [None, -50])
+        site_a, site_b, next_a = browser.navigated
+        self.assertTrue(site_a.startswith("http://site-a.test:") and site_b.startswith("http://site-b.test:"))
+        self.assertEqual(next_a, site_a + "next")
+        tabs = [json.loads(line.split(": ", 1)[1]) for line in printed if line.startswith("Clock step tab: ")]
+        self.assertEqual([tab["newRendererProcesses"] for tab in tabs], [[11], [12], [13]])
+
+    def test_a_step_counts_only_within_half_of_its_size(self):
+        import clock_step_probe
+
+        self.assertTrue(clock_step_probe.step_accepted(0.05, 26))
+        self.assertFalse(clock_step_probe.step_accepted(0.05, 24))
+        self.assertFalse(clock_step_probe.step_accepted(-0.05, 50))
+        self.assertTrue(clock_step_probe.step_accepted(-0.05, -74))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -665,6 +665,22 @@ jobs:
         if: ${{ runner.os == 'Windows' && !cancelled() }}
         shell: pwsh
         run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -InputOriginProbe
+      # Measurement only, on train pushes: steps the runner's wall clock between
+      # Chrome's start and a new renderer's start, and prints how far each tab's
+      # input stamps move under both conversions. These steps change the system
+      # clock, so they stay last in the job, and they do not gate the run.
+      - name: Linux Chrome clock step probe
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && matrix.image == 'Ubuntu Chrome Stable' && !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          fixture=crates/cerebellum-native-host/tests/real_browser_ci/extension-session.py
+          xvfb-run -a python3 -B "$fixture" --clock-step-probe /usr/bin/google-chrome-stable
+      - name: Windows Chrome clock step probe
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && matrix.image == 'Windows Chrome Stable' && !cancelled() }}
+        continue-on-error: true
+        shell: pwsh
+        run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -ClockStepProbe
 
   debian-automatic-browser:
     name: Native Automatic launch (Debian Chromium)
