@@ -364,7 +364,12 @@ jobs:
             'Microsoft.Windows.CloudExperienceHost',
             'Microsoft.CredDialogHost',
             'Microsoft.AccountsControl',
-            'Microsoft.SecHealthUI'
+            'Microsoft.SecHealthUI',
+            'Microsoft.BioEnrollment',
+            'Microsoft.Windows.Apprep.ChxApp',
+            'Microsoft.Windows.ParentalControls',
+            'Microsoft.Windows.AssignedAccessLockApp',
+            'Microsoft.Windows.SecureAssessmentBrowser'
           )
           foreach ($name in $windows11) {
             $present = $names -contains $name
