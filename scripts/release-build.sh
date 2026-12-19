@@ -22,6 +22,8 @@ set -Eeuo pipefail
 # failing line and command.
 trap 'printf "release-build: line %s: exit %s: %s\n" "$LINENO" "$?" "$BASH_COMMAND" >&2' ERR
 # Call release_build from clean-env.sh to start this Bash with a clean environment.
+# Every successful run prints RELEASE_SUCCESS_MARKER (from clean-env.sh) last on
+# standard output; release_build refuses a status 0 run without it.
 # These checks can refuse inherited functions and variables, but cannot undo shell startup.
 # An inherited function can shadow a shell builtin, so use external tools.
 # Stock macOS awk cannot split on NUL. Replace original newlines as well so
@@ -380,6 +382,7 @@ cd -P "$(dirname "${BASH_SOURCE[0]}")/.."
 # Disk Access to a helper nothing uses, and the grant would stay reachable.
 if [[ $# == 1 && $1 == --readers-bound ]]; then
   if [[ -n ${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION:-} ]]; then echo yes; else echo no; fi
+  printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi
 readers_bound=no
@@ -549,6 +552,7 @@ if [[ -n $linux_review || -n $windows_review || -n ${CEREBELLUM_BRIDGE_PEER_PUBL
   cargo run --locked --target-dir "$cargo_target_dir" -q -p cerebellum-bridge-protocol --bin peer-trailer -- preflight
 fi
 if $preflight_only; then
+  printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   finished=1
   exit 0
 fi
@@ -579,6 +583,7 @@ if [[ -n $format_receipt ]]; then
     exit 2
   fi
   printf '%s\n' "$report" | scripts/lib/format-floor-gate.sh "$format_receipt"
+  printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   finished=1
   exit 0
 fi
@@ -632,6 +637,7 @@ cargo run --release --locked --target-dir "$cargo_target_dir" -q -p cerebellum -
 # Only hand the named products of this successful invocation to the caller.
 install -m 755 -- "${images[@]}" "$output_dir/"
 printf '==> release binaries: %s\n' "$output_dir"
+printf '%s\n' "$RELEASE_SUCCESS_MARKER"
 finished=1
 }
 
