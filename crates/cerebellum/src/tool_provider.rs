@@ -23,7 +23,8 @@ mod views;
 
 const INITIAL_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
 // A tool's minor version rises whenever its description text changes, even
-// when its schema and pins stay the same. Browser Use reached 1.4.0 with a
+// when its input schema, and so the schema pins callers send with their calls,
+// stay the same. Browser Use reached 1.4.0 with a
 // description-only change. Computer Use stays at 1.0.0: its description has
 // not changed, and the capability guides are catalog text outside any tool
 // definition, so a guide edit alone does not bump a tool.
