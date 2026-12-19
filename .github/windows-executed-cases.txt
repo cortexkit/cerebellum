@@ -207,6 +207,10 @@ bound doctor::windows::tests::windows_doctor_uses_pending_user_mode_without_chan
 bound doctor::windows::tests::windows_doctor_reports_no_missing_browser_but_keeps_teardown_errors
 bound doctor::windows::tests::windows_doctor_warns_when_install_writability_cannot_be_determined
 bound doctor::windows::unavailable_supervisor_is_not_reported_as_pending
+bound doctor::checks::tests::an_unidentified_profile_root_is_present_and_absent
+bound doctor::checks::tests::a_confirmed_profile_fix_is_refused_and_leaves_the_registry_unchanged
+unbound module_liveness::tests::startup_refuses_while_the_profile_fix_lock_is_held
+bound module_liveness::tests::startup_refuses_while_the_profile_fix_lock_is_held
 bound windows_launch::discovery::tests::windows_signer_pins_both_subject_attributes
 bound windows_launch::discovery::tests::windows_signer_requires_code_signing_eku
 bound windows_launch::discovery::tests::windows_signer_only_accepts_the_two_observed_root_certificates
