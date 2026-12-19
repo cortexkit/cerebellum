@@ -6,7 +6,7 @@
 pub mod manifest;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     io::{self, Read},
     path::Path,
@@ -287,19 +287,30 @@ impl Store for FdaStore {
             if scope.ids().len() != 1 {
                 return Err(FAILED);
             }
+            let removed = self.removed_picks(&scope, deadline).1;
             return self.read(token, deadline, |_, reader| {
-                mail_index_count(reader, &scope, &mailbox)
+                mail_index_count(reader, &scope, &removed, &mailbox)
             });
         }
         let args = validate_args(token, op, args).map_err(|_| FAILED)?;
         let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
-        if (token, op) == (Token::Mail, "mailboxes.list") {
-            return self.mailbox_page(&args, &scope, deadline);
+        if token != Token::Mail {
+            return self.read(token, deadline, |_, reader| match op {
+                "conversations.list" => container_page(reader, op, &args, &scope),
+                "messages.list" => message_page(reader, &args, &scope, &BTreeSet::new()),
+                _ => Err(FAILED),
+            });
         }
-        self.read(token, deadline, |root, reader| match (token, op) {
-            (Token::Messages, "conversations.list") => container_page(reader, op, &args, &scope),
-            (Token::Messages | Token::Mail, "messages.list") => message_page(reader, &args, &scope),
-            (Token::Mail, "messages.get") => mail_get(root, reader, &args, &scope),
+        // Accounts4 is read first and closed again, because only one store
+        // may be open at a time; the Envelope Index read then refuses a
+        // saved pick of an account removed from Mail.
+        let (names, removed) = self.removed_picks(&scope, deadline);
+        if op == "mailboxes.list" {
+            return self.mailbox_page(&args, &scope, &names, &removed, deadline);
+        }
+        self.read(token, deadline, |root, reader| match op {
+            "messages.list" => message_page(reader, &args, &scope, &removed),
+            "messages.get" => mail_get(root, reader, &args, &scope, &removed),
             _ => Err(FAILED),
         })
     }
@@ -361,7 +372,7 @@ impl FdaStore {
     fn mail_choices(&mut self, deadline: Instant) -> Result<MailOffer> {
         let urls = self.read(Token::Mail, deadline, |_, reader| mailboxes(reader, None))?;
         let accounts = mail_accounts(&urls);
-        let names = self.account_names(&accounts, deadline);
+        let names = self.account_names(accounts.keys(), deadline);
         let total = accounts.len();
         let choices: Vec<_> = accounts
             .into_iter()
@@ -388,17 +399,42 @@ impl FdaStore {
         })
     }
 
+    /// Accounts4's rows for a Mail scope's accounts, and the picked accounts
+    /// it has no row for. Those were removed from Mail after the pick; the
+    /// Envelope Index read refuses them unless they are local (see
+    /// `check_bound`). When Accounts4 can't be read nothing is refused here.
+    fn removed_picks(
+        &mut self,
+        scope: &BoundScope,
+        deadline: Instant,
+    ) -> (AccountNames, BTreeSet<String>) {
+        let names = self.account_names(scope.ids(), deadline);
+        let removed = match &names {
+            Some(names) => scope
+                .ids()
+                .iter()
+                .filter(|id| !names.contains_key(*id))
+                .cloned()
+                .collect(),
+            None => BTreeSet::new(),
+        };
+        (names, removed)
+    }
+
     /// Accounts4's rows for Mail's accounts, keyed by account id (see
     /// `AccountNames`). The store opens through the same read-only, bounded
     /// opener as the Envelope Index and must match the declared
     /// `manifest::ACCOUNTS` tables. Only one store may be open at a time, so
-    /// call this after the Envelope Index read has finished. A store that
-    /// can't be read yields `None`; it never fails the call.
-    fn account_names(
-        &self,
-        accounts: &BTreeMap<String, String>,
+    /// call this while no Envelope Index read is open. A store that can't be
+    /// read yields `None`; it never fails the call.
+    fn account_names<'a>(
+        &mut self,
+        accounts: impl IntoIterator<Item = &'a String>,
         deadline: Instant,
     ) -> AccountNames {
+        if self.home.is_none() {
+            self.home = StoreDirectory::home().ok();
+        }
         let home = self.home.as_ref()?;
         let root = home.open_directory(Path::new(ACCOUNTS_DIR)).ok()?;
         let reader = SqlitePreflight::read(&root, Path::new(ACCOUNTS_DB))
@@ -410,7 +446,7 @@ impl FdaStore {
                 return Err(FAILED);
             }
             let mut names = BTreeMap::new();
-            for account in accounts.keys() {
+            for account in accounts {
                 let mut rows = Vec::new();
                 reader
                     .query(manifest::ACCOUNT_BY_IDENTIFIER, [account], |row| {
@@ -440,22 +476,23 @@ impl FdaStore {
 
     /// `mailboxes.list` for Mail: every readable mailbox of the bound
     /// accounts, including mailboxes added after the grant, each carrying its
-    /// account's label.
+    /// account's label from `names`.
     fn mailbox_page(
         &mut self,
         args: &ValidatedArgs,
         scope: &BoundScope,
+        names: &AccountNames,
+        removed: &BTreeSet<String>,
         deadline: Instant,
     ) -> Result<Value> {
         let urls = self.read(Token::Mail, deadline, |_, reader| {
-            check_bound(reader, scope)?;
+            check_bound(reader, scope, removed)?;
             mailboxes(reader, None)
         })?;
         let accounts: BTreeMap<_, _> = mail_accounts(&urls)
             .into_iter()
             .filter(|(account, _)| scope.contains(account))
             .collect();
-        let names = self.account_names(&accounts, deadline);
         let mut items = Vec::new();
         for url in urls {
             let Some(account) = mailboxes::readable_account(&url) else {
@@ -465,7 +502,7 @@ impl FdaStore {
                 continue;
             };
             let title = manifest::mailbox_title(&url).ok_or(FAILED)?;
-            let (label, _) = account_label(&names, &account, sample);
+            let (label, _) = account_label(names, &account, sample);
             items.push(TaggedItem::from_item(Item::Mailbox(Mailbox {
                 id: url,
                 title: Some(title),
@@ -604,11 +641,21 @@ fn only_bound<T>(mut rows: Vec<T>) -> Result<T> {
 }
 
 /// Every bound id must still name a container: a chat for Messages, and for
-/// Mail an account with at least one readable mailbox.
-fn check_bound(reader: &SqliteReader, scope: &BoundScope) -> Result<()> {
+/// Mail an account with at least one readable mailbox. `removed` holds the
+/// picked Mail accounts that Accounts4 no longer lists; one of them is stale
+/// too, unless it is local ("On My Mac" has no Accounts4 row to lose).
+fn check_bound(
+    reader: &SqliteReader,
+    scope: &BoundScope,
+    removed: &BTreeSet<String>,
+) -> Result<()> {
     if scope.token() == Token::Mail {
         let accounts = mail_accounts(&mailboxes(reader, None)?);
-        if scope.ids().iter().any(|id| !accounts.contains_key(id)) {
+        let current = |id: &String| match accounts.get(id) {
+            Some(url) => !removed.contains(id) || is_local(url),
+            None => false,
+        };
+        if !scope.ids().iter().all(current) {
             return Err(ErrorCode::AbilityScopeStale);
         }
         return Ok(());
@@ -643,8 +690,13 @@ fn check_mailbox(reader: &SqliteReader, scope: &BoundScope, mailbox: &str) -> Re
 }
 
 #[cfg(feature = "desk-probe")]
-fn mail_index_count(reader: &SqliteReader, scope: &BoundScope, mailbox: &str) -> Result<Value> {
-    check_bound(reader, scope)?;
+fn mail_index_count(
+    reader: &SqliteReader,
+    scope: &BoundScope,
+    removed: &BTreeSet<String>,
+    mailbox: &str,
+) -> Result<Value> {
+    check_bound(reader, scope, removed)?;
     check_mailbox(reader, scope, mailbox).map_err(|_| FAILED)?;
     let mut count = None;
     // Count all matching message rows in the local index, including deleted rows.
@@ -662,9 +714,14 @@ fn mail_index_count(reader: &SqliteReader, scope: &BoundScope, mailbox: &str) ->
     Ok(serde_json::json!({"count": count.ok_or(FAILED)?}))
 }
 
-fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope) -> Result<Value> {
+fn message_page(
+    reader: &SqliteReader,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    removed: &BTreeSet<String>,
+) -> Result<Value> {
     const OP: &str = "messages.list";
-    check_bound(reader, scope)?;
+    check_bound(reader, scope, removed)?;
     let token = scope.token();
     let id = args.as_json()[token.info().scope_key]
         .as_str()
@@ -885,8 +942,9 @@ fn mail_get(
     reader: &SqliteReader,
     args: &ValidatedArgs,
     scope: &BoundScope,
+    removed: &BTreeSet<String>,
 ) -> Result<Value> {
-    check_bound(reader, scope)?;
+    check_bound(reader, scope, removed)?;
     let id = args.as_json()["id"].as_str().ok_or(FAILED)?;
     let rowid: i64 = id.parse().map_err(|_| NOT_FOUND)?;
     if rowid.to_string() != id {
@@ -1787,6 +1845,62 @@ mod tests {
             ),
             json!({"type":"error","code":"ability_item_not_found"})
         );
+        helper.close();
+    }
+
+    #[test]
+    fn a_saved_pick_of_an_account_later_removed_from_mail_is_stale_for_every_read() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let mut helper = fx.start();
+        let scope = json!({"mailbox":[WORK]});
+        let inbox = format!("imap://{WORK}/INBOX");
+        let reads = [
+            ("messages.get", json!({"id":"1"})),
+            ("messages.list", json!({"mailbox":inbox})),
+            ("mailboxes.list", json!({})),
+        ];
+        for (op, args) in &reads {
+            host_result(&mut helper, Token::Mail, op, args.clone(), scope.clone());
+        }
+        // The person removes the account from Mail. Mail keeps its index rows
+        // and the message, but Accounts4 drops the account's row.
+        Connection::open(fx.home.join(ACCOUNTS4))
+            .unwrap()
+            .execute("DELETE FROM ZACCOUNT WHERE ZIDENTIFIER = ?1", [WORK])
+            .unwrap();
+        for (op, args) in &reads {
+            assert_eq!(
+                helper.call(Token::Mail, op, args.clone(), scope.clone()),
+                stale(),
+                "{op}"
+            );
+        }
+        let count = helper.call(
+            Token::Mail,
+            "desk.mailbox_counts",
+            json!({"mailbox":inbox}),
+            scope.clone(),
+        );
+        if cfg!(feature = "desk-probe") {
+            assert_eq!(count, stale());
+        } else {
+            assert_eq!(count, failure());
+        }
+        // Local mailboxes never have a row to lose and stay readable.
+        host_result(
+            &mut helper,
+            Token::Mail,
+            "mailboxes.list",
+            json!({}),
+            json!({"mailbox":["local://"]}),
+        );
+        // Without a readable Accounts4 nothing is refused for a missing row:
+        // that case keeps the fallback behaviour.
+        fs::remove_file(fx.home.join(ACCOUNTS4)).unwrap();
+        for (op, args) in &reads {
+            host_result(&mut helper, Token::Mail, op, args.clone(), scope.clone());
+        }
         helper.close();
     }
 

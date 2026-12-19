@@ -62,6 +62,28 @@ for example, “Choose at least one calendar first.” The Cingulate card's
 greyed Allow reads “Choose at least one calendar first.” The noun is display
 only and is not part of `picks_digest`.
 
+### Mail accounts on macOS (`management/mail/`)
+
+On macOS the built-in Mail ability offers accounts, not mailboxes: the
+section keeps key `mailbox` but its label is "Accounts it may read" and its
+`item_noun` is `account`. These samples are synthetic: two accounts both
+named "Gmail".
+
+| File | Shows |
+| --- | --- |
+| `choices.request` | The `choices` request for `@cortexkit/ability-mail`. |
+| `choices.reply` | Each option carries `detail`, the account's address, under its label. Labels still get the ` · 1`, ` · 2` suffixes that keep duplicates apart. |
+| `choices.no-detail.reply` | Control: the same offer from a source that sends no `detail`. Options are otherwise identical, ids included. |
+| `grant.request` | A client that ignores `detail` picks the second option from the control reply. |
+| `grant.reply` | The current handler, whose source sends `detail`, grants that pick. |
+| `choices.granted.reply` | The saved pick is the same account (the second option). |
+
+`detail` is an optional option member. It is present only when the source
+names one, and option ids and `reach_digest` don't depend on it, so a client
+that ignores it can still grant. Like `item_noun`, it rides on the card's
+`card_picks` options, but unlike `item_noun` it is part of `picks_digest`,
+because it is shown with the option.
+
 The parameter and pick refusals have request and reply files with the same
 stem. `missing_ability` gives `ability_unknown` when there was no grant and
 `ability_not_installed` when removal clears a saved grant. `retired_method`

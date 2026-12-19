@@ -1,6 +1,7 @@
 use super::*;
 
 mod grant;
+mod mail_samples;
 mod paired_devices;
 mod samples;
 
