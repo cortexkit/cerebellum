@@ -5169,16 +5169,13 @@ async fn the_settlement_note_prints_on_a_tabs_first_read_after_each_claim() {
         second_text.contains("Go"),
         "the page itself still prints: {second_text}"
     );
-    // Only the settlement text lines go: both structured replies say the settlement
-    // was not observed, and apart from the snapshot's identity they match.
+    // Only the settlement text lines go: neither structured reply repeats the
+    // fixed note, and apart from the snapshot's identity they match.
     for reply in [&first, &second] {
         let structured = &reply["structuredContent"];
         assert_eq!(structured["outcome"], "ok", "{reply}");
-        assert_eq!(structured["settled"], false, "{reply}");
-        assert_eq!(
-            structured["settlement_reason"],
-            "Page settlement is not observed on the person's browser."
-        );
+        assert!(structured.get("settled").is_none(), "{reply}");
+        assert!(structured.get("settlement_reason").is_none(), "{reply}");
         assert!(crate::browser::validate_user_browser_result("snapshot", structured).is_ok());
     }
     assert_eq!(
@@ -5263,8 +5260,8 @@ async fn concurrent_reads_omit_the_note_only_on_a_tabs_second_read() {
     assert_eq!(other["structuredContent"]["outcome"], "ok", "{other}");
     assert!(!content_text(&again).contains(SETTLEMENT_NOTE), "{again}");
     assert!(content_text(&other).contains(SETTLEMENT_NOTE), "{other}");
-    assert_eq!(again["structuredContent"]["settled"], false);
-    assert_eq!(other["structuredContent"]["settled"], false);
+    assert!(again["structuredContent"].get("settled").is_none());
+    assert!(other["structuredContent"].get("settled").is_none());
 }
 
 /// The person's-browser screenshot leaves with a handle whose bytes are exactly
