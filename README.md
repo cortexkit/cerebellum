@@ -69,9 +69,11 @@ Monitoring permission for `ck-cerebellum`, granted in System Settings.
 On Windows, once desktop apps are available, an agent can read, press and fill
 in packaged apps such as Settings or Calculator after you open them yourself.
 It can't open them for you. Only apps signed by the Microsoft Store or by
-Windows whose files your other programs can't change are allowed; developer-mode
-and sideloaded apps are refused, and so are apps whose files Windows won't let
-Browser and Computer Use check.
+Windows are allowed, and only while the program running is one from the app's
+own install folder; developer-mode and sideloaded apps are refused, and so are
+apps that keep a copy of their files elsewhere or that Windows reports as
+damaged. Windows Security and the sign-in, lock and account screens are
+refused even with your approval.
 
 In builds that enable the macOS Mail and Messages readers, those readers
 require system SQLite 3.37 or newer. Older versions do not provide the table
