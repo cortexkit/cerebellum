@@ -777,15 +777,45 @@ async fn admitted_flow_label_cannot_purge_a_runner_chats_handles() {
     assert_ne!(flow.identity.conversation_key, CHAT);
 }
 
-#[tokio::test]
-async fn flow_parent_admission_refuses_bind_before_execution() {
+fn management() -> RouteTarget {
+    RouteTarget::ManagementSurface {
+        module_id: "cerebellum".into(),
+    }
+}
+
+/// Parent links a flow may not bind under: unverified, ended, or a state and a
+/// parent that do not agree.
+fn unavailable_parent_links() -> Vec<(Option<ScopeParent>, Option<ParentState>)> {
     let parent = ScopeParent::new(reserved("prefrontal"), "parent-chat", 4);
-    for (link, state) in [
+    vec![
         (Some(parent.clone()), Some(ParentState::Ended)),
         (Some(parent.clone()), Some(ParentState::Pending)),
         (Some(parent), None),
         (None, Some(ParentState::Linked)),
-    ] {
+    ]
+}
+
+/// The bind is refused with the same reason a call on such a route gets at
+/// dispatch, and nothing is bound.
+fn assert_parent_not_linked_bind(planes: &Planes, bind: &Frame, state: Option<ParentState>) {
+    assert_eq!(
+        bind.header.ty,
+        FrameType::Error,
+        "{state:?}: {}",
+        body(bind)
+    );
+    assert_eq!(body(bind)["code"], "run_parent_not_linked", "{state:?}");
+    assert_eq!(
+        body(bind)["message"],
+        "the run requires a linked parent head scope",
+        "{state:?}"
+    );
+    assert!(planes.routes.accepted_bind_for_test(9, 3).is_none());
+}
+
+#[tokio::test]
+async fn flow_parent_admission_refuses_bind_before_execution() {
+    for (link, state) in unavailable_parent_links() {
         let (planes, launcher) = flow_planes();
         seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
         let stamp = installed_flow_stamp("basal", false)
@@ -800,12 +830,53 @@ async fn flow_parent_admission_refuses_bind_before_execution() {
             body(&bind),
             body(&launch),
         );
-        assert_eq!(bind.header.ty, FrameType::Error, "{}", body(&bind));
-        assert_eq!(body(&bind)["code"], "principal_denied");
-        assert!(planes.routes.accepted_bind_for_test(9, 3).is_none());
+        assert_parent_not_linked_bind(&planes, &bind, state);
         assert_eq!(launch.header.ty, FrameType::Error, "{}", body(&launch));
         assert_eq!(body(&launch)["code"], "route_not_bound");
         assert!(launcher.effects.lock().unwrap().is_empty());
+    }
+}
+
+/// A standing-grant question the agent's grant answers `yes`, so a served
+/// query is told apart from a refused one by its verdict.
+fn flow_would_ask_params() -> Value {
+    json!({"agent_id":basal_flow_scope::AGENT,"flow_id":basal_flow_scope::FLOW_ID,
+        "items":[{"tool":"browser_use","target":"https://page.example:8443","level":2}]})
+}
+
+#[tokio::test]
+async fn flow_parent_admission_refuses_management_bind_before_any_read() {
+    for (link, state) in unavailable_parent_links() {
+        let (planes, _) = flow_planes();
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        let stamp = installed_flow_stamp("basal", false)
+            .with_parent(link)
+            .with_parent_state(state);
+        let bind =
+            bind_flow_wire_reply(&planes, Some(stamp), reserved("basal"), management()).await;
+        assert_parent_not_linked_bind(&planes, &bind, state);
+        let query = flow_permission_query(&planes, 2, flow_would_ask_params()).await;
+        assert_eq!(query["code"], "route_not_bound", "{state:?}: {query}");
+    }
+}
+
+#[tokio::test]
+async fn flow_parent_admission_binds_management_without_or_with_a_linked_parent() {
+    for parent_owner in [None, Some("basal"), Some("prefrontal")] {
+        let (planes, _) = flow_planes();
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        let mut stamp = installed_flow_stamp("basal", false);
+        if let Some(owner) = parent_owner {
+            stamp = stamp
+                .with_parent(Some(ScopeParent::new(reserved(owner), "parent-chat", 4)))
+                .with_parent_state(Some(ParentState::Linked));
+        }
+        bind_flow_wire_target(&planes, Some(stamp), reserved("basal"), management()).await;
+        let query = flow_permission_query(&planes, 2, flow_would_ask_params()).await;
+        assert_eq!(
+            query["items"][0]["verdict"], "yes",
+            "{parent_owner:?}: {query}"
+        );
     }
 }
 
@@ -872,7 +943,11 @@ async fn flow_parent_admission_keeps_own_scope_and_standing_grant() {
         assert_eq!(accepted.identity.agent_project_id, basal_flow_scope::AGENT);
         assert_eq!(
             accepted.identity.conversation_key,
-            format!("flow:1:5:basal:32:{}:6:flow-x", stamp.scope_ref),
+            format!(
+                "flow:1:5:basal:32:{}:6:flow-x:agent:10:{}",
+                stamp.scope_ref,
+                basal_flow_scope::AGENT
+            ),
         );
         let result = flow_wire_call(
             &planes,
@@ -929,6 +1004,61 @@ async fn flow_epoch_cleanup_closes_only_the_advanced_owners_browser() {
     .await
     .expect("the previous Basal epoch's browser was not closed");
     assert!(planes.sessions.has_open_session(&keys[1]));
+}
+
+/// The daemon can change a live flow scope's agent or delegation without
+/// advancing its epoch, and the flow's browser outlives the routes it drains.
+/// A route bound after the change must get its own browser under the new
+/// agent's profile, never the one launched for the previous agent.
+#[tokio::test]
+async fn flow_agent_change_in_one_epoch_never_reaches_the_previous_agents_browser() {
+    const OTHER_AGENT: &str = "ag_other";
+    let (planes, launcher) = flow_planes();
+    seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+    seed_standing_grant_for(&planes, OTHER_AGENT);
+    let first = installed_flow_stamp("basal", false);
+    let mut other_agent = first.clone();
+    other_agent.attributes.agent_id = Some(OTHER_AGENT.into());
+    let mut undelegated = first.clone();
+    undelegated.attributes.delegates = false;
+    let mut keys = Vec::new();
+    for (channel, stamp) in [
+        (FLOW, first),
+        (FLOW + 1, other_agent),
+        (FLOW + 2, undelegated),
+    ] {
+        bind(
+            &planes,
+            channel,
+            "basal",
+            "same-opener-label",
+            Some(stamp),
+            CallMode::Flow,
+            tools(),
+        )
+        .await;
+        let facts = planes.routes.accepted_bind_for_test(channel, 3).unwrap();
+        keys.push(facts.identity.conversation_key);
+    }
+    launch_on(&planes, FLOW).await;
+    // Before the agent was part of the key, this launch answered
+    // `browser_session_exists` with the first agent's browser.
+    launch_on(&planes, FLOW + 1).await;
+    let launches = launcher.accepted_launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 2);
+    for (launch, agent) in launches.iter().zip([basal_flow_scope::AGENT, OTHER_AGENT]) {
+        assert_eq!(
+            launch.identity.logical_profile_key(),
+            Some((agent.into(), "default".into()))
+        );
+    }
+    assert_ne!(keys[0], keys[1]);
+    // A flow that stops delegating acts for no agent and reaches neither
+    // agent's browser.
+    assert!(keys[2] != keys[0] && keys[2] != keys[1]);
+    assert!(planes.sessions.has_open_session(&keys[0]));
+    assert!(planes.sessions.has_open_session(&keys[1]));
+    assert!(!planes.sessions.has_open_session(&keys[2]));
 }
 
 /// Daemons before 0.61.4 answer `live` for a scope whose deadline has passed

@@ -285,16 +285,24 @@ pub(super) async fn handle_control_request(
             } else {
                 false
             };
-            if surface == RouteSurface::Tools
-                && scope
-                    .as_ref()
-                    .is_some_and(cerebellum_core::identity::flow_parent_not_admitted)
+            // A flow under a pending, ended or inconsistent parent link binds on
+            // no surface. Management serves session reads and narrowing
+            // operations, so admitting it there would act under the same
+            // unavailable parent that the tool surface refuses. The code matches
+            // the refusal a call on such a route gets at dispatch.
+            if scope
+                .as_ref()
+                .is_some_and(cerebellum_core::identity::flow_parent_not_admitted)
             {
-                return send_principal_denied(
+                let refusal = crate::codemode::ParentRefusal::NotLinked;
+                return send_route_error(
                     writer,
                     frame.header.ver,
+                    0,
+                    0,
                     frame.header.corr,
-                    &principal,
+                    refusal.code(),
+                    refusal.message(),
                 )
                 .await;
             }
