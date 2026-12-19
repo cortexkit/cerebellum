@@ -94,7 +94,7 @@ async fn assert_fence_on_open_prevents_consent_request(need: GrantNeed) {
 
     let service = ScriptedCingulate::new();
     service.then(wire::CONSENT_REQUEST, Reply::Transport);
-    let (_scratch, store) = crate::test_support::grant_store_fenced_on_open(&service);
+    let (_scratch, store) = crate::agent_grants::fenced_fixture::store_fenced_on_open(&service);
     let grants = Arc::new(
         ComputerGrants::open(
             Arc::new(InMemoryGrantStorage::new()),

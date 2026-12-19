@@ -26,7 +26,7 @@ async fn asked_ahead_open_grant_fence_on_open_prevents_consent_request() {
 
     let service = ScriptedCingulate::new().advertise_answer_uptime();
     service.then(CONSENT_REQUEST, Reply::Transport);
-    let (_scratch, store) = crate::test_support::grant_store_fenced_on_open(&service);
+    let (_scratch, store) = crate::agent_grants::fenced_fixture::store_fenced_on_open(&service);
     let mut planes = open_grant_planes().with_cingulate(
         Arc::new(service.clone()),
         Arc::new(BrowserApprovalRegistry::default()),

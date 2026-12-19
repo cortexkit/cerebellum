@@ -336,7 +336,8 @@ async fn agent_browser_fence_on_open_prevents_consent_request() {
         .script
         .advertise_answer_uptime()
         .then(CONSENT_REQUEST, Reply::Transport);
-    let (_scratch, store) = crate::test_support::grant_store_fenced_on_open(&consent.script);
+    let (_scratch, store) =
+        crate::agent_grants::fenced_fixture::store_fenced_on_open(&consent.script);
     let (mut planes, page, _) =
         fixture_service(&consent, Planes::short_test_browser_config()).await;
     planes.management = Arc::new(

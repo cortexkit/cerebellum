@@ -648,7 +648,7 @@ async fn user_browser_fence_on_open_prevents_consent_request() {
 
     let service = ScriptedCingulate::new().advertise_answer_uptime();
     service.then(wire::CONSENT_REQUEST, Reply::Transport);
-    let (_scratch, store) = crate::test_support::grant_store_fenced_on_open(&service);
+    let (_scratch, store) = crate::agent_grants::fenced_fixture::store_fenced_on_open(&service);
     let fixture = Fixture::with_agent_grants(Some(Arc::new(service.clone())), Some(store));
 
     let (reply, _) = fixture
