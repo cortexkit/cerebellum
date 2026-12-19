@@ -664,9 +664,15 @@ async fn serves_binds_health_and_outbound_routes(test: &str, registration_channe
     let probe = {
         let fixture = std::sync::Arc::clone(&fixture);
         tokio::spawn(async move {
-            // Let the binds reach the module first, so the probe queues behind them.
+            // Give the binds time to reach the module before probing its health.
             sleep(Duration::from_millis(100)).await;
-            fixture.health().await
+            let (elapsed, health) = fixture.health().await;
+            // Log here so a slow bind cannot hide an already answered probe.
+            eprintln!(
+                "{path} launch: health.check during the binds answered in {elapsed:?}: frame={}, status={}, detail={}",
+                health["frame"], health["status"], health["detail"]
+            );
+            (elapsed, health)
         })
     };
     let mut routes = Vec::new();
@@ -677,12 +683,12 @@ async fn serves_binds_health_and_outbound_routes(test: &str, registration_channe
         eprintln!("{path} launch: head route.bind acknowledged in {elapsed:?}");
         assert!(
             elapsed < ANSWER_BUDGET,
-            "cerebellum acknowledged a head route.bind only after {elapsed:?}"
+            "cerebellum acknowledged a head route.bind only after {elapsed:?}; concurrent health probe finished: {}",
+            probe.is_finished()
         );
         routes.push(route);
     }
     let (elapsed, health) = probe.await.unwrap();
-    eprintln!("{path} launch: health.check during the binds answered in {elapsed:?}");
     assert_eq!(health["frame"], "Response", "{health}");
     assert!(
         elapsed < ANSWER_BUDGET,
