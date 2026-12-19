@@ -90,8 +90,48 @@ self_test() (
   fi
 )
 
+# Check the real release_build from clean-env.sh against a stand-in
+# release-build.sh in a scratch tree: a run that exits 0 without the success
+# marker must be refused, whatever it printed, and the marker must not reach
+# the caller.
+launcher_test() (
+  tree="$scratch/launcher"
+  mkdir -p "$tree/scripts/release"
+  cp "$here/release/clean-env.sh" "$tree/scripts/release/"
+  cat > "$tree/scripts/release-build.sh" <<'EOF'
+source "$(dirname "${BASH_SOURCE[0]}")/release/clean-env.sh"
+case $1 in
+  silent) exit 0 ;;
+  unfinished) echo partial; exit 0 ;;
+  finished) echo no; printf '%s\n' "$RELEASE_SUCCESS_MARKER" ;;
+  failed) echo 'stand-in failure' >&2; exit 3 ;;
+esac
+EOF
+  source "$tree/scripts/release/clean-env.sh"
+  failures=0
+  # expect NAME STATUS OUTPUT MODE
+  expect() {
+    local status=0 output
+    output=$(release_build "$4" 2>&1) || status=$?
+    if [[ $status == "$2" && $output == "$3" ]]; then
+      printf 'launcher test ok: %s\n' "$1"
+    else
+      printf 'launcher test FAILED: %s: status %s, output %q\n' "$1" "$status" "$output" >&2
+      failures=$((failures + 1))
+    fi
+  }
+  expect 'a silent exit 0 is refused' 1 "$RELEASE_UNFINISHED_ERROR" silent
+  expect 'output without the marker is refused' 1 "partial"$'\n'"$RELEASE_UNFINISHED_ERROR" unfinished
+  expect 'a finished run succeeds with the marker removed' 0 no finished
+  expect 'a failing status passes through' 3 'stand-in failure' failed
+  if (( failures > 0 )); then
+    printf 'launcher test: %s checks failed\n' "$failures" >&2
+    exit 1
+  fi
+)
+
 if [[ ${1:-} == --self-test ]]; then
-  if self_test; then
+  if self_test && launcher_test; then
     finished=1
     exit 0
   fi
