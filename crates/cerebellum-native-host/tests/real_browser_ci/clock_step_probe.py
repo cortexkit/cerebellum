@@ -240,7 +240,9 @@ def run(call, exited, wait_for, clock=None):
         tab_b = None
         try:
             a = tab(tab_a, site_a, "tab-a")
-            # Measuring tab A first also makes Chrome convert a stamp before the step.
+            # Measuring tab A first also makes Chrome convert a stamp before the
+            # step. Chrome 151 and earlier fixed the browser's conversion offset
+            # at its first use; later versions convert at each dispatch.
             measured(a, "tab-a-before-step")
 
             summary["sync"] = clock.stop_sync()
