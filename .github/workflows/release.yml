@@ -418,15 +418,16 @@ jobs:
           source scripts/release/clean-env.sh
           readers=$(release_build --readers-bound)
           if [[ "$readers" == yes ]]; then
-            binaries+=(ck-cerebellum-fda)
+            binaries+=(ck-cerebellum-pim ck-cerebellum-fda)
           fi
+          # Entitlements per binary come from one script, which the archive
+          # check below and scripts/stage.sh also ask.
+          app_commands=$(release_build --app-commands-bound)
           for binary in "${binaries[@]}"; do
-            bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/$binary" "assets/$binary-$PLATFORM.zip"
+            entitlements=$(bash scripts/release/signing-inputs.sh entitlements "$app_commands" "$binary")
+            bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/$binary" "assets/$binary-$PLATFORM.zip" \
+              ${entitlements:+"$entitlements"}
           done
-          if [[ "$readers" == yes ]]; then
-            bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/ck-cerebellum-pim" \
-              "assets/ck-cerebellum-pim-$PLATFORM.zip" crates/cerebellum-ability-pim/entitlements.plist
-          fi
 
       - name: Remove temporary macOS signing credentials
         if: ${{ always() && runner.os == 'macOS' && github.event_name == 'push' }}
@@ -507,11 +508,15 @@ jobs:
               image="$wrapper/$binary$suffix"
               if [[ "$RUNNER_OS" == macOS ]]; then
                 if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-                  # Only the PIM helper is signed with entitlements, exactly those in its entitlements.plist.
-                  reviewed=()
-                  if [[ "$binary" == ck-cerebellum-pim ]]; then
-                    reviewed=(--entitlements ../crates/cerebellum-ability-pim/entitlements.plist)
+                  # Exactly the entitlements and Info.plist the signing step used for this binary.
+                  if [[ -z "${app_commands:-}" ]]; then
+                    app_commands=$(cd .. && source scripts/release/clean-env.sh && release_build --app-commands-bound)
                   fi
+                  checks=$(bash ../scripts/release/signing-inputs.sh check-args "$app_commands" "$binary")
+                  reviewed=()
+                  while IFS= read -r argument; do
+                    [[ -z "$argument" ]] || reviewed+=("$argument")
+                  done <<< "$checks"
                   bash ../scripts/check-placed-hardening.sh "${reviewed[@]}" "$image"
                 fi
               elif [[ -n "$BRIDGE_REVIEW" ]]; then

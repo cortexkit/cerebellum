@@ -476,6 +476,9 @@ run_phase "cargo test --locked -p cerebellum --features test-observer --test con
 # environment failure in those tools cannot prevent the workspace suite running.
 run_phase "scripts/train-push-lock.test.sh" \
   scripts/train-push-lock.test.sh
+# Its signing answers run on any host; its signature proofs need macOS.
+run_phase "scripts/test-app-commands-signing.sh" \
+  scripts/test-app-commands-signing.sh
 if [ "$(uname -s)" = Darwin ]; then
   run_phase "scripts/check-placed-hardening.test.sh" \
     scripts/check-placed-hardening.test.sh

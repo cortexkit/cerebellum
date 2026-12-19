@@ -25,6 +25,10 @@ pub(super) use send::Services as SendServices;
 const ADAPTER_BUDGET: Duration = Duration::from_secs(20);
 // Leave time for the cutoff timer to wake and the blocking delete task to start.
 const DELETE_START_MARGIN: Duration = Duration::from_millis(400);
+/// Where the person allows the module to control Mail after macOS refused it.
+/// The Automation list names the module by its display name or by its file
+/// name, so both are given.
+const AUTOMATION_PERMISSION_REMEDY: &str = "Browser and Computer Use isn't allowed to control Mail. To allow it, open System Settings > Privacy & Security > Automation, find Browser and Computer Use or ck-cerebellum, and turn on Mail.";
 
 pub(crate) struct Refusal {
     pub(super) code: &'static str,
@@ -66,6 +70,8 @@ impl Refusal {
             reply["message"] = json!("An unsaved outgoing message may remain in Apple Mail.");
         } else if self.code == "mail_failed" {
             reply["message"] = json!("No draft was created and no email was sent in Apple Mail.");
+        } else if self.code == "automation_permission_required" {
+            reply["message"] = json!(AUTOMATION_PERMISSION_REMEDY);
         }
         reply
     }
@@ -558,5 +564,23 @@ impl<A: Adapter> Work<A> {
         } else {
             self.budget.cutoff(reserve)
         }
+    }
+}
+
+#[cfg(test)]
+mod remedy_tests {
+    use super::*;
+
+    #[test]
+    fn an_automation_refusal_tells_the_person_where_to_allow_mail() {
+        let reply = MailError::AutomationDenied.refusal().reply();
+        assert_eq!(reply["outcome"], "automation_permission_required");
+        let message = reply["message"].as_str().expect("a remedy message");
+        assert!(
+            message.contains("System Settings > Privacy & Security > Automation"),
+            "{message}"
+        );
+        assert!(message.contains("ck-cerebellum"), "{message}");
+        assert!(message.contains("turn on Mail"), "{message}");
     }
 }

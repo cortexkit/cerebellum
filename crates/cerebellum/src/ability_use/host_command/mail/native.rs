@@ -27,7 +27,14 @@ impl From<NativeError> for MailError {
             NativeError::IdentityChanged => Self::IdentityChanged,
             NativeError::Expired => Self::Expired,
             NativeError::BuildFailed => Self::BuildFailed,
-            NativeError::Transport(-1743) | NativeError::Reply(-1743) => Self::AutomationDenied,
+            // -1743 (errAEEventNotPermitted): macOS refused the event, because
+            // the person turned Mail off for this program under Automation or
+            // because it refused without asking. -1744
+            // (errAEEventWouldRequireUserConsent): macOS would have to ask the
+            // person first. Either way the person allows it in System Settings.
+            NativeError::Transport(-1743 | -1744) | NativeError::Reply(-1743 | -1744) => {
+                Self::AutomationDenied
+            }
             NativeError::ObjectGone => Self::ObjectGone,
             NativeError::Transport(_) | NativeError::Reply(_) | NativeError::BadReply => {
                 Self::Failed
@@ -138,5 +145,25 @@ impl Adapter for Native {
     fn delete(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError> {
         let process = self.process(time)?;
         time.native(|window| process.delete(target, window))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_automation_refusals_become_the_permission_refusal() {
+        for code in [-1743, -1744] {
+            for error in [NativeError::Transport(code), NativeError::Reply(code)] {
+                assert!(
+                    MailError::from(error) == MailError::AutomationDenied,
+                    "{error:?}"
+                );
+            }
+        }
+        for error in [NativeError::Transport(-600), NativeError::Reply(-1745)] {
+            assert!(MailError::from(error) == MailError::Failed, "{error:?}");
+        }
     }
 }

@@ -22,6 +22,7 @@ fn main() {
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
     bind_app_commands_review();
+    bind_module_info_plist();
     bind_macos_ability_readers_review();
 
     build_provenance::bind();
@@ -55,6 +56,48 @@ fn bind_app_commands_review() {
             "{KEY}=app-commands-ci is for tests only and must not be used in a release build"
         );
         println!("cargo:rustc-cfg=app_commands_reviewed");
+    }
+}
+
+/// Whether a macOS ck-cerebellum built with the app-commands key embeds
+/// `resources/ck-cerebellum-Info.plist`. macOS shows that file's
+/// NSAppleEventsUsageDescription in the prompt that asks the person to let
+/// the module control Mail; without a usage description a hardened program
+/// is refused (-1743) and no prompt appears.
+///
+/// It stays off until a measurement on a real Mac shows what an embedded
+/// CFBundleIdentifier does to the person's existing grants. Today macOS files
+/// the Accessibility, Screen Recording and Input Monitoring grants under the
+/// module's file path; with a bundle identifier it may file them under that
+/// identifier instead, and the existing grants would stop applying.
+///
+/// scripts/release/signing-inputs.sh reads this exact line to decide whether
+/// a signed module must carry the Info.plist, so change only its value.
+const EMBED_MODULE_INFO_PLIST: bool = false;
+
+fn bind_module_info_plist() {
+    const PLIST: &str = "resources/ck-cerebellum-Info.plist";
+    println!("cargo:rerun-if-changed={PLIST}");
+    let bound = std::env::var("CEREBELLUM_APP_COMMANDS_REVIEW_REVISION")
+        .is_ok_and(|revision| !revision.trim().is_empty());
+    if !EMBED_MODULE_INFO_PLIST
+        || !bound
+        || std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+    {
+        return;
+    }
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("Cargo sets the manifest dir");
+    let plist = std::path::Path::new(&manifest_dir).join(PLIST);
+    // Only the module binary: examples, tests and helpers keep their own
+    // identities. -Xlinker pairs keep a comma in the path from splitting it.
+    for arg in [
+        "-sectcreate",
+        "__TEXT",
+        "__info_plist",
+        plist.to_str().expect("UTF-8 manifest path"),
+    ] {
+        println!("cargo:rustc-link-arg-bin=ck-cerebellum=-Xlinker");
+        println!("cargo:rustc-link-arg-bin=ck-cerebellum={arg}");
     }
 }
 

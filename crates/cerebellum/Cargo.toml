@@ -198,6 +198,11 @@ path = "examples/mail_desk_check.rs"
 required-features = ["desk-probe"]
 
 [[example]]
+name = "ae_permission_probe"
+path = "examples/ae_permission_probe.rs"
+required-features = ["desk-probe"]
+
+[[example]]
 name = "stuck_app_desk_probe"
 test = true
 
