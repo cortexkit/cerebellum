@@ -71,7 +71,7 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
     assert_eq!(route.methods(), ["catalog.read_blob"; 4]);
 
     consumer
-        .reconcile_installations(Some("next"), Instant::now() + Duration::from_secs(10))
+        .reconcile_installations(Some("next"), untimed_deadline())
         .await
         .unwrap();
     assert_eq!(&route.methods()[4..], [INSTALL, ACK]);

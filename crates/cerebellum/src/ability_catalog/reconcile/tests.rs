@@ -267,13 +267,15 @@ fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Rou
     )
 }
 
+/// The deadline for a reconcile, prefetch or catalog read whose timing the
+/// test does not check.
+fn untimed_deadline() -> Instant {
+    Instant::now() + crate::test_support::UNTIMED_CALL_BUDGET
+}
+
 async fn run(install: &Arc<Reconciler>, route: &Route, marker: &str) -> Result<(), Failure> {
     install
-        .reconcile(
-            route,
-            Some(marker),
-            Instant::now() + Duration::from_secs(10),
-        )
+        .reconcile(route, Some(marker), untimed_deadline())
         .await
 }
 
@@ -495,7 +497,7 @@ async fn blocked_ack_discards_pending_keeps_copies_and_retries_only_after_revisi
 
     let same = unchanged();
     install
-        .reconcile(&same, None, Instant::now() + Duration::from_secs(10))
+        .reconcile(&same, None, untimed_deadline())
         .await
         .unwrap();
     run(&install, &same, "marker-1").await.unwrap();

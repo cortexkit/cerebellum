@@ -302,7 +302,10 @@ async fn wait_for_watch_attempt(bus: &mut Driver, phase: &str) {
 #[tokio::test]
 async fn last_clear_failure_converges_on_reconnect() {
     let mut rig = Rig::new(false, true);
-    let (task, bus) = rig.watch();
+    let (task, mut bus) = rig.watch();
+    // The startup refresh installs the fixture first; give that the hang
+    // guard so the short report wait covers only reporting.
+    wait_for_watch_attempt(&mut bus, "initial connection").await;
     rig.report(SYNC).await;
     let agent = user(1);
     rig.on(ROOT, &agent);
@@ -327,7 +330,10 @@ async fn last_clear_failure_converges_on_reconnect() {
 #[tokio::test]
 async fn lost_set_reply_then_offline_turn_off_and_restart_clears_index() {
     let mut rig = Rig::new(false, true);
-    let (task, _bus) = rig.watch();
+    let (task, mut bus) = rig.watch();
+    // The startup refresh installs the fixture first; give that the hang
+    // guard so the short report wait covers only reporting.
+    wait_for_watch_attempt(&mut bus, "initial connection").await;
     rig.report(SYNC).await;
     let agent = user(1);
     rig.fault(SET, Fault::LostReply);
@@ -340,7 +346,8 @@ async fn lost_set_reply_then_offline_turn_off_and_restart_clears_index() {
     assert_eq!(rig.index().len(), 1);
     stop(task).await;
     rig.install = rig.home.load();
-    let (task, _bus) = rig.watch();
+    let (task, mut bus) = rig.watch();
+    wait_for_watch_attempt(&mut bus, "after restart").await;
     let sync = rig.report(SYNC).await;
     assert_eq!(sync["users"], json!([{"kind":"agent","id":agent}]));
     assert_eq!(sync["uses"], json!([]));
