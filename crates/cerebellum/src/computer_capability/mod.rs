@@ -2903,11 +2903,9 @@ fn running_apps_text(apps: &[RunningApp]) -> String {
 /// concluded from the absence.
 fn unreadable_application_reply(error: AppStateReadError) -> Value {
     let remedy = match error {
-        AppStateReadError::AccessibilityNotPermitted => format!(
-            "On macOS, this module may not read other applications' accessibility trees; the \
-             {} permission must be granted to it again",
-            permissions::running_accessibility_pane_name()
-        ),
+        AppStateReadError::AccessibilityNotPermitted => {
+            permissions::running_accessibility_regrant_remedy()
+        }
         AppStateReadError::UnsupportedOnPlatform => {
             "this platform has no application-state reader".to_string()
         }
