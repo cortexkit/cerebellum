@@ -10,6 +10,15 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
 }
 
 /// Establish a private directory before the first durable write into it.
+///
+/// Only directories this call finds missing are flushed: each new directory
+/// and the existing parent that received the first new entry. When the whole
+/// path already exists nothing is synced, so routine opens at startup pay no
+/// directory flush (on macOS each one is a full drive-cache flush, tens of
+/// milliseconds). The residual risk: if a process crashed after creating a
+/// directory but before flushing its parent, a later call finds the directory
+/// present and does not flush it, so a power loss before any other write
+/// flushes that parent could still lose the entry.
 #[cfg(not(windows))]
 pub fn create_dir_all_durable(path: &Path) -> io::Result<()> {
     create_dir_all_and_sync(path, |directory| {
@@ -68,6 +77,9 @@ fn create_dir_all_and_sync(
             Err(error) => return Err(error),
         }
     };
+    if missing.is_empty() {
+        return Ok(());
+    }
 
     let mut created = Vec::new();
     let result = (|| {
@@ -567,6 +579,32 @@ mod tests {
         })
         .unwrap();
         assert_eq!(synced, [nested, journal, scratch.clone()]);
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn durable_creation_flushes_only_the_levels_it_creates() {
+        let scratch =
+            std::env::temp_dir().join(format!("private-fs-existing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let journal = scratch.join("journal");
+        let nested = journal.join("nested");
+        create_dir_all(&journal).unwrap();
+        let synced = std::cell::RefCell::new(Vec::new());
+        let record = |path: &Path| {
+            synced.borrow_mut().push(path.to_path_buf());
+            sync_directory(path)
+        };
+
+        // One new level: flush it and the existing parent that gained its entry.
+        create_dir_all_and_sync(&nested, record).unwrap();
+        assert_eq!(*synced.borrow(), [nested.clone(), journal.clone()]);
+
+        // Every component exists, so nothing changed and nothing is flushed.
+        synced.borrow_mut().clear();
+        create_dir_all_and_sync(&nested, record).unwrap();
+        create_dir_all_and_sync(&journal, record).unwrap();
+        assert_eq!(*synced.borrow(), Vec::<std::path::PathBuf>::new());
         fs::remove_dir_all(scratch).unwrap();
     }
 
