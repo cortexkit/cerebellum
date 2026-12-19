@@ -94,6 +94,31 @@ pub(super) fn password_element_id(reply: &Value) -> Option<&str> {
     })
 }
 
+/// How many numbered element lines the read's outline has.
+pub(super) fn element_count(reply: &Value) -> usize {
+    text(reply)
+        .lines()
+        .skip(1)
+        .filter(|line| numbered_line(line.trim_start()).is_some())
+        .count()
+}
+
+/// The first element whose description has `name` as a whole word, with
+/// words split at whitespace and quotes. Unlike `element_id`, a name that
+/// appears on several elements still finds the first of them.
+pub(super) fn first_element_named<'a>(reply: &'a Value, name: &str) -> Option<&'a str> {
+    text(reply)
+        .lines()
+        .skip(1)
+        .filter_map(|line| numbered_line(line.trim_start()))
+        .find(|(_, description)| {
+            description
+                .split(|ch: char| ch == '"' || ch.is_whitespace())
+                .any(|word| word == name)
+        })
+        .map(|(id, _)| id)
+}
+
 fn window_line(line: &str) -> Option<(&str, &str)> {
     let (id, description) = numbered_line(line)?;
     let title = if description == "window" {
@@ -311,5 +336,22 @@ mod tests {
             "Fixture · window \"{FIRST}\"\nvi1 window {FIRST}\n  vi2 text {SECOND}\n"
         ));
         assert!(fixture_root_element_ids(&child, FIRST, SECOND).is_err());
+    }
+
+    #[test]
+    fn windows_desk_packaged_reads_count_elements_and_find_a_control_by_whole_word() {
+        let read = json!({
+            "outcome": "completed",
+            "state_text": "Settings · window \"Settings\" · System\n\
+                vi1 window Settings\n  vi2 list item \"Systems\"\n  vi3 list item \"System\"\n  vi4 button System\n",
+        });
+        assert_eq!(element_count(&read), 4);
+        assert_eq!(first_element_named(&read, "System"), Some("vi3"));
+        assert_eq!(first_element_named(&read, "Home"), None);
+        assert_eq!(first_element_named(&read, "Syst"), None);
+        // The header names a window but is not an element.
+        let header_only = json!({"state_text": "Settings · window \"System\"\n"});
+        assert_eq!(element_count(&header_only), 0);
+        assert_eq!(first_element_named(&header_only, "System"), None);
     }
 }

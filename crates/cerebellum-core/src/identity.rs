@@ -852,14 +852,25 @@ pub fn runner_conversation_key(stamp: &subc_protocol::scope::ScopeStamp) -> Stri
 /// A flow's browser session belongs to the exact stamped owner, scope ref,
 /// epoch and flow ID, not an opener-supplied label. Byte lengths keep separators
 /// inside the opaque strings from changing the boundaries between them.
+///
+/// The key also names the agent the flow acts for: the stamped `agent_id` when
+/// the flow delegates, and no agent when it does not. The daemon may change a
+/// live scope's `agent_id` or `delegates` without advancing its epoch, and the
+/// browser outlives the routes it drains. Without the agent in the key, a route
+/// bound after such a change would reach the browser launched for the previous
+/// agent, with that agent's profile, cookies and logins.
 pub fn flow_conversation_key(stamp: &subc_protocol::scope::ScopeStamp) -> Option<String> {
     let Principal::Reserved { module_id: owner } = &stamp.owner else {
         return None;
     };
     let flow_id = stamp.attributes.flow_id.as_ref()?;
     let scope_ref = &stamp.scope_ref;
+    let acting_for = match stamp.attributes.agent_id.as_ref() {
+        Some(agent) if stamp.attributes.delegates => format!("agent:{}:{agent}", agent.len()),
+        _ => "no-agent".to_owned(),
+    };
     Some(format!(
-        "flow:{}:{}:{owner}:{}:{scope_ref}:{}:{flow_id}",
+        "flow:{}:{}:{owner}:{}:{scope_ref}:{}:{flow_id}:{acting_for}",
         stamp.scope_epoch,
         owner.len(),
         scope_ref.len(),
@@ -2105,6 +2116,47 @@ mod tests {
         ] {
             assert_ne!(key, flow_conversation_key(&other).unwrap(), "{other:?}");
         }
+    }
+
+    #[test]
+    fn flow_conversation_key_separates_the_agent_the_flow_acts_for() {
+        use subc_protocol::scope::ScopeAttributes;
+        let stamp = |agent: Option<&str>, delegates: bool| {
+            subc_protocol::scope::ScopeStamp::new(
+                Principal::Reserved {
+                    module_id: "basal".into(),
+                },
+                "flow-scope",
+                1,
+                subc_protocol::scope::ScopeKind::Head,
+            )
+            .with_attributes(
+                ScopeAttributes::new()
+                    .with_flow_id(Some("flow-x".into()))
+                    .with_agent_id(agent.map(str::to_owned))
+                    .with_delegates(delegates),
+            )
+        };
+        let key = |agent, delegates| flow_conversation_key(&stamp(agent, delegates)).unwrap();
+        let acting_for_a = key(Some("agent-a"), true);
+        assert_eq!(
+            acting_for_a,
+            "flow:1:5:basal:10:flow-scope:6:flow-x:agent:7:agent-a"
+        );
+        for (agent, delegates) in [
+            (Some("agent-b"), true),
+            (Some("agent-a"), false),
+            (None, true),
+            (None, false),
+            (Some(""), true),
+            (Some("no-agent"), true),
+        ] {
+            assert_ne!(acting_for_a, key(agent, delegates), "{agent:?} {delegates}");
+        }
+        // A flow that delegates nothing acts for no agent, whichever it names.
+        assert_eq!(key(Some("agent-a"), false), key(Some("agent-b"), false));
+        assert_eq!(key(Some("agent-a"), false), key(None, true));
+        assert_ne!(key(Some("no-agent"), true), key(None, false));
     }
 
     #[test]

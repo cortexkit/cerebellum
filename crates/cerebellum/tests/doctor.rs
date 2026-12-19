@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use cortexkit_doctor::{runner, FindingId, Mode};
-use cortexkit_doctor_conformance::{Adapter, Liveness, Outcome};
+use cortexkit_doctor_conformance::{Adapter, Outcome};
 
 #[allow(dead_code)]
 mod support;
@@ -105,21 +105,10 @@ struct Cerebellum;
 
 fn finding_id(id: &'static str) -> &'static FindingId {
     static PERMISSIONS: OnceLock<FindingId> = OnceLock::new();
-    static PROFILE: OnceLock<FindingId> = OnceLock::new();
     match id {
         "data.permissions_open" => PERMISSIONS.get_or_init(|| FindingId::new(id).unwrap()),
-        "profile_folder.not_identified" => PROFILE.get_or_init(|| FindingId::new(id).unwrap()),
         _ => panic!("unknown fixture finding"),
     }
-}
-
-fn liveness() -> &'static Liveness {
-    static LIVENESS: OnceLock<Liveness> = OnceLock::new();
-    LIVENESS.get_or_init(|| {
-        Liveness::FlockFile(PathBuf::from(
-            "cortexkit/cerebellum/browser/.ck-cerebellum-module.flock",
-        ))
-    })
 }
 
 fn seed_profile_mismatch(data: &Path) {
@@ -188,14 +177,6 @@ impl Adapter for Cerebellum {
         Some(finding_id("data.permissions_open"))
     }
 
-    fn needs_stop_id(&self) -> Option<&FindingId> {
-        Some(finding_id("profile_folder.not_identified"))
-    }
-
-    fn liveness(&self) -> Option<&Liveness> {
-        Some(liveness())
-    }
-
     fn non_prompting(&self) -> bool {
         true
     }
@@ -221,9 +202,8 @@ fn production_doctor_passes_read_only_conformance() {
             "check.full",
             "check.read_only",
             "cli.help",
-            "fix.module_running",
             "fix.no_change_on_refusal",
-            "fix.no_terminal",
+            "fix.no_presence_prompt",
             "fix.stale_digest",
             "manifest.digest",
             "manifest.valid",
@@ -231,6 +211,9 @@ fn production_doctor_passes_read_only_conformance() {
         ]
     );
     // No full-only finding has an automatic fix: deep journal damage is restored
-    // from backup rather than rewritten by the doctor.
-    assert_eq!(skipped, ["fix.full_recheck"]);
+    // from backup rather than rewritten by the doctor. No finding has a fix that
+    // needs the module stopped, so the module-running rule has nothing to try: a
+    // moved profile folder is reported, but accepted only on the person's
+    // approval card.
+    assert_eq!(skipped, ["fix.full_recheck", "fix.module_running"]);
 }

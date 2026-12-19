@@ -421,18 +421,27 @@ pub fn read_dos_path(path: &str) -> io::Result<DosPathReading> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     const ACCESS: u32 = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    // The trace names a failing component by its position (the drive root
+    // is 0), never by name: callers pass paths that can hold user names.
     let mut file = OpenOptions::new()
         .access_mode(ACCESS)
         .share_mode(SHARE_ALL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(format!("{VERBATIM}{}", &path[..3]))?;
+        .open(format!("{VERBATIM}{}", &path[..3]))
+        .inspect_err(|_error| crate::desk_note!("read_dos_path", "component=0 open: {_error:?}"))?;
     let mut names = path[3..]
         .split('\\')
         .filter(|name| !name.is_empty())
         .peekable();
     let mut identities = Vec::new();
     loop {
-        let tag = attribute_tag(&file)?;
+        let tag = attribute_tag(&file).inspect_err(|_error| {
+            crate::desk_note!(
+                "read_dos_path",
+                "component={} attributes: {_error:?}",
+                identities.len()
+            )
+        })?;
         let is_directory = tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Ok(DosPathReading {
@@ -441,7 +450,14 @@ pub fn read_dos_path(path: &str) -> io::Result<DosPathReading> {
                 is_directory,
             });
         }
-        identities.push(crate::file_identity(&file)?);
+        let identity = crate::file_identity(&file).inspect_err(|_error| {
+            crate::desk_note!(
+                "read_dos_path",
+                "component={} file ID: {_error:?}",
+                identities.len()
+            )
+        })?;
+        identities.push(identity);
         let Some(name) = names.next() else {
             return Ok(DosPathReading {
                 normalized: Some(final_path(&file, VOLUME_NAME_DOS)?),
@@ -452,7 +468,13 @@ pub fn read_dos_path(path: &str) -> io::Result<DosPathReading> {
         if !is_directory {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        file = open_relative_component(&file, name, ACCESS, SHARE_ALL)?;
+        file = open_relative_component(&file, name, ACCESS, SHARE_ALL).inspect_err(|_error| {
+            crate::desk_note!(
+                "read_dos_path",
+                "component={} open: {_error:?}",
+                identities.len()
+            )
+        })?;
     }
 }
 

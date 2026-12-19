@@ -21,7 +21,7 @@ Other modules it works with:
 - **Approvals** shows its approval cards, and you answer them there.
 - **The vault** receives the signed-in sessions it captures and supplies the saved logins it fills in.
 - **Chat Views** shows each browser and desktop action as a row in the conversation.
-- **Fonsos and Projects** supplies each Fonso's name and picture, which it shows on the Fonso's cursor.
+- **Agents and Projects** supplies each Fonso's name and picture, which it shows on the Fonso's cursor.
 - **Automations** can run browser and app actions in a flow, within approvals you have already given, since nobody is there to answer a card.
 - **Backup and Restore** includes journals and approvals, but excludes browser profiles because they hold signed-in sessions.
 
@@ -191,6 +191,8 @@ Programs running under your own account are a different matter:
 This includes a Fonso's own shell commands, which run as you. On Windows and Linux, treat anything a Fonso can run as able to reach the sign-ins in its own browser. The real protection is running those commands in a sandbox, which CortexKit is building.
 
 **App launches on Windows** check that the new process belongs to a Windows job (an operating-system group of processes), not that it belongs to Browser and Computer Use's own job. Under CortexKit's supervisor, the module's job forbids child processes from breaking away, so a newly launched app inherits that job.
+
+**Packaged apps on Windows** (Settings, Calculator, Notepad, Terminal, Photos and other Store apps) can be read, pressed and filled in once the person opens them; `open_app` refuses them and asks the person to open the app. A packaged app is used only after Windows' own records show it is signed by the Microsoft Store or by Windows, isn't a developer-mode registration, and is healthy, and after its program and every folder above it are confirmed to sit in Windows' protected app folders where the person's programs can't change them. Otherwise it is refused with its reason: `package_not_store_signed`, `package_status_bad`, `package_external_location`, `package_files_writable`, or `package_files_unreadable` when Windows won't let Browser and Computer Use check the app's files. The approval names the app and its publisher; "Always allow" binds to the package, its app and its publisher. The lock screen, sign-in and account prompts (LockApp, the work or school account broker, CloudExperienceHost, the credential dialog, AccountsControl), Windows Security, Search and the touch keyboard host are refused like the Start menu and taskbar, with or without the person's approval.
 
 **Mouse takeover on Linux (X11)** has two limits that come from X11 itself:
 

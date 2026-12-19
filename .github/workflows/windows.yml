@@ -305,6 +305,66 @@ jobs:
           $env:CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY = $null
           Test-Handoff agent-only
 
+  # Packaged apps (Settings, Calculator) on the hosted runners. These run as
+  # an administrator with UAC turned off, so every process gets an elevated,
+  # high-integrity token and Windows keeps no limited token to start a
+  # medium-integrity one from. The checks that need medium integrity (open_app
+  # on a closed packaged app, Settings and Calculator verified, read and
+  # pressed, or Calculator refused as unreadable) can't run here at all; they
+  # run in the desk check's --packaged-apps phase on a VM with UAC on. This
+  # job runs the package readings, which need no particular token, and the
+  # product's refusal of an elevated process. The refusal check is built with
+  # the desk-probe feature so it prints the package check's step trace.
+  windows-packaged-apps:
+    name: Windows packaged apps (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy: *windows-targets
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Require a native Rust host
+        run: |
+          if (-not ((rustc -vV) -contains 'host: ${{ matrix.target }}')) {
+            throw 'Expected a native Rust host: ${{ matrix.target }}'
+          }
+      # A test's own println can land between "test <name> ... " and "ok"
+      # under --nocapture, so each check below reads the summary line.
+      - name: Package readings
+        run: |
+          $cases = @(
+            'package_facts::tests::the_settings_registration_reads_as_a_system_package_under_the_windows_folder',
+            'package_facts::tests::an_unknown_full_name_is_an_error_not_a_registration',
+            'window_identity_facts::tests::direct_children_report_owner_and_class_but_not_grandchildren'
+          )
+          foreach ($case in $cases) {
+            $lines = cargo test --locked -p cerebellum-windows --lib $case -- --exact --nocapture --color never
+            $lines | Write-Host
+            if ($LASTEXITCODE -ne 0 -or -not ($lines -cmatch '^test result: ok\. 1 passed; 0 failed;')) {
+              throw "Missing or failed package reading: $case"
+            }
+          }
+      # The runner is elevated with no limited token, so this checks only the
+      # product's refusal of an elevated process. It fails, rather than
+      # passing, if a runner ever gives the job a medium-integrity token.
+      - name: An elevated process is refused packaged apps
+        run: |
+          $policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          Write-Host "UAC: EnableLUA=$($policy.EnableLUA) ConsentPromptBehaviorAdmin=$($policy.ConsentPromptBehaviorAdmin)"
+          $case = 'computer_capability::windows_app_state_tests::packaged::native_an_elevated_process_is_refused_and_never_verifies_settings'
+          $lines = cargo test --locked -p cerebellum --lib --features desk-probe $case -- --exact --ignored --nocapture --test-threads=1 --color never
+          $lines | Write-Host
+          if ($LASTEXITCODE -ne 0 -or -not ($lines -cmatch '^test result: ok\. 1 passed; 0 failed;')) {
+            throw "Missing or failed elevated refusal check: $case"
+          }
+
   macos-pins:
     name: macOS browser pins
     runs-on: macos-latest

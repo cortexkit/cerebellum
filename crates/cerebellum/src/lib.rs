@@ -1696,6 +1696,9 @@ fn watch_retained_consent_scopes(planes: &Planes, writer: &mpsc::Sender<Frame>) 
 /// - A lower epoch than one seen is an ended session: refused `scope_ended`,
 ///   the daemon's own code for an epoch that is not the live one, and never
 ///   bound.
+/// - An admitted flow bind acting for another agent than the flow's last bind
+///   at this epoch ends the previous agent's conversation the same way (see
+///   [`scope_watch::ScopeRevocation::note_flow_acting`]).
 ///
 /// Anything that is not a stamped bind passes untouched.
 async fn scope_epoch_admits_bind(
@@ -1713,6 +1716,7 @@ async fn scope_epoch_admits_bind(
     else {
         return Ok(true);
     };
+    let flow_carrier = cerebellum_core::identity::flow_carrier_admitted(&stamp, &principal);
     let conversation_key = if RouteSurface::from_target(&target) == RouteSurface::Tools
         && principal
             .as_ref()
@@ -1722,7 +1726,7 @@ async fn scope_epoch_admits_bind(
             return Ok(true); // Let route.bind refuse it without tracking an epoch.
         }
         Some(cerebellum_core::identity::runner_conversation_key(&stamp))
-    } else if cerebellum_core::identity::flow_carrier_admitted(&stamp, &principal) {
+    } else if flow_carrier {
         cerebellum_core::identity::flow_conversation_key(&stamp)
     } else if cerebellum_core::principal::admits_session_calls(&principal) {
         Some(identity.session)
@@ -1757,7 +1761,7 @@ async fn scope_epoch_admits_bind(
         return Ok(true);
     }
     match planes.scopes.note_bind(&stamp, conversation_key.as_deref()) {
-        scope_watch::BindEpoch::Current => Ok(true),
+        scope_watch::BindEpoch::Current => {}
         scope_watch::BindEpoch::Advanced {
             ended_conversations,
         } => {
@@ -1774,25 +1778,7 @@ async fn scope_epoch_admits_bind(
             // Every lower epoch's session has ended, whether or not a route of
             // it is still bound: forget the cards they raised, here only.
             consent_drain::forget_sessions_before(planes, &stamp);
-            for conversation_key in &ended_conversations {
-                planes
-                    .management
-                    .end_browser_conversation(conversation_key)
-                    .await;
-                planes.management.end_conversation(conversation_key);
-                planes.image_handles.end_conversation(conversation_key);
-                forget_conversation_cards(planes, conversation_key);
-                if let Some(config) = planes.browser_config.as_ref() {
-                    if let Some(finish) = planes.sessions.begin_teardown_route(
-                        conversation_key,
-                        browser_session::BrowserSessionTerminalOutcome::ScopeRevoked,
-                        config,
-                    ) {
-                        tokio::task::spawn_blocking(finish);
-                    }
-                }
-            }
-            Ok(true)
+            scope_watch::end_conversations_at_bind(planes, &ended_conversations).await;
         }
         scope_watch::BindEpoch::Stale { current } => {
             let refusal = build_error_frame(
@@ -1809,9 +1795,17 @@ async fn scope_epoch_admits_bind(
             )
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, refusal).await?;
-            Ok(false)
+            return Ok(false);
         }
     }
+    // A flow re-pointed to another agent, or no longer delegating, at the same
+    // epoch: the previous agent's browser and grants end with its routes.
+    let previous = conversation_key
+        .as_deref()
+        .filter(|_| flow_carrier)
+        .and_then(|key| planes.scopes.note_flow_acting(&stamp, key));
+    scope_watch::end_conversations_at_bind(planes, &previous).await;
+    Ok(true)
 }
 
 /// Forget the consent cards an ended conversation's sessions have open, here

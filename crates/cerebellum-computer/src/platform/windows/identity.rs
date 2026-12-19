@@ -2,6 +2,7 @@ pub use crate::platform::windows_principal::*;
 
 #[cfg(windows)]
 mod live;
+pub mod packaged;
 #[cfg(any(windows, test))]
 mod version;
 #[cfg(windows)]
