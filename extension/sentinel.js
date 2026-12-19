@@ -28,6 +28,47 @@
     if (activeMark?.anchor?.id === data) delete activeMark.anchor;
   };
   const interactions = [];
+  // Chrome 152 and later convert the agent's CDP wall-clock stamp W when they
+  // dispatch the event, with the browser's live clocks: the event happens on
+  // the monotonic clock at W minus (wall clock - monotonic clock) at that
+  // moment, and timeStamp counts from the document's time origin on the
+  // monotonic clock. So the sentinel predicts timeStamp as W minus the live
+  // Date.now() - performance.now(), read when the mark arrives, a few
+  // milliseconds before dispatch. performance.timeOrigin, which revision 33
+  // used, is fixed when the document is created: a sleep, a wall clock step or
+  // hours of clock slewing since then shift it, and every agent event in that
+  // tab then misses. Chrome 151 and earlier converted with an offset fixed
+  // once per browser process instead; there, after a sleep, the agent's
+  // events miss until Chrome restarts, which fails closed.
+  //
+  // Date.now() is floored to whole milliseconds, so the plain difference can
+  // be up to 1 ms off (revision 32). Instead the offset is read where
+  // Date.now() ticks over to the next millisecond. That tick happened after
+  // the performance.now() read taken just before the last unchanged
+  // Date.now() read, and before the performance.now() read just after the
+  // changed one. A tick counts only when those two reads are at most 0.2 ms
+  // apart, so a thread preempted anywhere between them cannot move the
+  // offset by the length of the preemption. The error is then at most that
+  // 0.2 ms plus Chrome's 100 microsecond rounding of performance.now(). Only
+  // a change of exactly one millisecond is a tick; any other change is a wall
+  // clock step. With no clean tick within 3 ms, this returns undefined and
+  // the mark refuses its stamp, so the worker sends no input.
+  const edgeOffset = () => {
+    let before = performance.now();
+    const start = before;
+    let wall = Date.now();
+    for (;;) {
+      const now = performance.now();
+      if (now - start > 3) return undefined;
+      const next = Date.now();
+      if (next !== wall) {
+        const after = performance.now();
+        if (next === wall + 1 && after - before <= 0.2) return next - after;
+        wall = next;
+      }
+      before = now;
+    }
+  };
   const observationTime = (age = performance.now()) => performance.timeOrigin + age;
   const observation = () => {
     const age = performance.now();
@@ -188,15 +229,8 @@
       const age = performance.now();
       const wallStamp = Math.round(message.timestamp * 1000);
       const wall = Date.now();
-      // Chrome converts the CDP wall-clock stamp to monotonic ticks with an
-      // offset fixed once per process, and timeStamp counts from the
-      // document's time origin, which is also fixed. Date.now() minus
-      // performance.now() is instead a live offset: it is floored to whole
-      // milliseconds, Windows Chrome resynchronizes it with the system clock
-      // every 60 seconds, and it moves when the monotonic clock pauses during
-      // sleep. That live offset can move the agent's own events outside the
-      // 2 ms window.
-      const stamp = wallStamp - performance.timeOrigin;
+      const offset = Number.isFinite(message.timestamp) ? edgeOffset() : undefined;
+      const stamp = offset === undefined ? NaN : message.timestamp * 1000 - offset;
       const valid = Number.isFinite(stamp) && stamp > 2 && wall - wallStamp >= 1000
         && (lastStamp === undefined || wallStamp - lastStamp >= 5);
       if (valid) lastStamp = wallStamp;

@@ -117,6 +117,17 @@ test("a mark that does not acknowledge refuses before sending any CDP input", as
   assert.equal(f.epochs.record(2).epoch, epoch);
 });
 
+test("a mark that finds no clean Date.now() tick refuses before sending any CDP input", async () => {
+  // Without a millisecond tick to measure the wall-to-monotonic offset at,
+  // the sentinel cannot predict the stamp and refuses it in its acknowledgement.
+  const { f, epoch, run } = await mouse();
+  f.chrome.sentinels.get("2:0").clocks.frozenWall = Date.now();
+  await assert.rejects(run(), error => error.reason === "observer_unavailable"
+    && error.detail.observer_problem === "sample_failed" && error.detail.input_dispatched === false);
+  assert.deepEqual(calls(f), []);
+  assert.equal(f.epochs.record(2).epoch, epoch);
+});
+
 test("an owed cleanup release with no acknowledgement is sent and its events count", async () => {
   const { f, epoch, run } = await mouse({ beforePress: f => f.epochs.bump(2) });
   const send = f.chrome.tabs.sendMessage;
@@ -550,23 +561,37 @@ const lastFive = f => f.chrome.sentinels.get("2:0").send("sample").interactions.
   .map(event => [event.kind, !!event.agent, event.miss, event.offsetTenthsMs]);
 const attributed = kinds => kinds.map(kind => [kind, true, undefined, undefined]);
 
-test("implicit Enter's key-up still matches after the renderer's wall clock steps between its marks", async () => {
-  // Windows Chrome resynchronizes Date.now() with the system clock every
-  // 60 seconds, and Date.now() is floored to whole milliseconds. Chrome's own
-  // conversion of the CDP stamp does not move with it. A 2.5 ms step put the
-  // key-up outside the 2 ms window when the sentinel converted with
-  // Date.now() - performance.now().
-  const run = await implicitEnter({}, () => run.f.chrome.sentinels.get("2:0").skewWall(2.5));
+// Steps the wall clock that the worker reads (the host's Date.now()) and the
+// page's sentinel sees together, as a system clock step or a sleep does for
+// every process. The monotonic clocks keep running.
+function systemWallClock(t) {
+  const real = Date.now;
+  let shift = 0;
+  t.mock.method(Date, "now", () => real() + shift);
+  return (f, ms) => { shift += ms; f.chrome.sentinels.get("2:0").stepWall(ms); };
+}
+
+test("implicit Enter's key-up still matches after the wall clock steps 50 ms between its marks", async t => {
+  // A system wall clock step moves the wall clock but not the monotonic
+  // clock. Chrome 152 and later convert each CDP stamp with the clocks as they
+  // are at dispatch, so the key-up after the step lands at its stamp minus the
+  // new wall-to-monotonic offset. The document's fixed time origin, which
+  // revision 33 converted with, still carries the old offset and put the
+  // key-up 50 ms outside the 2 ms window.
+  const step = systemWallClock(t);
+  const run = await implicitEnter({}, () => step(run.f, 50));
   assert.equal((await run.run()).interaction_epoch, run.epoch);
   assert.deepEqual(lastFive(run.f), attributed(["keydown", "keypress", "beforeinput", "click", "keyup"]));
 });
 
-test("the agent's stamped keys still match after a sleep moves the wall clock past the monotonic clock", async () => {
+test("the agent's stamped keys still match in a document that existed before a sleep", async t => {
   // A sleep pauses the monotonic clock while the wall clock keeps running.
-  // Chrome fixed its stamp conversion before the sleep, and the document's
-  // time origin is also fixed, so the agent's events keep their stamps.
+  // Chrome 152 and later convert each stamp with the clocks after the sleep;
+  // the document's time origin was fixed before it, so revision 33 missed
+  // every stamped event in such a document by the length of the sleep.
+  const step = systemWallClock(t);
   const run = await implicitEnter();
-  run.f.chrome.sentinels.get("2:0").skewWall(10 * 60_000);
+  step(run.f, 10 * 60_000);
   assert.equal((await run.run()).interaction_epoch, run.epoch);
   assert.deepEqual(lastFive(run.f), attributed(["keydown", "keypress", "beforeinput", "click", "keyup"]));
 });

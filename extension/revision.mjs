@@ -42,6 +42,8 @@
 // Revision 32 omits typed line breaks on a verified single-line input.
 // Revision 33 converts input stamps with the document's time origin and
 // reports why an event missed its mark in probe diagnostics.
+// Revision 34 converts input stamps with the live wall-to-monotonic offset,
+// measured at a Date.now() millisecond edge when the mark arrives.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 33;
+export const EXTENSION_REVISION = 34;
