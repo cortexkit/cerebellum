@@ -191,7 +191,7 @@ fn included_manifests_parse_with_pinned_package_digests() {
                 "sha256:5a041263c715b74eab54aa1742ba8e92a7e3b7d4eb93a9180b23fb411a742c83"
             }
             Token::Mail => {
-                "sha256:1b1086b4f541658563e58f21ab7b62d8f087fb9ae0fee348009c1fe5c9751ede"
+                "sha256:d5fa3b4cdf01a5e76f14a2bd619d4bb65d3c7aaa7ee4f14d38e05544d1ef07ea"
             }
         };
         let package = parse_builtin(builtin_manifest(token))

@@ -117,6 +117,26 @@ mod tests {
     }
 
     #[test]
+    fn an_html_only_emlx_returns_text_converted_from_its_html() {
+        // Many senders include no text/plain part; Mail's preview shows the
+        // text of the HTML part, and so does the reader, marked as `html`.
+        let message = concat!(
+            "Subject: HTML only fixture\r\n",
+            "Content-Type: multipart/related; boundary=r\r\n\r\n",
+            "--r\r\nContent-Type: text/html; charset=iso-8859-1\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "<html><head><style>td {}</style></head><body><table><tr><td>Gr=FC=DFe</td>",
+            "<td>&lt;fixture&gt;</td></tr></table></body></html>\r\n",
+            "--r\r\nContent-Type: image/png; name=logo.png\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--r--\r\n"
+        );
+        let input = format!("{}\n{message}<plist/>", message.len());
+        let decoded = parse(input.as_bytes()).unwrap();
+        assert_eq!(decoded.body.as_deref(), Some("Grüße <fixture>"));
+        assert_eq!(decoded.body_state, BodyState::Html);
+    }
+
+    #[test]
     fn a_partial_message_with_its_attachment_left_out_parses_its_plain_text() {
         // Mail's `.partial.emlx` keeps an attachment part's headers, with the
         // size left on the server, and drops the part's content.

@@ -74,7 +74,8 @@ pub enum Undecodable {
     Limit,
     /// A type encoding string is empty or longer than 256 bytes.
     BadEncoding,
-    /// A `[` array type, such as the `[<n>c]` bytes of an archived NSData.
+    /// A `[` array type other than a byte array `[<n>c]` or `[<n>C]` with a
+    /// well-formed count.
     ArrayType,
     /// A `{` struct type.
     StructType,
@@ -415,7 +416,8 @@ impl<'a> Reader<'a> {
             return Err(BadEncoding);
         }
         let mut values = Vec::new();
-        for ty in encoding {
+        let mut types = encoding.iter();
+        while let Some(ty) = types.next() {
             self.values += 1;
             if self.values > MAX_VALUES {
                 return Err(Limit);
@@ -461,9 +463,18 @@ impl<'a> Reader<'a> {
                     }
                     Value::Other
                 }
-                // Compound layouts need a positively supported encoding before
-                // they can be skipped safely; unknown types are not byte scans.
-                b'[' => return Err(ArrayType),
+                // A byte array, which is how an archived NSData stores its
+                // bytes (Messages puts one in some text attributes): the
+                // type `[<n>c]` followed by exactly n raw bytes. They are
+                // attribute data, never text, so they are skipped.
+                b'[' => {
+                    let count = byte_array_count(&mut types)?;
+                    self.take(count)?;
+                    Value::Other
+                }
+                // Other compound layouts need a positively supported encoding
+                // before they can be skipped safely; unknown types are not
+                // byte scans.
                 b'{' => return Err(StructType),
                 b'(' => return Err(UnionType),
                 b'^' => return Err(PointerType),
@@ -471,6 +482,32 @@ impl<'a> Reader<'a> {
             });
         }
         Ok(Group { encoding, values })
+    }
+}
+
+/// The element count of a byte array type, read from the encoding just past
+/// its `[`: decimal digits, then `c` or `C`, then `]`. Anything else, or a
+/// count too large to be a length, is refused as `ArrayType`.
+fn byte_array_count(types: &mut std::slice::Iter<'_, u8>) -> Result<usize> {
+    let mut count: usize = 0;
+    let mut digits = 0;
+    loop {
+        match types.next() {
+            Some(digit @ b'0'..=b'9') => {
+                digits += 1;
+                count = count
+                    .checked_mul(10)
+                    .and_then(|count| count.checked_add(usize::from(digit - b'0')))
+                    .filter(|count| *count <= MAX_BYTES)
+                    .ok_or(ArrayType)?;
+            }
+            Some(b'c' | b'C') if digits > 0 => break,
+            _ => return Err(ArrayType),
+        }
+    }
+    match types.next() {
+        Some(b']') => Ok(count),
+        _ => Err(ArrayType),
     }
 }
 
@@ -584,8 +621,8 @@ mod tests {
             (replaced(b"\x05hello", b"\xffhello"), NegativeLength),
             (deep, Limit),
             (header(b"\x84\x00"), BadEncoding),
-            // The shape of an archived NSData: a `[<n>c]` byte array.
-            (dictionary_encoding(b"[4c]"), ArrayType),
+            // An array of anything but bytes is still refused.
+            (dictionary_encoding(b"[4i]"), ArrayType),
             (dictionary_encoding(b"{CGPoint=dd}"), StructType),
             (dictionary_encoding(b"(u=ic)"), UnionType),
             (dictionary_encoding(b"^i"), PointerType),
@@ -628,6 +665,83 @@ mod tests {
         let names: std::collections::BTreeSet<_> =
             Undecodable::ALL.iter().map(|exit| exit.name()).collect();
         assert_eq!(names.len(), Undecodable::ALL.len());
+    }
+
+    /// `IMMUTABLE` whose attribute dictionary holds one entry, shaped like the
+    /// data-detector attribute Messages writes: an NSString key and an NSData
+    /// value, archived as an `i` length and then `array_type` followed by
+    /// `data` as raw bytes.
+    fn with_data_attribute(array_type: &[u8], data: &[u8]) -> Vec<u8> {
+        // The entry count, as a new shared string `i` (string 7).
+        let mut entry = b"\x84\x01i\x01".to_vec();
+        // The key: an NSString (class entry 4) with a `+` field (string 4).
+        entry.extend_from_slice(b"\x92\x84\x96\x96\x1e__kIMDataDetectedAttributeName\x86");
+        // The value: a new NSData class over NSObject (class entry 2), then
+        // its length as an `i` field (string 7).
+        entry.extend_from_slice(b"\x92\x84\x84\x84\x06NSData\x00\x94\x99");
+        entry.push(data.len() as u8);
+        entry.extend_from_slice(&[0x84, array_type.len() as u8]);
+        entry.extend_from_slice(array_type);
+        entry.extend_from_slice(data);
+        // The ends of the NSData, the dictionary and the root.
+        entry.extend_from_slice(b"\x86\x86\x86");
+        replaced(b"\x84\x01i\x00\x86\x86", &entry)
+    }
+
+    /// Bytes that would be misread as markers or text if they were parsed
+    /// rather than skipped by their count.
+    const DATA: &[u8] = b"\x86\x84\x92+\x05hello\x85\x00\xff";
+
+    #[test]
+    fn a_byte_array_attribute_is_skipped_by_its_count() {
+        for (array_type, data) in [
+            (b"[13c]".as_slice(), DATA),
+            (b"[13C]", DATA),
+            (b"[0c]", b"".as_slice()),
+            (b"[013c]", DATA),
+        ] {
+            let input = with_data_attribute(array_type, data);
+            assert_eq!(attributed_body_failure(&input), None);
+            let decoded = decode_attributed_body(&input);
+            assert_eq!(decoded.text.as_deref(), Some("hello"));
+            assert_eq!(decoded.text_state, TextState::Ok);
+        }
+    }
+
+    #[test]
+    fn a_malformed_byte_array_is_refused() {
+        for (array_type, expected) in [
+            (b"[c]".as_slice(), ArrayType),
+            (b"[12]", ArrayType),
+            (b"[12x]", ArrayType),
+            (b"[12c", ArrayType),
+            (b"[12cc]", ArrayType),
+            (b"[-1c]", ArrayType),
+            (b"[1[12c]]", ArrayType),
+            (b"[99999999999999999999999c]", ArrayType),
+            (b"[16777217c]", ArrayType),
+            // A count past the end of the input.
+            (b"[200c]", Truncated),
+        ] {
+            let input = with_data_attribute(array_type, DATA);
+            assert_eq!(
+                attributed_body_failure(&input),
+                Some(expected),
+                "{}",
+                String::from_utf8_lossy(array_type)
+            );
+            assert_eq!(decode_attributed_body(&input).text, None);
+        }
+        // A count short of the data leaves bytes the grammar cannot read.
+        let short = with_data_attribute(b"[12c]", DATA);
+        assert_ne!(attributed_body_failure(&short), None);
+        assert_eq!(decode_attributed_body(&short).text, None);
+        let fixture = with_data_attribute(b"[13c]", DATA);
+        for end in 0..fixture.len() {
+            let decoded = decode_attributed_body(&fixture[..end]);
+            assert_eq!(decoded.text_state, TextState::Undecodable, "prefix {end}");
+            assert_eq!(decoded.text, None);
+        }
     }
 
     #[test]
