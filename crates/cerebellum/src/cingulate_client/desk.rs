@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::answer_time::{applying, AnswerTime};
-use super::card::{CardKind, CardRequest};
+use super::card::{CardDetails, CardKind, CardRequest, GrantCardRequest};
 use super::live_call::{LiveCall, NotLive, SessionKey};
 use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCode};
@@ -110,6 +110,8 @@ pub enum NoCard {
     /// or damaged. Raising a card would mean saving over it, so none is
     /// raised.
     RegistryUnreadable,
+    /// A pending grant-store write needs recovery before asking for a grant.
+    GrantStoreUnavailable { remedy: &'static str },
     /// The call is no longer held: its reply was already decided or its
     /// route unbound, so there is nobody to reply to.
     CallEnded,
@@ -142,6 +144,7 @@ impl NoCard {
             Self::NotACarrier => Some("not_a_carrier"),
             Self::ScopeEnded => Some("scope_ended"),
             Self::RegistryUnreadable => Some("consent_registry_unreadable"),
+            Self::GrantStoreUnavailable { .. } => Some("grant_store_unavailable"),
             Self::CallEnded => None,
             Self::DeviceCheckUnsupported => Some("consent_unavailable"),
             Self::AbilityCardUnsupported => Some("ability_card_unsupported"),
@@ -174,6 +177,7 @@ impl NoCard {
             Self::RegistryUnreadable => {
                 Some("the consent registry file is newer or damaged; update cerebellum")
             }
+            Self::GrantStoreUnavailable { remedy } => Some(remedy),
             Self::CallEnded => None,
             Self::DeviceCheckUnsupported => Some("This approval needs a device check. Update Cingulate to a version that supports device checks on consent cards."),
             Self::AbilityCardUnsupported => Some("Update Cingulate to a version that supports choices and device checks on consent cards."),
@@ -773,6 +777,10 @@ pub struct ConsentDesk {
     settlements: Mutex<HashMap<SessionKey, Weak<tokio::sync::Mutex<()>>>>,
     website: Mutex<WebsiteState>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// The grant store's suspend-inclusive clock, read when each reply from
+    /// the consent service arrives. A timed website answer is bounded by that
+    /// arrival; without it the answer cannot grant a temporary permission.
+    receipt_clock: Option<Arc<crate::agent_grants::WebsiteClock>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -808,6 +816,7 @@ impl ConsentDesk {
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
             clock: Arc::new(crate::wall_clock_ms),
+            receipt_clock: None,
         }
     }
 
@@ -830,6 +839,7 @@ impl ConsentDesk {
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
             clock: Arc::new(crate::wall_clock_ms),
+            receipt_clock: None,
         };
         // Never reuse a claimed approval after a restart. A dispatch with no
         // final outcome may have run; a claim not yet dispatched did not run.
@@ -997,6 +1007,24 @@ impl ConsentDesk {
     pub(crate) fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Read `clock` when each reply arrives. It must be the clock of the
+    /// grant store that settles this desk's website answers.
+    pub(crate) fn with_receipt_clock(
+        mut self,
+        clock: Option<Arc<crate::agent_grants::WebsiteClock>>,
+    ) -> Self {
+        self.receipt_clock = clock;
+        self
+    }
+
+    /// The elapsed reading for a reply arriving now, if this desk has a clock.
+    fn arrival_reading(&self) -> Option<u64> {
+        #[cfg(not(test))]
+        use cerebellum_core::clock::MonotonicClock;
+        let clock = self.receipt_clock.as_ref()?;
+        Some(clock.suspend_inclusive_now().as_nanos())
     }
 
     /// Take once the late approval recorded from the session's answer feed
@@ -1366,6 +1394,11 @@ pub struct DeskSession<'a> {
     route: Box<dyn CingulateRoute>,
 }
 
+enum RaiseRequest<'a> {
+    Ordinary(CardRequest),
+    Grant(GrantCardRequest, &'a crate::agent_grants::AgentGrants),
+}
+
 /// What ended a held call's wait on its card.
 enum Woke<C> {
     Read(Result<Record, CallError>),
@@ -1421,7 +1454,7 @@ impl DeskSession<'_> {
         Ok(())
     }
 
-    pub(crate) fn delivered_grant_ids(&self, card: &CardRequest) -> Vec<String> {
+    pub(crate) fn delivered_grant_ids(&self, card: &CardDetails) -> Vec<String> {
         card.clone()
             .for_features(super::features::negotiated(self.route.features()))
             .grant_ids
@@ -1429,7 +1462,10 @@ impl DeskSession<'_> {
 
     async fn record(&mut self, method: &str, params: Value) -> Result<Record, CallError> {
         let result = self.route.call(method, params).await?;
-        let record = Record::parse(result).ok_or(CallError::Transport { code: None })?;
+        let received = self.desk.arrival_reading();
+        let record = Record::parse(result)
+            .ok_or(CallError::Transport { code: None })?
+            .received_at(received, self.route.features());
         if let Some(card) = lock(&self.desk.registry).get_mut(&record.elicitation_id) {
             if !website_kind(card.kind) && record.state == CardState::Answered {
                 card.lifecycle.answered = true;
@@ -1446,9 +1482,42 @@ impl DeskSession<'_> {
         super::features::negotiated(self.route.features()).secret_use_approval
     }
 
+    /// Raise a card that does not use the unified agent-grant store.
+    pub async fn raise(&mut self, card: CardRequest, subject: &str) -> Result<String, Ending> {
+        self.raise_inner(RaiseRequest::Ordinary(card), subject)
+            .await
+    }
+
+    /// Raise an agent-grant card unless its store needs pending-write recovery,
+    /// and optionally detach it without waiting for the answer.
+    pub(crate) async fn raise_grant(
+        &mut self,
+        card: GrantCardRequest,
+        subject: &str,
+        store: &crate::agent_grants::AgentGrants,
+        detached: bool,
+    ) -> Result<String, Ending> {
+        let id = self
+            .raise_inner(RaiseRequest::Grant(card, store), subject)
+            .await?;
+        if detached {
+            self.detach_raised(id).await
+        } else {
+            Ok(id)
+        }
+    }
+
     /// Raise `card` about `subject` and remember it. Returns the card's
     /// elicitation id, the ask id the agent is given.
-    pub async fn raise(&mut self, card: CardRequest, subject: &str) -> Result<String, Ending> {
+    async fn raise_inner(
+        &mut self,
+        request: RaiseRequest<'_>,
+        subject: &str,
+    ) -> Result<String, Ending> {
+        let (card, store) = match request {
+            RaiseRequest::Ordinary(card) => (card.into_details(), None),
+            RaiseRequest::Grant(card, store) => (card.into_details(), Some(store)),
+        };
         if !self.live.is_held() {
             return Err(Ending::NoCard(NoCard::CallEnded));
         }
@@ -1474,6 +1543,13 @@ impl DeskSession<'_> {
             )));
         }
         let card = card.for_features(features);
+        // A pending write may have put the store into recovery after the offer
+        // was prepared. Check at the only send, for held and detached cards.
+        if let Some(remedy) =
+            store.and_then(crate::agent_grants::AgentGrants::pending_recovery_remedy)
+        {
+            return Err(Ending::NoCard(NoCard::GrantStoreUnavailable { remedy }));
+        }
         let result = self
             .route
             .call(wire::CONSENT_REQUEST, card.params.clone())
@@ -1577,6 +1653,10 @@ impl DeskSession<'_> {
         subject: &str,
     ) -> Result<String, Ending> {
         let elicitation_id = self.raise(card, subject).await?;
+        self.detach_raised(elicitation_id).await
+    }
+
+    async fn detach_raised(&mut self, elicitation_id: String) -> Result<String, Ending> {
         match self.detach_or_withdraw(&elicitation_id).await? {
             Detach::Detached(_) | Detach::AlreadySettled(_) => Ok(elicitation_id),
             Detach::NotDetached => Err(Ending::DeliveryFailed),
@@ -1650,7 +1730,9 @@ impl DeskSession<'_> {
         if let Some(terminal) = crate::terminal_arbiter::TerminalArbiter::current() {
             terminal.set_step(crate::terminal_arbiter::CallStep::Consent);
         }
-        let read = match self.wait_on(elicitation_id, park, cancelled).await {
+        // Keep the timeout and cancellation futures out of the park future's
+        // inline state so nested polling uses less of the route's stack.
+        let read = match Box::pin(self.wait_on(elicitation_id, park, cancelled)).await {
             Woke::Read(read) => read,
             Woke::GiveUp => return self.park_detach(&card).await,
             Woke::Cancelled(LetGo::Detach) => {
@@ -1782,7 +1864,7 @@ impl DeskSession<'_> {
     }
 
     #[cfg(windows)]
-    pub(crate) fn delivered_rebind_deadline_ms(&self, card: &CardRequest) -> Option<u64> {
+    pub(crate) fn delivered_rebind_deadline_ms(&self, card: &CardDetails) -> Option<u64> {
         let features = super::features::negotiated(self.route.features());
         let wire_card = card.clone().for_features(features);
         let duration = wire_card.params.get("expires_in_ms")?.as_u64()?;
@@ -2047,7 +2129,17 @@ impl DeskSession<'_> {
                     .call(wire::CONSENT_ANSWERS, wire::answers_params(since))
                     .await
                     .map_err(|error| Ending::of_refusal(&error))?;
-                let page = wire::AnswersPage::parse(&raw).ok_or(Ending::DeliveryFailed)?;
+                // One arrival reading for the whole page, taken before any of
+                // its records is parsed or applied. Website records keep it
+                // while they wait for the rest of the walk.
+                let received = self.desk.arrival_reading();
+                let features = self.route.features();
+                let mut page = wire::AnswersPage::parse(&raw).ok_or(Ending::DeliveryFailed)?;
+                page.records = page
+                    .records
+                    .into_iter()
+                    .map(|record| record.received_at(received, features))
+                    .collect();
                 if raw["records"]
                     .as_array()
                     .is_none_or(|rows| rows.len() != page.records.len())
