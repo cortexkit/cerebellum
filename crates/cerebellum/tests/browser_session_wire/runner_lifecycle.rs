@@ -924,6 +924,39 @@ async fn flow_parent_admission_refuses_new_dispatch_on_an_ended_link() {
     assert!(launcher.effects.lock().unwrap().is_empty());
 }
 
+/// Bind admits a management route while its flow parent is linked. Once the
+/// parent ends, a management call on that route is refused at dispatch, with
+/// the reason bind would have given, before any grant is read.
+#[tokio::test]
+async fn flow_parent_admission_refuses_management_dispatch_on_an_ended_link() {
+    let (planes, _) = flow_planes();
+    seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+    let stamp = installed_flow_stamp("basal", false)
+        .with_parent(Some(ScopeParent::new(
+            reserved("prefrontal"),
+            "parent-chat",
+            4,
+        )))
+        .with_parent_state(Some(ParentState::Linked));
+    bind_flow_wire_target(&planes, Some(stamp), reserved("basal"), management()).await;
+    let linked = flow_permission_query(&planes, 2, flow_would_ask_params()).await;
+    assert_eq!(linked["items"][0]["verdict"], "yes", "{linked}");
+    let mut facts = planes.routes.accepted_bind_for_test(9, 3).unwrap();
+    // Keep the accepted identity intact so the dispatch check cannot rely on
+    // the bind having filtered out an ended parent.
+    facts.scope.as_mut().unwrap().parent_state = Some(ParentState::Ended);
+    planes.routes.insert_for_test(9, 3, facts);
+
+    let ended = flow_permission_query(&planes, 3, flow_would_ask_params()).await;
+    assert_eq!(ended["outcome"], "consent_unavailable", "{ended}");
+    assert_eq!(ended["detail"]["reason"], "run_parent_not_linked");
+    assert_eq!(
+        ended["remedy"],
+        "the run requires a linked parent head scope"
+    );
+    assert!(ended.get("items").is_none(), "{ended}");
+}
+
 #[tokio::test]
 async fn flow_parent_admission_keeps_own_scope_and_standing_grant() {
     for parent_owner in [None, Some("basal"), Some("prefrontal")] {
@@ -1059,6 +1092,98 @@ async fn flow_agent_change_in_one_epoch_never_reaches_the_previous_agents_browse
     assert!(planes.sessions.has_open_session(&keys[0]));
     assert!(planes.sessions.has_open_session(&keys[1]));
     assert!(!planes.sessions.has_open_session(&keys[2]));
+}
+
+async fn flow_navigate_on(planes: &Planes, channel: u16, corr: u64) -> Value {
+    let (writer, mut output) = mpsc::channel(8);
+    let reply = exchange(
+        planes,
+        &writer,
+        &mut output,
+        request_on(
+            channel,
+            corr,
+            "browser_use",
+            json!({"action":"navigate","url":"https://page.example:8443/page","intent":"read the page","severity":{"tier":2,"credential":false,"financial":false}}),
+        ),
+    )
+    .await;
+    body(&reply)
+}
+
+/// After the daemon points a live flow at another agent within one epoch, the
+/// first route bound under the new stamp closes the browser launched for the
+/// previous agent, which no route of the flow acts for any more. The new agent
+/// launches its own browser under its own profile. Another bind acting for the
+/// same agent closes nothing.
+#[tokio::test]
+async fn flow_agent_change_in_one_epoch_closes_the_previous_agents_browser() {
+    const OTHER_AGENT: &str = "ag_other";
+    let (planes, launcher) = flow_planes();
+    seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+    seed_standing_grant_for(&planes, OTHER_AGENT);
+    let first = installed_flow_stamp("basal", false);
+    let mut repointed = first.clone();
+    repointed.attributes.agent_id = Some(OTHER_AGENT.into());
+    for (channel, stamp) in [(FLOW, first.clone()), (FLOW + 1, first)] {
+        bind(
+            &planes,
+            channel,
+            "basal",
+            "same-opener-label",
+            Some(stamp),
+            CallMode::Flow,
+            tools(),
+        )
+        .await;
+        if channel == FLOW {
+            launch_on(&planes, FLOW).await;
+        }
+    }
+    let previous = planes
+        .routes
+        .accepted_bind_for_test(FLOW, 3)
+        .unwrap()
+        .identity
+        .conversation_key;
+    // A browser marked for teardown admits no call, so a served call shows
+    // that the second bind for the same agent left it alone.
+    let served = flow_navigate_on(&planes, FLOW, 4).await;
+    assert_eq!(served["outcome"], "ok", "{served}");
+
+    bind(
+        &planes,
+        FLOW + 2,
+        "basal",
+        "same-opener-label",
+        Some(repointed),
+        CallMode::Flow,
+        tools(),
+    )
+    .await;
+    tokio::time::timeout(HANG_GUARD, async {
+        while planes.sessions.has_open_session(&previous) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the previous agent's flow browser was not closed");
+
+    launch_on(&planes, FLOW + 2).await;
+    let current = planes
+        .routes
+        .accepted_bind_for_test(FLOW + 2, 3)
+        .unwrap()
+        .identity
+        .conversation_key;
+    assert_ne!(current, previous);
+    assert!(planes.sessions.has_open_session(&current));
+    let launches = launcher.accepted_launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(
+        launches[1].identity.logical_profile_key(),
+        Some((OTHER_AGENT.into(), "default".into()))
+    );
 }
 
 /// Daemons before 0.61.4 answer `live` for a scope whose deadline has passed
