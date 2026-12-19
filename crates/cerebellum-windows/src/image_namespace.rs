@@ -55,6 +55,17 @@ impl LockedImageFile {
         })
     }
 
+    /// The walk `device_namespace` makes, passing each failing step to
+    /// `observe` with the path component it was reading. Component names can
+    /// hold user names, so only a caller whose image sits in Windows' own
+    /// package folders should record them.
+    pub fn device_namespace_observed(
+        &self,
+        observe: impl FnMut(&'static str, &str, &io::Error),
+    ) -> io::Result<ImageNamespace<'_>> {
+        self.read_device_namespace(observe)
+    }
+
     fn read_device_namespace(
         &self,
         mut observe_error: impl FnMut(&'static str, &str, &io::Error),

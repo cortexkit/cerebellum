@@ -305,10 +305,17 @@ jobs:
           $env:CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY = $null
           Test-Handoff agent-only
 
-  # Packaged apps (Settings, Calculator) on the hosted runners. The runner's
-  # user is an administrator, who can read the WindowsApps package folders a
-  # standard user's programs cannot, so a Calculator pass here is admin-only
-  # evidence. The open_app check runs first, while no packaged app is open.
+  # Packaged apps (Settings, Calculator) on the hosted runners, checked the
+  # way the person runs Browser and Computer Use: at medium integrity, not
+  # elevated. The runner's user is an administrator and the job runs
+  # elevated, and an elevated process never passes the console-logon check
+  # the package check rests on. So the test binary is built here and run
+  # through a scheduled task with the limited token of the runner's desktop
+  # logon. Each test prints its token and fails plainly when it is still
+  # elevated (for example when UAC is off and no limited token exists). The
+  # tests are built with the desk-probe feature so a failing check prints
+  # the package check's step trace. The open_app check runs first, while no
+  # packaged app is open.
   windows-packaged-apps:
     name: Windows packaged apps (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
@@ -329,6 +336,8 @@ jobs:
           if (-not ((rustc -vV) -contains 'host: ${{ matrix.target }}')) {
             throw 'Expected a native Rust host: ${{ matrix.target }}'
           }
+      # A test's own println can land between "test <name> ... " and "ok"
+      # under --nocapture, so each check below reads the summary line.
       - name: Package readings
         run: |
           $cases = @(
@@ -339,30 +348,75 @@ jobs:
           foreach ($case in $cases) {
             $lines = cargo test --locked -p cerebellum-windows --lib $case -- --exact --nocapture --color never
             $lines | Write-Host
-            if ($LASTEXITCODE -ne 0 -or $lines -cnotcontains "test $case ... ok") {
+            if ($LASTEXITCODE -ne 0 -or -not ($lines -cmatch '^test result: ok\. 1 passed; 0 failed;')) {
               throw "Missing or failed package reading: $case"
             }
           }
-      - name: Packaged apps are verified, read and pressed
+      - name: Packaged apps are verified, read and pressed at medium integrity
         run: |
+          $policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          Write-Host "UAC: EnableLUA=$($policy.EnableLUA) ConsentPromptBehaviorAdmin=$($policy.ConsentPromptBehaviorAdmin)"
+          $build = cargo test --locked -p cerebellum --lib --features desk-probe --no-run --message-format=json --color never
+          if ($LASTEXITCODE -ne 0) {
+            $build | Write-Host
+            throw 'Building the packaged-app checks failed'
+          }
+          $exe = $build |
+            ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } |
+            Where-Object {
+              $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'cerebellum' -and
+              $_.target.kind -contains 'lib' -and $_.profile.test -and $_.executable
+            } |
+            Select-Object -ExpandProperty executable -Last 1
+          if (-not $exe) { throw 'No cerebellum lib test binary was built' }
+          Write-Host "Test binary: $exe"
+          $crate = Join-Path $pwd 'crates\cerebellum'
+          $task = 'cerebellum-packaged-check'
+          $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
           $prefix = 'computer_capability::windows_app_state_tests::packaged::'
           $cases = @(
             'native_open_app_on_a_closed_packaged_app_gets_the_packaged_refusal',
             'native_settings_is_verified_read_and_pressed',
-            'native_admin_only_calculator_in_windows_apps_is_verified_read_and_pressed'
+            'native_calculator_in_windows_apps_is_verified_or_refused_as_unreadable'
           )
           $failed = @()
           foreach ($case in $cases) {
-            $lines = cargo test --locked -p cerebellum --lib "$prefix$case" -- --exact --ignored --nocapture --test-threads=1 --color never
+            $log = Join-Path $env:RUNNER_TEMP "packaged-$case.log"
+            $exit = Join-Path $env:RUNNER_TEMP "packaged-$case.exit"
+            $script = Join-Path $env:RUNNER_TEMP "packaged-$case.cmd"
+            Remove-Item -LiteralPath $log, $exit -ErrorAction SilentlyContinue
+            Set-Content -LiteralPath $script -Encoding ascii -Value @(
+              '@echo off',
+              "cd /d `"$crate`"",
+              "set `"CARGO_MANIFEST_DIR=$crate`"",
+              "`"$exe`" `"$prefix$case`" --exact --ignored --nocapture --test-threads=1 --color never > `"$log`" 2>&1",
+              "echo %ERRORLEVEL%> `"$exit`""
+            )
+            $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/d /c `"$script`""
+            Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Force | Out-Null
+            Start-ScheduledTask -TaskName $task
+            $started = Get-Date
+            while (-not (Test-Path -LiteralPath $exit)) {
+              $state = (Get-ScheduledTask -TaskName $task).State
+              if ((Get-Date) -gt $started.AddMinutes(10)) { break }
+              if ($state -eq 'Ready' -and (Get-Date) -gt $started.AddSeconds(30)) { break }
+              Start-Sleep -Seconds 2
+            }
+            Start-Sleep -Seconds 1
+            Write-Host "Scheduled task last result: $((Get-ScheduledTaskInfo -TaskName $task).LastTaskResult)"
+            Unregister-ScheduledTask -TaskName $task -Confirm:$false
+            $lines = @()
+            if (Test-Path -LiteralPath $log) { $lines = Get-Content -LiteralPath $log }
             $lines | Write-Host
-            if ($LASTEXITCODE -ne 0 -or $lines -cnotcontains "test $prefix$case ... ok") {
+            $code = if (Test-Path -LiteralPath $exit) { (Get-Content -LiteralPath $exit -Raw).Trim() } else { 'none' }
+            Write-Host "$case exit code: $code"
+            if ($code -ne '0' -or -not ($lines -cmatch '^test result: ok\. 1 passed; 0 failed;')) {
               $failed += $case
             }
           }
           if ($failed.Count -ne 0) {
             throw "Failed packaged-app checks: $($failed -join ', ')"
           }
-
   macos-pins:
     name: macOS browser pins
     runs-on: macos-latest
