@@ -37,7 +37,7 @@ async fn prefetch(install: &Arc<Reconciler>, bytes: Published, pin: &Value) {
         crate::ability_catalog::prefetch::prefetch(
             json!({"generation_id": "next", "packages": [pin]}),
             Some(&consumer),
-            Instant::now() + Duration::from_secs(10),
+            untimed_deadline(),
         )
         .await
         .unwrap(),
@@ -442,10 +442,8 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
     // Simulate a copy left by a build that checked archive identity but not Wasm admissibility.
     let catalog = Catalog::new(vec![bytes]);
     let mut route = catalog.open().await.unwrap();
-    let mut reader = crate::ability_catalog::reader::CatalogReader::new(
-        route.as_mut(),
-        Instant::now() + Duration::from_secs(10),
-    );
+    let mut reader =
+        crate::ability_catalog::reader::CatalogReader::new(route.as_mut(), untimed_deadline());
     let verified = crate::ability_catalog::verify::read_archived_package(
         &mut reader,
         &serde_json::from_value(pin.clone()).unwrap(),

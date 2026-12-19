@@ -433,7 +433,7 @@ pub fn tighten_data_tree(root: &Path) -> usize {
         root.to_path_buf(),
         root.join("journal"),
         root.join("browser"),
-        root.join("browser/profiles"),
+        root.join("browser").join("profiles"),
     ] {
         let mut ancestor = directory.parent();
         let mut unsafe_parent = false;
