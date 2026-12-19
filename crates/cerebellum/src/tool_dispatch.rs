@@ -250,6 +250,29 @@ pub(super) async fn handle_keyed_tool_request(
     let object = serde_json::from_slice::<Value>(&frame.body).ok();
     let name = object.as_ref().and_then(|value| value["name"].as_str());
     let bind = planes.routes.get(frame.header.channel, frame.header.epoch);
+    // A Fonso released from this computer by an agent move runs no calls
+    // here: anything it read now would record private-content flags for data
+    // that lives elsewhere. The hold keeps an admitted call counted until it
+    // returns, so a release waits for it instead of answering over it.
+    let _released_hold = match bind
+        .as_ref()
+        .map(|facts| planes.agent_data.admit_call(facts))
+    {
+        Some(Err(refusal)) => {
+            return send_route_error(
+                writer,
+                frame.header.ver,
+                frame.header.channel,
+                frame.header.epoch,
+                frame.header.corr,
+                refusal.code(),
+                refusal.message(),
+            )
+            .await;
+        }
+        Some(Ok(hold)) => Some(hold),
+        None => None,
+    };
     if let (Some(name), Some(facts)) = (name, bind.as_ref()) {
         if let Err(error) = tool_provider::check_call_mode(name, &facts.call_mode, planes) {
             return tool_provider::send_error(

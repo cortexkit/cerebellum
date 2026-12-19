@@ -1,11 +1,13 @@
 //! The move driver's private-content participant. Import parks labels in a
 //! checkpoint; activation makes them permanent without removing local labels.
-//! Abort discards only the staged import, and release keeps the source's labels.
+//! Abort discards only the staged import, and release keeps the source's labels
+//! but leaves a tombstone that refuses the agent's later tool calls here.
 //! Archive restores follow the same steps as moves between computers.
 
 mod carried;
 mod checkpoint;
 pub(crate) mod door;
+pub(crate) mod released;
 mod staging;
 mod transfer;
 pub(crate) mod waiting;
@@ -19,6 +21,7 @@ use cerebellum_core::format_floor::DurableFormat;
 use cortexkit_role_agent_data::{
     errors::{ErrorBody, RefusalCode},
     refs::Refs,
+    release::ReleaseTarget,
     request::Request,
     step::{self, Step},
     Op,
@@ -64,6 +67,8 @@ pub(crate) struct Participant {
     /// left at startup. Until then no request trusts the surviving entry.
     directory_synced: Arc<std::sync::atomic::AtomicBool>,
     view_retry: Mutex<checkpoint::ViewRetry>,
+    /// Agents released from this computer, whose tool calls are refused.
+    released: released::Released,
     #[cfg(test)]
     before_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -103,6 +108,10 @@ fn is_driver(principal: &Option<subc_protocol::Principal>) -> bool {
     matches!(principal, Some(subc_protocol::Principal::Reserved {module_id}) if cortexkit_role_agent_data::caller_admitted(&format!("reserved:{module_id}")))
 }
 
+fn ref_ids(refs: &Refs) -> Vec<String> {
+    refs.as_slice().iter().map(|r| r.r#ref.clone()).collect()
+}
+
 fn check_ref_kinds(op: Op, refs: &Refs) -> Result<(), ErrorBody> {
     let Some(other) = refs.as_slice().iter().find(|r| r.ref_kind != "agent") else {
         return Ok(());
@@ -132,6 +141,7 @@ impl Participant {
             waiting: Mutex::new(waiting::Source::Isolated),
             directory_synced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             view_retry: Mutex::default(),
+            released: released::Released::default(),
             #[cfg(test)]
             before_retry_read: Mutex::new(None),
             #[cfg(test)]
@@ -171,7 +181,28 @@ impl Participant {
         if let Some(path) = &participant.path {
             let _ = checkpoint::sync_at_start(path, &participant.directory_synced);
         }
+        // Read before the first tool call, so admission never touches the disk.
         participant
+            .released
+            .read_at_start(participant.released_path().as_deref());
+        participant
+    }
+
+    fn released_path(&self) -> Option<PathBuf> {
+        self.path.as_deref().map(released::path_beside)
+    }
+
+    /// Admit a tool call on a route, or refuse it because its agent was
+    /// released from this computer. Keep the returned hold until the call
+    /// has delivered its reply and written its private-content flags.
+    pub(crate) fn admit_call(
+        &self,
+        facts: &AcceptedBindFacts,
+    ) -> Result<released::Hold<'_>, released::Refusal> {
+        self.released.admit(
+            self.released_path().as_deref(),
+            released::call_agents(facts),
+        )
     }
 
     pub(crate) fn set_door(&self, door: Arc<dyn door::Door>) {
@@ -416,6 +447,14 @@ impl Participant {
             }
             Op::Activate => {
                 previous_view = staging::activate(&mut document, &cut, id, marks)?;
+                // The agents live here again (a move back or a restore), so
+                // their tool calls are admitted again. The tombstones are
+                // removed durably before this activation is saved: a saved
+                // activation never leaves its agents refused, and a repeated
+                // activate that returns the saved reply has nothing to lift.
+                self.released
+                    .lift(self.released_path().as_deref(), &ref_ids(refs))
+                    .await?;
                 json!({})
             }
             Op::Abort => {
@@ -426,8 +465,45 @@ impl Participant {
             }
             // Both release targets, another computer or an archive file, are
             // recorded the same way: the saved request names the target, and
-            // the local flags stay.
-            Op::Release => json!({"enforced":false}),
+            // the local flags stay. The agents' tool calls are refused from
+            // here on (see `released`); the tombstones are durable before
+            // this release is saved, so a saved `enforced: true` is always
+            // backed by them.
+            Op::Release => {
+                let Request::Release(release) = &request else {
+                    unreachable!("op is release");
+                };
+                let to = match &release.target {
+                    ReleaseTarget::Archive { .. } => released::Destination::Archive,
+                    _ => released::Destination::Computer,
+                };
+                let agents = ref_ids(refs);
+                let path = self.released_path();
+                self.released
+                    .publish(path.as_deref(), &agents, id, to)
+                    .await?;
+                // A call admitted before the tombstone may still be writing
+                // flags. Answer only once it has finished.
+                let drained = self.released.drained(&agents);
+                writes
+                    .until_stopped(async {
+                        match writes.deadline() {
+                            Some(deadline) => tokio::time::timeout_at(deadline, drained)
+                                .await
+                                .map_err(|_| {
+                                    unavailable("a tool call for a released agent is still running")
+                                        .into()
+                                }),
+                            None => {
+                                drained.await;
+                                Ok(())
+                            }
+                        }
+                    })
+                    .await?;
+                self.released.persist(path.as_deref()).await?;
+                json!({"enforced":true})
+            }
             _ => unreachable!("reads returned above"),
         };
         document.cuts.insert(
