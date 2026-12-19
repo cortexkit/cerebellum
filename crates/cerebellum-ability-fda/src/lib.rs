@@ -431,7 +431,15 @@ impl Store for FdaStore {
 struct Chat {
     id: String,
     title: Option<String>,
+    /// Display copies of the members' handles, cut to the free-text cap.
     participants: Vec<String>,
+    /// The members' full handle ids, which alone decide whether picked people
+    /// cover the chat.
+    members: Vec<String>,
+    /// False when a membership row names no readable handle id: a missing,
+    /// NULL, non-text, empty or overlong one. Such a chat's members are
+    /// unknown, so picked people never cover it.
+    complete: bool,
     last_message_ms: Option<i64>,
     truncated: Vec<String>,
 }
@@ -445,6 +453,14 @@ impl Chat {
             last_message_ms: self.last_message_ms,
             truncated: self.truncated,
         })
+    }
+
+    /// The pick covering this chat, if any; see `Rule::covering`.
+    fn covering(&self, rule: &Rule) -> Option<String> {
+        if !self.complete && !matches!(rule, Rule::All) {
+            return None;
+        }
+        rule.covering(&self.members)
     }
 }
 
@@ -470,6 +486,8 @@ fn chats(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<Chat>> {
                 title: marked_text(row, 1, FREE_TEXT_BYTES, "title", &mut truncated)?
                     .filter(|name| !name.is_empty()),
                 participants: Vec::new(),
+                members: Vec::new(),
+                complete: true,
                 last_message_ms: row
                     .get::<_, Option<i64>>(5)?
                     .and_then(manifest::chat_date_ms),
@@ -477,13 +495,25 @@ fn chats(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<Chat>> {
             });
         }
         let chat = chats.last_mut().expect("pushed above");
-        chat.participants.extend(marked_text(
-            row,
-            4,
-            FREE_TEXT_BYTES,
-            "participants",
-            &mut chat.truncated,
-        )?);
+        let membership = row.get::<_, bool>(6)?;
+        match row.get_ref(4)?.as_str().ok() {
+            Some(handle) => {
+                let display = caps::string_prefix(handle, FREE_TEXT_BYTES);
+                mark_cut(
+                    &mut chat.truncated,
+                    "participants",
+                    display.len() != handle.len(),
+                );
+                chat.participants.push(display.to_owned());
+                if handle.is_empty() || handle.len() > MAX_ID_BYTES {
+                    chat.complete = false;
+                } else {
+                    chat.members.push(handle.to_owned());
+                }
+            }
+            None if membership => chat.complete = false,
+            None => {}
+        }
         Ok(())
     };
     match id {
@@ -497,6 +527,8 @@ fn chats(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<Chat>> {
     for chat in &mut chats {
         chat.participants.sort_unstable();
         chat.participants.dedup();
+        chat.members.sort_unstable();
+        chat.members.dedup();
     }
     Ok(chats)
 }
@@ -547,7 +579,7 @@ fn conversation_page(
     let mut covering = HashMap::new();
     let mut items = Vec::new();
     for mut chat in chats(reader, None)? {
-        let Some(id) = rule.covering(&chat.participants) else {
+        let Some(id) = chat.covering(rule) else {
             continue;
         };
         if let Some(visible) = visible_messages(reader, &chat.id, rule)? {
@@ -622,7 +654,7 @@ fn chat_message_page(
         1 => found.pop().ok_or(FAILED)?,
         _ => return Err(FAILED),
     };
-    let covering = rule.covering(&chat.participants).ok_or(NOT_FOUND)?;
+    let covering = chat.covering(rule).ok_or(NOT_FOUND)?;
     let visible = visible_messages(reader, &chat.id, rule)?.unwrap_or_default();
     message_page(reader, args, scope, Some((&covering, &visible)))
 }
@@ -2089,6 +2121,79 @@ mod tests {
                 scope
             ),
             stale()
+        );
+        helper.close();
+    }
+
+    #[test]
+    fn a_group_with_an_unreadable_member_is_never_covered_by_picked_people() {
+        let fx = Fixture::new();
+        let overlong = format!("+1{}", "5".repeat(MAX_ID_BYTES));
+        fx.database(CHAT_DB, Token::Messages)
+            .execute_batch(&format!(
+                "INSERT INTO chat VALUES (1, 'one-ada', NULL, 'f', 'SMS'),
+                    (2, 'dangling', NULL, 'f', 'SMS'), (3, 'null-member', NULL, 'f', 'SMS'),
+                    (4, 'overlong', NULL, 'f', 'SMS'), (5, 'blob-member', NULL, 'f', 'SMS');
+                 INSERT INTO handle VALUES (1, '+15551234567'), (2, '{overlong}'), (3, x'00ff');
+                 INSERT INTO chat_handle_join VALUES (1, 1), (2, 1), (2, 99), (3, 1), (3, NULL),
+                    (4, 1), (4, 2), (5, 1), (5, 3);
+                 INSERT INTO message VALUES (1, 'm1', 1000000000, 0, 1, 'one', NULL),
+                    (2, 'm2', 2000000000, 0, 1, 'two', NULL), (3, 'm3', 3000000000, 0, 1, 'three', NULL),
+                    (4, 'm4', 4000000000, 0, 1, 'four', NULL), (5, 'm5', 5000000000, 0, 1, 'five', NULL);
+                 INSERT INTO chat_message_join VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5);"
+            ))
+            .unwrap();
+        let mut helper = fx.start();
+        let listed = |helper: &mut Session, picks: Value| -> Vec<String> {
+            host_result(
+                helper,
+                Token::Messages,
+                "conversations.list",
+                json!({}),
+                json!({"conversation":picks}),
+            )["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        // Each group has the picked member plus one whose handle is missing,
+        // NULL, overlong or not text: none can look like a chat with Ada only.
+        let ada = json!(["h:+15551234567"]);
+        assert_eq!(listed(&mut helper, ada.clone()), ["one-ada"]);
+        for chat in ["dangling", "null-member", "overlong", "blob-member"] {
+            assert_eq!(
+                helper.call(
+                    Token::Messages,
+                    "messages.list",
+                    json!({"conversation":chat}),
+                    json!({"conversation":ada})
+                ),
+                json!({"type":"error","code":"ability_item_not_found"}),
+                "{chat}"
+            );
+        }
+        // "All chats" still reads every one of them.
+        assert_eq!(
+            listed(&mut helper, json!(["all"])),
+            [
+                "blob-member",
+                "overlong",
+                "null-member",
+                "dangling",
+                "one-ada"
+            ]
+        );
+        assert_eq!(
+            host_result(
+                &mut helper,
+                Token::Messages,
+                "messages.list",
+                json!({"conversation":"dangling"}),
+                json!({"conversation":["all"]})
+            )["items"][0]["id"],
+            "m2"
         );
         helper.close();
     }

@@ -189,12 +189,16 @@ fn has_unique_rowids(reader: &SqliteReader, table: &'static str) -> SqliteResult
     Ok(!separate_key)
 }
 
+/// One row per chat and membership row: the chat's guid, title, identifier,
+/// service, the member's handle id, the last-message date, and whether a
+/// membership row is present (a chat without members still has one row,
+/// with no membership row).
 macro_rules! chats {
     ($last_date:expr, $join:expr, $where:expr) => {
         concat!(
             "SELECT c.guid, c.display_name, c.chat_identifier, c.service_name, h.id, ",
             $last_date,
-            " FROM main.chat c
+            ", ch.chat_id IS NOT NULL FROM main.chat c
               LEFT JOIN main.chat_handle_join ch ON ch.chat_id = c.ROWID
               LEFT JOIN main.handle h ON h.ROWID = ch.handle_id ",
             $join,
