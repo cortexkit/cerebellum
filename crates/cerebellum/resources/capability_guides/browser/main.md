@@ -34,7 +34,7 @@ Refs last while their element exists on the same page. They go stale when the pa
 
 - `browser: "own"` is your own persistent Chrome profile, with your own sign-ins. `launch` opens it; `close` with the `browser_session_id` from `launch` closes it.
 - `browser: "user"` uses the CortexKit extension in the person's signed-in Chrome. You see only Agent group tabs: ones they hand you and ones you open. `open_tab` opens in the background; a `url` needs site permission before it opens. `status` lists handed tabs; `claim_tab` takes one by `tab` handle. Every page action needs `tab`. `close` takes no arguments and releases, never closes, your tabs. `launch`, `import_login`, `capture_login` and `fill_login` refuse here.
-- Both browsers support `wait: "settle"` on navigate, snapshot and screenshot. A timeout does not mean input failed; the page may still be changing. Approvals in the person's Chrome are separate from your own browser's.
+- Both browsers support `wait: "settle"` on navigate, snapshot and screenshot. In the person's Chrome only that wait observes settlement; without it, replies leave `settled` out and the page may still be loading. A timeout does not mean input failed; the page may still be changing. Approvals in the person's Chrome are separate from your own browser's.
 - Prefer asking the person to hand you a tab over opening their private sites in your own browser.
 - In the person's Chrome, reads mask some field values as a help, not a guarantee; screenshots can show them. Ask the person to approve an embedded site before reading it.
 

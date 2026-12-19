@@ -3142,13 +3142,7 @@ async fn navigate_with_policy(
     // the own-browser Tracker uses to establish network quiet.
     reply["settled"] = json!(false);
     reply["settlement_reason"] = json!("settlement isn't observed on the person's browser");
-    reply["remedy"] =
-        json!("Read the page before acting; only its committed document was confirmed.");
     if args["wait"] == "settle" && landed.observer_available {
-        reply
-            .as_object_mut()
-            .expect("reply object")
-            .remove("remedy");
         state_text::action_report::mark_settlement(&mut reply, navigation.navigation_settled);
     }
     if navigation.popup {
