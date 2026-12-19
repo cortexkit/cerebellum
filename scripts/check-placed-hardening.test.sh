@@ -196,8 +196,9 @@ signed_copy "$TMP_DIR/stage-fda/ck-cerebellum-fda" --options runtime --entitleme
 signed_copy "$TMP_DIR/stage-pim-plus/ck-cerebellum-pim" --options runtime \
   --entitlements "$TMP_DIR/pim-plus-library-validation.plist"
 signed_copy "$TMP_DIR/stage-pim-bare/ck-cerebellum-pim" --options runtime
-expect "stage.sh accepts the PIM helper signed with its plist" 0 \
-  "hardening gate passed: $TMP_DIR/stage-pim/ck-cerebellum-pim" \
+# The needle sits on the expect line: the ckdev naming scan reads a line that
+# starts with a quoted path ending in a ck-* name as a command running it.
+expect "stage.sh accepts the PIM helper signed with its plist" 0 "hardening gate passed: $TMP_DIR/stage-pim/ck-cerebellum-pim" \
   "$STAGE" --check-hardening-only "$TMP_DIR/stage-pim/ck-cerebellum-pim"
 expect "stage.sh refuses the module signed with the PIM plist" 1 \
   "expected an empty entitlement dictionary" \
