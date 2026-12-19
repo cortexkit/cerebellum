@@ -805,6 +805,30 @@ pub fn application_is_active_for_probe(pid: u32) -> Option<bool> {
     })
 }
 
+/// The name AppKit shows for the application `pid` runs, read from that one
+/// pid's `NSRunningApplication`. `None` when no running application has the
+/// pid or it reports no name. The name is chosen by the application, so it is
+/// for showing to a person only and is never identity evidence. Unlike
+/// [`enumerate_windows`], this lists no windows and makes no ScreenCaptureKit
+/// request.
+pub fn running_application_name(pid: u32) -> Option<String> {
+    use objc2::msg_send;
+    use objc2::runtime::AnyClass;
+    use objc2_app_kit::NSRunningApplication;
+    let raw_pid = i32::try_from(pid).ok()?;
+    let class = AnyClass::get(c"NSRunningApplication")?;
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY: a documented class method taking a pid_t; it returns nil or
+        // an NSRunningApplication, which `Retained` takes ownership of.
+        let application: Option<Retained<NSRunningApplication>> =
+            unsafe { msg_send![class, runningApplicationWithProcessIdentifier: raw_pid] };
+        application?
+            .localizedName()
+            .map(|name| name.to_string())
+            .filter(|name| !name.is_empty())
+    })
+}
+
 /// One application as the window server lists it: pid, bundle identifier and
 /// name, copied out of the completion callback.
 type ListedApplication = (u32, String, String);
@@ -1344,6 +1368,13 @@ fn repack_rows(source: &[u8], width: usize, height: usize, bytes_per_row: usize)
 
 #[cfg(test)]
 mod tests {
+    /// A pid no process can hold has no running application and so no name.
+    #[test]
+    fn a_pid_no_process_holds_has_no_running_application_name() {
+        assert_eq!(super::running_application_name(u32::MAX), None);
+        assert_eq!(super::running_application_name(i32::MAX as u32), None);
+    }
+
     #[test]
     fn an_executable_is_cut_back_to_its_nearest_enclosing_app_bundle() {
         use super::enclosing_app_bundle;
