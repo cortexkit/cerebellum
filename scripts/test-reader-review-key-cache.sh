@@ -105,11 +105,24 @@ reject_stale_reader_build 'the unstaged shared identity edit'
 git restore -- "$identity"
 
 # Binding the key writes its export line into the reviewed release-build.sh
-# after the reviewed commit. That one line must not make the key stale,
-# unstaged, staged or committed; any other edit to the script still does.
+# after the reviewed commit, directly below the anchor comment. That one line
+# there must not make the key stale, unstaged, staged or committed; the same
+# line anywhere else, or any other edit to the script, still does.
 release_script=scripts/release-build.sh
 binding="export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@${key##*@}"
-printf '%s\n' "$binding" >> "$release_script"
+anchor='# The readers binding line goes directly below this line.'
+unbound="$scratch/unbound-release-build.sh"
+cp "$release_script" "$unbound"
+# Write the unbound script back with <line> directly below the anchor.
+bind_below_anchor() {
+  awk -v anchor="$anchor" -v line="$1" '{ print } $0 == anchor { print line }' \
+    "$unbound" > "$release_script"
+  if ! grep -Fqx -- "$1" "$release_script"; then
+    echo "release-build.sh has no anchor line to bind the readers key below." >&2
+    exit 1
+  fi
+}
+bind_below_anchor "$binding"
 reader_build
 git add "$release_script"
 reader_build
@@ -118,10 +131,11 @@ reader_build
 printf 'echo unreviewed\n' >> "$release_script"
 reject_stale_reader_build 'another release script line beside the binding line'
 git restore -- "$release_script"
-sed '$d' "$release_script" > "$scratch/release-build.sh"
-printf '%s; echo unreviewed\n' "$binding" >> "$scratch/release-build.sh"
-cp "$scratch/release-build.sh" "$release_script"
+bind_below_anchor "$binding; echo unreviewed"
 reject_stale_reader_build 'a command appended to the binding line'
+git restore -- "$release_script"
+{ cat "$unbound"; printf '%s\n' "$binding"; } > "$release_script"
+reject_stale_reader_build 'the binding line at the end of the script, away from the anchor'
 git restore -- "$release_script"
 reader_build
 

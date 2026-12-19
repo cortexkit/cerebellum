@@ -186,6 +186,32 @@ expect "stage.sh accepts a hardened result" 0 \
   "hardening gate passed: $TMP_DIR/hardened" \
   "$STAGE" --check-hardening-only "$TMP_DIR/hardened"
 
+# stage.sh signs the PIM helper with its plist and every other binary with no
+# entitlements, then checks each one by its deployed file name. The PIM helper
+# must carry exactly the plist's entitlements; any other binary carrying them
+# is refused.
+signed_copy "$TMP_DIR/stage-pim/ck-cerebellum-pim" --options runtime --entitlements "$PIM_ENTITLEMENTS"
+signed_copy "$TMP_DIR/stage-module/ck-cerebellum" --options runtime --entitlements "$PIM_ENTITLEMENTS"
+signed_copy "$TMP_DIR/stage-fda/ck-cerebellum-fda" --options runtime --entitlements "$PIM_ENTITLEMENTS"
+signed_copy "$TMP_DIR/stage-pim-plus/ck-cerebellum-pim" --options runtime \
+  --entitlements "$TMP_DIR/pim-plus-library-validation.plist"
+signed_copy "$TMP_DIR/stage-pim-bare/ck-cerebellum-pim" --options runtime
+expect "stage.sh accepts the PIM helper signed with its plist" 0 \
+  "hardening gate passed: $TMP_DIR/stage-pim/ck-cerebellum-pim" \
+  "$STAGE" --check-hardening-only "$TMP_DIR/stage-pim/ck-cerebellum-pim"
+expect "stage.sh refuses the module signed with the PIM plist" 1 \
+  "expected an empty entitlement dictionary" \
+  "$STAGE" --check-hardening-only "$TMP_DIR/stage-module/ck-cerebellum"
+expect "stage.sh refuses the FDA helper signed with the PIM plist" 1 \
+  "expected an empty entitlement dictionary" \
+  "$STAGE" --check-hardening-only "$TMP_DIR/stage-fda/ck-cerebellum-fda"
+expect "stage.sh refuses the PIM helper with one entitlement beyond its plist" 1 \
+  "com.apple.security.cs.disable-library-validation" \
+  "$STAGE" --check-hardening-only "$TMP_DIR/stage-pim-plus/ck-cerebellum-pim"
+expect "stage.sh refuses the PIM helper signed without its plist" 1 \
+  "expected exactly the entitlements in" \
+  "$STAGE" --check-hardening-only "$TMP_DIR/stage-pim-bare/ck-cerebellum-pim"
+
 # A run that checked nothing prints nothing alarming, so the count is part of
 # the verdict.
 if [ "$failures" -ne 0 ]; then

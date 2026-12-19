@@ -32,7 +32,8 @@ null) and `body_state`, which says where `body` came from or why it is null:
 `ok` (the message's plain-text part), `html` (text converted from the
 message's HTML part; formatting, images and links are dropped), `no_text`
 (the message has no plain-text or HTML part), `not_downloaded` or
-`undecodable`.
+`undecodable`. Text converted from an HTML-only message can include text
+the sender hid with styling.
 
 `truncated` lists the members that were shortened to fit size limits
 (`from`, `to`, `cc`, `subject`, and `body` for `messages.get`).

@@ -33,9 +33,20 @@ source scripts/release/clean-env.sh
 # scripts/check-placed-hardening.sh, the same script the placement gate runs
 # on the placed copy, so staging and placement cannot disagree about what
 # "hardened" means.
+#
+# The PIM helper is the one binary signed with entitlements (Calendar and
+# Contacts), so it alone is checked against its plist, which the check compares
+# key for key and value for value. Every other binary, the module included,
+# must carry no entitlements at all. The binary is recognised by its file name,
+# which is the deployed name both here and in the placement instructions below.
+PIM_NAME="ck-cerebellum-pim"
+PIM_ENTITLEMENTS="crates/cerebellum-ability-pim/entitlements.plist"
 refuse_unless_hardened() {
-  local binary="$1" findings
-  if findings="$(./scripts/check-placed-hardening.sh "$binary" 2>&1)"; then
+  local binary="$1" findings expected=()
+  if [ "$(basename -- "$binary")" = "$PIM_NAME" ]; then
+    expected=(--entitlements "$PIM_ENTITLEMENTS")
+  fi
+  if findings="$(./scripts/check-placed-hardening.sh ${expected[@]+"${expected[@]}"} "$binary" 2>&1)"; then
     return 0
   fi
   echo >&2
@@ -73,7 +84,6 @@ STAGE="$HOME/ck-stage/cerebellum-$(date -u +%Y%m%dT%H%M%SZ)"
 IDENTITY="Apple Development: ISMET UFUK ALTINOK (7UX762GU88)"
 DEPLOYED_NAME="ck-cerebellum"
 HOST_NAME="ck-cerebellum-native-host"
-PIM_NAME="ck-cerebellum-pim"
 FDA_NAME="ck-cerebellum-fda"
 # The reader helpers ship only in a build that carries the macOS readers key,
 # the same rule release-build.sh applies when it builds them. A staged helper
@@ -183,7 +193,7 @@ EXTENSION_REVISION="$(sed -n 's/^export const EXTENSION_REVISION = \([0-9][0-9]*
 for binary in "${BINARIES[@]}"; do
   sign_args=(--force --sign "$IDENTITY" --identifier "$binary" --options runtime)
   if [ "$binary" = "$PIM_NAME" ]; then
-    sign_args+=(--entitlements crates/cerebellum-ability-pim/entitlements.plist)
+    sign_args+=(--entitlements "$PIM_ENTITLEMENTS")
   fi
   codesign "${sign_args[@]}" "$STAGE/$binary"
   codesign --verify --strict "$STAGE/$binary"
@@ -379,10 +389,16 @@ echo "Placement is a PLAIN COPY -- never re-sign at placement, because a"
 echo "re-sign replaces the pin and invalidates the sha above. Run these checks"
 echo "after copying, substituting the destination directory for each file:"
 for binary in "${BINARIES[@]}"; do
-  printf '    scripts/check-placed-hardening.sh "<placed directory>/%s"\n' "$binary"
+  if [ "$binary" = "$PIM_NAME" ]; then
+    printf '    scripts/check-placed-hardening.sh --entitlements %s "<placed directory>/%s"\n' \
+      "$PIM_ENTITLEMENTS" "$binary"
+  else
+    printf '    scripts/check-placed-hardening.sh "<placed directory>/%s"\n' "$binary"
+  fi
 done
 echo "Refuse placement if any check fails: each file must still carry hardened"
-echo "runtime and no get-task-allow, or a same-user debugger can read it. Gatekeeper"
+echo "runtime and no get-task-allow, or a same-user debugger can read it, and only"
+echo "$PIM_NAME may carry entitlements, exactly those in its plist. Gatekeeper"
 echo "assesses each file on its own first exec, so warm the PLACED copy on the"
 echo "deploy path: a multi-second first exec inside a supervisor health window"
 echo "reads as a failed start."
