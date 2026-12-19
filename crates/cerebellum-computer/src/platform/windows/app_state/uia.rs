@@ -566,10 +566,13 @@ fn before_mutation<T>(
         // Read last, right before the action is sent: the person may have
         // locked the screen since the call was admitted, and UI Automation
         // still reaches a locked session's apps.
-        if read_lock() == Some(true) {
-            return Err(ReadError::Locked);
+        match read_lock() {
+            Some(false) => Ok(()),
+            Some(true) => Err(ReadError::Locked),
+            // If we can no longer verify a console session, use the same
+            // refusal as the earlier default-desktop check.
+            None => Err(ReadError::NotInspectable),
         }
-        Ok(())
     }
 }
 
