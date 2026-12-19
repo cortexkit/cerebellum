@@ -63,9 +63,30 @@ pub const SCOPE_DESCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// restart is asked about a handful of times at most.
 pub const SCOPE_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// The longest a broker scope check waits, from its start, for an owner to
+/// sync again after a daemon restart. Right after a restart every scope of a
+/// configured owner reads as `not_live` until that owner's first sync, which
+/// normally lands within seconds; a read refused in that window would fail
+/// for no reason the caller can act on. Past this the read is refused.
+pub(crate) const BROKER_RESYNC_WAIT_LIMIT: Duration = Duration::from_secs(45);
+
+/// The first pause before asking again about a scope whose owner has not
+/// synced yet. Each later pause doubles, up to [`BROKER_RESYNC_MAX_PAUSE`].
+const BROKER_RESYNC_FIRST_PAUSE: Duration = Duration::from_millis(100);
+
+/// The longest pause between two questions about a scope whose owner has not
+/// synced yet.
+const BROKER_RESYNC_MAX_PAUSE: Duration = Duration::from_secs(1);
+
+/// The time kept back before the end of a broker scope check for one last
+/// question, when the next pause would leave less than this for it. The
+/// daemon answers from memory, so this is ample for an answer; without it a
+/// check could give up a whole pause before its end.
+const BROKER_RESYNC_FINAL_PROBE: Duration = Duration::from_millis(50);
+
 /// The most module control requests outstanding at once. A module that cannot
 /// get an answer should not pile up questions without bound; one past this is
-/// treated as unanswered.
+/// refused without sending it.
 pub const MAX_CONTROL_REQUESTS_IN_FLIGHT: usize = 64;
 
 /// Correlation ids this module uses for its own channel-0 requests start here,
@@ -79,6 +100,21 @@ pub enum ControlAnswer {
     Error(Value),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlRequestKind {
+    Ordinary,
+    BrokerProbe,
+}
+
+enum ControlFailure {
+    /// Sent on the channel, but no reply arrived by the deadline.
+    Unanswered,
+    /// Could not send or complete the request, or received a malformed reply.
+    Failed,
+}
+
+type ControlReply = Result<ControlAnswer, ControlFailure>;
+
 /// This module's outstanding channel-0 requests to the daemon.
 pub struct ControlRequests {
     next_corr: AtomicU64,
@@ -88,7 +124,8 @@ pub struct ControlRequests {
 
 struct PendingControl {
     operation: String,
-    answer: oneshot::Sender<ControlAnswer>,
+    kind: ControlRequestKind,
+    answer: oneshot::Sender<ControlReply>,
 }
 
 struct ForgetControl<'a>(&'a ControlRequests, u64);
@@ -130,8 +167,30 @@ impl ControlRequests {
         request: &impl serde::Serialize,
         deadline: Duration,
     ) -> Option<ControlAnswer> {
-        let writer = self.connection.get()?.upgrade()?;
-        self.request(&writer, request, deadline).await
+        self.request_connected_with_kind(request, deadline, ControlRequestKind::Ordinary)
+            .await
+            .ok()
+    }
+
+    async fn request_connected_with_kind(
+        &self,
+        request: &impl serde::Serialize,
+        deadline: Duration,
+        kind: ControlRequestKind,
+    ) -> ControlReply {
+        let writer = self
+            .connection
+            .get()
+            .and_then(mpsc::WeakSender::upgrade)
+            .ok_or(ControlFailure::Failed)?;
+        self.request_inner(
+            &writer,
+            request,
+            Some(deadline),
+            subc_protocol::PROTOCOL_VERSION,
+            kind,
+        )
+        .await
     }
 
     /// Send `request` on channel 0 and wait up to `deadline` for its answer.
@@ -159,20 +218,37 @@ impl ControlRequests {
         deadline: Option<Duration>,
         ver: u8,
     ) -> Option<ControlAnswer> {
-        let body = serde_json::to_vec(request).ok()?;
-        let value: Value = serde_json::from_slice(&body).ok()?;
-        let operation = value.get("op")?.as_str()?.to_owned();
+        self.request_inner(writer, request, deadline, ver, ControlRequestKind::Ordinary)
+            .await
+            .ok()
+    }
+
+    async fn request_inner(
+        &self,
+        writer: &mpsc::Sender<Frame>,
+        request: &impl serde::Serialize,
+        deadline: Option<Duration>,
+        ver: u8,
+        kind: ControlRequestKind,
+    ) -> ControlReply {
+        let body = serde_json::to_vec(request).map_err(|_| ControlFailure::Failed)?;
+        let value: Value = serde_json::from_slice(&body).map_err(|_| ControlFailure::Failed)?;
+        let operation = value["op"]
+            .as_str()
+            .ok_or(ControlFailure::Failed)?
+            .to_owned();
         let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
         let (answered, answer) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             if pending.len() >= MAX_CONTROL_REQUESTS_IN_FLIGHT {
-                return None;
+                return Err(ControlFailure::Failed);
             }
             pending.insert(
                 corr,
                 PendingControl {
                     operation,
+                    kind,
                     answer: answered,
                 },
             );
@@ -187,13 +263,31 @@ impl ControlRequests {
             corr,
             body,
         )
-        .ok()?;
+        .map_err(|_| ControlFailure::Failed)?;
+        let mut sent = false;
         let wait = async {
-            writer.send(frame).await.ok()?;
-            answer.await.ok()
+            writer
+                .send(frame)
+                .await
+                .map_err(|_| ControlFailure::Failed)?;
+            sent = true;
+            let reply = if kind == ControlRequestKind::BrokerProbe {
+                tokio::select! {
+                    biased;
+                    reply = answer => reply,
+                    () = writer.closed() => return Err(ControlFailure::Failed),
+                }
+            } else {
+                answer.await
+            };
+            reply.map_err(|_| ControlFailure::Failed)?
         };
         match deadline {
-            Some(deadline) => tokio::time::timeout(deadline, wait).await.ok().flatten(),
+            Some(deadline) => match tokio::time::timeout(deadline, wait).await {
+                Ok(reply) => reply,
+                Err(_) if sent && !writer.is_closed() => Err(ControlFailure::Unanswered),
+                Err(_) => Err(ControlFailure::Failed),
+            },
             None => wait.await,
         }
     }
@@ -202,17 +296,23 @@ impl ControlRequests {
     /// whether anyone was waiting for it.
     pub fn deliver(&self, corr: u64, answer: ControlAnswer) -> bool {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if let ControlAnswer::Response(body) = &answer {
-            if pending
-                .get(&corr)
-                .is_none_or(|waiting| body["op"] != waiting.operation)
-            {
+        let Some(waiting) = pending.get(&corr) else {
+            return false;
+        };
+        let reply = if matches!(&answer, ControlAnswer::Response(body) if body["op"] != waiting.operation)
+        {
+            // A malformed response must not masquerade as silence on a broker
+            // probe. Other callers still wait for a response with the right op.
+            if waiting.kind != ControlRequestKind::BrokerProbe {
                 return false;
             }
-        }
+            Err(ControlFailure::Failed)
+        } else {
+            Ok(answer)
+        };
         pending
             .remove(&corr)
-            .is_some_and(|waiting| waiting.answer.send(answer).is_ok())
+            .is_some_and(|waiting| waiting.answer.send(reply).is_ok())
     }
 
     /// How many requests are waiting for an answer.
@@ -267,19 +367,27 @@ pub enum ScopeVerdict {
     Unresolved,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrokerScopeFailure {
+    NotVerified,
+    /// The verification deadline passed while waiting for a configured owner to sync.
+    ResyncDeadline,
+}
+
 /// Decide whether the session held at `recorded_epoch` has definitely ended.
 ///
 /// Definitive, following the daemon's reader rules:
 /// - `ended` at or after the recorded epoch;
 /// - `live` at a higher epoch: a new session reused the ref, so the old one
 ///   ended;
-/// - `not_live` with `owner_synced`: an owner's first sync after a daemon
-///   restart is its full set, so a ref missing from it is gone;
-/// - `not_live` with the owner not configured: it will never sync again.
+/// - `not_live` once the owner has synced: the owner's first sync after a
+///   daemon restart is its full set, so a ref missing from it is gone, even
+///   if the owner is no longer configured.
 ///
 /// Everything else is unresolved: `live` at the recorded epoch, `not_live`
-/// from a configured owner that has not synced since a daemon restart, an
-/// answer with no epoch where one is needed, an error, or no answer.
+/// before the owner has synced (configured or not), an answer with no epoch
+/// where one is needed, an error, or no answer. An unresolved answer keeps
+/// what the session holds without confirming that the session is live.
 pub fn classify(answer: Option<&DescribeAnswer>, recorded_epoch: u64) -> ScopeVerdict {
     let Some(answer) = answer else {
         return ScopeVerdict::Unresolved;
@@ -291,7 +399,7 @@ pub fn classify(answer: Option<&DescribeAnswer>, recorded_epoch: u64) -> ScopeVe
         ScopeStatus::Live => answer
             .scope_epoch
             .is_some_and(|epoch| epoch > recorded_epoch),
-        ScopeStatus::NotLive => answer.owner_synced || !answer.owner_configured,
+        ScopeStatus::NotLive => answer.owner_synced,
     };
     if ended {
         ScopeVerdict::Ended
@@ -400,35 +508,55 @@ fn capture_fence_key(owner: &Principal, scope_ref: &str) -> (String, String) {
     )
 }
 
-/// Whether a `scope.describe` answer confirms that exactly `key` is live now.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BROKER_TEST_WALL_ORIGIN: tokio::time::Instant;
+}
+
+pub(crate) fn broker_wall_clock_ms() -> u64 {
+    // Pausing Tokio's clock does not pause SystemTime. Let broker tests
+    // advance stamp expiry and the resync deadline on the same clock.
+    #[cfg(test)]
+    if let Ok(now) = BROKER_TEST_WALL_ORIGIN
+        .try_with(|origin| u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX))
+    {
+        return now;
+    }
+    crate::wall_clock_ms()
+}
+
+/// Return the supervisor's stamp only for the exact live session requested.
 ///
 /// The answer must be `live` at the key's epoch and carry the daemon's stamp
-/// naming the same owner (same spelling), ref and epoch. A stamp whose
+/// naming the same owner (same spelling), ref and epoch. The answer's
+/// `owner_configured` flag is not read: the daemon can report a live,
+/// authorized scope with that flag false after it rescans its owner
+/// configuration, and the stamp's own `owner_authorized` already says whether
+/// the owner may act. A stamp whose
 /// `expires_at_ms` has passed is refused even though the daemon still reads it
 /// as live: daemons before 0.61.4 answer `live` for an expired scope until
 /// their periodic sweep retires it.
-pub(crate) fn confirms_live_capture(
-    answer: Option<ControlAnswer>,
-    key: &ScopeKey,
-    now_ms: u64,
-) -> bool {
+fn live_stamp(answer: Option<ControlAnswer>, key: &ScopeKey, now_ms: u64) -> Option<ScopeStamp> {
     let Some(ControlAnswer::Response(body)) = answer else {
-        return false;
+        return None;
     };
     let Ok(ModuleControlResponseToModule::ScopeDescribe {
         status: ScopeStatus::Live,
+        owner_synced: true,
         scope_epoch: Some(epoch),
         scope: Some(stamp),
         ..
     }) = serde_json::from_value(body)
     else {
-        return false;
+        return None;
     };
-    epoch == key.scope_epoch
+    (epoch == key.scope_epoch
+        && stamp.owner_authorized
         && stamp.owner == key.owner
         && stamp.scope_ref == key.scope_ref
         && stamp.scope_epoch == key.scope_epoch
-        && stamp.expires_at_ms.is_none_or(|expires| expires > now_ms)
+        && stamp.expires_at_ms.is_none_or(|expires| expires > now_ms))
+    .then_some(stamp)
 }
 
 /// What a stamped bind says about its session's epoch.
@@ -765,32 +893,129 @@ impl ScopeRevocation {
 
     /// Require a fresh positive answer. A route may be left behind when a scope
     /// closes, so neither the route table nor a previous Live answer suffices.
-    pub(crate) async fn describe_live_capture(
+    ///
+    /// Right after a daemon restart a configured owner's scopes all read as
+    /// `not_live` until that owner syncs again. Only that answer starts the
+    /// retry wait. Once started, a sent probe that timed out on a live channel
+    /// or received a well-formed `unavailable` error also keeps the wait going.
+    /// The pause doubles from 100 ms up to 1 s, until
+    /// `deadline` or [`BROKER_RESYNC_WAIT_LIMIT`] after this call began,
+    /// whichever comes first. When the next pause would leave less than
+    /// [`BROKER_RESYNC_FINAL_PROBE`] before that end, one last question is
+    /// asked that long before it instead; if even that cannot fit, the call
+    /// waits out the end and refuses. No question starts at or after the end,
+    /// and each waits only for what remains of it. Other failures and replies
+    /// settle the call at once; only a fresh exact live answer can authorize a read.
+    pub(crate) async fn describe_broker_scope(
         &self,
         key: &ScopeKey,
         deadline: Option<tokio::time::Instant>,
-    ) -> bool {
-        if self.with_current_capture_epochs([key], || ()).is_none() {
-            return false;
-        }
-        let budget = deadline.map_or(self.describe_timeout, |end| {
-            self.describe_timeout
-                .min(end.saturating_duration_since(tokio::time::Instant::now()))
-        });
-        if budget.is_zero() {
-            return false;
-        }
-        // Ask about the owner exactly as the capture's stamp spelled it.
+    ) -> Result<ScopeStamp, BrokerScopeFailure> {
+        use BrokerScopeFailure::{NotVerified, ResyncDeadline};
+
+        let limit = tokio::time::Instant::now() + BROKER_RESYNC_WAIT_LIMIT;
+        let end = deadline.map_or(limit, |deadline| deadline.min(limit));
+        // The supervisor matches the exact owner spelling.
         let request = ModuleControlRequestFromModule::ScopeDescribe {
             owner: key.owner.clone(),
             scope_ref: key.scope_ref.clone(),
         };
-        let reply = self.control.request_connected(&request, budget).await;
-        let answer = DescribeAnswer::from_control(reply.clone());
-        if classify(answer.as_ref(), key.scope_epoch) == ScopeVerdict::Ended {
-            self.record_capture_end(key);
+        let mut pause = BROKER_RESYNC_FIRST_PAUSE;
+        let mut awaiting_sync = false;
+        loop {
+            // A bind of a newer epoch, or a recorded end, may land while this
+            // call waits for the owner to sync.
+            self.with_current_capture_epochs([key], || ())
+                .ok_or(NotVerified)?;
+            let budget = self
+                .describe_timeout
+                .min(end.saturating_duration_since(tokio::time::Instant::now()));
+            if budget.is_zero() {
+                return Err(if awaiting_sync {
+                    ResyncDeadline
+                } else {
+                    NotVerified
+                });
+            }
+            match self
+                .control
+                .request_connected_with_kind(&request, budget, ControlRequestKind::BrokerProbe)
+                .await
+            {
+                Err(ControlFailure::Unanswered) if awaiting_sync => {}
+                Err(_) => return Err(NotVerified),
+                Ok(ControlAnswer::Error(body)) => {
+                    if !awaiting_sync
+                        || !serde_json::from_value::<subc_protocol::ErrorBody>(body)
+                            .is_ok_and(|error| error.code == "unavailable")
+                    {
+                        return Err(NotVerified);
+                    }
+                }
+                Ok(reply @ ControlAnswer::Response(_)) => {
+                    let answer = DescribeAnswer::from_control(Some(reply.clone()));
+                    if matches!(
+                        answer,
+                        Some(DescribeAnswer {
+                            status: ScopeStatus::NotLive,
+                            owner_synced: false,
+                            owner_configured: true,
+                            ..
+                        })
+                    ) {
+                        awaiting_sync = true;
+                    } else {
+                        self.fence_broker_answer(key, answer.as_ref());
+                        return live_stamp(Some(reply), key, broker_wall_clock_ms())
+                            .ok_or(NotVerified);
+                    }
+                }
+            }
+            // An epoch may have advanced during the probe; don't start
+            // another pause for a session that can no longer be read.
+            self.with_current_capture_epochs([key], || ())
+                .ok_or(NotVerified)?;
+            let now = tokio::time::Instant::now();
+            let final_probe = end.checked_sub(BROKER_RESYNC_FINAL_PROBE);
+            let resume = if now + pause <= final_probe.unwrap_or(now) {
+                now + pause
+            } else if let Some(final_probe) = final_probe.filter(|at| *at > now) {
+                final_probe
+            } else {
+                // Not even a last question fits: hold the read until its end,
+                // as an owner still syncing would, then refuse it.
+                tokio::time::sleep_until(end).await;
+                self.with_current_capture_epochs([key], || ())
+                    .ok_or(NotVerified)?;
+                return Err(ResyncDeadline);
+            };
+            tokio::time::sleep_until(resume).await;
+            pause = (pause * 2).min(BROKER_RESYNC_MAX_PAUSE);
         }
-        confirms_live_capture(reply, key, crate::wall_clock_ms())
+    }
+
+    /// Record, in the screenshot fence (`captures`), the epochs a broker
+    /// describe answer definitively ends (see [`classify`]), so no later
+    /// screenshot read of them succeeds.
+    fn fence_broker_answer(&self, key: &ScopeKey, answer: Option<&DescribeAnswer>) {
+        let Some(answer) = answer else {
+            return;
+        };
+        if classify(Some(answer), key.scope_epoch) != ScopeVerdict::Ended {
+            return;
+        }
+        if answer.status != ScopeStatus::NotLive {
+            self.record_capture_end(key);
+            return;
+        }
+        // Unlike a held capture, a broker query can name an epoch this
+        // module has never seen. Absence does not end a future session.
+        let mut captures = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(seen) = captures.get_mut(&capture_fence_key(&key.owner, &key.scope_ref)) {
+            if seen.epoch == key.scope_epoch {
+                seen.ended_through = seen.ended_through.max(Some(key.scope_epoch));
+            }
+        }
     }
 
     /// All admitted conversation keys recorded for this exact epoch.
@@ -1019,7 +1244,8 @@ mod tests {
     fn a_capture_is_confirmed_only_by_its_exact_unexpired_live_stamp() {
         use subc_protocol::scope::ScopeKind;
         let stamp = |owner: &str, scope_ref: &str, epoch: u64, expires: Option<u64>| {
-            let mut stamp = ScopeStamp::new(reserved(owner), scope_ref, epoch, ScopeKind::Head);
+            let mut stamp = ScopeStamp::new(reserved(owner), scope_ref, epoch, ScopeKind::Head)
+                .with_owner_authorized(true);
             stamp.expires_at_ms = expires;
             stamp
         };
@@ -1049,6 +1275,13 @@ mod tests {
             ),
             (live_with(7, None), false),
             (
+                live_with(
+                    7,
+                    Some(stamp("prefrontal", "head", 7, None).with_owner_authorized(false)),
+                ),
+                false,
+            ),
+            (
                 live_with(7, Some(stamp("prefrontal-core", "head", 7, None))),
                 false,
             ),
@@ -1073,18 +1306,19 @@ mod tests {
         ];
         for (answer, confirmed) in cases {
             assert_eq!(
-                confirms_live_capture(answer.clone(), &key, now),
+                live_stamp(answer.clone(), &key, now).is_some(),
                 confirmed,
                 "{answer:?}"
             );
         }
         // A capture stamped with the retired spelling is confirmed only by a
         // stamp spelled the same way.
-        assert!(confirms_live_capture(
+        assert!(live_stamp(
             live_with(7, Some(stamp("prefrontal-core", "head", 7, None))),
             &capture_key("prefrontal-core", "head", 7),
             now
-        ));
+        )
+        .is_some());
     }
 
     #[test]
@@ -1133,12 +1367,10 @@ mod tests {
             assert_eq!(body["owner"]["module_id"], "prefrontal-core");
             let Some(ControlAnswer::Response(answer)) = live_with(
                 7,
-                Some(ScopeStamp::new(
-                    reserved("prefrontal"),
-                    "head",
-                    7,
-                    ScopeKind::Head,
-                )),
+                Some(
+                    ScopeStamp::new(reserved("prefrontal"), "head", 7, ScopeKind::Head)
+                        .with_owner_authorized(true),
+                ),
             ) else {
                 unreachable!()
             };
@@ -1146,9 +1378,10 @@ mod tests {
                 .control
                 .deliver(frame.header.corr, ControlAnswer::Response(answer)));
         };
-        let (live, ()) = tokio::join!(scopes.describe_live_capture(&key, None), respond);
-        assert!(
-            !live,
+        let (live, ()) = tokio::join!(scopes.describe_broker_scope(&key, None), respond);
+        assert_eq!(
+            live,
+            Err(BrokerScopeFailure::NotVerified),
             "the current owner's live row confirmed a legacy capture"
         );
     }
@@ -1212,7 +1445,8 @@ mod tests {
             (Some(answer(Live, Some(3), true, true)), HOLD),
             (Some(answer(Live, Some(2), true, true)), HOLD),
             (Some(answer(NotLive, None, true, true)), END),
-            (Some(answer(NotLive, None, false, false)), END),
+            (Some(answer(NotLive, None, true, false)), END),
+            (Some(answer(NotLive, None, false, false)), HOLD),
             // A configured owner that has not synced since a daemon restart.
             (Some(answer(NotLive, None, false, true)), HOLD),
             (None, HOLD),
@@ -1270,6 +1504,10 @@ mod tests {
             question.header.corr + 1,
             ControlAnswer::Response(Value::Null)
         ));
+        assert!(!requests.deliver(
+            question.header.corr,
+            ControlAnswer::Response(serde_json::json!({"op":"claim.mint"}))
+        ));
         assert!(requests.deliver(
             question.header.corr,
             ControlAnswer::Response(serde_json::json!({"op":"scope.describe", "answered": true}))
@@ -1297,5 +1535,525 @@ mod tests {
             .await;
         assert_eq!(answer, None);
         assert_eq!(requests.outstanding(), 0);
+    }
+
+    /// A `scope.describe` answer as the daemon writes it.
+    fn described(
+        status: &str,
+        scope_epoch: Option<u64>,
+        owner_synced: bool,
+        owner_configured: bool,
+        scope: Option<&ScopeStamp>,
+    ) -> ControlAnswer {
+        let mut body = serde_json::json!({
+            "op":"scope.describe", "status":status, "daemon_incarnation":"test",
+            "owner_synced":owner_synced, "owner_configured":owner_configured,
+        });
+        if let Some(epoch) = scope_epoch {
+            body["scope_epoch"] = epoch.into();
+        }
+        if let Some(scope) = scope {
+            body["scope"] = serde_json::to_value(scope).unwrap();
+        }
+        ControlAnswer::Response(body)
+    }
+
+    /// What the daemon answers for a configured owner's scope after a
+    /// restart, before that owner has synced again.
+    fn unsynced() -> ControlAnswer {
+        described("not_live", None, false, true, None)
+    }
+
+    fn unavailable() -> ControlAnswer {
+        ControlAnswer::Error(serde_json::json!({"code":"unavailable","message":"try again"}))
+    }
+
+    /// The daemon's authorized stamp naming exactly `key`.
+    fn authorized(key: &ScopeKey) -> ScopeStamp {
+        ScopeStamp::new(
+            key.owner.clone(),
+            key.scope_ref.clone(),
+            key.scope_epoch,
+            subc_protocol::scope::ScopeKind::Head,
+        )
+        .with_owner_authorized(true)
+    }
+
+    fn connected() -> (ScopeRevocation, mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
+        let scopes = ScopeRevocation::default();
+        let (writer, sent) = mpsc::channel::<Frame>(4);
+        assert!(scopes.control.connect(&writer));
+        (scopes, writer, sent)
+    }
+
+    /// Run one broker describe of `key`, answering its `n`th question with
+    /// `answer(n)` (`None` leaves that question unanswered). Returns the
+    /// result, when each question was asked and when the call returned, both
+    /// measured from the call's start.
+    async fn broker_describe(
+        scopes: &ScopeRevocation,
+        sent: &mut mpsc::Receiver<Frame>,
+        key: &ScopeKey,
+        deadline: Option<Duration>,
+        answer: impl Fn(usize) -> Option<ControlAnswer>,
+    ) -> (
+        Result<ScopeStamp, BrokerScopeFailure>,
+        Vec<Duration>,
+        Duration,
+    ) {
+        let start = tokio::time::Instant::now();
+        let describe = scopes.describe_broker_scope(key, deadline.map(|after| start + after));
+        tokio::pin!(describe);
+        let mut asked = Vec::new();
+        let result = loop {
+            tokio::select! {
+                result = &mut describe => break result,
+                Some(frame) = sent.recv() => {
+                    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+                    assert_eq!(body["op"], "scope.describe");
+                    assert_eq!(body["ref"], key.scope_ref.as_str());
+                    if let Some(reply) = answer(asked.len()) {
+                        assert!(scopes.control.deliver(frame.header.corr, reply));
+                    }
+                    asked.push(start.elapsed());
+                }
+            }
+        };
+        assert_eq!(scopes.control.outstanding(), 0);
+        (result, asked, start.elapsed())
+    }
+
+    fn millis(values: &[u64]) -> Vec<Duration> {
+        values.iter().copied().map(Duration::from_millis).collect()
+    }
+
+    #[test]
+    fn a_live_stamp_is_confirmed_whatever_the_owner_configured_flag_says() {
+        let now = 1_000;
+        let key = capture_key("prefrontal", "head", 7);
+        for configured in [true, false] {
+            let reply = described("live", Some(7), true, configured, Some(&authorized(&key)));
+            assert!(live_stamp(Some(reply), &key, now).is_some());
+        }
+        let live = |stamp: &ScopeStamp| Some(described("live", Some(7), true, false, Some(stamp)));
+        // Identity, expiry and authorization are still checked.
+        let mut expired = authorized(&key);
+        expired.expires_at_ms = Some(now);
+        let refused = [
+            authorized(&key).with_owner_authorized(false),
+            expired,
+            authorized(&capture_key("prefrontal-core", "head", 7)),
+            authorized(&capture_key("prefrontal", "other", 7)),
+            authorized(&capture_key("prefrontal", "head", 8)),
+        ];
+        for stamp in refused {
+            assert!(live_stamp(live(&stamp), &key, now).is_none(), "{stamp:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unsynced_unconfigured_owners_absence_refuses_without_retiring_a_bound_epoch() {
+        for epoch in [0, 7] {
+            let (scopes, _writer, mut sent) = connected();
+            let key = capture_key("prefrontal", "head", epoch);
+            scopes.note_capture_epoch(&authorized(&key));
+            let absent = described("not_live", None, false, false, None);
+            let (result, asked, _) =
+                broker_describe(&scopes, &mut sent, &key, None, |_| Some(absent.clone())).await;
+            assert_eq!(result, Err(BrokerScopeFailure::NotVerified), "{absent:?}");
+            assert_eq!(asked.len(), 1, "an unconfigured owner was asked again");
+            assert!(
+                scopes.with_current_capture_epochs([&key], || ()).is_some(),
+                "an unconfigured owner's absence retired epoch {epoch}: {absent:?}"
+            );
+            let live = described("live", Some(epoch), true, false, Some(&authorized(&key)));
+            let (result, asked, _) =
+                broker_describe(&scopes, &mut sent, &key, None, |_| Some(live.clone())).await;
+            assert!(result.is_ok(), "the next read was refused: {absent:?}");
+            assert_eq!(asked.len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_synced_owners_absence_retires_only_the_exact_bound_epoch() {
+        for configured in [true, false] {
+            for epoch in [0, 7] {
+                let (scopes, _writer, mut sent) = connected();
+                let bound = capture_key("prefrontal", "head", epoch);
+                scopes.note_capture_epoch(&authorized(&bound));
+                let absent = described("not_live", None, true, configured, None);
+                let unseen = capture_key("prefrontal", "head", epoch + 1);
+                let (result, asked, _) =
+                    broker_describe(&scopes, &mut sent, &unseen, None, |_| Some(absent.clone()))
+                        .await;
+                assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
+                assert_eq!(asked, millis(&[0]));
+                assert!(scopes
+                    .with_current_capture_epochs([&unseen], || ())
+                    .is_some());
+                assert!(scopes
+                    .with_current_capture_epochs([&bound], || ())
+                    .is_some());
+                let (result, asked, _) =
+                    broker_describe(&scopes, &mut sent, &bound, None, |_| Some(absent.clone()))
+                        .await;
+                assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
+                assert_eq!(asked, millis(&[0]));
+                assert!(
+                    scopes
+                        .with_current_capture_epochs([&bound], || ())
+                        .is_none(),
+                    "synced absence did not fence epoch {epoch} with configured={configured}"
+                );
+                let (result, asked, _) = broker_describe(&scopes, &mut sent, &bound, None, |_| {
+                    Some(described(
+                        "live",
+                        Some(epoch),
+                        true,
+                        configured,
+                        Some(&authorized(&bound)),
+                    ))
+                })
+                .await;
+                assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
+                assert!(asked.is_empty(), "the retired epoch was described again");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_configured_owner_that_has_not_synced_is_asked_again_until_it_does() {
+        let (scopes, _writer, mut sent) = connected();
+        let key = capture_key("prefrontal", "head", 0);
+        scopes.note_capture_epoch(&authorized(&key));
+        let live = described("live", Some(0), true, true, Some(&authorized(&key)));
+        let (result, asked, returned) = broker_describe(
+            &scopes,
+            &mut sent,
+            &key,
+            Some(Duration::from_millis(900)),
+            |n| Some(if n < 3 { unsynced() } else { live.clone() }),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(asked, millis(&[0, 100, 300, 700]));
+        assert_eq!(returned, Duration::from_millis(700));
+        assert!(scopes.with_current_capture_epochs([&key], || ()).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_control_error_during_resync_does_not_prevent_a_later_live_read() {
+        let (scopes, _writer, mut sent) = connected();
+        let key = capture_key("prefrontal", "head", 3);
+        let stamp = authorized(&key);
+        let (result, asked, returned) = broker_describe(&scopes, &mut sent, &key, None, |n| {
+            Some(match n {
+                0 => unsynced(),
+                1 => unavailable(),
+                _ => described("live", Some(3), true, false, Some(&stamp)),
+            })
+        })
+        .await;
+        assert_eq!(asked, millis(&[0, 100, 300]));
+        assert_eq!(returned, Duration::from_millis(300));
+        assert_eq!(result, Ok(stamp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_intermediate_probe_does_not_prevent_a_later_live_read() {
+        let (scopes, _writer, mut sent) = connected();
+        let key = capture_key("prefrontal", "head", 3);
+        let stamp = authorized(&key);
+        let (result, asked, returned) =
+            broker_describe(&scopes, &mut sent, &key, None, |n| match n {
+                0 => Some(unsynced()),
+                1 => None,
+                _ => Some(described("live", Some(3), true, true, Some(&stamp))),
+            })
+            .await;
+        // The second probe spends its 5 s describe timeout before the 200 ms pause.
+        assert_eq!(asked, millis(&[0, 100, 5_300]));
+        assert_eq!(returned, Duration::from_millis(5_300));
+        assert_eq!(result, Ok(stamp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_that_syncs_after_the_last_full_pause_is_caught_by_the_final_question() {
+        let (scopes, _writer, mut sent) = connected();
+        let key = capture_key("prefrontal", "head", 0);
+        let live = described("live", Some(0), true, true, Some(&authorized(&key)));
+        // The owner syncs at 800 ms: every question before then reads it as
+        // unsynced. The next full pause after 700 ms would end past the
+        // 900 ms budget, so the last question is asked 50 ms before it.
+        let (result, asked, returned) = broker_describe(
+            &scopes,
+            &mut sent,
+            &key,
+            Some(Duration::from_millis(900)),
+            |n| Some(if n < 4 { unsynced() } else { live.clone() }),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(asked, millis(&[0, 100, 300, 700, 850]));
+        assert_eq!(returned, Duration::from_millis(850));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_that_never_syncs_is_refused_within_the_resync_limit() {
+        // Pauses of 100, 200, 400 and 800 ms, then 1 s each, and one last
+        // question 50 ms before 45 s when the next pause would not fit.
+        let mut expected = millis(&[0, 100, 300, 700, 1_500]);
+        expected.extend((2..45).map(|second| Duration::from_millis(second * 1_000 + 500)));
+        expected.push(Duration::from_millis(44_950));
+        // An inbound deadline later than the limit does not extend it.
+        for deadline in [None, Some(Duration::from_secs(60))] {
+            let (scopes, _writer, mut sent) = connected();
+            let key = capture_key("prefrontal", "head", 3);
+            let (result, asked, returned) =
+                broker_describe(&scopes, &mut sent, &key, deadline, |_| Some(unsynced())).await;
+            assert_eq!(result, Err(BrokerScopeFailure::ResyncDeadline));
+            assert_eq!(asked.len(), 49, "{deadline:?}");
+            assert_eq!(asked, expected, "{deadline:?}");
+            // The refusal waits out the limit rather than giving up early.
+            assert_eq!(returned, Duration::from_secs(45), "{deadline:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_inbound_deadline_bounds_every_question_and_pause() {
+        let (scopes, _writer, mut sent) = connected();
+        let key = capture_key("prefrontal", "head", 3);
+        let end = Some(Duration::from_millis(900));
+        // After the final question at 850 ms nothing more fits: the call
+        // waits out the end, asking nothing more.
+        let (result, asked, returned) =
+            broker_describe(&scopes, &mut sent, &key, end, |_| Some(unsynced())).await;
+        assert_eq!(result, Err(BrokerScopeFailure::ResyncDeadline));
+        assert_eq!(asked, millis(&[0, 100, 300, 700, 850]));
+        assert_eq!(returned, Duration::from_millis(900));
+        // A question left unanswered waits only for what remains of the end,
+        // not a fresh describe timeout: a full one at 700 ms, the final one
+        // at 850 ms.
+        for answered in [3, 4] {
+            let (result, asked, returned) = broker_describe(&scopes, &mut sent, &key, end, |n| {
+                (n < answered).then(unsynced)
+            })
+            .await;
+            assert_eq!(result, Err(BrokerScopeFailure::ResyncDeadline));
+            assert_eq!(asked, millis(&[0, 100, 300, 700, 850][..=answered]));
+            assert_eq!(returned, Duration::from_millis(900));
+        }
+        // With too little time for even the final question, the call still
+        // holds until its end and asks nothing more.
+        let (result, asked, returned) = broker_describe(
+            &scopes,
+            &mut sent,
+            &key,
+            Some(Duration::from_millis(30)),
+            |_| Some(unsynced()),
+        )
+        .await;
+        assert_eq!(result, Err(BrokerScopeFailure::ResyncDeadline));
+        assert_eq!(asked, millis(&[0]));
+        assert_eq!(returned, Duration::from_millis(30));
+
+        // Expiring without hearing that the owner is unsynced is not a resync failure.
+        let (result, asked, returned) =
+            broker_describe(&scopes, &mut sent, &key, end, |_| None).await;
+        assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
+        assert_eq!(asked, millis(&[0]));
+        assert_eq!(returned, Duration::from_millis(900));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_unsynced_configured_owner_is_asked_about_again() {
+        let key = capture_key("prefrontal", "head", 3);
+        let newer = authorized(&capture_key("prefrontal", "head", 4));
+        for reply in [Some(unavailable()), None] {
+            let (scopes, _writer, mut sent) = connected();
+            let (result, asked, returned) =
+                broker_describe(&scopes, &mut sent, &key, None, |_| reply.clone()).await;
+            assert_eq!(result, Err(BrokerScopeFailure::NotVerified), "{reply:?}");
+            assert_eq!(asked, millis(&[0]), "{reply:?}");
+            assert_eq!(
+                returned,
+                if reply.is_some() {
+                    Duration::ZERO
+                } else {
+                    SCOPE_DESCRIBE_TIMEOUT
+                }
+            );
+        }
+        for reply in [
+            ControlAnswer::Error(serde_json::json!({"code":"unknown_control_op","message":"no"})),
+            ControlAnswer::Error(serde_json::json!({"code":"unexpected_error","message":"no"})),
+            ControlAnswer::Error(serde_json::json!({"code":"unavailable","message":42})),
+            ControlAnswer::Error(Value::Null),
+            ControlAnswer::Response(serde_json::json!({"op":"scope.describe"})),
+            described("live", Some(3), true, false, None),
+            described("not_live", None, true, true, None),
+            described("not_live", None, true, false, None),
+            described("not_live", None, false, false, None),
+            described("ended", Some(3), true, true, None),
+            described("live", Some(4), true, true, Some(&newer)),
+        ] {
+            for restarting in [false, true] {
+                let (scopes, _writer, mut sent) = connected();
+                let (result, asked, returned) =
+                    broker_describe(&scopes, &mut sent, &key, None, |n| {
+                        Some(if restarting && n == 0 {
+                            unsynced()
+                        } else {
+                            reply.clone()
+                        })
+                    })
+                    .await;
+                assert_eq!(result, Err(BrokerScopeFailure::NotVerified), "{reply:?}");
+                assert_eq!(
+                    asked,
+                    millis(if restarting { &[0, 100] } else { &[0] }),
+                    "{reply:?}"
+                );
+                assert_eq!(Some(&returned), asked.last(), "{reply:?}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_epoch_advance_during_a_failed_probe_stops_the_resync_wait() {
+        for reply in [unavailable(), unsynced()] {
+            let (scopes, _writer, mut sent) = connected();
+            let key = capture_key("prefrontal", "head", 3);
+            scopes.note_capture_epoch(&authorized(&key));
+            let newer = authorized(&capture_key("prefrontal", "head", 4));
+            let (result, asked, returned) = broker_describe(&scopes, &mut sent, &key, None, |n| {
+                Some(if n == 0 {
+                    unsynced()
+                } else {
+                    scopes.note_capture_epoch(&newer);
+                    reply.clone()
+                })
+            })
+            .await;
+            assert_eq!(result, Err(BrokerScopeFailure::NotVerified), "{reply:?}");
+            assert_eq!(asked, millis(&[0, 100]), "{reply:?}");
+            assert_eq!(returned, Duration::from_millis(100), "{reply:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_epoch_bound_while_waiting_for_a_resync_ends_the_wait_without_asking_again() {
+        let (scopes, _writer, mut sent) = connected();
+        let key = capture_key("prefrontal", "head", 3);
+        scopes.note_capture_epoch(&authorized(&key));
+        let newer = authorized(&capture_key("prefrontal", "head", 4));
+        let advance = async {
+            // The next session binds during the 100 ms pause, not before
+            // the broker has processed the first answer.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            scopes.note_capture_epoch(&newer);
+        };
+        let ((result, asked, returned), ()) = tokio::join!(
+            broker_describe(&scopes, &mut sent, &key, None, |_| Some(unsynced())),
+            advance
+        );
+        assert_eq!(result, Err(BrokerScopeFailure::NotVerified));
+        assert_eq!(asked, millis(&[0]));
+        assert_eq!(returned, Duration::from_millis(100));
+    }
+
+    /// The lifecycle watcher of a closed route keeps its session on unsynced
+    /// absence or an exact live answer. Synced absence retires the session
+    /// even if the owner is no longer configured.
+    #[tokio::test]
+    async fn a_watcher_retires_an_unconfigured_owners_session_only_on_synced_absence() {
+        use crate::test_support::HANG_GUARD;
+        for epoch in [0, 5] {
+            let mut planes =
+                crate::isolated_test_planes(&std::sync::Arc::new(crate::HealthState::new()));
+            // Re-asks are driven below, never by the interval.
+            planes.scopes =
+                std::sync::Arc::new(ScopeRevocation::with_intervals(HANG_GUARD, HANG_GUARD));
+            let key = capture_key("prefrontal", "watched", epoch);
+            let stamp = authorized(&key);
+            let facts = crate::AcceptedBindFacts::from_bind(
+                &subc_protocol::BindIdentity::new("test", "watched-conversation".to_string()),
+                Some(key.owner.clone()),
+                None,
+                None,
+                &subc_protocol::RouteTarget::ToolProvider {
+                    module_id: "cerebellum".to_string(),
+                },
+            )
+            .with_scope(Some(stamp.clone()));
+            let conversation = facts.identity.conversation_key.as_str();
+            assert_eq!(
+                planes.scopes.note_bind(&stamp, Some(conversation)),
+                BindEpoch::Current
+            );
+            assert!(planes.scopes.note_closed(&key, conversation));
+            let pixels = cerebellum_core::serde_base64::encode(b"pixels");
+            let mut reply = serde_json::json!({"image": {"mime": "image/png", "data_b64": pixels}});
+            crate::image_handles::mint_reply(&planes, &facts, &mut reply);
+            assert!(reply["image_handle"].is_string());
+            let retained = |planes: &crate::Planes, why: &str| {
+                assert_eq!(planes.image_handles.held(), 1, "{why} at epoch {epoch}");
+                assert!(
+                    planes
+                        .scopes
+                        .with_current_capture_epochs([&key], || ())
+                        .is_some(),
+                    "{why} at epoch {epoch}"
+                );
+                assert_eq!(
+                    planes.scopes.epoch_conversations(&key),
+                    BTreeSet::from([conversation.to_owned()]),
+                    "{why} at epoch {epoch}"
+                );
+                assert!(planes.scopes.is_watching(&key), "{why} at epoch {epoch}");
+            };
+            let (writer, mut sent) = mpsc::channel::<Frame>(4);
+            let watcher = tokio::spawn(crate::watch_scope(planes.clone(), writer, key.clone()));
+            let mut question = tokio::time::timeout(HANG_GUARD, sent.recv())
+                .await
+                .expect("the watcher asks about its scope")
+                .expect("the watcher is still running");
+            for reply in [
+                described("not_live", None, false, false, None),
+                described("live", Some(epoch), true, true, Some(&stamp)),
+                described("live", Some(epoch), true, false, Some(&stamp)),
+            ] {
+                let body: Value = serde_json::from_slice(&question.body).unwrap();
+                assert_eq!(body["op"], "scope.describe");
+                assert_eq!(body["ref"], "watched");
+                assert!(planes
+                    .scopes
+                    .control
+                    .deliver(question.header.corr, reply.clone()));
+                planes.scopes.closed_again(&key).notify_one();
+                // The next question means the watcher has acted on this answer.
+                question = tokio::time::timeout(HANG_GUARD, sent.recv())
+                    .await
+                    .expect("the watcher asks again")
+                    .unwrap_or_else(|| panic!("the watcher stopped after {reply:?}"));
+                retained(&planes, &format!("{reply:?}"));
+            }
+            assert!(planes.scopes.control.deliver(
+                question.header.corr,
+                described("not_live", None, true, false, None)
+            ));
+            tokio::time::timeout(HANG_GUARD, watcher)
+                .await
+                .expect("the watcher finishes after definitive synced absence")
+                .unwrap();
+            assert_eq!(planes.image_handles.held(), 0);
+            assert!(planes
+                .scopes
+                .with_current_capture_epochs([&key], || ())
+                .is_none());
+            assert!(planes.scopes.epoch_conversations(&key).is_empty());
+            assert!(!planes.scopes.is_watching(&key));
+            assert!(sent.try_recv().is_err());
+        }
     }
 }

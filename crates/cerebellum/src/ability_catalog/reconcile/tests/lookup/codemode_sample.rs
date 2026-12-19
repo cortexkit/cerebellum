@@ -1,7 +1,7 @@
 //! The ability-access-vectors-7 sample: what Automations and prefrontal read
-//! for one Alfonso, recorded on Linux so the built-in rows are stable.
+//! for one Fonso, recorded on Linux so the built-in rows are stable.
 //!
-//! The Alfonso has the built-in Calendar and an installed planner turned on.
+//! The Fonso has the built-in Calendar and an installed planner turned on.
 //! The planner declares the namespace `calendar`, which clashes with the
 //! built-in, and a second installed package declares `browser_use`, which
 //! equals a tool name. Cerebellum lists both as declared; codemode settles
@@ -231,7 +231,7 @@ async fn automations_and_guides_match_the_recorded_sample() {
     let home = Home::new();
     let (_install, planes) = sample_planes(&home).await;
 
-    // Automations lists the run's own Alfonso, with namespaces and the exact
+    // Automations lists the run's own Fonso, with namespaces and the exact
     // action strings `ability_use` takes.
     let (request, reply) = send(
         &planes,
@@ -258,7 +258,7 @@ async fn automations_and_guides_match_the_recorded_sample() {
     write_or_compare("list.automation.request", &frame_json(&request), write);
     write_or_compare("list.automation.reply", &frame_json(&reply.body), write);
 
-    // A run asking for another Alfonso is refused like any caller without
+    // A run asking for another Fonso is refused like any caller without
     // operator authority. Automations treats it as no abilities.
     let (request, reply) = send(
         &planes,

@@ -1,4 +1,5 @@
 import { Refusal } from "./errors.mjs";
+import { cssInputPoint } from "./input-frame.mjs";
 
 // This declaration is internal, never caller supplied. Use an isolated world so
 // page scripts cannot replace computed-style getters used for frame dimensions.
@@ -81,6 +82,31 @@ export class FrameGeometry {
       frame = parent;
     }
     return point;
+  }
+
+  async observerPoint(scope, params) {
+    const frame = this.mappings.find(candidate => candidate.frame_id === scope.frame_id);
+    if (!frame || frame.loader_id !== scope.loader_id || frame.session_id !== scope.session_id) return null;
+    let root = frame;
+    let translated = null;
+    for (let count = 0; root.parent_id; count++) {
+      const parent = this.parent(root);
+      if (count === 64 || !parent || root.unreadable_reason || parent.unreadable_reason) return null;
+      const { quad: q, width, height } = await this.geometry(parent, await this.owner(parent, root));
+      // The debugger reports owner quads in the parent session's CSS viewport.
+      // A translated content box gives Blink's client origin without guessing
+      // how the renderer rounds scaling, rotation, or perspective in routing.
+      if (!Array.isArray(q) || q.length !== 8 || ![...q, width, height].every(Number.isFinite) || width <= 0 || height <= 0
+          || q[2] - q[0] !== width || q[4] !== q[2] || q[6] !== q[0] || q[7] - q[1] !== height || q[3] !== q[1] || q[5] !== q[7]) return null;
+      if (root === frame && parent.session_id === frame.session_id) translated = { x: q[0], y: q[1], width, height };
+      root = parent;
+    }
+    const point = cssInputPoint(await this.send(frame, "Page.getLayoutMetrics", {}), params);
+    // When the child uses a different debugger session, CDP starts in that
+    // session's coordinates. Only a child in the same session needs an offset.
+    if (!point || !translated) return point;
+    const x = point.x - translated.x, y = point.y - translated.y;
+    return x >= 0 && x < translated.width && y >= 0 && y < translated.height ? { x, y } : null;
   }
 
   async hit(point, scope, expected) {

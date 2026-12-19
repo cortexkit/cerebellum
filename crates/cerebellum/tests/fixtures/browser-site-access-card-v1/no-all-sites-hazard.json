@@ -46,7 +46,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Let the agent use example.com in its own browser?",
+  "prompt": "Allow use of example.com in the Fonso browser?",
   "scope": {
     "hazards": [
       "credential_form_submit"

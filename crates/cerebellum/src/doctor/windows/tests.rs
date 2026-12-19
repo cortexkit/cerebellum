@@ -203,3 +203,16 @@ fn windows_doctor_reports_no_missing_browser_but_keeps_teardown_errors() {
     );
     assert_eq!(fs::read(&journal).unwrap(), b"invalid journal");
 }
+
+#[test]
+fn windows_doctor_reads_the_user_config_under_a_plain_config_home() {
+    let scratch = Scratch::new();
+    // `Scratch::new` canonicalizes to a `\\?\` path, and joining onto one
+    // rewrites `/` as `\`. Production config homes are plain `C:\...` paths,
+    // where a `/` kept inside one name makes the no-follow reader refuse it.
+    let plain = PathBuf::from(scratch.0.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+    let doctor = Doctor::new(&plain.join("config"), &plain.join("data"));
+    fs::create_dir_all(doctor.config_path.parent().unwrap()).unwrap();
+    fs::write(&doctor.config_path, br#"{"browser":{"mode":"automatic"}}"#).unwrap();
+    assert!(automatic_in_user_config(&doctor.config_path));
+}

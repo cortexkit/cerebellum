@@ -137,9 +137,11 @@ impl FilesystemJournalStorage {
     pub fn prepare(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let storage = Self::new(path);
         let directory = storage.directory();
-        private_fs::create_dir_all(&directory).map_err(|source| StorageError::CreateDirectory {
-            path: directory.clone(),
-            source: io_diagnostic(source),
+        private_fs::create_dir_all_durable(&directory).map_err(|source| {
+            StorageError::CreateDirectory {
+                path: directory.clone(),
+                source: io_diagnostic(source),
+            }
         })?;
 
         reclaim_abandoned_siblings(&storage.path);

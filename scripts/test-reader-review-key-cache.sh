@@ -104,6 +104,27 @@ printf '\n// unstaged shared identity edit\n' >> "$identity"
 reject_stale_reader_build 'the unstaged shared identity edit'
 git restore -- "$identity"
 
+# Binding the key writes its export line into the reviewed release-build.sh
+# after the reviewed commit. That one line must not make the key stale,
+# unstaged, staged or committed; any other edit to the script still does.
+release_script=scripts/release-build.sh
+binding="export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@${key##*@}"
+printf '%s\n' "$binding" >> "$release_script"
+reader_build
+git add "$release_script"
+reader_build
+git commit -qm 'Bind the readers key'
+reader_build
+printf 'echo unreviewed\n' >> "$release_script"
+reject_stale_reader_build 'another release script line beside the binding line'
+git restore -- "$release_script"
+sed '$d' "$release_script" > "$scratch/release-build.sh"
+printf '%s; echo unreviewed\n' "$binding" >> "$scratch/release-build.sh"
+cp "$scratch/release-build.sh" "$release_script"
+reject_stale_reader_build 'a command appended to the binding line'
+git restore -- "$release_script"
+reader_build
+
 reader_build --release
 printf 'new workspace toolchain input\n' > rust-toolchain.fixture
 reject_stale_reader_build 'the untracked workspace toolchain input' --release

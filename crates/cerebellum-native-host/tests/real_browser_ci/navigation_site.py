@@ -2,6 +2,8 @@
 
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 
 
@@ -44,6 +46,35 @@ def navigation_site(root):
                     self.send_response(204)
                     self.end_headers()
                     return
+                if self.path in {f"/key-default-{case}" for case in ("erase", "activate", "implicit", "space", "arrow", "unicode")}:
+                    (root / self.path[1:]).touch()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path.startswith("/key-default-line-break?"):
+                    result = self.path.partition("?")[2]
+                    if not result:
+                        self.send_error(400, "Missing line-break report")
+                        return
+                    marker = root / "key-default-line-break"
+                    # The listener can open the final path as soon as it exists.
+                    # Publish it only after the buffered report has been closed.
+                    with TemporaryDirectory(dir=root, prefix="line-break-report-") as stage:
+                        report = Path(stage) / marker.name
+                        report.write_text(result, encoding="ascii")
+                        report.replace(marker)
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if self.path.startswith("/young-pressed?age="):
+                    age = self.path.removeprefix("/young-pressed?age=")
+                    if not age.isascii() or not age.isdecimal():
+                        self.send_error(400)
+                        return
+                    (root / "young-pressed").write_text(age, encoding="ascii")
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 if self.path in ("/main-redirect", "/frame-redirect", "/new-tab-redirect", "/popup-hop-redirect"):
                     case = self.path[1:].removesuffix("-redirect")
                     (root / f"served-{case}-redirect").touch()
@@ -60,6 +91,51 @@ def navigation_site(root):
                 elif self.path == "/frame-host":
                     body = """<!doctype html><title>Cross-site fixture frame</title>
 <script>addEventListener('message', event => { if (event.data === 'go') location.href = '/frame-redirect'; });</script>"""
+                elif self.path == "/key-defaults":
+                    body = """<!doctype html><title>Keyboard default input fixture</title>
+<input id="erase" value="ab" onfocus="this.setSelectionRange(2, 2)">
+<button id="activate">Activate</button>
+<form><input id="implicit"><button id="submit">Submit</button></form>
+<input id="space" type="checkbox">
+<input id="arrow" type="range" min="0" max="100" value="50">
+<input id="unicode">
+<form id="line-break-form"><input id="line-break-single" value="unchanged"><button>Submit single line</button></form>
+<input id="line-break-check">
+<script>
+document.querySelector('form').onsubmit = event => event.preventDefault();
+for (const [id, kind, name] of [
+  ['erase', 'input', 'erase'], ['activate', 'click', 'activate'],
+  ['submit', 'click', 'implicit'], ['space', 'input', 'space'], ['arrow', 'input', 'arrow'],
+]) {
+  document.getElementById(id).addEventListener(kind, event => {
+    if (event.isTrusted) fetch('/key-default-' + name, {keepalive: true});
+  });
+}
+document.getElementById('unicode').addEventListener('input', event => {
+  if (event.isTrusted && event.target.value === '😀中👨‍👩‍👧‍👦🇺🇦👍🏽e\u0301') fetch('/key-default-unicode', {keepalive: true});
+});
+const single = document.getElementById('line-break-single');
+let keys = 0;
+let submissions = 0;
+for (const kind of ['keydown', 'keypress', 'keyup']) {
+  single.addEventListener(kind, event => { if (event.isTrusted) keys++; });
+}
+document.getElementById('line-break-form').addEventListener('submit', event => {
+  submissions++;
+  event.preventDefault();
+});
+document.getElementById('line-break-check').addEventListener('focus', () => {
+  fetch(`/key-default-line-break?keys=${keys}&submissions=${submissions}&unchanged=${single.value === 'unchanged'}`, {keepalive: true});
+});
+</script>"""
+                elif self.path == "/young-press":
+                    body = """<!doctype html><title>Young frame input fixture</title>
+<button style="position:fixed;left:8px;top:8px;width:144px;height:60px">Press</button>
+<script>
+document.querySelector('button').addEventListener('pointerdown', event => {
+  if (event.isTrusted) fetch('/young-pressed?age=' + Math.floor(performance.now()), {keepalive: true});
+});
+</script>"""
                 elif self.path == "/person-before-popup":
                     body = f'''<!doctype html><title>Person's existing tab</title>
 <script>

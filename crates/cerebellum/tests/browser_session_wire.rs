@@ -62,6 +62,8 @@ mod stable_refs;
 mod grant_answers;
 use grant_answers::{minted_level, open_grant_and_allow, open_grant_and_allow_on_clock};
 
+#[path = "support/basal_flow_scope.rs"]
+mod basal_flow_scope;
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 #[path = "support/browser_queue.rs"]
 mod browser_queue;
@@ -7592,7 +7594,9 @@ async fn a_definitive_scope_end_closes_the_browser_and_question_but_keeps_agent_
         describe_answer("ended", Some(4), true, true),
         describe_answer("live", Some(5), true, true),
         describe_answer("not_live", None, true, true),
-        describe_answer("not_live", None, false, false),
+        // A scope missing after the owner has synced its sessions is gone,
+        // even if the daemon no longer lists the owner as configured.
+        describe_answer("not_live", None, true, false),
     ] {
         let (planes, _launcher) = blocking_grant_fixture().await;
         let ask_id = scoped_browser(&planes).await;
@@ -7957,6 +7961,12 @@ async fn a_non_definitive_answer_leaves_the_browser_the_grants_and_the_question(
     );
     for (ty, answer) in [
         restart_like,
+        // Until the owner syncs its sessions, a missing scope is inconclusive,
+        // even if the daemon no longer lists the owner as configured.
+        (
+            FrameType::Response,
+            describe_answer("not_live", None, false, false),
+        ),
         (
             FrameType::Response,
             describe_answer("live", Some(4), true, true),
@@ -8989,9 +8999,13 @@ async fn scope_admission_ephemeral_gets_no_controls() {
 }
 
 async fn seed_scope_standing_grant(planes: &Planes) {
+    seed_standing_grant_for(planes, "pj-scope-agent");
+}
+
+fn seed_standing_grant_for(planes: &Planes, agent: &str) {
     permission_support::seed(
         planes.management.agent_grants(),
-        "pj-scope-agent",
+        agent,
         cerebellum::agent_grants::GrantSubject::Origin("https://page.example:8443".into()),
         cerebellum::authorization::COMPOSE,
         vec![],
@@ -9261,6 +9275,18 @@ fn flow_stamp() -> subc_protocol::scope::ScopeStamp {
     stamp
 }
 
+fn installed_flow_stamp(owner: &str, global: bool) -> subc_protocol::scope::ScopeStamp {
+    let record = basal_flow_scope::installed_record(global);
+    subc_protocol::scope::ScopeStamp::new(
+        reserved(owner),
+        record.scope_ref,
+        record.scope_epoch,
+        record.kind,
+    )
+    .with_attributes(record.attributes)
+    .with_owner_authorized(true)
+}
+
 async fn bind_flow_wire(
     planes: &Planes,
     stamp: Option<subc_protocol::scope::ScopeStamp>,
@@ -9300,7 +9326,7 @@ async fn bind_flow_wire_reply(
 ) -> Frame {
     let bind = ModuleControlRequest::RouteBind {
         role_versions: None,
-        call_mode: None,
+        call_mode: Some(subc_protocol::call_mode::derive_call_mode(stamp.as_ref())),
         route_channel: 9,
         epoch: 3,
         target,
@@ -9362,51 +9388,66 @@ fn flow_planes() -> (Planes, Arc<RecordingLauncher>) {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn flow_owner_standing_grant_navigates_without_elicitation() {
-    let (planes, launcher) = flow_planes();
-    seed_scope_standing_grant(&planes).await;
-    bind_flow_wire(&planes, Some(flow_stamp()), reserved("basal")).await;
-    let launch = flow_wire_call(&planes, 2, json!({"action":"launch"})).await;
-    assert_eq!(launch["outcome"], "launched", "{launch}");
-    let accepted = launcher.accepted_launches.lock().unwrap()[0].clone();
-    assert_eq!(
-        accepted.identity.logical_profile_key(),
-        Some(("pj-scope-agent".into(), "default".into()))
-    );
-    assert_eq!(accepted.flow_id.as_deref(), Some("flow-7"));
-    let reply = flow_wire_call(&planes, 3, json!({"action":"navigate","url":"https://page.example:8443/page","intent":"read the page","severity":{"tier":2,"credential":false,"financial":false}})).await;
-    assert_eq!(reply["outcome"], "ok", "{reply}");
-    assert_eq!(*launcher.launches.lock().unwrap(), 1);
+    for owner in ["prefrontal", "basal"] {
+        let (planes, launcher) = flow_planes();
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        bind_flow_wire(
+            &planes,
+            Some(installed_flow_stamp(owner, false)),
+            reserved("basal"),
+        )
+        .await;
+        let launch = flow_wire_call(&planes, 2, json!({"action":"launch"})).await;
+        assert_eq!(launch["outcome"], "launched", "{owner}: {launch}");
+        let accepted = launcher.accepted_launches.lock().unwrap()[0].clone();
+        assert_eq!(
+            accepted.identity.logical_profile_key(),
+            Some((basal_flow_scope::AGENT.into(), "default".into()))
+        );
+        assert_eq!(accepted.flow_id.as_deref(), Some(basal_flow_scope::FLOW_ID));
+        let reply = flow_wire_call(&planes, 3, json!({"action":"navigate","url":"https://page.example:8443/page","intent":"read the page","severity":{"tier":2,"credential":false,"financial":false}})).await;
+        assert_eq!(reply["outcome"], "ok", "{owner}: {reply}");
+        assert_eq!(*launcher.launches.lock().unwrap(), 1);
+    }
 }
 
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn flow_missing_browser_grant_refuses_before_launch_or_navigation() {
-    let (planes, launcher) = flow_planes();
-    grant_browser(&planes, "https://page.example:8443", vec![]).await;
-    bind_flow_wire(&planes, Some(flow_stamp()), reserved("basal")).await;
-    let reply = flow_wire_call(&planes, 2, json!({"action":"navigate","url":"https://page.example:8443/page","intent":"read the page","severity":{"tier":2,"credential":false,"financial":false}})).await;
-    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
-    assert_eq!(reply["detail"]["reason"], "unattended_flow");
-    assert_eq!(*launcher.launches.lock().unwrap(), 0);
-    assert!(launcher.accepted_launches.lock().unwrap().is_empty());
+    for owner in ["prefrontal", "basal"] {
+        let (planes, launcher) = flow_planes();
+        grant_browser(&planes, "https://page.example:8443", vec![]).await;
+        bind_flow_wire(
+            &planes,
+            Some(installed_flow_stamp(owner, false)),
+            reserved("basal"),
+        )
+        .await;
+        let reply = flow_wire_call(&planes, 2, json!({"action":"navigate","url":"https://page.example:8443/page","intent":"read the page","severity":{"tier":2,"credential":false,"financial":false}})).await;
+        assert_eq!(reply["outcome"], "consent_unavailable", "{owner}: {reply}");
+        assert_eq!(reply["detail"]["reason"], "unattended_flow");
+        assert_eq!(*launcher.launches.lock().unwrap(), 0);
+        assert!(launcher.accepted_launches.lock().unwrap().is_empty());
+        assert!(launcher.effects.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn nondelegating_basal_flow_cannot_use_its_agents_standing_grant() {
     let (planes, launcher) = flow_planes();
-    seed_scope_standing_grant(&planes).await;
+    seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
     let store = planes.management.agent_grants();
     let before = store.live_rows(None, store.now_ms()).unwrap();
     assert_eq!(before.len(), 1, "the matching owner grant must exist");
-    let mut stamp = flow_stamp();
+    let mut stamp = installed_flow_stamp("basal", false);
     stamp.attributes.delegates = false;
     bind_flow_wire(&planes, Some(stamp), reserved("basal")).await;
 
     // Flow admission admits the carrier, not the owner's authority. Identity
     // normalization must strip that authority before any grant lookup can run.
     let facts = planes.routes.accepted_bind_for_test(9, 3).unwrap();
-    assert_eq!(facts.flow_id.as_deref(), Some("flow-7"));
+    assert_eq!(facts.flow_id.as_deref(), Some(basal_flow_scope::FLOW_ID));
     assert!(!facts.acts_as_agent);
     assert!(!facts.agent_project_id_attested);
     assert!(!facts.session_kind_attested);
@@ -9428,21 +9469,31 @@ async fn nondelegating_basal_flow_cannot_use_its_agents_standing_grant() {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn flow_global_and_nondelegating_have_no_profile_or_standing_authority() {
-    for no_agent in [true, false] {
+    let cases = ["prefrontal", "basal"].into_iter().flat_map(|owner| {
+        [
+            (owner, true, false),
+            (owner, true, true),
+            (owner, false, false),
+        ]
+    });
+    for (owner, global, delegates) in cases {
         let (planes, launcher) = flow_planes();
-        seed_scope_standing_grant(&planes).await;
-        let mut stamp = flow_stamp();
-        if no_agent {
-            stamp.attributes.agent_id = None;
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        let mut stamp = installed_flow_stamp(owner, global);
+        stamp.attributes.delegates = delegates;
+        if global {
+            // The carrier's bind facts advertise its own project and browser
+            // control operations. Neither can stand in for a missing agent ID.
+            bind_route(&planes, 9, reserved("basal"), Some(stamp)).await;
         } else {
-            stamp.attributes.delegates = false;
+            bind_flow_wire(&planes, Some(stamp), reserved("basal")).await;
         }
-        bind_flow_wire(&planes, Some(stamp.clone()), reserved("basal")).await;
         let facts = planes.routes.accepted_bind_for_test(9, 3).unwrap();
         assert!(!facts.acts_as_agent);
         assert!(!facts.agent_project_id_attested);
         assert!(!facts.session_kind_attested);
         assert_eq!(facts.identity.logical_profile_key(), None);
+        assert!(facts.control_operations.is_empty());
         for (corr, action) in [
             (2, json!({"action":"launch"})),
             (
@@ -9456,20 +9507,16 @@ async fn flow_global_and_nondelegating_have_no_profile_or_standing_authority() {
             );
         }
         assert_eq!(*launcher.launches.lock().unwrap(), 0);
+        assert!(launcher.effects.lock().unwrap().is_empty());
     }
 }
 
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
-async fn flow_carrier_requires_exact_basal_authorized_core_stamp() {
-    for (principal, owner, authorized) in [
-        ("prefrontal", "prefrontal", true),
-        ("striatum", "prefrontal", true),
-    ] {
+async fn flow_carrier_refuses_other_openers_even_with_daemon_authorization() {
+    for principal in ["prefrontal", "striatum"] {
         let (planes, launcher) = flow_planes();
-        let mut stamp = flow_stamp();
-        stamp.owner = reserved(owner);
-        stamp.owner_authorized = authorized;
+        let stamp = installed_flow_stamp("prefrontal", false);
         bind_flow_wire(&planes, Some(stamp), reserved(principal)).await;
         for (corr, action) in [
             (2, json!({"action":"launch"})),
@@ -9560,18 +9607,30 @@ async fn flow_recovery_and_profile_rebind_consent_sites_never_open_cards() {
 
 #[tokio::test]
 async fn flow_basal_bind_requires_admitted_carrier() {
-    let mut no_flow_id = flow_stamp();
+    let mut no_flow_id = installed_flow_stamp("basal", false);
     no_flow_id.attributes.flow_id = None;
-    let mut unauthorized = flow_stamp();
-    unauthorized.owner_authorized = false;
-    let mut wrong_owner = flow_stamp();
-    wrong_owner.owner = reserved("broca");
-    for stamp in [
+    let mut empty_flow_id = installed_flow_stamp("basal", false);
+    empty_flow_id.attributes.flow_id = Some(String::new());
+    let mut mixed_identity = installed_flow_stamp("basal", false);
+    mixed_identity.attributes.run_id = Some("run-1".into());
+    let invalid_owners = [Principal::Direct, Principal::Unverified].map(|owner| {
+        let mut stamp = installed_flow_stamp("basal", false);
+        stamp.owner = owner;
+        Some(stamp)
+    });
+    let unauthorized_owners = ["prefrontal", "basal", "broca"]
+        .map(|owner| Some(installed_flow_stamp(owner, false).with_owner_authorized(false)));
+    let stamps = [
         None,
         Some(no_flow_id),
-        Some(unauthorized),
-        Some(wrong_owner),
-    ] {
+        Some(empty_flow_id),
+        Some(mixed_identity),
+    ];
+    for stamp in stamps
+        .into_iter()
+        .chain(invalid_owners)
+        .chain(unauthorized_owners)
+    {
         let (planes, launcher) = flow_planes();
         let reply = bind_flow_wire_reply(
             &planes,

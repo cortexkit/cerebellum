@@ -236,6 +236,16 @@ impl ProfileRegistry {
         expected: Option<&WindowsRebindReport>,
     ) -> Result<Inspected, RebindRefusal> {
         let document = self.read_rebind_document()?;
+        self.inspect_windows_rebind_document(root, private, document, expected)
+    }
+
+    fn inspect_windows_rebind_document(
+        &self,
+        root: &windows_fs::HeldRoot,
+        private: &PrivateDirectories,
+        document: RegistryDocument,
+        expected: Option<&WindowsRebindReport>,
+    ) -> Result<Inspected, RebindRefusal> {
         let DocumentRootIdentity::Windows(old_identity) = &document.managed_root_identity;
         let new_identity = self
             .current_root_identity()
@@ -324,6 +334,18 @@ impl ProfileRegistry {
         })
     }
 
+    #[cfg(windows_agent_browser_reviewed)]
+    pub(in crate::profile) fn preview_windows_rebind_snapshot(
+        &self,
+        document: RegistryDocument,
+    ) -> Result<WindowsRebindReport, RebindRefusal> {
+        let private = PrivateDirectories::read()?;
+        let root = self.windows_rebind_root(&private)?;
+        Ok(self
+            .inspect_windows_rebind_document(&root, &private, document, None)?
+            .report)
+    }
+
     pub(in crate::profile) fn preview_windows_rebind(
         &self,
     ) -> Result<WindowsRebindReport, RebindRefusal> {
@@ -375,6 +397,22 @@ impl ProfileRegistry {
         Ok(())
     }
 
+    #[cfg(windows_agent_browser_reviewed)]
+    pub(crate) fn rebind_windows_confirmed(
+        &self,
+        provenance: &RebindProvenance,
+        confirm: impl FnOnce(&WindowsRebindReport) -> bool,
+    ) -> Result<WindowsRebindReport, RebindRefusal> {
+        self.commit_windows_rebind_confirmed_with_staged_dacl_read(
+            provenance,
+            None,
+            File::sync_all,
+            || true,
+            |staged| staged.owner_and_dacl(),
+            confirm,
+        )
+    }
+
     pub(in crate::profile) fn commit_windows_rebind(
         &self,
         provenance: &RebindProvenance,
@@ -399,6 +437,25 @@ impl ProfileRegistry {
         before_deadline: impl Fn() -> bool,
         read_staged_dacl: impl FnOnce(&windows_fs::StagedFile<'_>) -> io::Result<String>,
     ) -> Result<WindowsRebindReport, RebindRefusal> {
+        self.commit_windows_rebind_confirmed_with_staged_dacl_read(
+            provenance,
+            Some(expected),
+            sync,
+            before_deadline,
+            read_staged_dacl,
+            |_| true,
+        )
+    }
+
+    fn commit_windows_rebind_confirmed_with_staged_dacl_read(
+        &self,
+        provenance: &RebindProvenance,
+        expected: Option<&WindowsRebindReport>,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+        before_deadline: impl Fn() -> bool,
+        read_staged_dacl: impl FnOnce(&windows_fs::StagedFile<'_>) -> io::Result<String>,
+        confirm: impl FnOnce(&WindowsRebindReport) -> bool,
+    ) -> Result<WindowsRebindReport, RebindRefusal> {
         let private = PrivateDirectories::read()?;
         let root = self.windows_rebind_root(&private)?;
         let _slot = self.acquire_rebind_slot_lock()?;
@@ -407,7 +464,10 @@ impl ProfileRegistry {
             report,
             profile_holds,
             profiles_parent,
-        } = self.inspect_windows_rebind_locked(&root, &private, Some(expected))?;
+        } = self.inspect_windows_rebind_locked(&root, &private, expected)?;
+        if !confirm(&report) {
+            return Err(RebindRefusal::RootUnstable);
+        }
         if !before_deadline() {
             return Err(RebindRefusal::Io(io::ErrorKind::TimedOut.into()));
         }

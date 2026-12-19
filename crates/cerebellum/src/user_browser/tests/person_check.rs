@@ -26,7 +26,11 @@ async fn same_url_history_reactions_to_focus_allow_all_text() {
         let (reply, inputs, value) = type_into_reacting_field(reaction).await;
         assert_eq!(reply["outcome"], "ok", "{reaction:?}: {reply}");
         assert!(reply.get("reason").is_none(), "{reaction:?}: {reply}");
-        assert_eq!(inputs, ["DOM.focus", "Input.insertText"], "{reaction:?}");
+        assert_eq!(
+            inputs,
+            ["DOM.focus", "Input.dispatchKeyEvent(char)"],
+            "{reaction:?}"
+        );
         assert_eq!(value, "rust language", "{reaction:?}");
     }
 }
@@ -125,7 +129,7 @@ async fn a_stopped_type_prints_the_signal_that_stopped_it() {
     for (reaction, signal) in [
         (
             PageReaction::ExecCommand,
-            "Signal: input.input.main (a trusted input event in the main frame, outside the agent's own input).",
+            "Signal: input.input.main (a trusted input event in the main frame, outside the Fonso's own input).",
         ),
         (
             PageReaction::Reload,
@@ -137,7 +141,7 @@ async fn a_stopped_type_prints_the_signal_that_stopped_it() {
         ),
         (
             PageReaction::PersonKey,
-            "Signal: input.keydown.main (a trusted keydown event in the main frame, outside the agent's own input).",
+            "Signal: input.keydown.main (a trusted keydown event in the main frame, outside the Fonso's own input).",
         ),
         (
             PageReaction::ForeignCause,
@@ -181,7 +185,7 @@ async fn a_type_without_page_reaction_inserts_its_text() {
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_eq!(
         fixture.state.lock().unwrap().inputs,
-        ["DOM.focus", "Input.insertText"]
+        ["DOM.focus", "Input.dispatchKeyEvent(char)"]
     );
 }
 

@@ -450,7 +450,7 @@ async fn flow_miss_has_settings_remedy_and_never_touches_a_source() {
     let reply = fixture.calendar(None).await;
     assert_eq!(
         reply,
-        json!({"outcome":"ability_grant_required", "remedy":"Turn on this ability for this Alfonso on the Alfonso's settings page."})
+        json!({"outcome":"ability_grant_required", "remedy":"Turn on this ability in this Fonso's settings."})
     );
     assert!(fixture.source.steps.lock().unwrap().is_empty());
     assert_eq!(fixture.service.opens(), 0);

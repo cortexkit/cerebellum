@@ -316,11 +316,11 @@ fn cause_meaning(code: &str) -> Option<String> {
     };
     Some(match code.split('.').collect::<Vec<_>>().as_slice() {
         ["input", event, kind] => format!(
-            "a trusted {event} event in {}, outside the agent's own input",
+            "a trusted {event} event in {}, outside the Fonso's own input",
             frame(kind)?
         ),
         ["navigation", kind] => {
-            format!("a navigation of {} the agent did not start", frame(kind)?)
+            format!("a navigation of {} the Fonso did not start", frame(kind)?)
         }
         ["unrecognized"] => "the extension sent a code outside the known vocabulary".into(),
         ["unknown"] => "the extension did not say what moved the interaction epoch".into(),

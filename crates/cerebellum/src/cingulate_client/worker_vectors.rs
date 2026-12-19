@@ -7,7 +7,7 @@ use std::time::Duration;
 use subc_protocol::scope::{ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::Principal;
 
-use super::card::{consent_request, CardKind};
+use super::card::{fixtures::FixtureCard, GrantCardRequest};
 use super::desk::{ConsentDesk, Ending};
 use super::double::{vector, vector_reply, ScriptedCingulate};
 use super::live_call::{CallHold, LiveCall};
@@ -45,15 +45,17 @@ async fn worker_request_and_read_use_the_served_vectors() {
     let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
     let live = LiveCall::new(Some(&worker_stamp()), Arc::new(Held)).unwrap();
     let mut session = desk.session(&live).await.unwrap();
-    let card = consent_request(
-        CardKind::AppControl,
+    let card = GrantCardRequest::app_control(
         &vector("worker-consent-request.json"),
         Duration::from_secs(60),
         None,
         None,
     )
     .unwrap();
-    let id = session.raise(card, "app").await.unwrap();
+    let id = session
+        .raise_fixture(FixtureCard::Grant(card), "app")
+        .await
+        .unwrap();
     let record = session.get(&id).await.unwrap();
     assert_eq!(record.raw["subject"]["via_worker"], true);
     assert_eq!(record.raw["subject"]["agent_id"], "agent-alf");
@@ -85,15 +87,18 @@ async fn worker_head_refusal_vectors_have_typed_endings() {
         let desk = ConsentDesk::new(Arc::new(cingulate));
         let live = LiveCall::new(Some(&worker_stamp()), Arc::new(Held)).unwrap();
         let mut session = desk.session(&live).await.unwrap();
-        let card = consent_request(
-            CardKind::AppControl,
+        let card = GrantCardRequest::app_control(
             &vector("worker-consent-request.json"),
             Duration::from_secs(60),
             None,
             None,
         )
         .unwrap();
-        assert_eq!(session.raise(card, "app").await, Err(ending), "{file}");
+        assert_eq!(
+            session.raise_fixture(FixtureCard::Grant(card), "app").await,
+            Err(ending),
+            "{file}"
+        );
         assert!(desk.raised("el_1").is_none(), "{file}");
     }
 }

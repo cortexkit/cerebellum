@@ -276,7 +276,7 @@ async fn a_waiting_website_card_tells_the_agent_only_the_request_and_the_next_st
             "{surface:?}"
         );
         assert_eq!(
-            card["prompt"], "Let the agent use asked.example.net in its own browser?",
+            card["prompt"], "Allow use of asked.example.net in the Fonso browser?",
             "{surface:?}"
         );
         let options = card["options"].as_array().unwrap();

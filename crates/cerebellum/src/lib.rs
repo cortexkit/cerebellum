@@ -114,6 +114,7 @@ pub mod doctor;
 #[cfg(all(windows, not(windows_agent_browser_reviewed)))]
 use cortexkit_doctor as _;
 // Executable fixtures assert Unix modes and inode reuse.
+mod broker_scopes;
 mod channel_route;
 #[cfg(all(test, unix))]
 mod content_named_fixture;
@@ -151,6 +152,7 @@ mod management_bounds;
 pub mod manifest;
 #[cfg(test)]
 mod model_view_tests;
+mod module_liveness;
 mod module_runtime;
 pub mod network;
 mod open_app_history;
@@ -2013,6 +2015,10 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     #[cfg(target_os = "macos")]
     let cursor_executable = computer_capability::cursor::pin_helper_at_startup();
     let config = ModuleConfig::from_env()?;
+    let data_home = cerebellum_core::platform_dirs::data_home().ok_or_else(|| {
+        ModuleError::Message("an absolute module data home is required for startup".into())
+    })?;
+    let _module_liveness = module_liveness::acquire(&data_home)?;
     record_private_state_tightening();
     record_engram_catalog_write();
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(
@@ -2113,6 +2119,7 @@ struct ShutdownTeardownState {
     user_browser: user_browser_bridge::UserBrowserBridge,
     sessions: browser_session::BrowserSessions,
     browser: Option<BrowserConfig>,
+    agent_grants: Arc<agent_grants::AgentGrants>,
     // Its in-use marker is removed last, once nothing more can be delivered.
     private_content: Arc<private_content::PrivateContent>,
     idle_enforcer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -2132,22 +2139,20 @@ impl Drop for MarkTeardownFinished {
 
 impl ShutdownTeardown {
     fn new(
-        sessions: browser_session::BrowserSessions,
+        planes: &Planes,
         browser: Option<BrowserConfig>,
         idle_enforcer: Option<tokio::task::JoinHandle<()>>,
         cursor: Option<computer_capability::cursor::Coordinator>,
-        user_browser: user_browser_bridge::UserBrowserBridge,
-        private_content: Arc<private_content::PrivateContent>,
-        browser_resumes: Arc<browser_held::Tasks>,
     ) -> Self {
         let (finished, _) = tokio::sync::watch::channel(false);
         Self(Arc::new(ShutdownTeardownState {
-            browser_resumes,
+            browser_resumes: Arc::clone(&planes.browser_resumes),
             cursor,
-            user_browser,
-            sessions,
+            user_browser: planes.user_browser.clone(),
+            sessions: planes.sessions.clone(),
             browser,
-            private_content,
+            agent_grants: Arc::clone(planes.management.agent_grants()),
+            private_content: Arc::clone(&planes.private_content),
             idle_enforcer: std::sync::Mutex::new(idle_enforcer),
             started: std::sync::atomic::AtomicBool::new(false),
             finished,
@@ -2191,6 +2196,9 @@ impl ShutdownTeardown {
                 });
                 let resumes = finished.0.browser_resumes.stop_and_join(resume_deadline);
                 let _ = tokio::join!(browser, resumes);
+                let grants = Arc::clone(&finished.0.agent_grants);
+                let _ =
+                    tokio::task::spawn_blocking(move || grants.retry_cleanup_on_shutdown()).await;
                 // Serving has stopped, so no further reply can be delivered:
                 // a clean ending may now tell the next start that every mark
                 // reached disk. A crash never gets here and leaves the marker.
@@ -2264,6 +2272,12 @@ fn prepare_module(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
+    // Private-content queries ask Entorhinal whether a move is still bringing
+    // an agent here. Like the move door above, this route goes to the daemon
+    // this module runs under, so test daemons get it too.
+    planes.agent_data.set_waiting_route(Arc::new(
+        ability_catalog::route::DaemonCatalog::from_config(config),
+    ));
     if real_module {
         planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(
             config, &planes,
@@ -2346,13 +2360,10 @@ fn prepare_module(
         })
     });
     let teardown = ShutdownTeardown::new(
-        planes.sessions.clone(),
+        &planes,
         browser_config.clone(),
         idle_enforcer,
         planes_cursor(&planes),
-        planes.user_browser.clone(),
-        Arc::clone(&planes.private_content),
-        Arc::clone(&planes.browser_resumes),
     );
     module_runtime::Prepared {
         planes,
@@ -2473,13 +2484,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let teardown = ShutdownTeardown::new(
-        planes.sessions.clone(),
+        &planes,
         browser_config.cloned(),
         idle_enforcer,
         planes_cursor(&planes),
-        planes.user_browser.clone(),
-        Arc::clone(&planes.private_content),
-        Arc::clone(&planes.browser_resumes),
     );
     serve_then_tear_down(read_half, write_half, config, planes, &teardown).await
 }
@@ -4152,17 +4160,6 @@ fn session_caller_error(facts: &AcceptedBindFacts) -> ErrorBody {
             "remedy": SESSION_CALLER_NOT_ADMITTED_REMEDY,
         })),
     }
-}
-
-/// The scope union `image.resolve` and `private_content.query` share, for
-/// fixtures checking that one reaches what the other would.
-#[doc(hidden)]
-pub fn private_content_scope_union_for_test(
-    planes: &Planes,
-    scope: &str,
-    parent: Option<&str>,
-) -> Vec<String> {
-    private_content::scope_union(planes, scope, parent)
 }
 
 /// The wall clock the handle fixtures read, so their clock matches the one

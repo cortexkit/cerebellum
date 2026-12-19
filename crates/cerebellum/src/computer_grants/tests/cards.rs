@@ -89,6 +89,51 @@ async fn approve_settings_fixture_card(
     params
 }
 
+async fn assert_fence_on_open_prevents_consent_request(need: GrantNeed) {
+    use crate::cingulate_client::{Reply, ScriptedCingulate};
+
+    let service = ScriptedCingulate::new();
+    service.then(wire::CONSENT_REQUEST, Reply::Transport);
+    let (_scratch, store) = crate::agent_grants::fenced_fixture::store_fenced_on_open(&service);
+    let grants = Arc::new(
+        ComputerGrants::open(
+            Arc::new(InMemoryGrantStorage::new()),
+            Some("machine-test".into()),
+        )
+        .with_agent_grants(store),
+    );
+    let carrier = TestCarrier::with_desk(
+        ConsentDesk::new(Arc::new(service.clone())),
+        stamp("test-project"),
+    );
+    let result = grants
+        .require(&need, &context(carrier), &CancelHandle::pending())
+        .await;
+    assert_eq!(service.opens(), 1);
+    assert!(
+        service.methods().is_empty(),
+        "sent consent calls: {:?}",
+        service.methods()
+    );
+    let reply = result.expect_err("no grant admitted").reply(None);
+    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY,
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn app_fence_on_open_prevents_consent_request() {
+    assert_fence_on_open_prevents_consent_request(approval_fixture_app(false)).await;
+}
+
+#[tokio::test]
+async fn takeover_fence_on_open_prevents_consent_request() {
+    assert_fence_on_open_prevents_consent_request(GrantNeed::Takeover).await;
+}
+
 #[tokio::test]
 async fn safety_level_signed_apps_skip_the_card_but_ad_hoc_apps_still_ask() {
     let service = CardService::new();
@@ -260,6 +305,219 @@ fn reopen_settings_fixture_grants(root: &std::path::Path) -> Arc<ComputerGrants>
         Some("machine-card".into()),
     );
     Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::new(store)))
+}
+
+#[cfg(unix)]
+#[test]
+fn card_answer_write_failure_uses_pending_recovery_remedy_only_while_fenced() {
+    use crate::agent_grants::{
+        clear_grant_write_faults, fail_grant_write_at, FaultPoint, PENDING_GRANT_RECOVERY_REMEDY,
+    };
+    const REPAIR: &str =
+        "the permission could not be stored; retry after repairing the grant store";
+
+    for (fenced, expected) in [(false, REPAIR), (true, PENDING_GRANT_RECOVERY_REMEDY)] {
+        clear_grant_write_faults();
+        let scratch = cortexkit_test_support::ScratchDir::new("card-answer-recovery-remedy");
+        let grants = reopen_settings_fixture_grants(scratch.path());
+        let open = AnsweredQuestion {
+            process_code: None,
+            holder: Some(GrantHolder::Head {
+                agent_id: "head".into(),
+            }),
+            card_ref: "card-write-failure".into(),
+            subject: Subject::App {
+                conversation_key: "conversation".into(),
+                bundle_identity: PROCESS_BUNDLE.into(),
+            },
+            offered: vec![ALLOW_ALWAYS],
+            identity: Some(SignedByFixtureTeam.identity().unwrap()),
+        };
+        if fenced {
+            fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
+        } else {
+            fail_grant_write_at(&[FaultPoint::Grant]);
+        }
+        let settled = grants.apply_answer(
+            &open,
+            &CardEnding::Granted {
+                choice_id: ALLOW_ALWAYS.into(),
+            },
+        );
+        clear_grant_write_faults();
+        assert_eq!(
+            grants.agent_grants().pending_recovery_remedy().is_some(),
+            fenced
+        );
+        let Settlement::Ended { reason, remedy } = settled else {
+            panic!("a failed answer write granted access: {settled:?}");
+        };
+        assert_eq!(reason, "grant_not_recorded");
+        assert_eq!(remedy, expected, "fenced={fenced}");
+        let reply = ConsentRefusal::Unavailable { reason, remedy }.reply(None);
+        assert_eq!(reply["outcome"], "consent_unavailable");
+        assert_eq!(reply["reason"], "grant_not_recorded");
+        assert_eq!(reply["remedy"], expected, "fenced={fenced}");
+        if fenced {
+            assert!(grants
+                .agent_grants()
+                .live_rows(None, grants.agent_grants().now_ms())
+                .is_err());
+        } else {
+            assert!(grants
+                .agent_grants()
+                .live_rows(None, grants.agent_grants().now_ms())
+                .unwrap()
+                .is_empty());
+        }
+    }
+}
+
+fn fenced_grant_store_for_reply_tests(root: &std::path::Path) -> crate::agent_grants::AgentGrants {
+    use crate::agent_grants::{
+        AgentGrants, FilesystemAgentGrantStorage, LegacyGrantStores, AGENT_GRANT_STORE_FILE,
+    };
+
+    let path = root.join(AGENT_GRANT_STORE_FILE);
+    std::fs::write(path.with_extension("json.pending"), b"corrupt marker").unwrap();
+    let store = AgentGrants::open(
+        Arc::new(
+            FilesystemAgentGrantStorage::new(&path)
+                .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+        ),
+        &LegacyGrantStores::beside(&path),
+        Some("machine-card".into()),
+    );
+    assert!(store.pending_recovery_remedy().is_some());
+    store
+}
+
+#[test]
+fn fenced_reply_strips_each_grant_detail_without_relying_on_remedy_wording() {
+    let scratch = cortexkit_test_support::ScratchDir::new("fenced-reply-finalizer");
+    let store = fenced_grant_store_for_reply_tests(scratch.path());
+    for (field, value) in [
+        ("grant_request", json!({"origins":["https://example.com"]})),
+        ("grant", json!({"id":"example"})),
+        ("grant_label", json!(null)),
+    ] {
+        let mut reply = json!({
+            "outcome":"refused",
+            "detail":{"decision":"declined"},
+            "remedy":"Contact the operator before retrying.",
+        });
+        reply["detail"][field] = value;
+
+        assert!(
+            crate::browser::apply_pending_grant_recovery_remedy(&mut reply, &store),
+            "{field} alone must select the recovery remedy"
+        );
+        assert_eq!(
+            reply,
+            json!({
+                "outcome":"refused",
+                "detail":{"decision":"declined"},
+                "remedy":crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY,
+            }),
+            "{field} must be stripped without changing other details"
+        );
+    }
+}
+
+#[test]
+fn fenced_reply_without_grant_markers_keeps_its_original_bytes() {
+    let scratch = cortexkit_test_support::ScratchDir::new("fenced-reply-finalizer");
+    let store = fenced_grant_store_for_reply_tests(scratch.path());
+    let mut reply = json!({
+        "outcome":"refused",
+        "reason":"invalid_arguments",
+        "detail":{"field":"limit"},
+        "remedy":"Correct the arguments and ask again.",
+    });
+    let before = serde_json::to_vec(&reply).unwrap();
+
+    assert!(!crate::browser::apply_pending_grant_recovery_remedy(
+        &mut reply, &store
+    ));
+    assert_eq!(serde_json::to_vec(&reply).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fenced_app_card_decline_uses_recovery_and_unfenced_reply_is_unchanged() {
+    use crate::agent_grants::{
+        clear_grant_write_faults, fail_grant_write_at, FaultPoint, PENDING_GRANT_RECOVERY_REMEDY,
+    };
+
+    const DECLINED: &str = "The person declined access to this application for this conversation. \
+         Ask them in chat before trying this application again.";
+    for fenced in [false, true] {
+        clear_grant_write_faults();
+        let scratch = cortexkit_test_support::ScratchDir::new("fenced-app-card-decline");
+        let grants = reopen_settings_fixture_grants(scratch.path());
+        let store = Arc::clone(grants.agent_grants());
+        let plane = crate::management::ManagementPlane::with_computer_grants(
+            Arc::new(AppProcessFixture {
+                pid: 42,
+                generation: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+                writable: false,
+            }),
+            grants,
+        );
+        let service = CardService::new();
+        let consent = context(TestCarrier::new(&service));
+        let answer = async {
+            let card = service.card(1, 1).await;
+            if fenced {
+                fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
+                let now = store.now_ms();
+                assert!(store
+                    .upsert(
+                        crate::agent_grants::AgentGrant {
+                            id: String::new(),
+                            holder: GrantHolder::Head {
+                                agent_id: "head".into(),
+                            },
+                            subject: GrantSubject::App("fixture.unrelated".into()),
+                            browser_target: None,
+                            machine_uuid: "machine-card".into(),
+                            granted_at_ms: now,
+                            expires_at_ms: None,
+                            card_ref: Some("unrelated-fence".into()),
+                            max_level: 4,
+                            hazards: Vec::new(),
+                            team_id: None,
+                            designated_requirement: None,
+                        },
+                        now,
+                    )
+                    .is_err());
+                assert!(store.pending_recovery_remedy().is_some());
+            }
+            assert!(service.answer(
+                card.header.corr,
+                ScriptedAnswer::Answered(json!({"decision":DENY}))
+            ));
+        };
+        let cancel = CancelHandle::pending();
+        let (mut reply, ()) = tokio::join!(
+            plane.open_target("fixture.signed", &consent, &cancel),
+            answer,
+        );
+        clear_grant_write_faults();
+        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+        assert_eq!(reply["outcome"], "consent_denied", "{reply}");
+        if fenced {
+            assert_eq!(reply["remedy"], PENDING_GRANT_RECOVERY_REMEDY, "{reply}");
+        } else {
+            assert_eq!(reply["remedy"], DECLINED, "{reply}");
+            let before = serde_json::to_vec(&reply).unwrap();
+            assert!(!crate::browser::apply_pending_grant_recovery_remedy(
+                &mut reply, &store
+            ));
+            assert_eq!(serde_json::to_vec(&reply).unwrap(), before);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1224,6 +1482,50 @@ fn computer_offers_follow_holder_storage_and_signer_without_making_danger_the_on
         grants.offered_choices(&caller, &need, Some(&identity)),
         [ALLOW_ONCE, DENY]
     );
+}
+
+/// Every holder's takeover card passes the takeover builder with all of its
+/// offered choices on it. The builder accepts only the grants in
+/// `TAKEOVER_GRANT_CHOICES`, so a choice added here but not there would stop
+/// every such card from being sent, and a choice the card cannot render would
+/// be offered but never shown. These are ordinary assertions, so the check
+/// also holds in builds without debug assertions.
+#[test]
+fn every_takeover_card_offered_is_built_with_all_its_choices() {
+    let recording = grants();
+    let unrecorded = ComputerGrants::in_memory().with_agent_grants(Arc::new(
+        crate::agent_grants::AgentGrants::unavailable(
+            crate::agent_grants::AgentGrantStoreError::NoMachineIdentity,
+        ),
+    ));
+    let head = Some(GrantHolder::Head {
+        agent_id: "head".into(),
+    });
+    let worker = Some(GrantHolder::Worker {
+        agent_id: "head".into(),
+        scope_ref: "worker".into(),
+    });
+    for (grants, holder) in [
+        (&*recording, head.clone()),
+        (&*recording, worker),
+        (&*recording, None),
+        (&unrecorded, head),
+    ] {
+        let mut caller = GrantCaller::new("conversation".into(), "head".into(), true);
+        caller.holder = holder.clone();
+        let offered = grants.offered_choices(&caller, &GrantNeed::Takeover, None);
+        let body = question_body(&GrantNeed::Takeover, &offered, false, None);
+        let card = crate::cingulate_client::card::GrantCardRequest::takeover(
+            &body,
+            TAKEOVER_QUESTION_DEADLINE,
+            None,
+            None,
+        )
+        .unwrap_or_else(|error| panic!("{holder:?}: the takeover card was refused: {error:?}"));
+        let mut on_card = card.grant_ids.clone();
+        on_card.push(card.decline_id.clone());
+        assert_eq!(on_card, offered, "{holder:?}");
+    }
 }
 
 #[test]

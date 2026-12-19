@@ -2,8 +2,7 @@
 
 use crate::ability_grants::Reach;
 
-pub(crate) const TURN_ON_REMEDY: &str =
-    "Turn on this ability for this Alfonso on the Alfonso's settings page.";
+pub(crate) const TURN_ON_REMEDY: &str = "Turn on this ability in this Fonso's settings.";
 
 pub(crate) struct RefusalText {
     pub(crate) message: &'static str,
@@ -20,7 +19,7 @@ pub(crate) fn refusal_text(code: &str) -> Option<RefusalText> {
             "The publisher withdrew this version.",
             "Remove it, or install a fixed version from the Catalog page.",
         ),
-        "ability_off" => ("This ability is off for this Alfonso.", TURN_ON_REMEDY),
+        "ability_off" => ("This ability is off for this Fonso.", TURN_ON_REMEDY),
         "platform_unlisted" => (
             "The publisher doesn't list support for this computer's platform.",
             "Use this ability on a computer that it supports.",
@@ -81,8 +80,6 @@ pub(crate) fn card_block(
     if !reach.sites.is_empty() {
         lines.push(format!("Sites: {}.", reach.sites.join(", ")));
     }
-    lines.push(
-        "Each Alfonso can use it only after you turn it on in that Alfonso's settings.".into(),
-    );
+    lines.push("Each Fonso can use it only after you turn it on in that Fonso's settings.".into());
     lines.join("\n")
 }

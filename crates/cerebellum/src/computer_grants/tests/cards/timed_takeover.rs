@@ -61,7 +61,7 @@ async fn timed_takeover_card_discloses_the_app_and_duration_without_the_agent_id
     );
     assert_eq!(
         card["prompt"],
-        "Let the agent use your mouse in Example Editor for 30 minutes?"
+        "Allow use of your mouse in Example Editor for 30 minutes?"
     );
     assert_eq!(
         card["target"],
@@ -75,7 +75,7 @@ async fn timed_takeover_card_discloses_the_app_and_duration_without_the_agent_id
         card["facts"][0],
         json!({
             "label": "Covers",
-            "value": "This covers the use of your mouse in Example Editor for the next 30 minutes. Example Editor may come to the front while the agent works."
+            "value": "This covers the use of your mouse in Example Editor for the next 30 minutes. Example Editor may come to the front during that time."
         })
     );
     assert_eq!(

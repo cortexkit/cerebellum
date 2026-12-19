@@ -2063,10 +2063,9 @@ fn browser_data_root() -> Result<PathBuf, ()> {
     // every later one fails identically — a permanent refusal that no test can
     // see, because every fixture supplies a directory it made itself.
     //
-    // Not created at boot: a module that never launches a browser has no reason
-    // to leave a directory behind, and the failure to create is reported at the
-    // moment a caller asked for something that needs it.
-    cerebellum_core::private_fs::create_dir_all(&root).map_err(|_| ())?;
+    // Startup recovery can open the browser tree even before the first launch.
+    // If it creates the module directory, flush its entry in cortexkit too.
+    cerebellum_core::private_fs::create_dir_all_durable(&root).map_err(|_| ())?;
     Ok(root)
 }
 
@@ -4535,7 +4534,7 @@ mod orphan_recovery_tests {
             assert!(reply["params"]["facts"][1]["value"]
                 .as_str()
                 .unwrap()
-                .starts_with("No running program is using the agent's browser profile"));
+                .starts_with("No running program is using the Fonso browser profile"));
         }
 
         #[tokio::test]

@@ -173,6 +173,179 @@ fn decodes_contract_revoke_bytes_with_or_without_informational_time() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn timestamped_revoke_confirms_removal_even_when_the_request_stamp_is_earlier() {
+    let (planes, holder, id) = planes_with_takeover();
+    let store = planes.management.agent_grants();
+    assert!(store.authorize(&holder, GrantDemand::Takeover).is_some());
+    let bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(
+        serde_json::to_vec(&json!({"revoke_id":"rvk_42", "module":"cerebellum",
+            "grant_id":id, "requested_at_ms":1_000_000}))
+        .unwrap(),
+    );
+    let gauges = Gauges::default();
+    read_one(&mut bus.clone(), &planes, &gauges).await.unwrap();
+
+    let state = bus.0.lock().unwrap();
+    assert_eq!(state.calls, ["publish", "published", "ack"]);
+    assert_eq!(state.confirms[0]["grant_id"], id);
+    assert_eq!(state.confirms[0]["outcome"], "revoked");
+    assert!(store.authorize(&holder, GrantDemand::Takeover).is_none());
+}
+
+#[cfg(unix)]
+struct DiskRevoke {
+    root: std::path::PathBuf,
+    bus: FakeBus,
+}
+
+#[cfg(unix)]
+impl DiskRevoke {
+    fn new() -> Self {
+        use crate::agent_grants::{AgentGrantStorage, AgentGrantStoreState, BrowserTarget};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        crate::agent_grants::clear_grant_write_faults();
+        let root = std::env::temp_dir().join(format!(
+            "grant-revoke-durability-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Relaxed),
+        ));
+        cerebellum_core::private_fs::create_dir(&root).unwrap();
+        let bus = FakeBus::default();
+        bus.0.lock().unwrap().body = Some(SAMPLE.to_vec());
+        let fixture = Self { root, bus };
+        fixture
+            .storage()
+            .save(&AgentGrantStoreState {
+                grants: vec![AgentGrant {
+                    id: "grt_02".into(),
+                    holder: GrantHolder::Head {
+                        agent_id: "agent".into(),
+                    },
+                    subject: GrantSubject::Origin("https://example.org".into()),
+                    browser_target: Some(BrowserTarget::AgentProfile),
+                    machine_uuid: "machine".into(),
+                    granted_at_ms: 1_100_000,
+                    expires_at_ms: None,
+                    card_ref: Some("fixture-card".into()),
+                    max_level: 3,
+                    hazards: vec![],
+                    team_id: None,
+                    designated_requirement: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        fixture
+    }
+
+    fn storage(&self) -> crate::agent_grants::FilesystemAgentGrantStorage {
+        crate::agent_grants::FilesystemAgentGrantStorage::new(self.root.join("agent-grants.json"))
+            .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated())
+    }
+
+    fn open(&self) -> Planes {
+        use crate::agent_grants::AgentGrants;
+        use crate::management::{ManagementPlane, PlatformResolver};
+
+        let store = Arc::new(AgentGrants::open_filesystem(
+            self.storage(),
+            Some("machine".into()),
+        ));
+        let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
+        planes.management = Arc::new(
+            ManagementPlane::new(Arc::new(PlatformResolver::new())).with_agent_grants(store),
+        );
+        planes
+    }
+
+    fn assert_pending(&self) {
+        let state = self.bus.0.lock().unwrap();
+        assert!(
+            state.calls.is_empty(),
+            "published or acked: {:?}",
+            state.calls
+        );
+        assert!(state.body.is_some());
+    }
+
+    fn assert_confirmed(&self, outcome: &str) {
+        let state = self.bus.0.lock().unwrap();
+        assert_eq!(state.calls, ["publish", "published", "ack"]);
+        assert_eq!(state.confirms[0]["outcome"], outcome);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DiskRevoke {
+    fn drop(&mut self) {
+        crate::agent_grants::clear_grant_write_faults();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn grant_directory_sync_failure_leaves_revoke_unconfirmed_and_unacked() {
+    use crate::agent_grants::fail_next_grant_directory_sync;
+
+    let fixture = DiskRevoke::new();
+    let planes = fixture.open();
+    let store = planes.management.agent_grants();
+    assert_eq!(
+        store.live_rows(None, store.now_ms()).unwrap()[0].id,
+        "grt_02"
+    );
+    let gauges = Gauges::default();
+    fail_next_grant_directory_sync();
+    let result = read_one(&mut fixture.bus.clone(), &planes, &gauges).await;
+    assert_eq!(
+        result,
+        Err(()),
+        "the revoke succeeded despite a directory sync failure"
+    );
+    fixture.assert_pending();
+    assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
+    read_one(&mut fixture.bus.clone(), &planes, &gauges)
+        .await
+        .unwrap();
+    fixture.assert_confirmed("not_found");
+    assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn grant_directory_sync_failure_leaves_revoke_unacked_after_reopening_replaced_file() {
+    use crate::agent_grants::fail_next_grant_directory_sync;
+
+    let fixture = DiskRevoke::new();
+    let original = fixture.open();
+    fail_next_grant_directory_sync();
+    let first = permissions::revoke(&original, "grt_02", None);
+    drop(original);
+    // Narrowing recovery keeps the withdrawal without confirming the failed
+    // save. Reopen the store and redeliver the exact same ID.
+    let reopened = fixture.open();
+    let store = reopened.management.agent_grants();
+    assert!(store.live_rows(None, store.now_ms()).unwrap().is_empty());
+    let gauges = Gauges::default();
+    fail_next_grant_directory_sync();
+    assert_eq!(
+        read_one(&mut fixture.bus.clone(), &reopened, &gauges).await,
+        Err(()),
+        "NotFound was confirmed without a durable save",
+    );
+    assert!(first.is_err(), "the original save reported success");
+    fixture.assert_pending();
+
+    read_one(&mut fixture.bus.clone(), &reopened, &gauges)
+        .await
+        .unwrap();
+    fixture.assert_confirmed("not_found");
+}
+
+#[tokio::test(start_paused = true)]
 async fn publish_failure_leaves_the_revoke_unacked_then_redelivery_drains() {
     let (planes, holder, id) = planes_with_takeover();
     let store = planes.management.agent_grants();

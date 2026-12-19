@@ -7,7 +7,7 @@ use super::grant::{allow, assert_no_effect, check_reply, confirmation, recv};
 use super::*;
 use crate::test_support::HANG_GUARD;
 
-const SUMMARY: &str = "Turn on Calendar for this Alfonso";
+const SUMMARY: &str = "Turn on Calendar for this Fonso";
 
 fn production() -> RouteBindPeer {
     RouteBindPeer::new().with_peer_build(Some("production".into()))

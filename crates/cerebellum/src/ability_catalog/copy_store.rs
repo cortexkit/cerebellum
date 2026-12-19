@@ -12,6 +12,7 @@ use std::{
 };
 
 use cerebellum_ability::package::Package;
+use cerebellum_core::format_floor::module_directory;
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -32,6 +33,11 @@ pub(super) use unix::Directory;
 #[cfg(windows)]
 pub(super) use windows::Directory;
 
+/// The store's folder below the module directory, one name per folder. On
+/// Windows, joining "abilities/packages" onto a plain `C:\...` data home keeps
+/// the `/` inside a single name, and the Windows no-follow walker refuses such
+/// a name, so every open of the store would fail.
+const ROOT_BELOW_MODULE: [&str; 2] = ["abilities", "packages"];
 const TEMP_PREFIX: &str = ".prefetch-";
 // Archive paths identify members in the pinned ck.json, never paths on disk.
 const ABILITY_SLOT: &str = "ability.json";
@@ -118,7 +124,9 @@ impl CopyStore {
 
     pub(super) fn at_data_home(data_home: &Path) -> Self {
         Self {
-            root: data_home.join("cortexkit/cerebellum/abilities/packages"),
+            root: ROOT_BELOW_MODULE
+                .iter()
+                .fold(module_directory(data_home), |path, name| path.join(name)),
             state: Mutex::default(),
             health: PackageHealth::default(),
             #[cfg(test)]

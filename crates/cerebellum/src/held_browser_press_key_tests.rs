@@ -169,10 +169,7 @@ async fn agent_native_multiline_enter_needs_edit() {
 
 #[tokio::test]
 async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
-    use crate::cingulate_client::{
-        card::CardKind,
-        live_call::{CallHold, LiveCall},
-    };
+    use crate::cingulate_client::live_call::{CallHold, LiveCall};
     use crate::management::BrowserGrantChoice::SiteThirtyMinutes;
     use crate::website_access::WebsiteAccessOffer::{Browse, Edit};
     // The browser permits ordinary interaction without a grant on public
@@ -230,7 +227,7 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
             &planes.consent,
             &live,
             &mut session,
-            CardKind::WebsiteAccessInAdvance,
+            browser_consent::WebsiteTiming::InAdvance,
             &question,
             true,
             false,
@@ -256,7 +253,7 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
         })
         .await
         .unwrap();
-        let mut answer = answered(id, "allow_30m");
+        let mut answer = answered_accepted(&planes, id, "allow_30m");
         answer["answered_at_ms"] = json!(answer_at);
         consent.feed(json!([answer]));
         crate::computer_grants::tests::drain_call(&planes, 8, 3).await;
@@ -343,7 +340,11 @@ async fn own_press_key_enter_submits_after_approval() {
     let call = key(&read, "e1", "enter", "enter-search");
     assert_held(&decode(exchange(&planes, 9, 3, call).await), "consent");
     assert_eq!(page.submits.load(Ordering::SeqCst), 0);
-    consent.feed(json!([answered("browser-card", "allow_30m")]));
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
     let reply = late_key(&planes, 9, "enter-search").await;
     let result = &reply["entries"][0]["result"]["structuredContent"];
     assert_eq!(result["outcome"], "ok", "{reply}");

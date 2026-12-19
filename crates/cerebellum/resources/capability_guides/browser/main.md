@@ -81,7 +81,7 @@ The person's Chrome stops ungranted page, frame and popup loads and redirects du
 
 ### What the person sees
 
-"Allow browser access" asks "Let the agent use shop.example.com in its own browser?" and lists the grant's limits, including barred form kinds. Choices: "Allow on <site> for 30 minutes", "Always allow on <site>" (may cover subdomains), and "Don't allow". All-sites choices require a public site, no hazard and no lasting change. The person's Chrome card, "Allow access in your Chrome", offers only per-site choices: once when offered, 30 minutes, always, or don't allow. Never all sites.
+"Allow browser access" asks "Allow use of shop.example.com in the Fonso browser?" The person's Chrome asks "Allow access in your Chrome". The card lists the sites, actions and duration. Always can include subdomains. Depending on settings, either browser can offer access across public sites. That choice never covers lasting changes or forms involving sign-in, payment or contents the browser can't verify.
 
 ### Refusals name their remedy
 

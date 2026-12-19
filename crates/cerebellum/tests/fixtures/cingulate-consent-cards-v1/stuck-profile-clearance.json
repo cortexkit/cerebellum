@@ -8,11 +8,11 @@
     },
     {
       "label": "Checked",
-      "value": "No running program is using the agent's browser profile; The browser's lock file is gone"
+      "value": "No running program is using the Fonso browser profile; The browser's lock file is gone"
     },
     {
       "label": "Why",
-      "value": "After a restart, CortexKit couldn't confirm the agent's last browser had closed."
+      "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
     },
     {
       "label": "Before clearing",
@@ -35,7 +35,7 @@
       "label": "Keep it locked"
     }
   ],
-  "prompt": "Clear the stuck record so the agent can open its browser again?",
+  "prompt": "Clear the stuck record so the Fonso browser can open again?",
   "requester_ref": "pf:card-golden",
   "scope": {
     "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
@@ -43,8 +43,8 @@
   },
   "target": {
     "kind": "machine",
-    "label": "the agent's browser profile"
+    "label": "the Fonso browser profile"
   },
-  "title": "Fix the agent's browser",
+  "title": "Fix the Fonso browser",
   "urgency": "normal"
 }

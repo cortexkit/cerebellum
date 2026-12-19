@@ -42,7 +42,7 @@ async fn title_and_summary_use_fleet_identity_or_the_same_fallback() {
         assert_eq!(title("Calendar", name.as_deref()), "Allow Calendar?");
         assert_eq!(
             summary("Calendar", name.as_deref()),
-            "Turn on Calendar for this Alfonso"
+            "Turn on Calendar for this Fonso"
         );
     }
 }
@@ -62,7 +62,7 @@ fn publisher_and_authority_lines_have_exact_wording() {
         ]
     );
     assert_eq!((ALLOW, DECLINE), ("Allow", "Decline"));
-    assert_eq!(BUSY_REMEDY, "A turn-on card for this ability is already waiting. Answer it, or turn the ability on from the Alfonso's settings page.");
+    assert_eq!(BUSY_REMEDY, "A turn-on card for this ability is already waiting. Answer it, or turn the ability on in this Fonso's settings.");
 }
 
 #[test]

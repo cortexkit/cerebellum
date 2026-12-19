@@ -1220,7 +1220,14 @@ impl ManagementPlane {
                 admission.decorate(&mut reply);
                 reply
             }
-            Err(refusal) => refusal.reply(bundle_identity),
+            Err(refusal) => {
+                let mut reply = refusal.reply(bundle_identity);
+                crate::browser::apply_pending_grant_recovery_remedy(
+                    &mut reply,
+                    self.agent_grants(),
+                );
+                reply
+            }
         }
     }
 
@@ -2379,7 +2386,7 @@ fn browser_grant_message(origins: &[String], hazards: &[String], ceiling_tier: u
     // the hazard names; describing only the form kind would ask the person to
     // approve less than the grant allows.
     let mut message = format!(
-        "Let this agent use its own browser on {}? {}",
+        "Allow use of {} in the Fonso browser? {}",
         join_words(
             &origins.iter().map(String::as_str).collect::<Vec<_>>(),
             "and"
@@ -2550,7 +2557,7 @@ pub(crate) fn browser_grant_question(
     }
     ConsentCard {
         title: "Allow browser access".into(),
-        prompt: format!("Let the agent use {} in its own browser?", hosts.join(", ")),
+        prompt: format!("Allow use of {} in the Fonso browser?", hosts.join(", ")),
         target: Target {
             kind: TargetKind::Site,
             label: hosts.join(", "),
@@ -2611,15 +2618,12 @@ fn profile_root_rebind_card(
         prompt,
         target: Target {
             kind: TargetKind::Machine,
-            label: "the agent's browser profiles".into(),
+            label: "the Fonso browser profiles".into(),
         },
         facts: vec![
             Fact::new("Location", root_path),
             Fact::new("Profiles affected", record_count.to_string()),
-            Fact::new(
-                "Limit",
-                "Only the agent's own browser profiles are affected.",
-            ),
+            Fact::new("Limit", "Only Fonso browser profiles are affected."),
         ],
         grants: vec![ConsentOption::grant("allow", "Use them here")],
         decline: ConsentOption::decline("deny", "Don't allow"),
@@ -2634,7 +2638,7 @@ fn profile_root_rebind_card(
     .render()
 }
 
-const REBIND_PROMPT: &str = "Let the agent use its browser profiles at their new location?";
+const REBIND_PROMPT: &str = "Use the Fonso browser profiles at their new location?";
 
 #[cfg(any(not(windows), test))]
 pub(crate) fn profile_root_rebind_question(root_path: &str, preview: &RebindReport) -> Value {
@@ -2691,11 +2695,11 @@ fn profile_root_rebind_scope(preview: &RebindReport) -> crate::consent_card::Sco
 pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
     use crate::consent_card::*;
     ConsentCard {
-        title: "Fix the agent's browser".into(),
-        prompt: "Clear the stuck record so the agent can open its browser again?".into(),
+        title: "Fix the Fonso browser".into(),
+        prompt: "Clear the stuck record so the Fonso browser can open again?".into(),
         target: Target {
             kind: TargetKind::Machine,
-            label: "the agent's browser profile".into(),
+            label: "the Fonso browser profile".into(),
         },
         facts: vec![
             Fact::new(
@@ -2708,7 +2712,7 @@ pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
             Fact::new("Checked", clearance_evidence_text(&preview.evidence)),
             Fact::new(
                 "Why",
-                "After a restart, CortexKit couldn't confirm the agent's last browser had closed.",
+                "After a restart, CortexKit couldn't confirm the last Fonso browser had closed.",
             ),
             Fact::new("Before clearing", "These checks run again."),
         ],
@@ -2743,8 +2747,8 @@ fn clearance_evidence_text(evidence: &crate::launch_recovery::ProfileEvidence) -
 
 fn clearance_process_text(reading: &str) -> &'static str {
     match reading {
-        "none_names_profile" => "No running program is using the agent's browser profile",
-        "named_by" => "A running program is using the agent's browser profile",
+        "none_names_profile" => "No running program is using the Fonso browser profile",
+        "named_by" => "A running program is using the Fonso browser profile",
         "unreadable" => "The running programs could not all be checked",
         _ => "The running programs could not be checked",
     }
@@ -3244,11 +3248,11 @@ mod tests {
         for (reading, expected) in [
             (
                 P::NoneNamesDirectory { examined: 137 },
-                "No running program is using the agent's browser profile",
+                "No running program is using the Fonso browser profile",
             ),
             (
                 P::NamedBy { pid: 12345 },
-                "A running program is using the agent's browser profile",
+                "A running program is using the Fonso browser profile",
             ),
             (
                 P::Unreadable,
@@ -3290,7 +3294,7 @@ mod tests {
             };
             assert_eq!(
                 clearance_evidence_text(&evidence),
-                format!("No running program is using the agent's browser profile; {expected}")
+                format!("No running program is using the Fonso browser profile; {expected}")
             );
         }
         assert_eq!(
@@ -3477,7 +3481,7 @@ mod tests {
         question: &Question,
         choice: BrowserGrantChoice,
     ) -> u64 {
-        use crate::cingulate_client::card::{consent_request, CardKind};
+        use crate::cingulate_client::card::GrantCardRequest;
         use crate::cingulate_client::desk::ConsentDesk;
         use crate::cingulate_client::double::{Reply, ScriptedCingulate};
         use crate::cingulate_client::live_call::{CallHold, LiveCall};
@@ -3490,20 +3494,20 @@ mod tests {
             }
         }
 
-        let peer = ScriptedCingulate::new();
+        let peer = ScriptedCingulate::new().advertise_answer_uptime();
         peer.then(
             wire::CONSENT_REQUEST,
             Reply::Result(json!({"elicitation_id": question.ask_id})),
         );
-        let desk = ConsentDesk::new(Arc::new(peer.clone()));
+        let desk = ConsentDesk::new(Arc::new(peer.clone()))
+            .with_receipt_clock(plane.agent_grants().website_clock());
         let live = LiveCall::new(
             Some(&crate::computer_grants::tests::stamp("head")),
             Arc::new(Held),
         )
         .unwrap();
         let subject = question.subject();
-        let card = consent_request(
-            CardKind::WebsiteAccessInAdvance,
+        let card = GrantCardRequest::website_access_in_advance(
             &question.body,
             question.deadline,
             None,
@@ -3521,12 +3525,17 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let id = session.raise(card, &subject).await.unwrap();
+        let id = session
+            .raise_grant(card, &subject, plane.agent_grants(), false)
+            .await
+            .unwrap();
         plane
             .register_agent_website(question, desk.raised(&id).unwrap(), observed)
             .unwrap();
         let choice_id = choice.option_id();
         let answered_at_ms = plane.agent_grants().now_ms();
+        // Accepted on this computer now, by the clock the grant store reads.
+        let answered_uptime_ms = plane.agent_grants().accepted_uptime_ms();
         peer.then(
             wire::CONSENT_GET,
             Reply::Result(json!({
@@ -3534,6 +3543,7 @@ mod tests {
                 "state": "answered",
                 "answered_choice_id": choice_id,
                 "answered_at_ms": answered_at_ms,
+                "answered_uptime_ms": answered_uptime_ms,
             })),
         );
         let record = session.get(&id).await.unwrap();
@@ -3557,8 +3567,12 @@ mod tests {
 
     #[tokio::test]
     async fn browser_grant_question_renders_and_mints_the_exact_disclosed_scope() {
+        const SETTLED_AT_MS: u64 = 100;
         let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
             crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+                .with_clock(Arc::new(
+                    crate::browser_standing_grants::ManualWallClock::at(SETTLED_AT_MS),
+                ))
                 .with_test_website_clock(),
         ));
         let (reply, question) = plane
@@ -3620,8 +3634,7 @@ mod tests {
         // five minutes an application-control question gets.
         assert_eq!(question.deadline, Duration::from_secs(30 * 60));
 
-        let answered_at_ms =
-            answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
+        answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
         let rows = plane
             .agent_grants()
             .live_rows(None, plane.agent_grants().now_ms())
@@ -3645,7 +3658,7 @@ mod tests {
                 ]
             );
             assert_eq!(row.max_level, MUTATE_DURABLE);
-            assert_eq!(row.granted_at_ms, answered_at_ms);
+            assert_eq!(row.granted_at_ms, SETTLED_AT_MS);
             assert_eq!(row.expires_at_ms, Some(row.granted_at_ms + 1_800_000));
             for origin in [
                 "https://example.com",

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+# Hosted Windows runners have failed this script with a bare exit status and no
+# message, so name the failing line, status and command on the way out.
+trap 'printf "test-release-msys-env: line %s: exit %s: %s\n" "$LINENO" "$?" "$BASH_COMMAND" >&2' ERR
 
 [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]] || { echo 'run with Windows Git Bash' >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
@@ -14,7 +17,9 @@ status=0
 output=$(env -i PATH="$PATH" HOME="$HOME" MSYSTEM=UCRT64 \
   bash --noprofile --norc "$here/release-build.sh" --readers-bound 2>&1) || status=$?
 if [[ $status != 1 || $output != *'unexpected release environment variable: MSYSTEM'* ]]; then
-  echo 'Direct entry must still reject an inherited MSYSTEM' >&2
+  # This check has failed intermittently on hosted Windows Arm, so show what
+  # the release script actually returned.
+  printf 'Direct entry must still reject an inherited MSYSTEM (status %s):\n%s\n' "${status:-0}" "$output" >&2
   exit 1
 fi
 scratch=$(mktemp -d)

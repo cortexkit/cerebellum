@@ -105,7 +105,39 @@ def cdp_pipe(command, response):
         assert reply.get("id") == last_id and "result" in reply, (method, reply)
         return reply["result"]
 
-    return call
+    def burst(commands, *, session_id, timeout=5):
+        nonlocal last_id
+        pending = {}
+        wire = []
+        for method, params in commands:
+            last_id += 1
+            pending[last_id] = method
+            request = {"id": last_id, "method": method, "params": params, "sessionId": session_id}
+            wire.append(json.dumps(request).encode() + b"\x00")
+        # Submit the whole burst without waiting for any renderer acknowledgement.
+        command.write(b"".join(wire))
+        command.flush()
+        deadline = time.monotonic() + timeout
+        results = {}
+        for _ in pending:
+            try:
+                reply = replies.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty as error:
+                raise RuntimeError("CDP pipe did not answer the input burst") from error
+            assert reply is not None, "Chrome closed the CDP pipe during the input burst"
+            reply_id = reply.get("id")
+            assert reply_id in pending and reply_id not in results and "result" in reply, (pending, reply)
+            results[reply_id] = reply["result"]
+        return [results[command_id] for command_id in pending]
+
+    class Pipe:
+        def __call__(self, method, params, *, timeout=5, session_id=None):
+            return call(method, params, timeout=timeout, session_id=session_id)
+
+        def burst(self, commands, *, session_id, timeout=5):
+            return burst(commands, session_id=session_id, timeout=timeout)
+
+    return Pipe()
 
 
 def report_linux_pipe(pid, command, response):
@@ -318,6 +350,17 @@ def report_open_tab_error(call):
             call("Target.detachFromTarget", {"sessionId": worker})
     except Exception as error:
         print(f"Could not read the open_tab diagnostic: {error}", flush=True)
+
+
+def report_input_marks(call):
+    target = fixture_target(call, "service_worker", f"chrome-extension://{EXTENSION_ID}/service-worker.mjs")
+    worker = attach_target(call, target)
+    try:
+        marks = evaluate(call, worker, "globalThis.__ckFixtureInputMarks")
+    finally:
+        call("Target.detachFromTarget", {"sessionId": worker})
+    print(f"Input marks [acknowledgement microseconds, acknowledged, frame age ms, backdate ms]: {json.dumps(marks)}", flush=True)
+    return marks
 
 
 def document_peer_control(call, url):
@@ -895,7 +938,12 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
                 assert trace.guard_overlap_blocked, "the cross-tab attachment was not tested during the popup guard"
                 trace.dump()
             document_peer_control(call, peer_url)
+            assert report_input_marks(call), "no input mark acknowledgements were recorded"
         except Exception:
+            try:
+                report_input_marks(call)
+            except Exception as error:
+                print(f"Could not read the input mark diagnostics: {error}", flush=True)
             if trace:
                 trace.dump()
             if WINDOWS:
@@ -916,7 +964,23 @@ def fixture(browser, method, signer, host_image, listener_image, extension, root
     source = worker.read_text(encoding="utf-8")
     start = "if (globalThis.chrome?.runtime?.id) start(globalThis.chrome);"
     assert source.count(start) == 1, "extension worker entry point changed"
-    fixture_start = "const fixture = start(globalThis.chrome);\nglobalThis.__ckFixturePeers = fixture.peers;"
+    fixture_start = """
+globalThis.__ckProbeReadDiagnostics = true;
+globalThis.__ckFixtureInputMarks = [];
+const info = console.info.bind(console);
+console.info = (message, ...args) => {
+  const prefix = 'Agent probe read: ';
+  if (typeof message === 'string' && message.startsWith(prefix)) {
+    const row = JSON.parse(message.slice(prefix.length));
+    if (row.event === 'input_mark_ack') {
+      globalThis.__ckFixtureInputMarks.push([row.elapsedMicros, row.acknowledged, row.frameAgeMs ?? null, row.backdateMs ?? null]);
+    }
+  }
+  return info(message, ...args);
+};
+const fixture = start(globalThis.chrome);
+globalThis.__ckFixturePeers = fixture.peers;
+"""
     if WINDOWS:
         # The wire reply hides unexpected Chrome errors. Keep the first one in
         # the disposable worker and stderr so CI can show it without changing replies.
@@ -1027,6 +1091,46 @@ def relay_windows_debugger_pipe(args):
                 pass
 
 
+def input_origin_session(browser, root, clock_step=False):
+    from input_origin_probe import os_input_control, run
+    import clock_step_probe
+
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LD_")}
+    for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("LOCALAPPDATA", "appdata")):
+        path = root / name
+        path.mkdir(mode=0o700)
+        env[key] = str(path)
+    env["CHROME_CONFIG_HOME"] = env["XDG_CONFIG_HOME"]
+    if WINDOWS:
+        with browser.open("rb") as image:
+            image.seek(0x3c)
+            pe = int.from_bytes(image.read(4), "little")
+            image.seek(pe)
+            assert image.read(4) == b"PE\0\0", "Chrome fixture is not a PE image"
+            machine = int.from_bytes(image.read(2), "little")
+        print(f"Input origin browser architecture: PE machine {machine:#06x} (x64=0x8664, Arm64=0xaa64)", flush=True)
+
+    args = [str(browser), f"--user-data-dir={root / 'chrome-profile'}", "--no-first-run",
+            "--no-default-browser-check", "--disable-background-networking", "--remote-debugging-pipe",
+            *(clock_step_probe.CHROME_ARGS if clock_step else []), "about:blank"]
+    with contextlib.ExitStack() as stack:
+        command_read, command_write = os.pipe()
+        response_read, response_write = os.pipe()
+        child_in = stack.enter_context(os.fdopen(command_read, "rb"))
+        child_out = stack.enter_context(os.fdopen(response_write, "wb"))
+        command = stack.enter_context(os.fdopen(command_write, "wb"))
+        response = stack.enter_context(os.fdopen(response_read, "rb"))
+        stderr = stack.enter_context((root / "browser.stderr").open("wb"))
+        launch = windows_browser if WINDOWS else posix_browser
+        pid, exited = stack.enter_context(launch(args, env, stderr, [child_in.fileno(), child_out.fileno()]))
+        child_in.close()
+        child_out.close()
+        if clock_step:
+            clock_step_probe.run(cdp_pipe(command, response), exited, wait_for)
+        else:
+            run(cdp_pipe(command, response), exited, wait_for, lambda: os_input_control(pid, env))
+
+
 def main(args):
     if len(args) == 2 and args[0] == "--scan-release":
         scan_release(Path(args[1]))
@@ -1035,6 +1139,19 @@ def main(args):
         raise RuntimeError("run this fixture only on a disposable GitHub-hosted runner")
     if WINDOWS and args and args[0] == "--relay-debugger-pipe":
         relay_windows_debugger_pipe(args[1:])
+        return
+    if len(args) == 2 and args[0] in ("--input-origin-probe", "--clock-step-probe"):
+        if not WINDOWS:
+            assert os.geteuid() != 0 and os.environ.get("DISPLAY"), "use an unprivileged user under Xvfb"
+        base = os.environ["RUNNER_TEMP"] if WINDOWS else "/tmp"
+        root = Path(tempfile.mkdtemp(prefix="ck-input-origin-", dir=base))
+        try:
+            input_origin_session(Path(args[1]), root, clock_step=args[0] == "--clock-step-probe")
+        except Exception:
+            print_evidence(root)
+            raise
+        finally:
+            remove_scratch(root)
         return
     method, *paths = args
     browser, signer, host, listener, extension = map(Path, paths)

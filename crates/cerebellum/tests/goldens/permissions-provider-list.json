@@ -32,7 +32,7 @@
       "id": "grt_03",
       "module": "cerebellum",
       "scope": "site",
-      "scope_label": "the site github.com in the agent browser",
+      "scope_label": "the site github.com in the Fonso browser",
       "subject_label": "github.com: read, click, type and make reversible changes"
     },
     {
@@ -45,7 +45,7 @@
       "id": "grt_04",
       "module": "cerebellum",
       "scope": "all_sites",
-      "scope_label": "every site in the agent browser",
+      "scope_label": "every site in the Fonso browser",
       "subject_label": "All sites: read, click, type and make reversible changes"
     },
     {

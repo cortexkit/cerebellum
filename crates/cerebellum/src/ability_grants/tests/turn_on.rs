@@ -81,6 +81,7 @@ fn cingulate() -> Arc<ScriptedCingulate> {
         card_picks: true,
         card_presence: true,
         no_expiry: true,
+        answer_uptime: false,
         option_group: true,
         single_use: false,
         secret_use_approval: false,

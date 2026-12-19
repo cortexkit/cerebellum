@@ -674,7 +674,7 @@ async fn stale_ack_rereads_and_acks_the_new_generation_on_the_same_trigger() {
         });
 
         rig.consumer
-            .reconcile_installations(Some("marker"), Instant::now() + WAIT)
+            .reconcile_installations(Some("marker"), untimed_deadline())
             .await
             .unwrap_or_else(|error| panic!("{code} did not trigger a retry: {error:?}"));
 

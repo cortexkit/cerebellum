@@ -285,6 +285,19 @@ pub(super) async fn handle_control_request(
             } else {
                 false
             };
+            if surface == RouteSurface::Tools
+                && scope
+                    .as_ref()
+                    .is_some_and(cerebellum_core::identity::flow_parent_not_admitted)
+            {
+                return send_principal_denied(
+                    writer,
+                    frame.header.ver,
+                    frame.header.corr,
+                    &principal,
+                )
+                .await;
+            }
             // Basal needs verified flow delegation or a resolved codemode head.
             // Cingulate may bind only to
             // this module's management surface, where its calls are limited to
@@ -649,6 +662,8 @@ async fn send_principal_denied(
 /// The bus connection tracker can degrade health. When the agent-cursor helper
 /// has a PID, health checks its OS process-start time without querying the helper.
 pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleControlResponse {
+    let (grant_store_health, grant_store_detail) =
+        computer_grants::durable_grant_store_health_report();
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(serde_json::Value::Object(metrics)),
         ..
@@ -779,7 +794,7 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         );
         metrics.insert(
             "computerGrantStore".to_string(),
-            serde_json::Value::from(computer_grants::durable_grant_store_health()),
+            serde_json::Value::from(grant_store_health),
         );
         metrics.insert(
             "openAppLaunchHistory".to_string(),
@@ -858,6 +873,9 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             "frontingRestoreExpiredAtWriteInternal".to_string(),
             json!(crate::terminal_arbiter::restore_preparation::expired_internal()),
         );
+    }
+    if let Some(detail) = grant_store_detail {
+        degrade_health(&mut report, detail);
     }
     event_publish::gauges().annotate_health(&mut report);
     report

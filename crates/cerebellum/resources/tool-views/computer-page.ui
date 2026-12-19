@@ -25,5 +25,5 @@ export const refusalTitle = screenLocked ? "Refused: the screen is locked" : rea
 <Fact label="Ended" value={ended} detail={outcome == "held" ? null : reason} />
 <Fact label="Waited" value={waited} />
 </Facts> : null}
-{recorded ? <Hint text="Cerebellum keeps what was done and how it ended, never what was on the screen. What the Alfonso got back is under Raw." /> : null}
+{recorded ? <Hint text="Cerebellum keeps what was done and how it ended, never what was on the screen. Open Raw to see what the Fonso received." /> : null}
 {!recorded && view.output != null ? <ToolText text={view.output ?? ""} /> : null}

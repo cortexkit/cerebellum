@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { diagnosticReason, probeReadDiagnostic } from "../read-diagnostics.mjs";
+import { OBSERVED_INPUT_EVENTS } from "../epochs.mjs";
 import { setup } from "./harness.mjs";
 
 const prefix = "Agent probe read: ";
@@ -86,4 +87,15 @@ test("probe observer-install diagnostics redact Chrome exception text and preser
   assert.equal(f.epochs.record(2).continuity, previous + 1);
   assert.ok(rows().some(row => row.event === "observer_install_failed" && row.tabId === 2 && row.reason === "access_denied"));
   assert.ok(lines.every(line => !line.includes("SECRET") && !line.includes("private.invalid")));
+});
+
+test("unattributed-input diagnostics allow every observed kind and only closed miss codes", t => {
+  const { rows } = capture(t, true);
+  for (const kind of [...OBSERVED_INPUT_EVENTS, "focus"]) {
+    probeReadDiagnostic("input_unattributed", { tabId: 2, kind, miss: "stamp", offsetTenthsMs: 30, agentTagged: false });
+  }
+  probeReadDiagnostic("input_unattributed", { tabId: 2, kind: "keyup", miss: "SECRET", offsetTenthsMs: 1.5 });
+  assert.deepEqual(rows().map(row => row.kind), [...OBSERVED_INPUT_EVENTS, undefined, "keyup"]);
+  assert.deepEqual(rows().at(-2), { event: "input_unattributed", at: rows().at(-2).at, tabId: 2, miss: "stamp", offsetTenthsMs: 30, agentTagged: false });
+  assert.deepEqual(rows().at(-1), { event: "input_unattributed", at: rows().at(-1).at, tabId: 2, kind: "keyup" });
 });

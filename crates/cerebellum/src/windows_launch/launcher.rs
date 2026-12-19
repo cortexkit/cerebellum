@@ -243,7 +243,16 @@ impl PreparedWindowsLaunch {
         let verified = policy.check().and_then(|()| {
             barred
                 .executable
-                .compare_spawn_image(barred.process.process().as_handle())
+                .compare_spawn_image(
+                    barred.process.process().as_handle(),
+                    #[cfg(test)]
+                    |observed| {
+                        attempt
+                            .hooks
+                            .and_then(|hooks| hooks.map_final_image_id.as_deref())
+                            .map_or(observed, |map| map(&barred.process, observed))
+                    },
+                )
                 .map_err(|_| Refusal::LateMismatch)?;
             policy.check()
         });
@@ -439,7 +448,11 @@ impl WindowsLauncher {
             }
         };
         let image = executable
-            .compare_spawn_image(process.process().as_handle())
+            .compare_spawn_image(
+                process.process().as_handle(),
+                #[cfg(test)]
+                std::convert::identity,
+            )
             .map_err(|_| drain_failure(&process, PlatformLaunchError::WindowsImageMismatch))?;
         if let Some((automatic, refusal)) = automatic {
             if let Err(reason) = automatic.policy.check() {

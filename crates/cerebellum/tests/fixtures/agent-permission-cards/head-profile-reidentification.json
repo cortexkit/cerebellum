@@ -12,7 +12,7 @@
     },
     {
       "label": "Limit",
-      "value": "Only the agent's own browser profiles are affected."
+      "value": "Only Fonso browser profiles are affected."
     }
   ],
   "kind": "consent",
@@ -31,7 +31,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Let the agent use its browser profiles at their new location?",
+  "prompt": "Use the Fonso browser profiles at their new location?",
   "requester_ref": "pf:card-golden",
   "scope": {
     "generation": 7,
@@ -49,7 +49,7 @@
   },
   "target": {
     "kind": "machine",
-    "label": "the agent's browser profiles"
+    "label": "the Fonso browser profiles"
   },
   "title": "Browser profiles moved",
   "urgency": "normal"

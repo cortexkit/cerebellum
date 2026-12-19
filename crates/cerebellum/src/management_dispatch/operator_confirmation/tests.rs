@@ -3,7 +3,7 @@ use crate::{call_context::CALL_DEADLINE, run_arbitrated_route, HealthState};
 use std::time::Duration;
 use subc_protocol::{BindIdentity, FrameType, RouteTarget};
 
-const SUMMARY: &str = "Turn on Calendar for this Alfonso";
+const SUMMARY: &str = "Turn on Calendar for this Fonso";
 
 struct Fixture {
     planes: Planes,
