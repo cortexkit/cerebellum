@@ -35,6 +35,12 @@ const _: () = assert!(
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) use crate::windows_launch::discovery::CHROME_PUBLISHER;
 
+/// "Close an unused browser after", in whole minutes: 10 by default, at most
+/// a day.
+pub(crate) const DEFAULT_IDLE_TIMEOUT_MINUTES: u64 = 10;
+pub(crate) const MAX_IDLE_TIMEOUT_MINUTES: u64 = 24 * 60;
+const MS_PER_MINUTE: u64 = 60_000;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BrowserMode {
     #[default]
@@ -183,13 +189,15 @@ fn parse_browser(value: &Value) -> Result<ParsedBrowserConfig, BrowserConfigErro
         reason: BrowserConfigReason::NotObject,
     })?;
     // The four time limits are former settings: still accepted so existing
-    // files load, but ignored in favour of the fixed limits.
+    // files load, but ignored in favour of the fixed limits. The idle timeout
+    // in milliseconds is the former form of the minutes setting.
     const ACCEPTED: &[&str] = &[
         "mode",
         "executable_path",
         "expected_identity",
         "launch_handshake_deadline_ms",
         "termination_grace_period_ms",
+        "browser_idle_timeout_minutes",
         "browser_idle_timeout_ms",
         "browser_exit_observation_deadline_ms",
         "navigation_settle_deadline_ms",
@@ -250,7 +258,7 @@ fn parse_browser(value: &Value) -> Result<ParsedBrowserConfig, BrowserConfigErro
         expected_identity,
         launch_handshake_deadline_ms: LAUNCH_HANDSHAKE_DEADLINE_MS,
         termination_grace_period_ms: TERMINATION_GRACE_PERIOD_MS,
-        browser_idle_timeout_ms: required_positive_ms(object, "browser_idle_timeout_ms")?,
+        browser_idle_timeout_ms: idle_timeout_ms(object)?,
         browser_exit_observation_deadline_ms: BROWSER_EXIT_OBSERVATION_DEADLINE_MS,
         navigation_settle_deadline_ms: NAVIGATION_SETTLE_DEADLINE_MS,
     };
@@ -303,10 +311,32 @@ pub(crate) fn parse_expected_identity(
     Ok(Some(CHROME_PUBLISHER.into()))
 }
 
-fn required_positive_ms(
-    object: &Map<String, Value>,
-    member: &str,
-) -> Result<u64, BrowserConfigError> {
+/// The idle timeout in milliseconds, from `browser_idle_timeout_minutes`, or
+/// from the older `browser_idle_timeout_ms` when the minutes are not set. The
+/// older value is rounded up to whole minutes, so a browser never closes
+/// sooner than that file asked. Both members are checked when present; the
+/// minutes win.
+fn idle_timeout_ms(object: &Map<String, Value>) -> Result<u64, BrowserConfigError> {
+    let legacy = object
+        .contains_key("browser_idle_timeout_ms")
+        .then(|| required_positive(object, "browser_idle_timeout_ms"))
+        .transpose()?;
+    let (member, minutes) = match (object.contains_key("browser_idle_timeout_minutes"), legacy) {
+        (true, _) | (false, None) => (
+            "browser_idle_timeout_minutes",
+            required_positive(object, "browser_idle_timeout_minutes")?,
+        ),
+        (false, Some(ms)) => ("browser_idle_timeout_ms", ms.div_ceil(MS_PER_MINUTE)),
+    };
+    minutes
+        .checked_mul(MS_PER_MINUTE)
+        .ok_or_else(|| BrowserConfigError {
+            field: format!("browser.{member}"),
+            reason: BrowserConfigReason::OutOfRange,
+        })
+}
+
+fn required_positive(object: &Map<String, Value>, member: &str) -> Result<u64, BrowserConfigError> {
     let field = format!("browser.{member}");
     let value = object.get(member).ok_or_else(|| BrowserConfigError {
         field: field.clone(),
@@ -354,7 +384,7 @@ mod tests {
     fn configured() -> String {
         r#"{
             "browser": {
-                "browser_idle_timeout_ms": 3000
+                "browser_idle_timeout_minutes": 3
             }
         }"#
         .to_string()
@@ -392,7 +422,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{value}: {error}"))
                 .unwrap();
             fixed(&config);
-            assert_eq!(config.browser_idle_timeout_ms, 3000);
+            assert_eq!(config.browser_idle_timeout_ms, 180_000);
         }
     }
 
@@ -405,7 +435,7 @@ mod tests {
     #[test]
     fn a_present_browser_member_is_complete_and_closed() {
         let parsed = parse_browser_config(&configured()).unwrap().unwrap();
-        assert_eq!(parsed.browser_idle_timeout_ms, 3000);
+        assert_eq!(parsed.browser_idle_timeout_ms, 180_000);
 
         let mut value: Value = serde_json::from_str(&configured()).unwrap();
         value["browser"]["unknown"] = Value::Bool(true);
@@ -419,30 +449,68 @@ mod tests {
 
     #[test]
     fn the_idle_timeout_is_required_and_positive() {
-        let member = "browser_idle_timeout_ms";
         let mut missing: Value = serde_json::from_str(&configured()).unwrap();
-        missing["browser"].as_object_mut().unwrap().remove(member);
-        assert_eq!(
-            parse_browser_config(&missing.to_string())
-                .unwrap_err()
-                .reason,
-            BrowserConfigReason::MissingMember
-        );
-        for (value, reason) in [
-            (serde_json::json!(0), BrowserConfigReason::NotPositive),
-            (serde_json::json!(-1), BrowserConfigReason::NotPositive),
-            (serde_json::json!(1.5), BrowserConfigReason::NotInteger),
-            (serde_json::json!("1"), BrowserConfigReason::NotInteger),
+        missing["browser"]
+            .as_object_mut()
+            .unwrap()
+            .remove("browser_idle_timeout_minutes");
+        let error = parse_browser_config(&missing.to_string()).unwrap_err();
+        assert_eq!(error.field, "browser.browser_idle_timeout_minutes");
+        assert_eq!(error.reason, BrowserConfigReason::MissingMember);
+        for member in ["browser_idle_timeout_minutes", "browser_idle_timeout_ms"] {
+            for (value, reason) in [
+                (serde_json::json!(0), BrowserConfigReason::NotPositive),
+                (serde_json::json!(-1), BrowserConfigReason::NotPositive),
+                (serde_json::json!(1.5), BrowserConfigReason::NotInteger),
+                (serde_json::json!("1"), BrowserConfigReason::NotInteger),
+            ] {
+                let mut invalid: Value = serde_json::from_str(&configured()).unwrap();
+                invalid["browser"][member] = value;
+                let error = parse_browser_config(&invalid.to_string()).unwrap_err();
+                assert_eq!(error.field, format!("browser.{member}"));
+                assert_eq!(error.reason, reason);
+            }
+        }
+    }
+
+    /// The idle timeout used to be set in milliseconds. A file with only that
+    /// member keeps working, rounded up to whole minutes; when a file has both,
+    /// the minutes win.
+    #[test]
+    fn a_legacy_idle_timeout_in_milliseconds_rounds_up_to_whole_minutes() {
+        let idle = |browser: Value| {
+            parse_browser_config(&serde_json::json!({ "browser": browser }).to_string())
+                .unwrap()
+                .unwrap()
+                .browser_idle_timeout_ms
+        };
+        for (ms, expected_minutes) in [
+            (1, 1),
+            (59_999, 1),
+            (60_000, 1),
+            (60_001, 2),
+            (600_000, 10),
+            (86_400_000, 1_440),
         ] {
-            let mut invalid: Value = serde_json::from_str(&configured()).unwrap();
-            invalid["browser"][member] = value;
             assert_eq!(
-                parse_browser_config(&invalid.to_string())
-                    .unwrap_err()
-                    .reason,
-                reason
+                idle(serde_json::json!({"browser_idle_timeout_ms": ms})),
+                expected_minutes * 60_000,
+                "{ms}ms"
             );
         }
+        assert_eq!(
+            idle(serde_json::json!({
+                "browser_idle_timeout_minutes": 7,
+                "browser_idle_timeout_ms": 600_000
+            })),
+            420_000
+        );
+        let overflow = parse_browser_config(
+            &serde_json::json!({"browser": {"browser_idle_timeout_ms": u64::MAX}}).to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(overflow.field, "browser.browser_idle_timeout_ms");
+        assert_eq!(overflow.reason, BrowserConfigReason::OutOfRange);
     }
 
     #[test]

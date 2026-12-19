@@ -237,7 +237,7 @@ fn existing_macos_jsonc_reviews_without_conversion() {
     assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
     assert_eq!(
         reply.fields.len(),
-        16 + usize::from(cfg!(takeover_timed_approval_reviewed))
+        17 + usize::from(cfg!(takeover_timed_approval_reviewed))
     );
     let expected = browser_config::parse_browser_config(legacy)
         .unwrap()
@@ -528,7 +528,7 @@ fn review_reports_every_changed_field_and_source() {
     let new_install = review_text("{}", None);
     assert_eq!(
         new_install.fields.len(),
-        16 + usize::from(cfg!(takeover_timed_approval_reviewed))
+        17 + usize::from(cfg!(takeover_timed_approval_reviewed))
     );
     assert!(new_install
         .fields
@@ -806,6 +806,7 @@ fn every_leaf_setting_resolves_to_its_intended_level() {
             "/browser/browser_idle_timeout_ms".to_owned(),
             "advanced".to_owned(),
         ),
+        (IDLE_MINUTES.to_owned(), "advanced".to_owned()),
         (
             "/browser/browser_exit_observation_deadline_ms".to_owned(),
             "expert".to_owned(),
@@ -871,6 +872,7 @@ fn agent_cursor_is_macos_only() {
                     | "/browser/termination_grace_period_ms"
                     | "/browser/browser_exit_observation_deadline_ms"
                     | "/browser/navigation_settle_deadline_ms"
+                    | IDLE_MS
             );
             assert_eq!(
                 object.get("x-ck-hidden"),
@@ -935,4 +937,45 @@ fn every_declared_setting_has_a_heading_in_the_module_page() {
         unknown.is_empty(),
         "docs/module/cerebellum.md has a `### `<key>`` heading for no setting: {unknown:?}"
     );
+}
+
+/// "Close an unused browser after" is set in minutes. A settings file that
+/// sets only the older milliseconds member keeps working, rounded up to whole
+/// minutes; when both are set, the minutes win; with neither, it is 10 minutes.
+#[test]
+fn idle_timeout_is_in_minutes_and_reads_a_legacy_millisecond_value() {
+    let leaf = &SCHEMA.1.normalized()["properties"]["browser"]["properties"];
+    assert_eq!(leaf["browser_idle_timeout_minutes"]["default"], 10);
+    assert_eq!(leaf["browser_idle_timeout_minutes"]["minimum"], 1);
+    assert_eq!(leaf["browser_idle_timeout_minutes"]["maximum"], 1_440);
+    assert_eq!(leaf["browser_idle_timeout_ms"]["x-ck-hidden"], true);
+    for (browser, expected_ms) in [
+        (json!({}), 600_000),
+        (json!({"browser_idle_timeout_minutes": 3}), 180_000),
+        (json!({"browser_idle_timeout_ms": 90_001}), 120_000),
+        (json!({"browser_idle_timeout_ms": 600_000}), 600_000),
+        (json!({"browser_idle_timeout_ms": 1}), 60_000),
+        (
+            json!({"browser_idle_timeout_minutes": 3, "browser_idle_timeout_ms": 90_001}),
+            180_000,
+        ),
+    ] {
+        let value = json!({ "browser": browser });
+        let reply = review_text(&value.to_string(), None);
+        assert!(reply.refusals.is_empty(), "{value}: {:?}", reply.refusals);
+        for status in STARTUP_STATUSES {
+            let view = user_browser_view(value.clone(), status);
+            let config = StartupSettings::from_view(&view)
+                .unwrap()
+                .browser
+                .timing
+                .into_pathless_config();
+            assert_eq!(config.browser_idle_timeout_ms, expected_ms, "{value}");
+        }
+    }
+    for invalid in [json!(0), json!(1_441), json!(1.5)] {
+        let value = json!({"browser": {"browser_idle_timeout_minutes": invalid}});
+        let reply = review_text(&value.to_string(), None);
+        assert_eq!(reply.refusals[0].paths, [IDLE_MINUTES], "{value}");
+    }
 }

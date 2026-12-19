@@ -275,9 +275,13 @@ Hidden former setting. The browser may take 20 seconds to start, including the s
 
 Hidden former setting. The browser gets 5 seconds to close by itself before it is stopped; this is no longer adjustable. Existing settings files that still set this key load without an error, and its value is ignored, but it must stay a whole number from 1 to 5,000.
 
+### `/browser/browser_idle_timeout_minutes`
+
+**Close an unused browser after.** How many minutes the Fonso's own browser may go unused before it closes. Default `10`; from 1 to 1,440 (one day). Applies after a module restart. A longer time keeps the browser and its sessions open longer, but it doesn't let Fonsos do anything new.
+
 ### `/browser/browser_idle_timeout_ms`
 
-**Close an unused browser after.** How many milliseconds the Fonso's own browser may go unused before it closes. Default `600000` (10 minutes); from 1 to 86,400,000. Applies after a module restart. A longer time keeps the browser and its sessions open longer, but it doesn't let Fonsos do anything new.
+Hidden former form of `/browser/browser_idle_timeout_minutes`, in milliseconds. A settings file that sets only this key keeps working: the value is rounded up to whole minutes. When both keys are set, the minutes win. It must stay a whole number from 1 to 86,400,000.
 
 ### `/browser/browser_exit_observation_deadline_ms`
 

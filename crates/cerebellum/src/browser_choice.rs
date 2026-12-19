@@ -125,7 +125,7 @@ impl Default for BrowserTiming {
         Self {
             launch_handshake_deadline_ms: crate::browser_config::LAUNCH_HANDSHAKE_DEADLINE_MS,
             termination_grace_period_ms: crate::browser_config::TERMINATION_GRACE_PERIOD_MS,
-            browser_idle_timeout_ms: 600_000,
+            browser_idle_timeout_ms: crate::browser_config::DEFAULT_IDLE_TIMEOUT_MINUTES * 60_000,
             browser_exit_observation_deadline_ms:
                 crate::browser_config::BROWSER_EXIT_OBSERVATION_DEADLINE_MS,
             navigation_settle_deadline_ms: crate::browser_config::NAVIGATION_SETTLE_DEADLINE_MS,
@@ -699,7 +699,10 @@ mod tests {
             fixed.navigation_settle_deadline_ms
         );
         assert_eq!(
-            view.effective["browser"]["browser_idle_timeout_ms"],
+            view.effective["browser"]["browser_idle_timeout_minutes"]
+                .as_u64()
+                .unwrap()
+                * 60_000,
             config.browser_idle_timeout_ms
         );
         let automatic_hello = hello(&automatic, BrowserSurface::NotConfigured).await;

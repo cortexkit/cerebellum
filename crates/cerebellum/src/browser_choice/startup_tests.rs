@@ -5,14 +5,15 @@ use subc_client_rs::config::{ConfigStatus, ConfigView, Layer};
 
 const PROJECT: &str = "startup-test-project";
 
-/// Startup settings delivered with `mode` and an idle timeout. The idle
-/// timeout is the delivered value the engine must see; the former time-limit
-/// settings are delivered too and must not reach it.
-pub(crate) fn startup(mode: Option<&str>, idle_timeout: u64) -> BrowserSettings {
+/// Startup settings delivered with `mode` and an idle timeout in minutes. The
+/// idle timeout is the delivered value the engine must see; the former
+/// time-limit settings are delivered too and must not reach it.
+pub(crate) fn startup(mode: Option<&str>, idle_minutes: u64) -> BrowserSettings {
     let mut effective = json!({"browser": {
         "launch_handshake_deadline_ms": 700,
         "termination_grace_period_ms": 1_234,
-        "browser_idle_timeout_ms": idle_timeout,
+        "browser_idle_timeout_minutes": idle_minutes,
+        "browser_idle_timeout_ms": 4_567,
         "browser_exit_observation_deadline_ms": 2_345,
         "navigation_settle_deadline_ms": 3_456,
     }});
@@ -42,13 +43,13 @@ pub(crate) fn startup_planes(settings: BrowserSettings, real_module: bool) -> Pl
     )
 }
 
-fn assert_pathless_at_engine(config: &BrowserConfig, idle_timeout: u64) {
+fn assert_pathless_at_engine(config: &BrowserConfig, idle_minutes: u64) {
     assert_eq!(
         config,
         &BrowserConfig {
             executable_path: None,
             expected_identity: None,
-            browser_idle_timeout_ms: idle_timeout,
+            browser_idle_timeout_ms: idle_minutes * 60_000,
             ..BrowserTiming::default().into_pathless_config()
         }
     );

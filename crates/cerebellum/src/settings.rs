@@ -30,6 +30,8 @@ const USER_BROWSER_WEBSITE_APPROVAL: &str = "/user_browser/website_approval";
 const APP_APPROVAL: &str = "/computer_use/app_approval";
 const TAKEOVER_APPROVAL: &str = "/computer_use/takeover_approval";
 const DEVICE_CHECK: &str = "/approvals/device_check";
+const IDLE_MINUTES: &str = "/browser/browser_idle_timeout_minutes";
+const IDLE_MS: &str = "/browser/browser_idle_timeout_ms";
 // After a day, a stale queue or idle browser should already have expired.
 const MAX_STALE_OR_IDLE_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -244,7 +246,10 @@ fn schema_declaration() -> Value {
                 "expected_identity": hidden(level(expected_identity, "advanced")),
                 "launch_handshake_deadline_ms": level(retired("Browser start time limit", browser_config::LAUNCH_HANDSHAKE_DEADLINE_MS, 1, MAX_LAUNCH_DEADLINE_MS), "expert"),
                 "termination_grace_period_ms": level(retired("Browser close time limit", browser_config::TERMINATION_GRACE_PERIOD_MS, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
-                "browser_idle_timeout_ms": level(integer("Close an unused browser after", "Milliseconds without browser actions before the Fonso browser closes.", 600_000, 1, MAX_STALE_OR_IDLE_MS), "advanced"),
+                "browser_idle_timeout_minutes": level(integer("Close an unused browser after", "Minutes without browser actions before the Fonso browser closes.", browser_config::DEFAULT_IDLE_TIMEOUT_MINUTES, 1, browser_config::MAX_IDLE_TIMEOUT_MINUTES), "advanced"),
+                // The former form of the setting above, still read from files
+                // that set it without the minutes.
+                "browser_idle_timeout_ms": hidden(level(integer("Close an unused browser after (milliseconds)", "Former setting, replaced by the minutes setting. Used, rounded up to whole minutes, only when the minutes setting is not set.", 600_000, 1, MAX_STALE_OR_IDLE_MS), "advanced")),
                 "browser_exit_observation_deadline_ms": level(retired("Browser exit check time limit", browser_config::BROWSER_EXIT_OBSERVATION_DEADLINE_MS, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
                 "navigation_settle_deadline_ms": level(retired("Page load time limit", browser_config::NAVIGATION_SETTLE_DEADLINE_MS, crate::browser::QUIET_MS + 1, MAX_ACTION_DEADLINE_MS), "expert")
             })), "simple"),
@@ -545,6 +550,15 @@ impl StartupSettings {
                 {
                     browser.remove(key);
                 }
+            }
+            // The daemon fills both idle-timeout members with their defaults.
+            // The older milliseconds member counts only when the user set it
+            // and not the minutes; otherwise the minutes decide.
+            let user = |path| view.sources.get(path) == Some(&Layer::User);
+            if user(IDLE_MS) && !user(IDLE_MINUTES) {
+                browser.remove("browser_idle_timeout_minutes");
+            } else if browser.contains_key("browser_idle_timeout_minutes") {
+                browser.remove("browser_idle_timeout_ms");
             }
         }
         let parsed = browser_config::parse_browser_config_value(&value)
