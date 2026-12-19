@@ -8,6 +8,7 @@ use std::time::Duration;
 use subc_protocol::{FrameType, Principal, RouteTarget};
 
 mod archive;
+mod archive_recorder;
 mod carried_streams;
 mod fixture_replay;
 mod floor;

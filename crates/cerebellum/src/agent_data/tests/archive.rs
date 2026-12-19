@@ -7,21 +7,21 @@
 
 use super::*;
 
-const ARCHIVE_CUT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const RESTORE_CUT: &str = "cccccccccccccccccccccccccccccccc";
+pub(super) const ARCHIVE_CUT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub(super) const RESTORE_CUT: &str = "cccccccccccccccccccccccccccccccc";
 const ARCHIVE_ID: &str = "0123456789abcdef0123456789abcdef";
 
-fn cut(id: &str) -> Value {
+pub(super) fn cut(id: &str) -> Value {
     json!({"refs":[{"ref_kind":"agent","ref":AGENT}],"cutId":id})
 }
 
-fn archive_release() -> Value {
+pub(super) fn archive_release() -> Value {
     let mut release = cut(ARCHIVE_CUT);
     release["archive"] = json!(ARCHIVE_ID);
     release
 }
 
-fn restore_step() -> Value {
+pub(super) fn restore_step() -> Value {
     let mut step = cut(RESTORE_CUT);
     step["sourceCutId"] = json!(ARCHIVE_CUT);
     step
