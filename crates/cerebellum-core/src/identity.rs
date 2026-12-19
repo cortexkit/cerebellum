@@ -2139,7 +2139,10 @@ mod tests {
         };
         let key = |agent, delegates| flow_conversation_key(&stamp(agent, delegates)).unwrap();
         let acting_for_a = key(Some("agent-a"), true);
-        assert_eq!(acting_for_a, "flow:1:5:basal:10:flow-scope:6:flow-x:agent:7:agent-a");
+        assert_eq!(
+            acting_for_a,
+            "flow:1:5:basal:10:flow-scope:6:flow-x:agent:7:agent-a"
+        );
         for (agent, delegates) in [
             (Some("agent-b"), true),
             (Some("agent-a"), false),

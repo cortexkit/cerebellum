@@ -798,7 +798,12 @@ fn unavailable_parent_links() -> Vec<(Option<ScopeParent>, Option<ParentState>)>
 /// The bind is refused with the same reason a call on such a route gets at
 /// dispatch, and nothing is bound.
 fn assert_parent_not_linked_bind(planes: &Planes, bind: &Frame, state: Option<ParentState>) {
-    assert_eq!(bind.header.ty, FrameType::Error, "{state:?}: {}", body(bind));
+    assert_eq!(
+        bind.header.ty,
+        FrameType::Error,
+        "{state:?}: {}",
+        body(bind)
+    );
     assert_eq!(body(bind)["code"], "run_parent_not_linked", "{state:?}");
     assert_eq!(
         body(bind)["message"],
@@ -868,7 +873,10 @@ async fn flow_parent_admission_binds_management_without_or_with_a_linked_parent(
         }
         bind_flow_wire_target(&planes, Some(stamp), reserved("basal"), management()).await;
         let query = flow_permission_query(&planes, 2, flow_would_ask_params()).await;
-        assert_eq!(query["items"][0]["verdict"], "yes", "{parent_owner:?}: {query}");
+        assert_eq!(
+            query["items"][0]["verdict"], "yes",
+            "{parent_owner:?}: {query}"
+        );
     }
 }
 
@@ -1014,7 +1022,11 @@ async fn flow_agent_change_in_one_epoch_never_reaches_the_previous_agents_browse
     let mut undelegated = first.clone();
     undelegated.attributes.delegates = false;
     let mut keys = Vec::new();
-    for (channel, stamp) in [(FLOW, first), (FLOW + 1, other_agent), (FLOW + 2, undelegated)] {
+    for (channel, stamp) in [
+        (FLOW, first),
+        (FLOW + 1, other_agent),
+        (FLOW + 2, undelegated),
+    ] {
         bind(
             &planes,
             channel,
