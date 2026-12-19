@@ -777,15 +777,40 @@ async fn admitted_flow_label_cannot_purge_a_runner_chats_handles() {
     assert_ne!(flow.identity.conversation_key, CHAT);
 }
 
-#[tokio::test]
-async fn flow_parent_admission_refuses_bind_before_execution() {
+fn management() -> RouteTarget {
+    RouteTarget::ManagementSurface {
+        module_id: "cerebellum".into(),
+    }
+}
+
+/// Parent links a flow may not bind under: unverified, ended, or a state and a
+/// parent that do not agree.
+fn unavailable_parent_links() -> Vec<(Option<ScopeParent>, Option<ParentState>)> {
     let parent = ScopeParent::new(reserved("prefrontal"), "parent-chat", 4);
-    for (link, state) in [
+    vec![
         (Some(parent.clone()), Some(ParentState::Ended)),
         (Some(parent.clone()), Some(ParentState::Pending)),
         (Some(parent), None),
         (None, Some(ParentState::Linked)),
-    ] {
+    ]
+}
+
+/// The bind is refused with the same reason a call on such a route gets at
+/// dispatch, and nothing is bound.
+fn assert_parent_not_linked_bind(planes: &Planes, bind: &Frame, state: Option<ParentState>) {
+    assert_eq!(bind.header.ty, FrameType::Error, "{state:?}: {}", body(bind));
+    assert_eq!(body(bind)["code"], "run_parent_not_linked", "{state:?}");
+    assert_eq!(
+        body(bind)["message"],
+        "the run requires a linked parent head scope",
+        "{state:?}"
+    );
+    assert!(planes.routes.accepted_bind_for_test(9, 3).is_none());
+}
+
+#[tokio::test]
+async fn flow_parent_admission_refuses_bind_before_execution() {
+    for (link, state) in unavailable_parent_links() {
         let (planes, launcher) = flow_planes();
         seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
         let stamp = installed_flow_stamp("basal", false)
@@ -800,12 +825,50 @@ async fn flow_parent_admission_refuses_bind_before_execution() {
             body(&bind),
             body(&launch),
         );
-        assert_eq!(bind.header.ty, FrameType::Error, "{}", body(&bind));
-        assert_eq!(body(&bind)["code"], "principal_denied");
-        assert!(planes.routes.accepted_bind_for_test(9, 3).is_none());
+        assert_parent_not_linked_bind(&planes, &bind, state);
         assert_eq!(launch.header.ty, FrameType::Error, "{}", body(&launch));
         assert_eq!(body(&launch)["code"], "route_not_bound");
         assert!(launcher.effects.lock().unwrap().is_empty());
+    }
+}
+
+/// A standing-grant question the agent's grant answers `yes`, so a served
+/// query is told apart from a refused one by its verdict.
+fn flow_would_ask_params() -> Value {
+    json!({"agent_id":basal_flow_scope::AGENT,"flow_id":basal_flow_scope::FLOW_ID,
+        "items":[{"tool":"browser_use","target":"https://page.example:8443","level":2}]})
+}
+
+#[tokio::test]
+async fn flow_parent_admission_refuses_management_bind_before_any_read() {
+    for (link, state) in unavailable_parent_links() {
+        let (planes, _) = flow_planes();
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        let stamp = installed_flow_stamp("basal", false)
+            .with_parent(link)
+            .with_parent_state(state);
+        let bind =
+            bind_flow_wire_reply(&planes, Some(stamp), reserved("basal"), management()).await;
+        assert_parent_not_linked_bind(&planes, &bind, state);
+        let query = flow_permission_query(&planes, 2, flow_would_ask_params()).await;
+        assert_eq!(query["code"], "route_not_bound", "{state:?}: {query}");
+    }
+}
+
+#[tokio::test]
+async fn flow_parent_admission_binds_management_without_or_with_a_linked_parent() {
+    for parent_owner in [None, Some("basal"), Some("prefrontal")] {
+        let (planes, _) = flow_planes();
+        seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+        let mut stamp = installed_flow_stamp("basal", false);
+        if let Some(owner) = parent_owner {
+            stamp = stamp
+                .with_parent(Some(ScopeParent::new(reserved(owner), "parent-chat", 4)))
+                .with_parent_state(Some(ParentState::Linked));
+        }
+        bind_flow_wire_target(&planes, Some(stamp), reserved("basal"), management()).await;
+        let query = flow_permission_query(&planes, 2, flow_would_ask_params()).await;
+        assert_eq!(query["items"][0]["verdict"], "yes", "{parent_owner:?}: {query}");
     }
 }
 

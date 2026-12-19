@@ -2605,8 +2605,9 @@ pub(super) fn agent_run_consent_refusal() -> Value {
 }
 
 /// A scope stamp carrying `flow_id` marks a flow (see `AcceptedBindFacts::flow_id`).
-/// The carrier must have been admitted at bind, and a tool call may not start
-/// on a stamp with a pending, ended or inconsistent parent link.
+/// The carrier must have been admitted at bind, and no call, tool or
+/// management, may start on a stamp with a pending, ended or inconsistent
+/// parent link.
 pub(super) fn session_flow_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
     let stamp = facts.scope.as_ref()?;
     let (reason, remedy) = if stamp.attributes.flow_id.is_some() && facts.flow_id.is_none() {
@@ -2614,9 +2615,7 @@ pub(super) fn session_flow_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
             "flow_carrier_not_admitted",
             "open the flow route through authorized reserved:basal",
         )
-    } else if facts.surface == RouteSurface::Tools
-        && cerebellum_core::identity::flow_parent_not_admitted(stamp)
-    {
+    } else if cerebellum_core::identity::flow_parent_not_admitted(stamp) {
         let refusal = crate::codemode::ParentRefusal::NotLinked;
         (refusal.code(), refusal.message())
     } else {
