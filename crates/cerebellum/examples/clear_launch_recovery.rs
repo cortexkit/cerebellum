@@ -290,7 +290,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn recovery_uses_only_the_supplied_browser_timings() {
+    fn recovery_uses_the_startup_timings_and_drops_the_selected_executable() {
         let mut browser = serde_json::json!({
             "launch_handshake_deadline_ms": 4310,
             "termination_grace_period_ms": 900,
@@ -304,11 +304,13 @@ mod tests {
                 .unwrap()
         };
         let pathless = parse(&browser);
-        assert_eq!(pathless.launch_handshake_deadline_ms, 4310);
-        assert_eq!(pathless.termination_grace_period_ms, 900);
-        assert_eq!(pathless.browser_idle_timeout_ms, 12000);
-        assert_eq!(pathless.browser_exit_observation_deadline_ms, 2040);
-        assert_eq!(pathless.navigation_settle_deadline_ms, 2100);
+        // The retired timing settings still load but change nothing, so recovery
+        // runs with the same fixed limits as startup. The old 12 s idle timeout
+        // rounds up to one minute.
+        assert_eq!(
+            pathless,
+            parse(&serde_json::json!({"browser_idle_timeout_minutes": 1}))
+        );
         let path = std::env::temp_dir().join("unused-browser");
         browser["executable_path"] = serde_json::json!(path);
         #[cfg(all(windows, windows_agent_browser_reviewed))]
