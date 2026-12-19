@@ -1,5 +1,5 @@
-//! The package check's step trace, printed when a native packaged-app check
-//! fails, so a hosted run names the step that failed and its error code.
+//! The package check's step trace, printed by the native packaged-app check
+//! so a hosted run names the step that refused and its error code.
 //!
 //! The steps come from the `desk_step!` and `desk_note!` records in the
 //! Windows identity readers, which are compiled only with the `desk-probe`
@@ -29,14 +29,6 @@ impl StepTrace {
 
     pub(super) fn observe<T>(&self, label: &'static str, work: impl FnOnce() -> T) -> T {
         self.0.observe(label, work)
-    }
-
-    pub(super) async fn scope<T>(
-        &self,
-        label: &'static str,
-        work: impl std::future::Future<Output = T>,
-    ) -> T {
-        self.0.scope(label, work).await
     }
 
     /// Print the steps recorded since the last print, each distinct step and
@@ -82,14 +74,6 @@ impl StepTrace {
 
     pub(super) fn observe<T>(&self, _label: &'static str, work: impl FnOnce() -> T) -> T {
         work()
-    }
-
-    pub(super) async fn scope<T>(
-        &self,
-        _label: &'static str,
-        work: impl std::future::Future<Output = T>,
-    ) -> T {
-        work.await
     }
 
     pub(super) fn print(&self, heading: &str) {

@@ -42,7 +42,7 @@ pub(super) async fn check(run: &mut Run) -> Result<()> {
     explorer_shell_refusal(run)?;
     for row in ["A", "S"] {
         run.line(format_args!(
-            "{row} SKIP commit={COMMIT} app=Settings (UWP) spawned launcher hands off and exits; L.e is the package-open check and currently verifies refusal, not positive UWP activation"
+            "{row} SKIP commit={COMMIT} app=Settings (UWP) spawned launcher hands off and exits; the --packaged-apps phase opens, verifies, reads and presses Settings and Calculator"
         ))?;
     }
     edge(run, &probe).await?;
