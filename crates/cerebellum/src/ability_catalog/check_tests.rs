@@ -61,6 +61,15 @@ impl Fixture {
         }
     }
 
+    pub(super) fn set_guide(&mut self, guide: &[u8]) {
+        let member = self
+            .extra
+            .iter_mut()
+            .find(|(path, _)| path == "GUIDE.md")
+            .expect("fixture guide member");
+        member.1 = guide.to_vec();
+    }
+
     /// A guide that passes the staging check for the fixture as edited: it
     /// names the catalog namespace, if any, and every declared operation.
     fn passing_guide(&self) -> Vec<u8> {
@@ -639,7 +648,9 @@ async fn check_reads_only_pinned_blobs_for_its_review() {
         *reply,
         json!({"ok": true, "card_section": section, "card_facts": {
             "abilities": 1, "digest": digest,
-        }})
+        }, "package_asks": [{
+            "package": "@acme/ability-sample", "version": "1.0.0", "asks": true,
+        }]})
     );
     assert_eq!(
         *check.catalog.requests.lock().unwrap(),

@@ -11,6 +11,7 @@ mod packed_install;
 mod pin_status;
 mod records;
 mod removal_consumers;
+mod replaces;
 mod stop_use;
 mod use_reports;
 mod watch_triggers;
