@@ -1033,6 +1033,7 @@ async fn helper_choices_repage_with_accounts_and_fail_closed_on_invalid_pages() 
             label: "Work".into(),
             kind: None,
             account: None,
+            detail: None,
         }),
     )
     .unwrap()
@@ -1134,6 +1135,7 @@ async fn helper_choices_cap_each_account_and_the_bytes_one_enumeration_holds() {
             label: "Work".into(),
             kind: None,
             account: None,
+            detail: None,
         })
         .collect();
     let mut cursor: Option<String> = None;
@@ -1204,6 +1206,7 @@ async fn helper_delayed_choice_pages_share_one_source_budget() {
         label: id.into(),
         kind: Some(cerebellum_ability::items::GroupKind::Group),
         account: None,
+        detail: None,
     });
     let first = build_choices_page(token, "group", Some(1), None, choices.clone()).unwrap();
     let cursor = first.next_cursor.clone().unwrap();

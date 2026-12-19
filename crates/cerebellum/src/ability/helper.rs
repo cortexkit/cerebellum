@@ -532,7 +532,7 @@ fn validate_choices(
             let choice = choice.as_object().ok_or(Refusal::SourceFailed)?;
             if choice
                 .keys()
-                .any(|key| !matches!(key.as_str(), "id" | "label" | "kind" | "account"))
+                .any(|key| !matches!(key.as_str(), "id" | "label" | "kind" | "account" | "detail"))
             {
                 return Err(Refusal::SourceFailed);
             }
@@ -554,21 +554,24 @@ fn validate_choices(
             if (token == Token::Contacts) != kind.is_some() {
                 return Err(Refusal::SourceFailed);
             }
-            let account = choice
-                .get("account")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .filter(|account| account.len() <= CHOICE_LABEL_BYTES)
-                        .map(str::to_owned)
-                        .ok_or(Refusal::SourceFailed)
-                })
-                .transpose()?;
+            let [account, detail] = ["account", "detail"].map(|member| {
+                choice
+                    .get(member)
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .filter(|text| text.len() <= CHOICE_LABEL_BYTES)
+                            .map(str::to_owned)
+                            .ok_or(Refusal::SourceFailed)
+                    })
+                    .transpose()
+            });
             Ok(ScopeChoice {
                 id: id.into(),
                 label: label.into(),
                 kind,
-                account,
+                account: account?,
+                detail: detail?,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;

@@ -6,6 +6,7 @@ fn choice(id: &str, label: &str, account: Option<&str>) -> ScopeChoice {
         label: label.into(),
         account: account.map(str::to_owned),
         kind: None,
+        detail: None,
     }
 }
 

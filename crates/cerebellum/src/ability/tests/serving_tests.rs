@@ -279,6 +279,7 @@ async fn choices_are_sorted_paged_capped_and_only_groups_have_kind() {
                 label: "é".repeat(600),
                 account: None,
                 kind,
+                detail: None,
             })
             .into();
         let (planes, _) = setup(

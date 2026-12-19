@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cerebellum_ability::{
     cursor::CursorContext,
-    tokens::{Platform, Token},
+    tokens::{Platform, ScopeCheck, Token},
     validate_args, validate_scope, BoundScope, ValidatedArgs, ValidationError,
 };
 use serde_json::{json, Value};
@@ -468,7 +468,10 @@ fn check_message_scope(
     args: &ValidatedArgs,
     scope: &BoundScope,
 ) -> Result<(), Refusal> {
-    if op == "messages.list" && matches!(token, Token::Messages | Token::Mail) {
+    if op == "messages.list"
+        && matches!(token, Token::Messages | Token::Mail)
+        && token.info().scope_check == ScopeCheck::Containers
+    {
         let id = args.as_json()[token.info().scope_key]
             .as_str()
             .expect("validated message container");

@@ -201,6 +201,7 @@ async fn reads_every_helper_page_and_disambiguates_across_page_boundaries() {
             label: "Work".into(),
             account: None,
             kind: None,
+            detail: None,
         }),
     )
     .unwrap()

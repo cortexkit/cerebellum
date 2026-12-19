@@ -1,0 +1,213 @@
+//! Messages picks for Desktop and the phone, recorded through the real
+//! management handler with synthetic people: a choices reply with a large
+//! searchable section, a grant of "All chats", a grant of three people, and
+//! the `exclusive_conflict` refusal.
+//!
+//! To record, set `CEREBELLUM_RECORD_ABILITY_SAMPLES` to a directory; the test
+//! writes the files there instead of checking them. Copy them into
+//! `tests/vectors/ability-access-v1/management/messages/` and add their lines
+//! to that folder's `SHA256SUMS`.
+
+use super::*;
+use std::path::PathBuf;
+
+const MESSAGES: &str = "@cortexkit/ability-messages";
+const RECORD: &str = "CEREBELLUM_RECORD_ABILITY_SAMPLES";
+
+const GIVEN: [&str; 12] = [
+    "Ada", "Bea", "Cyd", "Dev", "Eli", "Fay", "Gus", "Hal", "Ivy", "Jon", "Kit", "Lou",
+];
+const FAMILY: [&str; 20] = [
+    "Abbott", "Baker", "Carter", "Diaz", "Evans", "Fischer", "Garcia", "Hughes", "Ito", "Jensen",
+    "Kowalski", "Lopez", "Moreau", "Nakamura", "Okafor", "Patel", "Quinn", "Rossi", "Silva",
+    "Tanaka",
+];
+
+/// What the Messages reader lists for a synthetic Mac: "All chats", 240
+/// Contacts people with their participant numbers and addresses, and 60
+/// participants on no card, labelled by number or address.
+fn people() -> Vec<ScopeChoice> {
+    let choice = |id: String, label: String, detail: Option<String>| ScopeChoice {
+        id,
+        label,
+        account: None,
+        kind: None,
+        detail,
+    };
+    let mut choices = vec![choice("all".into(), "All chats".into(), None)];
+    let names = FAMILY
+        .iter()
+        .flat_map(|family| GIVEN.iter().map(move |given| (*given, *family)));
+    for (n, (given, family)) in names.enumerate() {
+        let phone = format!("+1 (555) 010-{n:04}");
+        let detail = if n % 3 == 0 {
+            format!(
+                "{phone}, {}.{}@example.com",
+                given.to_lowercase(),
+                family.to_lowercase()
+            )
+        } else {
+            phone
+        };
+        choices.push(choice(
+            format!("p:{n:08X}-0000-4000-8000-000000000000:ABPerson"),
+            format!("{given} {family}"),
+            Some(detail),
+        ));
+    }
+    for n in 0..40 {
+        let number = format!("+1555010{n:04}");
+        choices.push(choice(format!("h:{number}"), number, None));
+    }
+    for n in 0..20 {
+        let address = format!("friend{n:03}@example.org");
+        choices.push(choice(format!("h:{address}"), address, None));
+    }
+    choices
+}
+
+/// Writes each body to the recording directory, or checks it against the
+/// vector and its checksum.
+struct Recorder(Option<PathBuf>);
+
+impl Recorder {
+    fn file(&self, name: &str, body: &[u8]) {
+        match &self.0 {
+            Some(dir) => {
+                let path = dir.join(format!("{name}.json"));
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, [body, b"\n"].concat()).unwrap();
+            }
+            None => assert_eq!(
+                std::str::from_utf8(&vector(&format!("messages/{name}"))).unwrap(),
+                std::str::from_utf8(body).unwrap(),
+                "{name}"
+            ),
+        }
+    }
+}
+
+fn frame(body: &[u8]) -> Frame {
+    Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        CHANNEL,
+        EPOCH,
+        CORR,
+        body.to_vec(),
+    )
+    .unwrap()
+}
+
+async fn response(outgoing: &mut mpsc::Receiver<Frame>) -> Vec<u8> {
+    let reply = grant::recv(outgoing).await;
+    assert_eq!(
+        (
+            reply.header.ty,
+            reply.header.channel,
+            reply.header.epoch,
+            reply.header.corr
+        ),
+        (FrameType::Response, CHANNEL, EPOCH, CORR),
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    reply.body.to_vec()
+}
+
+fn saved_picks(f: &Fixture) -> Vec<String> {
+    let grant = f.store().snapshot(AGENT, MESSAGES).unwrap();
+    let mut picks = grant.row.unwrap().picks.stores[Token::Messages.as_str()].clone();
+    picks.sort();
+    picks
+}
+
+#[tokio::test]
+async fn messages_people_picks_match_the_recorded_samples() {
+    let record = Recorder(std::env::var_os(RECORD).map(PathBuf::from));
+    let f = Fixture::on(Platform::MacOs, people());
+    let (writer, mut outgoing) = mpsc::channel(8);
+
+    let choices = serde_json::to_vec(
+        &json!({"method": CHOICES, "params": {"agent_id": AGENT, "ability": MESSAGES}}),
+    )
+    .unwrap();
+    record.file("choices.request", &choices);
+    crate::handle_frame(frame(&choices), &writer, &f.planes)
+        .await
+        .unwrap();
+    let body = response(&mut outgoing).await;
+    record.file("choices.reply", &body);
+    let reply: Value = serde_json::from_slice(&body).unwrap();
+    let section = &reply["result"]["sections"][0];
+    let options = section["options"].as_array().unwrap();
+    assert_eq!(options.len(), 301);
+    assert_eq!(options[0]["label"], "All chats");
+    let all = options[0]["id"].clone();
+    assert_eq!(section["default"], json!([all]));
+    assert_eq!(section["exclusive"], json!([all]));
+    assert_eq!(section["searchable"], true);
+    let labels: Vec<_> = options[1..]
+        .iter()
+        .map(|option| option["label"].as_str().unwrap().to_lowercase())
+        .collect();
+    assert!(labels.windows(2).all(|pair| pair[0] <= pair[1]));
+    let id_of = |label: &str| {
+        options
+            .iter()
+            .find(|option| option["label"] == label)
+            .unwrap_or_else(|| panic!("{label} not offered"))["id"]
+            .clone()
+    };
+    let three = [
+        id_of("Ada Abbott"),
+        id_of("+15550100007"),
+        id_of("friend019@example.org"),
+    ];
+    let digest = reply["result"]["reach_digest"].clone();
+    let grant_request = |picks: Value| {
+        serde_json::to_vec(&json!({"method": GRANT, "params": {
+            "agent_id": AGENT, "ability": MESSAGES, "reach_digest": digest,
+            "picks": {"conversation": picks}}}))
+        .unwrap()
+    };
+
+    // "All chats" with anyone else is refused before the operator is asked.
+    let conflict = grant_request(json!([all, three[0]]));
+    record.file("exclusive_conflict.request", &conflict);
+    crate::handle_frame(frame(&conflict), &writer, &f.planes)
+        .await
+        .unwrap();
+    let body = response(&mut outgoing).await;
+    record.file("exclusive_conflict.reply", &body);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        invalid("picks", "exclusive_conflict")
+    );
+    grant::assert_no_effect(&f, MESSAGES);
+
+    for (name, picks, saved) in [
+        ("grant.all", json!([all]), vec!["all"]),
+        (
+            "grant.people",
+            json!(three),
+            vec![
+                "h:+15550100007",
+                "h:friend019@example.org",
+                "p:00000000-0000-4000-8000-000000000000:ABPerson",
+            ],
+        ),
+    ] {
+        let request = grant_request(picks);
+        record.file(&format!("{name}.request"), &request);
+        crate::handle_frame(frame(&request), &writer, &f.planes)
+            .await
+            .unwrap();
+        let corr = grant::confirmation(&mut outgoing, "Turn on Messages for this Fonso").await;
+        grant::allow(&f, corr);
+        let body = response(&mut outgoing).await;
+        record.file(&format!("{name}.reply"), &body);
+        assert_eq!(saved_picks(&f), saved, "{name}");
+    }
+    assert!(outgoing.try_recv().is_err());
+}

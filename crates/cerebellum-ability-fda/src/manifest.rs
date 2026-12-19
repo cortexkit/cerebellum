@@ -56,10 +56,41 @@ pub(crate) fn tables(token: Token) -> Option<&'static [Table]> {
     }
 }
 
+/// Contacts, read only to name the people the person has chats with:
+/// `AddressBook-v22.abcddb`, the Core Data store the Contacts app keeps in
+/// `~/Library/Application Support/AddressBook/` and in each account folder
+/// `Sources/<id>/` below it. A card's id and name parts, and its phone numbers
+/// and email addresses, are the only values read. Phone and email rows point at
+/// their card's `Z_PK` through `ZOWNER`. Source: the schema as read by
+/// github.com/nbramia/LifeOS scripts/apple_data_export.py.
+pub(crate) const CONTACTS: &[Table] = &[
+    table!(ZABCDRECORD: Z_PK, ZUNIQUEID, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION),
+    table!(ZABCDPHONENUMBER: ZOWNER, ZFULLNUMBER),
+    table!(ZABCDEMAILADDRESS: ZOWNER, ZADDRESS),
+];
+
+/// The Contacts store's file name, at the AddressBook root and in each source.
+pub(crate) const CONTACTS_DATABASE: &str = "AddressBook-v22.abcddb";
+
+/// Each phone number and email address with its card. Rows of a card that is
+/// not a person (a group) never own an address, so the join leaves them out.
+/// ?1 is one more than the most rows the reader accepts.
+pub(crate) const CONTACT_ADDRESSES: &str =
+    "SELECT r.ZUNIQUEID, r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, v.address
+    FROM (SELECT ZOWNER AS owner, ZFULLNUMBER AS address FROM main.ZABCDPHONENUMBER
+        UNION ALL SELECT ZOWNER, ZADDRESS FROM main.ZABCDEMAILADDRESS) v
+    JOIN main.ZABCDRECORD r ON r.Z_PK = v.owner
+    WHERE v.address IS NOT NULL AND r.ZUNIQUEID IS NOT NULL
+    LIMIT ?1";
+
 pub(crate) fn recognizes(reader: &SqliteReader, token: Token) -> SqliteResult<bool> {
-    let Some(tables) = tables(token) else {
-        return Ok(false);
-    };
+    match tables(token) {
+        Some(tables) => recognizes_tables(reader, tables),
+        None => Ok(false),
+    }
+}
+
+pub(crate) fn recognizes_tables(reader: &SqliteReader, tables: &[Table]) -> SqliteResult<bool> {
     // SQLite's BINARY collation compares in the database's encoding. Page
     // seek and sort must use the same UTF-8 byte order as the Rust cursor.
     let mut utf8 = false;
@@ -159,31 +190,64 @@ fn has_unique_rowids(reader: &SqliteReader, table: &'static str) -> SqliteResult
 }
 
 macro_rules! chats {
-    ($last_date:literal, $where:literal) => {
+    ($last_date:expr, $join:expr, $where:expr) => {
         concat!(
             "SELECT c.guid, c.display_name, c.chat_identifier, c.service_name, h.id, ",
             $last_date,
             " FROM main.chat c
               LEFT JOIN main.chat_handle_join ch ON ch.chat_id = c.ROWID
               LEFT JOIN main.handle h ON h.ROWID = ch.handle_id ",
+            $join,
             $where,
             " ORDER BY c.ROWID"
         )
     };
 }
 
-pub(crate) const CHAT_CHOICES: &str = chats!("NULL", "");
+/// The latest dated message of every chat, computed once for all chats.
+macro_rules! chat_last_dates {
+    () => {
+        "(SELECT cm.chat_id AS chat_id, max(m.date) AS last FROM main.chat_message_join cm
+            JOIN main.message m ON m.ROWID = cm.message_id
+            WHERE m.date <> 0 GROUP BY cm.chat_id)"
+    };
+}
+
+/// Every chat with its participants, one row per participant. ?1 is one more
+/// than the most rows the reader accepts.
+pub(crate) const CHAT_LIST: &str = concat!(
+    chats!(
+        "d.last",
+        concat!(
+            "LEFT JOIN ",
+            chat_last_dates!(),
+            " d ON d.chat_id = c.ROWID "
+        ),
+        ""
+    ),
+    " LIMIT ?1"
+);
 pub(crate) const CHAT_BY_GUID: &str = chats!(
     "(SELECT max(m.date) FROM main.chat_message_join cm
         JOIN main.message m ON m.ROWID = cm.message_id
         WHERE cm.chat_id = c.ROWID AND m.date <> 0)",
+    "",
     "WHERE c.guid = ?1 COLLATE BINARY"
+);
+/// Each chat participant once, with the latest dated message among the chats
+/// they are in. ?1 is one more than the most rows the reader accepts.
+pub(crate) const CHAT_PARTICIPANTS: &str = concat!(
+    "SELECT h.id, max(d.last) FROM main.chat_handle_join ch
+    JOIN main.handle h ON h.ROWID = ch.handle_id
+    LEFT JOIN ",
+    chat_last_dates!(),
+    " d ON d.chat_id = ch.chat_id
+    WHERE h.id IS NOT NULL AND h.id <> ''
+    GROUP BY h.id COLLATE BINARY LIMIT ?1"
 );
 pub(crate) const MAILBOX_CHOICES: &str = "SELECT url FROM main.mailboxes";
 pub(crate) const MAILBOX_BY_URL: &str =
     "SELECT url FROM main.mailboxes WHERE url = ?1 COLLATE BINARY";
-pub(crate) const CHAT_GUID_EXISTS: &str =
-    "SELECT guid FROM main.chat WHERE guid = ?1 COLLATE BINARY LIMIT 2";
 
 /// One page of a chat's messages, ordered and cut in SQL so a long chat is
 /// never loaded whole. Every expression mirrors `build_page`, which still runs
