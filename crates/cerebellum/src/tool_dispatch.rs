@@ -2610,20 +2610,28 @@ pub(super) fn agent_run_consent_refusal() -> Value {
 /// parent link.
 pub(super) fn session_flow_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
     let stamp = facts.scope.as_ref()?;
-    let (reason, remedy) = if stamp.attributes.flow_id.is_some() && facts.flow_id.is_none() {
-        (
-            "flow_carrier_not_admitted",
-            "open the flow route through authorized reserved:basal",
-        )
-    } else if cerebellum_core::identity::flow_parent_not_admitted(stamp) {
-        let refusal = crate::codemode::ParentRefusal::NotLinked;
-        (refusal.code(), refusal.message())
-    } else {
+    if stamp.attributes.flow_id.is_some() && facts.flow_id.is_none() {
+        return Some(json!({
+            "outcome": "consent_unavailable",
+            "detail": {"reason": "flow_carrier_not_admitted"},
+            "remedy": "open the flow route through authorized reserved:basal",
+        }));
+    }
+    flow_parent_refusal(facts)
+}
+
+/// The refusal for a route whose flow stamp has a pending, ended or
+/// inconsistent parent link, whoever holds the route. Bind refuses such a
+/// stamp on every surface; this is the same check again at dispatch.
+pub(super) fn flow_parent_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
+    let stamp = facts.scope.as_ref()?;
+    if !cerebellum_core::identity::flow_parent_not_admitted(stamp) {
         return None;
-    };
+    }
+    let refusal = crate::codemode::ParentRefusal::NotLinked;
     Some(json!({
         "outcome": "consent_unavailable",
-        "detail": {"reason": reason},
-        "remedy": remedy,
+        "detail": {"reason": refusal.code()},
+        "remedy": refusal.message(),
     }))
 }
