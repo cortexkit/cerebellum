@@ -2699,15 +2699,7 @@ async fn a_clean_shutdown_removes_the_marker_and_answers_normally() {
             json!({"state_text":"private page"}),
         )
         .await;
-        let teardown = ShutdownTeardown::new(
-            planes.sessions.clone(),
-            None,
-            None,
-            None,
-            planes.user_browser.clone(),
-            Arc::clone(&planes.private_content),
-            Arc::clone(&planes.browser_resumes),
-        );
+        let teardown = ShutdownTeardown::new(&planes, None, None, None);
         teardown.run_or_join().await;
         assert!(!marker(&scratch).exists());
         planes.private_content = Arc::new(durable_store(scratch.path()));

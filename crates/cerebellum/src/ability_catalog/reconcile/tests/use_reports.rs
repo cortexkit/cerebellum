@@ -5,9 +5,10 @@ use std::{
 
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
-use super::{grant_effects::seed, *};
+use super::{fixture_io::catalog_io, grant_effects::seed, *};
 use crate::ability_catalog::{
     marker_watch::test_bus::{Driver, FakeBus},
+    module_load::TEST_COMPILE_SLOT,
     Consumer,
 };
 
@@ -228,6 +229,19 @@ impl Rig {
         (tokio::spawn(watch), driver)
     }
 
+    async fn start_isolated_watch(&self, phase: &str) -> (JoinHandle<()>, Driver) {
+        let (watch, mut bus) = self.watching();
+        // Spawned tasks do not inherit the fixture's task-local compile slot.
+        let slot = TEST_COMPILE_SLOT.with(|slot| *slot);
+        let task = tokio::spawn(TEST_COMPILE_SLOT.scope(slot, watch));
+        wait_for_watch_attempt(&mut bus, phase).await;
+        assert!(
+            self.install.installed(ROOT),
+            "{phase}: fixture is not installed"
+        );
+        (task, bus)
+    }
+
     fn watching(&self) -> (impl Future<Output = ()> + Send + 'static, Driver) {
         let (bus, driver) = FakeBus::new(true);
         let consumer = Consumer {
@@ -301,11 +315,12 @@ async fn wait_for_watch_attempt(bus: &mut Driver, phase: &str) {
 
 #[tokio::test]
 async fn last_clear_failure_converges_on_reconnect() {
+    catalog_io!(last_clear_failure_converges()).await;
+}
+
+async fn last_clear_failure_converges() {
     let mut rig = Rig::new(false, true);
-    let (task, mut bus) = rig.watch();
-    // The startup refresh installs the fixture first; give that the hang
-    // guard so the short report wait covers only reporting.
-    wait_for_watch_attempt(&mut bus, "initial connection").await;
+    let (task, mut bus) = rig.start_isolated_watch("initial connection").await;
     rig.report(SYNC).await;
     let agent = user(1);
     rig.on(ROOT, &agent);
@@ -320,6 +335,7 @@ async fn last_clear_failure_converges_on_reconnect() {
     assert_eq!(rig.index().len(), 1);
     rig.no_report().await;
     bus.replacements.send(1).unwrap();
+    wait_for_watch_attempt(&mut bus, "after connection replacement").await;
     let sync = rig.report(SYNC).await;
     assert_eq!(sync["users"], json!([{"kind":"agent","id":agent}]));
     assert_eq!(sync["uses"], json!([]));
@@ -329,11 +345,12 @@ async fn last_clear_failure_converges_on_reconnect() {
 
 #[tokio::test]
 async fn lost_set_reply_then_offline_turn_off_and_restart_clears_index() {
+    catalog_io!(lost_set_reply_and_restart()).await;
+}
+
+async fn lost_set_reply_and_restart() {
     let mut rig = Rig::new(false, true);
-    let (task, mut bus) = rig.watch();
-    // The startup refresh installs the fixture first; give that the hang
-    // guard so the short report wait covers only reporting.
-    wait_for_watch_attempt(&mut bus, "initial connection").await;
+    let (task, _bus) = rig.start_isolated_watch("initial connection").await;
     rig.report(SYNC).await;
     let agent = user(1);
     rig.fault(SET, Fault::LostReply);
@@ -346,8 +363,7 @@ async fn lost_set_reply_then_offline_turn_off_and_restart_clears_index() {
     assert_eq!(rig.index().len(), 1);
     stop(task).await;
     rig.install = rig.home.load();
-    let (task, mut bus) = rig.watch();
-    wait_for_watch_attempt(&mut bus, "after restart").await;
+    let (task, _bus) = rig.start_isolated_watch("after restart").await;
     let sync = rig.report(SYNC).await;
     assert_eq!(sync["users"], json!([{"kind":"agent","id":agent}]));
     assert_eq!(sync["uses"], json!([]));
@@ -357,7 +373,6 @@ async fn lost_set_reply_then_offline_turn_off_and_restart_clears_index() {
 
 #[tokio::test(start_paused = true)]
 async fn saturated_queue_drops_superseded_deltas_on_reconnect() {
-    use crate::ability_catalog::module_load::TEST_COMPILE_SLOT;
     static COMPILE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
     let mut rig = Rig::new(false, false);
@@ -473,7 +488,6 @@ async fn missing_user_is_dropped_and_live_users_converge_without_reconnect() {
 
 #[tokio::test(start_paused = true)]
 async fn stale_clear_does_not_report_blocked_ready_reinstall() {
-    use crate::ability_catalog::module_load::TEST_COMPILE_SLOT;
     static BUSY_COMPILE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
     let mut rig = Rig::new(false, true);

@@ -106,30 +106,11 @@ run_mac_part() {
 }
 
 run_mac_remote_part() {
-  # Opt-in remote Mac half: the heavy work runs on MOTOR's macOS VM and this
-  # host only streams its log. Exit 200 means MOTOR refused the job before
-  # starting it (for example the runner was unreachable or busy): nothing ran,
-  # so asking again is safe. Any other exit, including ck's own codes for a
-  # lost or timed-out job, is the verdict. The VM is a fixed-size offline
-  # macOS worker, so neither --vcpus nor --net is passed.
-  #
-  # Measured 2026-10-27 on a branch of this gate: a scripts-only diff passed
-  # the remote half in 48 s end to end (job 01a17e6a), while a Rust diff hit
-  # the 30 min job timeout with the lib tests still running (job 01a17e6b;
-  # clippy alone took 83 s where the local Mac half takes about 200 s for a
-  # similar diff). A cold 4-vCPU VM builds roughly ten times slower, so the
-  # combined gate keeps the local Mac half by default and this stays opt-in
-  # until the VM builds warm. The 60 min timeout fits a cold full-half run.
-  local attempt status
-  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    ck motor run --platform macos --timeout 3600 --cwd "$repo_root" -- \
-      ./scripts/fast-gate.sh --part mac --vm --base "$base"
-    status=$?
-    [ "$status" -eq 200 ] || return "$status"
-    echo "==> macOS VM half refused before it started (attempt $attempt of 12); asking again in 15 s"
-    sleep 15
-  done
-  return 200
+  # A single cold Mac build can outlast the default half-hour queue wait.
+  # Keep one place in the queue rather than resubmitting at the back. The
+  # hour for the actual gate starts only after the offline VM is available.
+  ck motor run --platform macos --queue-wait 10800 --timeout 3600 --cwd "$repo_root" -- \
+    ./scripts/fast-gate.sh --part mac --vm --base "$base"
 }
 
 # Every phase of --part mac, and where the macOS-VM form (--vm) runs it. The

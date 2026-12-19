@@ -69,7 +69,7 @@ pub fn write_catalog(module_directory: &Path) -> io::Result<CatalogWrite> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    crate::private_fs::create_dir_all(module_directory)?;
+    crate::private_fs::create_dir_all_durable(module_directory)?;
     let temporary = module_directory.join(format!(
         ".{CATALOG_FILE}.{}.{}.tmp",
         std::process::id(),
@@ -343,6 +343,25 @@ mod tests {
             .modified()
             .unwrap();
         assert_eq!(modified, pinned);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_module_parent_sync_prevents_catalog_creation() {
+        use crate::private_fs::{create_dir_all, durable_directory_test::with_failed_sync};
+
+        let scratch = Scratch::new("parent-sync");
+        let module = scratch.module();
+        let parent = module.parent().unwrap();
+        create_dir_all(parent).unwrap();
+        assert!(!module.exists());
+
+        let result = with_failed_sync(parent, || write_catalog(&module));
+        let error = result.expect_err("catalog creation must fail when cortexkit cannot sync");
+        assert_eq!(error.to_string(), "injected directory sync failure");
+        assert!(!module.exists(), "a retry must not reuse the unsynced root");
+
+        assert_eq!(write_catalog(&module).unwrap(), CatalogWrite::Written);
     }
 
     /// A stale or hand-edited catalog is replaced whole, owner-only, and no

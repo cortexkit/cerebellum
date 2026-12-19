@@ -350,8 +350,7 @@ impl Fixture {
                 .unwrap();
         }
         let mut planes =
-            crate::isolated_test_planes(&Arc::new(cerebellum_core::health::HealthState::new()))
-                .with_cingulate(opener, registry_store);
+            crate::isolated_test_planes(&Arc::new(cerebellum_core::health::HealthState::new()));
         if recordable_user_store {
             let grants = Arc::new(StandingBrowserGrants::open(
                 Arc::new(crate::browser_standing_grants::InMemoryStandingGrantStorage::new()),
@@ -367,7 +366,13 @@ impl Fixture {
                 .with_agent_grants(grants),
             );
         }
-        register(&planes);
+        // The desk takes its clock from planes.management when it registers the bridge.
+        let planes = planes.with_cingulate(opener, registry_store);
+        // The site double accepts answers on this computer, so it reports the
+        // suspend-inclusive clock of the grant store that will apply them.
+        let uptime = planes.management.unified_agent_grants().cloned();
+        site.features.lock().unwrap().answer_uptime = uptime.is_some();
+        *site.uptime.lock().unwrap() = uptime;
         let planes = Arc::new(planes);
         for channel in [1, 2] {
             let frame = tool_frame(channel, 1, json!({"action":"status"}));

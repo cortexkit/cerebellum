@@ -1161,13 +1161,9 @@ mod tests {
         }
 
         async fn wait_entries(&self, count: usize) {
-            tokio::time::timeout(HANG_GUARD, async {
-                while self.entries().len() < count {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("ready calls enter without paying another message's gap");
+            while self.entries().len() < count {
+                tokio::task::yield_now().await;
+            }
         }
 
         async fn responses(&mut self, count: usize) -> Vec<u64> {
@@ -1539,18 +1535,38 @@ mod tests {
         rig.finish().await;
     }
 
+    async fn with_gap_clock_held(steps: impl Future<Output = ()>) {
+        tokio::time::pause();
+        let started = std::time::Instant::now();
+        tokio::select! {
+            () = steps => {}
+            () = async {
+                // Keep the runtime runnable so Tokio cannot auto-advance the
+                // gap clock. Bound the wait with a clock that still moves.
+                while started.elapsed() < HANG_GUARD {
+                    tokio::task::yield_now().await;
+                }
+            } => panic!("interleaved calls did not enter while the gap clock was held"),
+        }
+        tokio::time::resume();
+    }
+
     #[tokio::test]
     async fn unpositioned_calls_interleave_in_arrival_order() {
         let mut rig = rig(false, None);
         rig.ordering_ready().await;
-        rig.send(positioned(1, "a", serde_json::json!(2))).await;
-        rig.send(request(7, 2, APP)).await;
-        rig.wait_entries(1).await;
-        rig.send(request(7, 3, APP)).await;
-        rig.wait_entries(2).await;
-        rig.send(positioned(4, "a", serde_json::json!(0))).await;
-        rig.wait_entries(3).await;
-        rig.send(positioned(5, "a", serde_json::json!(1))).await;
+        with_gap_clock_held(async {
+            rig.send(positioned(1, "a", serde_json::json!(2))).await;
+            rig.send(request(7, 2, APP)).await;
+            rig.wait_entries(1).await;
+            rig.send(request(7, 3, APP)).await;
+            rig.wait_entries(2).await;
+            rig.send(positioned(4, "a", serde_json::json!(0))).await;
+            rig.wait_entries(3).await;
+            rig.send(positioned(5, "a", serde_json::json!(1))).await;
+            rig.wait_entries(5).await;
+        })
+        .await;
         rig.responses(5).await;
         assert_eq!(
             rig.entries()
@@ -1569,22 +1585,26 @@ mod tests {
     async fn two_messages_bypass_each_others_gap_waiters() {
         let mut rig = rig(false, None);
         rig.ordering_ready().await;
-        // A:2, U, A:0, B:0, A:1: only A's own indices wait for A.
-        rig.send(positioned(1, "a", serde_json::json!(2))).await;
-        rig.send(request(7, 2, APP)).await;
-        rig.wait_entries(1).await;
-        rig.send(positioned(3, "a", serde_json::json!(0))).await;
-        rig.wait_entries(2).await;
-        rig.send(positioned(4, "b", serde_json::json!(0))).await;
-        rig.wait_entries(3).await;
-        assert_eq!(
-            rig.entries()
-                .iter()
-                .map(|entry| entry.message_index)
-                .collect::<Vec<_>>(),
-            [None, Some(0), Some(0)]
-        );
-        rig.send(positioned(5, "a", serde_json::json!(1))).await;
+        with_gap_clock_held(async {
+            // Neither the unpositioned call nor B's first call waits for A's missing index 1.
+            rig.send(positioned(1, "a", serde_json::json!(2))).await;
+            rig.send(request(7, 2, APP)).await;
+            rig.wait_entries(1).await;
+            rig.send(positioned(3, "a", serde_json::json!(0))).await;
+            rig.wait_entries(2).await;
+            rig.send(positioned(4, "b", serde_json::json!(0))).await;
+            rig.wait_entries(3).await;
+            assert_eq!(
+                rig.entries()
+                    .iter()
+                    .map(|entry| entry.message_index)
+                    .collect::<Vec<_>>(),
+                [None, Some(0), Some(0)]
+            );
+            rig.send(positioned(5, "a", serde_json::json!(1))).await;
+            rig.wait_entries(5).await;
+        })
+        .await;
         rig.responses(5).await;
         assert_eq!(
             rig.entries()

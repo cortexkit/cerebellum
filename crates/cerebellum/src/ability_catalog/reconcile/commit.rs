@@ -13,6 +13,11 @@ use super::{
     Failure, Reconciler, DEADLINE, UNAVAILABLE,
 };
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static APPLIED_WRITE_FAILURE: Option<tokio::sync::mpsc::UnboundedSender<Failure>>;
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct CommitEffects {
     id: String,
@@ -54,10 +59,19 @@ impl Reconciler {
         startup: bool,
     ) -> JoinHandle<Arc<AppliedSnapshot>> {
         let this = Arc::clone(self);
+        // The detached task and its blocking workers do not inherit task locals.
+        #[cfg(test)]
+        let observer = APPLIED_WRITE_FAILURE.try_with(Clone::clone).ok().flatten();
         tokio::spawn(async move {
             loop {
                 let worker = Arc::clone(&this);
+                #[cfg(test)]
+                let observer = observer.clone();
                 let (next, result) = tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    let result = APPLIED_WRITE_FAILURE
+                        .sync_scope(observer, || worker.commit_attempt(&mut pending, startup));
+                    #[cfg(not(test))]
                     let result = worker.commit_attempt(&mut pending, startup);
                     (pending, result)
                 })
@@ -187,7 +201,16 @@ impl Reconciler {
         #[cfg(test)]
         self.stop_replay_at(ReplayStop::Rows)?;
         self.commit_markers(effects)?;
-        let applied = self.publish_locked(pending.target.clone()).map_err(|_| {
+        let applied = self.publish_locked(pending.target.clone());
+        #[cfg(test)]
+        let applied = applied.inspect_err(|error| {
+            let _ = APPLIED_WRITE_FAILURE.try_with(|observer| {
+                if let Some(observer) = observer {
+                    let _ = observer.send(error.clone());
+                }
+            });
+        });
+        let applied = applied.map_err(|_| {
             StoreError::Write(std::io::Error::other(
                 "could not publish ability installation",
             ))

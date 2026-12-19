@@ -29,17 +29,17 @@ pub(crate) enum BrowserAnswerWrite {
     /// The batch is already stored. Does not confer authority to use it:
     /// call sites must still revalidate against live permission before dispatch.
     AlreadyApplied,
-    /// The batch was durably written and published, replacing whatever it
-    /// replaced, but its timed deadline passed by either clock while the
-    /// write was in progress. Its rows can never authorize anything, so no
-    /// caller may report them as a live permission. Order later answers
-    /// against it exactly as against `Applied`: the write did happen.
+    /// The store saved the durable projection and published the batch, but the
+    /// timed deadline passed on the elapsed clock during the save. The batch
+    /// grants nothing, but still counts when checking whether a pending
+    /// request's observation changed.
     ExpiredDuringSave,
     NotApplied,
 }
 
 impl AgentGrants {
-    /// Ordering needs the stored grant row, even if it has expired.
+    /// Keep the exact stored row for replacement and replay checks, even when
+    /// its lease no longer supplies ordering evidence.
     pub(crate) fn browser_answer_row(
         &self,
         holder: &GrantHolder,
@@ -62,7 +62,26 @@ impl AgentGrants {
             .cloned())
     }
 
-    /// Write every row in an answer or write none. Each row's terms (including
+    /// A live timed answer retains its original wall stamp separately from its
+    /// settlement label. Once its issuance ends, neither stamp orders a new
+    /// request, though the row still occupies its stored identity.
+    pub(crate) fn browser_answer_order_stamp(&self, row: &AgentGrant) -> Option<u64> {
+        if !self.temporary_here(row) {
+            return Some(row.granted_at_ms);
+        }
+        let mut state = lock(&self.state);
+        if state.stored.is_err() {
+            return None;
+        }
+        state.websites.refresh(self);
+        state
+            .websites
+            .issuance(row)
+            .map(|lease| lease.answer_stamp_ms)
+    }
+
+    /// Publish all new authority in an answer together. Withdrawals can stand
+    /// even if the answer cannot add authority. Each row's terms (including
     /// its expiry, if any) must come from the frozen choice and answer time.
     /// Pass `None` when the service did not supply an actual answer time, not
     /// the delivery time or a lower bound such as the card's raise time.
@@ -123,7 +142,8 @@ impl AgentGrants {
         now_ms: u64,
         deadline: Option<&WebsiteDeadline>,
     ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
-        if rows.iter().any(|row| row.granted_at_ms != raised_at_ms) {
+        let start = deadline.map_or(raised_at_ms, |deadline| deadline.granted_at_ms);
+        if rows.iter().any(|row| row.granted_at_ms != start) {
             return Ok(BrowserAnswerWrite::NotApplied);
         }
         self.publish_browser_answer(
@@ -145,9 +165,14 @@ impl AgentGrants {
         deadline: Option<&WebsiteDeadline>,
         waiting: &[Weak<ClassificationUpgrade>],
     ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
-        if answered_at_ms > now_ms {
+        // A temporary grant's lease comes only from a verified elapsed
+        // acceptance reading, so a wall stamp later than this computer's wall
+        // clock (one set back since) does not refuse it. Every other answer
+        // still needs a stamp no later than now.
+        if deadline.is_none() && answered_at_ms > now_ms {
             return Ok(BrowserAnswerWrite::NotApplied);
         }
+        let granted_at_ms = deadline.map_or(answered_at_ms, |deadline| deadline.granted_at_ms);
         let Some((first, _)) = candidates.first() else {
             return Ok(BrowserAnswerWrite::NotApplied);
         };
@@ -159,11 +184,13 @@ impl AgentGrants {
                     || row.card_ref != first.card_ref
                     || row.machine_uuid != first.machine_uuid
                     || row.expires_at_ms != deadline.map(|deadline| deadline.wall_ms)
+                    // The wall expiry only labels the row: the lease's elapsed
+                    // deadline is checked below, before and after the save.
                     || row.expires_at_ms.is_some_and(|expires| {
-                        expires <= now_ms
-                            || answered_at_ms
-                                .checked_add(THIRTY_MINUTES_MS)
-                                .is_none_or(|max| expires > max)
+                        answered_at_ms.checked_add(THIRTY_MINUTES_MS).is_none()
+                            || !expires.checked_sub(granted_at_ms).is_some_and(|duration| {
+                                (1..=THIRTY_MINUTES_MS).contains(&duration)
+                            })
                     })
                     || candidates[..index]
                         .iter()
@@ -177,6 +204,7 @@ impl AgentGrants {
         }
 
         let mut state = lock(&self.state);
+        self.recover_for_write(&mut state)?;
         let current = state.stored.as_ref().map_err(Clone::clone)?;
         let mut already_applied = 0;
         for (row, admission) in &candidates {
@@ -211,7 +239,7 @@ impl AgentGrants {
         let ids: Vec<_> = candidates
             .into_iter()
             .map(|(mut row, _)| {
-                row.granted_at_ms = answered_at_ms;
+                row.granted_at_ms = granted_at_ms;
                 upsert_row(&mut next, row)
             })
             .collect::<Result<_, _>>()?;
@@ -220,7 +248,7 @@ impl AgentGrants {
         }
         self.publish_with_classification(&mut state, next, now_ms, &ids, deadline, waiting)?;
         // The deadline was checked before the durable write, which can take
-        // long enough for it to pass. Sample both clocks again before any
+        // long enough for it to pass. Sample the elapsed clock again before any
         // other caller can take the state lock and see these rows. The sample
         // also drops their now-dead leases, so they never authorize anything.
         if deadline.is_some_and(|deadline| !state.websites.permits_write(self, deadline)) {

@@ -566,6 +566,7 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
             card_picks: true,
             card_presence: true,
             no_expiry: true,
+            answer_uptime: false,
             option_group: true,
             single_use: false,
             secret_use_approval: false,
