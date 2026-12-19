@@ -11,6 +11,8 @@ use crate::cingulate_client::desk::{
 };
 use crate::website_access::WebsiteAccessOffer::{self, Browse, Edit, Full};
 
+mod elapsed_only;
+
 const MINUTE: u64 = 60_000;
 pub(super) const T: u64 = 120 * MINUTE;
 const SITE: &str = "allow_30m";
@@ -69,6 +71,20 @@ pub(super) fn answer(id: &str, choice: &str, time: Option<u64>) -> Value {
     if let Some(time) = time {
         record["answered_at_ms"] = json!(time);
     }
+    record
+}
+
+/// [`answer`] as accepted on this computer now: the record also reports the
+/// suspend-inclusive clock that `store` reads, as the computer that raised the
+/// card stamps it when the person's answer arrives.
+pub(super) fn answer_accepted(
+    store: &AgentGrants,
+    id: &str,
+    choice: &str,
+    time: Option<u64>,
+) -> Value {
+    let mut record = answer(id, choice, time);
+    record["answered_uptime_ms"] = json!(store.accepted_uptime_ms().unwrap());
     record
 }
 
@@ -140,15 +156,15 @@ pub(super) async fn detach_offers(
                     store,
                 )
                 .unwrap();
-            let request = crate::cingulate_client::card::CardRequest {
-                kind: offered.kind,
-                params: json!({"options": offered.grant_ids.iter()
-                    .map(|id| json!({"id":id})).collect::<Vec<_>>()}),
-                grant_ids: offered.grant_ids.clone(),
-                decline_id: offered.decline_id.clone(),
-                next_steps: offered.next_steps.clone(),
-            };
-            let request_id = session.raise(request, &offered.subject).await.unwrap();
+            let request = crate::cingulate_client::card::fixtures::saved_user_browser_offer(
+                offered.grant_ids.clone(),
+                offered.decline_id.clone(),
+                offered.next_steps.clone(),
+            );
+            let request_id = session
+                .raise_grant(request, &offered.subject, store, false)
+                .await
+                .unwrap();
             assert_eq!(&request_id, id);
             let registered = observation
                 .register(&desk.raised(id).unwrap(), store)
@@ -276,6 +292,25 @@ pub(super) fn store_at(time: u64) -> (Arc<AgentGrants>, Arc<ManualWallClock>) {
     )
 }
 
+/// [`store_at`], also returning the elapsed clock its temporary website
+/// leases run on. Only that clock ends them.
+pub(super) fn timed_store_at(
+    time: u64,
+) -> (
+    Arc<AgentGrants>,
+    Arc<ManualWallClock>,
+    Arc<crate::agent_grants::TestWebsiteClock>,
+) {
+    let clock = Arc::new(ManualWallClock::at(time));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    let store = Arc::new(
+        AgentGrants::in_memory(Some("test-machine".into()))
+            .with_clock(clock.clone())
+            .with_lease_clock(uptime.clone()),
+    );
+    (store, clock, uptime)
+}
+
 fn open_recovery_store(
     storage: &Arc<InMemoryAgentGrantStorage>,
     clock: &Arc<ManualWallClock>,
@@ -359,7 +394,8 @@ async fn an_in_call_decline_records_that_nothing_was_applied() {
 #[tokio::test]
 async fn a_drained_answer_records_its_effect_once_across_replay() {
     const PORT: &str = "https://example.com:8443";
-    let timed = Some(T + 30 * MINUTE);
+    let settled_at = T + 2;
+    let timed = Some(settled_at + 30 * MINUTE);
     let cases = [
         (
             ORIGIN,
@@ -370,7 +406,7 @@ async fn a_drained_answer_records_its_effect_once_across_replay() {
                 WebsiteScope::Origin(ORIGIN.into()),
                 4,
                 &authorization::HazardClass::ALL,
-                T,
+                settled_at,
                 timed,
             ),
         ),
@@ -379,7 +415,7 @@ async fn a_drained_answer_records_its_effect_once_across_replay() {
             Full,
             PUBLIC,
             false,
-            applied(WebsiteScope::AllPublicSites, 3, &[], T, timed),
+            applied(WebsiteScope::AllPublicSites, 3, &[], settled_at, timed),
         ),
         (
             ORIGIN,
@@ -412,7 +448,13 @@ async fn a_drained_answer_records_its_effect_once_across_replay() {
         ),
     ];
     for (origin, offer, choice, late, expected) in cases {
-        let (store, clock) = store_at(T + 2);
+        let clock = Arc::new(ManualWallClock::at(T + 2));
+        let uptime = crate::agent_grants::TestWebsiteClock::new();
+        let store = Arc::new(
+            AgentGrants::in_memory(Some("test-machine".into()))
+                .with_clock(clock.clone())
+                .with_lease_clock(uptime.clone()),
+        );
         let granted = if choice == SITE_DENY { SITE } else { choice };
         let card = saved_card("el_receipt", origin, offer, &[granted]);
         let fixture = detach_offers(&store, &[card], None).await;
@@ -421,11 +463,12 @@ async fn a_drained_answer_records_its_effect_once_across_replay() {
             None,
             "a pending card has no effect"
         );
+        let answer = answer_accepted(&store, "el_receipt", choice, Some(T));
         if late {
-            // Answered in time but read after its 30 minutes ended.
+            // Answered in time but read after its 30 elapsed minutes ended.
             clock.advance_ms(31 * MINUTE);
+            uptime.advance_ms(31 * MINUTE);
         }
-        let answer = answer("el_receipt", choice, Some(T));
         drain(&fixture, vec![answer.clone()]).await;
         let installed = rows(&store);
         if let Some(WebsiteEffect::Applied(want)) = &expected {
@@ -465,7 +508,11 @@ async fn public_browse_and_named_site_edit_remain_independent() {
         &[PUBLIC],
     );
     let fixture = detach_offers(&store, &[offer], None).await;
-    drain(&fixture, vec![answer("el_public_browse", PUBLIC, Some(T))]).await;
+    drain(
+        &fixture,
+        vec![answer_accepted(&store, "el_public_browse", PUBLIC, Some(T))],
+    )
+    .await;
     let [browse] = rows(&store).try_into().unwrap();
     assert_eq!(browse.max_level, authorization::COMPOSE);
     assert_eq!(browse.subject, GrantSubject::AllSites);
@@ -499,9 +546,9 @@ async fn public_browse_and_named_site_edit_remain_independent() {
     assert_eq!(cards[0]["facts"][1], json!({"label":"Site","value":ORIGIN}));
     {
         let mut state = fixture.state.lock().unwrap();
-        assert_eq!(state.inputs, ["DOM.focus", "Input.insertText"]);
+        assert_eq!(state.inputs, ["DOM.focus", "Input.dispatchKeyEvent(char)"]);
         assert_eq!(state.typed_value, "sample");
-        let [(plan, step)] = state
+        let chars = state
             .commands
             .iter()
             .flat_map(|plan| {
@@ -511,12 +558,15 @@ async fn public_browse_and_named_site_edit_remain_independent() {
                     .flatten()
                     .map(move |step| (plan, step))
             })
-            .filter(|(_, step)| step["method"] == "Input.insertText")
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
-        assert_eq!(plan["tab"], tab);
-        assert_eq!(step["params"]["text"], "sample");
+            .filter(|(_, step)| type_replacement::is_char(step))
+            .collect::<Vec<_>>();
+        let expected = ["s", "a", "m", "p", "l", "e"];
+        assert_eq!(chars.len(), expected.len());
+        for ((plan, step), text) in chars.iter().zip(expected) {
+            assert!(std::ptr::eq(*plan, chars[0].0));
+            assert_eq!(plan["tab"], tab);
+            assert_eq!(step["params"]["text"], text);
+        }
         let document = state.tabs.get_mut(&tab).unwrap();
         assert_eq!(document.url, format!("{ORIGIN}/"));
         document.url = format!("{OTHER}/");
@@ -534,7 +584,7 @@ async fn public_browse_and_named_site_edit_remain_independent() {
     assert_eq!(cards.len(), 1, "the other origin needs its own Edit grant");
     assert_eq!(cards[0]["facts"][1], json!({"label":"Site","value":OTHER}));
     let state = fixture.state.lock().unwrap();
-    assert_eq!(state.inputs, ["DOM.focus", "Input.insertText"]);
+    assert_eq!(state.inputs, ["DOM.focus", "Input.dispatchKeyEvent(char)"]);
     assert!(!state.commands[before_denial..]
         .iter()
         .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
@@ -555,7 +605,7 @@ async fn public_browse_and_named_site_edit_remain_independent() {
             GrantSubject::AllSites,
             authorization::COMPOSE,
             "el_public_browse",
-            T,
+            T + 2,
         ),
         (
             edit,
@@ -596,7 +646,11 @@ async fn choosing_a_different_duration_for_the_same_origin_upgrade_inserts_once(
             &[browse],
         );
         let fixture = detach_offers(&store, &[browse_offer], None).await;
-        drain(&fixture, vec![answer("el_read", browse, Some(T))]).await;
+        drain(
+            &fixture,
+            vec![answer_accepted(&store, "el_read", browse, Some(T))],
+        )
+        .await;
         let old = rows(&store).pop().unwrap();
         assert_eq!(old.subject, GrantSubject::Origin(PORT_ORIGIN.into()));
         assert_eq!(old.expires_at_ms.is_some(), browse == SITE);
@@ -723,7 +777,11 @@ async fn earlier_browse_receipt(store: &Arc<AgentGrants>) -> Vec<RaisedCard> {
 async fn earlier_browse_receipt_for(store: &Arc<AgentGrants>, origin: &str) -> Vec<RaisedCard> {
     let earlier = saved_card("el_read", origin, WebsiteAccessOffer::Browse, &[SITE]);
     let fixture = detach_offers(store, &[earlier], None).await;
-    drain(&fixture, vec![answer("el_read", SITE, Some(T))]).await;
+    drain(
+        &fixture,
+        vec![answer_accepted(store, "el_read", SITE, Some(T))],
+    )
+    .await;
     let [row] = rows(store).try_into().unwrap();
     assert_eq!(row.max_level, 2);
     assert_eq!(row.card_ref.as_deref(), Some("el_read"));
@@ -782,14 +840,16 @@ async fn a_cancelled_site_upgrade_cannot_replay_after_failed_void_writes() {
     let (store, _) = store_at(T + 2);
     let earlier = earlier_browse_receipt(&store).await;
     let prior = rows(&store);
-    let script = ScriptedCingulate::new().accept_execution_reports();
+    let script = ScriptedCingulate::new()
+        .accept_execution_reports()
+        .advertise_answer_uptime();
     let fixture = Fixture::with_saved_cards(
         Some(Arc::new(script.clone())),
         Some(store.clone()),
         true,
         &earlier,
     );
-    let upgrade = answer("el_upgrade", SITE, Some(T + 1));
+    let upgrade = answer_accepted(&store, "el_upgrade", SITE, Some(T + 1));
     script
         .then(
             wire::CONSENT_REQUEST,
@@ -811,7 +871,11 @@ async fn a_cancelled_site_upgrade_cannot_replay_after_failed_void_writes() {
 
     let last_saved = last_save.load().unwrap();
     let restarted = recovered(&store, &last_saved);
-    drain(&restarted, vec![answer("el_read", SITE, Some(T)), upgrade]).await;
+    drain(
+        &restarted,
+        vec![answer_accepted(&store, "el_read", SITE, Some(T)), upgrade],
+    )
+    .await;
     assert_eq!(
         rows(&store),
         prior,
@@ -928,7 +992,11 @@ async fn detach_and_rejoin_change_only_the_durable_custody_of_the_site_offer() {
 
         let restarted = recovered(&store, &registry.load().unwrap());
         let prior = rows(&store);
-        drain(&restarted, vec![answer("el_read", SITE, Some(T)), upgrade]).await;
+        drain(
+            &restarted,
+            vec![answer_accepted(&store, "el_read", SITE, Some(T)), upgrade],
+        )
+        .await;
         let after = rows(&store);
         if should_upgrade {
             let [upgrade] = after.as_slice() else {
@@ -1060,7 +1128,7 @@ async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_can
         let (store, clock) = store_at(T + 2);
         let earlier = earlier_browse_receipt(&store).await;
         let previous = rows(&store);
-        let script = ScriptedCingulate::new();
+        let script = ScriptedCingulate::new().advertise_answer_uptime();
         let fixture = Fixture::with_saved_cards(
             Some(Arc::new(script.clone())),
             Some(store.clone()),
@@ -1080,8 +1148,11 @@ async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_can
         let desk = &fixture.planes.consent;
         let card = desk.raised(ID).unwrap();
         clock.advance_ms(1);
-        let answer = answer(ID, SITE, Some(T + 3));
-        let record = Record::parse(answer.clone()).unwrap();
+        let answer = answer_accepted(&store, ID, SITE, Some(T + 3));
+        let record = Record::parse(answer.clone()).unwrap().received_at(
+            store.arrival_uptime_ns(),
+            crate::cingulate_client::features::test_answer_uptime(),
+        );
         // Background answer processing must defer to the two waiting calls.
         // The old permission remains live until a waiting call applies the answer.
         assert!(SiteCardEffects {
@@ -1142,7 +1213,7 @@ async fn a_settled_desk_offer_refuses_a_late_classification_waiter_with_a_live_r
         let late = ClassificationUse::new(&selected).unwrap();
         let action = website_demand(authorization::MUTATE_REVERSIBLE);
 
-        let script = ScriptedCingulate::new();
+        let script = ScriptedCingulate::new().advertise_answer_uptime();
         let fixture = Fixture::with_saved_cards(
             Some(Arc::new(script.clone())),
             Some(store.clone()),
@@ -1172,7 +1243,9 @@ async fn a_settled_desk_offer_refuses_a_late_classification_waiter_with_a_live_r
         };
 
         clock.advance_ms(1);
-        approval.send(answer(ID, SITE, Some(T + 3))).unwrap();
+        approval
+            .send(answer_accepted(&store, ID, SITE, Some(T + 3)))
+            .unwrap();
         assert!(held.await.unwrap().is_ok());
         assert!(desk.raised(ID).unwrap().applied);
         assert!(rows(&store).contains(&old));
@@ -1203,7 +1276,7 @@ fn text_posts(fixture: &Fixture) -> usize {
         .unwrap()
         .inputs
         .iter()
-        .filter(|method| *method == "Input.insertText")
+        .filter(|method| *method == "Input.dispatchKeyEvent(char)")
         .count()
 }
 
@@ -1217,13 +1290,12 @@ async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
     ] {
         tokio::time::timeout(HANG_GUARD, async {
             const ID: &str = "el_interrupted_edit";
-            let (store, clock) = store_at(T + 2);
+            let (store, clock, uptime) = timed_store_at(T + 2);
             let earlier = earlier_browse_receipt(&store).await;
             let old = rows(&store).pop().unwrap();
-            if change == "expiry" {
-                clock.set_ms_for_test(T + 30 * MINUTE - 1);
-            }
-            let script = ScriptedCingulate::new().accept_execution_reports();
+            let script = ScriptedCingulate::new()
+                .accept_execution_reports()
+                .advertise_answer_uptime();
             let fixture = Fixture::with_saved_cards(
                 Some(Arc::new(script.clone())),
                 Some(store.clone()),
@@ -1256,7 +1328,8 @@ async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
                     assert_eq!(id, old.id);
                 }
                 "revocation" => assert!(store.revoke(&old.id, store.now_ms()).unwrap()),
-                "expiry" => clock.advance_ms(1),
+                // The old lease's 30 elapsed minutes end while the card waits.
+                "expiry" => uptime.advance_ms(30 * MINUTE),
                 "lost consent reply" => {}
                 _ => unreachable!(),
             }
@@ -1266,7 +1339,7 @@ async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
                 // desk nor the grant store has restarted.
                 Value::Null
             } else {
-                answer(ID, SITE, Some(store.now_ms()))
+                answer_accepted(&store, ID, SITE, Some(store.now_ms()))
             };
             approval.send(response).unwrap();
             let reply = fixture.finish(held).await;
@@ -1335,7 +1408,11 @@ async fn restarting_while_an_upgrade_is_held_does_not_apply_its_delayed_approval
     let restarted = recovered(&store, &saved);
     assert_eq!(restarted.planes.consent.raised(ID).as_ref(), Some(recorded));
     clock.advance_ms(1);
-    drain(&restarted, vec![answer(ID, SITE, Some(T + 3))]).await;
+    drain(
+        &restarted,
+        vec![answer_accepted(&store, ID, SITE, Some(T + 3))],
+    )
+    .await;
     assert!(
         restarted.site.answers.lock().unwrap().is_empty(),
         "the restarted desk must consume the delayed answer"
@@ -1433,7 +1510,12 @@ async fn restarting_after_publishing_a_timed_successor_before_watcher_rearm_leav
                 )
                 .unwrap();
             clock.advance_ms(1);
-            let record = Record::parse(answer(ID, SITE, Some(T + 3))).unwrap();
+            let record = Record::parse(answer_accepted(&store, ID, SITE, Some(T + 3)))
+                .unwrap()
+                .received_at(
+                    store.arrival_uptime_ns(),
+                    crate::cingulate_client::features::test_answer_uptime(),
+                );
             assert!(desk.settle_website(&card, &record, &store, false).unwrap());
             assert!(read.is_live(), "the desk published a working handoff");
             assert!(!selected.is_live(), "the timed predecessor was replaced");
@@ -1535,7 +1617,7 @@ async fn only_the_last_site_holder_can_save_detach_proof() {
     for cancel_last in [false, true] {
         tokio::time::timeout(HANG_GUARD, async {
             let (store, _) = store_at(T);
-            let script = ScriptedCingulate::new();
+            let script = ScriptedCingulate::new().advertise_answer_uptime();
             let fixture =
                 Fixture::with_agent_grants(Some(Arc::new(script.clone())), Some(store.clone()));
             let desk = &fixture.planes.consent;
@@ -1578,7 +1660,7 @@ async fn only_the_last_site_holder_can_save_detach_proof() {
                 let last_save = fail_registry_saves(&fixture);
                 script.then(
                     wire::CONSENT_WITHDRAW,
-                    Reply::Result(answer(ID, SITE, Some(T))),
+                    Reply::Result(answer_accepted(&store, ID, SITE, Some(T))),
                 );
                 cancel.cancel();
                 let reply = last
@@ -1688,8 +1770,8 @@ async fn old_pending_site_intent_cannot_block_a_new_question_or_survive_an_unrel
     drain(
         &restarted,
         vec![
-            answer("el_read", SITE, Some(T)),
-            answer("el_old", SITE, Some(T + 1)),
+            answer_accepted(&store, "el_read", SITE, Some(T)),
+            answer_accepted(&store, "el_old", SITE, Some(T + 1)),
         ],
     )
     .await;
@@ -1760,12 +1842,16 @@ async fn rollback_writer_browse_does_not_authorize_typing_but_mixed_public_edit_
         let card = saved_card("el_writer", ORIGIN, level, &[PUBLIC, SITE]);
         let fixture = detach_offers(&store, &[card], None).await;
         fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
-        drain(&fixture, vec![answer("el_writer", choice, Some(T))]).await;
+        drain(
+            &fixture,
+            vec![answer_accepted(&store, "el_writer", choice, Some(T))],
+        )
+        .await;
         let granted = rows(&store);
         assert_eq!(granted.len(), 1, "{level:?} {choice}");
         assert_eq!(granted[0].max_level, max_level);
         assert_eq!(granted[0].subject, subject);
-        assert_eq!(granted[0].expires_at_ms, Some(T + 30 * MINUTE));
+        assert_eq!(granted[0].expires_at_ms, Some(T + 1 + 30 * MINUTE));
         if max_level == 4 {
             assert_eq!(granted[0].hazards, HazardClass::ALL);
         } else {
@@ -1781,7 +1867,7 @@ async fn rollback_writer_browse_does_not_authorize_typing_but_mixed_public_edit_
             assert!(cards.is_empty());
             assert_eq!(
                 fixture.state.lock().unwrap().inputs,
-                ["DOM.focus", "Input.insertText"]
+                ["DOM.focus", "Input.dispatchKeyEvent(char)"]
             );
         } else {
             assert_eq!(reply["reason"], "consent_declined", "{reply}");
@@ -1860,13 +1946,19 @@ async fn same_service_detached_answer_keeps_only_the_time_left_on_the_card() {
         );
         let card = saved_card("el_writer", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
         let fixture = detach_offers(&store, &[card], None).await;
+        // The person answers 1 ms after the request, at wall time T.
+        let mut approved = answer("el_writer", SITE, Some(T));
+        approved["answered_uptime_ms"] = json!(uptime.now_ms() + 1);
         clock.advance_ms(if wall_advances { 1 + delay * MINUTE } else { 1 });
         uptime.suspend_ms(1 + delay * MINUTE);
-        drain(&fixture, vec![answer("el_writer", SITE, Some(T))]).await;
+        drain(&fixture, vec![approved]).await;
         let tab = fixture.claim(1).await;
         if delay == 29 {
-            assert_eq!(rows(&store)[0].granted_at_ms, T);
-            assert_eq!(rows(&store)[0].expires_at_ms, Some(T + 30 * MINUTE));
+            // A wall clock that stood still while the computer slept can't
+            // show more than the elapsed minute that is left.
+            let settled_at = if wall_advances { T + 29 * MINUTE } else { T };
+            assert_eq!(rows(&store)[0].granted_at_ms, settled_at);
+            assert_eq!(rows(&store)[0].expires_at_ms, Some(settled_at + MINUTE));
             let (snapshot, _) = fixture.snapshot(1, &tab, "deny").await;
             assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
             assert_eq!(
@@ -1902,7 +1994,11 @@ async fn fresh_desk_and_store_drop_timed_approvals_and_late_answers_but_keep_alw
         );
         let old = detach_offers(&store, &[timed, late.clone(), always], None).await;
         clock.advance_ms(2);
-        drain(&old, vec![answer("el_timed", choice, Some(T))]).await;
+        drain(
+            &old,
+            vec![answer_accepted(&store, "el_timed", choice, Some(T))],
+        )
+        .await;
         let [issued] = rows(&store).try_into().unwrap();
         old.planes
             .user_browser
@@ -1939,7 +2035,7 @@ async fn fresh_desk_and_store_drop_timed_approvals_and_late_answers_but_keep_alw
         drain(
             &restarted,
             vec![
-                answer("el_late", choice, Some(T + 1)),
+                answer_accepted(&store, "el_late", choice, Some(T + 1)),
                 answer("el_always", ALWAYS, Some(T + 1)),
             ],
         )
@@ -1978,6 +2074,8 @@ async fn fresh_desk_and_store_drop_timed_approvals_and_late_answers_but_keep_alw
 
 #[tokio::test]
 async fn held_and_fresh_input_refuse_after_timed_clock_discontinuity_or_suspend() {
+    // Only the elapsed clock can end the lease. The two wall-clock causes are
+    // controls: the same held input still posts after them.
     for cause in [
         "wall rollback",
         "uptime rollback",
@@ -2005,7 +2103,11 @@ async fn held_and_fresh_input_refuse_after_timed_clock_discontinuity_or_suspend(
         )
         .await;
         clock.advance_ms(2);
-        drain(&fixture, vec![answer("el_held", SITE, Some(T))]).await;
+        drain(
+            &fixture,
+            vec![answer_accepted(&store, "el_held", SITE, Some(T))],
+        )
+        .await;
         let tab = fixture.claim(1).await;
         let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
         assert_eq!(snapshot["outcome"], "ok", "{cause}: {snapshot}");
@@ -2031,6 +2133,17 @@ async fn held_and_fresh_input_refuse_after_timed_clock_discontinuity_or_suspend(
         }
         resume.notify_one();
         let held = fixture.finish(held).await;
+        if matches!(cause, "wall rollback" | "observed wall expiry") {
+            // Wall time is not part of the lease: the held input posts and a
+            // fresh read still needs no card.
+            assert_eq!(held["outcome"], "ok", "{cause}: {held}");
+            assert_eq!(held["input_dispatched"], true, "{cause}: {held}");
+            assert_eq!(rows(&store).len(), 1, "{cause}");
+            let (fresh, cards) = fixture.snapshot(1, &tab, "deny").await;
+            assert_eq!(fresh["outcome"], "ok", "{cause}: {fresh}");
+            assert!(cards.is_empty(), "{cause}");
+            continue;
+        }
         assert_ne!(held["outcome"], "ok", "{cause}: {held}");
         assert_eq!(held["input_dispatched"], false, "{cause}: {held}");
         assert!(rows(&store).is_empty(), "{cause}");
@@ -2064,7 +2177,7 @@ async fn navigation_policy_drops_expired_public_authority_but_keeps_an_always_si
     drain(
         &fixture,
         vec![
-            answer("el_public", PUBLIC, Some(T)),
+            answer_accepted(&store, "el_public", PUBLIC, Some(T)),
             answer("el_site", ALWAYS, Some(T)),
         ],
     )
@@ -2144,7 +2257,7 @@ async fn restart_cannot_prove_a_legacy_card_was_first_after_a_revocation_with_no
     assert_eq!(typed["outcome"], "ok", "{typed}");
     assert_eq!(
         fixture.state.lock().unwrap().inputs,
-        ["DOM.focus", "Input.insertText"]
+        ["DOM.focus", "Input.dispatchKeyEvent(char)"]
     );
 }
 
@@ -2178,7 +2291,11 @@ async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_reg
         clock.advance_ms(29 * MINUTE + 1);
         let fixture = recovered(&store, &registered);
         fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
-        drain(&fixture, vec![answer("el_writer", selected, Some(T))]).await;
+        drain(
+            &fixture,
+            vec![answer_accepted(&store, "el_writer", selected, Some(T))],
+        )
+        .await;
         let tab = fixture.claim(1).await;
         let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
         if selected == ALWAYS {
@@ -2228,7 +2345,7 @@ async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_reg
         }
         assert_eq!(
             fixture.state.lock().unwrap().inputs,
-            ["DOM.focus", "Input.insertText"]
+            ["DOM.focus", "Input.dispatchKeyEvent(char)"]
         );
     }
 }
@@ -2237,7 +2354,7 @@ async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_reg
 async fn newer_receipt_blocks_earlier_always_after_revoke_prune_and_restart() {
     const PORT_ORIGIN: &str = "https://example.com:8443";
     for remove in ["no removal", "revoke", "expire and prune"] {
-        let (store, clock) = store_at(T + 2);
+        let (store, clock, uptime) = timed_store_at(T + 2);
         let mut older = saved_card("el_older", PORT_ORIGIN, WebsiteAccessOffer::Full, &[ALWAYS]);
         older.session.scope_ref = "other-head".into();
         let newer = saved_card("el_newer", PORT_ORIGIN, WebsiteAccessOffer::Browse, &[SITE]);
@@ -2261,14 +2378,22 @@ async fn newer_receipt_blocks_earlier_always_after_revoke_prune_and_restart() {
             initial.push(unrelated);
         }
         let before = detach_offers(&store, &initial, None).await;
-        drain(&before, vec![answer("el_newer", SITE, Some(T + 1))]).await;
+        drain(
+            &before,
+            vec![answer_accepted(&store, "el_newer", SITE, Some(T + 1))],
+        )
+        .await;
         let newest = rows(&store).pop().unwrap();
         assert_eq!(newest.max_level, 2);
         match remove {
             "no removal" => {}
             "revoke" => assert!(store.revoke(&newest.id, store.now_ms()).unwrap()),
             "expire and prune" => {
+                // The elapsed lease ends; an unrelated write follows. Wall
+                // time no longer prunes the dead row, which stays in memory
+                // only as ordering evidence and grants nothing.
                 clock.advance_ms(31 * MINUTE);
+                uptime.advance_ms(31 * MINUTE);
                 super::agent_enforcement::seed_level(
                     &store,
                     BrowserTarget::UserBrowser,
@@ -2367,8 +2492,11 @@ async fn only_a_strictly_later_answer_in_the_same_walk_replaces_a_recovered_row(
         );
         let fixture = detach_offers(&store, &[old, new, unrelated], None).await;
         let first = answer("el_old", ALWAYS, Some(T));
-        let second = answer("el_next", SITE, Some(time));
-        let mut next = vec![second.clone(), answer("el_other", SITE, Some(time))];
+        let second = answer_accepted(&store, "el_next", SITE, Some(time));
+        let mut next = vec![
+            second.clone(),
+            answer_accepted(&store, "el_other", SITE, Some(time)),
+        ];
         if second_walk {
             drain(&fixture, vec![first]).await;
         } else {
@@ -2387,7 +2515,7 @@ async fn only_a_strictly_later_answer_in_the_same_walk_replaces_a_recovered_row(
         assert_eq!(row.max_level, expected, "{time} {second_walk} {duplicate}");
         assert_eq!(
             row.expires_at_ms,
-            (expected == 2).then_some(T + 1 + 30 * MINUTE)
+            (expected == 2).then_some(T + 2 + 30 * MINUTE)
         );
         assert_eq!(
             row.card_ref.as_deref(),
@@ -2403,10 +2531,12 @@ async fn pagination_keeps_order_only_until_the_end_of_the_same_answers_walk() {
         let (store, _) = store_at(T + 2);
         let old = saved_card("el_old", PORT_ORIGIN, WebsiteAccessOffer::Full, &[ALWAYS]);
         let next = saved_card("el_next", PORT_ORIGIN, WebsiteAccessOffer::Browse, &[SITE]);
-        let script = ScriptedCingulate::new().accept_execution_reports();
+        let script = ScriptedCingulate::new()
+            .accept_execution_reports()
+            .advertise_answer_uptime();
         let fixture = detach_offers(&store, &[old, next], Some(&script)).await;
         let old_answer = answer("el_old", ALWAYS, Some(T));
-        let next_answer = answer("el_next", SITE, Some(T + 1));
+        let next_answer = answer_accepted(&store, "el_next", SITE, Some(T + 1));
         script
             .then(
                 wire::CONSENT_ANSWERS,
@@ -2445,7 +2575,7 @@ async fn a_held_edit_revalidates_the_replaced_row_ceiling_and_expiry_before_disp
         (WebsiteAccessOffer::Browse, false),
         (WebsiteAccessOffer::Edit, true),
     ] {
-        let (store, clock) = store_at(T + 2);
+        let (store, clock, uptime) = timed_store_at(T + 2);
         let old = saved_card("el_full", PORT_ORIGIN, WebsiteAccessOffer::Full, &[ALWAYS]);
         let next = saved_card("el_next", PORT_ORIGIN, level, &[SITE]);
         let fixture = detach_offers(&store, &[old, next], None).await;
@@ -2477,15 +2607,19 @@ async fn a_held_edit_revalidates_the_replaced_row_ceiling_and_expiry_before_disp
             .unwrap();
         drain(
             &fixture,
-            vec![approved_full, answer("el_next", SITE, Some(T + 1))],
+            vec![
+                approved_full,
+                answer_accepted(&store, "el_next", SITE, Some(T + 1)),
+            ],
         )
         .await;
         let current = rows(&store).pop().unwrap();
         assert_eq!(current.id, previous.id);
         assert_eq!(current.max_level, level.severity().tier);
-        assert_eq!(current.expires_at_ms, Some(T + 1 + 30 * MINUTE));
+        assert_eq!(current.expires_at_ms, Some(T + 2 + 30 * MINUTE));
         if pass_expiry {
             clock.advance_ms(30 * MINUTE);
+            uptime.advance_ms(30 * MINUTE);
         }
         resume.notify_one();
         let reply = fixture.finish(held).await;
@@ -2519,7 +2653,11 @@ async fn a_request_cannot_attach_a_stale_offer_after_settlement_during_raise() {
             &store,
         )
         .unwrap();
-    drain(&fixture, vec![answer("el_newer", SITE, Some(T + 1))]).await;
+    drain(
+        &fixture,
+        vec![answer_accepted(&store, "el_newer", SITE, Some(T + 1))],
+    )
+    .await;
     assert!(raising.register(&raising_card, &store).is_err());
     let cannot_join = desk.open_card_for(&raising_card.session, &raising_card.subject);
     assert!(cannot_join.is_none());
@@ -2570,7 +2708,7 @@ async fn a_failed_row_write_leaves_a_consumed_receipt_and_replay_cannot_dispatch
     );
     let card = saved_card("el_writer", ORIGIN, WebsiteAccessOffer::Full, &[SITE]);
     let first = detach_offers(&store, &[card], None).await;
-    let approved = answer("el_writer", SITE, Some(T));
+    let approved = answer_accepted(&store, "el_writer", SITE, Some(T));
     drain(&first, vec![approved.clone()]).await;
     assert!(storage.tried.load(Ordering::SeqCst));
     assert!(rows(&store).is_empty());
@@ -2609,10 +2747,12 @@ async fn a_failed_row_write_leaves_a_consumed_receipt_and_replay_cannot_dispatch
     assert!(restarted.state.lock().unwrap().inputs.is_empty());
 }
 
-/// A grant store that advances a wall clock by 1 ms during one write.
+/// A grant store that lets 1 ms pass on a wall clock and an elapsed clock
+/// during one write.
 struct SlowSave(
     InMemoryAgentGrantStorage,
     std::sync::Mutex<Option<Arc<ManualWallClock>>>,
+    std::sync::Mutex<Option<Arc<crate::agent_grants::TestWebsiteClock>>>,
 );
 
 impl AgentGrantStorage for SlowSave {
@@ -2623,6 +2763,9 @@ impl AgentGrantStorage for SlowSave {
     fn save(&self, state: &AgentGrantStoreState) -> Result<(), AgentGrantStoreError> {
         self.0.save(state)?;
         if let Some(clock) = self.1.lock().unwrap().take() {
+            clock.advance_ms(1);
+        }
+        if let Some(clock) = self.2.lock().unwrap().take() {
             clock.advance_ms(1);
         }
         Ok(())
@@ -2638,7 +2781,12 @@ impl LegacyGrantSource for SlowSave {
 #[tokio::test]
 async fn an_answer_that_expires_while_its_row_is_written_records_not_applied() {
     let clock = Arc::new(ManualWallClock::at(T + 2));
-    let storage = Arc::new(SlowSave(Default::default(), Default::default()));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    let storage = Arc::new(SlowSave(
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    ));
     let store = Arc::new(
         AgentGrants::open(
             storage.clone(),
@@ -2646,15 +2794,17 @@ async fn an_answer_that_expires_while_its_row_is_written_records_not_applied() {
             Some("test-machine".into()),
         )
         .with_clock(clock.clone())
-        .with_test_website_clock(),
+        .with_lease_clock(uptime.clone()),
     );
     let card = saved_card("el_late", ORIGIN, WebsiteAccessOffer::Edit, &[SITE, ALWAYS]);
     let fixture = detach_offers(&store, &[card], None).await;
-    // One millisecond of the 30 minutes is left when the write begins, and
-    // the write uses it up.
+    // Accepted now. One elapsed millisecond of its 30 minutes is left when
+    // the write begins, and the write uses it up; the wall clock moves too.
+    let answer = answer_accepted(&store, "el_late", SITE, Some(T));
     clock.advance_ms(T + 30 * MINUTE - 1 - store.now_ms());
+    uptime.advance_ms(30 * MINUTE - 1);
     *storage.1.lock().unwrap() = Some(clock.clone());
-    let answer = answer("el_late", SITE, Some(T));
+    *storage.2.lock().unwrap() = Some(uptime.clone());
     drain(&fixture, vec![answer.clone()]).await;
     assert_eq!(store.now_ms(), T + 30 * MINUTE, "the write ran");
     assert!(rows(&store).is_empty());
@@ -2781,7 +2931,11 @@ async fn a_restored_always_offer_cannot_save_a_scope_its_card_did_not_show() {
         clock.advance_ms(MINUTE);
         let fixture = recovered(&store, &registered);
         fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
-        drain(&fixture, vec![answer("el_old", selected, Some(T))]).await;
+        drain(
+            &fixture,
+            vec![answer_accepted(&store, "el_old", selected, Some(T))],
+        )
+        .await;
         assert_saved_effect(&fixture, "el_old", !(changed && selected == ALWAYS));
         let tab = fixture.claim(1).await;
         let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
@@ -2923,8 +3077,8 @@ async fn an_older_chrome_card_cannot_replace_a_named_always_permission_after_res
         drain(
             &fixture,
             vec![
-                answer("el_earlier", selected, Some(T)),
-                answer("el_later", selected, Some(T + 1)),
+                answer_accepted(&store, "el_earlier", selected, Some(T)),
+                answer_accepted(&store, "el_later", selected, Some(T + 1)),
             ],
         )
         .await;
@@ -2990,8 +3144,235 @@ async fn an_older_chrome_card_cannot_replace_a_named_always_permission_after_res
         }
         assert_eq!(
             fixture.state.lock().unwrap().inputs,
-            ["DOM.focus", "Input.insertText"],
+            ["DOM.focus", "Input.dispatchKeyEvent(char)"],
             "{form}"
         );
     }
+}
+
+/// A store whose wall clock reads `T` and whose suspend-inclusive clock reads
+/// one minute after boot, with both clocks kept for the test to advance.
+fn elapsed_store() -> (
+    Arc<AgentGrants>,
+    Arc<ManualWallClock>,
+    Arc<crate::agent_grants::TestWebsiteClock>,
+) {
+    let clock = Arc::new(ManualWallClock::at(T));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    uptime.set_ms(MINUTE);
+    let store = Arc::new(
+        AgentGrants::in_memory(Some("test-machine".into()))
+            .with_clock(clock.clone())
+            .with_lease_clock(uptime.clone()),
+    );
+    (store, clock, uptime)
+}
+
+fn screenshots(fixture: &Fixture) -> usize {
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .filter(|step| step["method"] == "Page.captureScreenshot")
+        .count()
+}
+
+/// A 30-minute answer ends 30 elapsed minutes after this computer accepted
+/// it, whatever its wall stamp says, and its row never shows a later expiry
+/// than the settlement's wall time plus the elapsed time left. Times are in
+/// minutes after the request, on the suspend-inclusive clock (`elapsed`) and
+/// the wall clock (`wall`).
+#[tokio::test]
+async fn a_timed_chrome_answer_ends_thirty_elapsed_minutes_after_it_was_accepted() {
+    // (case, accepted elapsed, wall stamp, settled elapsed, settled wall,
+    //  expiry elapsed, expiry wall)
+    let cases = [
+        // The wall clock ran fast when the answer was stamped and was right
+        // again by the time the answer arrived.
+        ("fast wall stamp", 10, 25, 26, 26, 40, 40),
+        // Waiting for the person is not charged to the window.
+        ("long wait before the answer", 20, 20, 21, 21, 50, 50),
+        ("delayed delivery", 10, 10, 26, 26, 40, 40),
+        // The wall clock did not count 16 minutes of sleep before delivery.
+        ("suspend before delivery", 10, 10, 26, 10, 40, 24),
+        // The wall clock read 15 minutes ahead at the request and was set
+        // back after the answer.
+        ("wall corrected back", 10, 10, 26, 11, 40, 25),
+    ];
+    for (case, accepted, stamped, settled_elapsed, settled_wall, end_elapsed, end_wall) in cases {
+        for choice in [SITE, PUBLIC] {
+            let case = format!("{case}, {choice}");
+            let (store, clock, uptime) = elapsed_store();
+            let card = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[choice]);
+            let fixture = detach_offers(&store, &[card], None).await;
+            fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
+            let mut approved = answer("el_timed", choice, Some(T + stamped * MINUTE));
+            approved["answered_uptime_ms"] = json!(MINUTE + accepted * MINUTE);
+            uptime.advance_ms(settled_elapsed * MINUTE);
+            clock.advance_ms(settled_wall * MINUTE);
+            drain(&fixture, vec![approved]).await;
+            let [row] = rows(&store).try_into().unwrap();
+            assert_eq!(row.granted_at_ms, T + settled_wall * MINUTE, "{case}");
+            assert_eq!(row.expires_at_ms, Some(T + end_wall * MINUTE), "{case}");
+            let Some(WebsiteEffect::Applied(effect)) = effect(&fixture, "el_timed") else {
+                panic!("{case}: no applied effect");
+            };
+            assert_eq!(
+                effect.expires_no_later_than_ms,
+                Some(T + end_wall * MINUTE),
+                "{case}"
+            );
+
+            // Both clocks advance together from here. One millisecond before
+            // the end, reading and typing still work.
+            let tab = fixture.claim(1).await;
+            let left = (end_elapsed - settled_elapsed) * MINUTE;
+            assert_eq!(left, (end_wall - settled_wall) * MINUTE, "{case}");
+            uptime.advance_ms(left - 1);
+            clock.advance_ms(left - 1);
+            let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+            assert_eq!(snapshot["outcome"], "ok", "{case}: {snapshot}");
+            assert!(cards.is_empty(), "{case}");
+            let typed = fixture
+                .call(1, type_message(&tab, &snapshot), "deny")
+                .await
+                .0;
+            assert_eq!(typed["outcome"], "ok", "{case}: {typed}");
+            assert_eq!(rows(&store).len(), 1, "{case}");
+
+            // At the end nothing more reaches the page.
+            uptime.advance_ms(1);
+            clock.advance_ms(1);
+            let shots = screenshots(&fixture);
+            let (inputs, captures) = {
+                let state = fixture.state.lock().unwrap();
+                (state.inputs.len(), state.captures.len())
+            };
+            let (refused, _) = fixture.snapshot(1, &tab, "deny").await;
+            assert_eq!(refused["reason"], "consent_declined", "{case}: {refused}");
+            let (shot, _) = fixture
+                .call(
+                    1,
+                    json!({"browser":"user","action":"screenshot","tab":tab}),
+                    "deny",
+                )
+                .await;
+            assert_ne!(shot["outcome"], "ok", "{case}: {shot}");
+            let (typed, _) = fixture.call(1, type_message(&tab, &snapshot), "deny").await;
+            assert_ne!(typed["outcome"], "ok", "{case}: {typed}");
+            assert_eq!(typed["input_dispatched"], false, "{case}: {typed}");
+            let state = fixture.state.lock().unwrap();
+            assert_eq!(state.inputs.len(), inputs, "{case}");
+            assert_eq!(state.captures.len(), captures, "{case}");
+            drop(state);
+            assert_eq!(screenshots(&fixture), shots, "{case}");
+            assert!(rows(&store).is_empty(), "{case}");
+        }
+    }
+}
+
+/// Only a positive reading taken between the request and the settlement, at
+/// the reading's own millisecond precision, can start a 30-minute window.
+/// Without one the answer grants nothing, takes no action, records that it
+/// was not applied, and the next request asks again.
+#[tokio::test]
+async fn a_timed_chrome_answer_without_usable_elapsed_evidence_grants_nothing() {
+    // The request reads one minute after boot and the settlement 13 minutes.
+    let cases = [
+        ("missing", None, false),
+        ("text", Some(json!("660000")), false),
+        ("negative", Some(json!(-1)), false),
+        ("fraction", Some(json!(660_000.5)), false),
+        ("zero", Some(json!(0)), false),
+        ("before the request", Some(json!(MINUTE - 1)), false),
+        ("after the settlement", Some(json!(13 * MINUTE + 1)), false),
+        ("overflowing", Some(json!(u64::MAX)), false),
+        (
+            "overflowing in nanoseconds",
+            Some(json!(u64::MAX / 1_000_000)),
+            false,
+        ),
+        ("the request's own millisecond", Some(json!(MINUTE)), true),
+        (
+            "the settlement's own millisecond",
+            Some(json!(13 * MINUTE)),
+            true,
+        ),
+        ("accepted between", Some(json!(11 * MINUTE)), true),
+    ];
+    for (case, reading, granted) in cases {
+        let (store, clock, uptime) = elapsed_store();
+        let card = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
+        let fixture = detach_offers(&store, &[card], None).await;
+        let mut approved = answer("el_timed", SITE, Some(T + 10 * MINUTE));
+        if let Some(reading) = reading {
+            approved["answered_uptime_ms"] = reading;
+        }
+        uptime.advance_ms(12 * MINUTE);
+        clock.advance_ms(12 * MINUTE);
+        drain(&fixture, vec![approved]).await;
+        let tab = fixture.claim(1).await;
+        let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;
+        if granted {
+            assert_eq!(reply["outcome"], "ok", "{case}: {reply}");
+            assert!(cards.is_empty(), "{case}");
+            assert_eq!(rows(&store).len(), 1, "{case}");
+            continue;
+        }
+        assert!(rows(&store).is_empty(), "{case}");
+        assert_eq!(
+            effect(&fixture, "el_timed"),
+            Some(WebsiteEffect::NotApplied),
+            "{case}"
+        );
+        // The refused read raised a new card: the next request asks again.
+        assert_eq!(reply["reason"], "consent_declined", "{case}: {reply}");
+        assert_eq!(cards.len(), 1, "{case}");
+        let state = fixture.state.lock().unwrap();
+        assert!(
+            state.inputs.is_empty() && state.captures.is_empty(),
+            "{case}"
+        );
+    }
+}
+
+/// The elapsed reading is reported in whole milliseconds rounded down, and
+/// the elapsed time left is rounded down onto the row's wall label, so
+/// neither can lengthen the window. With the request read 0.4 ms past a
+/// millisecond, the label shows 1 ms before 30 minutes after the answer; the
+/// permission itself ends exactly 30 elapsed minutes after the reported
+/// acceptance, and nothing more is read from that moment. The wall label
+/// passing does not end it sooner.
+#[tokio::test]
+async fn a_fractional_millisecond_reading_ends_the_chrome_window_at_its_floor() {
+    let (store, clock, uptime) = elapsed_store();
+    uptime.advance_ns(400_000);
+    let card = saved_card("el_timed", ORIGIN, WebsiteAccessOffer::Edit, &[SITE]);
+    let fixture = detach_offers(&store, &[card], None).await;
+    // Accepted 10 minutes after the request, at 11 minutes and 0.4 ms after
+    // boot, which the record reports as 11 minutes.
+    let mut approved = answer("el_timed", SITE, Some(T + 10 * MINUTE));
+    approved["answered_uptime_ms"] = json!(11 * MINUTE);
+    uptime.advance_ms(12 * MINUTE);
+    clock.advance_ms(12 * MINUTE);
+    drain(&fixture, vec![approved]).await;
+    let [row] = rows(&store).try_into().unwrap();
+    assert_eq!(row.expires_at_ms, Some(T + 40 * MINUTE - 1));
+    let tab = fixture.claim(1).await;
+    // The wall clock now reads the label; 1 ns is left on the elapsed clock.
+    uptime.advance_ms(28 * MINUTE - 1);
+    uptime.advance_ns(599_999);
+    clock.advance_ms(28 * MINUTE - 1);
+    let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    assert!(cards.is_empty());
+    let captures = fixture.state.lock().unwrap().captures.len();
+    uptime.advance_ns(1);
+    let (refused, _) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(refused["reason"], "consent_declined", "{refused}");
+    assert_eq!(fixture.state.lock().unwrap().captures.len(), captures);
+    assert!(rows(&store).is_empty());
 }

@@ -35,7 +35,7 @@ fn helper() -> Package {
 fn accepted_reply(packages: &[(&Package, bool, &[String])]) -> Option<Value> {
     let mut review = Review::default();
     for (package, root, dependency_of) in packages {
-        review.add(package, *root, dependency_of);
+        review.add(package, *root, dependency_of, false);
     }
     review.finish()
 }

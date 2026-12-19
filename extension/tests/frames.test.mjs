@@ -153,29 +153,31 @@ test("same-origin child commands stay on the root target", async () => {
 
 for (const cross of [false, true]) {
   const owner = cross ? "OOPIF" : "same-process";
-  test(`${owner} child classification reads and button mouse pairs use the verified owner`, async () => {
+  test(`${owner} child mouse pairs use the verified owner and count input when scaling is unproven`, async () => {
     const f = await framed(cross);
-    // The fake models document-id targeting only for the root. Frame-id
-    // targeting still exercises the child's sentinel and verified CDP scope.
-    f.frames[0].documentId = "document-2";
-    delete f.frames[1].documentId;
-    assert.equal(await f.epochs.install(2), true);
+    await f.chrome.scripting.executeScript({ target: { tabId: 2, frameIds: [17] } });
     assert.ok(f.chrome.sentinels.has("2:17"));
     const { frame_id, loader_id, session_id } = f.scope;
     const scope = { frame_id, loader_id, session_id };
     const send = f.chrome.debugger.sendCommand;
+    let scaled = false;
     const button = { nodeId: 42, backendNodeId: 42, nodeType: 1, nodeName: "BUTTON", localName: "button", attributes: ["type", "button"] };
     f.chrome.debugger.sendCommand = async (target, method, params) => {
       const result = await send(target, method, params);
       switch (method) {
         case "DOM.getFlattenedDocument": return { nodes: [button] };
-        case "Page.getLayoutMetrics": return { cssVisualViewport: { offsetX: 0, offsetY: 0, clientWidth: 100, clientHeight: 100 } };
+        case "Page.getLayoutMetrics": return { cssVisualViewport: { offsetX: 0, offsetY: 0, clientWidth: 600, clientHeight: 400, scale: 1, zoom: 1.25 }, visualViewport: { clientWidth: 1200, clientHeight: 800 } };
         case "DOM.getFrameOwner": return { backendNodeId: 41 };
-        case "DOM.getBoxModel": return { model: { content: [0, 0, 100, 0, 100, 100, 0, 100] } };
+        case "DOM.getBoxModel": return { model: { content: scaled ? [20, 30, 220, 30, 220, 230, 20, 230] : [20, 30, 120, 30, 120, 130, 20, 130] } };
         case "DOM.resolveNode": return { object: { objectId: params.backendNodeId === 41 ? "iframe" : "button" } };
         case "DOM.describeNode": return { node: params.objectId === "iframe" ? { backendNodeId: 41, localName: "iframe" } : button };
         case "Runtime.evaluate": return params.expression.includes("elementFromPoint") ? { result: { objectId: "iframe" } } : result;
         case "Runtime.callFunctionOn": return { result: { value: params.objectId === "iframe" ? { width: 100, height: 100 } : true } };
+        case "Input.dispatchMouseEvent": {
+          const kinds = params.type === "mousePressed" ? ["pointerdown", "mousedown"] : ["pointerup", "mouseup", "click"];
+          for (const type of kinds) f.chrome.inputFromCommand(2, params, { type, button: 0, clientX: scaled && !cross ? 5 : 10, clientY: scaled && !cross ? 10 : 20 }, 17);
+          return result;
+        }
         default: return result;
       }
     };
@@ -185,9 +187,10 @@ for (const cross of [false, true]) {
     ]));
     assert.equal(read.observer_available, true);
     assert.deepEqual(read.results[1].result.nodes, [button]);
-    const mouse = type => ({ method: "Input.dispatchMouseEvent", params: { type, x: 10, y: 20, button: "left", ...(type === "mousePressed" ? { clickTarget } : {}) }, ...scope });
+    const mouse = type => ({ method: "Input.dispatchMouseEvent", params: { type, x: cross ? 10 : 30, y: cross ? 20 : 50, button: "left", clickCount: 1, ...(type === "mousePressed" ? { clickTarget } : {}) }, ...scope });
     const clicked = await f.run({ ...f.cdp([mouse("mousePressed"), mouse("mouseReleased")]), interaction_epoch: read.interaction_epoch });
     assert.equal(clicked.results.length, 2);
+    assert.equal(clicked.interaction_epoch, read.interaction_epoch);
     assert.equal(clicked.results.some(entry => entry.error), false);
     const target = cross ? { tabId: 2, sessionId: "ephemeral-child-session" } : { tabId: 2 };
     const dom = f.chrome.calls.filter(call => call[0] === "cdp" && call[2] === "DOM.getFlattenedDocument");
@@ -198,6 +201,15 @@ for (const cross of [false, true]) {
     assert.equal(paintWorld[3].frameId, frame_id);
     const clicks = f.chrome.calls.filter(call => call[0] === "cdp" && call[2] === "Input.dispatchMouseEvent");
     assert.deepEqual(clicks.map(call => call[1]), [target, target]);
+    const mark = f.chrome.calls.find(call => call[0] === "sentinel" && call[2].operation === "mark");
+
+    scaled = true;
+    f.chrome.calls.length = 0;
+    await assert.rejects(f.run({ ...f.cdp([mouse("mousePressed"), mouse("mouseReleased")]), interaction_epoch: read.interaction_epoch }), { reason: "interaction_epoch_changed" });
+    assert.deepEqual(f.chrome.calls.find(call => call[0] === "sentinel" && call[2].operation === "mark")[2].expectations, []);
+    assert.equal(f.epochs.record(2).cause, "input.mousedown.subframe");
+    assert.deepEqual(mark[3], { documentId: "child-doc" });
+    assert.deepEqual(mark[2].expectations[0], { kind: "pointerdown", x: 10, y: 20, button: 0 });
   });
 
   test(`${owner} child DOM capture preserves credential facts for the Rust input guard`, async () => {

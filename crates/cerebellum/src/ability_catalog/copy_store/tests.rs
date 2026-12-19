@@ -308,3 +308,60 @@ async fn load_refuses_a_member_or_directory_link_even_with_matching_bytes() {
     store.sweep_unreferenced(&HashSet::new()).unwrap();
     assert!(outside.join(MODULE_SLOT).is_file());
 }
+
+#[test]
+fn store_root_is_joined_one_folder_name_at_a_time() {
+    // On a Unix host `join("a/b")` and `join("a").join("b")` build identical
+    // bytes, so the built path alone can't show a `/` kept inside one name;
+    // also check the names the root is joined from.
+    for name in ROOT_BELOW_MODULE {
+        assert!(!name.is_empty() && !name.contains(['/', '\\']), "{name:?}");
+    }
+    let home = Path::new("data-home");
+    let store = CopyStore::at_data_home(home);
+    let names: Vec<_> = store
+        .root
+        .strip_prefix(home)
+        .unwrap()
+        .components()
+        .map(|component| component.as_os_str().to_str().unwrap())
+        .collect();
+    assert_eq!(names, ["cortexkit", "cerebellum", "abilities", "packages"]);
+}
+
+/// Drop the `\\?\` prefix that `canonicalize` adds on Windows. Production data
+/// homes come from `%LOCALAPPDATA%` as plain `C:\...` paths, and joining onto a
+/// `\\?\` path rewrites every `/` as `\`, which would hide a `/` kept inside
+/// one name.
+#[cfg(windows)]
+fn plain_windows_path(path: &Path) -> PathBuf {
+    let text = path.to_str().unwrap();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_store_at_a_plain_data_home_sweeps_a_missing_folder_and_installs_a_copy() {
+    let scratch = ScratchDir::new("ability-copy-plain-home");
+    let home = plain_windows_path(&scratch.path().canonicalize().unwrap());
+    assert!(!home.to_str().unwrap().starts_with(r"\\?\"));
+    // As on a fresh install: every folder above the store exists, the store's own does not.
+    fs::create_dir_all(module_directory(&home).join("abilities")).unwrap();
+    let store = Arc::new(CopyStore::at_data_home(&home));
+    assert!(!store.root.exists());
+
+    // `sweep_temps` and `sweep_unreferenced` raise the sweep-failure count
+    // exactly when the sweep returns an error. The count itself is shared with
+    // tests that fail sweeps on purpose, so check the results instead.
+    store.sweep(None).unwrap();
+    store.sweep_unreferenced(&HashSet::new()).unwrap();
+
+    let verified = verified_sample().await;
+    let spec = verified.spec.clone();
+    let installed = store.clone().stage(verified).unwrap().publish().unwrap();
+    assert!(store.root.join(copy_name(&spec).unwrap()).is_dir());
+    assert!(store.load(&spec).is_ok());
+    let (prefetched, _copy) = store.load_prefetched(&spec.pin).unwrap().unwrap();
+    assert!(prefetched == spec);
+    drop(installed);
+}

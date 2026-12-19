@@ -1,13 +1,16 @@
 use super::ScriptedConsent;
-use crate::cingulate_client::card::{CardKind, CardRequest};
+use crate::agent_grants::AgentGrants;
+use crate::cingulate_client::card::{fixtures::FixtureCard, CardKind};
 use crate::cingulate_client::desk::{
     CardLifecycle, ConsentDesk, ExecutionReport, RaisedCard, RegistryStore,
 };
+use crate::cingulate_client::double::vector;
 use crate::cingulate_client::live_call::{CallHold, LiveCall};
 use crate::cingulate_client::wire::{Execution, CONSENT_REQUEST};
 use serde_json::json;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::time::Duration;
 
 struct Held;
 
@@ -51,15 +54,24 @@ async fn reused_process_id_does_not_retry_a_previous_fixtures_report_before_rais
     let desk =
         ConsentDesk::with_store(Arc::new(Arc::clone(&fresh.script)), Arc::new(fresh.store()));
     let mut session = desk.session(&live).await.unwrap();
-    let request = CardRequest {
-        kind: CardKind::WebsiteAccessInAdvance,
-        params: json!({}),
-        grant_ids: vec!["allow_30m".into()],
-        decline_id: "deny".into(),
-        next_steps: Default::default(),
-    };
+    // Website access cards are sent only through the agent-grant path, so
+    // raise one built from the served wire vector against an in-memory store.
+    let body = json!({"params": vector("cerebellum-ref-request.json")["params"]});
+    let request = FixtureCard::from_wire_vector(
+        CardKind::WebsiteAccessInAdvance,
+        &body,
+        Duration::from_secs(60),
+        None,
+        None,
+    )
+    .unwrap()
+    .grant();
+    let grants = AgentGrants::in_memory(Some("machine-test".into()));
     assert_eq!(
-        session.raise(request, "https://new.example").await.unwrap(),
+        session
+            .raise_grant(request, "https://new.example", &grants, false)
+            .await
+            .unwrap(),
         "new-card"
     );
     assert_eq!(fresh.methods(), [CONSENT_REQUEST]);

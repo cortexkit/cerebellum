@@ -176,6 +176,208 @@ pub(super) async fn blocks_unapproved_document_requests(
             wait_marker(&coord.join("person-during-popup")).await;
         }
     }
+    keyboard_defaults(bridge, base, coord).await;
+    young_frame_press(bridge, base, coord).await;
+}
+
+async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path) {
+    let tab = open(bridge).await;
+    let guard = json!({"origins":[base],"domains":[],"settle":{"ms":0,"quiet_ms":1},"fail_closed_on_cancel":true,"guard_popups":true});
+    let loaded = invoke(
+        bridge,
+        json!({
+            "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+            "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/key-defaults")}}]
+        }),
+    )
+    .await;
+    assert_eq!(loaded.terminal, Terminal::Completed, "{loaded:?}");
+    let shown = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;
+    assert_eq!(shown.terminal, Terminal::Completed, "{shown:?}");
+    let (fresh, _) = read_control(bridge, &tab, "INPUT").await;
+    let tree = invoke(
+        bridge,
+        json!({"version":2,"action":"cdp","tab":tab,"commands":[
+            {"method":"Page.getFrameTree","params":{}}
+        ]}),
+    )
+    .await
+    .result
+    .unwrap();
+    let frame = &tree["results"][0]["result"]["frameTree"]["frame"];
+    let scope = |method, params| {
+        json!({"method":method,"params":params,
+        "frame_id":frame["id"],"loader_id":frame["loaderId"],"session_id":"root"})
+    };
+    let act = |commands| {
+        invoke(
+            bridge,
+            json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],"commands":commands}),
+        )
+    };
+    let focus_emulation =
+        json!({"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}});
+    let paint = act(vec![focus_emulation.clone()]).await;
+    assert_eq!(paint.terminal, Terminal::Completed, "{paint:?}");
+    let backend_for = |id| {
+        fresh["results"][3]["result"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| {
+                node["attributes"].as_array().is_some_and(|attributes| {
+                    attributes
+                        .chunks_exact(2)
+                        .any(|pair| pair[0] == "id" && pair[1] == id)
+                })
+            })
+            .unwrap()["backendNodeId"]
+            .as_u64()
+            .unwrap()
+    };
+    for (id, key, code, virtual_key, text) in [
+        ("erase", "Backspace", "Backspace", 8, None),
+        ("activate", "Enter", "Enter", 13, Some("\r")),
+        ("implicit", "Enter", "Enter", 13, Some("\r")),
+        ("space", " ", "Space", 32, Some(" ")),
+        ("arrow", "ArrowDown", "ArrowDown", 40, None),
+    ] {
+        let backend = backend_for(id);
+        let identity = json!({"key":key,"code":code,"windowsVirtualKeyCode":virtual_key});
+        let mut down = identity.clone();
+        down["type"] = json!("keyDown");
+        down["focusBackendNodeId"] = json!(backend);
+        if let Some(text) = text {
+            down["text"] = json!(text);
+        }
+        let mut up = identity;
+        up["type"] = json!("keyUp");
+        let reply = act(vec![
+            focus_emulation.clone(),
+            scope("DOM.enable", json!({})),
+            scope("DOM.focus", json!({"backendNodeId":backend})),
+            scope("Input.dispatchKeyEvent", down),
+            scope("Input.dispatchKeyEvent", up),
+        ])
+        .await;
+        assert_eq!(reply.terminal, Terminal::Completed, "{id}: {reply:?}");
+        assert_eq!(reply.input_dispatched, Some(true), "{id}: {reply:?}");
+        assert_eq!(
+            reply.result.unwrap()["interaction_epoch"],
+            fresh["interaction_epoch"],
+            "{id}"
+        );
+        wait_marker(&coord.join(format!("key-default-{id}"))).await;
+    }
+    let focus_node = |backend| {
+        vec![
+            focus_emulation.clone(),
+            scope("DOM.enable", json!({})),
+            scope("DOM.focus", json!({"backendNodeId":backend})),
+        ]
+    };
+    let unicode = backend_for("unicode");
+    let mut commands = focus_node(unicode);
+    commands.extend("😀中👨‍👩‍👧‍👦🇺🇦👍🏽e\u{301}".chars().map(|scalar| {
+        scope(
+            "Input.dispatchKeyEvent",
+            json!({"type":"char","text":scalar.to_string(),"focusBackendNodeId":unicode}),
+        )
+    }));
+    let reply = act(commands).await;
+    assert_eq!(
+        reply.terminal,
+        Terminal::Completed,
+        "Unicode chars: {reply:?}"
+    );
+    assert_eq!(
+        reply.result.unwrap()["interaction_epoch"],
+        fresh["interaction_epoch"]
+    );
+    wait_marker(&coord.join("key-default-unicode")).await;
+    let single = backend_for("line-break-single");
+    let focused = act(focus_node(single)).await;
+    assert_eq!(focused.terminal, Terminal::Completed, "{focused:?}");
+    let line_break = act(vec![
+        focus_emulation.clone(),
+        scope("Input.dispatchKeyEvent", json!({"type":"rawKeyDown","key":"Unidentified","commands":["insertLineBreak"],"focusBackendNodeId":single})),
+        scope("Input.dispatchKeyEvent", json!({"type":"keyUp","key":"Unidentified"})),
+    ]).await;
+    assert_eq!(line_break.terminal, Terminal::Completed, "{line_break:?}");
+    assert_eq!(line_break.input_dispatched, Some(false), "{line_break:?}");
+    let result = line_break.result.unwrap();
+    assert_eq!(result["interaction_epoch"], fresh["interaction_epoch"]);
+    assert_eq!(
+        result["results"].as_array().unwrap().get(1..),
+        Some([json!({"result":{}}), json!({"result":{}})].as_slice())
+    );
+    let checked = act(focus_node(backend_for("line-break-check"))).await;
+    assert_eq!(checked.terminal, Terminal::Completed, "{checked:?}");
+    let report = read_report(&coord.join("key-default-line-break")).await;
+    assert_eq!(
+        report, "keys=0&submissions=0&unchanged=true",
+        "unexpected single-line report"
+    );
+    println!("guarded single-line line break sent no keys, left the field unchanged, and submitted nothing");
+    println!("keyboard_defaults passed for Backspace, Enter activation and implicit submit, Space toggle, and ArrowDown");
+}
+
+async fn young_frame_press(bridge: &UserBrowserBridge, base: &str, coord: &Path) {
+    let tab = open(bridge).await;
+    let guard = json!({"origins":[base],"domains":[],"settle":{"ms":0,"quiet_ms":1},"fail_closed_on_cancel":true,"guard_popups":true});
+    let reply = invoke(
+        bridge,
+        json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/young-press")}}]}),
+    )
+    .await;
+    assert_eq!(reply.terminal, Terminal::Completed, "{reply:?}");
+    let shown = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;
+    assert_eq!(shown.terminal, Terminal::Completed, "{shown:?}");
+    let (fresh, _) = read_control(bridge, &tab, "BUTTON").await;
+    let action = |commands| {
+        invoke(
+            bridge,
+            json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+        "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],"commands":commands}),
+        )
+    };
+    let paint = action(vec![
+        json!({"method":"Emulation.setFocusEmulationEnabled","params":{"enabled":true}}),
+    ])
+    .await;
+    assert_eq!(paint.terminal, Terminal::Completed, "{paint:?}");
+    let click = action(
+        ["mousePressed", "mouseReleased"]
+            .into_iter()
+            .map(|kind| {
+                json!({"method":"Input.dispatchMouseEvent",
+        "params":{"type":kind,"x":40,"y":35,"button":"left","clickCount":1}})
+            })
+            .collect(),
+    )
+    .await;
+    assert_eq!(
+        click.terminal,
+        Terminal::Completed,
+        "young frame press: {click:?}"
+    );
+    assert_eq!(
+        click.result.unwrap()["interaction_epoch"],
+        fresh["interaction_epoch"]
+    );
+    let marker = coord.join("young-pressed");
+    wait_marker(&marker).await;
+    let age = std::fs::read_to_string(marker)
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(
+        (1200..=3000).contains(&age),
+        "young fixture was {age} ms old at press"
+    );
+    println!("young_frame_press passed with a {age} ms old document");
 }
 
 async fn wait_marker(marker: &Path) {
@@ -186,6 +388,22 @@ async fn wait_marker(marker: &Path) {
     })
     .await
     .unwrap_or_else(|_| panic!("the fixture did not record {}", marker.display()));
+}
+
+async fn read_report(path: &Path) -> String {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match std::fs::read_to_string(path) {
+                Ok(report) => return report,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("could not read fixture report {}: {error}", path.display()),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the fixture did not deliver {}", path.display()))
 }
 
 async fn click_popup(

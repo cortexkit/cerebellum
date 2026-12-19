@@ -164,7 +164,7 @@ async fn outdated_extension_refuses_before_focus_or_physical_input() {
 }
 
 #[tokio::test]
-async fn guarded_navigation_never_dispatches_to_a_legacy_extension() {
+async fn guarded_navigation_dispatches_only_at_revision_thirty_four() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     for found in [
@@ -176,7 +176,14 @@ async fn guarded_navigation_never_dispatches_to_a_legacy_extension() {
         Some(26),
         Some(27),
         Some(28),
+        Some(29),
+        Some(30),
+        Some(31),
+        Some(32),
+        Some(33),
+        Some(35),
         None,
+        Some(34),
     ] {
         fixture.state.lock().unwrap().extension_revision = Some(found);
         let reply = invoke(
@@ -191,23 +198,29 @@ async fn guarded_navigation_never_dispatches_to_a_legacy_extension() {
             }),
             None,
         )
-        .await
-        .unwrap_err();
+        .await;
+        if found == Some(34) {
+            assert!(reply.is_ok(), "revision 34 must reach Dispatch: {reply:?}");
+            assert_eq!(sent(&fixture, "cdp").len(), 1);
+            continue;
+        }
         assert!(
             sent(&fixture, "cdp").is_empty(),
-            "the guarded plan reached Dispatch"
+            "the guarded plan reached Dispatch at revision {found:?}"
         );
-        assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+        let reply = reply.unwrap_err();
+        let expected = if found == Some(35) {
+            "extension_newer"
+        } else {
+            "extension_outdated"
+        };
+        assert_eq!(reply["reason"], expected, "{reply}");
         assert_eq!(
             reply["detail"]["extension_revision"],
             json!(found),
             "{reply}"
         );
-        assert_eq!(
-            reply["detail"]["required_revision"],
-            revision::NAVIGATION_GUARD_MIN_REVISION,
-            "{reply}"
-        );
+        assert_eq!(reply["detail"]["required_revision"], 34, "{reply}");
         assert_eq!(reply["input_dispatched"], false, "{reply}");
         assert!(
             reply["remedy"].as_str().unwrap().contains("reload"),

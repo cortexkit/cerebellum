@@ -9,14 +9,16 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use crate::cingulate_client::card::{consent_request, CardKind};
+use crate::cingulate_client::card::{CardDetails, CardKind, CardRequest, GrantCardRequest};
 use crate::cingulate_client::desk::{
     Apply, ApplyFailed, DeskSession, Ending, InCall, LetGo, NoCard, RaisedCard,
 };
 use crate::cingulate_client::live_call::LiveCall;
 use crate::cingulate_client::wire::Record;
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
-use crate::management::{BrowserGrantSettlement, ManagementPlane, Question, WebsiteAnswer};
+use crate::management::{
+    BrowserGrantSettlement, ManagementPlane, PreparedConsent, Question, WebsiteAnswer,
+};
 use crate::{AcceptedBindFacts, BoundRoute, Planes};
 
 #[derive(Default)]
@@ -149,6 +151,11 @@ impl Drop for Creating<'_> {
     }
 }
 
+pub(crate) enum WebsiteTiming {
+    InCall,
+    InAdvance,
+}
+
 /// File the permission snapshot under the consent service's returned id before
 /// waiting for its answer. Serializing creation prevents two calls asking about
 /// the same conversation and origins from raising separate questions.
@@ -158,17 +165,13 @@ pub(crate) async fn raise(
     desk: &crate::cingulate_client::desk::ConsentDesk,
     live: &LiveCall,
     session: &mut DeskSession<'_>,
-    kind: CardKind,
+    website_timing: WebsiteTiming,
     question: &Question,
     detached: bool,
     device_check: bool,
 ) -> Result<(String, Arc<Completion>), Ending> {
     session.check_device_presence(device_check)?;
     let serialization = desk.settlement_lock(live.session());
-    let website = matches!(
-        kind,
-        CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance
-    );
     let _settlement = if crate::codemode::accepts_held() {
         Some(serialization.lock().await)
     } else {
@@ -184,19 +187,42 @@ pub(crate) async fn raise(
         .retain(|id, completion| !*completion.done.borrow() && desk.raised(id).is_some());
     let subject =
         crate::cingulate_client::subject::with_device_check(question.subject(), device_check);
-    let card = consent_request(
-        kind,
-        &question.body,
-        question.deadline,
-        crate::call_context::current_call_key().as_deref(),
-        None,
-    )
-    .map_err(|_| Ending::DeliveryFailed)?
-    .with_device_check(device_check);
-    let grant_ids = session.delivered_grant_ids(&card);
+    enum Request {
+        Website(GrantCardRequest),
+        Ordinary(CardRequest),
+    }
+    let body = &question.body;
+    let deadline = question.deadline;
+    let requester = crate::call_context::current_call_key();
+    let reference = requester.as_deref();
+    let request = match &question.prepared {
+        PreparedConsent::Browser(_) => {
+            let build = match website_timing {
+                WebsiteTiming::InAdvance => GrantCardRequest::website_access_in_advance,
+                WebsiteTiming::InCall => GrantCardRequest::website_access_in_call,
+            };
+            build(body, deadline, reference, None)
+                .map(|card| Request::Website(card.with_device_check(device_check)))
+        }
+        PreparedConsent::Rebind(_) => {
+            CardRequest::profile_reidentification(body, deadline, reference, None)
+                .map(|card| Request::Ordinary(card.with_device_check(device_check)))
+        }
+        PreparedConsent::Clear(_) => {
+            CardRequest::stuck_profile_clearance(body, deadline, reference, None)
+                .map(|card| Request::Ordinary(card.with_device_check(device_check)))
+        }
+    }
+    .map_err(|_| Ending::DeliveryFailed)?;
+    let card: &CardDetails = match &request {
+        Request::Website(card) => card,
+        Request::Ordinary(card) => card,
+    };
+    let kind = card.kind;
+    let grant_ids = session.delivered_grant_ids(card);
     #[cfg(windows)]
     let saved_rebind = management.uses_saved_windows_rebind(kind);
-    let open = if website {
+    let open = if matches!(request, Request::Website(_)) {
         desk.unapplied(live.session()).into_iter().find(|card| {
             !card.lifecycle.ended
                 && !card.lifecycle.answer_lost
@@ -259,13 +285,17 @@ pub(crate) async fn raise(
         management.begin_agent_website(desk, live.session(), question, &subject, &grant_ids)?;
     #[cfg(windows)]
     let delivered_deadline_ms = saved_rebind
-        .then(|| session.delivered_rebind_deadline_ms(&card))
+        .then(|| session.delivered_rebind_deadline_ms(card))
         .flatten();
-    let ask_id = if detached {
-        session.raise_detached(card, &subject).await?
-    } else {
-        session.raise(card, &subject).await?
-    };
+    let ask_id = match request {
+        Request::Website(card) => {
+            session
+                .raise_grant(card, &subject, management.agent_grants(), detached)
+                .await
+        }
+        Request::Ordinary(card) if detached => session.raise_detached(card, &subject).await,
+        Request::Ordinary(card) => session.raise(card, &subject).await,
+    }?;
     crate::codemode::prepare_consent(&ask_id, kind).await?;
     #[cfg(windows)]
     if saved_rebind {
@@ -634,7 +664,8 @@ mod tests {
     use super::*;
     use crate::agent_grants::{
         AgentGrant, AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, AgentGrants,
-        BrowserTarget, GrantHolder, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
+        BrowserTarget, FilesystemAgentGrantStorage, GrantHolder, GrantSubject, GrantWriteDirection,
+        GrantWriteFailure, LegacyGrantSource, PendingGrantHealth,
     };
     use crate::browser_standing_grants::ManualWallClock;
     use crate::cingulate_client::desk::FileRegistryStore;
@@ -644,14 +675,15 @@ mod tests {
     use cerebellum_core::health::HealthState;
     use subc_protocol::{BindIdentity, Flags, Priority, RouteTarget, PROTOCOL_VERSION};
 
-    #[derive(Default)]
     struct GrantStorage {
-        inner: InMemoryAgentGrantStorage,
+        inner: FilesystemAgentGrantStorage,
         writes: std::sync::atomic::AtomicUsize,
         /// Refuse every write while set.
         refuse: std::sync::atomic::AtomicBool,
         /// Advance this wall clock by 1 ms once, after the next successful save.
         advance_on_save: std::sync::Mutex<Option<Arc<ManualWallClock>>>,
+        /// Let 1 ms pass on this elapsed clock once, after the next successful save.
+        suspend_on_save: std::sync::Mutex<Option<Arc<crate::agent_grants::TestWebsiteClock>>>,
     }
     impl AgentGrantStorage for GrantStorage {
         fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError> {
@@ -669,7 +701,44 @@ mod tests {
             if let Some(clock) = self.advance_on_save.lock().unwrap().take() {
                 clock.advance_ms(1);
             }
+            if let Some(clock) = self.suspend_on_save.lock().unwrap().take() {
+                clock.suspend_ms(1);
+            }
             Ok(())
+        }
+        fn save_with_recovery(
+            &self,
+            state: &AgentGrantStoreState,
+            direction: GrantWriteDirection,
+        ) -> Result<(), GrantWriteFailure> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(GrantWriteFailure::NotReplaced(
+                    AgentGrantStoreError::WriteFailed {
+                        detail: "refused by the test".into(),
+                    },
+                ));
+            }
+            let saved = self.inner.save_with_recovery(state, direction);
+            if saved.is_ok() {
+                if let Some(clock) = self.advance_on_save.lock().unwrap().take() {
+                    clock.advance_ms(1);
+                }
+                if let Some(clock) = self.suspend_on_save.lock().unwrap().take() {
+                    clock.suspend_ms(1);
+                }
+            }
+            saved
+        }
+        fn retry_recovery(&self) -> Result<(), AgentGrantStoreError> {
+            self.inner.retry_recovery()
+        }
+        fn retry_cleanup(&self) -> Result<(), AgentGrantStoreError> {
+            self.inner.retry_cleanup()
+        }
+        fn pending_health(&self) -> Option<PendingGrantHealth> {
+            self.inner.pending_health()
         }
     }
     impl LegacyGrantSource for GrantStorage {
@@ -684,6 +753,9 @@ mod tests {
         root: std::path::PathBuf,
         grant_storage: Arc<GrantStorage>,
         clock: Arc<ManualWallClock>,
+        /// The suspend-inclusive clock the grant store reads. Tests that let
+        /// time pass advance it together with `clock`.
+        uptime: Arc<crate::agent_grants::TestWebsiteClock>,
     }
     impl Fixture {
         fn new(unreadable: bool) -> Self {
@@ -698,9 +770,20 @@ mod tests {
                 std::fs::write(root.join("registry.json"), br#"{"version":99,"cards":[]}"#)
                     .unwrap();
             }
-            let service = ScriptedCingulate::new().accept_execution_reports();
-            let grant_storage = Arc::new(GrantStorage::default());
+            let service = ScriptedCingulate::new()
+                .accept_execution_reports()
+                .advertise_answer_uptime();
+            let grant_storage = Arc::new(GrantStorage {
+                inner: FilesystemAgentGrantStorage::new(
+                    root.join(crate::agent_grants::AGENT_GRANT_STORE_FILE),
+                ),
+                writes: Default::default(),
+                refuse: Default::default(),
+                advance_on_save: Default::default(),
+                suspend_on_save: Default::default(),
+            });
             let clock = Arc::new(ManualWallClock::at(100));
+            let uptime = crate::agent_grants::TestWebsiteClock::new();
             let mut planes = Planes::with_browser_config_journaling(
                 Arc::new(HealthState::default()),
                 None,
@@ -717,7 +800,7 @@ mod tests {
                         Some("machine-test".into()),
                     )
                     .with_clock(clock.clone())
-                    .with_test_website_clock(),
+                    .with_lease_clock(uptime.clone()),
                 )),
             );
             planes.browser = Arc::new(
@@ -752,7 +835,25 @@ mod tests {
                 root,
                 grant_storage,
                 clock,
+                uptime,
             }
+        }
+        /// Let `ms` pass on both the wall clock and the suspend-inclusive clock.
+        fn advance_ms(&self, ms: u64) {
+            self.clock.advance_ms(ms);
+            self.uptime.advance_ms(ms);
+        }
+        /// The suspend-inclusive reading an answer accepted now reports.
+        fn accepted_now_ms(&self) -> u64 {
+            self.uptime.now_ms()
+        }
+        /// The suspend-inclusive reading an answer reports if it was accepted
+        /// at wall time `at`, while both clocks have advanced together since.
+        fn accepted_at_ms(&self, at: u64) -> u64 {
+            use crate::browser_standing_grants::WallClock as _;
+            (self.uptime.now_ms() + at)
+                .checked_sub(self.clock.now_ms())
+                .unwrap()
         }
         async fn call(&self, method: &str, params: Value) -> Value {
             let frame = Frame::build_with_version(
@@ -1090,7 +1191,10 @@ mod tests {
     async fn open_grant_expired_thirty_minute_grant_asks_again() {
         let fixture = Fixture::new(false);
         fixture.grant(GrantSubject::Domain("example.com".into()), Some(1_800_100));
+        // Thirty minutes pass on the elapsed clock, which alone ends the
+        // temporary grant; the wall clock moves with it.
         fixture.clock.advance_ms(1_800_001);
+        fixture.uptime.advance_ms(1_800_001);
         fixture.raised("el_expired_retry");
         let reply = fixture.open().await;
         assert_eq!(reply["outcome"], "consent_pending", "{reply}");
@@ -1266,11 +1370,12 @@ mod tests {
                 )
                 .await;
             assert_eq!(reply["outcome"], "consent_pending", "{reply}");
-            fixture.clock.advance_ms(29 * 60_000);
+            fixture.advance_ms(29 * 60_000);
             fixture.service.then(
                 "consent.answers",
                 Reply::Result(json!({"records":[{"elicitation_id":"el_two_sites",
-                    "state":"answered","answered_choice_id":"allow_30m"}],"cursor":1})),
+                    "state":"answered","answered_choice_id":"allow_30m",
+                    "answered_uptime_ms":fixture.accepted_now_ms()}],"cursor":1})),
             );
             fixture
                 .service
@@ -1299,9 +1404,9 @@ mod tests {
                         second
                     ]
                 );
-                assert!(live
-                    .iter()
-                    .all(|row| row.granted_at_ms == 100 && row.expires_at_ms == Some(1_800_100)));
+                let settled_at = 100 + 29 * 60_000;
+                assert!(live.iter().all(|row| row.granted_at_ms == settled_at
+                    && row.expires_at_ms == Some(settled_at + 30 * 60_000)));
                 assert_eq!(durable.map(|state| state.grants), Some(Vec::new()));
             }
         }
@@ -1317,7 +1422,8 @@ mod tests {
             let fixture = Fixture::new(false);
             fixture.raised("el_browser_late");
             assert_eq!(fixture.open().await["outcome"], "consent_pending");
-            let record = json!({"elicitation_id":"el_browser_late","state":state,"answered_choice_id":choice});
+            let record = json!({"elicitation_id":"el_browser_late","state":state,"answered_choice_id":choice,
+                "answered_uptime_ms":fixture.accepted_now_ms()});
             fixture.service.then(
                 "consent.answers",
                 Reply::Result(json!({"records":[record],"cursor":1})),

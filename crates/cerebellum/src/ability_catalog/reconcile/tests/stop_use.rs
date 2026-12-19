@@ -1,4 +1,5 @@
 use super::{
+    fixture_io::catalog_io,
     grant_effects::{row, seed},
     *,
 };
@@ -150,11 +151,11 @@ async fn reset_to_lower_revision_drops_old_set_and_applies_new_ready_generation(
     let install = home.load();
     install.set_host_reviewed(true);
     let (bytes, old) = selectable(ROOT, "1.0.0", "old-store");
-    run(
+    catalog_io!(run(
         &install,
         &active(20, "old", std::slice::from_ref(&old), vec![bytes]),
         "old",
-    )
+    ))
     .await
     .unwrap();
     let identity = selected(&install, ROOT);
@@ -162,7 +163,7 @@ async fn reset_to_lower_revision_drops_old_set_and_applies_new_ready_generation(
 
     let (replacement, pin) = selectable(DEP, "1.0.0", "new-store");
     let reset = next(1, &[pin], vec![replacement]);
-    run(&install, &reset, "reset").await.unwrap();
+    catalog_io!(run(&install, &reset, "reset")).await.unwrap();
     assert_eq!(selected(&install, DEP).incarnation, "new-store");
     assert!(install.select(ROOT).unwrap().is_none());
     assert_eq!(

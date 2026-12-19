@@ -16,7 +16,7 @@ use crate::windows_launch::{
 use crate::{HealthState, JournalPersistence, Planes};
 use cerebellum_core::{
     identity::{AcceptedBindFacts, ProfileDisposition, SessionKind},
-    journal::FilesystemJournalStorage,
+    journal::{FilesystemJournalStorage, JournalError, LifecycleState},
 };
 use cerebellum_windows::identity::{
     native_pe_machine, HeldExecutable, SignatureSigner, SignatureStatus,
@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -694,4 +694,96 @@ async fn windows_browser_real_automatic_holds_verified_image_before_creation() {
 #[ignore = "requires provisioned native Chrome Stable on Windows"]
 async fn windows_browser_real_automatic_holds_verified_image_until_resume() {
     windows_automatic_completes_with_held_file(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires provisioned native Chrome Stable on Windows"]
+async fn windows_browser_real_automatic_refuses_final_image_mismatch_before_resume() {
+    assert!(!crate::test_browser::windows_headful_ci());
+    let _serial = SERVICE_TESTS.lock().await;
+    let provisioned = PathBuf::from(
+        std::env::var_os("CK_WINDOWS_BROWSER_CHROME").expect("provisioned Chrome Stable"),
+    );
+    let fixture = Fixture::new();
+    let selected = fixture.machine_image();
+    copy_application(provisioned.parent().unwrap(), selected.parent().unwrap());
+    let file_id =
+        |path: &Path| cerebellum_windows::file_identity(&fs::File::open(path).unwrap()).unwrap();
+    let held_id = file_id(&selected);
+    let different_id = file_id(&provisioned);
+    assert_ne!(held_id, different_id);
+
+    let child = Arc::new(OnceLock::new());
+    let hooks = AutomaticHooks {
+        map_final_image_id: Some(Arc::new({
+            let child = child.clone();
+            move |process, observed| {
+                assert_eq!(observed, held_id, "expected a native read of the held file");
+                let root = process.retain_job_member(process.pid()).unwrap();
+                assert!(!root.exit_signaled().unwrap());
+                child.set(root).expect("final image read must occur once");
+                crate::windows_launch::real_browser_tests::mark("final image reading");
+                // Change only the observed ID so the real comparison refuses.
+                different_id
+            }
+        })),
+        ..AutomaticHooks::default()
+    };
+    let (planes, _, trace) =
+        service_fixture(&fixture.0, fixture.roots(), automatic_choice(), hooks, None);
+    let launch = planes.launch_service.as_ref().unwrap();
+    let before = spawn_attempts_for_test();
+    let refusal = match launch.launch(&accepted(), "attempt") {
+        Err(refusal) => refusal,
+        Ok(LaunchedBrowser {
+            mut process,
+            mut cleanup,
+            ..
+        }) => {
+            process.wait_until_reaped().unwrap();
+            drop(process);
+            cleanup.set_terminal_outcome(BrowserSessionTerminalOutcome::Closed);
+            cleanup.after_reap().unwrap();
+            panic!("the final comparison let Chrome resume with a different image ID");
+        }
+    };
+    assert_eq!(
+        refusal,
+        json!({"outcome": "identity_unverifiable", "reason_code": "final_image_mismatch_undisclosed"})
+    );
+    assert_eq!(spawn_attempts_for_test(), before + 1);
+    assert_eq!(
+        *trace.events.lock().unwrap(),
+        [
+            "discovered",
+            "custody acquired",
+            "durable intent",
+            "barred commitment",
+            "final image reading",
+        ]
+    );
+    let child = child
+        .get()
+        .expect("final comparison must read the live child");
+    assert!(
+        child.exit_signaled().unwrap(),
+        "child must be reaped before refusal"
+    );
+
+    let journal = open_journal(&fixture.0);
+    let audit = journal.read_attempt(1).unwrap();
+    assert_eq!(audit.lifecycle, LifecycleState::Finalized);
+    assert!(!audit.recovery_supplied_terminal);
+    assert!(journal.active_launch_record(1).unwrap().is_none());
+    assert!(matches!(
+        journal.read_attempt(2),
+        Err(JournalError::ObligationUnknown)
+    ));
+    let intent = serde_json::from_slice(&audit.descriptor_bytes).unwrap();
+    let profile = crate::windows_launch::recovery::canonical_profile_path(&intent).unwrap();
+    assert!(
+        !profile.try_exists().unwrap(),
+        "disposable profile must be removed"
+    );
+    ResolutionWorkers::shared().wait_until_idle().await;
 }

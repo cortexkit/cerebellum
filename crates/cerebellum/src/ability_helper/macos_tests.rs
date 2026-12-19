@@ -101,21 +101,40 @@ async fn missing_installed_directory_refuses_without_spawning() {
 #[tokio::test]
 async fn verified_child_with_another_revision_is_refused_and_reaped() {
     let image = TestImage::new();
-    let mut fixture = fixture(PEER_OK);
-    let spawned = observe_spawn(&mut fixture);
-    let manager = Manager::with_directory(
-        UnitKind::Fda,
-        "different-revision".into(),
-        Arc::new(AbilityHelperLauncher { fixture }),
-        Some(image.0.clone()),
-    );
+    let manager_for = |revision: &str| {
+        let mut fixture = fixture("unhardened_peer_child");
+        let spawned = observe_spawn(&mut fixture);
+        let manager = Manager::with_directory(
+            UnitKind::Fda,
+            revision.into(),
+            Arc::new(AbilityHelperLauncher { fixture }),
+            Some(image.0.clone()),
+        );
+        (manager, spawned)
+    };
+
+    // macOS validates the large test binary on first launch. The matching
+    // revision must get past Hello, but the helper still refuses a test
+    // process without the hardened runtime. A wrong revision must stop sooner.
+    let (matching, spawned) = manager_for(CHILD_COMMIT);
+    let deadline = Instant::now() + crate::test_support::HANG_GUARD;
+    let reply = matching.request(status(), deadline, &gate()).await;
+    let (path, child) = spawned.lock().unwrap().take().expect("matching child");
+    assert_eq!(path, image.path());
     assert!(matches!(
-        manager
-            .request(status(), Instant::now() + BOUND, &gate())
-            .await,
-        Err(Failure::RevisionMismatch)
+        reply.expect("matching revision"),
+        Completion::Reply(Reply::Error {
+            code: ErrorCode::HelperUnverified
+        })
     ));
-    let (path, child) = spawned.lock().unwrap().take().unwrap();
+    child.wait_until_reaped().await;
+
+    let (manager, spawned) = manager_for("different-revision");
+    let result = manager
+        .request(status(), Instant::now() + BOUND, &gate())
+        .await;
+    assert_eq!(result.err(), Some(Failure::RevisionMismatch));
+    let (path, child) = spawned.lock().unwrap().take().expect("mismatched child");
     assert_eq!(path, manager.executable_path().unwrap());
     child.wait_until_reaped().await;
 }

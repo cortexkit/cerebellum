@@ -408,7 +408,10 @@ mod wire {
                 #[cfg(target_os = "macos")]
                 {
                     let label = match permission {
-                        "accessibility" => "Accessibility",
+                        "accessibility" => {
+                            crate::computer_capability::permissions::running_accessibility_pane_name(
+                            )
+                        }
                         "input_monitoring" => "Input Monitoring",
                         "screen_recording" => "Screen Recording",
                         _ => panic!("unknown permission {permission}"),
@@ -729,5 +732,94 @@ fn linux_unmeasured_down_gestures_are_withheld_even_with_all_reviews_bound() {
     for row in [TakeoverClick, TakeoverDrag] {
         assert!(!Keys::row_reviewed(row, all_reviews_bound, false));
         assert!(Keys::row_reviewed(row, all_reviews_bound, true));
+    }
+}
+
+mod accessibility_pane {
+    use crate::computer_capability::permissions::{
+        accessibility_pane_name, accessibility_regrant_remedy,
+    };
+
+    #[test]
+    fn macos_26_names_the_accessibility_pane() {
+        assert_eq!(accessibility_pane_name(Some(26)), "Accessibility");
+    }
+
+    #[test]
+    fn macos_27_names_the_renamed_pane() {
+        assert_eq!(
+            accessibility_pane_name(Some(27)),
+            "Device Control and Data Access"
+        );
+    }
+
+    #[test]
+    fn macos_28_keeps_the_renamed_pane() {
+        assert_eq!(
+            accessibility_pane_name(Some(28)),
+            "Device Control and Data Access"
+        );
+    }
+
+    #[test]
+    fn an_unread_version_names_both_panes() {
+        assert_eq!(
+            accessibility_pane_name(None),
+            "Device Control and Data Access (called Accessibility before macOS 27)"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn other_platforms_keep_the_accessibility_wording() {
+        assert_eq!(
+            crate::computer_capability::permissions::running_accessibility_pane_name(),
+            "Accessibility"
+        );
+    }
+
+    #[test]
+    fn the_macos_regrant_remedy_names_the_running_pane() {
+        assert_eq!(
+            accessibility_regrant_remedy("macos", Some(26)),
+            "On macOS, this module may not read other applications' accessibility trees; the \
+             Accessibility permission must be granted to it again"
+        );
+        assert_eq!(
+            accessibility_regrant_remedy("macos", Some(27)),
+            "On macOS, this module may not read other applications' accessibility trees; the \
+             Device Control and Data Access permission must be granted to it again"
+        );
+    }
+
+    #[test]
+    fn the_macos_regrant_remedy_without_a_version_names_both_panes() {
+        assert_eq!(
+            accessibility_regrant_remedy("macos", None),
+            "On macOS, this module may not read other applications' accessibility trees; grant \
+             it access again in Device Control and Data Access (called Accessibility before \
+             macOS 27)"
+        );
+    }
+
+    #[test]
+    fn the_windows_regrant_remedy_is_the_windows_permission_remedy() {
+        assert_eq!(
+            accessibility_regrant_remedy("windows", None),
+            "On Windows, run cerebellum and the target app without administrator privileges in \
+             the same interactive desktop session, then restart cerebellum; if the permission is \
+             still unavailable, report it"
+        );
+    }
+
+    #[test]
+    fn the_linux_regrant_remedy_names_no_other_platform() {
+        let remedy = accessibility_regrant_remedy("linux", None);
+        assert_eq!(
+            remedy,
+            "this module may not read other applications' accessibility trees; restore that \
+             access in the desktop session, then read again"
+        );
+        assert!(!remedy.contains("macOS") && !remedy.contains("Windows"));
     }
 }

@@ -12,6 +12,9 @@ use crate::computer_grants::{
 use super::*;
 
 mod durable_projection;
+mod elapsed_only;
+#[cfg(unix)]
+mod pending_write;
 
 const NOW: u64 = 1_000;
 const MACHINE: &str = "this-machine";
@@ -19,6 +22,8 @@ const MACHINE: &str = "this-machine";
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
+        #[cfg(unix)]
+        clear_grant_write_faults();
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "agent-grants-tests-{}-{}",
@@ -31,6 +36,8 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        clear_grant_write_faults();
         let _ = fs::remove_dir_all(&self.0);
     }
 }

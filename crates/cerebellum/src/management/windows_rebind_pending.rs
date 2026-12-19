@@ -524,7 +524,7 @@ fn save_question(
 pub(crate) mod fixture {
     use super::*;
     use crate::cingulate_client::{
-        card::{consent_request, CardKind},
+        card::CardRequest,
         desk::{
             ApplyFailed, CardLifecycle, ConsentDesk, DrainReport, FileRegistryStore, RegistryStore,
             CINGULATE_RAISED_FILE,
@@ -676,14 +676,9 @@ pub(crate) mod fixture {
         let desk = ConsentDesk::new(Arc::new(peer)).with_clock(Arc::new(move || now));
         let live = live();
         let mut session = desk.session(&live).await.unwrap();
-        let request = consent_request(
-            CardKind::ProfileReidentification,
-            &question.body,
-            question.deadline,
-            None,
-            None,
-        )
-        .unwrap();
+        let request =
+            CardRequest::profile_reidentification(&question.body, question.deadline, None, None)
+                .unwrap();
         let raised_id = session.raise(request, &question.subject()).await.unwrap();
         assert_eq!(raised_id, ask_id);
         let card = desk.raised(ask_id).unwrap();

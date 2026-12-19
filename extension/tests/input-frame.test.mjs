@@ -144,10 +144,60 @@ test("guarded key readback happens after the matching release and leaves no clea
   const { f, act, end, seen, blurOnInput } = await guardedKeyboard(t);
   blurOnInput();
   await assert.rejects(act(end), error => error.reason === "type_focus_not_ready" && error.detail.input_dispatched === true);
-  const events = input(f).map(call => call[3]);
+  const events = input(f).map(([, , , { timestamp: _timestamp, ...params }]) => params);
   assert.deepEqual(events, ["keyDown", "keyUp"].map(type => ({ type, key: "End", code: "End", windowsVirtualKeyCode: 35 })));
   assert.equal(seen[seen.indexOf("Input.dispatchKeyEvent") - 1], "Runtime.callFunctionOn");
   assert.ok(seen.slice(seen.lastIndexOf("Input.dispatchKeyEvent") + 1).includes("Runtime.callFunctionOn"));
+});
+
+const lineBreakPair = [
+  { method: "Input.dispatchKeyEvent", params: { type: "rawKeyDown", key: "Unidentified", commands: ["insertLineBreak"], focusBackendNodeId: 31 } },
+  { method: "Input.dispatchKeyEvent", params: { type: "keyUp", key: "Unidentified" } },
+];
+
+async function lineBreakTarget(t, kind) {
+  const { f, act, seen } = await guardedKeyboard(t);
+  class HTMLInputElement {}
+  class HTMLTextAreaElement {}
+  const field = kind === "input" ? new HTMLInputElement() : kind === "textarea" ? new HTMLTextAreaElement() : { isContentEditable: true };
+  const root = { activeElement: field };
+  Object.assign(field, { ownerDocument: { hasFocus: () => true }, getRootNode: () => root });
+  Object.defineProperty(field, "value", { get() { throw new Error("Focus sampling must not read the field value"); } });
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method !== "Runtime.callFunctionOn") return send(target, method, params);
+    seen.push(method);
+    assert.equal(params.objectId, "isolated-field");
+    const sample = runInNewContext(`(${params.functionDeclaration})`, { HTMLInputElement, HTMLTextAreaElement });
+    return Promise.resolve({ result: { value: sample.call(field) } });
+  };
+  return { f, act, root, seen };
+}
+
+test("a guarded line break on a focused single-line input sends neither key event", async t => {
+  const { f, act, seen } = await lineBreakTarget(t, "input");
+  const result = await act(lineBreakPair);
+  assert.equal(input(f).length, 0);
+  assert.equal(seen.filter(method => method === "Runtime.callFunctionOn").length, 1, "one bound focus sample decides whether to type");
+  assert.deepEqual(result.results.slice(1), [{ result: {} }, { result: {} }]);
+});
+
+test("guarded line breaks keep both key events on textarea and contenteditable targets", async t => {
+  for (const kind of ["textarea", "contenteditable"]) {
+    const { f, act, seen } = await lineBreakTarget(t, kind);
+    await act(lineBreakPair);
+    assert.deepEqual(input(f).map(call => call[3].type), ["rawKeyDown", "keyUp"], kind);
+    assert.deepEqual(input(f)[0][3].commands, ["insertLineBreak"], kind);
+    assert.equal(seen[seen.indexOf("Input.dispatchKeyEvent") - 1], "Runtime.callFunctionOn", kind);
+    assert.equal(seen.filter(method => method === "Runtime.callFunctionOn").length, 2, kind);
+  }
+});
+
+test("a line-break target without verified focus refuses before either key event", async t => {
+  const { f, act, root } = await lineBreakTarget(t, "input");
+  root.activeElement = {};
+  await assert.rejects(act(lineBreakPair), { reason: "type_focus_not_ready" });
+  assert.equal(input(f).length, 0);
 });
 
 function tabPair(shift = false) {
@@ -220,7 +270,7 @@ for (const shift of [false, true]) {
   test(`guarded ${name} confirms a new local focus after the pair`, async t => {
     const { f, act, seen, samples } = await tabReadback(t, ({ document, next }) => { document.activeElement = next; });
     await act(tabPair(shift));
-    assert.deepEqual(input(f).map(call => call[3]), tabPair(shift).map(({ params: { focusBackendNodeId, ...params } }) => params));
+    assert.deepEqual(input(f).map(([, , , { timestamp: _timestamp, ...params }]) => params), tabPair(shift).map(({ params: { focusBackendNodeId, ...params } }) => params));
     assert.deepEqual(samples, ["before input", "after release"]);
     assert.equal(seen[seen.indexOf("Input.dispatchKeyEvent") - 1], "Runtime.callFunctionOn");
   });
@@ -532,5 +582,7 @@ test("a passive row press sends the fractional point immediately after the final
   assert.deepEqual(seen.filter(({ method }) => method === "DOMDebugger.getEventListeners").map(({ params }) => params.objectId), ["node-7", "node-8"]);
   assert.equal(seen[pressIndex - 1].method, "Runtime.callFunctionOn");
   assert.deepEqual(seen[pressIndex - 1].params.arguments, [{ value: 10.25 }, { value: 20.125 }, { objectId: "node-8" }, { objectId: "node-9" }]);
-  assert.deepEqual(seen[pressIndex].params, { ...press.params, x: 10.25, y: 20.125 });
+  const { timestamp, ...params } = seen[pressIndex].params;
+  assert.ok(Number.isFinite(timestamp));
+  assert.deepEqual(params, { ...press.params, x: 10.25, y: 20.125 });
 });
