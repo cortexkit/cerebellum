@@ -359,7 +359,7 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # (minted by SUBC after its source reviews;
 # audits/macos-ability-readers-review-key-eee514ae.md).
 # The readers binding line goes directly below this line.
-export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@02fa9d0c4
+export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@92db47e1e
 
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
