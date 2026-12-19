@@ -7,12 +7,19 @@ struct Script {
     /// What the handle reports when it is read again, if not the same.
     handle_later: Option<Option<HandlePackage>>,
     registration: Registration,
+    /// What `QueryFullProcessImageNameW` reports.
+    image: String,
+    /// The long form `GetLongPathNameW` gives for a path; any other path has
+    /// no long form and fails to read.
+    long_names: Vec<(String, String)>,
     logon: Result<(), PackageCheckError>,
     asked: Vec<&'static str>,
 }
 
 const CALCULATOR_FULL_NAME: &str = "Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe";
 const CALCULATOR_FAMILY: &str = "Microsoft.WindowsCalculator_8wekyb3d8bbwe";
+const CALCULATOR_FOLDER: &str =
+    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe";
 const MICROSOFT: &str =
     "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US";
 
@@ -37,7 +44,11 @@ impl Script {
                 status_ok: true,
                 external_location: false,
                 mutable_location: false,
+                installed_path: CALCULATOR_FOLDER.into(),
+                effective_path: Some(CALCULATOR_FOLDER.into()),
             },
+            image: format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe"),
+            long_names: Vec::new(),
             logon: Ok(()),
             asked: Vec::new(),
         }
@@ -58,6 +69,9 @@ impl Script {
             "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US".into();
         script.registration.display_name = "Settings".into();
         script.registration.signature_kind = SIGNATURE_KIND_SYSTEM;
+        script.registration.installed_path = r"C:\Windows\ImmersiveControlPanel".into();
+        script.registration.effective_path = Some(r"C:\Windows\ImmersiveControlPanel".into());
+        script.image = r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe".into();
         script
     }
 
@@ -95,6 +109,20 @@ impl PackageReads for Script {
         Ok(self.registration.clone())
     }
 
+    fn image_path(&mut self) -> Result<String, PackageCheckError> {
+        self.asked.push("image_path");
+        Ok(self.image.clone())
+    }
+
+    fn long_path(&mut self, path: &str) -> Result<String, PackageCheckError> {
+        self.asked.push("long_path");
+        self.long_names
+            .iter()
+            .find(|(short, _)| short == path)
+            .map(|(_, long)| long.clone())
+            .ok_or(PackageCheckError::Unreadable)
+    }
+
     fn console_logon(&mut self) -> Result<(), PackageCheckError> {
         self.asked.push("console_logon");
         self.logon
@@ -106,11 +134,12 @@ fn refused(reason: PackageRefusal) -> Result<Option<VerifiedPackage>, PackageChe
 }
 
 /// Every reading a verified package takes, in order. None reads its files.
-const VERIFIED_READS: [&str; 7] = [
+const VERIFIED_READS: [&str; 8] = [
     "start_time",
     "handle_package",
     "start_time",
     "registration",
+    "image_path",
     "console_logon",
     "handle_package",
     "start_time",
@@ -331,6 +360,142 @@ fn a_package_with_a_mutable_folder_has_writable_files() {
     assert!(!script.asked.contains(&"console_logon"));
 }
 
+fn image_outside() -> Result<Option<VerifiedPackage>, PackageCheckError> {
+    refused(PackageRefusal::ImageOutsidePackage)
+}
+
+#[test]
+fn a_program_started_under_the_package_identity_from_outside_its_folder_is_refused() {
+    // `Invoke-CommandInDesktopPackage` gives any program the package's
+    // identity; the registration and the handle then look like the real app.
+    for image in [
+        r"C:\Users\me\AppData\Local\Temp\lookalike.exe",
+        r"C:\Program Files\WindowsApps\Contoso.Other_1.0.0.0_x64__abcdefghjkmnp\CalculatorApp.exe",
+        r"D:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe\CalculatorApp.exe",
+        r"\\server\share\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe\CalculatorApp.exe",
+        r"\\?\UNC\server\share\CalculatorApp.exe",
+        r"CalculatorApp.exe",
+        // `..` would climb back out of the folder.
+        r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe\..\lookalike.exe",
+        // The folder itself is not a program inside it.
+        CALCULATOR_FOLDER,
+        // A dotless i folds to I only outside ASCII; a folder named this way
+        // is another folder.
+        r"C:\Program Fıles\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe\CalculatorApp.exe",
+    ] {
+        let mut script = Script::calculator();
+        script.image = image.into();
+        assert_eq!(script.run(), image_outside(), "{image}");
+        assert!(!script.asked.contains(&"console_logon"), "{image}");
+    }
+}
+
+#[test]
+fn a_sibling_folder_that_shares_the_install_folders_name_as_a_prefix_is_outside() {
+    let mut script = Script::calculator();
+    script.image = format!(r"{CALCULATOR_FOLDER}Evil\CalculatorApp.exe");
+    assert_eq!(script.run(), image_outside());
+    let mut script = Script::calculator();
+    script.registration.effective_path = None;
+    script.registration.installed_path = r"C:\Apps\App".into();
+    script.image = r"C:\Apps\AppEvil\App.exe".into();
+    assert_eq!(script.run(), image_outside());
+}
+
+#[test]
+fn a_program_inside_the_install_folder_is_verified_in_every_spelling() {
+    for image in [
+        format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe"),
+        format!(r"{CALCULATOR_FOLDER}\Sub\Folder\Helper.exe"),
+        format!(r"\\?\{CALCULATOR_FOLDER}\CalculatorApp.exe"),
+        format!(r"\??\{CALCULATOR_FOLDER}\CalculatorApp.exe"),
+        format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe").to_lowercase(),
+        format!(r"{CALCULATOR_FOLDER}\\CalculatorApp.exe"),
+    ] {
+        let mut script = Script::calculator();
+        script.registration.effective_path = None;
+        script.image = image.clone();
+        assert!(matches!(script.run(), Ok(Some(_))), "{image}");
+        assert!(!script.asked.contains(&"long_path"), "{image}");
+    }
+    // A trailing separator on the recorded folder changes nothing.
+    let mut script = Script::calculator();
+    script.registration.installed_path = format!(r"{CALCULATOR_FOLDER}\");
+    script.registration.effective_path = None;
+    assert!(matches!(script.run(), Ok(Some(_))));
+}
+
+#[test]
+fn a_program_inside_the_effective_folder_is_verified() {
+    let mut script = Script::calculator();
+    script.registration.installed_path = r"C:\Program Files\WindowsApps\Elsewhere".into();
+    script.registration.effective_path = Some(CALCULATOR_FOLDER.into());
+    assert!(matches!(script.run(), Ok(Some(_))));
+    // Without the effective folder the same program is outside.
+    script = Script::calculator();
+    script.registration.installed_path = r"C:\Program Files\WindowsApps\Elsewhere".into();
+    script.registration.effective_path = None;
+    assert_eq!(script.run(), image_outside());
+}
+
+#[test]
+fn a_short_name_spelling_of_a_program_inside_the_folder_is_verified() {
+    let short = r"C:\PROGRA~1\WINDOW~1\MICROS~1.WIN\CalculatorApp.exe";
+    let mut script = Script::calculator();
+    script.image = format!(r"\\?\{short}");
+    script.long_names = vec![(
+        short.into(),
+        format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe"),
+    )];
+    assert!(matches!(script.run(), Ok(Some(_))));
+    assert!(script.asked.contains(&"long_path"));
+    // Short names on the recorded folder are read the same way.
+    let mut script = Script::calculator();
+    script.registration.installed_path = r"C:\PROGRA~1\WINDOW~1\MICROS~1.WIN".into();
+    script.registration.effective_path = None;
+    script.long_names = vec![(
+        r"C:\PROGRA~1\WINDOW~1\MICROS~1.WIN".into(),
+        CALCULATOR_FOLDER.into(),
+    )];
+    assert!(matches!(script.run(), Ok(Some(_))));
+    // A short name whose long form lies elsewhere is outside.
+    let mut script = Script::calculator();
+    script.image = r"C:\Users\me\LOOKAL~1\CalculatorApp.exe".into();
+    script.long_names = vec![(
+        script.image.clone(),
+        r"C:\Users\me\lookalike folder\CalculatorApp.exe".into(),
+    )];
+    assert_eq!(script.run(), image_outside());
+}
+
+#[test]
+fn an_unreadable_long_name_or_install_folder_is_unreadable() {
+    let mut script = Script::calculator();
+    script.image = r"C:\PROGRA~1\WINDOW~1\MICROS~1.WIN\CalculatorApp.exe".into();
+    assert_eq!(script.run(), Err(PackageCheckError::Unreadable));
+    assert!(!script.asked.contains(&"console_logon"));
+    for installed in ["", r"C:\", r"\\server\share\App", "relative"] {
+        let mut script = Script::calculator();
+        script.registration.installed_path = installed.into();
+        assert_eq!(
+            script.run(),
+            Err(PackageCheckError::Unreadable),
+            "{installed}"
+        );
+    }
+}
+
+#[test]
+fn the_install_folder_is_checked_after_the_registration_refusals() {
+    // A program outside the folder in a package that is refused anyway gets
+    // the registration's own refusal, and its image is never read.
+    let mut script = Script::calculator();
+    script.registration.external_location = true;
+    script.image = r"C:\Users\me\lookalike.exe".into();
+    assert_eq!(script.run(), refused(PackageRefusal::ExternalLocation));
+    assert!(!script.asked.contains(&"image_path"));
+}
+
 #[test]
 fn a_package_without_a_publisher_is_unreadable() {
     let mut script = Script::calculator();
@@ -356,6 +521,7 @@ fn a_failed_console_logon_check_ends_the_package_check() {
                 "handle_package",
                 "start_time",
                 "registration",
+                "image_path",
                 "console_logon"
             ]
         );
@@ -370,6 +536,7 @@ fn reasons_are_the_approved_words() {
             PackageRefusal::ExternalLocation,
             PackageRefusal::FilesWritable,
             PackageRefusal::StatusBad,
+            PackageRefusal::ImageOutsidePackage,
         ]
         .map(PackageRefusal::reason),
         [
@@ -377,7 +544,14 @@ fn reasons_are_the_approved_words() {
             "package_external_location",
             "package_files_writable",
             "package_status_bad",
+            "package_external_location",
         ]
+    );
+    // A program outside the install folder is told apart only internally:
+    // the agent reads the same words as for a declared external location.
+    assert_eq!(
+        PackageRefusal::ImageOutsidePackage.remedy(),
+        PackageRefusal::ExternalLocation.remedy()
     );
 }
 #[test]

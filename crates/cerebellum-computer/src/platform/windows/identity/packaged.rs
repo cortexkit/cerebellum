@@ -6,12 +6,15 @@
 //! it never falls back to the classic executable identity.
 //!
 //! A packaged app is trusted through Windows' own install records: the
-//! package identity Windows reports for the running process, and the current
-//! user's registration of that package. Its install files are never read:
-//! Windows keeps the Store's `WindowsApps` folder unreadable to ordinary
-//! programs, and only a package that the Microsoft Store or Windows itself
-//! signed is accepted, so a program running as the person can't have
-//! registered it under a lookalike name.
+//! package identity Windows reports for the running process, the current
+//! user's registration of that package, and the path of the program the
+//! process runs. Its install files are never opened: Windows keeps the
+//! Store's `WindowsApps` folder unreadable to ordinary programs. Only a
+//! package that the Microsoft Store or Windows itself signed is accepted, so
+//! a program running as the person can't have registered it under a
+//! lookalike name. Registration alone is not enough, though: Windows lets
+//! any program be started under an installed package's identity, so the
+//! running program must also lie inside the package's install folder.
 use super::Principal;
 
 /// `Windows.ApplicationModel.PackageSignatureKind.Store`.
@@ -39,6 +42,12 @@ pub enum PackageRefusal {
     FilesWritable,
     /// Windows reports the package as tampered, modified or otherwise unhealthy.
     StatusBad,
+    /// The running program is not inside the package's install folder: a
+    /// program started under the package's identity, for example with
+    /// `Invoke-CommandInDesktopPackage`, that is not the package's own code.
+    /// The agent sees the same reason and remedy as [`Self::ExternalLocation`]:
+    /// both say the app runs from files outside the protected app folders.
+    ImageOutsidePackage,
 }
 
 impl PackageRefusal {
@@ -46,7 +55,7 @@ impl PackageRefusal {
     pub fn reason(self) -> &'static str {
         match self {
             Self::NotStoreSigned => "package_not_store_signed",
-            Self::ExternalLocation => "package_external_location",
+            Self::ExternalLocation | Self::ImageOutsidePackage => "package_external_location",
             Self::FilesWritable => "package_files_writable",
             Self::StatusBad => "package_status_bad",
         }
@@ -56,7 +65,7 @@ impl PackageRefusal {
     pub fn remedy(self) -> &'static str {
         match self {
             Self::NotStoreSigned => "this Windows packaged app is not signed by the Microsoft Store or Windows (for example a developer-mode or sideloaded app), so it can't be used; nothing was done",
-            Self::ExternalLocation => "this Windows packaged app runs from files outside the protected app folders, so it can't be used; nothing was done",
+            Self::ExternalLocation | Self::ImageOutsidePackage => "this Windows packaged app runs from files outside the protected app folders, so it can't be used; nothing was done",
             Self::FilesWritable => "this Windows packaged app keeps a copy of its files that programs running as the person can change, so it can't be used; nothing was done",
             Self::StatusBad => "Windows reports this packaged app as damaged or modified, so it can't be used; nothing was done. Repairing or reinstalling it may help",
         }
@@ -105,6 +114,10 @@ pub struct Registration {
     pub external_location: bool,
     /// The package declares a mutable location (`MutablePath`).
     pub mutable_location: bool,
+    /// `Package.InstalledPath`: the folder Windows installed the package to.
+    pub installed_path: String,
+    /// `Package.EffectivePath`, when Windows reports one.
+    pub effective_path: Option<String>,
 }
 
 /// The readings the package check takes, in the order it needs them. A
@@ -119,6 +132,13 @@ pub trait PackageReads {
     /// The current user's registration of `full_name`, from Windows'
     /// package manager.
     fn registration(&mut self, full_name: &str) -> Result<Registration, PackageCheckError>;
+    /// `QueryFullProcessImageNameW` on the retained handle: the path of the
+    /// program the process runs.
+    fn image_path(&mut self) -> Result<String, PackageCheckError>;
+    /// The long form of `path`, with every 8.3 short name replaced by its
+    /// long name. Asked only for a path with a name that may be a short
+    /// name.
+    fn long_path(&mut self, path: &str) -> Result<String, PackageCheckError>;
     /// Confirm that the console's signed-in person is the one this process
     /// runs for, the same logon check every app's identity read takes.
     fn console_logon(&mut self) -> Result<(), PackageCheckError>;
@@ -157,6 +177,116 @@ fn full_name_family(full_name: &str) -> Option<String> {
         .then(|| format!("{name}_{publisher_id}"))
 }
 
+/// An absolute path on a drive letter, as the names a folder comparison
+/// needs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DrivePath {
+    /// The drive letter, upper-cased.
+    drive: char,
+    /// Every name after the drive's root, without empty names, so a trailing
+    /// separator or a doubled one changes nothing.
+    names: Vec<String>,
+}
+
+impl DrivePath {
+    /// Read `C:\…`, `\\?\C:\…` or `\??\C:\…`; the last two name the same file
+    /// as the first. Anything else (a UNC share, a device path, a relative
+    /// path, `.` or `..` names, `/` separators, or text a lossy conversion
+    /// replaced) is not compared at all, so it can never match.
+    fn parse(path: &str) -> Option<Self> {
+        let rest = path
+            .strip_prefix(r"\\?\")
+            .or_else(|| path.strip_prefix(r"\??\"))
+            .unwrap_or(path);
+        let mut chars = rest.chars();
+        let drive = chars.next().filter(char::is_ascii_alphabetic)?;
+        let rest = chars.as_str().strip_prefix(":\\")?;
+        if rest.contains(['/', '\u{FFFD}', '\0']) {
+            return None;
+        }
+        let names: Vec<String> = rest
+            .split('\\')
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if names.iter().any(|name| name == "." || name == "..") {
+            return None;
+        }
+        Some(Self {
+            drive: drive.to_ascii_uppercase(),
+            names,
+        })
+    }
+
+    /// The plain DOS spelling, for the long-name reading.
+    fn dos(&self) -> String {
+        let mut path = format!("{}:", self.drive);
+        for name in &self.names {
+            path.push('\\');
+            path.push_str(name);
+        }
+        if self.names.is_empty() {
+            path.push('\\');
+        }
+        path
+    }
+
+    /// Whether `self` is a file or folder strictly inside `folder`. Names are
+    /// compared whole, so `…\App` never contains `…\AppEvil\x.exe`. Case is
+    /// folded for ASCII letters only: folding more than Windows does could
+    /// make two different folders equal, while folding less can only refuse.
+    fn inside(&self, folder: &Self) -> bool {
+        self.drive == folder.drive
+            && !folder.names.is_empty()
+            && self.names.len() > folder.names.len()
+            && folder
+                .names
+                .iter()
+                .zip(&self.names)
+                .all(|(folder, name)| folder.eq_ignore_ascii_case(name))
+    }
+}
+
+/// `path` read as a drive path, with any 8.3 short names replaced by their
+/// long names. Only a name with a `~` can be a short name Windows made up,
+/// so a path without one is taken as it is and nothing more is read.
+fn long_drive_path<R: PackageReads>(
+    reads: &mut R,
+    path: &str,
+) -> Result<Option<DrivePath>, PackageCheckError> {
+    let Some(parsed) = DrivePath::parse(path) else {
+        return Ok(None);
+    };
+    if !parsed.names.iter().any(|name| name.contains('~')) {
+        return Ok(Some(parsed));
+    }
+    Ok(DrivePath::parse(&reads.long_path(&parsed.dos())?))
+}
+
+/// Whether the running program lies inside the package's install folder or
+/// the folder Windows runs it from. Windows gives any program the package's
+/// identity when it is started inside the package (for example with
+/// `Invoke-CommandInDesktopPackage`), so the identity alone does not prove
+/// that the package's own code is running. Both paths are Windows' own
+/// records; no file is opened.
+fn image_inside_package<R: PackageReads>(
+    reads: &mut R,
+    registration: &Registration,
+) -> Result<bool, PackageCheckError> {
+    let image = reads.image_path()?;
+    let installed = long_drive_path(reads, &registration.installed_path)?
+        .filter(|folder| !folder.names.is_empty())
+        .ok_or(PackageCheckError::Unreadable)?;
+    let mut folders = vec![installed];
+    if let Some(effective) = registration.effective_path.as_deref() {
+        folders.extend(long_drive_path(reads, effective)?);
+    }
+    let Some(image) = long_drive_path(reads, &image)? else {
+        return Ok(false);
+    };
+    Ok(folders.iter().any(|folder| image.inside(folder)))
+}
+
 /// Verify a packaged process from Windows' own records, in the approved
 /// order:
 ///
@@ -165,7 +295,8 @@ fn full_name_family(full_name: &str) -> Option<String> {
 ///    full name's own family, publisher id included;
 /// 2. the current user's registration of that full name: signed by the Store
 ///    or Windows and not a developer-mode registration, a healthy status, no
-///    external location and no mutable folder;
+///    external location and no mutable folder; and the running program
+///    inside the registration's install folder;
 /// 3. the publisher, which the approval binds together with the family;
 /// 4. the console logon;
 /// 5. the handle's package identity read again and unchanged, and the same
@@ -219,6 +350,9 @@ pub fn verify_package<R: PackageReads>(
     // would mean reading the folder, so any declared mutable folder refuses.
     if registration.mutable_location {
         return Err(Refused(PackageRefusal::FilesWritable));
+    }
+    if !image_inside_package(reads, &registration)? {
+        return Err(Refused(PackageRefusal::ImageOutsidePackage));
     }
 
     // 3. The publisher is part of the identity.

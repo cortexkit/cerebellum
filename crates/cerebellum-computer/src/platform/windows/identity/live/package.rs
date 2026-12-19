@@ -2,7 +2,7 @@
 //!
 //! Every reading here comes from the retained process handle or from the
 //! current user's registration of the package that handle names, as Windows'
-//! package manager records it. The package's install files are never read:
+//! package manager records it. The package's install files are never opened:
 //! Windows keeps the Store's `WindowsApps` folder unreadable to ordinary
 //! programs. The order of the checks and the refusals live in
 //! `identity::packaged`.
@@ -17,7 +17,7 @@ use crate::platform::windows::identity::packaged::{
 };
 use crate::platform::windows::identity::{protected_surface, shell_image};
 use cerebellum_windows::{
-    current_user_package_registration, desk_note, desk_step, RetainedProcessHandle,
+    current_user_package_registration, desk_note, desk_step, long_path_name, RetainedProcessHandle,
 };
 use std::time::Instant;
 
@@ -169,13 +169,22 @@ impl PackageReads for LiveReads<'_> {
                 crate::platform::windows::identity::packaged::SIGNATURE_KIND_STORE
                     | crate::platform::windows::identity::packaged::SIGNATURE_KIND_SYSTEM
             ) {
-                format!("{:?}", facts.installed_path)
+                format!("{:?} effective={:?}", facts.installed_path, facts.effective_path)
             } else {
                 "(not shown)".to_owned()
             },
             facts.mutable_path.is_some(),
             facts.external_paths.len()
         );
+        // The registration's paths come from Windows' text fields, so they
+        // are always valid Unicode.
+        let path_text = |path: &std::path::Path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or(PackageCheckError::Unreadable)
+        };
+        let installed_path = path_text(&facts.installed_path)?;
+        let effective_path = facts.effective_path.as_deref().map(path_text).transpose()?;
         Ok(Registration {
             full_name: facts.full_name,
             family: facts.family,
@@ -187,7 +196,28 @@ impl PackageReads for LiveReads<'_> {
             status_ok: facts.status_ok,
             external_location: !facts.external_paths.is_empty(),
             mutable_location: facts.mutable_path.is_some(),
+            installed_path,
+            effective_path,
         })
+    }
+
+    fn image_path(&mut self) -> Result<String, PackageCheckError> {
+        let path = desk_step!(
+            "package.QueryFullProcessImageNameW",
+            self.limited.image_path()
+        )
+        .map_err(|_| PackageCheckError::Unreadable)?;
+        // A path that is not valid Unicode is never compared after a lossy
+        // conversion, which could make two different paths equal.
+        path.into_os_string()
+            .into_string()
+            .map_err(|_| PackageCheckError::Unreadable)
+    }
+
+    fn long_path(&mut self, path: &str) -> Result<String, PackageCheckError> {
+        time_left(self.deadline)?;
+        desk_step!("package.GetLongPathNameW", long_path_name(path))
+            .map_err(|_| PackageCheckError::Unreadable)
     }
 
     fn console_logon(&mut self) -> Result<(), PackageCheckError> {

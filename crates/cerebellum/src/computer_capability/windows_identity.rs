@@ -518,6 +518,7 @@ mod tests {
             PackageRefusal::ExternalLocation,
             PackageRefusal::FilesWritable,
             PackageRefusal::StatusBad,
+            PackageRefusal::ImageOutsidePackage,
         ] {
             let inventory = IdentityInventory {
                 apps: vec![fixture(1, 1, "other.exe", "Other")],

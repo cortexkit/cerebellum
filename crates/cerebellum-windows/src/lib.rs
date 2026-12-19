@@ -202,7 +202,7 @@ pub use package_facts::{
     current_user_package_display_names, current_user_package_registration, PackageRegistrationFacts,
 };
 #[cfg(windows)]
-pub use path_names::read_normalized_path_order;
+pub use path_names::{long_path_name, read_normalized_path_order};
 #[cfg(windows)]
 pub use pointer_facts::{
     cursor_position, gui_thread_capture, mouse_wheel_routing, virtual_screen, window_at_point,
