@@ -333,7 +333,7 @@ export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-rev
 # review notes are in .cortexkit/internal-docs/audits/ (cerebellum-app-commands-*.md
 # and macos-app-commands-review-key-7bc690b4b.md). Any later change to the
 # Mail command paths goes back to SUBC.
-export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="macos-app-commands-review/v1@7bc690b4b"
+export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="macos-app-commands-review/v1@326266ff7"
 
 # The macOS built-in readers (Calendar, Reminders, Contacts, Mail, Messages):
 # the two signed helpers, their launch and caller checks, and the read-only
