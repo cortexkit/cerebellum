@@ -234,6 +234,12 @@ export class InteractionEpochs {
           && mark.documentId === observation.documentId && mark.continuity === record.continuity && event.sequence > mark.sequence)) {
         increments += 1;
         cause = inputCause(event.kind, frameId);
+        // Only the probe build logs this: name an event counted as the
+        // person's during a plan, and why the sentinel did not match it.
+        if (record.action) {
+          probeReadDiagnostic("input_unattributed", { tabId, frameId, sequence: event.sequence, kind: event.kind,
+            miss: event.miss, offsetTenthsMs: event.offsetTenthsMs, agentTagged: event.agent !== undefined });
+        }
       }
     }
     // Missing events cannot be attributed. Fail closed on truncated history.

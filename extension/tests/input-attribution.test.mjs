@@ -201,7 +201,7 @@ test("only the declared mouse button is matched", async () => {
 const key = (type, code, params = {}) => ({ method: "Input.dispatchKeyEvent", params: { type, code, ...params } });
 const insert = { method: "Input.insertText", params: { text: "agent text" } };
 
-async function typing(commands, observed, { field = { localName: "textarea" }, beforeKeyup, keydownCode, stampedClicks = false, bound = false } = {}) {
+async function typing(commands, observed, { field = { localName: "textarea" }, beforeKeyup, keydownCode, stampedClicks = false, bound = false, keyupTimeStamp } = {}) {
   const f = await setup();
   new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
   if (bound) {
@@ -243,7 +243,13 @@ async function typing(commands, observed, { field = { localName: "textarea" }, b
       };
       if (params.type === "keyDown" || params.type === "rawKeyDown") event("keydown", { code: keydownCode ?? params.code });
       if (params.type === "char" || params.type === "keyDown" && params.text) event("keypress", { code: params.code });
-      if (params.type === "keyUp") event("keyup", { code: params.code, target: beforeKeyup ?? field });
+      if (params.type === "keyUp") {
+        // keyupTimeStamp replaces the key-up's Chrome-converted stamp, for
+        // example with a slightly different time or the renderer's current time.
+        const observer = f.chrome.sentinels.get("2:0");
+        const timeStamp = keyupTimeStamp?.(observer.eventTimestamp(params.timestamp), observer);
+        event("keyup", { code: params.code, target: beforeKeyup ?? field, ...(timeStamp !== undefined && { timeStamp }) });
+      }
       observed?.(params.type, event);
       if (beforeKeyup && params.type === "keyDown") f.chrome.sentinels.get("2:0").focus(beforeKeyup);
     }
@@ -525,6 +531,73 @@ test("an input after a matched implicit-submit click stops the plan", async () =
   assert.deepEqual(derived.map(event => [event.kind, !!event.agent]), [["beforeinput", true], ["click", true], ["input", false]]);
 });
 
+// Implicit Enter in a form field, in the order Windows Chrome 159 delivered
+// it: keydown, keypress, a line-break beforeinput and the default button's
+// detail-0 click at the current time, all in the key-down task; then the
+// key-up under its own mark.
+function implicitEnter(options = {}, between) {
+  const form = { getRootNode: () => ({ querySelectorAll: () => [submit] }) };
+  const submit = { localName: "button", type: "submit", form, matches: () => false };
+  const field = { localName: "input", type: "text", form };
+  return typing([key("keyDown", "Enter", { text: "\r" }), key("keyUp", "Enter")], (type, event) => {
+    if (type !== "keyDown") return;
+    event("beforeinput", { inputType: "insertLineBreak" });
+    event("click", { target: submit });
+    between?.();
+  }, { field, ...options });
+}
+const lastFive = f => f.chrome.sentinels.get("2:0").send("sample").interactions.slice(-5)
+  .map(event => [event.kind, !!event.agent, event.miss, event.offsetTenthsMs]);
+const attributed = kinds => kinds.map(kind => [kind, true, undefined, undefined]);
+
+test("implicit Enter's key-up still matches after the renderer's wall clock steps between its marks", async () => {
+  // Windows Chrome resynchronizes Date.now() with the system clock every
+  // 60 seconds, and Date.now() is floored to whole milliseconds. Chrome's own
+  // conversion of the CDP stamp does not move with it. A 2.5 ms step put the
+  // key-up outside the 2 ms window when the sentinel converted with
+  // Date.now() - performance.now().
+  const run = await implicitEnter({}, () => run.f.chrome.sentinels.get("2:0").skewWall(2.5));
+  assert.equal((await run.run()).interaction_epoch, run.epoch);
+  assert.deepEqual(lastFive(run.f), attributed(["keydown", "keypress", "beforeinput", "click", "keyup"]));
+});
+
+test("the agent's stamped keys still match after a sleep moves the wall clock past the monotonic clock", async () => {
+  // A sleep pauses the monotonic clock while the wall clock keeps running.
+  // Chrome fixed its stamp conversion before the sleep, and the document's
+  // time origin is also fixed, so the agent's events keep their stamps.
+  const run = await implicitEnter();
+  run.f.chrome.sentinels.get("2:0").skewWall(10 * 60_000);
+  assert.equal((await run.run()).interaction_epoch, run.epoch);
+  assert.deepEqual(lastFive(run.f), attributed(["keydown", "keypress", "beforeinput", "click", "keyup"]));
+});
+
+test("a key-up 3 ms off its stamp or at the current time still stops the plan, and names the missed rule", async t => {
+  const previous = globalThis.__ckProbeReadDiagnostics;
+  globalThis.__ckProbeReadDiagnostics = true;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.__ckProbeReadDiagnostics;
+    else globalThis.__ckProbeReadDiagnostics = previous;
+  });
+  const lines = [];
+  t.mock.method(console, "info", line => lines.push(line));
+  for (const [label, keyupTimeStamp, offset] of [
+    ["3 ms late", stamped => stamped + 3, 30],
+    ["3 ms early", stamped => stamped - 3, -30],
+    ["current time", (_, observer) => observer.age, undefined],
+  ]) {
+    lines.length = 0;
+    const { f, epoch, run } = await implicitEnter({ keyupTimeStamp });
+    await assert.rejects(run(), { reason: "interaction_epoch_changed" }, label);
+    assert.equal(await f.epochs.sample(2), epoch + 1, label);
+    const [, , miss, offsetTenthsMs] = lastFive(f).at(-1);
+    assert.equal(miss, "stamp", label);
+    if (offset !== undefined) assert.equal(offsetTenthsMs, offset, label);
+    else assert.ok(offsetTenthsMs > 10_000, label);
+    const rows = lines.filter(line => line.includes("input_unattributed")).map(line => JSON.parse(line.slice(line.indexOf("{"))));
+    assert.deepEqual(rows.map(row => [row.kind, row.miss, row.offsetTenthsMs, row.agentTagged]), [["keyup", "stamp", offsetTenthsMs, false]], label);
+  }
+});
+
 test("the person's Tab between Space keydown and keyup changes the epoch", async () => {
   const field = { localName: "button", type: "button" };
   const next = { localName: "button", type: "button" };
@@ -569,12 +642,22 @@ test("the matching close drops every unconsumed expectation", () => {
 });
 
 test("history and notifications contain no expected code, point, button, or element reference", () => {
+  // An unattributed event carries only a closed miss code and, when the mark
+  // has a stamp, its offset from that stamp in tenths of a millisecond.
+  const misses = ["no_mark", "undeclared", "fields", "stamp", "derived", "no_anchor"];
   const scan = observations => {
     for (const { interactions } of observations) for (const event of interactions) {
-      assert.deepEqual(Object.keys(event).sort(), (event.agent ? ["agent", "at", "kind", "sequence"] : ["at", "kind", "sequence"]));
+      const keys = Object.keys(event).sort();
+      if (event.agent) assert.deepEqual(keys, ["agent", "at", "kind", "sequence"]);
+      else {
+        assert.deepEqual(keys.filter(key => key !== "offsetTenthsMs"), ["at", "kind", "miss", "sequence"]);
+        assert.ok(misses.includes(event.miss));
+        if ("offsetTenthsMs" in event) assert.ok(Number.isSafeInteger(event.offsetTenthsMs));
+      }
     }
   };
   assert.throws(() => scan([{ interactions: [{ sequence: 1, at: 0, kind: "keydown", agent: "one", code: "KeyA" }] }]), assert.AssertionError);
+  assert.throws(() => scan([{ interactions: [{ sequence: 1, at: 0, kind: "keydown", miss: "KeyA" }] }]), assert.AssertionError);
   const s = sentinel();
   const timestamp = earlier();
   const timeStamp = s.eventTimestamp(timestamp);
@@ -584,5 +667,6 @@ test("history and notifications contain no expected code, point, button, or elem
   s.event({ type: "pointerdown", isTrusted: true, ...point, timeStamp });
   const sampled = s.send("sample");
   scan([...s.messages, sampled]);
-  assert.deepEqual(sampled.interactions.map(event => event.agent), ["one", "one", undefined]);
+  assert.deepEqual(sampled.interactions.map(event => [event.agent, event.miss, event.offsetTenthsMs]),
+    [["one", undefined, undefined], ["one", undefined, undefined], [undefined, "undeclared", 0]]);
 });

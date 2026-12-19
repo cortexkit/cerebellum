@@ -98,6 +98,24 @@
     }
     return elements;
   };
+  const fieldsMatch = (expected, event) => (expected.code === undefined || expected.code === event.code)
+    && (expected.key === undefined || expected.key === event.key)
+    && (expected.button === undefined || expected.button === event.button)
+    && (expected.x === undefined || Math.abs(expected.x - Math.round(event.clientX)) <= 1 && Math.abs(expected.y - Math.round(event.clientY)) <= 1);
+  const stampMatch = (mark, event) => mark.stamp !== undefined && event.timeStamp > 0 && Math.abs(event.timeStamp - mark.stamp) <= 2;
+  // Probe diagnostics only: name the first rule an unattributed event failed,
+  // and how far its timeStamp was from the mark's stamp, in tenths of a
+  // millisecond. Neither carries page content.
+  const missed = (mark, event) => {
+    const offset = mark.stamp !== undefined && event.timeStamp > 0
+      ? { offsetTenthsMs: Math.max(-600000, Math.min(600000, Math.round((event.timeStamp - mark.stamp) * 10))) } : {};
+    const declared = mark.expectations.filter(expected => expected.kind === event.type);
+    if (!declared.length) return { miss: "undeclared", ...offset };
+    const fitting = declared.filter(expected => fieldsMatch(expected, event));
+    if (!fitting.length) return { miss: "fields", ...offset };
+    if (fitting.some(expected => !expected.anchor)) return { miss: "stamp", ...offset };
+    return { miss: mark.anchor ? "derived" : "no_anchor", ...offset };
+  };
   const derivedMatch = (anchor, expected, event) => anchor?.event.type === expected.anchor
     && anchor.sequence === sequence - 1 && !anchor.event.defaultPrevented
     && (event.type !== "input" || !expected.requiresBeforeInput || (anchor.beforeInput && !anchor.beforeInput.defaultPrevented))
@@ -107,19 +125,15 @@
   const match = event => {
     if (activeMark && performance.now() >= activeMark.expires) dropMark();
     const mark = activeMark;
-    if (!mark) return;
+    if (!mark) return { miss: "no_mark" };
     const target = event.composedPath?.()[0] ?? event.target;
-    const index = mark.expectations.findIndex(expected => expected.kind === event.type
-      && (expected.code === undefined || expected.code === event.code)
-      && (expected.key === undefined || expected.key === event.key)
-      && (expected.button === undefined || expected.button === event.button)
-      && (expected.x === undefined || Math.abs(expected.x - Math.round(event.clientX)) <= 1 && Math.abs(expected.y - Math.round(event.clientY)) <= 1)
+    const index = mark.expectations.findIndex(expected => expected.kind === event.type && fieldsMatch(expected, event)
       && (expected.target === undefined || target && mark.anchor?.elements.get(expected) === target)
-      && (expected.anchor ? derivedMatch(mark.anchor, expected, event)
-        : mark.stamp !== undefined && event.timeStamp > 0 && Math.abs(event.timeStamp - mark.stamp) <= 2));
+      && (expected.anchor ? derivedMatch(mark.anchor, expected, event) : stampMatch(mark, event)));
     if (index < 0) {
+      const miss = missed(mark, event);
       delete mark.anchor;
-      return;
+      return miss;
     }
     const [expected] = mark.expectations.splice(index, 1);
     if (expected.anchor) {
@@ -138,15 +152,16 @@
         taskEnd.port2.postMessage(mark.anchor.id);
       }
     }
-    return mark.id;
+    return { agent: mark.id };
   };
   const observe = (event) => {
     if (!event.isTrusted || !isAlive()) return;
     sequence += 1;
-    const agent = match(event);
+    const outcome = match(event);
     // Matching fields and element references die with the mark. History keeps
-    // only the fact that a declared event was consumed, not the event's data.
-    interactions.push({ sequence, at: observationTime(), kind: event.type, ...(agent !== undefined ? { agent } : {}) });
+    // only the fact that a declared event was consumed, or the closed code and
+    // stamp offset of the rule it missed, never the event's data.
+    interactions.push({ sequence, at: observationTime(), kind: event.type, ...outcome });
     if (interactions.length > 256) interactions.shift();
     notify();
   };
@@ -167,7 +182,15 @@
       const age = performance.now();
       const wallStamp = Math.round(message.timestamp * 1000);
       const wall = Date.now();
-      const stamp = wallStamp - (wall - age);
+      // Chrome converts the CDP wall-clock stamp to monotonic ticks with an
+      // offset fixed once per process, and timeStamp counts from the
+      // document's time origin, which is also fixed. Date.now() minus
+      // performance.now() is instead a live offset: it is floored to whole
+      // milliseconds, Windows Chrome resynchronizes it with the system clock
+      // every 60 seconds, and it moves when the monotonic clock pauses during
+      // sleep. That live offset can move the agent's own events outside the
+      // 2 ms window.
+      const stamp = wallStamp - performance.timeOrigin;
       const valid = Number.isFinite(stamp) && stamp > 2 && wall - wallStamp >= 1000
         && (lastStamp === undefined || wallStamp - lastStamp >= 5);
       if (valid) lastStamp = wallStamp;

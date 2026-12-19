@@ -40,6 +40,8 @@
 // Revision 30 requires an acknowledged, per-command input mark for attribution.
 // Revision 31 requires a matching Chrome event stamp or a derived event of its anchor.
 // Revision 32 omits typed line breaks on a verified single-line input.
+// Revision 33 converts input stamps with the document's time origin and
+// reports why an event missed its mark in probe diagnostics.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 32;
+export const EXTENSION_REVISION = 33;

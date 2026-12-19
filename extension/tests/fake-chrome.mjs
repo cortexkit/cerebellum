@@ -128,7 +128,7 @@ export function fakeChrome({ documentAgeMs } = {}) {
       const key = `${options.target.tabId}:${frameId}`;
       const existing = sentinels.get(key)?.send("sample");
       if (existing?.enabled) { observations.set(key, existing); return []; }
-      const observer = sentinel({ now: () => chrome.now(), documentAgeMs, documentId: `doc-${++nextDocument}`, onInteraction: message => {
+      const observer = sentinel({ documentAgeMs, documentId: `doc-${++nextDocument}`, onInteraction: message => {
         observations.set(key, message);
         chrome.runtime.onMessage.emit(message, { id: chrome.runtime.id, tab: { id: options.target.tabId }, frameId });
       } });

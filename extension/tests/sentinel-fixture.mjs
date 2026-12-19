@@ -3,7 +3,7 @@ import vm from "node:vm";
 
 const source = await readFile(new URL("../sentinel.js", import.meta.url), "utf8");
 
-export function sentinel({ now, documentId = "document-one", onInteraction = () => {}, randomUUIDAvailable = true, documentAgeMs = 60000 } = {}) {
+export function sentinel({ documentId = "document-one", onInteraction = () => {}, randomUUIDAvailable = true, documentAgeMs = 60000 } = {}) {
   const handlers = new Map();
   const runtimes = [];
   let clock = 0;
@@ -14,6 +14,9 @@ export function sentinel({ now, documentId = "document-one", onInteraction = () 
   const tasks = [];
   const clockOrigin = Date.now() - documentAgeMs;
   let sampledAge = documentAgeMs;
+  // Moves the renderer's wall clock without moving its monotonic clock, as a
+  // system clock resynchronization or a sleep does after the document starts.
+  let wallSkew = 0;
   const monotonic = () => (sampledAge = Date.now() - clockOrigin + clock);
   const runtime = () => {
     const listeners = new Set();
@@ -28,10 +31,9 @@ export function sentinel({ now, documentId = "document-one", onInteraction = () 
   };
   const context = {
     crypto: { ...(randomUUIDAvailable ? { randomUUID: () => documentId } : {}), getRandomValues: bytes => { randomValuesCalls++; bytes.fill(0x5a); return bytes; } },
-    Date: { now: () => clockOrigin + sampledAge },
-    // Keep the test's logical observation tick when the renderer's wall clock
-    // advances between a performance.now() read and its time-origin read.
-    performance: { get timeOrigin() { return (now?.() ?? clock) - sampledAge; }, now: monotonic },
+    Date: { now: () => clockOrigin + sampledAge + wallSkew },
+    // Like Chrome's, the time origin stays fixed for the document's lifetime.
+    performance: { timeOrigin: clockOrigin, now: monotonic },
     MessageChannel: class {
       port1 = { close() {} };
       port2 = { postMessage: value => tasks.push(() => this.port1.onmessage?.({ data: value })), close() {} };
@@ -63,7 +65,10 @@ export function sentinel({ now, documentId = "document-one", onInteraction = () 
       for (const fn of [...(handlers.get(event.type) ?? [])]) fn(event);
       return event;
     },
+    // Chrome converts a CDP stamp with an offset it fixed earlier, so a later
+    // wall-clock skew does not move the event's timeStamp.
     eventTimestamp(timestamp) { return Math.round(timestamp * 1000) - clockOrigin; },
+    skewWall(ms) { wallSkew += ms; },
     get age() { return monotonic(); },
     nextTask() { for (const fn of tasks.splice(0)) fn(); },
     focus(element) { context.document.activeElement = element; },
