@@ -3,7 +3,7 @@
 
 use std::{ffi::OsString, io::Write, sync::Arc};
 
-use cerebellum_ability::{Platform, Token};
+use cerebellum_ability::{mime, Platform, Token};
 use cerebellum_core::identity::{ProfileDisposition, RouteIdentity, RouteSurface, SessionKind};
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
@@ -98,11 +98,13 @@ struct ReadCounts {
 
 // The names the desk output may print. A diagnostic value outside its list
 // is counted as `unknown`, so the output never repeats a helper's text.
-const BODY_STATES: &[&str] = &["ok", "no_plain_text", "not_downloaded", "undecodable"];
+const BODY_STATES: &[&str] = &["ok", "html", "no_text", "not_downloaded", "undecodable"];
 const BODY_STEPS: &[&str] = &[
     "ok",
-    "no_text_plain",
+    "html",
+    "no_text",
     "plain_undecodable",
+    "html_undecodable",
     "bad_location",
     "mailbox_dir_missing",
     "mailbox_dir_failed",
@@ -119,6 +121,14 @@ const BODY_STEPS: &[&str] = &[
     "mime_malformed",
     "mime_too_deep",
     "mime_too_many_parts",
+];
+/// Why a body part could not be decoded (`mime::TextFailureStep` names).
+const DECODE_STEPS: &[&str] = &[
+    "transfer_unknown",
+    "transfer_decode",
+    "charset_unknown",
+    "charset_mismatch_utf8",
+    "charset_mismatch",
 ];
 const ALTERNATE_ROUTES: &[&str] = &["unreversed", "flat", "no_store", "none"];
 const FRAME_SHAPES: &[&str] = &[
@@ -177,6 +187,22 @@ const UNDECODABLE_STEPS: &[&str] = &[
 ];
 /// What a decoded `attributedBody` held when it held no visible text.
 const DECODED_EMPTY: [&str; 3] = ["zero_length", "whitespace_only", "replacement_only"];
+/// For messages counted as `body_empty`: how many have each of these
+/// chat.db columns set (`attachment_rows`: rows in the attachment table),
+/// then how many have none of them.
+const EMPTY_BODY_KINDS: [&str; 11] = [
+    "subject",
+    "balloon_bundle_id",
+    "payload_data",
+    "message_summary_info",
+    "date_edited",
+    "expressive_send_style_id",
+    "is_audio_message",
+    "associated_message_guid",
+    "is_empty",
+    "attachment_rows",
+    "none",
+];
 
 enum Diagnosis {
     Body(BodyTally),
@@ -244,6 +270,11 @@ struct BodyTally {
     steps: Named,
     alternate: Named,
     frame: Named,
+    /// Why a body part could not be decoded: the decoder's step, the
+    /// declared charset and the transfer encoding, as its fixed names.
+    decode: Named,
+    charset: Named,
+    transfer: Named,
     account_dir_missing: u64,
     mailbox_dir_elsewhere: u64,
     state_mismatch: u64,
@@ -259,6 +290,9 @@ impl Default for BodyTally {
             steps: Named::new(BODY_STEPS, false),
             alternate: Named::new(ALTERNATE_ROUTES, false),
             frame: Named::new(FRAME_SHAPES, false),
+            decode: Named::new(DECODE_STEPS, false),
+            charset: Named::new(mime::CHARSET_NAMES, false),
+            transfer: Named::new(mime::TRANSFER_NAMES, false),
             account_dir_missing: 0,
             mailbox_dir_elsewhere: 0,
             state_mismatch: 0,
@@ -286,6 +320,15 @@ impl BodyTally {
         if let Some(shape) = text("frame").filter(|shape| *shape != "not_checked") {
             self.frame.add(Some(shape));
         }
+        for (key, named) in [
+            ("decode_step", &mut self.decode),
+            ("charset", &mut self.charset),
+            ("transfer", &mut self.transfer),
+        ] {
+            if let Some(name) = text(key).filter(|name| *name != "not_checked") {
+                named.add(Some(name));
+            }
+        }
         self.account_dir_missing += u64::from(number("account_dir") == Some(0));
         self.mailbox_dir_elsewhere +=
             u64::from(number("mailbox_dir_elsewhere").is_some_and(|count| count > 0));
@@ -301,6 +344,9 @@ impl BodyTally {
         self.steps.merge(&other.steps);
         self.alternate.merge(&other.alternate);
         self.frame.merge(&other.frame);
+        self.decode.merge(&other.decode);
+        self.charset.merge(&other.charset);
+        self.transfer.merge(&other.transfer);
         self.account_dir_missing += other.account_dir_missing;
         self.mailbox_dir_elsewhere += other.mailbox_dir_elsewhere;
         self.state_mismatch += other.state_mismatch;
@@ -314,13 +360,16 @@ impl std::fmt::Display for BodyTally {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "states {} steps {} alternate {} frame {} account_dir_missing={} \
-             mailbox_dir_elsewhere={} state_mismatch={} unavailable={} versions={} \
-             highest_version={}",
+            "states {} steps {} alternate {} frame {} decode {} charset {} transfer {} \
+             account_dir_missing={} mailbox_dir_elsewhere={} state_mismatch={} unavailable={} \
+             versions={} highest_version={}",
             self.states,
             self.steps,
             self.alternate,
             self.frame,
+            self.decode,
+            self.charset,
+            self.transfer,
             self.account_dir_missing,
             self.mailbox_dir_elsewhere,
             self.state_mismatch,
@@ -344,6 +393,10 @@ struct WhyValues {
     /// Counts in `UNDECODABLE_STEPS` order.
     undecodable: Vec<u64>,
     decoded: [u64; DECODED_EMPTY.len()],
+    /// Counts in `EMPTY_BODY_KINDS` order.
+    empty_bodies: [u64; EMPTY_BODY_KINDS.len()],
+    /// How many of the columns behind `EMPTY_BODY_KINDS` the chat.db lacks.
+    empty_absent: u64,
 }
 
 impl WhyCounts {
@@ -366,6 +419,10 @@ impl WhyCounts {
             for (count, name) in decoded.iter_mut().zip(DECODED_EMPTY) {
                 *count = number(&format!("decoded_{name}"))?;
             }
+            let mut empty_bodies = [0; EMPTY_BODY_KINDS.len()];
+            for (count, name) in empty_bodies.iter_mut().zip(EMPTY_BODY_KINDS) {
+                *count = number(&format!("empty_{name}"))?;
+            }
             Some(WhyValues {
                 joined: number("joined")?,
                 orphans: number("orphans")?,
@@ -374,6 +431,8 @@ impl WhyCounts {
                 reasons,
                 undecodable,
                 decoded,
+                empty_bodies,
+                empty_absent: number("empty_absent_columns")?,
             })
         });
         Self(values)
@@ -407,6 +466,20 @@ fn write_decoding(
     Ok(())
 }
 
+/// What carries the messages counted as `body_empty`: every count, then how
+/// many of the columns behind them the chat.db lacks.
+fn write_empty_bodies(
+    f: &mut std::fmt::Formatter<'_>,
+    empty: &[u64],
+    absent: u64,
+) -> std::fmt::Result {
+    f.write_str(" empty")?;
+    for (name, count) in EMPTY_BODY_KINDS.iter().zip(empty) {
+        write!(f, " {name}={count}")?;
+    }
+    write!(f, " absent_columns={absent}")
+}
+
 impl std::fmt::Display for WhyCounts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Some(values) = &self.0 else {
@@ -423,7 +496,8 @@ impl std::fmt::Display for WhyCounts {
         }
         write!(f, " absent_columns={}", values.absent_columns)?;
         write_reasons(f, &values.reasons)?;
-        write_decoding(f, &values.undecodable, &values.decoded)
+        write_decoding(f, &values.undecodable, &values.decoded)?;
+        write_empty_bodies(f, &values.empty_bodies, values.empty_absent)
     }
 }
 
@@ -442,6 +516,8 @@ struct WhyTotals {
     reasons: [u64; NO_TEXT_REASONS.len()],
     undecodable: [u64; UNDECODABLE_STEPS.len()],
     decoded: [u64; DECODED_EMPTY.len()],
+    empty_bodies: [u64; EMPTY_BODY_KINDS.len()],
+    empty_absent: u64,
 }
 
 impl WhyTotals {
@@ -467,6 +543,10 @@ impl WhyTotals {
         for (total, count) in self.decoded.iter_mut().zip(values.decoded) {
             *total += count;
         }
+        for (total, count) in self.empty_bodies.iter_mut().zip(values.empty_bodies) {
+            *total += count;
+        }
+        self.empty_absent = self.empty_absent.max(values.empty_absent);
     }
 }
 
@@ -486,7 +566,8 @@ impl std::fmt::Display for WhyTotals {
             self.absent_columns,
         )?;
         write_reasons(f, &self.reasons)?;
-        write_decoding(f, &self.undecodable, &self.decoded)
+        write_decoding(f, &self.undecodable, &self.decoded)?;
+        write_empty_bodies(f, &self.empty_bodies, self.empty_absent)
     }
 }
 
@@ -801,8 +882,11 @@ impl Driver {
             for listed in items.iter().take(MAX_GETS) {
                 match self.get(token, get, listed, guard).await {
                     Ok(item) => {
-                        counts.bodies +=
-                            usize::from(token == Token::Mail && item["body_state"] == "ok");
+                        // Plain text and text converted from HTML both count.
+                        counts.bodies += usize::from(
+                            token == Token::Mail
+                                && (item["body_state"] == "ok" || item["body_state"] == "html"),
+                        );
                         if token == Token::Mail {
                             counts
                                 .opened
@@ -1607,10 +1691,10 @@ mod tests {
             "second",
             Some(format!("{PRIVATE_TEXT}{}", "x".repeat(256 * 1024))),
         );
-        let body = "states ok=1 no_plain_text=0 not_downloaded=1 undecodable=0 \
-                    steps ok=1 file_absent=1 alternate none=1 frame - account_dir_missing=0 \
-                    mailbox_dir_elsewhere=0 state_mismatch=0 unavailable=0 versions=1 \
-                    highest_version=10";
+        let body = "states ok=1 html=0 no_text=0 not_downloaded=1 undecodable=0 \
+                    steps ok=1 file_absent=1 alternate none=1 frame - decode - charset - \
+                    transfer - account_dir_missing=0 mailbox_dir_elsewhere=0 state_mismatch=0 \
+                    unavailable=0 versions=1 highest_version=10";
         for (mismatch, expect, output) in [
             (false, Ok(()), "matched=2 bodies=1 index=3 index_ok=1 pass"),
             (
@@ -1671,7 +1755,56 @@ mod tests {
     fn body_reply(state: &str, step: &str, alternate: &str) -> Value {
         json!({"state":state, "step":step, "account_dir":1, "stores":1, "other_entries":0,
             "alternate":alternate, "frame":"not_checked", "versions":1,
-            "highest_version":10, "mailbox_dir_elsewhere":0})
+            "highest_version":10, "mailbox_dir_elsewhere":0, "decode_step":"not_checked",
+            "charset":"not_checked", "transfer":"not_checked"})
+    }
+
+    #[test]
+    fn body_lines_count_html_bodies_and_name_why_a_part_was_undecodable() {
+        let mut tally = BodyTally::default();
+        tally.add(
+            &json!("html"),
+            Some(&body_reply("html", "html", "not_checked")),
+        );
+        tally.add(
+            &json!("no_text"),
+            Some(&body_reply("no_text", "no_text", "not_checked")),
+        );
+        for (step, decode, charset, transfer) in [
+            ("plain_undecodable", "charset_unknown", "utf_7", "absent"),
+            (
+                "plain_undecodable",
+                "charset_mismatch_utf8",
+                "absent",
+                "8bit",
+            ),
+            (
+                "html_undecodable",
+                "charset_unknown",
+                "utf_7",
+                "quoted_printable",
+            ),
+        ] {
+            let mut reply = body_reply("undecodable", step, "not_checked");
+            reply["decode_step"] = json!(decode);
+            reply["charset"] = json!(charset);
+            reply["transfer"] = json!(transfer);
+            tally.add(&json!("undecodable"), Some(&reply));
+        }
+        assert_eq!(
+            tally.to_string(),
+            "states ok=0 html=1 no_text=1 not_downloaded=0 undecodable=3 \
+             steps html=1 no_text=1 plain_undecodable=2 html_undecodable=1 alternate - \
+             frame - decode charset_unknown=2 charset_mismatch_utf8=1 \
+             charset absent=1 utf_7=2 transfer 8bit=1 quoted_printable=1 absent=1 \
+             account_dir_missing=0 mailbox_dir_elsewhere=0 state_mismatch=0 unavailable=0 \
+             versions=1 highest_version=10"
+        );
+        let names: Vec<_> = mime::TextFailureStep::ALL
+            .iter()
+            .map(|step| step.name())
+            .collect();
+        assert_eq!(names, DECODE_STEPS);
     }
 
     fn why_reply(counts: &[(&str, u64)]) -> Value {
@@ -1685,6 +1818,10 @@ mod tests {
         for name in DECODED_EMPTY {
             reply[format!("decoded_{name}")] = json!(0);
         }
+        for name in EMPTY_BODY_KINDS {
+            reply[format!("empty_{name}")] = json!(0);
+        }
+        reply["empty_absent_columns"] = json!(0);
         for (name, count) in counts {
             reply[*name] = json!(count);
         }
@@ -1721,6 +1858,14 @@ mod tests {
         for name in DECODED_EMPTY {
             printed.push_str(&format!(" {name}={}", count(&format!("decoded_{name}"))));
         }
+        printed.push_str(" empty");
+        for name in EMPTY_BODY_KINDS {
+            printed.push_str(&format!(" {name}={}", count(&format!("empty_{name}"))));
+        }
+        printed.push_str(&format!(
+            " absent_columns={}",
+            count("empty_absent_columns")
+        ));
         printed
     }
 
@@ -1743,13 +1888,19 @@ mod tests {
             ("undecodable_array_type", 2),
             ("undecodable_not_blob", 1),
             ("decoded_whitespace_only", 1),
+            ("empty_balloon_bundle_id", 1),
+            ("empty_none", 1),
+            ("empty_absent_columns", 3),
         ];
         let why = WhyCounts::from_reply(Some(&why_reply(&counts)));
         let printed = why.to_string();
         assert!(
             printed.ends_with(
                 " undecodable array_type=2 not_blob=1 decoded zero_length=0 \
-                 whitespace_only=1 replacement_only=0"
+                 whitespace_only=1 replacement_only=0 empty subject=0 balloon_bundle_id=1 \
+                 payload_data=0 message_summary_info=0 date_edited=0 \
+                 expressive_send_style_id=0 is_audio_message=0 associated_message_guid=0 \
+                 is_empty=0 attachment_rows=0 none=1 absent_columns=3"
             ),
             "{printed}"
         );
@@ -1766,20 +1917,23 @@ mod tests {
         assert!(
             totals.to_string().ends_with(
                 " undecodable array_type=4 not_blob=2 decoded zero_length=0 \
-                     whitespace_only=2 replacement_only=0"
+                     whitespace_only=2 replacement_only=0 empty subject=0 balloon_bundle_id=2 \
+                     payload_data=0 message_summary_info=0 date_edited=0 \
+                     expressive_send_style_id=0 is_audio_message=0 associated_message_guid=0 \
+                     is_empty=0 attachment_rows=0 none=2 absent_columns=3"
             ),
             "{totals}"
         );
-        // A reply missing any decoding count is incomplete.
-        let mut partial = why_reply(&counts);
-        partial
-            .as_object_mut()
-            .unwrap()
-            .remove("undecodable_header");
-        assert_eq!(
-            WhyCounts::from_reply(Some(&partial)).to_string(),
-            "unavailable"
-        );
+        // A reply missing any decoding or empty-body count is incomplete.
+        for missing in ["undecodable_header", "empty_none", "empty_absent_columns"] {
+            let mut partial = why_reply(&counts);
+            partial.as_object_mut().unwrap().remove(missing);
+            assert_eq!(
+                WhyCounts::from_reply(Some(&partial)).to_string(),
+                "unavailable",
+                "{missing}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1849,15 +2003,17 @@ mod tests {
         tally.add(
             &json!(PRIVATE_TEXT),
             Some(&json!({"state":PRIVATE_TEXT, "step":PRIVATE_TEXT,
-                "alternate":PRIVATE_TEXT, "frame":PRIVATE_TEXT, "versions":2})),
+                "alternate":PRIVATE_TEXT, "frame":PRIVATE_TEXT, "decode_step":PRIVATE_TEXT,
+                "charset":PRIVATE_TEXT, "transfer":PRIVATE_TEXT, "versions":2})),
         );
         tally.add(&json!("ok"), None);
         tally.add(&json!("undecodable"), Some(&json!(PRIVATE_TEXT)));
         let printed = tally.to_string();
         assert_eq!(
             printed,
-            "states ok=1 no_plain_text=0 not_downloaded=0 undecodable=1 unknown=1 \
-             steps unknown=1 alternate unknown=1 frame unknown=1 account_dir_missing=0 \
+            "states ok=1 html=0 no_text=0 not_downloaded=0 undecodable=1 unknown=1 \
+             steps unknown=1 alternate unknown=1 frame unknown=1 decode unknown=1 \
+             charset unknown=1 transfer unknown=1 account_dir_missing=0 \
              mailbox_dir_elsewhere=0 state_mismatch=0 unavailable=2 versions=2 \
              highest_version=0"
         );

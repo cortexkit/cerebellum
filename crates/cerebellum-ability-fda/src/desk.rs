@@ -13,10 +13,13 @@ use std::{
 
 use cerebellum_ability::{
     items::{BodyState, TextState},
+    mime::TextPart,
     typedstream::{attributed_body_failure, decode_attributed_body, Undecodable},
     validate_scope, BoundScope, Token,
 };
-use cerebellum_macos::ability_store::{SqliteReader, SqliteResult, SqliteRow, StoreDirectory};
+use cerebellum_macos::ability_store::{
+    SqliteReader, SqliteResult, SqliteRow, SqliteValue, StoreDirectory,
+};
 use serde_json::{json, Map, Value};
 
 use super::{
@@ -153,6 +156,7 @@ fn mail_body_steps(
         Ok(message) => message.body_state,
         Err(miss) => miss.state(),
     };
+    let failure = read.as_ref().ok().and_then(|message| message.body_failure);
     let location = manifest::EmlxLocation::from_row(mailbox, rowid);
     let layout = location
         .as_ref()
@@ -161,8 +165,12 @@ fn mail_body_steps(
     let step = match read {
         Ok(message) => match message.body_state {
             BodyState::Ok => "ok",
-            BodyState::NoPlainText => "no_text_plain",
-            BodyState::Undecodable => "plain_undecodable",
+            BodyState::Html => "html",
+            BodyState::NoText => "no_text",
+            BodyState::Undecodable => match failure.map(|failure| failure.part) {
+                Some(TextPart::Html) => "html_undecodable",
+                _ => "plain_undecodable",
+            },
             BodyState::NotDownloaded => "not_downloaded",
         },
         Err(miss) => miss_name(miss),
@@ -185,6 +193,21 @@ fn mail_body_steps(
     reply.insert("other_entries".into(), json!(layout.other_entries));
     reply.insert("alternate".into(), json!(alternate));
     reply.insert("frame".into(), json!(frame));
+    // Why a body part could not be decoded, as the decoder's fixed names:
+    // the step, the declared charset and the transfer encoding.
+    let not_checked = "not_checked";
+    reply.insert(
+        "decode_step".into(),
+        json!(failure.map_or(not_checked, |failure| failure.step.name())),
+    );
+    reply.insert(
+        "charset".into(),
+        json!(failure.map_or(not_checked, |failure| failure.charset)),
+    );
+    reply.insert(
+        "transfer".into(),
+        json!(failure.map_or(not_checked, |failure| failure.transfer)),
+    );
     Ok((reply, location))
 }
 
@@ -463,6 +486,70 @@ const EXPLAINING_COLUMNS: [&str; 4] = [
     "cache_has_attachments",
 ];
 
+/// Columns of a newer chat.db that may say what a message whose
+/// `attributedBody` decodes to blank text is, when no reason above
+/// explains it. Each is optional, like `EXPLAINING_COLUMNS`.
+const EMPTY_BODY_COLUMNS: [&str; 9] = [
+    "subject",
+    "balloon_bundle_id",
+    "payload_data",
+    "message_summary_info",
+    "date_edited",
+    "expressive_send_style_id",
+    "is_audio_message",
+    "associated_message_guid",
+    "is_empty",
+];
+
+/// For the messages counted as `body_empty`, how many have each of
+/// `EMPTY_BODY_COLUMNS` set (non-NULL, non-zero, non-blank), how many have
+/// rows in `message_attachment_join` though `cache_has_attachments` is not
+/// set, and how many have none of these.
+struct EmptyBodies {
+    columns: [u64; EMPTY_BODY_COLUMNS.len()],
+    attachment_rows: u64,
+    none: u64,
+    /// How many of the columns, and the attachment table, are missing.
+    absent: u64,
+}
+
+impl EmptyBodies {
+    /// Reads the columns from `first` on, then the attachment-row flag.
+    fn add(&mut self, row: &SqliteRow<'_>, first: usize) -> SqliteResult<()> {
+        let set = |index: usize| {
+            row.get::<_, SqliteValue>(index).map(|value| match value {
+                SqliteValue::Null => false,
+                SqliteValue::Integer(number) => number != 0,
+                SqliteValue::Real(number) => number != 0.0,
+                SqliteValue::Text(text) => !text.trim().is_empty(),
+                SqliteValue::Blob(bytes) => !bytes.is_empty(),
+            })
+        };
+        let mut any = false;
+        for (offset, count) in self.columns.iter_mut().enumerate() {
+            if set(first + offset)? {
+                *count += 1;
+                any = true;
+            }
+        }
+        if set(first + EMPTY_BODY_COLUMNS.len())? {
+            self.attachment_rows += 1;
+            any = true;
+        }
+        self.none += u64::from(!any);
+        Ok(())
+    }
+
+    fn write(&self, reply: &mut Map<String, Value>) {
+        for (name, count) in EMPTY_BODY_COLUMNS.iter().zip(self.columns) {
+            reply.insert(format!("empty_{name}"), json!(count));
+        }
+        reply.insert("empty_attachment_rows".into(), json!(self.attachment_rows));
+        reply.insert("empty_none".into(), json!(self.none));
+        reply.insert("empty_absent_columns".into(), json!(self.absent));
+    }
+}
+
 /// What the decoder made of each examined `attributedBody` the reader
 /// decodes (those whose `text` is NULL), as counts only.
 struct Decoding {
@@ -547,12 +634,47 @@ fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value>
         }
     });
     let [associated, retracted, item, attachments] = &explaining;
+    let mut empty = EmptyBodies {
+        columns: [0; EMPTY_BODY_COLUMNS.len()],
+        attachment_rows: 0,
+        none: 0,
+        absent: 0,
+    };
+    let mut empty_columns: Vec<String> = EMPTY_BODY_COLUMNS
+        .iter()
+        .map(|name| {
+            if columns
+                .iter()
+                .any(|column| column.eq_ignore_ascii_case(name))
+            {
+                format!("m.{name}")
+            } else {
+                empty.absent += 1;
+                "NULL".to_owned()
+            }
+        })
+        .collect();
+    let join = table_columns(reader, "message_attachment_join")?;
+    empty_columns.push(
+        if join
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case("message_id"))
+        {
+            "EXISTS (SELECT 1 FROM main.message_attachment_join j WHERE j.message_id = m.ROWID)"
+                .to_owned()
+        } else {
+            empty.absent += 1;
+            "NULL".to_owned()
+        },
+    );
+    let empty_columns = empty_columns.join(", ");
     // The page order of MESSAGES_PAGE_IN_CHAT, so the same newest messages
     // the desk check listed are the ones classified.
     let sql = format!(
         "SELECT m.text, m.attributedBody, {associated}, {retracted}, {item}, {attachments},
             CASE WHEN m.date IS NULL OR m.date = 0 THEN NULL
-                ELSE m.date / 1000000 - (m.date % 1000000 < 0) END AS sort_ms
+                ELSE m.date / 1000000 - (m.date % 1000000 < 0) END AS sort_ms,
+            {empty_columns}
         FROM main.chat c
         JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
         JOIN main.message m ON m.ROWID = cm.message_id
@@ -564,7 +686,12 @@ fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value>
     let mut decoding = Decoding::new();
     reader
         .query(&sql, [chat], |row| {
-            counts[why(row, &mut decoding)? as usize] += 1;
+            let reason = why(row, &mut decoding)?;
+            if matches!(reason, Why::BodyEmpty) {
+                // The columns after the seven `why` reads.
+                empty.add(row, 7)?;
+            }
+            counts[reason as usize] += 1;
             Ok(())
         })
         .map_err(sql_error)?;
@@ -618,6 +745,7 @@ fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value>
         reply.insert((*name).into(), json!(count));
     }
     decoding.write(&mut reply);
+    empty.write(&mut reply);
     Ok(Value::Object(reply))
 }
 

@@ -38,7 +38,7 @@ fn undecodable_counts(reply: &Value) -> BTreeMap<String, u64> {
         .collect()
 }
 
-const STEP_KEYS: [&str; 10] = [
+const STEP_KEYS: [&str; 13] = [
     "state",
     "step",
     "account_dir",
@@ -49,6 +49,9 @@ const STEP_KEYS: [&str; 10] = [
     "versions",
     "highest_version",
     "mailbox_dir_elsewhere",
+    "decode_step",
+    "charset",
+    "transfer",
 ];
 
 fn steps(helper: &mut Session, mailbox: &str, id: &str) -> Value {
@@ -66,9 +69,9 @@ fn steps(helper: &mut Session, mailbox: &str, id: &str) -> Value {
         let field = &fields[key];
         assert!(
             field.is_u64()
-                || field
-                    .as_str()
-                    .is_some_and(|name| name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')),
+                || field.as_str().is_some_and(|name| name
+                    .bytes()
+                    .all(|b| { b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' })),
             "{key}: {field}"
         );
     }
@@ -105,7 +108,7 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
                 (4, 'imap://account-A/Linked'), (5, 'imap://account-A/Empty'),
                 (6, 'imap://account-A/Many'), (7, 'imap://account-A/%2E%2E');
              INSERT INTO messages SELECT value, 1, 0, NULL, NULL, 0, 0, 0 FROM json_each(
-                '[1,2,3,4,5,6,7,8,9,10,11,13,14,15,23,24,3005,12001]');
+                '[1,2,3,4,5,6,7,8,9,10,11,13,14,15,23,24,25,26,3005,12001]');
              INSERT INTO messages VALUES (16, 1, 0, NULL, NULL, 0, 0, 1),
                 (17, 2, 0, NULL, NULL, 0, 0, 0), (18, 3, 0, NULL, NULL, 0, 0, 0),
                 (19, 4, 0, NULL, NULL, 0, 0, 0), (20, 5, 0, NULL, NULL, 0, 0, 0),
@@ -129,6 +132,14 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
     write_emlx(
         &data.join("Messages/3.emlx"),
         "Content-Type: text/plain; charset=x-fixture-unknown\r\n\r\nfixture body",
+    );
+    write_emlx(
+        &data.join("Messages/25.emlx"),
+        "Content-Type: text/html; charset=x-fixture-unknown\r\n\r\n<p>fixture body</p>",
+    );
+    write_emlx(
+        &data.join("Messages/26.emlx"),
+        "Content-Type: image/png\r\n\r\nfixture body",
     );
     write_emlx(
         &data.join("Messages/5.partial.emlx"),
@@ -190,14 +201,16 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
     // (mailbox, id, state, step, alternate, frame)
     let cases = [
         (INBOX, "1", "ok", "ok", not_checked, not_checked),
+        (INBOX, "2", "html", "html", not_checked, not_checked),
         (
             INBOX,
-            "2",
-            "no_plain_text",
-            "no_text_plain",
+            "25",
+            "undecodable",
+            "html_undecodable",
             not_checked,
             not_checked,
         ),
+        (INBOX, "26", "no_text", "no_text", not_checked, not_checked),
         (
             INBOX,
             "3",
@@ -317,9 +330,16 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
     ];
     for (mailbox, id, state, step, alternate, frame) in cases {
         let value = steps(&mut helper, mailbox, id);
+        // Rows 3 and 25 declare a charset the reader does not know; the
+        // reply names neither the label nor any text.
+        let (decode_step, charset, transfer) = match id {
+            "3" | "25" => ("charset_unknown", "other", "absent"),
+            _ => (not_checked, not_checked, not_checked),
+        };
         let expected = json!({"state":state, "step":step, "account_dir":1, "stores":2,
             "other_entries":1, "alternate":alternate, "frame":frame, "versions":2,
-            "highest_version":10, "mailbox_dir_elsewhere":0});
+            "highest_version":10, "mailbox_dir_elsewhere":0, "decode_step":decode_step,
+            "charset":charset, "transfer":transfer});
         assert_eq!(value, expected, "{id}");
         // The diagnostic names the state messages.get reports for the same row.
         let got = helper.call(
@@ -405,7 +425,8 @@ fn mail_body_steps_name_where_each_body_read_stopped() {
         let expected = json!({"state":state, "step":step, "account_dir":account,
             "stores":stores, "other_entries":others, "alternate":alternate,
             "frame":not_checked, "versions":2, "highest_version":10,
-            "mailbox_dir_elsewhere":elsewhere});
+            "mailbox_dir_elsewhere":elsewhere, "decode_step":not_checked,
+            "charset":not_checked, "transfer":not_checked});
         assert_eq!(value, expected, "{id}");
         let got = helper.call(
             Token::Mail,
@@ -557,11 +578,30 @@ fn conversation_text_counts_name_why_each_message_has_no_text() {
     one_each["decoded_zero_length"] = json!(0);
     one_each["decoded_whitespace_only"] = json!(1);
     one_each["decoded_replacement_only"] = json!(0);
+    // Row 10, the one empty body, has none of the columns that may say what
+    // it is: this chat.db lacks all of them and the attachment table.
+    for name in [
+        "subject",
+        "balloon_bundle_id",
+        "payload_data",
+        "message_summary_info",
+        "date_edited",
+        "expressive_send_style_id",
+        "is_audio_message",
+        "associated_message_guid",
+        "is_empty",
+        "attachment_rows",
+    ] {
+        one_each[format!("empty_{name}")] = json!(0);
+    }
+    one_each["empty_none"] = json!(1);
+    one_each["empty_absent_columns"] = json!(10);
     assert_eq!(counts(&mut helper, "fixture"), one_each);
     let mut none = one_each.clone();
     for (_, count) in none.as_object_mut().unwrap() {
         *count = json!(0);
     }
+    none["empty_absent_columns"] = json!(10);
     let mut unreadable = none.clone();
     none["recoverable"] = json!(2);
     assert_eq!(counts(&mut helper, "fixture-empty"), none);
@@ -650,14 +690,22 @@ fn conversation_text_counts_name_each_decoder_refusal_and_empty_result() {
         [],
     )
     .unwrap();
-    // An NSData-shaped `[<n>c]` field in the attribute dictionary.
-    let array = archive_with(b"\x84\x01i\x00\x86\x86", b"\x84\x04[4c]\x00\x86\x86");
+    // An array of integers in the attribute dictionary, which is refused.
+    let array = archive_with(b"\x84\x01i\x00\x86\x86", b"\x84\x04[4i]\x00\x86\x86");
+    // A one-entry attribute dictionary whose value is an NSData: its length,
+    // then a `[4c]` byte array of four raw bytes, which the decoder skips.
+    let data = archive_with(
+        b"\x84\x01i\x00\x86\x86",
+        b"\x84\x01i\x01\x92\x84\x96\x96\x1e__kIMDataDetectedAttributeName\x86\
+          \x92\x84\x84\x84\x06NSData\x00\x94\x99\x04\x84\x04[4c]\x86\x00\xff\x84\x86\x86\x86",
+    );
     let zero_length = archive_with(b"\x05hello", b"\x00");
     let replacement = archive_with(b"\x05hello", "\x04 \u{FFFC}".as_bytes());
     let blank = blank_archive();
     type Row<'a> = (i64, Option<&'a str>, Option<&'a [u8]>);
-    let rows: [Row<'_>; 6] = [
+    let rows: [Row<'_>; 7] = [
         (2, None, Some(&array)),
+        (8, None, Some(&data)),
         (3, None, Some(&HELLO[..HELLO.len() - 1])),
         (4, None, Some(&zero_length)),
         (5, None, Some(&replacement)),
@@ -703,9 +751,88 @@ fn conversation_text_counts_name_each_decoder_refusal_and_empty_result() {
     assert_eq!(value["decoded_whitespace_only"], 1, "{value}");
     assert_eq!(value["decoded_replacement_only"], 1, "{value}");
     // The zero-length and spaces-only bodies are empty; the placeholder
-    // character counts as text, as the reader returns it.
+    // character counts as text, as the reader returns it, and so does the
+    // body whose attributes hold a byte array.
     assert_eq!(value["body_empty"], 2, "{value}");
-    assert_eq!(value["body_text"], 1, "{value}");
+    assert_eq!(value["body_text"], 2, "{value}");
     assert_eq!(value["text_blank"], 1, "{value}");
+    helper.close();
+}
+
+#[test]
+fn conversation_text_counts_say_what_carries_each_empty_body() {
+    let fx = Fixture::new();
+    let chat = fx.database(CHAT_DB, Token::Messages);
+    chat.execute_batch(
+        "ALTER TABLE message ADD COLUMN subject TEXT;
+         ALTER TABLE message ADD COLUMN balloon_bundle_id TEXT;
+         ALTER TABLE message ADD COLUMN payload_data BLOB;
+         ALTER TABLE message ADD COLUMN date_edited INTEGER;
+         CREATE TABLE message_attachment_join (message_id, attachment_id);
+         INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS');",
+    )
+    .unwrap();
+    let empty = archive_with(b"\x05hello", b"\x00");
+    // (ROWID, subject, balloon_bundle_id, payload_data, date_edited)
+    type Row<'a> = (i64, Option<&'a str>, Option<&'a str>, Option<&'a [u8]>, i64);
+    let rows: [Row<'_>; 6] = [
+        (1, Some("fixture subject"), None, None, 0),
+        (
+            2,
+            None,
+            Some("fixture.balloon"),
+            Some(b"\x01".as_slice()),
+            0,
+        ),
+        (3, None, None, None, 700_000_000),
+        (4, Some(" "), None, Some(b"".as_slice()), 0),
+        (5, None, None, None, 0),
+        (6, None, None, None, 0),
+    ];
+    for (id, subject, balloon, payload, edited) in rows {
+        chat.execute(
+            "INSERT INTO message VALUES (?1, 'guid-' || ?1, ?1, 0, NULL, NULL, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, empty, subject, balloon, payload, edited],
+        )
+        .unwrap();
+    }
+    chat.execute_batch(
+        "INSERT INTO chat_message_join SELECT 1, ROWID FROM message;
+         INSERT INTO message_attachment_join VALUES (5, 1), (99, 2);",
+    )
+    .unwrap();
+    drop(chat);
+
+    let mut helper = fx.start();
+    let reply = helper.call(
+        Token::Messages,
+        "desk.conversation_text_counts",
+        json!({}),
+        json!({"conversation":["fixture"]}),
+    );
+    assert_eq!(reply["type"], "result", "{reply}");
+    assert!(!reply.to_string().contains("fixture"), "{reply}");
+    let value = &reply["value"];
+    assert_eq!(value["body_empty"], 6, "{value}");
+    assert_eq!(value["decoded_zero_length"], 6, "{value}");
+    for (name, count) in [
+        ("subject", 1),
+        ("balloon_bundle_id", 1),
+        ("payload_data", 1),
+        ("message_summary_info", 0),
+        ("date_edited", 1),
+        ("expressive_send_style_id", 0),
+        ("is_audio_message", 0),
+        ("associated_message_guid", 0),
+        ("is_empty", 0),
+        ("attachment_rows", 1),
+        // Row 4's blank subject and empty payload say nothing; row 6 has
+        // nothing at all.
+        ("none", 2),
+        // Five of the nine columns are missing; the attachment table exists.
+        ("absent_columns", 5),
+    ] {
+        assert_eq!(value[format!("empty_{name}")], count, "{name}: {value}");
+    }
     helper.close();
 }

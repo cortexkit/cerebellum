@@ -309,9 +309,9 @@ fn numeric(value: Option<u32>) -> char {
     const WINDOWS_1252: [char; 32] = [
         '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}',
         '\u{2021}', '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}',
-        '\u{8f}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}',
-        '\u{2013}', '\u{2014}', '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}',
-        '\u{9d}', '\u{17e}', '\u{178}',
+        '\u{8f}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}',
+        '\u{2014}', '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}', '\u{17e}',
+        '\u{178}',
     ];
     match value {
         Some(value @ 0x80..=0x9f) => WINDOWS_1252[(value - 0x80) as usize],
@@ -475,21 +475,36 @@ mod tests {
             ("a<br>b<br/><br />c", "a\nb\n\nc"),
             ("<div><div><div>deep</div></div></div>after", "deep\nafter"),
             ("<ul><li>first</li><li>second</li></ul>", "first\nsecond"),
-            ("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>", "a b\nc"),
+            (
+                "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>",
+                "a b\nc",
+            ),
             ("  spaced \t\r\n  out  ", "spaced out"),
             ("<HEAD><TITLE>t</TITLE></HEAD><BODY>Upper</BODY>", "Upper"),
             ("<head><meta charset=utf-8>head text</head>shown", "shown"),
-            ("before<script type=\"x\">if (a < b) { c(\"</p>\") }</script>after", "beforeafter"),
+            (
+                "before<script type=\"x\">if (a < b) { c(\"</p>\") }</script>after",
+                "beforeafter",
+            ),
             ("<style>p{}</style><STYLE>x</Style >shown", "shown"),
-            ("a<!-- <p>comment</p> -->b<!--[if mso]><xml>o</xml><![endif]-->c", "abc"),
+            (
+                "a<!-- <p>comment</p> -->b<!--[if mso]><xml>o</xml><![endif]-->c",
+                "abc",
+            ),
             ("<!DOCTYPE html><?xml version=\"1.0\"?>text", "text"),
-            ("<a href=\"https://example.test/?a>b\" title='x>y'>link</a>", "link"),
+            (
+                "<a href=\"https://example.test/?a>b\" title='x>y'>link</a>",
+                "link",
+            ),
             ("<img src=\"https://example.test/i.png\" alt=\"alt\">", ""),
             ("1 < 2 and 3 <= 4", "1 < 2 and 3 <= 4"),
             ("unclosed <a href=\"never", "unclosed"),
             ("unclosed <script>hidden", "unclosed"),
             ("unclosed <!-- comment", "unclosed"),
-            ("preview\u{34f}&#847;&zwnj;&nbsp;\u{200b}\u{feff}&shy;line", "preview line"),
+            (
+                "preview\u{34f}&#847;&zwnj;&nbsp;\u{200b}\u{feff}&shy;line",
+                "preview line",
+            ),
         ] {
             assert_eq!(to_text(html), text, "{html}");
         }
@@ -502,7 +517,10 @@ mod tests {
             ("&eacute;&Uuml;&szlig;&euro;&hellip;", "éÜß€…"),
             ("&#233;&#xE9;&#XE9;&#x1F600;", "ééé\u{1f600}"),
             ("&#150;&#x93;", "\u{2013}\u{201c}"),
-            ("&#0;&#xD800;&#x110000;&#99999999999;", "\u{fffd}\u{fffd}\u{fffd}\u{fffd}"),
+            (
+                "&#0;&#xD800;&#x110000;&#99999999999;",
+                "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+            ),
             ("&amp &lt;b&gt", "& <b>"),
             ("&unknown; &; &# &#x; AT&T", "&unknown; &; &# &#x; AT&T"),
             ("&ampfoo;", "&ampfoo;"),

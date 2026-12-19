@@ -2012,7 +2012,7 @@ mod tests {
         .unwrap();
         write_emlx(
             &account_a.join("Messages/8.emlx"),
-            "Content-Type: text/html\r\n\r\n<p>not plain</p>",
+            "Content-Type: text/html\r\n\r\n<p>HTML &amp; only</p>",
         );
 
         let mut helper = fx.start();
@@ -2063,12 +2063,20 @@ mod tests {
         );
         assert_eq!(partial["value"]["item"]["body"], "partial body for 3");
         assert_eq!(partial["value"]["item"]["body_state"], "ok");
+        // Row 8 has only an HTML part: its text comes back, marked as such.
+        let html = helper.call(
+            Token::Mail,
+            "messages.get",
+            json!({"id":"8"}),
+            scope.clone(),
+        );
+        assert_eq!(html["value"]["item"]["body"], "HTML & only");
+        assert_eq!(html["value"]["item"]["body_state"], "html");
         for (id, mailbox, date, state) in [
             ("4", "imap://account-A/Inbox", None::<i64>, "not_downloaded"),
             ("5", "imap://account-A/Inbox", None, "undecodable"),
             ("6", "imap://account-A/Inbox", None, "undecodable"),
             ("7", "imap://account-A/Inbox", None, "undecodable"),
-            ("8", "imap://account-A/Inbox", None, "no_plain_text"),
             ("9", "imap://account-A/%2E%2E", None, "undecodable"),
         ] {
             assert_eq!(
