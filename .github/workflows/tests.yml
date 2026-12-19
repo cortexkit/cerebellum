@@ -102,6 +102,8 @@ jobs:
           rustup run 1.100.0 bash scripts/test-release-review-keys.sh
           rustup run 1.100.0 bash scripts/test-reader-review-key-cache.sh
           bash scripts/test-stage-release-output.sh
+          # The Windows release smoke's repeat rule, checked with stand-ins.
+          bash scripts/test-release-msys-env.sh --self-test
 
       # CI and local contributors use the same verification script so their
       # definitions cannot drift apart. The gate also runs cerebellum's
