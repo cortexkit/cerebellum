@@ -112,7 +112,9 @@ release_script=scripts/release-build.sh
 binding="export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@${key##*@}"
 anchor='# The readers binding line goes directly below this line.'
 unbound="$scratch/unbound-release-build.sh"
-cp "$release_script" "$unbound"
+# A readers release branch already carries a binding line; the fixture binds
+# its own key in that one place, so start from the script without it.
+grep -v -E '^export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=' "$release_script" > "$unbound" || true
 # Write the unbound script back with <line> directly below the anchor.
 bind_below_anchor() {
   awk -v anchor="$anchor" -v line="$1" '{ print } $0 == anchor { print line }' \
