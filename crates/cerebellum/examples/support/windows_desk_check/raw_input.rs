@@ -1,6 +1,7 @@
 use super::{fixture::attended::Window, handoff::Foreground, Duration, Instant, Result, Run};
 use crate::input_cues::{
-    poll, recover, return_step, Admission, Checkpoint, Confirmation, Cue, Desktop, Refusals, MANUAL,
+    classify, poll, recover, return_step, Admission, Checkpoint, Confirmation, Cue, Desktop,
+    Readings, Refusals, MANUAL,
 };
 use cerebellum_computer::platform::windows::attended_person_input::{
     preflight, AttendedWatch, Preflight,
@@ -75,18 +76,34 @@ fn checkpoint(
     let before = watch.transitions();
     window.show(cue)?;
     let mut refusals = Refusals::default();
+    let mut readings = Readings::default();
     let confirmation = wait_for(|| {
+        // A lock is outstanding once its WTS notification arrived and its
+        // unlock notification has not.
+        let now = watch.transitions();
+        let locked = now.locks - before.locks > now.unlocks - before.unlocks;
         // Bracket admission with desktop reads. Unreadable or mismatched
         // readings cannot confirm which kind of desktop hosted the refusal.
-        let before_desktop = desktop();
-        let admission = match preflight() {
+        let before_desktop = readings.desktop(locked, cerebellum_windows::input_desktop_name());
+        let preflight = preflight();
+        let admission = match preflight {
             Preflight::UnsafeDesktop => Admission::UnsafeDesktop,
             Preflight::Elevated => Admission::Elevated,
             Preflight::Allowed | Preflight::Changed | Preflight::UnreadableForeground => {
                 Admission::Unconfirmed
             }
         };
-        refusals.observe(before_desktop, admission, desktop());
+        let after_desktop = readings.desktop(locked, cerebellum_windows::input_desktop_name());
+        readings.count(
+            locked,
+            before_desktop,
+            preflight_name(preflight),
+            after_desktop,
+        );
+        if preflight == Preflight::UnreadableForeground {
+            readings.foreground_fault(foreground_fault);
+        }
+        refusals.observe(before_desktop, admission, after_desktop);
         let after = watch.transitions();
         Ok(refusals.confirm(
             checkpoint,
@@ -102,9 +119,9 @@ fn checkpoint(
     let evidence = confirmation.map_or("unconfirmed", Confirmation::tag);
     let after = watch.transitions();
     run.line(format_args!(
-        "raw_input {label} evidence={evidence} unsafe_desktop_refusal={} elevated_default_refusal={} desktop_switches={} wts_locks={} wts_unlocks={} coverage_restarted={restarted}",
+        "raw_input {label} evidence={evidence} unsafe_desktop_refusal={} elevated_default_refusal={} desktop_switches={} wts_locks={} wts_unlocks={} coverage_restarted={restarted} {}",
         refusals.unsafe_desktop, refusals.elevated_default, after.desktop_switches - before.desktop_switches,
-        after.locks - before.locks, after.unlocks - before.unlocks,
+        after.locks - before.locks, after.unlocks - before.unlocks, readings.summary(),
     ))?;
     if confirmation.is_none() {
         return Err(
@@ -116,10 +133,32 @@ fn checkpoint(
 }
 
 fn desktop() -> Desktop {
-    match cerebellum_windows::input_desktop_name() {
-        Ok(name) if name == "Default" => Desktop::Default,
-        Ok(name) if !name.is_empty() => Desktop::Other,
-        _ => Desktop::Unreadable,
+    classify(&cerebellum_windows::input_desktop_name())
+}
+
+fn preflight_name(preflight: Preflight) -> &'static str {
+    match preflight {
+        Preflight::UnsafeDesktop => "UnsafeDesktop",
+        Preflight::UnreadableForeground => "UnreadableForeground",
+        Preflight::Elevated => "Elevated",
+        Preflight::Changed => "Changed",
+        Preflight::Allowed => "Allowed",
+    }
+}
+
+/// Repeat the first steps preflight takes to bind the foreground window and
+/// name the one that failed. Opening the owner process uses the same access
+/// as preflight, so a refusal from Windows shows here as its error kind.
+fn foreground_fault() -> String {
+    let Some(number) = cerebellum_windows::foreground_window_number() else {
+        return "NoForeground".into();
+    };
+    let Ok(route) = cerebellum_windows::window_routing_facts(number) else {
+        return "RouteUnreadable".into();
+    };
+    match cerebellum_windows::retain_image_process(route.pid) {
+        Ok(_) => "Opened".into(),
+        Err(error) => format!("{error:?}"),
     }
 }
 

@@ -1,4 +1,4 @@
-use std::{io, time::Duration};
+use std::{collections::BTreeMap, io, time::Duration};
 
 pub(super) const MODE: &str = "--fixture-input-attended";
 pub(super) const FRAME_TITLES: &[&str] = &["Input test"];
@@ -118,7 +118,7 @@ pub(super) fn seconds_left(elapsed: Duration) -> u64 {
     remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum Desktop {
     Default,
     Other,
@@ -190,6 +190,101 @@ impl Refusals {
             }
             _ => None,
         }
+    }
+}
+
+/// Sort an input desktop name reading into the three kinds the checkpoints
+/// compare. The name itself is never kept or printed.
+pub(super) fn classify(name: &io::Result<String>) -> Desktop {
+    match name {
+        Ok(name) if name == "Default" => Desktop::Default,
+        Ok(name) if !name.is_empty() => Desktop::Other,
+        _ => Desktop::Unreadable,
+    }
+}
+
+/// Diagnostic tallies for one checkpoint, printed beside its evidence so a
+/// timed-out run shows which readings it did see. Every poll counts one
+/// (desktop before, preflight result, desktop after) combination, split by
+/// whether a WTS lock notification was outstanding (seen without its unlock).
+/// Only enum names, error kinds and counts are kept.
+#[derive(Default)]
+pub(super) struct Readings {
+    combinations: BTreeMap<(bool, Desktop, &'static str, Desktop), u64>,
+    first_desktop_error: Option<String>,
+    first_locked_desktop_error: Option<String>,
+    first_foreground_fault: Option<String>,
+}
+
+impl Readings {
+    /// Classify one input desktop reading, remembering the first failure kind
+    /// of the whole checkpoint and the first one while a lock was outstanding.
+    pub(super) fn desktop(&mut self, locked: bool, name: io::Result<String>) -> Desktop {
+        let desktop = classify(&name);
+        if desktop == Desktop::Unreadable {
+            let kind = match &name {
+                Err(error) => error_kind(error),
+                Ok(_) => "EmptyName".into(),
+            };
+            if locked && self.first_locked_desktop_error.is_none() {
+                self.first_locked_desktop_error = Some(kind.clone());
+            }
+            self.first_desktop_error.get_or_insert(kind);
+        }
+        desktop
+    }
+
+    pub(super) fn count(
+        &mut self,
+        locked: bool,
+        before: Desktop,
+        preflight: &'static str,
+        after: Desktop,
+    ) {
+        *self
+            .combinations
+            .entry((locked, before, preflight, after))
+            .or_default() += 1;
+    }
+
+    /// Record why the foreground could not be bound, once per checkpoint. The
+    /// reading runs only for the first unreadable-foreground preflight.
+    pub(super) fn foreground_fault(&mut self, read: impl FnOnce() -> String) {
+        if self.first_foreground_fault.is_none() {
+            self.first_foreground_fault = Some(read());
+        }
+    }
+
+    pub(super) fn summary(&self) -> String {
+        let combinations = self
+            .combinations
+            .iter()
+            .map(|((locked, before, preflight, after), count)| {
+                let state = if *locked { "locked" } else { "unlocked" };
+                format!("{state}.{before:?}.{preflight}.{after:?}:{count}")
+            })
+            .collect::<Vec<_>>();
+        let combinations = if combinations.is_empty() {
+            "none".into()
+        } else {
+            combinations.join(",")
+        };
+        let or_none = |value: &Option<String>| value.as_deref().unwrap_or("none").to_owned();
+        format!(
+            "combinations={combinations} desktop_error_first={} desktop_error_locked={} unreadable_foreground_open={}",
+            or_none(&self.first_desktop_error),
+            or_none(&self.first_locked_desktop_error),
+            or_none(&self.first_foreground_fault),
+        )
+    }
+}
+
+/// Name an I/O failure by its kind and Win32 code, for example
+/// `PermissionDenied/os5` for ERROR_ACCESS_DENIED.
+pub(super) fn error_kind(error: &io::Error) -> String {
+    match error.raw_os_error() {
+        Some(code) => format!("{:?}/os{code}", error.kind()),
+        None => format!("{:?}", error.kind()),
     }
 }
 
@@ -326,6 +421,62 @@ mod tests {
             None
         );
         assert_eq!(posts.get(), 0, "a late click must not arm return or post");
+    }
+
+    #[test]
+    fn windows_desk_attended_readings_count_combinations_without_desktop_names() {
+        let mut readings = Readings::default();
+        assert_eq!(
+            readings.summary(),
+            "combinations=none desktop_error_first=none desktop_error_locked=none unreadable_foreground_open=none"
+        );
+        let denied = || Err(io::Error::from_raw_os_error(5));
+        // A failure before the lock notification counts only as the first error.
+        assert_eq!(
+            readings.desktop(false, Ok(String::new())),
+            Desktop::Unreadable
+        );
+        assert_eq!(readings.desktop(true, denied()), Desktop::Unreadable);
+        assert_eq!(
+            readings.desktop(true, Err(io::ErrorKind::InvalidData.into())),
+            Desktop::Unreadable
+        );
+        assert_eq!(
+            readings.desktop(true, Ok("Winlogon".into())),
+            Desktop::Other
+        );
+        assert_eq!(
+            readings.desktop(false, Ok("Default".into())),
+            Desktop::Default
+        );
+        for _ in 0..3 {
+            readings.count(
+                true,
+                Desktop::Unreadable,
+                "UnsafeDesktop",
+                Desktop::Unreadable,
+            );
+        }
+        readings.count(false, Desktop::Default, "Allowed", Desktop::Default);
+        readings.count(true, Desktop::Other, "UnsafeDesktop", Desktop::Unreadable);
+        let mut reads = 0;
+        for fault in ["AccessDenied", "Opened"] {
+            readings.foreground_fault(|| {
+                reads += 1;
+                fault.into()
+            });
+        }
+        assert_eq!(reads, 1, "the foreground is read once per checkpoint");
+        let summary = readings.summary();
+        let os5 = error_kind(&io::Error::from_raw_os_error(5));
+        assert!(os5.ends_with("/os5"), "{os5}");
+        assert_eq!(
+            summary,
+            format!(
+                "combinations=unlocked.Default.Allowed.Default:1,locked.Other.UnsafeDesktop.Unreadable:1,locked.Unreadable.UnsafeDesktop.Unreadable:3 desktop_error_first=EmptyName desktop_error_locked={os5} unreadable_foreground_open=AccessDenied"
+            )
+        );
+        assert!(!summary.contains("Winlogon"));
     }
 
     #[test]
