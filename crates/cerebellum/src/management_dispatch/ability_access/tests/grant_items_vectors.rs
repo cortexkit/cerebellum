@@ -1,6 +1,6 @@
-//! Wire samples of `ability_access.grant` with `params.items`, for Desktop
-//! and the paired apps. Each exchange runs through the real handler; see the
-//! README beside the samples for how to check or regenerate them.
+//! Wire samples for discovering and using `ability_access.grant` with
+//! `params.items`. Each exchange runs through the real handler; see the README
+//! beside the samples for how to check or regenerate them.
 
 use super::grant::{allow, check_reply, recv};
 use super::grant_items::{fixture, items, CALENDAR, NOTES, REMINDERS};
@@ -96,6 +96,25 @@ async fn capture(
     }
 }
 
+async fn list_reply() -> Vec<u8> {
+    let f = Fixture::new();
+    let frame = request(json!({"method": LIST, "params": params(LIST)}));
+    let (writer, mut outgoing) = mpsc::channel(8);
+    f.planes
+        .routes
+        .insert(19, 1, paired(PairedDevice::ProductionPhone));
+    crate::handle_frame(frame, &writer, &f.planes)
+        .await
+        .unwrap();
+    let reply = recv(&mut outgoing).await;
+    assert_eq!(
+        (reply.header.ty, reply.header.corr),
+        (FrameType::Response, CORR)
+    );
+    assert!(outgoing.try_recv().is_err(), "unexpected extra frame");
+    with_newline(&reply.body)
+}
+
 fn capability() -> Vec<u8> {
     let manifest = crate::manifest::build("cerebellum");
     let provides = &manifest.capabilities.as_ref().unwrap().provides;
@@ -171,6 +190,7 @@ async fn grant_items_samples_match_the_handler() {
             fs::read(dir.join("README.md")).unwrap(),
         ),
         ("capability.json".to_owned(), capability()),
+        ("list.reply.json".to_owned(), list_reply().await),
     ]);
     for (name, exchange) in [
         ("accepted", accepted),

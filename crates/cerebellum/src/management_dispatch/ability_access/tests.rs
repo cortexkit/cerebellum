@@ -385,7 +385,7 @@ async fn list_reads_the_store_once_and_reports_only_resolving_builtins() {
                 "operations":["lists.list", "reminders.list", "reminders.get"],
                 "state":"none", "title":"Reminders", "version":"1.0.0"
             },
-        ]}})
+        ], "grant_items":{"max":MAX_GRANT_ITEMS}}})
     );
     assert_eq!(
         call(&fixture.planes, GET, params(GET)).await,

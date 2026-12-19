@@ -531,7 +531,10 @@ async fn dispatch(
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
         let abilities =
             listed_abilities(store, planes, catalog, params.agent_id, ListView::Settings)?;
-        return Ok(Some(json!({"result": {"abilities": abilities}})));
+        return Ok(Some(json!({"result": {
+            "abilities": abilities,
+            "grant_items": {"max": MAX_GRANT_ITEMS},
+        }})));
     }
     if method == GUIDES {
         let catalog = reconcile::installations(planes)?;

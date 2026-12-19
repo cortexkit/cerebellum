@@ -1,12 +1,14 @@
 # Ability access grant items v1
 
 These samples show `ability_access.grant` with `params.items`: up to 16
-abilities turned on for one agent under a single operator confirmation. A
-caller detects support through the manifest capability
-`ability-access-grant-items/v1`. The single form (`ability`, `reach_digest`,
-`picks` at the top of `params`) is unchanged.
+abilities turned on for one agent under a single operator confirmation. The
+manifest advertises support through `ability-access-grant-items/v1`. Callers
+on a paired device detect the items form from `grant_items` on the
+`ability_access.list` result. Its `max` is the maximum batch size; older builds
+omit `grant_items`. The single form (`ability`, `reach_digest`, `picks` at the
+top of `params`) is unchanged.
 
-The replies come from Cerebellum's real management handler on a Desktop
+The grant replies come from Cerebellum's real management handler on a Desktop
 operator route, with the Linux built-in Calendar and Reminders abilities, a
 test package Notes (`@example/ability-notes`) that reaches two apps, Editor
 and Writer, and an in-memory choice source offering two calendars per store:
@@ -17,6 +19,7 @@ produce identical bytes. No live store, journal or operator is needed.
 | File | What it shows |
 | --- | --- |
 | `capability.json` | The manifest capability that advertises the items form, and the `ability_access.grant` management operation it extends. |
+| `list.reply.json` | The `ability_access.list` reply on a paired production phone route, with `grant_items.max` next to `abilities`. |
 | `accepted.request.json` | Three items: Calendar, Notes and Reminders. |
 | `accepted.confirm.json` | The one `operator.confirm` request sent for the whole batch, naming every ability. Past the 200-character summary limit it counts them instead, as in "Turn on 16 abilities for this Fonso". |
 | `accepted.reply.json` | Per-item results in request order, each with its `state`. |
