@@ -109,6 +109,18 @@ fn schema_declaration() -> Value {
         value["x-ck-platforms"] = json!(platforms);
         value
     }
+    // Former settings that are now fixed. Settings files may still name them,
+    // and the daemon refuses members a group does not declare, so each stays
+    // declared but hidden, with its old type and bounds; the value is ignored.
+    fn retired(title: &str, default: u64, minimum: u64, maximum: u64) -> Value {
+        hidden(integer(
+            title,
+            "Former setting, now fixed. Kept only so existing settings files still load; its value is ignored.",
+            default,
+            minimum,
+            maximum,
+        ))
+    }
     use ApplyKind::{Live, ModuleRestart};
     let mut app_use = field(
         "string",
@@ -214,10 +226,10 @@ fn schema_declaration() -> Value {
         "title": "Browser and desktop control",
         "type": "object", "unevaluatedProperties": false,
         "properties": {
-            "health": level(group("Health checks", json!({
-                "dispatch_heartbeat_stale_ms": integer("Report a stuck action after", "Milliseconds an action may go without progress before health reports it stuck.", config::DEFAULT_DISPATCH_HEARTBEAT_STALE_MS, 1, MAX_STALE_OR_IDLE_MS),
-                "queue_age_stale_ms": integer("Report a waiting action after", "Milliseconds an action may wait in line before health reports it stuck.", config::DEFAULT_QUEUE_AGE_STALE_MS, 1, MAX_STALE_OR_IDLE_MS)
-            })), "expert"),
+            "health": hidden(level(group("Health checks", json!({
+                "dispatch_heartbeat_stale_ms": retired("Report a stuck action after", config::DEFAULT_DISPATCH_HEARTBEAT_STALE_MS, 1, MAX_STALE_OR_IDLE_MS),
+                "queue_age_stale_ms": retired("Report a waiting action after", config::DEFAULT_QUEUE_AGE_STALE_MS, 1, MAX_STALE_OR_IDLE_MS)
+            })), "expert")),
             "computer_use": level(group("Desktop control", computer_use), "simple"),
             "browser": level(group("Fonso browser", json!({
                 "mode": browser_mode,
@@ -230,11 +242,11 @@ fn schema_declaration() -> Value {
                 ),
                 "executable_path": hidden(level(executable_path, "advanced")),
                 "expected_identity": hidden(level(expected_identity, "advanced")),
-                "launch_handshake_deadline_ms": level(integer("Browser start time limit", "Milliseconds the browser may take to start, including the system's first check of its signature.", 10_000, 1, MAX_LAUNCH_DEADLINE_MS), "expert"),
-                "termination_grace_period_ms": level(integer("Browser close time limit", "How long the browser gets to close by itself, in milliseconds.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
+                "launch_handshake_deadline_ms": level(retired("Browser start time limit", browser_config::LAUNCH_HANDSHAKE_DEADLINE_MS, 1, MAX_LAUNCH_DEADLINE_MS), "expert"),
+                "termination_grace_period_ms": level(retired("Browser close time limit", browser_config::TERMINATION_GRACE_PERIOD_MS, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
                 "browser_idle_timeout_ms": level(integer("Close an unused browser after", "Milliseconds without browser actions before the Fonso browser closes.", 600_000, 1, MAX_STALE_OR_IDLE_MS), "advanced"),
-                "browser_exit_observation_deadline_ms": level(integer("Browser exit check time limit", "Milliseconds to confirm the browser has exited after it is told to close, apart from the close time limit.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
-                "navigation_settle_deadline_ms": level(integer("Page load time limit", "How long a page may take to finish loading, in milliseconds.", 10_000, crate::browser::QUIET_MS + 1, MAX_ACTION_DEADLINE_MS), "expert")
+                "browser_exit_observation_deadline_ms": level(retired("Browser exit check time limit", browser_config::BROWSER_EXIT_OBSERVATION_DEADLINE_MS, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
+                "navigation_settle_deadline_ms": level(retired("Page load time limit", browser_config::NAVIGATION_SETTLE_DEADLINE_MS, crate::browser::QUIET_MS + 1, MAX_ACTION_DEADLINE_MS), "expert")
             })), "simple"),
             "user_browser": group("Your Chrome tabs", json!({
                 "website_approval": bounded_approval(
@@ -281,7 +293,6 @@ fn refusal(code: &str, paths: &[&str], reason: &str) -> ConfigReviewRefusal {
 
 fn core_refusal(error: config::ConfigError) -> ConfigReviewRefusal {
     let path = match error.field {
-        "dispatch_heartbeat_stale_ms" | "queue_age_stale_ms" => format!("/health/{}", error.field),
         "config" => String::new(),
         field => format!("/{}", field.replace('.', "/")),
     };
@@ -350,7 +361,7 @@ fn review(
             .and_then(|json| serde_json::from_str::<Value>(&json).ok())
             .ok_or_else(|| refusal("value_invalid", &[], "malformed"))?;
         // Keep browser_config's refusal reasons (such as PathNotAbsolute), but
-        // fill managed defaults before checking the five required deadlines.
+        // fill managed defaults before checking the required idle timeout.
         // An explicitly empty path or identity is still invalid.
         let mut candidate = without_approval_leaves(&value);
         config::parse_config_value(&candidate).map_err(core_refusal)?;

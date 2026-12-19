@@ -1,19 +1,17 @@
 //! `ck-cerebellum` configuration parsing.
 //!
-//! Spec A freezes the health configuration surface as two positive-integer
-//! millisecond thresholds:
+//! The health thresholds are fixed:
 //!
-//! - `health.dispatch_heartbeat_stale_ms` (default `2000`): the heartbeat age
-//!   above which dispatch is considered impaired.
-//! - `health.queue_age_stale_ms` (default `30000`): applied to
-//!   the oldest queued-action age only. The caller supplies the in-flight bound.
+//! - heartbeat age `2000` ms ([`DEFAULT_DISPATCH_HEARTBEAT_STALE_MS`]): the
+//!   age above which dispatch is considered impaired.
+//! - queue age `30000` ms ([`DEFAULT_QUEUE_AGE_STALE_MS`]): applied to the
+//!   oldest queued-action age only. The caller supplies the in-flight bound.
 //!
-//! An absent `health` object or absent member uses the stated default. When
-//! `health` is present it must be an object whose only accepted members are
-//! those two keys. Unknown members, zero, negative, fractional, non-numeric,
-//! and out-of-`u64` values are configuration errors that prevent registration
-//! rather than being silently clamped or replaced with defaults. Configuring
-//! one threshold leaves the other at its independent default.
+//! They used to be the settings `health.dispatch_heartbeat_stale_ms` and
+//! `health.queue_age_stale_ms`. Settings files may still name them, so a
+//! `health` object with those two members is accepted and their values are
+//! ignored. `health` must still be an object, and any other member is an
+//! error that prevents registration.
 //!
 //! The config file is `~/.config/cortexkit/cerebellum.jsonc` (JSONC: comments
 //! and trailing commas are stripped via `subc_jsonc` before JSON parsing).
@@ -34,8 +32,8 @@ pub const DEFAULT_DISPATCH_HEARTBEAT_STALE_MS: u64 = 2000;
 /// Default queue-age staleness threshold: 30 seconds.
 pub const DEFAULT_QUEUE_AGE_STALE_MS: u64 = 30000;
 
-/// A configuration error. Returned by [`parse_config`] for any malformed or
-/// out-of-range `health` value. The error is deterministic: the same input
+/// A configuration error. Returned by [`parse_config`] for any malformed
+/// value. The error is deterministic: the same input
 /// always produces the same reason, with no silent fallback. Registration
 /// fails deterministically when this is returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,11 +295,9 @@ pub fn config_path() -> Option<PathBuf> {
 /// `~/.config/cortexkit/cerebellum.jsonc`) into a [`Config`].
 ///
 /// JSONC comments and trailing commas are stripped via `subc_jsonc` before
-/// JSON parsing. An absent `health` member uses [`HealthConfig::DEFAULT`].
-/// When `health` is present it must be an object; unknown members, zero,
-/// negative, fractional, non-numeric, and out-of-`u64` values are rejected
-/// deterministically without silent fallback. Configuring one threshold
-/// leaves the other at its independent default.
+/// JSON parsing. The health thresholds are always [`HealthConfig::DEFAULT`];
+/// a present `health` must be an object whose only members are the two
+/// former threshold settings, whose values are ignored.
 pub fn parse_config(text: &str) -> Result<Config, ConfigError> {
     let stripped = subc_jsonc::jsonc_to_json(text).map_err(|e| ConfigError {
         field: "config",
@@ -321,11 +317,10 @@ pub fn parse_config_value(value: &serde_json::Value) -> Result<Config, ConfigErr
         reason: ConfigReason::TopLevelNotObject,
     })?;
 
-    let health = if let Some(h) = obj.get("health") {
-        parse_health(h)?
-    } else {
-        HealthConfig::DEFAULT
-    };
+    if let Some(h) = obj.get("health") {
+        check_former_health_settings(h)?;
+    }
+    let health = HealthConfig::DEFAULT;
 
     let mut computer_use = ComputerUseConfig::default();
     if let Some(value) = obj.get("computer_use") {
@@ -366,17 +361,17 @@ pub fn parse_config_value(value: &serde_json::Value) -> Result<Config, ConfigErr
     })
 }
 
-fn parse_health(value: &serde_json::Value) -> Result<HealthConfig, ConfigError> {
+/// Check a `health` object from a settings file. Its two members are former
+/// threshold settings: accepted so existing files load, with their values
+/// ignored. Anything else in it is still refused, so a typo is not silently
+/// dropped.
+fn check_former_health_settings(value: &serde_json::Value) -> Result<(), ConfigError> {
     let obj = value.as_object().ok_or(ConfigError {
         field: "health",
         reason: ConfigReason::HealthNotObject,
     })?;
-
-    // Reject unknown members before reading thresholds so the failure is
-    // deterministic and surfaces the offending key rather than silently
-    // ignoring it.
     const ACCEPTED: &[&str] = &["dispatch_heartbeat_stale_ms", "queue_age_stale_ms"];
-    for (key, _v) in obj {
+    for key in obj.keys() {
         if !ACCEPTED.contains(&key.as_str()) {
             return Err(ConfigError {
                 field: "health",
@@ -384,72 +379,7 @@ fn parse_health(value: &serde_json::Value) -> Result<HealthConfig, ConfigError> 
             });
         }
     }
-
-    let dispatch_heartbeat_stale_ms = match obj.get("dispatch_heartbeat_stale_ms") {
-        Some(v) => parse_positive_ms(v, "dispatch_heartbeat_stale_ms")?,
-        None => DEFAULT_DISPATCH_HEARTBEAT_STALE_MS,
-    };
-    let queue_age_stale_ms = match obj.get("queue_age_stale_ms") {
-        Some(v) => parse_positive_ms(v, "queue_age_stale_ms")?,
-        None => DEFAULT_QUEUE_AGE_STALE_MS,
-    };
-
-    Ok(HealthConfig {
-        dispatch_heartbeat_stale_ms,
-        queue_age_stale_ms,
-        in_flight_age_stale_ms: DEFAULT_QUEUE_AGE_STALE_MS,
-    })
-}
-
-/// Parse a threshold value as a strictly positive integer millisecond count.
-/// Rejects non-integers (strings, bools, null, fractional numbers), zero,
-/// negatives, and values exceeding `u64::MAX`.
-fn parse_positive_ms(value: &serde_json::Value, field: &'static str) -> Result<u64, ConfigError> {
-    // serde_json distinguishes integers from floats in the parsed tree. A
-    // fractional number like `2000.5` parses as a `f64`; an integer like `2000`
-    // parses as `u64`/`i64`. We accept only the integer forms.
-    match value {
-        serde_json::Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                if u == 0 {
-                    return Err(ConfigError {
-                        field,
-                        reason: ConfigReason::NotPositive,
-                    });
-                }
-                Ok(u)
-            } else if let Some(i) = n.as_i64() {
-                // Negative integer.
-                if i <= 0 {
-                    return Err(ConfigError {
-                        field,
-                        reason: ConfigReason::NotPositive,
-                    });
-                }
-                // Positive i64 that fits in u64 (guaranteed by i > 0 and i64
-                // range, but be explicit).
-                Ok(u64::try_from(i).map_err(|_| ConfigError {
-                    field,
-                    reason: ConfigReason::OutOfRange,
-                })?)
-            } else if n.as_f64().is_some() {
-                // Fractional or out-of-i64-range float.
-                Err(ConfigError {
-                    field,
-                    reason: ConfigReason::NotInteger,
-                })
-            } else {
-                Err(ConfigError {
-                    field,
-                    reason: ConfigReason::NotInteger,
-                })
-            }
-        }
-        _ => Err(ConfigError {
-            field,
-            reason: ConfigReason::NotInteger,
-        }),
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -489,44 +419,28 @@ mod tests {
         assert_eq!(cfg.health, HealthConfig::DEFAULT);
     }
 
+    /// The thresholds used to be settings. A file that still names them, with
+    /// any value, loads with the fixed thresholds.
     #[test]
-    fn absent_member_uses_default_for_that_member_only() {
-        // Configuring heartbeat leaves action age at default.
-        let cfg = parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": 5000}}"#).unwrap();
-        assert_eq!(cfg.health.dispatch_heartbeat_stale_ms, 5000);
-        assert_eq!(cfg.health.queue_age_stale_ms, DEFAULT_QUEUE_AGE_STALE_MS);
-
-        // Configuring action age leaves heartbeat at default.
-        let cfg = parse_config(r#"{"health": {"queue_age_stale_ms": 70000}}"#).unwrap();
-        assert_eq!(
-            cfg.health.dispatch_heartbeat_stale_ms,
-            DEFAULT_DISPATCH_HEARTBEAT_STALE_MS
-        );
-        assert_eq!(cfg.health.queue_age_stale_ms, 70000);
-    }
-
-    #[test]
-    fn non_default_positive_integer_thresholds() {
-        let cfg = parse_config(
+    fn former_threshold_settings_load_and_are_ignored() {
+        for text in [
+            r#"{"health": {"dispatch_heartbeat_stale_ms": 5000}}"#,
+            r#"{"health": {"queue_age_stale_ms": 70000}}"#,
             r#"{"health": {"dispatch_heartbeat_stale_ms": 3000, "queue_age_stale_ms": 45000}}"#,
-        )
-        .unwrap();
-        assert_eq!(cfg.health.dispatch_heartbeat_stale_ms, 3000);
-        assert_eq!(cfg.health.queue_age_stale_ms, 45000);
-    }
-
-    #[test]
-    fn jsonc_comments_and_trailing_commas_are_stripped() {
-        let text = r#"{
-            // line comment
-            "health": {
-                "dispatch_heartbeat_stale_ms": 1234, /* block */
-                "queue_age_stale_ms": 5678,
-            }
-        }"#;
-        let cfg = parse_config(text).unwrap();
-        assert_eq!(cfg.health.dispatch_heartbeat_stale_ms, 1234);
-        assert_eq!(cfg.health.queue_age_stale_ms, 5678);
+            r#"{"health": {"dispatch_heartbeat_stale_ms": 0, "queue_age_stale_ms": -1}}"#,
+            r#"{"health": {"dispatch_heartbeat_stale_ms": "2000", "queue_age_stale_ms": 23.5}}"#,
+            r#"{"health": {"dispatch_heartbeat_stale_ms": 18446744073709551615}}"#,
+            r#"{
+                // line comment
+                "health": {
+                    "dispatch_heartbeat_stale_ms": 1234, /* block */
+                    "queue_age_stale_ms": 5678,
+                }
+            }"#,
+        ] {
+            let cfg = parse_config(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+            assert_eq!(cfg.health, HealthConfig::DEFAULT, "{text}");
+        }
     }
 
     #[test]
@@ -555,57 +469,6 @@ mod tests {
         let err = parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": 2000, "extra": 1}}"#)
             .unwrap_err();
         assert_eq!(err.reason, ConfigReason::UnknownMember("extra".to_string()));
-    }
-
-    #[test]
-    fn zero_threshold_rejected() {
-        let err = parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": 0}}"#).unwrap_err();
-        assert_eq!(err.reason, ConfigReason::NotPositive);
-
-        let err = parse_config(r#"{"health": {"queue_age_stale_ms": 0}}"#).unwrap_err();
-        assert_eq!(err.reason, ConfigReason::NotPositive);
-    }
-
-    #[test]
-    fn negative_threshold_rejected() {
-        let err = parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": -1}}"#).unwrap_err();
-        assert_eq!(err.reason, ConfigReason::NotPositive);
-
-        let err = parse_config(r#"{"health": {"queue_age_stale_ms": -30000}}"#).unwrap_err();
-        assert_eq!(err.reason, ConfigReason::NotPositive);
-    }
-
-    #[test]
-    fn fractional_threshold_rejected() {
-        let err =
-            parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": 2000.5}}"#).unwrap_err();
-        assert_eq!(err.reason, ConfigReason::NotInteger);
-
-        let err = parse_config(r#"{"health": {"queue_age_stale_ms": 30000.0}}"#).unwrap_err();
-        // 30000.0 parses as f64 in serde_json, so it is NotInteger (not an
-        // integer form).
-        assert_eq!(err.reason, ConfigReason::NotInteger);
-    }
-
-    #[test]
-    fn non_numeric_threshold_rejected() {
-        let err =
-            parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": "2000"}}"#).unwrap_err();
-        assert_eq!(err.reason, ConfigReason::NotInteger);
-
-        let err = parse_config(r#"{"health": {"queue_age_stale_ms": true}}"#).unwrap_err();
-        assert_eq!(err.reason, ConfigReason::NotInteger);
-
-        let err = parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": null}}"#).unwrap_err();
-        assert_eq!(err.reason, ConfigReason::NotInteger);
-    }
-
-    #[test]
-    fn large_u64_threshold_accepted() {
-        let cfg =
-            parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": 18446744073709551615}}"#)
-                .unwrap();
-        assert_eq!(cfg.health.dispatch_heartbeat_stale_ms, u64::MAX);
     }
 
     #[test]

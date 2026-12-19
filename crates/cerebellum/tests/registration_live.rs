@@ -811,7 +811,8 @@ async fn managed_settings_view_applies_before_serving_tools() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_settings_capture_refusal_does_not_apply_legacy_settings() {
-    // The legacy parser accepts this threshold, but the managed schema caps it at a day.
+    // The parser ignores this former threshold setting, but the managed schema
+    // still declares it with its old cap of a day.
     check_managed_settings(
         "managed_settings_capture_refusal_does_not_apply_legacy_settings",
         86_400_001,
@@ -854,7 +855,12 @@ async fn check_managed_settings(test: &str, queue_age_stale_ms: u64, refusal: Op
         assert!(refusal.contains("not_ready"), "{refusal}");
         return;
     } else {
-        assert_eq!(threshold, &(queue_age_stale_ms / 1_000), "{health}");
+        // The former threshold setting loads but is ignored: the threshold is fixed.
+        assert_eq!(
+            threshold,
+            &(cerebellum_core::config::DEFAULT_QUEUE_AGE_STALE_MS / 1_000),
+            "{health}"
+        );
     }
     let (mut client, channel, epoch) = route.expect("startup must reach tool serving");
     let (reply, _) = browser_status(&mut client, channel, epoch).await;

@@ -377,7 +377,7 @@ async fn assert_windows_recovery_without_a_launcher(mode: Option<&str>) {
         true,
         |config, journal, registry| {
             assert!(journal.is_durable());
-            assert_eq!(config.launch_handshake_deadline_ms, 700);
+            assert_eq!(config.browser_idle_timeout_ms, 700);
             assert!(config.executable_path.is_none() && config.expected_identity.is_none());
             // Stand in for a live orphan at the process boundary. Journal
             // reconciliation and profile custody still run on the fixture root.

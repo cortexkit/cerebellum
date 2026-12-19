@@ -264,6 +264,10 @@ fn existing_macos_jsonc_reviews_without_conversion() {
         BrowserTiming::from_config(&expected)
     );
     assert_eq!(startup.health, config::parse_config(legacy).unwrap().health);
+    // The file names every former time-limit and health setting, some with
+    // values other than the fixed ones; they load and are ignored.
+    assert_eq!(startup.health, HealthConfig::DEFAULT);
+    assert_eq!(startup.browser.timing, BrowserTiming::default());
 }
 
 fn absolute_path() -> &'static str {
@@ -370,11 +374,10 @@ fn browser_mode_alone_decides_startup_choice_for_each_status() {
                 }
             );
             let config = startup.browser.timing.into_pathless_config();
+            // A former time-limit setting in the file is ignored.
             assert_eq!(
                 config.launch_handshake_deadline_ms,
-                value["browser"]["launch_handshake_deadline_ms"]
-                    .as_u64()
-                    .unwrap_or(10_000)
+                browser_config::LAUNCH_HANDSHAKE_DEADLINE_MS
             );
             assert_eq!(config.expected_identity, None);
             assert_eq!(config.executable_path, None);
@@ -535,14 +538,17 @@ fn review_reports_every_changed_field_and_source() {
 
 #[test]
 fn review_refuses_invalid_values_with_legacy_reasons() {
+    // Former settings are ignored by the parsers but stay declared with their
+    // old bounds, so the settings schema still refuses values out of them.
+    let schema_refused = "settings schema refused this field";
     let cases = [
         (
             "health",
             "dispatch_heartbeat_stale_ms",
             json!(0),
-            "not_positive",
+            schema_refused,
         ),
-        ("health", "queue_age_stale_ms", json!(23.5), "not_integer"),
+        ("health", "queue_age_stale_ms", json!(23.5), schema_refused),
         ("computer_use", "agent_cursor", json!(1), "not_boolean"),
         ("computer_use", "app_use", json!("front"), "not_one_of"),
         (
@@ -556,13 +562,13 @@ fn review_refuses_invalid_values_with_legacy_reasons() {
             "browser",
             "launch_handshake_deadline_ms",
             json!(MAX_LAUNCH_DEADLINE_MS + 1),
-            "above_deadline_cap",
+            schema_refused,
         ),
         (
             "browser",
             "termination_grace_period_ms",
             json!(MAX_TERMINATION_DEADLINE_MS + 1),
-            "above_deadline_cap",
+            schema_refused,
         ),
         (
             "browser",
@@ -574,13 +580,13 @@ fn review_refuses_invalid_values_with_legacy_reasons() {
             "browser",
             "browser_exit_observation_deadline_ms",
             json!(MAX_TERMINATION_DEADLINE_MS + 1),
-            "above_deadline_cap",
+            schema_refused,
         ),
         (
             "browser",
             "navigation_settle_deadline_ms",
             json!(crate::browser::QUIET_MS),
-            "below_settlement_quiet_window",
+            schema_refused,
         ),
     ];
     for (section, field, value, reason) in cases {
@@ -856,7 +862,15 @@ fn agent_cursor_is_macos_only() {
             }
             let hidden = matches!(
                 path,
-                PATH | IDENTITY | "/browser/expected_identity/windows_publisher"
+                PATH | IDENTITY
+                    | "/browser/expected_identity/windows_publisher"
+                    | "/health"
+                    | "/health/dispatch_heartbeat_stale_ms"
+                    | "/health/queue_age_stale_ms"
+                    | "/browser/launch_handshake_deadline_ms"
+                    | "/browser/termination_grace_period_ms"
+                    | "/browser/browser_exit_observation_deadline_ms"
+                    | "/browser/navigation_settle_deadline_ms"
             );
             assert_eq!(
                 object.get("x-ck-hidden"),

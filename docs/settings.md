@@ -26,8 +26,8 @@ Hidden compatibility key in Windows builds that record a completed security revi
 
 ## `/browser/termination_grace_period_ms`
 
-How long, in milliseconds, the browser gets to close by itself. A shorter time can force it closed before it saves its profile.
+Hidden former setting. The browser now always gets 5 seconds to close by itself. Existing settings files that still set it load, and its value is ignored.
 
 ## `/browser/navigation_settle_deadline_ms`
 
-How long, in milliseconds, a page may take to finish loading. It must be longer than the page's quiet period, or no page counts as loaded.
+Hidden former setting. A page now always gets up to 10 seconds to finish loading. Existing settings files that still set it load, and its value is ignored.

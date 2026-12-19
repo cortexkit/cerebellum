@@ -165,8 +165,7 @@ fn default_in_flight_age_boundaries() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance: non-default positive-integer thresholds, and configuring one
-// threshold leaves the other at its independent default.
+// Acceptance: non-default positive-integer thresholds.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -249,67 +248,24 @@ fn non_default_queue_age_threshold_boundaries() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// The thresholds are fixed. The former threshold settings still load from a
+// settings file, with any value, and are ignored.
+// ---------------------------------------------------------------------------
+
 #[test]
-fn configuring_one_threshold_leaves_the_other_at_default() {
-    // Configure heartbeat only; action age stays at default.
-    let cfg = parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": 8000}}"#).unwrap();
-    assert_eq!(cfg.health.dispatch_heartbeat_stale_ms, 8000);
-    assert_eq!(cfg.health.queue_age_stale_ms, DEFAULT_QUEUE_AGE_STALE_MS);
-
-    // Configure action age only; heartbeat stays at default.
-    let cfg = parse_config(r#"{"health": {"queue_age_stale_ms": 90000}}"#).unwrap();
-    assert_eq!(
-        cfg.health.dispatch_heartbeat_stale_ms,
-        DEFAULT_DISPATCH_HEARTBEAT_STALE_MS
-    );
-    assert_eq!(cfg.health.queue_age_stale_ms, 90000);
-
-    // Both configured independently.
-    let cfg = parse_config(
+fn former_threshold_settings_are_ignored() {
+    for text in [
+        r#"{"health": {"dispatch_heartbeat_stale_ms": 8000}}"#,
+        r#"{"health": {"queue_age_stale_ms": 90000}}"#,
         r#"{"health": {"dispatch_heartbeat_stale_ms": 3000, "queue_age_stale_ms": 60000}}"#,
-    )
-    .unwrap();
-    assert_eq!(cfg.health.dispatch_heartbeat_stale_ms, 3000);
-    assert_eq!(cfg.health.queue_age_stale_ms, 60000);
-}
-
-// ---------------------------------------------------------------------------
-// Acceptance: zero, negative, fractional, and non-numeric threshold values
-// fail deterministically without silent fallback.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn zero_threshold_fails_deterministically() {
-    let err = parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": 0}}"#).unwrap_err();
-    assert_eq!(err.reason, ConfigReason::NotPositive);
-    let err = parse_config(r#"{"health": {"queue_age_stale_ms": 0}}"#).unwrap_err();
-    assert_eq!(err.reason, ConfigReason::NotPositive);
-}
-
-#[test]
-fn negative_threshold_fails_deterministically() {
-    let err = parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": -1}}"#).unwrap_err();
-    assert_eq!(err.reason, ConfigReason::NotPositive);
-    let err = parse_config(r#"{"health": {"queue_age_stale_ms": -30000}}"#).unwrap_err();
-    assert_eq!(err.reason, ConfigReason::NotPositive);
-}
-
-#[test]
-fn fractional_threshold_fails_deterministically() {
-    let err = parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": 2000.5}}"#).unwrap_err();
-    assert_eq!(err.reason, ConfigReason::NotInteger);
-    let err = parse_config(r#"{"health": {"queue_age_stale_ms": 30000.0}}"#).unwrap_err();
-    assert_eq!(err.reason, ConfigReason::NotInteger);
-}
-
-#[test]
-fn non_numeric_threshold_fails_deterministically() {
-    let err = parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": "2000"}}"#).unwrap_err();
-    assert_eq!(err.reason, ConfigReason::NotInteger);
-    let err = parse_config(r#"{"health": {"queue_age_stale_ms": true}}"#).unwrap_err();
-    assert_eq!(err.reason, ConfigReason::NotInteger);
-    let err = parse_config(r#"{"health": {"dispatch_heartbeat_stale_ms": null}}"#).unwrap_err();
-    assert_eq!(err.reason, ConfigReason::NotInteger);
+        r#"{"health": {"dispatch_heartbeat_stale_ms": 0, "queue_age_stale_ms": -30000}}"#,
+        r#"{"health": {"dispatch_heartbeat_stale_ms": 2000.5, "queue_age_stale_ms": true}}"#,
+        r#"{"health": {"dispatch_heartbeat_stale_ms": null}}"#,
+    ] {
+        let cfg = parse_config(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+        assert_eq!(cfg.health, HealthConfig::DEFAULT, "{text}");
+    }
 }
 
 #[test]
@@ -640,12 +596,12 @@ fn report_carries_pinned_metric_keys_and_status() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn with_config_uses_parsed_thresholds() {
-    let cfg = parse_config(
-        r#"{"health": {"dispatch_heartbeat_stale_ms": 3000, "queue_age_stale_ms": 60000}}"#,
-    )
-    .unwrap()
-    .health;
+fn with_config_uses_its_thresholds() {
+    let cfg = HealthConfig {
+        dispatch_heartbeat_stale_ms: 3000,
+        queue_age_stale_ms: 60000,
+        in_flight_age_stale_ms: DEFAULT_QUEUE_AGE_STALE_MS,
+    };
     let state = HealthState::with_config(cfg);
     assert_eq!(state.config().dispatch_heartbeat_stale_ms, 3000);
     assert_eq!(state.config().queue_age_stale_ms, 60000);

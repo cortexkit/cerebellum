@@ -361,7 +361,6 @@ async fn off_detect_launch_navigation_and_approved_capture_do_not_resolve() {
     let settings = StartupSettings::from_view(&detection::view(
         Some("off"),
         subc_protocol::config::ConfigStatus::Active,
-        700,
     ))
     .unwrap();
     let effects = Arc::new(Effects::default());

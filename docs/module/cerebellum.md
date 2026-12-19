@@ -214,11 +214,11 @@ You can change these settings in the Settings screen of the CortexKit desktop ap
 
 ### `/health/dispatch_heartbeat_stale_ms`
 
-**Report a stuck action after.** How many milliseconds an action may go without progress before `ck health cerebellum` reports it as stuck. Default `2000` (2 seconds); from 1 to 86,400,000 (one day). Applies after a module restart. Changes only what health reports; it doesn't widen what Fonsos can do.
+Hidden former setting. `ck health cerebellum` reports an action as stuck after 2 seconds without progress; this is no longer adjustable. Existing settings files that still set this key load without an error, and its value is ignored, but it must stay a whole number from 1 to 86,400,000.
 
 ### `/health/queue_age_stale_ms`
 
-**Report a waiting action after.** How many milliseconds an action may wait in line before `ck health cerebellum` reports it as stuck. Default `30000` (30 seconds); from 1 to 86,400,000. Applies after a module restart. Changes only what health reports; it doesn't widen what Fonsos can do.
+Hidden former setting. `ck health cerebellum` reports an action as stuck after it waits in line for 30 seconds; this is no longer adjustable. Existing settings files that still set this key load without an error, and its value is ignored, but it must stay a whole number from 1 to 86,400,000.
 
 ### `/computer_use/agent_cursor`
 
@@ -269,11 +269,11 @@ Hidden compatibility key in Windows builds that record a completed security revi
 
 ### `/browser/launch_handshake_deadline_ms`
 
-**Browser start time limit.** How many milliseconds the browser may take to start, including the system's first check of its signature. Default `10000` (10 seconds); from 1 to 30,000. Applies after a module restart. It doesn't widen what Fonsos can do.
+Hidden former setting. The browser may take 20 seconds to start, including the system's first check of its signature; this is no longer adjustable. Existing settings files that still set this key load without an error, and its value is ignored, but it must stay a whole number from 1 to 30,000.
 
 ### `/browser/termination_grace_period_ms`
 
-**Browser close time limit.** How many milliseconds the browser gets to close by itself before it is stopped. A shorter time can force it closed before it saves its profile. Default `5000` (5 seconds); from 1 to 5,000. Applies after a module restart. It doesn't widen what Fonsos can do.
+Hidden former setting. The browser gets 5 seconds to close by itself before it is stopped; this is no longer adjustable. Existing settings files that still set this key load without an error, and its value is ignored, but it must stay a whole number from 1 to 5,000.
 
 ### `/browser/browser_idle_timeout_ms`
 
@@ -281,11 +281,11 @@ Hidden compatibility key in Windows builds that record a completed security revi
 
 ### `/browser/browser_exit_observation_deadline_ms`
 
-**Browser exit check time limit.** How many milliseconds to spend confirming the browser has exited after it is told to close, on top of the close time limit. Default `5000` (5 seconds); from 1 to 5,000. Applies after a module restart. It doesn't widen what Fonsos can do.
+Hidden former setting. Confirming the browser has exited after it is told to close takes up to 5 seconds, on top of the close time limit; this is no longer adjustable. Existing settings files that still set this key load without an error, and its value is ignored, but it must stay a whole number from 1 to 5,000.
 
 ### `/browser/navigation_settle_deadline_ms`
 
-**Page load time limit.** How many milliseconds navigation, an action report or a read with `wait: "settle"` waits for page settlement. It must be longer than the 500-millisecond quiet period. Default `10000` (10 seconds); from 501 to 30,000. Applies after a module restart. It doesn't widen what Fonsos can do.
+Hidden former setting. Navigation, an action report or a read with `wait: "settle"` waits up to 10 seconds for page settlement; this is no longer adjustable. Existing settings files that still set this key load without an error, and its value is ignored, but it must stay a whole number from 501 to 30,000.
 
 ## Commands
 

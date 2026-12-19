@@ -24,13 +24,21 @@ fn gate() -> (
     (ReadGate { entered, release }, read)
 }
 
-fn applied_planes(launch_ms: u64) -> Planes {
-    let startup = crate::settings::StartupSettings::from_view(&view(
-        Some("automatic"),
-        ConfigStatus::Active,
-        launch_ms,
-    ))
-    .unwrap();
+/// Planes started from delivered Automatic settings. The browser start limit
+/// is fixed at 20s; `launch_ms` replaces it after startup so a timeout test
+/// need not wait that long.
+fn applied_planes(launch_ms: Option<u64>) -> Planes {
+    let mut startup =
+        crate::settings::StartupSettings::from_view(&view(Some("automatic"), ConfigStatus::Active))
+            .unwrap();
+    if let Some(launch_ms) = launch_ms {
+        startup.browser.timing = crate::browser_choice::BrowserTiming::from_config(
+            &crate::browser_config::BrowserConfig {
+                launch_handshake_deadline_ms: launch_ms,
+                ..startup.browser.timing.into_pathless_config()
+            },
+        );
+    }
     #[cfg(not(windows))]
     {
         let launcher =
@@ -71,7 +79,7 @@ async fn detection_timeout_and_cancel_leave_both_readers_held_without_queuing() 
     let starts = Arc::new(AtomicUsize::new(0));
     let (first, first_read) = gate();
     let (second, second_read) = gate();
-    let mut planes = applied_planes(700);
+    let mut planes = applied_planes(Some(700));
     inject(&mut planes, true, {
         let starts = starts.clone();
         let first = Mutex::new(Some(first_read));
@@ -202,7 +210,7 @@ async fn detection_caps_20000_ms_without_shortening_the_launch_config() {
     }
     let _serial = TEST_LOCK.lock().await;
     let (gated, read) = gate();
-    let mut planes = applied_planes(20_000);
+    let mut planes = applied_planes(None);
     let config = planes.browser_config.as_ref().unwrap();
     assert_eq!(config.launch_handshake_deadline_ms, 20_000);
     let now = Instant::now();
