@@ -169,11 +169,26 @@ async fn every_summary_the_daemon_refuses_is_refused_before_sending() {
         ("byte order mark", "\u{feff}Change Apple Mail".to_owned()),
         // Refused since subc-protocol 0.40.6's is_display_safe_char.
         ("arabic letter mark", "Change\u{061c} Apple Mail".to_owned()),
-        ("mongolian vowel separator", "Change\u{180e} Apple Mail".to_owned()),
-        ("deprecated format mark", "Change\u{206a} Apple Mail".to_owned()),
-        ("last deprecated format mark", "Change\u{206f} Apple Mail".to_owned()),
-        ("interlinear annotation anchor", "Change\u{fff9} Apple Mail".to_owned()),
-        ("interlinear annotation terminator", "Change\u{fffb} Apple Mail".to_owned()),
+        (
+            "mongolian vowel separator",
+            "Change\u{180e} Apple Mail".to_owned(),
+        ),
+        (
+            "deprecated format mark",
+            "Change\u{206a} Apple Mail".to_owned(),
+        ),
+        (
+            "last deprecated format mark",
+            "Change\u{206f} Apple Mail".to_owned(),
+        ),
+        (
+            "interlinear annotation anchor",
+            "Change\u{fff9} Apple Mail".to_owned(),
+        ),
+        (
+            "interlinear annotation terminator",
+            "Change\u{fffb} Apple Mail".to_owned(),
+        ),
         ("leading space", " Change Apple Mail".to_owned()),
         ("trailing space", "Change Apple Mail ".to_owned()),
     ];

@@ -453,10 +453,9 @@ fn callosum_declarations() -> ProviderDeclarations {
         json!({"surface": "management", "name": REVOKE, "audience": ["phone", "app"]}),
     ];
     if email::advertised() {
-        phone_operations.extend(
-            [email::SENDERS_LIST, email::RULES_ADD]
-                .map(|name| json!({"surface": "management", "name": name, "audience": ["phone"]})),
-        );
+        phone_operations.extend([email::SENDERS_LIST, email::RULES_ADD].map(
+            |name| json!({"surface": "management", "name": name, "audience": ["phone", "app"]}),
+        ));
     }
     let declaration = serde_json::Map::from_iter([
         ("version".into(), json!(1)),
@@ -1178,8 +1177,8 @@ mod tests {
         });
         if cfg!(all(target_os = "macos", app_commands_reviewed)) {
             expected["callosum"]["phone_operations"].as_array_mut().unwrap().extend([
-                json!({"surface": "management", "name": "email_senders.list", "audience": ["phone"]}),
-                json!({"surface": "management", "name": "email_rules.add", "audience": ["phone"]}),
+                json!({"surface": "management", "name": "email_senders.list", "audience": ["phone", "app"]}),
+                json!({"surface": "management", "name": "email_rules.add", "audience": ["phone", "app"]}),
             ]);
         }
         assert_eq!(
