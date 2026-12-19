@@ -957,6 +957,52 @@ async fn flow_parent_admission_refuses_management_dispatch_on_an_ended_link() {
     assert!(ended.get("items").is_none(), "{ended}");
 }
 
+/// A management call on route 9, epoch 3, answered by its reply body.
+async fn flow_management_call(planes: &Planes, corr: u64, method: &str, params: Value) -> Value {
+    let mut frame = request(corr, "unused", json!({}));
+    frame.body = serde_json::to_vec(&json!({"method":method,"params":params})).unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    cerebellum::handle_frame_for_test(frame, &tx, planes)
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(HANG_GUARD, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+    serde_json::from_slice(&reply.body).unwrap()
+}
+
+/// The ability-access list is served before the management surface's session
+/// admission, so it is the parent check placed above every operation branch,
+/// not the one in session admission, that refuses it once the parent ends.
+#[tokio::test]
+async fn flow_parent_admission_refuses_an_early_management_branch_on_an_ended_link() {
+    let (planes, _) = flow_planes();
+    let stamp = installed_flow_stamp("basal", false)
+        .with_parent(Some(ScopeParent::new(
+            reserved("prefrontal"),
+            "parent-chat",
+            4,
+        )))
+        .with_parent_state(Some(ParentState::Linked));
+    bind_flow_wire_target(&planes, Some(stamp), reserved("basal"), management()).await;
+    let params = json!({"agent_id": basal_flow_scope::AGENT});
+    let linked = flow_management_call(&planes, 2, "ability_access.list", params.clone()).await;
+    assert!(linked["result"]["abilities"].is_array(), "{linked}");
+    let mut facts = planes.routes.accepted_bind_for_test(9, 3).unwrap();
+    facts.scope.as_mut().unwrap().parent_state = Some(ParentState::Ended);
+    planes.routes.insert_for_test(9, 3, facts);
+
+    let ended = flow_management_call(&planes, 3, "ability_access.list", params).await;
+    assert_eq!(
+        ended,
+        json!({"outcome": "consent_unavailable",
+            "detail": {"reason": "run_parent_not_linked"},
+            "remedy": "the run requires a linked parent head scope"}),
+    );
+}
+
 #[tokio::test]
 async fn flow_parent_admission_keeps_own_scope_and_standing_grant() {
     for parent_owner in [None, Some("basal"), Some("prefrontal")] {
