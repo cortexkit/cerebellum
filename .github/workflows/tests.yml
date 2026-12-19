@@ -348,6 +348,124 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      # DIAGNOSTIC, to be removed once the cause is known. The direct-entry
+      # MSYSTEM check in scripts/test-release-msys-env.sh has failed on hosted
+      # Windows Arm with status 0 and no output. Repeat that exact command, and
+      # variants that tell "Bash never ran the script" apart from "the script
+      # ran and its status or output was lost". Anomalies are printed as they
+      # happen; every run is in the uploaded TSV.
+      - name: Diagnose direct release entry under Git Bash
+        continue-on-error: true
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc_path=$(rustup which --toolchain 1.100.0 rustc)
+          toolchain_bin=$(dirname "$(cygpath -u "$rustc_path")")
+          diag="$RUNNER_TEMP/release-entry-diag.sh"
+          cat > "$diag" <<'DIAG'
+          set -uo pipefail
+          shopt -s extglob
+          here=$PWD/scripts
+          budget=${RELEASE_ENTRY_DIAG_SECONDS:-300}
+          log=${RUNNER_TEMP:-/tmp}/release-entry-diag.tsv
+          # The same release script with two lines added before its own first
+          # command: one that shows Bash started reading it, and an exit trap
+          # that shows the status Bash itself exits with.
+          marker_script=$here/diag-release-build.sh
+          {
+            IFS= read -r shebang
+            printf '%s\n' "$shebang" 'printf "diag-start %s\n" "$$" >&2' \
+              'trap '\''printf "diag-exit %s\n" "$?" >&2'\'' EXIT'
+            cat
+          } < "$here/release-build.sh" > "$marker_script"
+
+          echo '== facts'
+          uname -a
+          printf 'bash %s, %s\n' "$BASH_VERSION" "$(git --version)"
+          printf 'PROCESSOR_ARCHITECTURE=%s SYSTEMROOT=%s WINDIR=%s\n' "${PROCESSOR_ARCHITECTURE:-}" \
+            "${SYSTEMROOT:-${SystemRoot:-}}" "${WINDIR:-${windir:-}}"
+          type -a bash env
+          echo '== what a child started by env -i sees'
+          env -i PATH="$PATH" HOME="$HOME" MSYSTEM=UCRT64 bash --noprofile --norc -c \
+            'printf "BASH=%s (%s) OSTYPE=%s\n" "$BASH" "$(cygpath -w "$BASH")" "$OSTYPE"; compgen -e'
+
+          declare -A total=() bad=()
+          variants=(launcher exact marker marker-sysroot marker-file bare-bash plain-bash)
+          capture=${RUNNER_TEMP:-/tmp}/release-entry-diag.out
+          printf 'variant\tround\tstatus\tbytes\tms\tverdict\n' > "$log"
+          # record VARIANT ROUND STATUS START_US WANT_STATUS WANT_GLOB OUTPUT
+          record() {
+            local variant=$1 round=$2 status=$3 start=$4 want_status=$5 want=$6 out=$7 verdict=ok ms
+            ms=$(( (${EPOCHREALTIME//[.,]/} - start) / 1000 ))
+            # shellcheck disable=SC2053 # WANT_GLOB is a pattern.
+            [[ $status == "$want_status" && $out == $want ]] || verdict=ANOMALY
+            total[$variant]=$(( ${total[$variant]:-0} + 1 ))
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$variant" "$round" "$status" "${#out}" "$ms" "$verdict" >> "$log"
+            if [[ $verdict != ok ]]; then
+              bad[$variant]=$(( ${bad[$variant]:-0} + 1 ))
+              printf 'ANOMALY %s round %s: status %s, %s bytes, %s ms, output %q\n' \
+                "$variant" "$round" "$status" "${#out}" "$ms" "${out:0:600}"
+            fi
+          }
+          refusal='*unexpected release environment variable: MSYSTEM*'
+          round=0
+          while (( SECONDS < budget )); do
+            round=$((round + 1))
+            # The test's own sequence: the clean launcher first, then the exact direct entry.
+            status=0; start=${EPOCHREALTIME//[.,]/}
+            output=$(source "$here/release/clean-env.sh"; release_build --readers-bound 2>&1) || status=$?
+            record launcher "$round" "$status" "$start" 0 '@(yes|no)' "$output"
+            status=0; start=${EPOCHREALTIME//[.,]/}
+            output=$(env -i PATH="$PATH" HOME="$HOME" MSYSTEM=UCRT64 \
+              bash --noprofile --norc "$here/release-build.sh" --readers-bound 2>&1) || status=$?
+            record exact "$round" "$status" "$start" 1 "$refusal" "$output"
+            status=0; start=${EPOCHREALTIME//[.,]/}
+            output=$(env -i PATH="$PATH" HOME="$HOME" MSYSTEM=UCRT64 \
+              bash --noprofile --norc "$marker_script" --readers-bound 2>&1) || status=$?
+            record marker "$round" "$status" "$start" 1 "*diag-start*${refusal}diag-exit 1*" "$output"
+            # Windows names the MSYS runtime may need at startup; the release script allows both.
+            status=0; start=${EPOCHREALTIME//[.,]/}
+            output=$(env -i PATH="$PATH" HOME="$HOME" MSYSTEM=UCRT64 \
+              SYSTEMROOT="${SYSTEMROOT:-${SystemRoot:-}}" WINDIR="${WINDIR:-${windir:-}}" \
+              bash --noprofile --norc "$marker_script" --readers-bound 2>&1) || status=$?
+            record marker-sysroot "$round" "$status" "$start" 1 "*diag-start*${refusal}diag-exit 1*" "$output"
+            # The same marker run writing to a file instead of a pipe, to tell a
+            # lost pipe read apart from a child that never wrote.
+            status=0; start=${EPOCHREALTIME//[.,]/}
+            env -i PATH="$PATH" HOME="$HOME" MSYSTEM=UCRT64 \
+              bash --noprofile --norc "$marker_script" --readers-bound > "$capture" 2>&1 || status=$?
+            output=$(< "$capture")
+            record marker-file "$round" "$status" "$start" 1 "*diag-start*${refusal}diag-exit 1*" "$output"
+            status=0; start=${EPOCHREALTIME//[.,]/}
+            output=$(env -i PATH="$PATH" HOME="$HOME" MSYSTEM=UCRT64 \
+              bash --noprofile --norc -c 'echo diag-start; exit 1' 2>&1) || status=$?
+            record bare-bash "$round" "$status" "$start" 1 'diag-start' "$output"
+            status=0; start=${EPOCHREALTIME//[.,]/}
+            output=$(bash --noprofile --norc -c 'echo diag-start; exit 1' 2>&1) || status=$?
+            record plain-bash "$round" "$status" "$start" 1 'diag-start' "$output"
+          done
+          rm -f "$marker_script" "$capture"
+          printf '== summary after %s rounds in %s s\n' "$round" "$SECONDS"
+          for variant in "${variants[@]}"; do
+            printf '%-15s runs %5s  anomalies %s\n' "$variant" "${total[$variant]:-0}" "${bad[$variant]:-0}"
+          done
+          DIAG
+          PATH="$toolchain_bin:$PATH" env -u CEREBELLUM_REQUIRE_WINDOWS_PATH_FIXTURES bash "$diag"
+      - name: Diagnose direct release entry - Windows crash records
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddHours(-2) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProviderName -in @('Application Error', 'Application Hang', 'Windows Error Reporting') } |
+            Format-List TimeCreated, ProviderName, Id, Message | Out-String -Width 400 | Write-Host
+      - name: Upload direct release entry diagnostic
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-entry-diag-${{ matrix.runner }}
+          path: ${{ runner.temp }}/release-entry-diag.tsv
       - name: Release launcher under Windows Git Bash
         shell: bash
         run: |
