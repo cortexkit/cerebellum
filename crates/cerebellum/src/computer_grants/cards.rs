@@ -27,6 +27,11 @@ impl ComputerGrants {
             }
         }
         choices.push(DENY);
+        // The takeover card builder accepts only the grants in
+        // `TAKEOVER_GRANT_CHOICES`, so a new takeover choice must be added there
+        // as well or every takeover card would fail to send. The test
+        // `every_takeover_card_offered_is_built_with_all_its_choices` checks
+        // every holder's takeover choices against the builder.
         choices
     }
 

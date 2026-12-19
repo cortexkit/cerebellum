@@ -29,9 +29,8 @@ impl MonoInstant {
 
     /// The raw nanoseconds since the clock's epoch.
     pub fn as_nanos(&self) -> u64 {
-        // `Duration::as_nanos` returns `u128`; clamp to u64. A u64 of nanoseconds
-        // is ~584 years, so this is safe for any realistic monotonic session.
-        self.0.as_nanos() as u64
+        // A saturated deadline must not wrap back to the start of the clock.
+        u64::try_from(self.0.as_nanos()).unwrap_or(u64::MAX)
     }
 
     /// Reconstruct a [`MonoInstant`] from nanoseconds since the clock epoch.
@@ -200,6 +199,16 @@ impl MonotonicClock for FakeClock {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn nanoseconds_clamp_instead_of_wrapping_to_the_clock_epoch() {
+        let last = MonoInstant::from_nanos(u64::MAX);
+        assert_eq!(last.as_nanos(), u64::MAX);
+        let later = last.saturating_add(Duration::from_nanos(1));
+        assert!(later > last);
+        assert_eq!(later.as_nanos(), u64::MAX);
+        assert_eq!(MonoInstant::from_nanos(1).as_nanos(), 1);
+    }
 
     /// Two clocks never agree about one lease, so a module must keep ONE.
     ///

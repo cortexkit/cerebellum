@@ -151,13 +151,17 @@ impl PreparedExecutable {
     pub fn compare_spawn_image(
         &self,
         process: BorrowedHandle<'_>,
+        #[cfg(test)] map_observed_id: impl FnOnce(FileIdentity) -> FileIdentity,
     ) -> Result<FileIdentity, IdentityCheck> {
-        compare_spawn_reading(
-            self.image_id,
-            self.held.read_parent_identity(),
-            self.held.read_native_image_path(),
-            self.held.read_spawned_image(process),
-        )
+        let expected_parent = self.held.read_parent_identity();
+        let expected_path = self.held.read_native_image_path();
+        let actual = self.held.read_spawned_image(process);
+        #[cfg(test)]
+        let actual = actual.map(|mut reading| {
+            reading.identity = map_observed_id(reading.identity);
+            reading
+        });
+        compare_spawn_reading(self.image_id, expected_parent, expected_path, actual)
     }
 }
 

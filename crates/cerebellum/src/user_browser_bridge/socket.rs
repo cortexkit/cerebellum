@@ -49,7 +49,7 @@ impl SocketListener {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket has no parent"))?;
         let (directory_mode, socket_mode, permission_error) = match permissions {
             SocketPermissions::Private => {
-                cerebellum_core::private_fs::create_dir_all(parent)?;
+                cerebellum_core::private_fs::create_dir_all_durable(parent)?;
                 (
                     0o700,
                     0o600,

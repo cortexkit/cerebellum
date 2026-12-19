@@ -16,13 +16,16 @@ use async_trait::async_trait;
 use cerebellum::journal::call_records::{CallRecords, FilesystemCallRecordStorage};
 use cerebellum::{BrowserConfig, JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
+use cortexkit_role_tool_provider::catalog::ToolVersion;
+use cortexkit_role_tool_provider::result;
 use cortexkit_role_tool_provider::scope::ScopeIdentity;
 use cortexkit_role_tool_provider_conformance::{
     harness::{
         Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, Trigger,
     },
-    run_suite, CallSpec, Capability, CaseOutcome, Exchange, ObservedFrame, RouteFailure,
-    ScopedPrincipals, SuiteVerdict, ToolProviderSubject, ToolRoute,
+    run_suite, CallSpec, Capability, CaseOutcome, Exchange, InitialToolVersionFixture,
+    MinorVersionProbe, ObservedFrame, RouteFailure, ScopedPrincipals, SuiteReport, SuiteVerdict,
+    ToolProviderSubject, ToolRoute, ToolVersionFixture,
 };
 use std::collections::BTreeSet;
 use std::sync::{
@@ -32,7 +35,13 @@ use std::sync::{
 use subc_protocol::call_mode::CallMode;
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 
-struct Subject;
+struct Subject {
+    computer: Option<ComputerVersion>,
+}
+struct ComputerVersion {
+    schema: Value,
+    shipped_tp1: Option<&'static str>,
+}
 struct Route {
     planes: Arc<Planes>,
     channel: u16,
@@ -40,6 +49,11 @@ struct Route {
 static NEXT: AtomicU64 = AtomicU64::new(1);
 const OWNER: &str = "reserved:prefrontal";
 const HEAD_REF: &str = "conformance-head";
+const BROWSER: Subject = Subject { computer: None };
+
+fn computer_probe_arguments() -> Value {
+    json!({"action":"takeover_move","image_id":"fixture-image","to":{"x":1,"y":1}})
+}
 
 fn frame(channel: u16, body: Value) -> Frame {
     Frame::build_with_version(
@@ -146,6 +160,36 @@ async fn bind_route(
     })
 }
 
+impl Subject {
+    async fn bind_reader(
+        &self,
+        planes: &Arc<Planes>,
+        stamp: &RouteStamp,
+        consumer_capabilities: Option<Vec<String>>,
+    ) -> Result<Route, HarnessError> {
+        if self.computer.is_some() && stamp.scope.is_none() {
+            // A flow route refuses takeover after admitting the schema pin,
+            // without dispatching input or requiring a desktop.
+            let flow = ScopeStamp::new(principal(OWNER), "conformance-flow", 1, ScopeKind::Head)
+                .with_attributes(
+                    ScopeAttributes::new()
+                        .with_agent_id(Some("conformance".into()))
+                        .with_flow_id(Some("conformance-flow".into())),
+                )
+                .with_owner_authorized(true);
+            return bind_route(
+                planes,
+                principal(&stamp.principal),
+                Some(flow),
+                Some(CallMode::Flow),
+                consumer_capabilities,
+            )
+            .await;
+        }
+        bind_reader_route(planes, stamp, consumer_capabilities).await
+    }
+}
+
 #[async_trait]
 impl Harness for Subject {
     type Handle = Arc<Planes>;
@@ -160,6 +204,23 @@ impl Harness for Subject {
             Some(config()),
             JournalPersistence::Isolated,
         );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(computer) = &self.computer {
+            planes.computer_admitted = Arc::new(
+                computer.schema["properties"]["action"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|action| {
+                        cerebellum::flat_tools::computer_capability(action.as_str().unwrap())
+                            .unwrap()
+                    })
+                    .collect(),
+            );
+            // Keep the advertised action set but prevent access to a native desktop.
+            planes.computer =
+                Err(cerebellum::computer_capability::ComputerPlaneUnavailable::CaptureCustody);
+        }
         planes.calls = Arc::new(CallRecords::open(
             Box::new(FilesystemCallRecordStorage::new(
                 root.join("call_records.jsonl"),
@@ -184,7 +245,7 @@ impl Harness for Subject {
         Ok(planes)
     }
     async fn route(&self, planes: &Arc<Planes>, stamp: &RouteStamp) -> Result<Route, HarnessError> {
-        bind_reader_route(planes, stamp, None).await
+        self.bind_reader(planes, stamp, None).await
     }
     async fn kill_at(
         &self,
@@ -206,6 +267,10 @@ impl Harness for Subject {
 #[async_trait]
 impl ToolRoute for Route {
     async fn request(&self, body: Value) -> Result<Exchange, RouteFailure> {
+        let tool = body["name"]
+            .as_str()
+            .filter(|name| matches!(*name, "browser_use" | "computer_use" | "ability_use"))
+            .map(str::to_owned);
         let (tx, mut rx) = mpsc::channel(64);
         cerebellum::handle_frame_for_test(frame(self.channel, body), &tx, &self.planes)
             .await
@@ -215,7 +280,11 @@ impl ToolRoute for Route {
         while let Some(frame) = rx.recv().await {
             frames.push(match frame.header.ty {
                 FrameType::Response => {
-                    ObservedFrame::Response(serde_json::from_slice(&frame.body).unwrap())
+                    let value = serde_json::from_slice(&frame.body).unwrap();
+                    if let Some(tool) = tool.as_deref() {
+                        check_model_visible_size(tool, &value)?;
+                    }
+                    ObservedFrame::Response(value)
                 }
                 FrameType::Error => {
                     ObservedFrame::Error(serde_json::from_slice(&frame.body).unwrap())
@@ -235,6 +304,25 @@ impl ToolRoute for Route {
     }
 }
 
+fn check_model_visible_size(tool: &str, body: &Value) -> Result<(), RouteFailure> {
+    let (bytes, lines) = match serde_json::from_value::<result::ToolResult>(body.clone()) {
+        Ok(result) => (
+            result::model_visible_bytes(&result),
+            result::model_visible_lines(&result),
+        ),
+        Err(_) => (
+            result::legacy_model_visible_bytes(body),
+            result::legacy_model_visible_lines(body),
+        ),
+    };
+    if bytes > result::MAX_MODEL_VISIBLE_BYTES || lines > result::MAX_MODEL_VISIBLE_LINES {
+        return Err(RouteFailure::new(format!(
+            "{tool} reply has {bytes} model-visible bytes and {lines} model-visible lines"
+        )));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl ToolProviderSubject for Subject {
     async fn route_with_consumer_capabilities(
@@ -243,24 +331,32 @@ impl ToolProviderSubject for Subject {
         stamp: &RouteStamp,
         consumer_capabilities: &[String],
     ) -> Result<Self::Route, HarnessError> {
-        bind_reader_route(handle, stamp, Some(consumer_capabilities.to_vec())).await
+        self.bind_reader(handle, stamp, Some(consumer_capabilities.to_vec()))
+            .await
     }
 
     fn capabilities(&self) -> BTreeSet<Capability> {
-        [
+        let mut capabilities = BTreeSet::from([
             Capability::CallKey,
             Capability::CatalogTools,
             Capability::CatalogDirect,
             Capability::SchemaPin,
-            Capability::DisableTool,
             Capability::ScopeStamp,
             Capability::LateResults,
-        ]
-        .into()
+        ]);
+        if self.computer.is_none() {
+            capabilities.insert(Capability::DisableTool);
+        }
+        capabilities
     }
     fn plain_stamp(&self) -> RouteStamp {
         RouteStamp {
-            principal: OWNER.into(),
+            principal: if self.computer.is_some() {
+                "reserved:basal"
+            } else {
+                OWNER
+            }
+            .into(),
             scope: None,
         }
     }
@@ -286,8 +382,59 @@ impl ToolProviderSubject for Subject {
     fn quick_call(&self) -> CallSpec {
         ("browser_use".into(), json!({"action":"status"}))
     }
+    fn tool_version_fixture(&self) -> Option<ToolVersionFixture> {
+        if self.computer.is_some() {
+            return None;
+        }
+        const SHIPPED: &str =
+            "tp1:browser_use:e1b534c70f50f0f50b03ab190ee62389011feac9a04dba6d54f965ac4228b786:1";
+        const REGIONS: &str =
+            "tp1:browser_use:5b46497176a6e025850b51f527aa4d833d1b38cff32f9df6743b6ca7bb6a9a65:1";
+        let kept: Value =
+            serde_json::from_str(include_str!("../../resources/tool-views/published-v5.json"))
+                .unwrap();
+        let current: Value =
+            serde_json::from_str(include_str!("../../resources/tool-views/published-v6.json"))
+                .unwrap();
+        let mut newer_schema = current[REGIONS]["tool"]["input_schema"].clone();
+        newer_schema["properties"]["future_status_option"] = json!({"type":"boolean"});
+        Some(ToolVersionFixture {
+            tool: "browser_use".into(),
+            older: MinorVersionProbe {
+                version: ToolVersion::new(1, 2, 0),
+                input_schema: kept[SHIPPED]["tool"]["input_schema"].clone(),
+                arguments: json!({"action":"status"}),
+            },
+            newer: MinorVersionProbe {
+                version: ToolVersion::new(1, 4, 0),
+                input_schema: newer_schema,
+                arguments: json!({"action":"status","future_status_option":true}),
+            },
+            shipped_tp1: SHIPPED.into(),
+            argument_refusal_code: "invalid_request".into(),
+        })
+    }
+    fn initial_tool_version_fixture(&self) -> Option<InitialToolVersionFixture> {
+        let computer = self.computer.as_ref()?;
+        let arguments = computer_probe_arguments();
+        let mut newer_schema = computer.schema.clone();
+        newer_schema["properties"]["future_move_option"] = json!({"type":"boolean"});
+        let mut newer_arguments = arguments.clone();
+        newer_arguments["future_move_option"] = json!(true);
+        Some(InitialToolVersionFixture::new(
+            "computer_use",
+            arguments,
+            MinorVersionProbe {
+                version: ToolVersion::new(1, 1, 0),
+                input_schema: newer_schema,
+                arguments: newer_arguments,
+            },
+            computer.shipped_tp1.map(str::to_owned),
+            "invalid_request",
+        ))
+    }
     fn tool_result_v1_calls(&self) -> Vec<CallSpec> {
-        vec![
+        let mut calls = vec![
             self.quick_call(),
             (
                 "ability_use".into(),
@@ -295,13 +442,17 @@ impl ToolProviderSubject for Subject {
                     "ability":"@cortexkit/ability-calendar", "action":"calendars.list", "input":{}
                 }),
             ),
-        ]
+        ];
+        if self.computer.is_some() {
+            calls.push(("computer_use".into(), computer_probe_arguments()));
+        }
+        calls
     }
     fn slow_call(&self) -> Option<CallSpec> {
         None
     }
     fn disabled_tool(&self) -> Option<String> {
-        Some("computer_use".into())
+        self.computer.is_none().then(|| "computer_use".into())
     }
     fn held_call(&self, _: &Path) -> Option<CallSpec> {
         None
@@ -321,9 +472,9 @@ async fn tool_provider_role_conforms_on_production_handler() {
     // Opening the provider writes the journal header, so keep the catalog
     // preflight out of the empty work directory required by the suite.
     let catalog_root = live_daemon_directory(0);
-    let planes = Subject.spawn(&catalog_root).await.unwrap();
-    let route = Subject
-        .route(&planes, &Subject.plain_stamp())
+    let planes = BROWSER.spawn(&catalog_root).await.unwrap();
+    let route = BROWSER
+        .route(&planes, &BROWSER.plain_stamp())
         .await
         .unwrap();
     let catalog = served_catalog(&route).await;
@@ -339,7 +490,7 @@ async fn tool_provider_role_conforms_on_production_handler() {
     drop((route, planes));
     let _ = fs::remove_dir_all(catalog_root);
     let root = live_daemon_directory(0);
-    let report = run_suite(&Subject, &root).await.unwrap();
+    let report = run_suite(&BROWSER, &root).await.unwrap();
     let report_text = report.render();
     println!("{report_text}");
     // The tools serve every known mode, so no production tool can be a
@@ -356,6 +507,7 @@ async fn tool_provider_role_conforms_on_production_handler() {
     ] {
         assert_eq!(report.outcome(case), Some(&CaseOutcome::Passed), "{case}");
     }
+    assert_version_cases_pass(&report);
     // The catalog serves no system-prompt text. This fixture has no installed
     // browser for an approval-gated or slow cancellable action and
     // no durable Prepared/Authorized approval states with real process kills.
@@ -368,9 +520,56 @@ async fn tool_provider_role_conforms_on_production_handler() {
     let _ = fs::remove_dir_all(root);
 }
 
+fn assert_version_cases_pass(report: &SuiteReport) {
+    for case in [
+        "tool_versions_newer_minor_argument_refused",
+        "tool_versions_different_major_refused",
+        "tool_versions_malformed_pin_refused",
+        "tool_versions_older_minor_accepted",
+        "tool_versions_shipped_tp1_admitted",
+    ] {
+        assert_eq!(report.outcome(case), Some(&CaseOutcome::Passed), "{case}");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn computer_initial_version_conforms_on_production_handler() {
+    #[cfg(target_os = "macos")]
+    let (published, pin, shipped_tp1) = (
+        include_str!("../../resources/tool-views/published-v1.json"),
+        "tp1:computer_use:9ee42a746247a28d0b25686acd76b0687e8b6c7f439d0776fd5d6fd9cc67b9a2:1",
+        true,
+    );
+    // Linux's saved view predates its callable catalog entry, so the legacy
+    // schema pin identifies the saved view but was never shipped for calls.
+    #[cfg(target_os = "linux")]
+    let (published, pin, shipped_tp1) = (
+        include_str!("../../resources/tool-views/published-v7.json"),
+        "tp1:computer_use:cc555e755e3d90bb6374d365b15cdf8709814c0d294a1b6dd523bb85cc266ab4:1",
+        false,
+    );
+    let published: Value = serde_json::from_str(published).unwrap();
+    let subject = Subject {
+        computer: Some(ComputerVersion {
+            schema: published[pin]["tool"]["input_schema"].clone(),
+            shipped_tp1: shipped_tp1.then_some(pin),
+        }),
+    };
+    let root = live_daemon_directory(0);
+    let report = run_suite(&subject, &root).await.unwrap();
+    println!("{}", report.render());
+    assert_version_cases_pass(&report);
+    assert!(matches!(
+        report.verdict,
+        SuiteVerdict::ConformingForDeclaredCapabilities { .. }
+    ));
+    let _ = fs::remove_dir_all(root);
+}
+
 async fn served_catalog(route: &Route) -> cortexkit_role_tool_provider::catalog::CatalogAnswer {
     let exchange = route
-        .request(json!({"name":"tool.catalog","arguments":Subject.catalog_arguments()}))
+        .request(json!({"name":"tool.catalog","arguments":BROWSER.catalog_arguments()}))
         .await
         .unwrap();
     let [ObservedFrame::Response(answer)] = exchange.frames.as_slice() else {
@@ -384,9 +583,9 @@ async fn served_catalog(route: &Route) -> cortexkit_role_tool_provider::catalog:
 #[ignore = "explicit served-catalog export; requires the release build attestations"]
 async fn export_served_flat_tools() {
     let root = live_daemon_directory(0);
-    let planes = Subject.spawn(&root).await.unwrap();
-    let route = Subject
-        .route(&planes, &Subject.plain_stamp())
+    let planes = BROWSER.spawn(&root).await.unwrap();
+    let route = BROWSER
+        .route(&planes, &BROWSER.plain_stamp())
         .await
         .unwrap();
     let catalog = served_catalog(&route).await;
@@ -534,10 +733,10 @@ async fn live_daemon_catalog_admits_the_agent_browser_only_with_the_windows_key(
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn tool_result_v1_requires_route_reader_declaration() {
     let root = live_daemon_directory(0);
-    let planes = Subject.spawn(&root).await.unwrap();
-    let stamp = Subject.plain_stamp();
+    let planes = BROWSER.spawn(&root).await.unwrap();
+    let stamp = BROWSER.plain_stamp();
     let legacy = bind_reader_route(&planes, &stamp, None).await.unwrap();
-    let reader = Subject
+    let reader = BROWSER
         .route_with_consumer_capabilities(
             &planes,
             &stamp,

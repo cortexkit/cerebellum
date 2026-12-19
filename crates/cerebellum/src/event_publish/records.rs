@@ -250,7 +250,7 @@ impl Records {
         match check_private_directory(directory) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                cerebellum_core::private_fs::create_dir_all(directory)?;
+                cerebellum_core::private_fs::create_dir_all_durable(directory)?;
                 check_private_directory(directory)?;
                 self.directory_synced = false;
             }

@@ -732,6 +732,116 @@ async fn real_relayed_status_call_flushes_its_reply_before_display_work() {
     egress.abort();
 }
 
+#[tokio::test]
+async fn versioned_status_records_keep_one_pin_with_direct_or_relayed_provenance() {
+    use cortexkit_role_tool_provider::call::ToolMajorPin;
+    use cortexkit_role_tool_provider::views::{ViewEntry, ViewsReply, ViewsRequest};
+
+    let unkept = ToolMajorPin::new("browser_use", "0".repeat(64), 1)
+        .encode()
+        .unwrap();
+    for (relayed, with_origin_pin) in [(false, false), (true, true), (true, false)] {
+        let planes = planes();
+        let facts = install(&planes);
+        let reader = Principal::Reserved {
+            module_id: "reader".into(),
+        };
+        planes
+            .routes
+            .display
+            .connect(CatalogDouble::new(&["reader"]));
+        let bus = Arc::new(crate::event_publish::tests::Fake::default());
+        planes.routes.display.events.connect(Arc::new(bus.clone()));
+
+        let relay_runner = Principal::Reserved {
+            module_id: "runner".into(),
+        };
+        let mut call = json!({
+            "name": "browser_use", "call_key": "pf:local", "schema_pin": unkept,
+            "arguments": {"action": "status"}
+        });
+        let (runner, key) = if relayed {
+            call["schema_pin"] = json!(browser_pin());
+            call["origin"] = json!({"carrier": relay_runner, "call_key": "runner:call"});
+            if with_origin_pin {
+                call["origin"]["schema_pin"] = json!(unkept);
+            }
+            (relay_runner, "runner:call")
+        } else {
+            (facts.principal.unwrap(), "pf:local")
+        };
+        let (writer, receiver) = mpsc::channel(8);
+        handle_frame(frame(call), &writer, &planes).await.unwrap();
+        drop(writer);
+        let (sink, mut client) = tokio::io::duplex(64 * 1024);
+        tokio::time::timeout(
+            crate::test_support::HANG_GUARD,
+            crate::egress::drain_writer(sink, receiver, Arc::clone(&planes.egress_deadlines)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let response = subc_transport::read_frame(&mut client)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.header.ty, FrameType::Response);
+        let response: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(response["outcome"], "no_session", "{response}");
+
+        crate::event_publish::tests::settle().await;
+        let records = planes.routes.display.recorded().clone();
+        let notices = bus.writes.lock().unwrap().clone();
+        if relayed && !with_origin_pin {
+            assert!(
+                records.is_empty(),
+                "the immediate pin must not replace a missing origin pin"
+            );
+            assert!(notices.is_empty());
+            assert_eq!(planes.routes.display.metrics()["noSchemaPin"], 1);
+            continue;
+        }
+        assert_eq!(records.len(), 1);
+        assert_eq!(notices.len(), 1);
+        let read = read_request(&planes, reader.clone(), json!({"record_id": notices[0].id})).await;
+        assert_eq!(read.header.ty, FrameType::Response);
+        let body: Value = serde_json::from_slice(&read.body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "runner": runner, "call_key": key, "kind": "record", "schema_pin": unkept,
+                "body": records[0].body,
+            })
+        );
+        let decoded: DisplayWrite = serde_json::from_value(body).unwrap();
+        assert_eq!(decoded, records[0]);
+        cortexkit_role_tool_display::schema::validate_record(&decoded.body, &schema()).unwrap();
+
+        let bind = bind_scope_carrier(
+            &planes,
+            reader,
+            subc_protocol::RouteTarget::ToolProvider {
+                module_id: "cerebellum".into(),
+            },
+            None,
+        )
+        .await;
+        assert_eq!(bind.header.ty, FrameType::Response);
+        let request = ViewsRequest::new(vec![decoded.schema_pin]);
+        let mut lookup = frame(json!({"name": "tool.views", "arguments": request}));
+        lookup.header.channel = 9;
+        let (writer, mut replies) = mpsc::channel(8);
+        handle_route_request(lookup, &writer, &planes)
+            .await
+            .unwrap();
+        let reply = replies.try_recv().unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response);
+        let reply: ViewsReply = serde_json::from_slice(&reply.body).unwrap();
+        reply.validate_for(&request).unwrap();
+        assert!(matches!(reply.views[&unkept], ViewEntry::Unknown));
+    }
+}
+
 async fn bind_scope_carrier(
     planes: &Planes,
     principal: Principal,

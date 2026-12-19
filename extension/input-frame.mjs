@@ -1,12 +1,20 @@
 import { bounded, Refusal } from "./errors.mjs";
-import { CONFIRM_TAB_FOCUS, HAS_FOCUS } from "./runtime-functions.mjs";
+import { CONFIRM_TAB_FOCUS, HAS_FOCUS, LINE_BREAK_FOCUS, RANGE_DOWN_FOCUS } from "./runtime-functions.mjs";
 
-export function frameHasFocus(frames, scope, command, backendNodeId) {
-  return readFrameFocus(frames, scope, command, backendNodeId, HAS_FOCUS);
+export async function frameHasFocus(frames, scope, command, backendNodeId) {
+  return (await readFrameFocus(frames, scope, command, backendNodeId, HAS_FOCUS)) === true;
 }
 
-export function frameConfirmsTabFocus(frames, scope, command, backendNodeId) {
-  return readFrameFocus(frames, scope, command, backendNodeId, CONFIRM_TAB_FOCUS);
+export async function frameConfirmsTabFocus(frames, scope, command, backendNodeId) {
+  return (await readFrameFocus(frames, scope, command, backendNodeId, CONFIRM_TAB_FOCUS)) === true;
+}
+
+export function frameLineBreakTarget(frames, scope, command, backendNodeId) {
+  return readFrameFocus(frames, scope, command, backendNodeId, LINE_BREAK_FOCUS);
+}
+
+export function frameRangeDownFocus(frames, scope, command, backendNodeId) {
+  return readFrameFocus(frames, scope, command, backendNodeId, RANGE_DOWN_FOCUS);
 }
 
 async function readFrameFocus(frames, { frame, target }, command, backendNodeId, functionDeclaration) {
@@ -21,11 +29,91 @@ async function readFrameFocus(frames, { frame, target }, command, backendNodeId,
   // Confirm the frame is still the expected document before the final sample.
   await frames.resolve(command);
   const reply = await frames.send(target, "Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration, returnByValue: true });
-  return !reply.exceptionDetails && reply.result?.value === true;
+  return !reply.exceptionDetails && reply.result?.value;
 }
 
 export const FOCUS_EMULATION = "Emulation.setFocusEmulationEnabled";
 export const FRAME_INPUT_METHODS = new Set(["Input.dispatchMouseEvent", "Input.dispatchKeyEvent"]);
+export const isMarkedInput = method => FRAME_INPUT_METHODS.has(method) || method === "Input.insertText";
+export const isCharInput = ({ method, params }) => method === "Input.dispatchKeyEvent" && params.type === "char";
+export const isNeutralEditorKey = params => params.type === "rawKeyDown" && params.key === "Unidentified"
+  && Array.isArray(params.commands) && params.commands.length === 1
+  && ["insertTab", "insertLineBreak"].includes(params.commands[0]);
+const rangeDownFields = new Set(["type", "key", "code", "windowsVirtualKeyCode", "modifiers"]);
+export const isRangeDownKey = ({ method, params }) => method === "Input.dispatchKeyEvent"
+  && ["keyDown", "rawKeyDown"].includes(params.type) && params.key === "ArrowDown" && params.code === "ArrowDown"
+  && params.windowsVirtualKeyCode === 40 && (params.modifiers ?? 0) === 0
+  && Object.keys(params).every(field => rangeDownFields.has(field));
+
+const textEvents = (anchor, inputTypes) => [
+  { kind: "beforeinput", target: "focus", anchor, inputTypes },
+  { kind: "input", target: "focus", anchor, inputTypes, requiresBeforeInput: true },
+];
+const keyboardClick = (anchor, target) => ({ kind: "click", target, anchor, detail: 0 });
+const spaceEvents = anchor => [keyboardClick(anchor, "space"), { kind: "input", target: "toggle", anchor, inputTypes: [null] }];
+const placement = ["insertText"];
+const lineBreak = ["insertParagraph", "insertLineBreak"];
+const deletion = direction => ["Content", "Word", "SoftLine", "HardLine"].map(unit => `delete${unit}${direction}`);
+
+export function expectedInput(command, point, rangeCanStepDown = false) {
+  const { method, params } = command;
+  if (method === "Input.insertText") return { expectations: [] };
+  if (method === "Input.dispatchKeyEvent") {
+    const { type, code } = params;
+    if (isNeutralEditorKey(params)) {
+      // Chrome's InsertTab dispatches input directly, without beforeinput.
+      const edit = params.commands[0] === "insertTab"
+        ? [{ kind: "input", target: "focus", anchor: "keydown", inputTypes: ["insertText"], data: "\t" }]
+        : textEvents("keydown", ["insertLineBreak"]);
+      return { expectations: [{ kind: "keydown", key: "Unidentified" }, ...edit] };
+    }
+    if (type === "keyUp" && params.key === "Unidentified" && !code) return { expectations: [{ kind: "keyup", key: "Unidentified" }] };
+    const physical = typeof code === "string" && code ? { code } : {};
+    if (type === "char") return { expectations: [{ kind: "keypress", ...physical },
+      ...textEvents("keypress", params.text === "\r" || params.text === "\n" ? lineBreak : placement)] };
+    if (typeof code !== "string" || !code) return { expectations: [] };
+    if (type === "keyUp") return code === "Space"
+      ? { expectations: [{ kind: "keyup", code }, ...spaceEvents("keyup")] }
+      : { expectations: [{ kind: "keyup", code }] };
+    if (type !== "keyDown" && type !== "rawKeyDown") return { expectations: [] };
+    const expectations = [{ kind: "keydown", code }];
+    const text = type === "keyDown" && !!params.text;
+    if (text) expectations.push({ kind: "keypress", code });
+    const anchor = text ? "keypress" : "keydown";
+    if (code === "Backspace" || code === "Delete") expectations.push(...textEvents("keydown", deletion(code === "Backspace" ? "Backward" : "Forward")));
+    else if (code === "Enter") expectations.push(...textEvents(anchor, lineBreak));
+    else if (text) expectations.push(...textEvents(anchor, placement));
+    if (code === "Enter") expectations.push(keyboardClick(anchor, "enter"));
+    if (rangeCanStepDown && isRangeDownKey(command)) expectations.push({ kind: "input", target: "range", anchor: "keydown", inputTypes: [null] });
+    return { expectations };
+  }
+  if (!point) return { expectations: [] };
+  const { type, clickCount } = params;
+  const position = { x: Math.round(point.x), y: Math.round(point.y) };
+  if (type === "mouseWheel") return { expectations: [{ kind: "wheel", ...position }] };
+  const button = ["left", "middle", "right"].indexOf(params.button);
+  if (button < 0) return { expectations: [] };
+  let kinds = [];
+  if (type === "mousePressed") kinds = ["pointerdown", "mousedown"];
+  if (type === "mouseReleased") {
+    kinds = ["pointerup", "mouseup"];
+    if (button === 0 && (clickCount === 1 || clickCount === 2)) kinds.push("click");
+  }
+  const expectations = kinds.map(kind => ({ kind, button, ...position }));
+  if (type === "mouseReleased" && button === 0 && clickCount === 2) expectations.push({ kind: "dblclick", button, ...position, anchor: "click", target: "anchor" });
+  return { expectations };
+}
+
+// Chrome applies browser zoom to the command as it enters the widget and
+// removes layout zoom when exposing DOM client coordinates. Both sides here
+// are CSS pixels, not device pixels: multiplying by DPR would scale twice.
+// Pinch zoom and a shifted visual viewport do not share that coordinate origin.
+export function cssInputPoint(metrics, params) {
+  const viewport = metrics.cssVisualViewport;
+  return viewport?.scale === 1 && viewport.offsetX === 0 && viewport.offsetY === 0
+    && [params.x, params.y].every(Number.isFinite) ? { x: params.x, y: params.y } : null;
+}
+
 const HAS_PAINT = 'performance.getEntriesByName("first-paint", "paint").length > 0';
 // Chrome publishes this entry from presentation feedback, after RAF callbacks
 // and rendering work. Check the buffered entry too, so already drawn pages

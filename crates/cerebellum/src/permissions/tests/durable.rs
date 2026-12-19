@@ -33,6 +33,41 @@ impl LegacyGrantSource for LegacyRow {
 }
 
 #[tokio::test]
+async fn provider_list_and_revoke_report_the_pending_recovery_remedy() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
+    let marker = path.with_extension("json.pending");
+    std::fs::write(&marker, b"unreadable pending write").unwrap();
+    let store = AgentGrants::open(
+        Arc::new(
+            FilesystemAgentGrantStorage::new(&path)
+                .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+        ),
+        &Empty,
+        Some(MACHINE.into()),
+    );
+    let (mut planes, _, _, _) = fixture(vec![]);
+    planes.management = Arc::new(
+        management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(Arc::new(store)),
+    );
+
+    for (method, params) in [(LIST, json!({})), (REVOKE, json!({"id":"grt_01"}))] {
+        let (ty, reply) = call(&planes, aggregator(), method, params).await;
+        assert_eq!(ty, FrameType::Error, "{reply}");
+        assert_eq!(reply["code"], "permissions_unavailable", "{reply}");
+        assert!(
+            reply["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY),
+            "{reply}"
+        );
+    }
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(marker).unwrap(), b"unreadable pending write");
+}
+
+#[tokio::test]
 async fn provider_revoke_survives_restart_and_denies_the_next_browser_or_app_authorization() {
     for (subject, target, demand) in [
         (

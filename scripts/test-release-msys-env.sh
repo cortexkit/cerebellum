@@ -17,7 +17,9 @@ status=0
 output=$(env -i PATH="$PATH" HOME="$HOME" MSYSTEM=UCRT64 \
   bash --noprofile --norc "$here/release-build.sh" --readers-bound 2>&1) || status=$?
 if [[ $status != 1 || $output != *'unexpected release environment variable: MSYSTEM'* ]]; then
-  echo 'Direct entry must still reject an inherited MSYSTEM' >&2
+  # This check has failed intermittently on hosted Windows Arm, so show what
+  # the release script actually returned.
+  printf 'Direct entry must still reject an inherited MSYSTEM (status %s):\n%s\n' "${status:-0}" "$output" >&2
   exit 1
 fi
 scratch=$(mktemp -d)
