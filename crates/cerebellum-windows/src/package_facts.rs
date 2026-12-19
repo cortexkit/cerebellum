@@ -5,9 +5,11 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use windows::core::HSTRING;
 use windows::ApplicationModel::Package;
 use windows::Management::Deployment::PackageManager;
+use windows_sys::Win32::System::Com::CoIncrementMTAUsage;
 
 /// The registration fields that describe where a package's files are and who
 /// signed it, as Windows' deployment service records them.
@@ -44,12 +46,42 @@ fn optional_path(value: windows::core::Result<HSTRING>) -> io::Result<Option<Pat
     Ok((!value.is_empty()).then(|| PathBuf::from(value)))
 }
 
+/// Keep this process's multithreaded COM apartment alive for the rest of the
+/// process, before the first package lookup.
+///
+/// The `windows` crate keeps the package manager's activation factory in a
+/// static once it has been made, for the life of the process. A thread that
+/// never initialized COM can still make it, by joining the multithreaded
+/// apartment that another thread opened, and then nothing here holds that
+/// apartment. Other readers in this crate open and close their own apartment
+/// around each call, so the apartment can end while the factory stays
+/// stored: COM then unloads the DLL that implements it, and the next lookup
+/// calls into unloaded code and the process dies with an access violation.
+/// Holding one apartment reference for good, which the `windows` crate itself
+/// takes when a call finds no apartment at all, keeps the factory valid. The
+/// usage cookie is deliberately never released.
+fn hold_multithreaded_apartment() -> io::Result<()> {
+    static HELD: Mutex<bool> = Mutex::new(false);
+    let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !*held {
+        let mut cookie = std::ptr::null_mut();
+        // The cookie is a writable out-parameter; it is not used again.
+        let status = unsafe { CoIncrementMTAUsage(&mut cookie) };
+        if status < 0 {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        *held = true;
+    }
+    Ok(())
+}
+
 /// Find the current user's registration of `full_name` and read its fields.
 /// The lookup is by full name, never by family name.
 pub fn current_user_package_registration(full_name: &str) -> io::Result<PackageRegistrationFacts> {
     if full_name.is_empty() || full_name.contains('\0') {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    hold_multithreaded_apartment()?;
     let manager = PackageManager::new().map_err(os_error)?;
     // An empty user SID names the calling user; no elevation is needed.
     let package = manager
@@ -90,6 +122,7 @@ fn registration_facts(package: &Package) -> io::Result<PackageRegistrationFacts>
 /// skipping frameworks, resource packages and bundles. A package whose name
 /// cannot be read is left out.
 pub fn current_user_package_display_names() -> io::Result<Vec<String>> {
+    hold_multithreaded_apartment()?;
     let manager = PackageManager::new().map_err(os_error)?;
     let packages = manager
         .FindPackagesByUserSecurityId(&HSTRING::new())
@@ -156,5 +189,46 @@ mod tests {
             current_user_package_registration("Not.A.Package_1.0.0.0_x64__0000000000000").is_err()
         );
         assert!(current_user_package_registration("").is_err());
+    }
+
+    /// Count the registered package names on a new thread that never
+    /// initializes COM itself.
+    fn names_on_a_thread_without_com() -> io::Result<usize> {
+        std::thread::spawn(|| current_user_package_display_names().map(|names| names.len()))
+            .join()
+            .expect("the lookup thread panicked")
+    }
+
+    /// The first lookup runs while another thread holds the process's only
+    /// multithreaded apartment, which the lookup thread joins implicitly.
+    /// That thread then leaves the apartment. Later lookups must still work:
+    /// without a reference of its own, the stored package manager factory
+    /// outlives the apartment and the DLL behind it, and the next lookup
+    /// crashes the process. Run alone to see it: another test that already
+    /// holds the apartment hides the failure.
+    #[test]
+    fn package_lookups_survive_the_end_of_the_apartment_they_first_ran_in() {
+        use std::sync::mpsc;
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+        };
+        let (entered, apartment) = mpsc::channel();
+        let (leave, left) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            // A null reserved pointer and a valid flag; balanced below.
+            let status = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+            entered.send(status).unwrap();
+            let _ = left.recv();
+            if status >= 0 {
+                unsafe { CoUninitialize() };
+            }
+        });
+        assert!(apartment.recv().unwrap() >= 0);
+        names_on_a_thread_without_com().expect("the first lookup");
+        leave.send(()).unwrap();
+        holder.join().unwrap();
+        for _ in 0..3 {
+            names_on_a_thread_without_com().expect("a lookup after the first apartment ended");
+        }
     }
 }
