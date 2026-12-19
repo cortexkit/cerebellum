@@ -66,14 +66,14 @@ screen text.
 On macOS, desktop control needs Accessibility, Screen Recording and Input
 Monitoring permission for `ck-cerebellum`, granted in System Settings.
 
-On Windows, once desktop apps are available, an agent can read, press and fill
-in packaged apps such as Settings or Calculator after you open them yourself.
-It can't open them for you. Only apps signed by the Microsoft Store or by
-Windows are allowed, and only while the program running is one from the app's
-own install folder; developer-mode and sideloaded apps are refused, and so are
-apps that keep a copy of their files elsewhere or that Windows reports as
-damaged. Windows Security and the sign-in, lock and account screens are
-refused even with your approval.
+Windows desktop control is not enabled in release builds yet. In test builds
+that enable it, a Fonso can read, press and fill in packaged apps such as
+Settings or Calculator after you open them. It can't open them for you.
+Windows must report a healthy Store or System package, not a development
+registration. Browser and Computer Use checks the running program's path
+against the registered install folder and refuses packages that declare
+external or user-modifiable installation locations. It also refuses Windows
+Security and the protected sign-in and lock screens, even with your approval.
 
 In builds that enable the macOS Mail and Messages readers, those readers
 require system SQLite 3.37 or newer. Older versions do not provide the table
