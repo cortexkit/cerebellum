@@ -249,3 +249,108 @@ async fn messages_people_picks_match_the_recorded_samples() {
     assert_eq!(saved_picks(&f), ["h:+15550100000", "h:+15550100001"]);
     assert!(outgoing.try_recv().is_err());
 }
+
+/// A Messages grant saved by an earlier macOS build picked chats. Its chat ids
+/// here are literally `all` and a current person id, yet it grants nothing:
+/// the section comes back explicitly empty with no "All chats" default, and an
+/// option id from an offer made before the change is not offered. "All chats"
+/// is preselected only when no grant is saved, as the first sample shows.
+#[tokio::test]
+async fn an_earlier_messages_grant_must_be_picked_again_and_matches_the_recorded_samples() {
+    let record = Recorder(std::env::var_os(RECORD).map(PathBuf::from));
+    let f = Fixture::on(Platform::MacOs, people());
+    let person = "p:00000000-0000-4000-8000-000000000000:ABPerson";
+    f.set_earlier_macos_grant(Token::Messages, &["all", person]);
+    let earlier = f.saved_row(MESSAGES);
+    let (writer, mut outgoing) = mpsc::channel(8);
+    let send = |body: Vec<u8>| {
+        let writer = writer.clone();
+        let planes = &f.planes;
+        async move {
+            crate::handle_frame(frame(&body), &writer, planes)
+                .await
+                .unwrap();
+        }
+    };
+
+    for (method, params) in [
+        (GET, json!({"agent_id": AGENT, "ability": MESSAGES})),
+        (LIST, json!({"agent_id": AGENT})),
+    ] {
+        send(serde_json::to_vec(&json!({"method": method, "params": params})).unwrap()).await;
+        let reply: Value = serde_json::from_slice(&response(&mut outgoing).await).unwrap();
+        let state = match method {
+            GET => &reply["result"]["state"],
+            _ => &reply["result"]["abilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["ability"] == MESSAGES)
+                .unwrap()["state"],
+        };
+        assert_eq!(state, "none", "{method}");
+    }
+
+    send(vector("messages/choices.request")).await;
+    let body = response(&mut outgoing).await;
+    record.file("choices.earlier-grant.reply", &body);
+    let reply: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply["result"]["picks"], json!({"conversation": []}));
+    let section = &reply["result"]["sections"][0];
+    assert!(section.get("default").is_none(), "{}", section["default"]);
+    let options = section["options"].as_array().unwrap();
+    assert_eq!(options.len(), 301);
+    assert_eq!(options[0]["label"], "All chats");
+    assert_eq!(section["exclusive"], json!([options[0]["id"]]));
+    assert_eq!(section["max"], 64);
+
+    // "All chats" from an offer made before the change names no option now.
+    let stale = serde_json::to_vec(&json!({"method": GRANT, "params": {
+        "agent_id": AGENT, "ability": MESSAGES,
+        "reach_digest": reply["result"]["reach_digest"],
+        "picks": {"conversation": [earlier_option_id(Token::Messages, "all")]}}}))
+    .unwrap();
+    record.file("grant.earlier-offer.request", &stale);
+    send(stale).await;
+    let body = response(&mut outgoing).await;
+    record.file("grant.earlier-offer.reply", &body);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        invalid("picks", "not_offered")
+    );
+    assert_eq!(f.saved_row(MESSAGES), earlier);
+
+    // Picking "All chats" again grants it, and it stays picked.
+    let fresh = serde_json::to_vec(&json!({"method": GRANT, "params": {
+        "agent_id": AGENT, "ability": MESSAGES,
+        "reach_digest": reply["result"]["reach_digest"],
+        "picks": {"conversation": [options[0]["id"]]}}}))
+    .unwrap();
+    send(fresh).await;
+    let corr = grant::confirmation(&mut outgoing, "Turn on Messages for this Fonso").await;
+    grant::allow(&f, corr);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response(&mut outgoing).await).unwrap(),
+        json!({"result": {"state": "granted"}})
+    );
+    assert_eq!(saved_picks(&f), ["all"]);
+    let saved = f.saved_row(MESSAGES);
+    assert_eq!(
+        (&saved["reach"]["stores"], &saved["picks"]["stores"]),
+        (
+            &json!(["macos:messages.people/v1"]),
+            &json!({"macos:messages.people/v1": ["all"]})
+        )
+    );
+    send(vector("messages/choices.request")).await;
+    let regranted: Value = serde_json::from_slice(&response(&mut outgoing).await).unwrap();
+    assert_eq!(
+        regranted["result"]["picks"],
+        json!({"conversation": [options[0]["id"]]})
+    );
+    assert_eq!(
+        regranted["result"]["sections"][0]["default"],
+        json!([options[0]["id"]])
+    );
+    assert!(outgoing.try_recv().is_err());
+}

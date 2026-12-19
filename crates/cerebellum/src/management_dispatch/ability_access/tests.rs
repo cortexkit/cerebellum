@@ -150,9 +150,10 @@ impl Fixture {
         let home = ScratchDir::new("ability-access-management");
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
         let management = Arc::get_mut(&mut planes.management).unwrap();
-        management.ability_grants = Some(Arc::new(AbilityGrants::at_data_home(
+        management.ability_grants = Some(Arc::new(AbilityGrants::at_data_home_on(
             home.path(),
             Some("machine".into()),
+            platform,
         )));
         let choices = Arc::new(Mutex::new(choices));
         let source_calls = Arc::new(AtomicUsize::new(0));
@@ -184,6 +185,63 @@ impl Fixture {
         self.seed_named(ABILITY, covering, picks);
     }
 
+    /// Write the grant file as an earlier macOS build saved a grant of the
+    /// built-in `token` ability: the same reach and digest, with `ids` saved
+    /// under the public token in their earlier meaning.
+    fn set_earlier_macos_grant(&self, token: Token, ids: &[&str]) {
+        let version =
+            AbilityVersion::from_package(&parse_builtin(builtin_manifest(token)).unwrap());
+        let row = GrantRow {
+            agent_id: AGENT.into(),
+            ability: version.ability,
+            reach: version.reach,
+            acts_allowed: version.acts,
+            reach_digest: version.reach_digest,
+            picks: Picks {
+                apps: vec![],
+                sites: vec![],
+                stores: [(
+                    token.as_str().into(),
+                    ids.iter().map(|id| (*id).into()).collect(),
+                )]
+                .into(),
+            },
+            granted_at_ms: 1,
+            machine_uuid: Some("machine".into()),
+        };
+        self.set_bytes(&serde_json::to_vec_pretty(&json!({"format": 1, "rows": [row]})).unwrap());
+    }
+
+    /// The raw saved row for `ability`, exactly as the file holds it.
+    fn saved_row(&self, ability: &str) -> Value {
+        let path = self
+            .home
+            .path()
+            .join("cortexkit/cerebellum/journal")
+            .join(STORE_FILE);
+        let document: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        document["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["agent_id"] == AGENT && row["ability"] == ability)
+            .unwrap()
+            .clone()
+    }
+}
+
+/// The option id an offer made before Mail and Messages picks changed meaning
+/// on macOS gave `source_id`: the token itself was hashed then.
+fn earlier_option_id(token: Token, source_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(format!("{}\n{source_id}", token.as_str()))
+    );
+    format!("s{}", &digest[..24])
+}
+
+impl Fixture {
     fn seed_named(&self, ability: &str, covering: bool, picks: &[&str]) {
         let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
         let mut version = AbilityVersion::from_package(&package);

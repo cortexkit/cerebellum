@@ -1,0 +1,166 @@
+//! Saved names for the store scopes whose picks changed meaning on macOS.
+//!
+//! Earlier macOS builds saved Mail picks as mailbox URLs and Messages picks as
+//! chat ids, under the public read tokens. Mail now picks accounts, and
+//! Messages picks people or `all`. A saved id must never be read with the new
+//! meaning, even when its text happens to match a new id (an old chat id can be
+//! literally `all` or start with `p:`), so the two meanings are kept apart where
+//! the grant file is read and written:
+//!
+//! - A grant made now for one of these scopes is saved under a private name
+//!   such as `macos:mail.accounts/v1`. No package can name it, so an earlier
+//!   build reading the file never takes it as a grant of the public token.
+//! - A row an earlier build saved keeps the public token on disk, byte for
+//!   byte. In memory it carries an inactive name that no reach contains, so it
+//!   covers nothing. It stays only so the settings page and the turn-on card can
+//!   show that the scope must be picked again.
+//!
+//! Everything else in memory, including new grants, coverage and settlement,
+//! uses the public tokens. Other platforms read and write the file unchanged.
+
+use cerebellum_ability::{Platform, Token};
+
+use super::{GrantRow, Reach};
+
+struct ChangedScope {
+    token: Token,
+    /// The name a grant made now for this scope is saved under.
+    saved: &'static str,
+    /// The in-memory name for this scope in a row an earlier build saved.
+    /// The spaces keep it outside the token grammar, so no reach can contain it.
+    earlier: &'static str,
+}
+
+const MACOS_CHANGED: [ChangedScope; 2] = [
+    ChangedScope {
+        token: Token::Mail,
+        saved: "macos:mail.accounts/v1",
+        earlier: "earlier macos cap/mail.read@1",
+    },
+    ChangedScope {
+        token: Token::Messages,
+        saved: "macos:messages.people/v1",
+        earlier: "earlier macos cap/messages.read@1",
+    },
+];
+
+/// Every private saved name starts with this; any other name with it is refused.
+const PRIVATE_PREFIX: &str = "macos:";
+
+fn changed(platform: Platform) -> &'static [ChangedScope] {
+    match platform {
+        Platform::MacOs => &MACOS_CHANGED,
+        Platform::Windows | Platform::Linux => &[],
+    }
+}
+
+/// The text an option id hashes in place of the token. For a changed scope it
+/// is the private saved name, so no option id from an offer made with the
+/// earlier meaning names an option in a current offer.
+pub(super) fn option_domain(token: Token, platform: Platform) -> &'static str {
+    changed(platform)
+        .iter()
+        .find(|scope| scope.token == token)
+        .map_or_else(|| token.as_str(), |scope| scope.saved)
+}
+
+fn names(row: &GrantRow) -> impl Iterator<Item = &String> {
+    row.reach.stores.iter().chain(row.picks.stores.keys())
+}
+
+fn rename(row: &mut GrantRow, mut name: impl FnMut(&str) -> Option<&'static str>) {
+    for store in &mut row.reach.stores {
+        if let Some(renamed) = name(store) {
+            *store = renamed.into();
+        }
+    }
+    row.picks.stores = std::mem::take(&mut row.picks.stores)
+        .into_iter()
+        .map(|(store, ids)| (name(&store).map_or(store, str::to_owned), ids))
+        .collect();
+}
+
+/// Turn a row as saved into its in-memory form. A name that is neither a
+/// known private name nor plain, or a scope saved under both its earlier and
+/// its current name, cannot be read safely, so the whole file is refused.
+pub(super) fn load(row: &mut GrantRow, platform: Platform) -> Result<(), String> {
+    let scopes = changed(platform);
+    if scopes.is_empty() {
+        return Ok(());
+    }
+    if let Some(name) = names(row).find(|name| {
+        (name.starts_with(PRIVATE_PREFIX) && !scopes.iter().any(|scope| scope.saved == *name))
+            || scopes.iter().any(|scope| scope.earlier == *name)
+    }) {
+        return Err(format!("unknown private store name {name:?}"));
+    }
+    for scope in scopes {
+        if names(row).any(|name| name == scope.token.as_str())
+            && names(row).any(|name| name == scope.saved)
+        {
+            return Err(format!(
+                "{} is saved under both its earlier and its current name",
+                scope.token.as_str()
+            ));
+        }
+    }
+    rename(row, |name| {
+        scopes.iter().find_map(|scope| {
+            if name == scope.token.as_str() {
+                Some(scope.earlier)
+            } else if name == scope.saved {
+                Some(scope.token.as_str())
+            } else {
+                None
+            }
+        })
+    });
+    Ok(())
+}
+
+/// Turn an in-memory row into its saved form: a current grant goes under its
+/// private name, and a row an earlier build saved gets its original names back.
+pub(super) fn save(row: &mut GrantRow, platform: Platform) {
+    let scopes = changed(platform);
+    rename(row, |name| {
+        scopes.iter().find_map(|scope| {
+            if name == scope.token.as_str() {
+                Some(scope.saved)
+            } else if name == scope.earlier {
+                Some(scope.token.as_str())
+            } else {
+                None
+            }
+        })
+    });
+}
+
+/// Whether `current` names a scope whose picks changed meaning, so that a
+/// saved row might need some of it picked again.
+pub(super) fn may_need_picking_again(current: &Reach) -> bool {
+    MACOS_CHANGED.iter().any(|scope| {
+        current
+            .stores
+            .iter()
+            .any(|store| store == scope.token.as_str())
+    })
+}
+
+impl GrantRow {
+    /// The scopes in `current` that this row picked with an earlier meaning.
+    /// The row grants nothing for them; they must be picked again, and nothing
+    /// is preselected for them.
+    pub fn scopes_to_pick_again(&self, current: &Reach) -> Vec<Token> {
+        MACOS_CHANGED
+            .iter()
+            .filter(|scope| {
+                current
+                    .stores
+                    .iter()
+                    .any(|store| store == scope.token.as_str())
+                    && names(self).any(|name| name == scope.earlier)
+            })
+            .map(|scope| scope.token)
+            .collect()
+    }
+}

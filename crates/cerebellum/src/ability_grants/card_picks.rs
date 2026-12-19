@@ -3,12 +3,13 @@
 use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use cerebellum_ability::{
-    canonical::canonical_json_bytes, page::ScopeChoice, tokens::ScopeCheck, Platform, Token,
+    canonical::canonical_json_bytes, page::ScopeChoice, scope::MAX_BOUND_IDS, tokens::ScopeCheck,
+    Platform, Token,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{card_text, card_text::SectionKind, Reach};
+use super::{card_text, card_text::SectionKind, scope_keys, Reach};
 use crate::{
     cingulate_client::desk::DeskSession, terminal_arbiter::TerminalArbiter, AcceptedBindFacts,
     Planes,
@@ -136,6 +137,26 @@ impl OfferedPicks {
         self.targets.get(section)?.get(id)
     }
 
+    /// Preselect nothing in the sections of `tokens`. Used when a saved grant
+    /// picked one of them with an earlier meaning: the person picks it again,
+    /// rather than starting from a default such as "All chats".
+    pub(crate) fn without_defaults(&mut self, tokens: &[Token]) {
+        let mut changed = false;
+        for section in &mut self.card_picks.sections {
+            if tokens
+                .iter()
+                .any(|token| token.info().scope_key == section.key)
+                && !section.default.is_empty()
+            {
+                section.default.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            self.picks_digest = picks_digest(&self.card_picks);
+        }
+    }
+
     /// Begin an attended turn-on only after coverage misses. A covered call
     /// does not use this path; an unsupported peer can't trigger a store read.
     pub fn read_attended_miss<'a, F>(
@@ -211,10 +232,15 @@ impl OfferedPicks {
 // Store ids may be too long or use characters Cingulate refuses. Both the
 // settings page and the card use this stable id; only the mapping uses the
 // original id, which is what we save and use to call the personal store.
-fn store_option_id(token: Token, source_id: &str) -> String {
+// A scope whose ids changed meaning hashes a different name than its token,
+// so an id from an offer made with the earlier meaning is never offered again.
+fn store_option_id(token: Token, platform: Platform, source_id: &str) -> String {
     let digest = format!(
         "{:x}",
-        Sha256::digest(format!("{}\n{source_id}", token.as_str()))
+        Sha256::digest(format!(
+            "{}\n{source_id}",
+            scope_keys::option_domain(token, platform)
+        ))
     );
     format!("s{}", &digest[..24])
 }
@@ -253,12 +279,18 @@ impl Sections {
             return false;
         }
         let text = section_kind.text();
-        let (key, kind) = match section_kind {
-            SectionKind::Apps => ("apps", "ability.apps".into()),
-            SectionKind::Sites => ("sites", "ability.sites".into()),
+        // A grant binds at most `MAX_BOUND_IDS` ids per store, so a store
+        // section never asks for more, however many options it lists.
+        let (key, kind, max) = match section_kind {
+            SectionKind::Apps => ("apps", "ability.apps".into(), options.len()),
+            SectionKind::Sites => ("sites", "ability.sites".into(), options.len()),
             SectionKind::Store(token, _) => {
                 let key = token.info().scope_key;
-                (key, format!("ability.store.{key}"))
+                (
+                    key,
+                    format!("ability.store.{key}"),
+                    options.len().min(MAX_BOUND_IDS),
+                )
             }
         };
         self.sections.push(Section {
@@ -266,7 +298,7 @@ impl Sections {
             kind,
             label: text.label,
             min: 0,
-            max: options.len(),
+            max,
             options,
             default: shape.default,
             exclusive: shape.exclusive,
@@ -285,29 +317,33 @@ impl Sections {
         let card_picks = CardPicks {
             sections: self.sections,
         };
-        // The item noun names the listed items for the operator's display.
-        // It rides on the card and the settings sections from the same table,
-        // but it is not part of the picks digest, so strip it before hashing
-        // to keep the digest byte-identical for the same options.
-        let mut digest_value = serde_json::to_value(&card_picks).expect("pick sections serialize");
-        if let Some(sections) = digest_value
-            .get_mut("sections")
-            .and_then(|sections| sections.as_array_mut())
-        {
-            for section in sections {
-                if let Some(section) = section.as_object_mut() {
-                    section.remove("item_noun");
-                }
-            }
-        }
-        let canonical = canonical_json_bytes(&digest_value);
-        let picks_digest = format!("sha256:{:x}", Sha256::digest(canonical));
+        let picks_digest = picks_digest(&card_picks);
         Ok(OfferedPicks {
             card_picks,
             picks_digest,
             targets: self.targets,
         })
     }
+}
+
+fn picks_digest(card_picks: &CardPicks) -> String {
+    // The item noun names the listed items for the operator's display.
+    // It rides on the card and the settings sections from the same table,
+    // but it is not part of the picks digest, so strip it before hashing
+    // to keep the digest byte-identical for the same options.
+    let mut digest_value = serde_json::to_value(card_picks).expect("pick sections serialize");
+    if let Some(sections) = digest_value
+        .get_mut("sections")
+        .and_then(|sections| sections.as_array_mut())
+    {
+        for section in sections {
+            if let Some(section) = section.as_object_mut() {
+                section.remove("item_noun");
+            }
+        }
+    }
+    let canonical = canonical_json_bytes(&digest_value);
+    format!("sha256:{:x}", Sha256::digest(canonical))
 }
 
 pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>>>(
@@ -379,7 +415,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             });
             choices.truncate(MAX_SECTION_OPTIONS);
             if choices.iter().any(|choice| choice.id == all) {
-                shape.default = vec![store_option_id(token, all)];
+                shape.default = vec![store_option_id(token, platform, all)];
                 shape.exclusive = shape.default.clone();
             }
             shape.searchable = true;
@@ -391,7 +427,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             choices.into_iter().zip(labels).map(|(choice, label)| {
                 (
                     PickOption {
-                        id: store_option_id(token, &choice.id),
+                        id: store_option_id(token, platform, &choice.id),
                         label,
                         detail: choice.detail,
                     },
