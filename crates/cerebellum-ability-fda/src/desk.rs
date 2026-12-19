@@ -5,6 +5,7 @@
 //! output stays safe to paste.
 
 use std::{
+    cell::Cell,
     ffi::OsString,
     io::Read,
     path::{Path, PathBuf},
@@ -18,7 +19,8 @@ use cerebellum_ability::{
     validate_scope, BoundScope, Token,
 };
 use cerebellum_macos::ability_store::{
-    SqliteReader, SqliteResult, SqliteRow, SqliteValue, StoreDirectory,
+    SqliteError, SqliteErrorCode, SqliteReader, SqliteResult, SqliteRow, SqliteValue,
+    StoreDirectory,
 };
 use serde_json::{json, Map, Value};
 
@@ -98,9 +100,19 @@ fn run(
     }
     match op {
         Op::MailboxCounts => store.read(token, deadline, |_, reader| mailbox_count(reader, &scope)),
-        Op::ConversationText => store.read(token, deadline, |_, reader| {
-            conversation_text(reader, &scope)
-        }),
+        Op::ConversationText => {
+            LAST_SQL_FAILURE.with(|last| last.set(None));
+            let read = store.read(token, deadline, |_, reader| {
+                conversation_text(reader, &scope)
+            });
+            // A read that SQLite refused answers with the fixed name of the
+            // refusal, so the desk check can say why the conversation was
+            // not diagnosed. Other failures keep their error code.
+            match (read, LAST_SQL_FAILURE.with(Cell::take)) {
+                (Err(_), Some(name)) => Ok(json!({ "unavailable": name })),
+                (read, _) => read,
+            }
+        }
         Op::MailBody => {
             let (mut reply, location) = store.read(token, deadline, |root, reader| {
                 mail_body_steps(root, reader, &scope, rowid)
@@ -229,6 +241,73 @@ fn miss_name(miss: BodyMiss) -> &'static str {
         BodyMiss::MimeMalformed => "mime_malformed",
         BodyMiss::MimeTooDeep => "mime_too_deep",
         BodyMiss::MimeTooManyParts => "mime_too_many_parts",
+    }
+}
+
+thread_local! {
+    /// The fixed name of the last SQLite failure the reader turned into an
+    /// error code on this thread, kept so the desk reply can say why a read
+    /// failed. The helper serves each request on one thread.
+    static LAST_SQL_FAILURE: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// Every name a `desk.conversation_text_counts` reply gives in its
+/// `unavailable` member. The desk check keeps the same list.
+#[cfg(test)]
+pub(crate) const UNAVAILABLE_NAMES: [&str; 14] = [
+    "busy",
+    "busy_recovery",
+    "locked",
+    "deadline",
+    "wal_size",
+    "wal_index",
+    "io_read",
+    "io_other",
+    "cantopen",
+    "protocol",
+    "too_big",
+    "read_only",
+    "sqlite_other",
+    "not_sqlite",
+];
+
+/// Records why SQLite refused a read; `sql_error` calls this.
+pub(super) fn note_sql_failure(error: &SqliteError) {
+    LAST_SQL_FAILURE.with(|last| last.set(Some(sql_failure_name(error))));
+}
+
+/// The fixed name for an SQLite failure, from its result code. The reader's
+/// own file layer reports a WAL that grew past the read limit as an fstat
+/// error, a refused wal-index (`-shm`) access as an SHM error, and the end of
+/// the request's deadline as an interrupt.
+pub(super) fn sql_failure_name(error: &SqliteError) -> &'static str {
+    // Extended result codes from sqlite3.h.
+    const BUSY_RECOVERY: i32 = 5 | (1 << 8);
+    const IOERR_READ: i32 = 10 | (1 << 8);
+    const IOERR_FSTAT: i32 = 10 | (7 << 8);
+    const IOERR_SHMOPEN: i32 = 10 | (18 << 8);
+    const IOERR_SHMSIZE: i32 = 10 | (19 << 8);
+    const IOERR_SHMLOCK: i32 = 10 | (20 << 8);
+    const IOERR_SHMMAP: i32 = 10 | (21 << 8);
+    let Some(failure) = error.sqlite_error() else {
+        return "not_sqlite";
+    };
+    match failure.code {
+        SqliteErrorCode::DatabaseBusy if failure.extended_code == BUSY_RECOVERY => "busy_recovery",
+        SqliteErrorCode::DatabaseBusy => "busy",
+        SqliteErrorCode::DatabaseLocked => "locked",
+        SqliteErrorCode::OperationInterrupted => "deadline",
+        SqliteErrorCode::SystemIoFailure => match failure.extended_code {
+            IOERR_FSTAT => "wal_size",
+            IOERR_SHMOPEN | IOERR_SHMSIZE | IOERR_SHMLOCK | IOERR_SHMMAP => "wal_index",
+            IOERR_READ => "io_read",
+            _ => "io_other",
+        },
+        SqliteErrorCode::CannotOpen => "cantopen",
+        SqliteErrorCode::FileLockingProtocolFailed => "protocol",
+        SqliteErrorCode::TooBig => "too_big",
+        SqliteErrorCode::ReadOnly => "read_only",
+        _ => "sqlite_other",
     }
 }
 

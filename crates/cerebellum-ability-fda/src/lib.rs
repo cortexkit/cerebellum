@@ -178,6 +178,8 @@ fn absent_or_refused(error: io::Error) -> Result<FoundStore> {
 }
 
 fn sql_error(error: SqliteError) -> ErrorCode {
+    #[cfg(feature = "desk-probe")]
+    desk::note_sql_failure(&error);
     match error.sqlite_error_code() {
         Some(
             SqliteErrorCode::DatabaseBusy
@@ -570,7 +572,14 @@ fn chat_message(row: &SqliteRow<'_>) -> SqliteResult<Message> {
                     text_state,
                     truncated,
                 } = decode_attributed_body(body);
-                (text, text_state, truncated)
+                if text.as_deref() == Some("") {
+                    // A link preview or an iMessage app message has a body
+                    // with no text in it: report the message as having none,
+                    // not as an empty string that reads as text.
+                    (None, TextState::Absent, Vec::new())
+                } else {
+                    (text, text_state, truncated)
+                }
             }
             Ok(None) => (None, TextState::Absent, Vec::new()),
             Err(_) => (None, TextState::Undecodable, Vec::new()),
@@ -1601,14 +1610,26 @@ mod tests {
                 (2, 'decoded', 2000000000, 1, 2, NULL, NULL),
                 (3, 'broken', 1000000000, 0, 2, NULL, x'01'),
                 (4, 'zero', 0, NULL, NULL, NULL, NULL),
-                (5, 'other-chat', 2500000000, 0, 2, 'out of requested chat', NULL);
-             INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3), (1, 4), (2, 5);",
+                (5, 'other-chat', 2500000000, 0, 2, 'out of requested chat', NULL),
+                (6, 'balloon', 1500000000, 0, 2, NULL, NULL);
+             INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3), (1, 4), (2, 5), (1, 6);",
         )
         .unwrap();
         let archive = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+\x05hello\x86\x84\x02iI\x01\x05\x92\x84\x84\x84\x0cNSDictionary\x00\x94\x84\x01i\x00\x86\x86";
         chat.execute(
             "UPDATE message SET attributedBody = ?1 WHERE ROWID = 2",
             [archive.as_slice()],
+        )
+        .unwrap();
+        // A link preview or app message: the body's string is empty.
+        let at = archive
+            .windows(6)
+            .position(|bytes| bytes == b"\x05hello")
+            .unwrap();
+        let empty_body = [&archive[..at], b"\x00".as_slice(), &archive[at + 6..]].concat();
+        chat.execute(
+            "UPDATE message SET attributedBody = ?1 WHERE ROWID = 6",
+            [empty_body.as_slice()],
         )
         .unwrap();
         drop(chat);
@@ -1627,6 +1648,8 @@ mod tests {
                 scope.clone()
             ),
             json!({"items":[plain, decoded,
+                {"id":"balloon","conversation":"chat-a","sent_ms":978307201500_i64,"from_me":false,
+                 "sender":"Alpha","text":null,"text_state":"absent","truncated":[]},
                 {"id":"broken","conversation":"chat-a","sent_ms":978307201000_i64,"from_me":false,
                  "sender":"Alpha","text":null,"text_state":"undecodable","truncated":[]},
                 {"id":"zero","conversation":"chat-a","sent_ms":null,"from_me":null,

@@ -16,7 +16,9 @@ use crate::{
         turn_on::AbilityVersion,
         AbilityGrants, GrantRow, InvocationGuard, Picks, Reach,
     },
-    ability_helper::{Completion, Failure, Manager, PermissionStatus, Reply, Request, TokenStatus},
+    ability_helper::{
+        Completion, ErrorCode, Failure, Manager, PermissionStatus, Reply, Request, TokenStatus,
+    },
     ability_source::{UnitKind, SOURCE_LIMIT},
     browser::BrowserPlane,
     terminal_arbiter::TerminalArbiter,
@@ -380,9 +382,51 @@ impl std::fmt::Display for BodyTally {
     }
 }
 
-/// Why one conversation's examined messages had no text, or `None` when
-/// the desk helper gave no complete answer.
-struct WhyCounts(Option<WhyValues>);
+/// Why one conversation's examined messages had no text, or the fixed name
+/// of the reason the desk helper gave no complete answer.
+struct WhyCounts(Result<WhyValues, &'static str>);
+
+/// The names a `why: unavailable` line may give. First the SQLite refusals
+/// the desk helper names when the store refused its read (the same list as
+/// the helper's), then why the call itself failed: the host's wait for the
+/// helper, the error code the helper answered with, or a reply without
+/// every count. Any other name prints as `other`.
+const UNAVAILABLE_REASONS: &[&str] = &[
+    "busy",
+    "busy_recovery",
+    "locked",
+    "deadline",
+    "wal_size",
+    "wal_index",
+    "io_read",
+    "io_other",
+    "cantopen",
+    "protocol",
+    "too_big",
+    "read_only",
+    "sqlite_other",
+    "not_sqlite",
+    "helper_unverified",
+    "helper_revision_mismatch",
+    "helper_timed_out",
+    "helper_failed",
+    "helper_stopped",
+    "ability_scope_stale",
+    "ability_item_not_found",
+    "ability_source_timeout",
+    "ability_source_failed",
+    "unexpected_reply",
+    "incomplete_reply",
+    "other",
+];
+
+fn unavailable_reason(name: &str) -> &'static str {
+    UNAVAILABLE_REASONS
+        .iter()
+        .find(|known| **known == name)
+        .copied()
+        .unwrap_or("other")
+}
 
 struct WhyValues {
     joined: u64,
@@ -400,7 +444,24 @@ struct WhyValues {
 }
 
 impl WhyCounts {
+    /// The counts from a desk call, or why there are none.
+    fn from_call(reply: Verdict<Value>) -> Self {
+        match reply {
+            Ok(value) => Self::from_reply(Some(&value)),
+            Err(reason) => Self(Err(unavailable_reason(reason))),
+        }
+    }
+
     fn from_reply(reply: Option<&Value>) -> Self {
+        // A helper whose read SQLite refused answers with only the
+        // refusal's name.
+        if let Some(name) = reply
+            .and_then(Value::as_object)
+            .filter(|reply| reply.len() == 1)
+            .and_then(|reply| reply.get("unavailable"))
+        {
+            return Self(Err(name.as_str().map_or("other", unavailable_reason)));
+        }
         let values = reply.and_then(Value::as_object).and_then(|reply| {
             let number = |key: &str| reply.get(key).and_then(Value::as_u64);
             let recoverable = match reply.get("recoverable")? {
@@ -435,7 +496,7 @@ impl WhyCounts {
                 empty_absent: number("empty_absent_columns")?,
             })
         });
-        Self(values)
+        Self(values.ok_or("incomplete_reply"))
     }
 }
 
@@ -482,8 +543,9 @@ fn write_empty_bodies(
 
 impl std::fmt::Display for WhyCounts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Some(values) = &self.0 else {
-            return f.write_str("unavailable");
+        let values = match &self.0 {
+            Ok(values) => values,
+            Err(reason) => return write!(f, "unavailable reason={reason}"),
         };
         write!(
             f,
@@ -523,7 +585,7 @@ struct WhyTotals {
 impl WhyTotals {
     fn add(&mut self, why: &WhyCounts) {
         self.containers += 1;
-        let Some(values) = &why.0 else {
+        let Ok(values) = &why.0 else {
             self.unavailable += 1;
             return;
         };
@@ -844,7 +906,7 @@ impl Driver {
                 let reply = self
                     .desk_call(guard, token, CONVERSATION_TEXT_OP, json!({}))
                     .await;
-                Some(Diagnosis::Why(WhyCounts::from_reply(reply.ok().as_ref())))
+                Some(Diagnosis::Why(WhyCounts::from_call(reply)))
             }
             _ => None,
         }
@@ -913,9 +975,12 @@ impl Driver {
                         .is_some_and(|text| !text.trim().is_empty())
                 })
                 .count();
-            // An empty page passes and is reported as `empty`; a listed
-            // page with no text fails.
-            if counts.listed > 0 && counts.texts == 0 {
+            // An empty page passes and is reported as `empty`. A listed page
+            // with no text passes only when the reader marks every message
+            // as having none (`absent`, such as a link preview or an app
+            // message); blank text marked `ok`, or undecodable text, fails.
+            let all_absent = items.iter().all(|item| item["text_state"] == "absent");
+            if counts.listed > 0 && counts.texts == 0 && !all_absent {
                 return Err("no message text");
             }
         }
@@ -970,9 +1035,17 @@ impl Driver {
                 &gate(),
             )
             .await
-            .map_err(|_| "desk call failed")?;
-        let Completion::Reply(Reply::Result { value }) = response else {
-            return Err("desk call failed");
+            .map_err(|failure| match failure {
+                Failure::Unverified => "helper_unverified",
+                Failure::RevisionMismatch => "helper_revision_mismatch",
+                Failure::TimedOut => "helper_timed_out",
+                Failure::Failed => "helper_failed",
+                Failure::Stopped => "helper_stopped",
+            })?;
+        let value = match response {
+            Completion::Reply(Reply::Result { value }) => value,
+            Completion::Reply(Reply::Error { code }) => return Err(error_code_name(&code)),
+            _ => return Err("unexpected_reply"),
         };
         guard.check().map_err(|error| error.code())?;
         Ok(value)
@@ -1061,6 +1134,16 @@ async fn raw_status(manager: &Manager, tokens: &[Token]) -> Verdict<Vec<TokenSta
 
 fn line(out: &mut impl Write, args: std::fmt::Arguments<'_>) -> Verdict {
     writeln!(out, "{args}").map_err(|_| "output failed")
+}
+
+fn error_code_name(code: &ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::AbilityScopeStale => "ability_scope_stale",
+        ErrorCode::AbilityItemNotFound => "ability_item_not_found",
+        ErrorCode::AbilitySourceTimeout => "ability_source_timeout",
+        ErrorCode::AbilitySourceFailed => "ability_source_failed",
+        ErrorCode::HelperUnverified => "helper_unverified",
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1612,11 +1695,24 @@ mod tests {
             reasons(&[])
         );
         let why = reasons(&[]);
-        let empty = format!(
-            "container 1 why: joined=0 orphans=0 recoverable=na absent_columns=0{why}\n\
-             why totals: containers=1 unavailable=0 no_rows=1 empty=1 with_orphans=0 \
-             with_recoverable=0 recoverable_unknown=1 absent_columns=0{why}"
-        );
+        let diagnosed_line = |empty: u8| {
+            format!(
+                "container 1 why: joined=0 orphans=0 recoverable=na absent_columns=0{why}\n\
+                 why totals: containers=1 unavailable=0 no_rows=1 empty={empty} with_orphans=0 \
+                 with_recoverable=0 recoverable_unknown=1 absent_columns=0{why}"
+            )
+        };
+        let empty = diagnosed_line(1);
+        // A link preview or app message: the reader says it has no text.
+        let absent = json!(Message {
+            id: "absent-id".into(),
+            conversation: BOUND.into(),
+            text_state: TextState::Absent,
+            text: None,
+            ..Message::default()
+        });
+        let mut blank = message();
+        blank["text"] = json!(" ");
         for (items, expect, output, diagnosed) in [
             (
                 vec![message()],
@@ -1629,6 +1725,27 @@ mod tests {
                 vec![],
                 Ok(()),
                 format!("container 1: listed=0 more=0 text=0 empty\n{empty}"),
+                true,
+            ),
+            // Every listed message is marked as having no text, so the page
+            // passes without text.
+            (
+                vec![absent.clone(), absent.clone()],
+                Ok(()),
+                format!(
+                    "container 1: listed=2 more=0 text=0 pass\n{}",
+                    diagnosed_line(0)
+                ),
+                true,
+            ),
+            // Blank text the reader marks `ok` is still a failure.
+            (
+                vec![absent, blank],
+                Err("container check failed"),
+                format!(
+                    "container 1: listed=2 more=0 text=0 fail\n{}",
+                    diagnosed_line(0)
+                ),
                 true,
             ),
         ] {
@@ -1656,6 +1773,41 @@ mod tests {
                 ));
             }
             assert_trace(&fake, &expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undiagnosed_conversation_names_why_in_a_fixed_word() {
+        let token = Token::Messages;
+        let mut blank = message();
+        blank["text"] = json!(" ");
+        let totals = format!(
+            "why totals: containers=1 unavailable=1 no_rows=0 empty=0 with_orphans=0 \
+             with_recoverable=0 recoverable_unknown=0 absent_columns=0{}",
+            reasons(&[])
+        );
+        for (reply, reason) in [
+            (
+                Reply::Error {
+                    code: ErrorCode::AbilitySourceTimeout,
+                },
+                "ability_source_timeout",
+            ),
+            (response(json!({"unavailable":"too_big"})), "too_big"),
+        ] {
+            let mut replies = read_replies(token, vec![blank.clone()]);
+            replies.push(reply);
+            let (driver, _) = token_driver(token, replies);
+            assert_eq!(
+                arm(&driver, &["read", "messages"]).await,
+                (
+                    Err("container check failed"),
+                    format!(
+                        "containers: 1\ncontainer 1: listed=1 more=0 text=0 fail\n\
+                         container 1 why: unavailable reason={reason}\n{totals}\n"
+                    )
+                )
+            );
         }
     }
 
@@ -1930,7 +2082,7 @@ mod tests {
             partial.as_object_mut().unwrap().remove(missing);
             assert_eq!(
                 WhyCounts::from_reply(Some(&partial)).to_string(),
-                "unavailable",
+                "unavailable reason=incomplete_reply",
                 "{missing}"
             );
         }
@@ -1942,7 +2094,7 @@ mod tests {
         let next = "picked-id-1";
         let mut no_text = message();
         no_text["text"] = Value::Null;
-        no_text["text_state"] = json!("absent");
+        no_text["text_state"] = json!("undecodable");
         let mut with_text = message();
         with_text["conversation"] = json!(next);
         let replies = vec![
@@ -2019,23 +2171,39 @@ mod tests {
         );
         assert!(!printed.contains(PRIVATE_TEXT));
 
-        for reply in [
-            None,
-            Some(json!(PRIVATE_TEXT)),
-            Some(json!({"joined":PRIVATE_TEXT})),
-            Some({
-                let mut reply = why_reply(&[]);
-                reply["recoverable"] = json!(PRIVATE_TEXT);
-                reply
-            }),
+        for (reply, reason) in [
+            (None, "incomplete_reply"),
+            (Some(json!(PRIVATE_TEXT)), "incomplete_reply"),
+            (Some(json!({"joined":PRIVATE_TEXT})), "incomplete_reply"),
+            (
+                Some({
+                    let mut reply = why_reply(&[]);
+                    reply["recoverable"] = json!(PRIVATE_TEXT);
+                    reply
+                }),
+                "incomplete_reply",
+            ),
+            (Some(json!({"unavailable":PRIVATE_TEXT})), "other"),
+            (Some(json!({"unavailable":7})), "other"),
+            (Some(json!({"unavailable":"too_big"})), "too_big"),
         ] {
             let why = WhyCounts::from_reply(reply.as_ref());
-            assert_eq!(why.to_string(), "unavailable");
+            assert_eq!(why.to_string(), format!("unavailable reason={reason}"));
             let mut totals = WhyTotals::default();
             totals.add(&why);
             assert!(totals
                 .to_string()
                 .starts_with("containers=1 unavailable=1 "));
+        }
+        for (call, reason) in [
+            (Err(PRIVATE_TEXT), "other"),
+            (Err("helper_timed_out"), "helper_timed_out"),
+            (Ok(json!({"unavailable":"busy"})), "busy"),
+        ] {
+            assert_eq!(
+                WhyCounts::from_call(call).to_string(),
+                format!("unavailable reason={reason}")
+            );
         }
     }
 }

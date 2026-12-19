@@ -23,8 +23,9 @@ messages sent at or after it), `cursor`, `limit` (1-200, default 100).
 Output: `items`, and `next_cursor` when there are more.
 Each item: `id`, `conversation`, `sent_ms`, `from_me` (true when the person
 sent it), `sender`, `text`, `text_state` (`ok`, `absent` or `undecodable`;
-it says why `text` is null), `truncated`. `sent_ms`, `from_me`, `sender` and
-`text` can be null.
+it says why `text` is null: `absent` means the message carries no text, such
+as a link preview or an iMessage app message), `truncated`. `sent_ms`,
+`from_me`, `sender` and `text` can be null.
 
 `truncated` lists the members that were shortened to fit size limits
 (`title` and `participants` for conversations, `sender` and `text` for

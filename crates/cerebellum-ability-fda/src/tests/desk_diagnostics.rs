@@ -836,3 +836,91 @@ fn conversation_text_counts_say_what_carries_each_empty_body() {
     }
     helper.close();
 }
+
+#[test]
+fn a_refused_conversation_read_names_only_the_sqlite_refusal() {
+    let fx = Fixture::new();
+    let chat = fx.database(CHAT_DB, Token::Messages);
+    chat.execute_batch(
+        "ALTER TABLE message ADD COLUMN balloon_bundle_id TEXT;
+         ALTER TABLE message ADD COLUMN payload_data BLOB;
+         INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS');",
+    )
+    .unwrap();
+    // A link preview whose payload (here 300 KiB) is larger than the
+    // reader's 256 KiB SQLite value limit. The reader's own page never
+    // selects the payload; the desk diagnostic counts it as set or not.
+    let empty = archive_with(b"\x05hello", b"\x00");
+    chat.execute(
+        "INSERT INTO message VALUES (1, 'guid-1', 1, 0, NULL, NULL, ?1,
+            'fixture.balloon', zeroblob(300 * 1024))",
+        [&empty],
+    )
+    .unwrap();
+    chat.execute_batch("INSERT INTO chat_message_join VALUES (1, 1);")
+        .unwrap();
+    drop(chat);
+
+    let mut helper = fx.start();
+    let scope = json!({"conversation":["fixture"]});
+    let page = helper.call(
+        Token::Messages,
+        "messages.list",
+        json!({"conversation":"fixture"}),
+        scope.clone(),
+    );
+    assert_eq!(page["value"]["items"][0]["text_state"], "absent", "{page}");
+    let reply = helper.call(
+        Token::Messages,
+        "desk.conversation_text_counts",
+        json!({}),
+        scope,
+    );
+    assert_eq!(
+        reply,
+        json!({"type":"result", "value":{"unavailable":"too_big"}})
+    );
+    helper.close();
+}
+
+#[test]
+fn sqlite_refusals_have_fixed_names() {
+    use rusqlite::ffi;
+    let name = |code: i32| {
+        desk::sql_failure_name(&rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
+    };
+    let cases = [
+        (ffi::SQLITE_BUSY, "busy"),
+        (ffi::SQLITE_BUSY_RECOVERY, "busy_recovery"),
+        (ffi::SQLITE_BUSY_SNAPSHOT, "busy"),
+        (ffi::SQLITE_LOCKED, "locked"),
+        (ffi::SQLITE_INTERRUPT, "deadline"),
+        (ffi::SQLITE_IOERR_FSTAT, "wal_size"),
+        (ffi::SQLITE_IOERR_SHMOPEN, "wal_index"),
+        (ffi::SQLITE_IOERR_SHMSIZE, "wal_index"),
+        (ffi::SQLITE_IOERR_SHMLOCK, "wal_index"),
+        (ffi::SQLITE_IOERR_SHMMAP, "wal_index"),
+        (ffi::SQLITE_IOERR_READ, "io_read"),
+        (ffi::SQLITE_IOERR_ACCESS, "io_other"),
+        (ffi::SQLITE_CANTOPEN, "cantopen"),
+        (ffi::SQLITE_PROTOCOL, "protocol"),
+        (ffi::SQLITE_TOOBIG, "too_big"),
+        (ffi::SQLITE_READONLY_RECOVERY, "read_only"),
+        (ffi::SQLITE_CORRUPT, "sqlite_other"),
+    ];
+    for (code, expected) in cases {
+        assert_eq!(name(code), expected, "{code}");
+    }
+    assert_eq!(
+        desk::sql_failure_name(&rusqlite::Error::InvalidQuery),
+        "not_sqlite"
+    );
+    let mut named: Vec<_> = cases.iter().map(|(_, name)| *name).collect();
+    named.push("not_sqlite");
+    for name in desk::UNAVAILABLE_NAMES {
+        assert!(named.contains(&name), "{name}");
+    }
+    for name in named {
+        assert!(desk::UNAVAILABLE_NAMES.contains(&name), "{name}");
+    }
+}

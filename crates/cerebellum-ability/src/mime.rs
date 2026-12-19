@@ -380,11 +380,18 @@ fn decode_text(
         })
     };
     if charset.eq_ignore_ascii_case("us-ascii") || charset.eq_ignore_ascii_case("ascii") {
-        return match String::from_utf8(bytes) {
-            Ok(text) if text.is_ascii() => Ok(text),
-            Ok(text) => Err(mismatch(text.as_bytes())),
-            Err(error) => Err(mismatch(error.as_bytes())),
-        };
+        // Many senders label 8-bit text as US-ASCII, and a part without a
+        // charset defaults to it. Mail and browsers still show such text, so
+        // read it as UTF-8 when the bytes are valid UTF-8 and otherwise as
+        // windows-1252, the encoding the WHATWG Encoding Standard maps the
+        // `us-ascii` label to. Every byte sequence is valid windows-1252.
+        return Ok(match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => encoding_rs::WINDOWS_1252
+                .decode_without_bom_handling(error.as_bytes())
+                .0
+                .into_owned(),
+        });
     }
     let encoding = Encoding::for_label(charset.as_bytes())
         .ok_or_else(|| fail(TextFailureStep::CharsetUnknown))?;
@@ -622,18 +629,20 @@ mod tests {
                 b"Content-Type: text/plain; charset=private-label-text\n\nx",
                 (CharsetUnknown, "other", "absent"),
             ),
-            // UTF-8 bytes in a part that declares, or defaults to, ASCII.
+            // UTF-8 bytes in a part that declares a 7-bit charset other than
+            // US-ASCII. A US-ASCII part is read leniently instead; see
+            // `us_ascii_parts_read_utf8_or_windows_1252`.
             (
-                "Content-Type: text/plain; charset=us-ascii\n\ncafé".as_bytes(),
-                (CharsetMismatchUtf8, "us_ascii", "absent"),
+                "Content-Type: text/plain; charset=iso-2022-jp\n\ncafé".as_bytes(),
+                (CharsetMismatchUtf8, "iso_2022_jp", "absent"),
             ),
             (
-                "Content-Transfer-Encoding: 8bit\n\ncafé".as_bytes(),
-                (CharsetMismatchUtf8, "absent", "8bit"),
+                "Content-Type: text/plain; charset=ISO-2022-JP\nContent-Transfer-Encoding: 8bit\n\ncafé".as_bytes(),
+                (CharsetMismatchUtf8, "iso_2022_jp", "8bit"),
             ),
             (
-                b"Content-Type: text/plain\nContent-Transfer-Encoding: quoted-printable\n\ncaf=E9",
-                (CharsetMismatch, "absent", "quoted_printable"),
+                b"Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: quoted-printable\n\ncaf=E9",
+                (CharsetMismatch, "utf_8", "quoted_printable"),
             ),
             (
                 b"Content-Type: text/plain; charset=\"UTF-8\"\nContent-Transfer-Encoding: 7bit\n\n\xff",
@@ -667,6 +676,55 @@ mod tests {
                 "charset_mismatch_utf8",
                 "charset_mismatch"
             ]
+        );
+    }
+
+    #[test]
+    fn us_ascii_parts_read_utf8_or_windows_1252() {
+        let read = |raw: &[u8]| {
+            let parsed = parse(raw).unwrap();
+            assert_eq!(parsed.body_failure, None, "{raw:?}");
+            (parsed.body_state, parsed.body)
+        };
+        let ok = |text: &str| (BodyState::Ok, Some(text.to_owned()));
+        // Valid UTF-8 under a US-ASCII label, declared or by default, is
+        // read as UTF-8.
+        assert_eq!(
+            read("Content-Type: text/plain; charset=us-ascii\nContent-Transfer-Encoding: 7bit\n\ncafé €".as_bytes()),
+            ok("café €")
+        );
+        assert_eq!(
+            read("Content-Type: text/plain; charset=\"ASCII\"\n\nnaïve".as_bytes()),
+            ok("naïve")
+        );
+        assert_eq!(
+            read("Content-Transfer-Encoding: 8bit\n\ncafé".as_bytes()),
+            ok("café")
+        );
+        // Bytes that are not valid UTF-8 are read as windows-1252, where
+        // 0x80 is the euro sign (Latin-1 has a control character there).
+        assert_eq!(
+            read(b"Content-Type: text/plain; charset=us-ascii\nContent-Transfer-Encoding: 7bit\n\ncaf\xe9 \x80"),
+            ok("café €")
+        );
+        assert_eq!(
+            read(
+                b"Content-Type: text/plain\nContent-Transfer-Encoding: quoted-printable\n\ncaf=E9"
+            ),
+            ok("café")
+        );
+        // An HTML part goes through the same rule.
+        assert_eq!(
+            read(b"Content-Type: text/html; charset=us-ascii\n\n<p>caf\xe9</p>"),
+            (BodyState::Html, Some("café".to_owned()))
+        );
+        // Other declared charsets stay strict.
+        let strict = parse(b"Content-Type: text/plain; charset=utf-8\n\ncaf\xe9").unwrap();
+        assert_eq!(strict.body, None);
+        assert_eq!(strict.body_state, BodyState::Undecodable);
+        assert_eq!(
+            strict.body_failure.map(|failure| failure.step),
+            Some(TextFailureStep::CharsetMismatch)
         );
     }
 
@@ -740,7 +798,7 @@ mod tests {
         for bad in [
             b"Content-Type: text/plain; charset=unknown-charset\n\nx".as_slice(),
             b"Content-Type: text/plain; charset=utf-8\n\n\xff",
-            b"Content-Type: text/plain; charset=us-ascii\n\n\xff",
+            b"Content-Type: text/plain; charset=shift_jis\n\n\x81",
             b"Content-Transfer-Encoding: x-unknown\n\nx",
             b"Content-Transfer-Encoding: base64\n\n!!!!",
         ] {
