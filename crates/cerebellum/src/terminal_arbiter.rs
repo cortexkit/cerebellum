@@ -521,14 +521,32 @@ impl RestoreCell {
         self.inner().decided
     }
 
+    /// Whether this obligation was registered for a target that was already
+    /// frontmost: nothing was switched, so nothing is owed back.
+    pub(crate) fn switched_nothing(&self) -> bool {
+        self.previous_pid == self.target_pid
+    }
+
     /// Proof for optional picture text. If cleanup is using the cell, skip
     /// the supplement rather than wait for a decision or a lock.
+    ///
+    /// The decision must show that nobody else's application is still held
+    /// behind the target: either the previous application was put back, or
+    /// the target was already frontmost, so no switch happened and nothing
+    /// needed restoring. A `NotNeeded` decision after a real switch (for
+    /// example, cleanup taking the obligation before the front) does not
+    /// qualify.
     #[cfg(any(test, feature = "desk-probe"))]
     pub(crate) fn picture_restore_is_quiescent(&self) -> bool {
+        use cerebellum_computer::dispatch::RestoreStatus;
         self.inner.try_lock().is_ok_and(|inner| {
             inner.decided.is_some_and(|decision| {
-                decision.restore == cerebellum_computer::dispatch::RestoreStatus::Restored
-                    && !decision.person_input_during_fronting
+                let settled = match decision.restore {
+                    RestoreStatus::Restored => true,
+                    RestoreStatus::NotNeeded => self.switched_nothing(),
+                    RestoreStatus::Failed { .. } | RestoreStatus::SkippedPerson { .. } => false,
+                };
+                settled && !decision.person_input_during_fronting
             }) && inner.deciding.is_none()
                 && inner.pending_since.is_none()
                 && !inner.handoff_owed

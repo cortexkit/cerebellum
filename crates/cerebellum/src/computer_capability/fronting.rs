@@ -1917,6 +1917,11 @@ pub(crate) fn hooked_fronting(mode: AppUse, purpose: Purpose, end: &HookedEnd) -
                     || end.finished.is_some_and(|(_, input)| input),
             )
         },
+        // The target was already frontmost: no front was needed or made.
+        (Some(cell), Some(_)) if cell.switched_nothing() => Fronting {
+            purpose,
+            ..Fronting::untouched(mode)
+        },
         (Some(_), Some(_)) => Fronting::stopped(mode, purpose, FrontingStop::CleanupTookObligation),
         _ => Fronting {
             purpose,
