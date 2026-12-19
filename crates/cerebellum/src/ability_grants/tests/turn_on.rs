@@ -901,3 +901,71 @@ async fn an_exclusive_option_must_be_the_only_pick_in_its_section() {
             "detail":{"reason":"exclusive_conflict"}}))
     );
 }
+
+#[tokio::test]
+async fn a_card_preselects_all_chats_only_without_an_earlier_saved_messages_grant() {
+    let package = parse_builtin(builtin_manifest(Token::Messages)).unwrap();
+    let version = AbilityVersion::from_package(&package);
+    let person = |id: &str, label: &str| ScopeChoice {
+        id: id.into(),
+        label: label.into(),
+        account: None,
+        kind: None,
+        detail: None,
+    };
+    let offered = card_picks::build(
+        &version.reach,
+        Platform::MacOs,
+        |_| None,
+        |_| ready(Ok(vec![person("all", "All chats"), person("p:ada", "Ada")])),
+    )
+    .await
+    .unwrap();
+    let all = offered.card_picks.sections[0].default.clone();
+    assert_eq!(all, offered.card_picks.sections[0].exclusive);
+    assert_eq!(all.len(), 1);
+    for earlier in [false, true] {
+        let home = DataHome::new();
+        if earlier {
+            // An earlier macOS build saved chat ids; this one is literally `all`.
+            let row = GrantRow {
+                agent_id: AGENT.into(),
+                ability: version.ability.clone(),
+                reach: version.reach.clone(),
+                reach_digest: version.reach_digest.clone(),
+                acts_allowed: version.acts,
+                picks: Picks {
+                    apps: vec![],
+                    sites: vec![],
+                    stores: [(Token::Messages.as_str().into(), vec!["all".into()])].into(),
+                },
+                granted_at_ms: 1,
+                machine_uuid: Some(MACHINE.into()),
+            };
+            home.seed(&serde_json::to_vec(&json!({"format": 1, "rows": [row]})).unwrap());
+        }
+        let store = AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
+        let service = cingulate();
+        let desk = ConsentDesk::new(Arc::new(service.clone()));
+        let live = live("first");
+        let mut session = desk.session(&live).await.unwrap();
+        service.then(wire::CONSENT_REQUEST, raised(ASK));
+        let filed = file(&store, &mut session, &package, offered.clone()).await;
+        let section = &filed.offered.card_picks.sections[0];
+        if earlier {
+            assert!(section.default.is_empty(), "nothing preselected");
+            assert_eq!(section.exclusive, all);
+            assert_eq!(section.options, offered.card_picks.sections[0].options);
+            assert_ne!(filed.offered.picks_digest, offered.picks_digest);
+            // The earlier row itself is kept and still grants nothing.
+            let saved = snapshot_of(&store, &version.ability);
+            assert!(!saved.covers(&version.reach, version.acts));
+        } else {
+            assert_eq!(*filed.offered, offered, "a fresh card preselects All chats");
+        }
+    }
+}
+
+fn snapshot_of(store: &AbilityGrants, ability: &str) -> GrantRow {
+    store.snapshot(AGENT, ability).unwrap().row.unwrap()
+}

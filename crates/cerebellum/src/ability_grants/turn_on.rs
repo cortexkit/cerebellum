@@ -13,7 +13,7 @@ use std::time::Duration;
 use cerebellum_ability::package::Package;
 use tokio::time::Instant;
 
-use super::{card_picks::OfferedPicks, AbilityGrants, Pair, Reach, Stamp, StoreError};
+use super::{card_picks::OfferedPicks, scope_keys, AbilityGrants, Pair, Reach, Stamp, StoreError};
 use crate::ability_catalog::reconcile::CatalogIdentity;
 use crate::cingulate_client::{
     card::{self, ABILITY_TURN_ON_EXPIRES_MS},
@@ -149,6 +149,7 @@ impl AbilityGrants {
         alfonso_name: Option<&str>,
         identity: Option<&CatalogIdentity>,
     ) -> Result<FiledTurnOn, FilingError> {
+        let mut offered = offered;
         let agent_id = session
             .agent_id()
             .ok_or(FilingError::Desk(Ending::NoCard(NoCard::NoAgentSession)))?
@@ -169,6 +170,20 @@ impl AbilityGrants {
             })
         };
         let _filing_lock = lock.lock().await;
+        // A saved grant that picked a scope with an earlier meaning grants
+        // nothing for it. The card then preselects nothing there, so the
+        // person picks it again instead of accepting a default.
+        let pick_again = if !scope_keys::may_need_picking_again(&version.reach) {
+            Vec::new()
+        } else {
+            let mut state = self.lock().map_err(FilingError::Store)?;
+            let stored = self.load_locked(&mut state).map_err(FilingError::Store)?;
+            self.snapshot_locked(&state, &stored, &pair)
+                .row
+                .map(|row| row.scopes_to_pick_again(&version.reach))
+                .unwrap_or_default()
+        };
+        offered.without_defaults(&pick_again);
         // A drain must not see the desk's registry entry before the returned
         // id is bound to the offer that supplies its picks.
         let settlement_lock = session.settlement_lock();

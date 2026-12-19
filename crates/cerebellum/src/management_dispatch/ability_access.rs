@@ -545,11 +545,20 @@ async fn dispatch(
             unreachable!("prefrontal and agent runs are not admitted to choices")
         }
     };
-    let offer =
+    let mut offer =
         match OfferedPicks::read(planes, facts, gate, &version.reach, request, |_| None).await {
             Ok(offer) => offer,
             Err(error) => return Ok(pick_refusal(error)),
         };
+    // A saved grant that picked a scope with an earlier meaning grants nothing
+    // for it, so it does not cover. Say so explicitly: that section is picked
+    // again from nothing, with no default, and the other picks still offered stay.
+    let pick_again = grant
+        .row
+        .as_ref()
+        .map(|row| row.scopes_to_pick_again(&version.reach))
+        .unwrap_or_default();
+    offer.without_defaults(&pick_again);
     let manifest = package.manifest();
     let mut result = json!({
         "ability": version.ability,
@@ -561,6 +570,15 @@ async fn dispatch(
     });
     if let Some(row) = row {
         result["picks"] = surviving_ids(&offer, row, &version);
+    } else if let Some(saved) = grant.row.as_ref().filter(|_| !pick_again.is_empty()) {
+        let mut picks = surviving_ids(&offer, saved, &version);
+        for token in &pick_again {
+            let key = token.info().scope_key;
+            if offer.card_picks.sections.iter().any(|s| s.key == key) {
+                picks[key] = json!([]);
+            }
+        }
+        result["picks"] = picks;
     }
     Ok(Some(json!({"result": result})))
 }

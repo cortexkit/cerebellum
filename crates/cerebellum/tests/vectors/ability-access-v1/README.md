@@ -84,7 +84,22 @@ when present.
 - Option `detail` (string): a second line under the label.
 
 `options` are in display order. A section never offers more than 1,000
-options.
+options. A store section's `max` is at most 64, the most ids one grant binds
+for a store, even when it lists more options; a grant or card answer picking
+more is refused with `detail.reason: "too_many_picks"`. App and site
+sections ask for up to all their options.
+
+## Picks that changed meaning on macOS
+
+On macOS, Mail picks are accounts (they were mailboxes) and Messages picks are
+people or "All chats" (they were chats). A grant saved before that change
+grants nothing for the changed scope, whatever its saved ids are, until the
+person picks again: `get` and `list` report `none`, `choices` returns an
+explicit empty list for that section in `picks` and no `default` for it, and
+the turn-on card preselects nothing there. The option ids of these two scopes
+on macOS changed too, so a pick from an offer made before the change is
+refused as `not_offered`. Other scopes, other platforms and Outlook Mail on
+Windows keep their option ids.
 
 ## Messages
 
@@ -100,6 +115,12 @@ records, with synthetic people, a `choices` reply with 300 people, a grant of
 old-reader control: `choices.old-reader` is the same reply without
 `default`, `exclusive`, `searchable`, `empty` and `detail`, and
 `grant.old-reader` is a grant of two people built from it, which succeeds.
+`choices.earlier-grant` is the reply when an earlier build saved chats (one
+literally named `all`): `picks` holds an explicit empty `conversation` list and
+the section has no `default`, so "All chats" is preselected only when no grant
+is saved. `grant.earlier-offer` picks "All chats" with its id from before the
+change, byte for byte the earlier `grant.all` request, and is refused as
+`not_offered`.
 
 The parameter and pick refusals have request and reply files with the same
 stem. `missing_ability` gives `ability_unknown` when there was no grant and

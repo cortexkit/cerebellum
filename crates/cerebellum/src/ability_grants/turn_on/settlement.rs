@@ -74,7 +74,9 @@ pub fn map_picks(
             .iter()
             .find(|section| section.key == key)
             .ok_or(Settlement::NotOffered)?;
-        if !(section.min..=section.max).contains(&ids.len()) {
+        // A store section's `max` is the binding limit, not the option count;
+        // more ids than that are refused below as too many picks.
+        if !(section.min..=section.options.len()).contains(&ids.len()) {
             return Err(Settlement::NotOffered);
         }
         let mut seen = BTreeSet::new();

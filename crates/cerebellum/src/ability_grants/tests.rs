@@ -10,6 +10,7 @@ use super::*;
 mod coverage;
 mod invocation;
 mod removal;
+mod scope_keys;
 mod turn_on;
 
 const AGENT: &str = "head";
