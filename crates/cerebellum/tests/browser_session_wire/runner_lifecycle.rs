@@ -935,7 +935,11 @@ async fn flow_parent_admission_keeps_own_scope_and_standing_grant() {
         assert_eq!(accepted.identity.agent_project_id, basal_flow_scope::AGENT);
         assert_eq!(
             accepted.identity.conversation_key,
-            format!("flow:1:5:basal:32:{}:6:flow-x", stamp.scope_ref),
+            format!(
+                "flow:1:5:basal:32:{}:6:flow-x:agent:10:{}",
+                stamp.scope_ref,
+                basal_flow_scope::AGENT
+            ),
         );
         let result = flow_wire_call(
             &planes,
@@ -992,6 +996,57 @@ async fn flow_epoch_cleanup_closes_only_the_advanced_owners_browser() {
     .await
     .expect("the previous Basal epoch's browser was not closed");
     assert!(planes.sessions.has_open_session(&keys[1]));
+}
+
+/// The daemon can change a live flow scope's agent or delegation without
+/// advancing its epoch, and the flow's browser outlives the routes it drains.
+/// A route bound after the change must get its own browser under the new
+/// agent's profile, never the one launched for the previous agent.
+#[tokio::test]
+async fn flow_agent_change_in_one_epoch_never_reaches_the_previous_agents_browser() {
+    const OTHER_AGENT: &str = "ag_other";
+    let (planes, launcher) = flow_planes();
+    seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+    seed_standing_grant_for(&planes, OTHER_AGENT);
+    let first = installed_flow_stamp("basal", false);
+    let mut other_agent = first.clone();
+    other_agent.attributes.agent_id = Some(OTHER_AGENT.into());
+    let mut undelegated = first.clone();
+    undelegated.attributes.delegates = false;
+    let mut keys = Vec::new();
+    for (channel, stamp) in [(FLOW, first), (FLOW + 1, other_agent), (FLOW + 2, undelegated)] {
+        bind(
+            &planes,
+            channel,
+            "basal",
+            "same-opener-label",
+            Some(stamp),
+            CallMode::Flow,
+            tools(),
+        )
+        .await;
+        let facts = planes.routes.accepted_bind_for_test(channel, 3).unwrap();
+        keys.push(facts.identity.conversation_key);
+    }
+    launch_on(&planes, FLOW).await;
+    // Before the agent was part of the key, this launch answered
+    // `browser_session_exists` with the first agent's browser.
+    launch_on(&planes, FLOW + 1).await;
+    let launches = launcher.accepted_launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 2);
+    for (launch, agent) in launches.iter().zip([basal_flow_scope::AGENT, OTHER_AGENT]) {
+        assert_eq!(
+            launch.identity.logical_profile_key(),
+            Some((agent.into(), "default".into()))
+        );
+    }
+    assert_ne!(keys[0], keys[1]);
+    // A flow that stops delegating acts for no agent and reaches neither
+    // agent's browser.
+    assert!(keys[2] != keys[0] && keys[2] != keys[1]);
+    assert!(planes.sessions.has_open_session(&keys[0]));
+    assert!(planes.sessions.has_open_session(&keys[1]));
+    assert!(!planes.sessions.has_open_session(&keys[2]));
 }
 
 /// Daemons before 0.61.4 answer `live` for a scope whose deadline has passed
