@@ -546,9 +546,9 @@ async fn public_browse_and_named_site_edit_remain_independent() {
     assert_eq!(cards[0]["facts"][1], json!({"label":"Site","value":ORIGIN}));
     {
         let mut state = fixture.state.lock().unwrap();
-        assert_eq!(state.inputs, ["DOM.focus", "Input.insertText"]);
+        assert_eq!(state.inputs, ["DOM.focus", "Input.dispatchKeyEvent(char)"]);
         assert_eq!(state.typed_value, "sample");
-        let [(plan, step)] = state
+        let chars = state
             .commands
             .iter()
             .flat_map(|plan| {
@@ -558,12 +558,15 @@ async fn public_browse_and_named_site_edit_remain_independent() {
                     .flatten()
                     .map(move |step| (plan, step))
             })
-            .filter(|(_, step)| step["method"] == "Input.insertText")
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
-        assert_eq!(plan["tab"], tab);
-        assert_eq!(step["params"]["text"], "sample");
+            .filter(|(_, step)| type_replacement::is_char(step))
+            .collect::<Vec<_>>();
+        let expected = ["s", "a", "m", "p", "l", "e"];
+        assert_eq!(chars.len(), expected.len());
+        for ((plan, step), text) in chars.iter().zip(expected) {
+            assert!(std::ptr::eq(*plan, chars[0].0));
+            assert_eq!(plan["tab"], tab);
+            assert_eq!(step["params"]["text"], text);
+        }
         let document = state.tabs.get_mut(&tab).unwrap();
         assert_eq!(document.url, format!("{ORIGIN}/"));
         document.url = format!("{OTHER}/");
@@ -581,7 +584,7 @@ async fn public_browse_and_named_site_edit_remain_independent() {
     assert_eq!(cards.len(), 1, "the other origin needs its own Edit grant");
     assert_eq!(cards[0]["facts"][1], json!({"label":"Site","value":OTHER}));
     let state = fixture.state.lock().unwrap();
-    assert_eq!(state.inputs, ["DOM.focus", "Input.insertText"]);
+    assert_eq!(state.inputs, ["DOM.focus", "Input.dispatchKeyEvent(char)"]);
     assert!(!state.commands[before_denial..]
         .iter()
         .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
@@ -1273,7 +1276,7 @@ fn text_posts(fixture: &Fixture) -> usize {
         .unwrap()
         .inputs
         .iter()
-        .filter(|method| *method == "Input.insertText")
+        .filter(|method| *method == "Input.dispatchKeyEvent(char)")
         .count()
 }
 
@@ -1864,7 +1867,7 @@ async fn rollback_writer_browse_does_not_authorize_typing_but_mixed_public_edit_
             assert!(cards.is_empty());
             assert_eq!(
                 fixture.state.lock().unwrap().inputs,
-                ["DOM.focus", "Input.insertText"]
+                ["DOM.focus", "Input.dispatchKeyEvent(char)"]
             );
         } else {
             assert_eq!(reply["reason"], "consent_declined", "{reply}");
@@ -2254,7 +2257,7 @@ async fn restart_cannot_prove_a_legacy_card_was_first_after_a_revocation_with_no
     assert_eq!(typed["outcome"], "ok", "{typed}");
     assert_eq!(
         fixture.state.lock().unwrap().inputs,
-        ["DOM.focus", "Input.insertText"]
+        ["DOM.focus", "Input.dispatchKeyEvent(char)"]
     );
 }
 
@@ -2342,7 +2345,7 @@ async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_reg
         }
         assert_eq!(
             fixture.state.lock().unwrap().inputs,
-            ["DOM.focus", "Input.insertText"]
+            ["DOM.focus", "Input.dispatchKeyEvent(char)"]
         );
     }
 }
@@ -3141,7 +3144,7 @@ async fn an_older_chrome_card_cannot_replace_a_named_always_permission_after_res
         }
         assert_eq!(
             fixture.state.lock().unwrap().inputs,
-            ["DOM.focus", "Input.insertText"],
+            ["DOM.focus", "Input.dispatchKeyEvent(char)"],
             "{form}"
         );
     }

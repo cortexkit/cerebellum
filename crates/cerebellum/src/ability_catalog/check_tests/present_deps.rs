@@ -45,10 +45,24 @@ async fn present_ability_dependency_does_not_change_the_review() {
     let mut check = Check::new(vec![child, base], None, 0).await;
     let both_added = check.accepted().await;
     assert_eq!(both_added["card_facts"]["abilities"], 2, "{both_added}");
+    assert_eq!(
+        both_added["package_asks"],
+        json!([
+            {"package": "@acme/ability-sample", "version": "1.0.0", "asks": true},
+            {"package": "@acme/ability-base", "version": "1.0.0", "asks": true},
+        ]),
+        "{both_added}"
+    );
+    assert!(both_added.get("facts").is_none(), "{both_added}");
 
     let base_pin = check.pins.pop().unwrap();
     let child_only = check.accepted().await;
     assert_eq!(child_only["card_facts"]["abilities"], 1, "{child_only}");
+    assert_eq!(
+        child_only["package_asks"],
+        json!([{"package": "@acme/ability-sample", "version": "1.0.0", "asks": true}]),
+        "{child_only}"
+    );
     check.catalog.requests.lock().unwrap().clear();
 
     check.pins.push(base_pin);
@@ -60,6 +74,23 @@ async fn present_ability_dependency_does_not_change_the_review() {
         *check.catalog.requests.lock().unwrap(),
         ["open", "ck.json", ARCHIVE, "ck.json", ARCHIVE]
     );
+}
+
+#[tokio::test]
+async fn duplicate_added_entries_do_not_duplicate_package_asks() {
+    let mut check = Check::new(vec![Fixture::new().publish()], None, 0).await;
+    check.pins.push(check.pins[0].clone());
+    let reply = check.accepted().await;
+    assert_eq!(
+        reply["card_facts"]["abilities"], 2,
+        "package_asks must not change the existing review: {reply}"
+    );
+    assert_eq!(
+        reply["package_asks"],
+        json!([{"package": "@acme/ability-sample", "version": "1.0.0", "asks": true}]),
+        "{reply}"
+    );
+    assert!(reply.get("facts").is_none(), "{reply}");
 }
 
 #[tokio::test]

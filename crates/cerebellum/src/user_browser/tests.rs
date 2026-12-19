@@ -121,6 +121,7 @@ struct DoubleState {
     incomplete_frame_coverage: bool,
     human_before_input: bool,
     human_after_input: bool,
+    human_after_char_plan: bool,
     popup: bool,
     popup_once_on_metadata: bool,
     new_tab_link: bool,
@@ -533,8 +534,14 @@ impl Fixture {
                                 });
                             }
                         }
-                        if input && state.human_after_input {
+                        if input && state.human_after_input
+                            || state.human_after_char_plan
+                                && command["commands"].as_array().is_some_and(|commands| {
+                                    commands.iter().any(type_replacement::is_char)
+                                })
+                        {
                             state.human_after_input = false;
+                            state.human_after_char_plan = false;
                             state
                                 .tabs
                                 .get_mut(command["tab"].as_str().unwrap())
@@ -913,6 +920,7 @@ fn execute(
     // earlier plan are disabled again, as in Chrome.
     let mut dom_enabled = false;
     let mut keyboard_focus = None;
+    let mut typed_char_plan = false;
     for command in commands {
         let method = command["method"].as_str().unwrap();
         if let Some(backend) = command["params"]["focusBackendNodeId"].as_u64() {
@@ -1163,15 +1171,20 @@ fn execute(
                 }
                 json!({"result":{"value":focused}})
             }
-            "Input.insertText" => {
-                state.inputs.push(method.into());
+            "Input.insertText" | "Input.dispatchKeyEvent"
+                if method == "Input.insertText" || type_replacement::is_char(command) =>
+            {
+                if method == "Input.insertText" {
+                    state.inputs.push(method.into());
+                } else if !std::mem::replace(&mut typed_char_plan, true) {
+                    state.inputs.push("Input.dispatchKeyEvent(char)".into());
+                }
                 if state.typed_selected {
                     state.typed_value.clear();
                     state.typed_caret = 0;
                 }
                 let text = command["params"]["text"].as_str().unwrap();
-                let caret = state.typed_caret;
-                state.typed_value.insert_str(caret, text);
+                state.typed_value.insert_str(state.typed_caret, text);
                 state.typed_caret += text.len();
                 state.typed_selected = false;
                 json!({})
@@ -1207,7 +1220,9 @@ fn execute(
             | "Emulation.setFocusEmulationEnabled" => json!({}),
             _ => panic!("unexpected CDP method: {method}"),
         };
-        if (method == "Input.insertText" || command["params"]["type"] == "keyUp")
+        if (method == "Input.insertText"
+            || type_replacement::is_char(command)
+            || command["params"]["type"] == "keyUp")
             && keyboard_focus.take().is_some()
             && state.type_lose_focus_after_input
         {
@@ -3415,39 +3430,6 @@ fn user_result_envelopes_are_closed_and_target_tagged() {
 }
 
 #[tokio::test]
-async fn user_browser_typing_never_sends_text_key_events() {
-    let fixture = Fixture::new();
-    let tab = fixture.claim(1).await;
-    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
-    let (reply, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot,"Message"),"text":"hello","clear_first":true}), "allow_30m").await;
-    assert_eq!(reply["outcome"], "ok", "{reply}");
-    let state = fixture.state.lock().unwrap();
-    let commands: Vec<_> = state
-        .commands
-        .iter()
-        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
-        .collect();
-    assert_eq!(
-        commands
-            .iter()
-            .filter(|command| command["method"] == "Input.insertText"
-                && command["params"]["text"] == "hello")
-            .count(),
-        1,
-        "text must be inserted by the attributed CDP method"
-    );
-    for command in commands {
-        if command["method"] == "Input.dispatchKeyEvent" {
-            assert!(
-                command["params"].get("text").is_none()
-                    && command["params"].get("unmodifiedText").is_none(),
-                "text-bearing key events cannot be attributed to the agent"
-            );
-        }
-    }
-}
-
-#[tokio::test]
 async fn user_target_preserves_unattended_flow_admission() {
     let fixture = Fixture::new();
     let mut facts = fixture.planes.routes.get(1, 1).unwrap();
@@ -3952,7 +3934,7 @@ async fn inherited_origin_child_text_field_is_classified_before_typing() {
         .unwrap()
         .inputs
         .iter()
-        .any(|method| method == "Input.insertText"));
+        .any(|method| method == "Input.dispatchKeyEvent(char)"));
 }
 
 #[tokio::test]
@@ -4065,12 +4047,12 @@ async fn cross_origin_child_typing_requires_its_own_origin_card() {
     assert!(state
         .inputs
         .iter()
-        .any(|method| method == "Input.insertText"));
+        .any(|method| method == "Input.dispatchKeyEvent(char)"));
     for command in state
         .commands
         .iter()
         .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
-        .filter(|command| command["method"] == "Input.insertText")
+        .filter(|command| type_replacement::is_char(command))
     {
         assert_eq!(command["frame_id"], "foreign");
         assert_eq!(command["session_id"], "child-target");
@@ -4776,7 +4758,7 @@ async fn child_click_and_type_pass_through_the_mutating_dispatch_gate() {
         let expected = if action == "click" {
             "Input.dispatchMouseEvent"
         } else {
-            "Input.insertText"
+            "Input.dispatchKeyEvent(char)"
         };
         assert!(state.inputs.iter().any(|method| method == expected));
     }

@@ -1,4 +1,4 @@
-param([switch] $ReleaseTests, [switch] $StartupDiagnostics, [switch] $FramePrivacy)
+param([switch] $ReleaseTests, [switch] $StartupDiagnostics, [switch] $FramePrivacy, [switch] $InputOriginProbe)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or !$IsWindows) {
     throw 'Run the browser image suite on a disposable GitHub-hosted runner.'
@@ -13,6 +13,13 @@ function Set-FixtureChrome {
     $version = (Get-Item -LiteralPath $chrome).VersionInfo
     $env:CK_IMAGE_TEST_WINDOWS_CHROME_VERSION = $version.ProductVersion
     Write-Host "Chrome Stable: $chrome (product version $($version.ProductVersion), file version $($version.FileVersion))"
+}
+
+if ($InputOriginProbe) {
+    Set-FixtureChrome
+    python -B (Join-Path $PSScriptRoot 'extension-session.py') --input-origin-probe $env:CK_IMAGE_TEST_WINDOWS_CHROME
+    if ($LASTEXITCODE -ne 0) { throw "Windows Chrome input origin probe failed (exit $LASTEXITCODE)." }
+    return
 }
 
 if ($StartupDiagnostics) {

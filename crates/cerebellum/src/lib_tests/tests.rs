@@ -4195,7 +4195,13 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         provides
             .retain(|capability| capability != "operator-app/v1" && capability != "peer-build/v1");
         assert_eq!(before - provides.len(), 2);
-        // The catalog consumer was introduced after the historical HELLO pins.
+        // The catalog consumer and its replacement-check opt-in were introduced
+        // after the historical HELLO pins.
+        let index = provides
+            .iter()
+            .position(|capability| capability == "ck-catalog-consumer-check-replaces/v1")
+            .unwrap();
+        provides.remove(index);
         let index = provides
             .iter()
             .position(|capability| capability == "ck-catalog-consumer-ability/v1")

@@ -807,8 +807,38 @@ while true; do
     exit 2
   fi
 
-  verified_sha="$head_sha"
   say "CI green: $run_url"
+
+  # The gating workflow is not the only one a train runs. The Windows browser
+  # workflow once ended red on a sha whose gating run was green, and the train
+  # landed anyway. Wait for every workflow run on this sha, and land only when
+  # each one ends in success or skipped.
+  others_deadline=$(( $(date +%s) + ${TRAIN_PUSH_OTHER_WORKFLOWS_TIMEOUT_S:-14400} ))
+  while :; do
+    runs="$("$OPERATOR_GH" run list --repo "$repo_slug" --branch "$train_ref" --limit 50 \
+      --json headSha,workflowName,status,conclusion \
+      --jq ".[] | select(.headSha==\"$head_sha\") | \"\(.workflowName)\t\(.status)\t\(.conclusion)\"")" ||
+      refuse "could not list the workflow runs for $head_sha on $train_ref"
+    [ -n "$runs" ] || refuse "no workflow runs are listed for $head_sha on $train_ref"
+    pending="$(printf '%s\n' "$runs" | awk -F'\t' '$2 != "completed"')"
+    if [ -z "$pending" ]; then
+      red="$(printf '%s\n' "$runs" | awk -F'\t' '$3 != "success" && $3 != "skipped"')"
+      if [ -n "$red" ]; then
+        printf 'train-push: CI red in another workflow for %s:\n%s\n' "$head_sha" "$red" >&2
+        printf 'train-push: %s/%s still holds %s — fix, commit, and re-run: scripts/train-push.sh %s\n' \
+          "$remote" "$train_ref" "$head_sha" "$train_name" >&2
+        exit 1
+      fi
+      break
+    fi
+    if [ "$(date +%s)" -ge "$others_deadline" ]; then
+      printf 'train-push: other workflows for %s did not finish in time:\n%s\n' "$head_sha" "$pending" >&2
+      exit 2
+    fi
+    sleep 60
+  done
+  verified_sha="$head_sha"
+  say "every workflow green for $head_sha"
 
   # Re-check right before the push, not just at the start of the script.
   git fetch -q "$remote" "$default_branch" || refuse "git fetch $remote $default_branch failed"
