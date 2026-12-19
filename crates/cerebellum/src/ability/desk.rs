@@ -29,6 +29,7 @@ const USAGE: &str = "usage: macos_abilities_desk_check status | cleanup-check | 
 const HALF_WINDOW_MS: i64 = 46 * 24 * 60 * 60 * 1_000;
 const MAX_GETS: usize = 5;
 const MAIL_COUNT_OP: &str = "desk.mailbox_counts";
+const MAIL_NAMES_OP: &str = "desk.account_names";
 /// Mailboxes checked per Mail account, so a large account stays a short check.
 const MAX_MAILBOXES: usize = 20;
 type Verdict<T = ()> = Result<T, &'static str>;
@@ -143,10 +144,54 @@ impl Driver {
                     .choices(token, PickRequest::ChoicesWithoutSetup)
                     .await?
                     .len();
-                line(out, format_args!("choices: {count}"))
+                line(out, format_args!("choices: {count}"))?;
+                if token == Token::Mail {
+                    let (source, hidden) = self.mail_account_names().await?;
+                    line(out, format_args!("account names: {source} hidden={hidden}"))?;
+                }
+                Ok(())
             }
             Arm::Read(token) => self.read(token, now_ms, out).await,
         }
+    }
+
+    /// Which case decided the Mail account choices: "accounts4" when Mail's
+    /// account store was read (and how many removed accounts it hid), or
+    /// "unavailable" when it wasn't and every account was offered under a
+    /// fallback label. Counts only; the desk-only helper op reads no mail.
+    async fn mail_account_names(&self) -> Verdict<(&'static str, u64)> {
+        let helpers = self.ability.helpers.as_ref().ok_or("helper_unverified")?;
+        let response = helpers
+            .for_unit(UnitKind::Fda)
+            .request(
+                Request::Call {
+                    token: Token::Mail,
+                    op: MAIL_NAMES_OP.into(),
+                    args: json!({}),
+                    scope: json!({}),
+                },
+                Instant::now() + SOURCE_LIMIT,
+                &gate(),
+            )
+            .await
+            .map_err(|_| "account names failed")?;
+        let Completion::Reply(Reply::Result { value }) = response else {
+            return Err("account names failed");
+        };
+        let object = value
+            .as_object()
+            .filter(|object| object.len() == 2)
+            .ok_or("invalid account names")?;
+        let source = match object.get("source").and_then(Value::as_str) {
+            Some("accounts4") => "accounts4",
+            Some("unavailable") => "unavailable",
+            _ => return Err("invalid account names"),
+        };
+        let hidden = object
+            .get("hidden")
+            .and_then(Value::as_u64)
+            .ok_or("invalid account names")?;
+        Ok((source, hidden))
     }
 
     async fn status(&self, cleanup: bool, out: &mut impl Write) -> Verdict {
@@ -1220,6 +1265,53 @@ mod tests {
                 "mailbox",
             ));
             assert_trace(&fake, &expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn mail_choices_print_which_case_named_the_accounts() {
+        let token = Token::Mail;
+        for (reply, expect, output) in [
+            (
+                json!({"source":"accounts4","hidden":2}),
+                Ok(()),
+                "choices: 1\naccount names: accounts4 hidden=2\n",
+            ),
+            (
+                json!({"source":"unavailable","hidden":0}),
+                Ok(()),
+                "choices: 1\naccount names: unavailable hidden=0\n",
+            ),
+            (
+                json!({"source":"guessed","hidden":0}),
+                Err("invalid account names"),
+                "choices: 1\n",
+            ),
+        ] {
+            let (driver, fake) = token_driver(
+                token,
+                vec![
+                    granted(token),
+                    choice_reply(token, &[CONTAINER]),
+                    response(reply),
+                ],
+            );
+            assert_eq!(
+                arm(&driver, &["choices", "mail"]).await,
+                (expect, output.into())
+            );
+            assert_trace(
+                &fake,
+                &[
+                    request_status(UnitKind::Fda, &[token]),
+                    request_choices(token, "mailbox"),
+                    (
+                        UnitKind::Fda,
+                        json!({"method":"call", "token":token, "op":MAIL_NAMES_OP,
+                            "args":{}, "scope":{}}),
+                    ),
+                ],
+            );
         }
     }
 

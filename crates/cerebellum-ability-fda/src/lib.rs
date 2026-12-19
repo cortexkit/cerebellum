@@ -245,24 +245,7 @@ impl Store for FdaStore {
             Token::Messages => self.read(token, deadline, |_, reader| {
                 Ok(chats(reader, None)?.into_iter().map(Chat::choice).collect())
             }),
-            Token::Mail => {
-                let urls = self.read(token, deadline, |_, reader| mailboxes(reader, None))?;
-                let accounts = mail_accounts(&urls);
-                let names = self.account_names(&accounts, deadline);
-                Ok(accounts
-                    .into_iter()
-                    .map(|(id, url)| {
-                        let (label, detail) = account_label(&names, &id, &url);
-                        ScopeChoice {
-                            detail,
-                            id,
-                            label,
-                            account: None,
-                            kind: None,
-                        }
-                    })
-                    .collect())
-            }
+            Token::Mail => self.mail_choices(deadline).map(|offer| offer.choices),
             _ => Err(FAILED),
         }
     }
@@ -275,6 +258,22 @@ impl Store for FdaStore {
         scope: &Value,
         deadline: Instant,
     ) -> Result<Value> {
+        #[cfg(feature = "desk-probe")]
+        if token == Token::Mail && op == "desk.account_names" {
+            // Which case decided the Mail choices, as counts only, for the
+            // desk check. It takes no arguments and no scope.
+            let empty = |value: &Value| value.as_object().is_some_and(|value| value.is_empty());
+            if !empty(args) || !empty(scope) {
+                return Err(FAILED);
+            }
+            let offer = self.mail_choices(deadline)?;
+            let source = if offer.names_read {
+                "accounts4"
+            } else {
+                "unavailable"
+            };
+            return Ok(serde_json::json!({"source": source, "hidden": offer.hidden}));
+        }
         #[cfg(feature = "desk-probe")]
         if token == Token::Mail && op == "desk.mailbox_counts" {
             let mailbox = args
@@ -319,66 +318,124 @@ fn mail_accounts(urls: &[String]) -> BTreeMap<String, String> {
     accounts
 }
 
-fn account_label(
-    names: &BTreeMap<String, manifest::AccountRow>,
-    account: &str,
-    url: &str,
-) -> (String, Option<String>) {
+fn account_label(names: &AccountNames, account: &str, url: &str) -> (String, Option<String>) {
+    let row = names
+        .as_ref()
+        .and_then(|names| names.get(account))
+        .and_then(Option::as_ref);
     match mailboxes::parse(url) {
-        Some(url) => manifest::account_label(&url, names.get(account)),
+        Some(url) => manifest::account_label(&url, row),
         None => ("Mail account".to_owned(), None),
     }
 }
 
+/// What Accounts4 says about Mail's accounts. `None` when the store could
+/// not be read (missing, refused, unrecognised schema or out of time).
+/// Otherwise every account id with at least one `ZACCOUNT` row, with its row
+/// when there is exactly one; a repeated identifier is present but unnamed.
+type AccountNames = Option<BTreeMap<String, Option<manifest::AccountRow>>>;
+
+/// Mail's account choices and which case produced them. Only the desk check
+/// reads the two counts, so they are unused in other builds.
+#[cfg_attr(not(feature = "desk-probe"), allow(dead_code))]
+struct MailOffer {
+    choices: Vec<ScopeChoice>,
+    /// Accounts4 was read, so its rows decided which accounts exist.
+    names_read: bool,
+    /// Accounts in the Envelope Index left out because Accounts4 has no row
+    /// for them: accounts the person removed from Mail.
+    hidden: usize,
+}
+
+fn is_local(url: &str) -> bool {
+    mailboxes::parse(url).is_some_and(|url| url.scheme.eq_ignore_ascii_case("local"))
+}
+
 impl FdaStore {
-    /// Names for Mail's accounts from Accounts4, keyed by account id. The
-    /// store opens through the same read-only, bounded opener as the Envelope
-    /// Index and must match the declared `manifest::ACCOUNTS` tables. Only
-    /// one store may be open at a time, so call this after the Envelope Index
-    /// read has finished. A missing, unreadable or unrecognised store leaves
-    /// every account unnamed, and labels fall back to the URL; it never fails
-    /// the call.
+    /// The accounts offered for a Mail pick. Mail keeps the index rows of an
+    /// account the person removed, but Accounts4 drops its row, so when
+    /// Accounts4 can be read only accounts with a row are offered, plus local
+    /// "On My Mac" mailboxes, which are always offered. When it can't be read
+    /// nothing is hidden: every account is offered under its fallback label,
+    /// so no account disappears without a reason.
+    fn mail_choices(&mut self, deadline: Instant) -> Result<MailOffer> {
+        let urls = self.read(Token::Mail, deadline, |_, reader| mailboxes(reader, None))?;
+        let accounts = mail_accounts(&urls);
+        let names = self.account_names(&accounts, deadline);
+        let total = accounts.len();
+        let choices: Vec<_> = accounts
+            .into_iter()
+            .filter(|(id, url)| {
+                names
+                    .as_ref()
+                    .is_none_or(|names| names.contains_key(id) || is_local(url))
+            })
+            .map(|(id, url)| {
+                let (label, detail) = account_label(&names, &id, &url);
+                ScopeChoice {
+                    detail,
+                    id,
+                    label,
+                    account: None,
+                    kind: None,
+                }
+            })
+            .collect();
+        Ok(MailOffer {
+            hidden: total - choices.len(),
+            names_read: names.is_some(),
+            choices,
+        })
+    }
+
+    /// Accounts4's rows for Mail's accounts, keyed by account id (see
+    /// `AccountNames`). The store opens through the same read-only, bounded
+    /// opener as the Envelope Index and must match the declared
+    /// `manifest::ACCOUNTS` tables. Only one store may be open at a time, so
+    /// call this after the Envelope Index read has finished. A store that
+    /// can't be read yields `None`; it never fails the call.
     fn account_names(
         &self,
         accounts: &BTreeMap<String, String>,
         deadline: Instant,
-    ) -> BTreeMap<String, manifest::AccountRow> {
-        let Some(home) = self.home.as_ref() else {
-            return BTreeMap::new();
-        };
-        let read = || -> Option<BTreeMap<String, manifest::AccountRow>> {
-            let root = home.open_directory(Path::new(ACCOUNTS_DIR)).ok()?;
-            let reader = SqlitePreflight::read(&root, Path::new(ACCOUNTS_DB))
-                .ok()?
-                .open_read_only(deadline)
-                .ok()?;
-            in_snapshot(&reader, || {
-                if !manifest::recognizes_tables(&reader, manifest::ACCOUNTS).map_err(sql_error)? {
-                    return Err(FAILED);
-                }
-                let mut names = BTreeMap::new();
-                for account in accounts.keys() {
-                    let mut rows = Vec::new();
-                    reader
-                        .query(manifest::ACCOUNT_BY_IDENTIFIER, [account], |row| {
-                            rows.push(manifest::AccountRow {
-                                description: bounded_text(row, 0, FREE_TEXT_BYTES)?.0,
-                                username: bounded_text(row, 1, ENTRY_BYTES)?.0,
-                                parent_description: bounded_text(row, 2, FREE_TEXT_BYTES)?.0,
-                            });
-                            Ok(())
-                        })
-                        .map_err(sql_error)?;
-                    // A repeated identifier is ambiguous: leave it unnamed.
-                    if let [row] = rows.as_slice() {
-                        names.insert(account.clone(), row.clone());
+    ) -> AccountNames {
+        let home = self.home.as_ref()?;
+        let root = home.open_directory(Path::new(ACCOUNTS_DIR)).ok()?;
+        let reader = SqlitePreflight::read(&root, Path::new(ACCOUNTS_DB))
+            .ok()?
+            .open_read_only(deadline)
+            .ok()?;
+        in_snapshot(&reader, || {
+            if !manifest::recognizes_tables(&reader, manifest::ACCOUNTS).map_err(sql_error)? {
+                return Err(FAILED);
+            }
+            let mut names = BTreeMap::new();
+            for account in accounts.keys() {
+                let mut rows = Vec::new();
+                reader
+                    .query(manifest::ACCOUNT_BY_IDENTIFIER, [account], |row| {
+                        rows.push(manifest::AccountRow {
+                            description: bounded_text(row, 0, FREE_TEXT_BYTES)?.0,
+                            username: bounded_text(row, 1, ENTRY_BYTES)?.0,
+                            parent_description: bounded_text(row, 2, FREE_TEXT_BYTES)?.0,
+                        });
+                        Ok(())
+                    })
+                    .map_err(sql_error)?;
+                match rows.as_slice() {
+                    [] => {}
+                    [row] => {
+                        names.insert(account.clone(), Some(row.clone()));
+                    }
+                    // A repeated identifier is ambiguous: present, unnamed.
+                    _ => {
+                        names.insert(account.clone(), None);
                     }
                 }
-                Ok(names)
-            })
-            .ok()
-        };
-        read().unwrap_or_default()
+            }
+            Ok(names)
+        })
+        .ok()
     }
 
     /// `mailboxes.list` for Mail: every readable mailbox of the bound
@@ -1643,9 +1700,10 @@ mod tests {
     const ON_MY_MAC: &str = "44444444-AAAA-4AAA-8AAA-444444444444";
     const ONLY_TRASH: &str = "55555555-AAAA-4AAA-8AAA-555555555555";
 
-    /// Mail's index with six kinds of account: one named in Accounts4, one
+    /// Mail's index with seven kinds of account: one named in Accounts4, one
     /// named only by its parent, one missing from Accounts4 (removed), On My
-    /// Mac, an old `user@host` URL, and one with only a Deleted Items folder.
+    /// Mac with and without an Accounts4 row, an old `user@host` URL (also
+    /// without a row), and one with only a Deleted Items folder.
     fn named_accounts_fixture(fx: &Fixture) {
         fx.database(MAIL_DB, Token::Mail)
             .execute_batch(&format!(
@@ -1656,10 +1714,11 @@ mod tests {
                     (7, 'imap://{GMAIL}/%5BGmail%5D/Trash'), (8, 'imap://{REMOVED}/INBOX'),
                     (9, 'local://{ON_MY_MAC}/Saved'), (10, 'local://{ON_MY_MAC}/Trash'),
                     (11, 'imap://user%40example.test;AUTH=*@imap.example.test/INBOX'),
-                    (12, 'ews://{ONLY_TRASH}/Deleted%20Items');
+                    (12, 'ews://{ONLY_TRASH}/Deleted%20Items'), (14, 'local:///Archive');
                  INSERT INTO messages VALUES (1, 1, 1000, NULL, NULL, 0, 0, 0),
                     (2, 2, 2000, NULL, NULL, 0, 0, 0), (3, 4, 3000, NULL, NULL, 0, 0, 0),
-                    (4, 6, 4000, NULL, NULL, 0, 0, 0), (5, 5, 5000, NULL, NULL, 0, 0, 0);"
+                    (4, 6, 4000, NULL, NULL, 0, 0, 0), (5, 5, 5000, NULL, NULL, 0, 0, 0),
+                    (7, 8, 7000, NULL, NULL, 0, 0, 0);"
             ))
             .unwrap();
         fx.accounts()
@@ -1674,25 +1733,82 @@ mod tests {
             .unwrap();
     }
 
+    fn mail_choices(helper: &mut Session) -> Value {
+        helper.request(json!({"method":"choices","token":Token::Mail,"key":"mailbox"}))
+    }
+
+    /// The desk-only report of which case decided the Mail choices; a plain
+    /// failure in builds without the desk probe.
+    fn desk_account_names(helper: &mut Session, expected: Value) {
+        let reply = helper.call(Token::Mail, "desk.account_names", json!({}), json!({}));
+        if cfg!(feature = "desk-probe") {
+            assert_eq!(reply, json!({"type":"result","value":expected}));
+        } else {
+            assert_eq!(reply, failure());
+        }
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "desk.account_names",
+                json!({"extra":1}),
+                json!({})
+            ),
+            failure()
+        );
+    }
+
     #[test]
-    fn mail_choices_are_accounts_named_from_accounts4_with_url_fallbacks() {
+    fn mail_choices_are_accounts_named_from_accounts4_hiding_removed_ones() {
         let fx = Fixture::new();
         named_accounts_fixture(&fx);
         let mut helper = fx.start();
         // Grouped by URL authority; Accounts4's description is the label and
         // its user name the detail. A nameless account takes its parent's
-        // name. Without a row the label comes from the URL, never the id. An
+        // name. An account with no Accounts4 row was removed from Mail and is
+        // hidden, except local mailboxes, which are always offered. An
         // account with only Junk, Spam or Trash is not offered.
         assert_eq!(
-            helper.request(json!({"method":"choices","token":Token::Mail,"key":"mailbox"})),
+            mail_choices(&mut helper),
             json!({"type":"result","value":{"choices":[
                 {"id":WORK,"label":"Work","detail":"work@example.test"},
                 {"id":GMAIL,"label":"Google","detail":"me@gmail.test"},
-                {"id":REMOVED,"label":"IMAP account"},
                 {"id":ON_MY_MAC,"label":"Sur mon Mac"},
+                {"id":"local://","label":"On My Mac"}
+            ]}})
+        );
+        desk_account_names(&mut helper, json!({"source":"accounts4","hidden":2}));
+        // Nothing reaches a hidden account's mail without a pick naming it.
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "messages.get",
+                json!({"id":"7"}),
+                json!({"mailbox":[WORK, GMAIL, ON_MY_MAC, "local://"]})
+            ),
+            json!({"type":"error","code":"ability_item_not_found"})
+        );
+        helper.close();
+    }
+
+    #[test]
+    fn without_accounts4_every_account_is_offered_under_a_url_label() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        fs::remove_file(fx.home.join(ACCOUNTS4)).unwrap();
+        let mut helper = fx.start();
+        // Labels come from the URL, never the account id.
+        assert_eq!(
+            mail_choices(&mut helper),
+            json!({"type":"result","value":{"choices":[
+                {"id":WORK,"label":"IMAP account"},
+                {"id":GMAIL,"label":"IMAP account"},
+                {"id":REMOVED,"label":"IMAP account"},
+                {"id":ON_MY_MAC,"label":"On My Mac"},
+                {"id":"local://","label":"On My Mac"},
                 {"id":"user%40example.test;AUTH=*@imap.example.test","label":"user@example.test"}
             ]}})
         );
+        desk_account_names(&mut helper, json!({"source":"unavailable","hidden":0}));
         helper.close();
     }
 
@@ -1820,9 +1936,11 @@ mod tests {
             "IMAP account",
             "IMAP account",
             "On My Mac",
+            "On My Mac",
             "user@example.test",
         ];
-        // A repeated identifier is ambiguous, so that account is unnamed.
+        // A repeated identifier is ambiguous: the account exists, so it is
+        // offered, but unnamed.
         let accounts = Connection::open(fx.home.join(ACCOUNTS4)).unwrap();
         accounts
             .execute_batch(&format!(
@@ -1831,20 +1949,18 @@ mod tests {
             .unwrap();
         assert_eq!(
             labels(&fx),
-            [
-                "IMAP account",
-                "Google",
-                "IMAP account",
-                "Sur mon Mac",
-                "user@example.test"
-            ]
+            ["IMAP account", "Google", "Sur mon Mac", "On My Mac"]
         );
-        // A schema without a declared column is not read at all.
+        // A schema without a declared column is not read at all, so nothing
+        // is hidden.
         accounts
             .execute_batch("ALTER TABLE ZACCOUNT DROP COLUMN ZPARENTACCOUNT")
             .unwrap();
         drop(accounts);
         assert_eq!(labels(&fx), unnamed);
+        let mut helper = fx.start();
+        desk_account_names(&mut helper, json!({"source":"unavailable","hidden":0}));
+        helper.close();
         // Nor is a missing store.
         fs::remove_file(fx.home.join(ACCOUNTS4)).unwrap();
         assert_eq!(labels(&fx), unnamed);
