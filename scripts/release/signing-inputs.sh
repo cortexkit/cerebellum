@@ -60,5 +60,6 @@ fi
 
 [ -z "$entitlements" ] || printf '%s\n' --entitlements "$entitlements"
 case "$binary" in
-  ck-cerebellum-pim | ck-cerebellum-fda) printf '%s\n' --allow-info-plist ;;
+  ck-cerebellum-pim) printf '%s\n' --allow-info-plist ;;
+  ck-cerebellum-fda) printf '%s\n' --allow-info-plist ;;
 esac
