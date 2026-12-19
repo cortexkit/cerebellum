@@ -21,7 +21,7 @@ Other modules it works with:
 - **Approvals** shows its approval cards, and you answer them there.
 - **The vault** receives the signed-in sessions it captures and supplies the saved logins it fills in.
 - **Chat Views** shows each browser and desktop action as a row in the conversation.
-- **Fonsos and Projects** supplies each Fonso's name and picture, which it shows on the Fonso's cursor.
+- **Agents and Projects** supplies each Fonso's name and picture, which it shows on the Fonso's cursor.
 - **Automations** can run browser and app actions in a flow, within approvals you have already given, since nobody is there to answer a card.
 - **Backup and Restore** includes journals and approvals, but excludes browser profiles because they hold signed-in sessions.
 
