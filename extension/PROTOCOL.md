@@ -130,11 +130,20 @@ The result tables below omit `extension_revision`.
 | `close` | none | `{connection_epoch}` |
 | `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean}` |
 
-`tab` is a short handle, never a Chrome tab id: `t-` and six lowercase base32
-characters (`a`-`z`, `2`-`7`), such as `t-k3f9q2`. Handles are not secrets,
-but they never name two tabs: the extension keeps every handle it minted since
-it was loaded in `storage.session` (which survives a worker restart) and draws
-again on a collision. Revision 34 and earlier minted UUIDs. Status lists only this route's
+`tab` is a short handle, never a Chrome tab id: `t-`, two characters naming the
+extension load and six random characters, all lowercase base32 (`a`-`z`,
+`2`-`7`), such as `t-bak3f9q2`. Handles are not secrets, but they never name
+two tabs. The extension counts its loads in `storage.local`: a reload, update,
+re-enable or browser start begins a new load, a service-worker restart does
+not. Handles from different loads therefore differ until the count wraps after
+1,024 loads. Within a load, the extension keeps every handle it minted, current
+or retired, and each tab's current handle in `storage.session`, so a restarted
+worker keeps every tab's handle and never mints a retired one; a draw that
+repeats one is drawn again. A handle is handed out only after it is stored. If
+the extension cannot store its load count or a new handle, it mints none and
+refuses with `extension_error`; an agent-opened tab whose handle cannot be
+rotated on close leaves custody instead. Lookup is by exact match only.
+Revision 34 and earlier minted UUIDs. Status lists only this route's
 claims and unclaimed handed tabs, not another route's claims or unclaimed
 agent-opened tabs. Closing drops/rotates old handles. Agent-opened tabs remain in
 the group; handed tabs are ungrouped. No close path closes Chrome or a tab.

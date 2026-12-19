@@ -7,11 +7,28 @@ const STORAGE_KEY = "agentGroup";
 const LOCAL_KEY = "agentGroupRecord";
 const GROUP_TITLE = "Agent";
 const GROUP_COLOR = "blue";
-// Every tab handle minted since the extension was loaded. storage.session
-// outlives a worker restart, so a restarted worker never mints a handle an
-// agent may still hold for a different tab.
+// Every tab handle minted during the current extension load, current or
+// retired. storage.session outlives a worker restart, so a restarted worker
+// never mints a handle an agent may still hold for a different tab.
 const HANDLES_KEY = "agentHandles";
+// The number of the current extension load, kept in storage.session. Chrome
+// clears storage.session when the extension is reloaded, updated or disabled
+// and when the browser restarts, so a worker that finds no number here is the
+// first of a new load; a worker restart within a load finds it and reuses it.
+const LOAD_KEY = "agentHandleLoad";
+// The number the last load took, kept in storage.local, which outlives
+// reloads. Each new load takes the next number.
+const LOAD_COUNTER_KEY = "agentHandleLoads";
 const HANDLE_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+// Two base32 characters name the load, so the count wraps after 1024 loads.
+const LOADS = 1024;
+const HANDLE_SHAPE = /^t-[a-z2-7]{8}$/;
+
+const validLoad = load => Number.isInteger(load) && load >= 0 && load < LOADS;
+const loadPrefix = load => `t-${HANDLE_ALPHABET[load >> 5]}${HANDLE_ALPHABET[load & 31]}`;
+// A handle whose load number or record cannot be stored is never minted: a
+// handle without a durable record could later be minted again for another tab.
+const handleStorageFailed = () => new Refusal("extension_error", "the extension could not record tab handles in Chrome storage; reload it in chrome://extensions");
 
 export class AgentTabs {
   #group = null;
@@ -30,6 +47,8 @@ export class AgentTabs {
     this.browserStarted = false;
     this.readopted = false;
     this.issuedHandles = new Set();
+    this.loading = null;
+    this.issuedWrite = Promise.resolve();
     this.randomBytes = bytes => crypto.getRandomValues(bytes);
     this.ready = this.restore();
   }
@@ -49,32 +68,82 @@ export class AgentTabs {
     this.custodyChanged();
   }
 
-  // A short tab handle, `t-` and six base32 characters. Handles are not
-  // secrets (status lists them); they only must never name two tabs. A draw
-  // that equals any handle minted since the extension was loaded, current or
-  // retired, is drawn again.
-  mintHandle() {
+  // The handle prefix of the current extension load: `t-` and the load's
+  // number as two base32 characters. The first call in a new load takes the
+  // next number. A failed attempt is forgotten, so the next mint tries again.
+  loadPrefix() {
+    this.loading ??= this.establishLoad().catch(error => {
+      this.loading = null;
+      throw error;
+    });
+    return this.loading;
+  }
+
+  async establishLoad() {
+    try {
+      const current = (await this.chrome.storage.session.get(LOAD_KEY))[LOAD_KEY];
+      if (validLoad(current)) return loadPrefix(current);
+      const last = (await this.chrome.storage.local.get(LOAD_COUNTER_KEY))[LOAD_COUNTER_KEY];
+      if (last !== undefined && !validLoad(last)) throw new Error("unreadable load counter");
+      const load = last === undefined ? 0 : (last + 1) % LOADS;
+      // storage.local is written first. If the worker stops between the two
+      // writes, the next worker counts one load further; it can skip a
+      // number but never use one twice.
+      await this.chrome.storage.local.set({ [LOAD_COUNTER_KEY]: load });
+      await this.chrome.storage.session.set({ [LOAD_KEY]: load });
+      return loadPrefix(load);
+    } catch {
+      throw handleStorageFailed();
+    }
+  }
+
+  // A short tab handle: the load prefix and six random base32 characters,
+  // such as `t-bak3f9q2`. Handles are not secrets (status lists them); they
+  // only must never name two tabs. Handles from different loads differ in
+  // their prefix. Within a load, a draw that equals any handle minted in it,
+  // current or retired, is drawn again. The handle is returned only after
+  // storage.session records it, so a restarted worker can never mint it again.
+  async mintHandle() {
+    const prefix = await this.loadPrefix();
+    // Handles of other loads cannot collide with this load's, so they are not
+    // kept; the redraw set holds only this load's handles.
+    for (const issued of this.issuedHandles) if (!issued.startsWith(prefix)) this.issuedHandles.delete(issued);
     let handle;
     do {
       // 256 is a multiple of 32, so each character is uniform.
       const bytes = this.randomBytes(new Uint8Array(6));
-      handle = `t-${Array.from(bytes, byte => HANDLE_ALPHABET[byte & 31]).join("")}`;
+      handle = `${prefix}${Array.from(bytes, byte => HANDLE_ALPHABET[byte & 31]).join("")}`;
     } while (this.issuedHandles.has(handle));
     this.issuedHandles.add(handle);
-    void this.chrome.storage.session.set({ [HANDLES_KEY]: [...this.issuedHandles] });
+    await this.recordIssued();
     return handle;
   }
 
-  remember(tabId, kind) {
-    const record = { handle: this.mintHandle(), kind };
+  // Writes run one after another, and each writes the whole set as it is when
+  // it runs, so a later write never drops a handle an earlier one recorded.
+  async recordIssued() {
+    const write = this.issuedWrite.catch(() => {}).then(() =>
+      this.chrome.storage.session.set({ [HANDLES_KEY]: [...this.issuedHandles] }));
+    this.issuedWrite = write;
+    try { await write; } catch { throw handleStorageFailed(); }
+  }
+
+  remember(tabId, kind, handle) {
+    const record = { handle, kind };
     this.tabs.set(tabId, record);
     this.custodyChanged();
     return record;
   }
 
   async restore() {
+    // Taken here, on a worker's first start, so a new load counts itself even
+    // before it mints. A failure is retried by the first mint, which refuses
+    // if it fails again.
+    const prefix = await this.loadPrefix().catch(() => null);
     const issued = (await this.chrome.storage.session.get(HANDLES_KEY))[HANDLES_KEY];
-    for (const handle of Array.isArray(issued) ? issued : []) this.issuedHandles.add(handle);
+    for (const handle of Array.isArray(issued) ? issued : []) {
+      if (typeof handle === "string") this.issuedHandles.add(handle);
+    }
     const saved = (await this.chrome.storage.session.get(STORAGE_KEY))[STORAGE_KEY];
     // Only a session store that was never written means a fresh extension
     // load; an explicit null means this load already has no group.
@@ -84,13 +153,37 @@ export class AgentTabs {
       const group = await this.chrome.tabGroups.get(saved.id);
       if (group.windowId !== saved.windowId) return;
       this.group = { id: group.id, windowId: group.windowId };
+      let minted = false;
       // Query by the recorded group id, never enumerate the person's other tabs.
       for (const tab of await this.chrome.tabs.query({ groupId: group.id })) {
-        this.remember(tab.id, saved.kinds?.[tab.id] ?? "handed");
+        // A worker restart keeps each recorded tab's handle, since an agent
+        // may hold it. Only a tab without one, such as a tab dragged in while
+        // no worker ran, gets a new handle.
+        let handle = saved.handles?.[tab.id];
+        if (!this.reusable(handle, prefix)) {
+          try { handle = await this.mintHandle(); minted = true; }
+          catch {
+            // Left out of custody; the next status tries to adopt it again
+            // and reports the refusal.
+            this.adoptionDecision(tab.id, "restore", "handle_unavailable");
+            continue;
+          }
+        }
+        this.issuedHandles.add(handle);
+        this.remember(tab.id, saved.kinds?.[tab.id] ?? "handed", handle);
       }
+      // Records the new handles, so the next restart keeps them too.
+      if (minted) await this.save().catch(() => {});
     } catch {
       this.group = null;
     }
+  }
+
+  // Whether a stored handle may name a restored tab again: it has the current
+  // shape, belongs to this load and names no other restored tab.
+  reusable(handle, prefix) {
+    return typeof handle === "string" && !!prefix && handle.startsWith(prefix) && HANDLE_SHAPE.test(handle)
+      && ![...this.tabs.values()].some(record => record.handle === handle);
   }
 
   // Re-adopt, after an extension reload, the Agent group this extension made
@@ -121,7 +214,16 @@ export class AgentTabs {
     }
     this.group = { id: record.id, windowId: record.windowId };
     this.readopted = true;
-    for (const tab of members) this.remember(tab.id, "handed");
+    for (const tab of members) {
+      // Minted under the new load's prefix, so no handle an agent held before
+      // the reload names a tab again.
+      try { this.remember(tab.id, "handed", await this.mintHandle()); }
+      catch {
+        // Left out of custody; the next status tries to adopt it again and
+        // reports the refusal.
+        this.adoptionDecision(tab.id, "reload", "handle_unavailable");
+      }
+    }
     this.adoptionDecision("none", "reload", "readopted_group");
     await this.save();
   }
@@ -150,6 +252,8 @@ export class AgentTabs {
       this.chrome.storage.session.set({ [STORAGE_KEY]: this.group && {
         ...this.group,
         kinds: Object.fromEntries([...this.tabs].map(([id, tab]) => [id, tab.kind])),
+        // Lets a restarted worker keep each tab's handle (see restore).
+        handles: Object.fromEntries([...this.tabs].map(([id, tab]) => [id, tab.handle])),
       } }),
       this.group
         ? this.chrome.storage.local.set({ [LOCAL_KEY]: { ...this.group, members } })
@@ -186,6 +290,8 @@ export class AgentTabs {
   }
 
   async joinTab(tabId, kind) {
+    // Minted first, so a tab whose handle cannot be recorded is never grouped.
+    const handle = await this.mintHandle();
     if (this.group) {
       try { await this.chrome.tabGroups.get(this.group.id); } catch { this.group = null; }
     }
@@ -198,7 +304,7 @@ export class AgentTabs {
     } else {
       await this.chrome.tabs.group({ groupId: this.group.id, tabIds: [tabId] });
     }
-    const record = this.remember(tabId, kind);
+    const record = this.remember(tabId, kind, handle);
     await this.save();
     await this.eligible(tabId);
     return record;
@@ -228,12 +334,24 @@ export class AgentTabs {
     catch { this.adoptionDecision(tabId, source, "tab_unavailable"); return false; }
     // Only the recorded group's identity conveys handover, never its title.
     // A delayed group event must not re-adopt a tab the person already removed.
-    if (!this.group || this.tabs.has(tabId) || this.joining.has(tabId)
-      || tab.groupId !== this.group.id || tab.windowId !== this.group.windowId) {
+    const member = () => this.group && !this.tabs.has(tabId) && !this.joining.has(tabId)
+      && tab.groupId === this.group.id && tab.windowId === this.group.windowId;
+    if (!member()) {
       this.adoptionDecision(tabId, source, "membership_changed_or_recorded");
       return false;
     }
-    this.remember(tabId, "handed");
+    let handle;
+    try { handle = await this.mintHandle(); }
+    catch (error) {
+      this.adoptionDecision(tabId, source, error.reason);
+      throw error;
+    }
+    // Checked again: custody may have changed while the handle was stored.
+    if (!member()) {
+      this.adoptionDecision(tabId, source, "membership_changed_or_recorded");
+      return false;
+    }
+    this.remember(tabId, "handed", handle);
     try {
       await this.save();
       await this.eligible(tabId);
@@ -312,8 +430,11 @@ export class AgentTabs {
     // recorded group is the narrowly scoped popup-disposition exception.
     this.joining.add(tabId);
     try {
+      // Minted first, so a pop-up whose handle cannot be recorded is never grouped.
+      const handle = await this.mintHandle();
+      if (!this.group) throw new Refusal("tab_not_in_agent_group");
       await this.chrome.tabs.group({ groupId: this.group.id, tabIds: [tabId] });
-      const record = this.remember(tabId, "opened");
+      const record = this.remember(tabId, "opened", handle);
       await this.save();
       await this.eligible(tabId);
       return record;
