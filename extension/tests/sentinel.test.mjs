@@ -19,10 +19,11 @@ test("sentinel timestamps every trusted click without a post-action grace period
   s.event({ type: "click", isTrusted: true });
   s.advance(1);
   s.event({ type: "click", isTrusted: true });
-  // Observation time is the fixed time origin plus the monotonic age.
+  // Observation time is the fixed time origin plus the monotonic age. Outside
+  // the probe, history carries no miss code for events without a mark.
   assert.deepEqual(s.send("sample").interactions, [
-    { sequence: 1, at: wall + 10, kind: "click", miss: "no_mark" },
-    { sequence: 2, at: wall + 11, kind: "click", miss: "no_mark" },
+    { sequence: 1, at: wall + 10, kind: "click" },
+    { sequence: 2, at: wall + 11, kind: "click" },
   ]);
 });
 

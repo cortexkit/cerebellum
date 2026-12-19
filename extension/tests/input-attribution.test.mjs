@@ -595,7 +595,28 @@ test("a key-up 3 ms off its stamp or at the current time still stops the plan, a
     else assert.ok(offsetTenthsMs > 10_000, label);
     const rows = lines.filter(line => line.includes("input_unattributed")).map(line => JSON.parse(line.slice(line.indexOf("{"))));
     assert.deepEqual(rows.map(row => [row.kind, row.miss, row.offsetTenthsMs, row.agentTagged]), [["keyup", "stamp", offsetTenthsMs, false]], label);
+    const marks = f.chrome.calls.filter(call => call[0] === "sentinel" && call[2].operation === "mark");
+    assert.ok(marks.length && marks.every(call => call[2].diagnostics === true), label);
   }
+});
+
+test("outside the probe, a key-up that misses its stamp still stops the plan but history keeps no miss code or offset", async t => {
+  // A release worker never sets the probe's opt-in, so neither its marks nor
+  // the sentinel's history can time the person's keys against the agent's.
+  const previous = globalThis.__ckProbeReadDiagnostics;
+  delete globalThis.__ckProbeReadDiagnostics;
+  t.after(() => { if (previous !== undefined) globalThis.__ckProbeReadDiagnostics = previous; });
+  const lines = [];
+  t.mock.method(console, "info", line => lines.push(line));
+  const { f, epoch, run } = await implicitEnter({ keyupTimeStamp: stamped => stamped + 3 });
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.equal(await f.epochs.sample(2), epoch + 1);
+  assert.deepEqual(lastFive(f), [...attributed(["keydown", "keypress", "beforeinput", "click"]), ["keyup", false, undefined, undefined]]);
+  const history = f.chrome.sentinels.get("2:0").send("sample").interactions;
+  assert.ok(history.length && history.every(event => !("miss" in event) && !("offsetTenthsMs" in event)));
+  const marks = f.chrome.calls.filter(call => call[0] === "sentinel" && call[2].operation === "mark");
+  assert.ok(marks.length && marks.every(call => !("diagnostics" in call[2])));
+  assert.deepEqual(lines.filter(line => line.includes("input_unattributed")), []);
 });
 
 test("the person's Tab between Space keydown and keyup changes the epoch", async () => {
@@ -642,13 +663,16 @@ test("the matching close drops every unconsumed expectation", () => {
 });
 
 test("history and notifications contain no expected code, point, button, or element reference", () => {
-  // An unattributed event carries only a closed miss code and, when the mark
-  // has a stamp, its offset from that stamp in tenths of a millisecond.
+  // Outside the probe, an unattributed event carries only its sequence,
+  // observation time and kind. A mark sent with the probe's diagnostics
+  // opt-in adds a closed miss code and, when the mark has a stamp, the
+  // event's offset from that stamp in tenths of a millisecond.
   const misses = ["no_mark", "undeclared", "fields", "stamp", "derived", "no_anchor"];
-  const scan = observations => {
+  const scan = (observations, diagnostics) => {
     for (const { interactions } of observations) for (const event of interactions) {
       const keys = Object.keys(event).sort();
       if (event.agent) assert.deepEqual(keys, ["agent", "at", "kind", "sequence"]);
+      else if (!diagnostics) assert.deepEqual(keys, ["at", "kind", "sequence"]);
       else {
         assert.deepEqual(keys.filter(key => key !== "offsetTenthsMs"), ["at", "kind", "miss", "sequence"]);
         assert.ok(misses.includes(event.miss));
@@ -656,17 +680,26 @@ test("history and notifications contain no expected code, point, button, or elem
       }
     }
   };
-  assert.throws(() => scan([{ interactions: [{ sequence: 1, at: 0, kind: "keydown", agent: "one", code: "KeyA" }] }]), assert.AssertionError);
-  assert.throws(() => scan([{ interactions: [{ sequence: 1, at: 0, kind: "keydown", miss: "KeyA" }] }]), assert.AssertionError);
-  const s = sentinel();
-  const timestamp = earlier();
-  const timeStamp = s.eventTimestamp(timestamp);
-  mark(s, "one", [{ kind: "keydown", code: "KeyA" }, { kind: "pointerdown", x: 10, y: 20, button: 0 }], timestamp);
-  s.event({ type: "keydown", isTrusted: true, code: "KeyA", target: { value: "private" }, timeStamp });
-  s.event({ type: "pointerdown", isTrusted: true, ...point, timeStamp });
-  s.event({ type: "pointerdown", isTrusted: true, ...point, timeStamp });
-  const sampled = s.send("sample");
-  scan([...s.messages, sampled]);
-  assert.deepEqual(sampled.interactions.map(event => [event.agent, event.miss, event.offsetTenthsMs]),
-    [["one", undefined, undefined], ["one", undefined, undefined], [undefined, "undeclared", 0]]);
+  assert.throws(() => scan([{ interactions: [{ sequence: 1, at: 0, kind: "keydown", agent: "one", code: "KeyA" }] }], true), assert.AssertionError);
+  assert.throws(() => scan([{ interactions: [{ sequence: 1, at: 0, kind: "keydown", miss: "KeyA" }] }], true), assert.AssertionError);
+  assert.throws(() => scan([{ interactions: [{ sequence: 1, at: 0, kind: "keydown", miss: "stamp" }] }], false), assert.AssertionError);
+  for (const diagnostics of [false, true]) {
+    const s = sentinel();
+    const timestamp = earlier();
+    const timeStamp = s.eventTimestamp(timestamp);
+    s.send("mark", { mark: "one", documentId: "document-one", timestamp, ...(diagnostics && { diagnostics }),
+      expectations: [{ kind: "keydown", code: "KeyA" }, { kind: "pointerdown", x: 10, y: 20, button: 0 }] });
+    s.event({ type: "keydown", isTrusted: true, code: "KeyA", target: { value: "private" }, timeStamp });
+    s.event({ type: "pointerdown", isTrusted: true, ...point, timeStamp });
+    s.event({ type: "pointerdown", isTrusted: true, ...point, timeStamp });
+    s.send("close", { mark: "one", documentId: "document-one" });
+    s.event({ type: "keyup", isTrusted: true, code: "KeyA", timeStamp });
+    const sampled = s.send("sample");
+    scan([...s.messages, sampled], diagnostics);
+    assert.deepEqual(sampled.interactions.map(event => [event.agent, event.miss, event.offsetTenthsMs]), [
+      ["one", undefined, undefined], ["one", undefined, undefined],
+      diagnostics ? [undefined, "undeclared", 0] : [undefined, undefined, undefined],
+      diagnostics ? [undefined, "no_mark", undefined] : [undefined, undefined, undefined],
+    ], `diagnostics: ${diagnostics}`);
+  }
 });

@@ -17,6 +17,11 @@
   let enabled = true;
   let activeMark;
   let lastStamp;
+  // Only a worker with the probe's diagnostics opt-in asks, in its marks, for
+  // the miss code and stamp offset of unattributed events. Without it, history
+  // carries no per-event timing of the person's input relative to the agent's
+  // marks. The latest mark decides, so the opt-in also covers events after it.
+  let diagnostics = false;
   const taskEnd = new MessageChannel();
   let nextAnchor = 0;
   taskEnd.port1.onmessage = ({ data }) => {
@@ -103,9 +108,9 @@
     && (expected.button === undefined || expected.button === event.button)
     && (expected.x === undefined || Math.abs(expected.x - Math.round(event.clientX)) <= 1 && Math.abs(expected.y - Math.round(event.clientY)) <= 1);
   const stampMatch = (mark, event) => mark.stamp !== undefined && event.timeStamp > 0 && Math.abs(event.timeStamp - mark.stamp) <= 2;
-  // Probe diagnostics only: name the first rule an unattributed event failed,
-  // and how far its timeStamp was from the mark's stamp, in tenths of a
-  // millisecond. Neither carries page content.
+  // Probe diagnostics only (see `diagnostics`): name the first rule an
+  // unattributed event failed, and how far its timeStamp was from the mark's
+  // stamp, in tenths of a millisecond. Neither carries page content.
   const missed = (mark, event) => {
     const offset = mark.stamp !== undefined && event.timeStamp > 0
       ? { offsetTenthsMs: Math.max(-600000, Math.min(600000, Math.round((event.timeStamp - mark.stamp) * 10))) } : {};
@@ -125,13 +130,13 @@
   const match = event => {
     if (activeMark && performance.now() >= activeMark.expires) dropMark();
     const mark = activeMark;
-    if (!mark) return { miss: "no_mark" };
+    if (!mark) return diagnostics ? { miss: "no_mark" } : {};
     const target = event.composedPath?.()[0] ?? event.target;
     const index = mark.expectations.findIndex(expected => expected.kind === event.type && fieldsMatch(expected, event)
       && (expected.target === undefined || target && mark.anchor?.elements.get(expected) === target)
       && (expected.anchor ? derivedMatch(mark.anchor, expected, event) : stampMatch(mark, event)));
     if (index < 0) {
-      const miss = missed(mark, event);
+      const miss = diagnostics ? missed(mark, event) : {};
       delete mark.anchor;
       return miss;
     }
@@ -159,8 +164,8 @@
     sequence += 1;
     const outcome = match(event);
     // Matching fields and element references die with the mark. History keeps
-    // only the fact that a declared event was consumed, or the closed code and
-    // stamp offset of the rule it missed, never the event's data.
+    // only the fact that a declared event was consumed or, for the probe, the
+    // closed code and stamp offset of the rule it missed, never the event's data.
     interactions.push({ sequence, at: observationTime(), kind: event.type, ...outcome });
     if (interactions.length > 256) interactions.shift();
     notify();
@@ -179,6 +184,7 @@
       }
       if (!Array.isArray(message.expectations)) return;
       dropMark();
+      diagnostics = message.diagnostics === true;
       const age = performance.now();
       const wallStamp = Math.round(message.timestamp * 1000);
       const wall = Date.now();

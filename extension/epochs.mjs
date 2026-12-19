@@ -1,5 +1,5 @@
 import { bounded, Refusal } from "./errors.mjs";
-import { diagnosticErrorMessage, diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
+import { diagnosticErrorMessage, diagnosticReason, probeDiagnosticsEnabled, probeReadDiagnostic } from "./read-diagnostics.mjs";
 
 const observerProblems = new Map(Object.entries({
   baseline_changed: "The observer no longer matches the saved read.",
@@ -162,7 +162,10 @@ export class InteractionEpochs {
         problem = "sample_timeout";
         throw unavailable(problem);
       }
-      const reply = await bounded(send("mark", { ...declaration, ...(sample && { timestamp }) }), "dispatch", limit);
+      // Only the probe asks the sentinel to keep why each unattributed event
+      // missed; otherwise history holds no per-event timing of the person's input.
+      const reply = await bounded(send("mark", { ...declaration, ...(sample && { timestamp }),
+        ...(probeDiagnosticsEnabled() && { diagnostics: true }) }), "dispatch", limit);
       elapsed = performance.now() - start;
       if (elapsed > limit) {
         problem = "sample_timeout";

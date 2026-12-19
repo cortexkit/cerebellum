@@ -38,8 +38,13 @@ export function diagnosticReason(error) {
   return "other_error";
 }
 
+// True only in a worker where the probe set its opt-in flag.
+export function probeDiagnosticsEnabled() {
+  return globalThis.__ckProbeReadDiagnostics === true;
+}
+
 export function probeReadDiagnostic(event, fields = {}) {
-  if (globalThis.__ckProbeReadDiagnostics !== true || !events.has(event)) return;
+  if (!probeDiagnosticsEnabled() || !events.has(event)) return;
   const row = { event, at: Date.now() };
   for (const [key, value] of Object.entries(fields)) {
     if (values[key] instanceof Set && values[key].has(value) || numbers.has(key) && Number.isSafeInteger(value) || booleans.has(key) && typeof value === "boolean" || key === "errorMessage" && event === "observer_install_failed" && typeof value === "string" && diagnosticErrorMessage({ message: value }) === value) row[key] = value;
