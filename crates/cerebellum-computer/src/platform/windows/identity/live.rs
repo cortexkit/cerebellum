@@ -695,6 +695,7 @@ impl FrameProof {
     pub(crate) fn for_test(hwnd: u32, pid: u32, generation: u64) -> Self {
         Self {
             root: (hwnd, pid, 1),
+            frame: None,
             process_generation: generation,
         }
     }
