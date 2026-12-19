@@ -18,11 +18,13 @@ EOF
 cat > scripts/release-build.sh <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ ${1:-} == --readers-bound ]]; then echo no; exit; fi
+source scripts/release/clean-env.sh
+if [[ ${1:-} == --readers-bound ]]; then echo no; printf '%s\n' "$RELEASE_SUCCESS_MARKER"; exit; fi
 if [[ $# == 3 && $1 == --check-format-floor ]]; then
   [[ -z ${FORMAT_VERSIONS_BIN+x} && $3 == /*/data ]]
   printf '{"supported":{"fixture":1},"floor_paths":{"fixture":"%s/format-floor.json"}}\n' "$3" |
     bash scripts/lib/format-floor-gate.sh "$2"
+  printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit
 fi
 if [[ $# == 0 ]]; then exit; fi
@@ -31,6 +33,7 @@ for binary in ck-cerebellum ck-cerebellum-native-host; do
   printf '#!/bin/sh\n# fresh release output for %s\n' "$binary" > "$2/$binary"
   chmod +x "$2/$binary"
 done
+printf '%s\n' "$RELEASE_SUCCESS_MARKER"
 EOF
 # Stop at the first verification after the copy, before reaching signing.
 printf '#!/bin/sh\nexit 42\n' > "$scratch/bin/nm"
