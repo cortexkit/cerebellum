@@ -57,16 +57,6 @@ impl ComputerGrants {
         self.authorizing_row(caller, need)
     }
 
-    pub(crate) fn note_durable_store_health(store: &crate::agent_grants::AgentGrants) {
-        super::DURABLE_STORE_STATE.store(
-            if store.store_error().is_none() {
-                super::STORE_STATE_LOADED
-            } else {
-                super::STORE_STATE_UNREADABLE
-            },
-            std::sync::atomic::Ordering::Release,
-        );
-    }
     pub(super) fn write_agent_answer(
         &self,
         open: &AnsweredQuestion,
@@ -137,7 +127,8 @@ impl ComputerGrants {
         let rows = match store.live_rows(None, store.now_ms()) {
             Ok(rows) => rows,
             Err(error) => {
-                return serde_json::json!({"grants":[],"other_machine_grants":[],"unbound_grants":[],"store":{"state":"unreadable","reason":"grant_store_unreadable","detail":error.to_string()}})
+                let detail = store.store_error_detail(&error);
+                return serde_json::json!({"grants":[],"other_machine_grants":[],"unbound_grants":[],"store":{"state":"unreadable","reason":"grant_store_unreadable","detail":detail}});
             }
         };
         let mut bound = Vec::new();
@@ -182,7 +173,10 @@ impl ComputerGrants {
         let rows = match store.live_rows(None, now) {
             Ok(rows) => rows,
             Err(_) => {
-                return serde_json::json!({"outcome":"store_unavailable","reason":"grant_store_unreadable","remedy":"repair or remove the grant store file, then restart the module"})
+                let remedy = store
+                    .pending_recovery_remedy()
+                    .unwrap_or("repair or remove the grant store file, then restart the module");
+                return serde_json::json!({"outcome":"store_unavailable","reason":"grant_store_unreadable","remedy":remedy});
             }
         };
         let count = rows.iter().filter(|row| matches(row)).count();
@@ -195,7 +189,10 @@ impl ComputerGrants {
         match store.revoke_matching(now, matches) {
             Ok(ids) => serde_json::json!({"outcome":"revoked","records":ids.len()}),
             Err(_) => {
-                serde_json::json!({"outcome":"revoke_failed","reason":"grant_store_write_failed","remedy":"the grant is still in force; check the data directory is writable and retry"})
+                let remedy = store.pending_recovery_remedy().unwrap_or(
+                    "the grant is still in force; check the data directory is writable and retry",
+                );
+                serde_json::json!({"outcome":"revoke_failed","reason":"grant_store_write_failed","remedy":remedy})
             }
         }
     }

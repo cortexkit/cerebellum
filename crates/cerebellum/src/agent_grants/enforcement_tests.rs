@@ -181,7 +181,13 @@ fn most_specific_row_and_browser_target_are_selected_independent_of_store_order(
 #[tokio::test]
 async fn browser_commit_rechecks_revocation_expiry_tier_and_hazards_of_the_same_id() {
     for change in ["revoke", "expire", "tier", "hazard"] {
-        let (store, clock) = store();
+        let clock = Arc::new(ManualWallClock::at(100));
+        let uptime = crate::agent_grants::TestWebsiteClock::new();
+        let store = Arc::new(
+            AgentGrants::in_memory(Some("machine".into()))
+                .with_clock(clock.clone())
+                .with_lease_clock(uptime.clone()),
+        );
         let mut initial = row(
             head(),
             GrantSubject::Origin("https://example.com".into()),
@@ -212,7 +218,13 @@ async fn browser_commit_rechecks_revocation_expiry_tier_and_hazards_of_the_same_
             "revoke" => {
                 store.revoke(&id, 100).unwrap();
             }
-            "expire" => clock.advance_ms(1_800_000),
+            "expire" => {
+                // Wall time passing the row's label ends nothing; the elapsed
+                // lease reaching its end does.
+                clock.advance_ms(1_800_000);
+                assert!(grants.commit(&decision).is_ok());
+                uptime.advance_ms(1_800_000);
+            }
             "tier" => {
                 initial.max_level = 2;
                 assert_eq!(store.upsert(initial, 100).unwrap(), id);

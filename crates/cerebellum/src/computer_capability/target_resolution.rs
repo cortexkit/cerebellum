@@ -444,9 +444,18 @@ mod name_match_tests {
     }
 
     #[test]
-    fn an_accessibility_regrant_remedy_names_macos() {
+    fn an_accessibility_regrant_remedy_names_only_the_host_platform() {
         let reply = unreadable_application_reply(AppStateReadError::AccessibilityNotPermitted);
-        assert_eq!(reply["remedy"], "On macOS, this module may not read other applications' accessibility trees; the Accessibility permission must be granted to it again");
+        let remedy = reply["remedy"].as_str().unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(remedy.starts_with("On macOS, "), "{remedy}");
+        #[cfg(target_os = "windows")]
+        assert!(remedy.starts_with("On Windows, "), "{remedy}");
+        #[cfg(target_os = "linux")]
+        assert!(
+            !remedy.contains("macOS") && !remedy.contains("Windows"),
+            "{remedy}"
+        );
     }
 
     #[test]

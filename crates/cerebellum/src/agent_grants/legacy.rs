@@ -18,7 +18,7 @@ use super::{
 };
 
 /// Used only when the agent store is absent. Implementations must not save any
-/// legacy file: the projection and the first mutation share one durable write.
+/// legacy file: migration writes only the agent grant store.
 pub trait LegacyGrantSource: Send + Sync {
     fn load(&self) -> Result<AgentGrantStoreState, AgentGrantStoreError>;
 }

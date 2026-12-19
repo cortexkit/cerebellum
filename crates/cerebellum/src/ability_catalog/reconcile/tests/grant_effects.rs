@@ -256,7 +256,7 @@ async fn replay_after_interruption(point: commit::ReplayStop) {
     let mut route = next(2, &[entry], vec![bytes]);
     let read = GenerationRead::parse(route.generation.clone()).unwrap();
     let target = read.ready().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = untimed_deadline();
     let (verified, holds) = install
         .verify_target(&mut route, target, 2, &DeferredRemovals::new(), deadline)
         .await

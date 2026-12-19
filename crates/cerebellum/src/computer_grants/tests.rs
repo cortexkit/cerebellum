@@ -132,7 +132,13 @@ impl CardService {
         }
         match outcome {
             ScriptedAnswer::Answered(body) => {
-                state.records.insert(id.into(), json!({"elicitation_id":id,"state":"answered","answered_choice_id":body["decision"]}));
+                let mut record = json!({"elicitation_id":id,"state":"answered","answered_choice_id":body["decision"]});
+                // A test that answers a timed website card names the elapsed
+                // reading at which this computer accepted the answer.
+                if let Some(accepted) = body.get("answered_uptime_ms") {
+                    record["answered_uptime_ms"] = accepted.clone();
+                }
+                state.records.insert(id.into(), record);
             }
             ScriptedAnswer::NoAnswer => {
                 state
@@ -207,6 +213,7 @@ impl CingulateRoute for ServiceRoute {
             secret_use_approval: false,
             card_picks: lock(&self.0.state).card_picks,
             card_presence: false,
+            answer_uptime: true,
         })
     }
     fn call<'a>(
@@ -846,15 +853,22 @@ impl TestCarrier {
     }
 
     pub(crate) fn with_scope(service: &Arc<CardService>, scope: ScopeStamp) -> Arc<Self> {
-        let clock = cerebellum_core::clock::FakeClock::new();
-        let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
-        Arc::new(Self {
-            desk: Arc::new(ConsentDesk::with_store(
+        Self::with_desk(
+            ConsentDesk::with_store(
                 Arc::new(service.clone()),
                 Arc::new(crate::cingulate_client::desk::FileRegistryStore::new(
                     service.root.join("direct.json"),
                 )),
-            )),
+            ),
+            scope,
+        )
+    }
+
+    fn with_desk(desk: ConsentDesk, scope: ScopeStamp) -> Arc<Self> {
+        let clock = cerebellum_core::clock::FakeClock::new();
+        let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
+        Arc::new(Self {
+            desk: Arc::new(desk),
             guard: Arc::new(timing.enter(&clock)),
             scope,
         })
@@ -1500,15 +1514,17 @@ async fn a_raising_card_is_not_swept_before_its_memory_record_is_registered() {
     lock(&grants.state).creating.insert(key.clone());
     let live = carrier.live().unwrap();
     let mut session = carrier.desk.session(&live).await.unwrap();
-    let card = consent_request(
-        CardKind::Takeover,
-        &question_body(&need, &[ALLOW_30M, DENY], false, None),
+    let card = GrantCardRequest::takeover(
+        &question_body(&need, &[ALLOW_ONCE, DENY], false, None),
         TAKEOVER_QUESTION_DEADLINE,
         None,
         None,
     )
     .unwrap();
-    let id = session.raise(card, &key).await.unwrap();
+    let id = session
+        .raise_grant(card, &key, grants.agent_grants(), false)
+        .await
+        .unwrap();
     // The service and registry know the card, but the raising caller has not
     // yet installed its completion watch in the memory-only pending map.
     assert!(!grants.question_open(&id));
@@ -1553,16 +1569,16 @@ async fn retained_accounting_guard_cannot_authorize_a_card_after_terminal_finali
                 "an accounting guard is not post-reply consent authority"
             );
             assert!(matches!(desk.session(&live).await, Err(CallError::NotLive)));
-            let card = consent_request(
-                CardKind::Takeover,
-                &question_body(&GrantNeed::Takeover, &[ALLOW_30M, DENY], false, None),
+            let card = GrantCardRequest::takeover(
+                &question_body(&GrantNeed::Takeover, &[ALLOW_ONCE, DENY], false, None),
                 TAKEOVER_QUESTION_DEADLINE,
                 None,
                 None,
             )
             .unwrap();
+            let store = crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()));
             assert_eq!(
-                opened.raise(card, "after-reply").await,
+                opened.raise_grant(card, "after-reply", &store, false).await,
                 Err(CardEnding::NoCard(NoCard::CallEnded))
             );
             assert_eq!(
