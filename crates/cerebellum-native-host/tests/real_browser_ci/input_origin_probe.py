@@ -3,6 +3,7 @@
 import json
 import math
 from pathlib import Path
+import platform
 import shutil
 import statistics
 import subprocess
@@ -50,7 +51,19 @@ def distribution(errors):
     return {**counts, "minErrorMs": min(finite), "maxErrorMs": max(finite),
             "medianAbsoluteErrorMs": statistics.median(absolute),
             "p95AbsoluteErrorMs": absolute[math.ceil(0.95 * len(absolute)) - 1],
-            "maxAbsoluteErrorMs": absolute[-1], "withinOneMsCount": sum(value <= 1 for value in absolute)}
+            "maxAbsoluteErrorMs": absolute[-1], "withinOneMsCount": sum(value <= 1 for value in absolute),
+            "outsideWindowCount": sum(value > STAMP_TOLERANCE_MS for value in absolute)}
+
+
+def host_platform():
+    """Name the runner so conversion errors can be compared across jobs."""
+    described = {"system": platform.system(), "release": platform.release(), "machine": platform.machine()}
+    if sys.platform.startswith("linux"):
+        try:
+            described["distribution"] = platform.freedesktop_os_release().get("PRETTY_NAME")
+        except (AttributeError, OSError):
+            described["distribution"] = None
+    return described
 
 
 def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=False):
@@ -116,18 +129,22 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
         if control_for is not None:
             result["trustedControlRows"] = len(trusted)
             result["trustedControlsCurrentAndNotNearStamp"] = (
-                all(row["closeToNow"] and abs(row["markConvertedErrorMs"]) > STAMP_TOLERANCE_MS for row in trusted) if trusted else None)
+                all(row["closeToNow"] and abs(row["eventEpochMinusStampMs"]) > STAMP_TOLERANCE_MS for row in trusted) if trusted else None)
             if os_result is None or os_result["status"] == "sent":
                 require(result["trustedControlsCurrentAndNotNearStamp"] is True, name, "no current trusted control outside the stamp window")
         if os_result is None or os_result["status"] == "sent":
             require(not result["missingTrustedKinds"], name, f"missing trusted kinds: {result['missingTrustedKinds']}")
         for i, row in enumerate(trusted):
             if row["kind"] in stamped_kinds:
-                stamp_errors[row["kind"]].append(row["eventEpochMinusStampMs"])
-                error = row["markConvertedErrorMs"]
-                converted_errors[row["kind"]].append(error)
+                # The extension converts with performance.timeOrigin from
+                # revision 33, so the window applies to that error. The
+                # Date.now() - performance.now() conversion is still measured
+                # for comparison.
+                error = row["eventEpochMinusStampMs"]
+                stamp_errors[row["kind"]].append(error)
+                converted_errors[row["kind"]].append(row["markConvertedErrorMs"])
                 require(error is not None and row["timestampMs"] > 0 and abs(error) <= STAMP_TOLERANCE_MS,
-                        name, f"{row['kind']} stamp error at mark conversion: {error} ms")
+                        name, f"{row['kind']} stamp error at time-origin conversion: {error} ms")
             if anchor and row["kind"] in DERIVED_KINDS and not row["startsAnchorWindow"]:
                 derived.append({"case": name, "kind": row["kind"], "trustedRowIndex": i,
                                 "beforeMessageChannelClear": row["beforeMessageChannelClear"],
@@ -181,10 +198,10 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
                 for row, (_, params) in zip(wheels, dispatch):
                     stamp = params.get("timestamp")
                     if stamp is None:
-                        require(row["closeToNow"] and abs(row["markConvertedErrorMs"]) > STAMP_TOLERANCE_MS,
+                        require(row["closeToNow"] and abs(row["eventEpochMinusStampMs"]) > STAMP_TOLERANCE_MS,
                                 name, "the unstamped wheel inherited the stamped wheel timestamp")
                     else:
-                        error = row["timestampMs"] - (stamp * 1000 - capture["markOriginMs"])
+                        error = row["timestampMs"] - (stamp * 1000 - row["performanceTimeOriginMs"])
                         require(row["timestampMs"] > 0 and abs(error) <= STAMP_TOLERANCE_MS,
                                 name, f"wheel timestamp did not follow its own command: {error} ms")
         emit("Input origin observation", result)
@@ -282,6 +299,12 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
                                    "missingKinds": [kind for kind in OBSERVED_KINDS if kind not in observed]})
     emit("Input origin stamp error distribution (ms)", {kind: distribution(values) for kind, values in stamp_errors.items()})
     emit("Input origin mark-converted error distribution (ms)", {kind: distribution(values) for kind, values in converted_errors.items()})
+    emit("Input origin stamp conversion comparison (ms)", {
+        "platform": host_platform(),
+        "window": STAMP_TOLERANCE_MS,
+        "kinds": {kind: {"performanceTimeOrigin": distribution(stamp_errors[kind]),
+                         "dateNowMinusPerformanceNow": distribution(converted_errors[kind])}
+                  for kind in OBSERVED_KINDS if stamp_errors[kind] or converted_errors[kind]}})
     comparable = [row for row in derived if row["beforeMessageChannelClear"] is not None]
     differences = [row for row in comparable if row["beforeMessageChannelClear"] != row["beforeAnchorListenerReturn"]]
     emit("Input origin derived event boundaries", {"comparedCount": len(comparable),

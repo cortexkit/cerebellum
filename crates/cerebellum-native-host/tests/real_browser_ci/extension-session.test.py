@@ -275,6 +275,38 @@ class InputOriginTests(unittest.TestCase):
         self.assertTrue(report["coalescing"]["oneWheelWithCombinedPixelDelta"])
         self.assertEqual([candidate["withinOneMs"] for candidate in report["rows"][0]["stampCandidates"]], [False, True])
 
+    def test_compares_both_stamp_conversions_and_applies_the_window_to_the_time_origin_one(self):
+        rows = [[{"kind": "pointerdown", "trusted": True, "timestampMs": 5.0,
+                  "eventEpochMinusStampMs": 0.1, "markConvertedErrorMs": -2.6}]]
+        comparisons = []
+
+        def evaluate(expression):
+            if expression == "inputOriginProbe.collect()":
+                return {"rows": rows.pop() if rows else [], "anchorRow": None, "anchorWindowOpen": False}
+            if expression.startswith("document.getElementById"):
+                return ""
+            return 0 if expression == "inputOriginProbe.singleSubmissions()" else True
+
+        def emit(label, result):
+            if label == "Input origin stamp conversion comparison (ms)":
+                comparisons.append(result)
+
+        failed = None
+        try:
+            origin_probe["measure"](lambda *_: None, evaluate, emit, burst=lambda _: None, assert_results=True)
+        except AssertionError as error:
+            failed = str(error)
+        # Other cases fail for missing events; the Date.now() error alone must not.
+        self.assertIsNotNone(failed)
+        self.assertNotIn("mouse-press-1: pointerdown stamp error", failed)
+        [comparison] = comparisons
+        self.assertEqual(comparison["window"], 2)
+        self.assertIn("system", comparison["platform"])
+        pointer = comparison["kinds"]["pointerdown"]
+        self.assertEqual(pointer["performanceTimeOrigin"]["outsideWindowCount"], 0)
+        self.assertEqual(pointer["dateNowMinusPerformanceNow"]["outsideWindowCount"], 1)
+        self.assertNotIn("wheel", comparison["kinds"])
+
 
 if __name__ == "__main__":
     unittest.main()
