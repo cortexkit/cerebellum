@@ -123,10 +123,13 @@ impl TraceLines {
                 continue;
             }
             let line = format!("{}: {}", event.step(), event.detail());
-            match self.lines.iter_mut().find(|(seen, _)| *seen == line) {
-                Some((_, count)) => *count += 1,
-                None if self.lines.len() < MAX_TRACE_LINES => self.lines.push((line, 1)),
-                None => self.more += 1,
+            let seen = self.lines.iter().position(|(seen, _)| *seen == line);
+            if let Some(index) = seen {
+                self.lines[index].1 += 1;
+            } else if self.lines.len() < MAX_TRACE_LINES {
+                self.lines.push((line, 1));
+            } else {
+                self.more += 1;
             }
         }
     }
