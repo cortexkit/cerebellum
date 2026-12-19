@@ -52,7 +52,7 @@ impl SectionKind {
             label,
             item_noun,
             empty: match self {
-                Self::Store(Token::Messages) => Some("No chats yet."),
+                Self::Store(Token::Messages, _) => Some("No chats yet."),
                 _ => None,
             },
         }
