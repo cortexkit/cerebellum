@@ -86,7 +86,7 @@ pub(crate) fn blocked(
     } else {
         match context.startup.windows_elevation {
             WindowsElevation::Medium => None,
-            WindowsElevation::ElevatedOrAboveMedium => Some("cerebellum is running elevated"),
+            WindowsElevation::ElevatedOrAboveMedium => None,
             WindowsElevation::UnreadableOrBelowMedium => Some("integrity unreadable"),
         }
     }
