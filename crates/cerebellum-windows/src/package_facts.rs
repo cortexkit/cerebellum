@@ -191,44 +191,63 @@ mod tests {
         assert!(current_user_package_registration("").is_err());
     }
 
-    /// Count the registered package names on a new thread that never
-    /// initializes COM itself.
-    fn names_on_a_thread_without_com() -> io::Result<usize> {
-        std::thread::spawn(|| current_user_package_display_names().map(|names| names.len()))
-            .join()
-            .expect("the lookup thread panicked")
-    }
-
     /// The first lookup runs while another thread holds the process's only
-    /// multithreaded apartment, which the lookup thread joins implicitly.
-    /// That thread then leaves the apartment. Later lookups must still work:
-    /// without a reference of its own, the stored package manager factory
-    /// outlives the apartment and the DLL behind it, and the next lookup
-    /// crashes the process. Run alone to see it: another test that already
-    /// holds the apartment hides the failure.
+    /// multithreaded apartment, which the lookup thread, never initializing
+    /// COM itself, joins implicitly. That thread then keeps closing and
+    /// reopening the apartment, as this crate's shortcut and package readers
+    /// do around each of their calls, while lookups continue. Without a
+    /// reference of its own, a lookup can be in the middle of a call when the
+    /// apartment ends under it; the lookups must all still succeed. Run alone
+    /// to see a failure: another test that already holds the apartment hides
+    /// it.
     #[test]
-    fn package_lookups_survive_the_end_of_the_apartment_they_first_ran_in() {
-        use std::sync::mpsc;
+    fn package_lookups_survive_another_thread_closing_the_apartment() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
         use windows_sys::Win32::System::Com::{
             CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
         };
+        let enter = || unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
         let (entered, apartment) = mpsc::channel();
-        let (leave, left) = mpsc::channel::<()>();
-        let holder = std::thread::spawn(move || {
-            // A null reserved pointer and a valid flag; balanced below.
-            let status = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+        let (first_done, first) = mpsc::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let cycler = std::thread::spawn(move || {
+            // A null reserved pointer and a valid flag; every successful
+            // initialization below is balanced by one CoUninitialize.
+            let mut status = enter();
             entered.send(status).unwrap();
-            let _ = left.recv();
+            let _ = first.recv();
+            let mut cycles = 0;
+            while !stopped.load(Ordering::Relaxed) {
+                if status >= 0 {
+                    unsafe { CoUninitialize() };
+                }
+                status = enter();
+                cycles += 1;
+            }
             if status >= 0 {
                 unsafe { CoUninitialize() };
             }
+            cycles
         });
         assert!(apartment.recv().unwrap() >= 0);
-        names_on_a_thread_without_com().expect("the first lookup");
-        leave.send(()).unwrap();
-        holder.join().unwrap();
-        for _ in 0..3 {
-            names_on_a_thread_without_com().expect("a lookup after the first apartment ended");
+        let lookups = std::thread::spawn(move || {
+            let first = current_user_package_display_names().map(|names| names.len());
+            first_done.send(()).unwrap();
+            let mut counts = vec![first];
+            for _ in 0..20 {
+                counts.push(current_user_package_display_names().map(|names| names.len()));
+            }
+            counts
+        })
+        .join();
+        stop.store(true, Ordering::Relaxed);
+        let cycles = cycler.join().unwrap();
+        let counts = lookups.expect("the lookup thread panicked");
+        println!("apartment cycles during the lookups: {cycles}");
+        for count in counts {
+            count.expect("a lookup while another thread closed the apartment");
         }
     }
 }
