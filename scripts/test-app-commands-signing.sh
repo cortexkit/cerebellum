@@ -134,9 +134,11 @@ sed -i.bak '/^const EMBED_MODULE_INFO_PLIST/d' "$off/crates/cerebellum/build.rs"
 expect "a missing Info.plist switch is refused, not guessed" 2 \
   "must state exactly one" "$inputs_off" check-args yes ck-cerebellum
 mv "$off/crates/cerebellum/build.rs.bak" "$off/crates/cerebellum/build.rs"
+cp "$off/crates/cerebellum/build.rs" "$TMP_DIR/build.rs.off"
 printf 'const EMBED_MODULE_INFO_PLIST: bool = true;\n' >> "$off/crates/cerebellum/build.rs"
 expect "two Info.plist switches are refused, not guessed" 2 \
   "must state exactly one" "$inputs_off" check-args yes ck-cerebellum
+mv "$TMP_DIR/build.rs.off" "$off/crates/cerebellum/build.rs"
 expect "this tree's build.rs states its Info.plist switch once" 0 "--entitlements" \
   "$REPO/scripts/release/signing-inputs.sh" check-args yes ck-cerebellum
 
@@ -184,10 +186,11 @@ else
     cp "$source" "$path"
     codesign --force --sign - --identifier ck-cerebellum --options runtime "$@" "$path" 2>/dev/null
   }
-  # check-placed-hardening.sh with the options signing-inputs.sh gives.
+  # check-placed-hardening.sh with the options signing-inputs.sh gives. An
+  # unanswered question is a failure here, never a check run without options.
   check_as() {
     local inputs="$1" bound="$2" binary="$3" args=() arg answer
-    answer="$("$inputs" check-args "$bound" ck-cerebellum)"
+    answer="$("$inputs" check-args "$bound" ck-cerebellum)" || return 3
     while IFS= read -r arg; do
       [ -z "$arg" ] || args+=("$arg")
     done <<< "$answer"
