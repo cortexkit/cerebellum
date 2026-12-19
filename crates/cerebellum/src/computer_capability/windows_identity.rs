@@ -1,10 +1,13 @@
 use super::{operator_apps, target_resolution::names_in_part};
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
 use cerebellum_computer::platform::{
-    windows::identity::{
-        exact_process_identity, identity_inventory, live_identity, package_requirement,
-        packaged::PackageRefusal, resolve_principal, shell_image, IdentityError, IdentityInventory,
-        LiveIdentity, Principal, RunningIdentity, IDENTITY_BOUND,
+    windows::{
+        identity::{
+            exact_process_identity, identity_inventory, live_identity, package_requirement,
+            packaged::PackageRefusal, resolve_principal, shell_image, IdentityError,
+            IdentityInventory, LiveIdentity, Principal, RunningIdentity, IDENTITY_BOUND,
+        },
+        launch::script_host,
     },
     ProcessGrant, TargetResolution,
 };
@@ -21,6 +24,9 @@ fn shell_target(target: &str) -> bool {
 
 pub(super) fn blocked(identity: &LiveIdentity) -> bool {
     shell_image(&identity.image_name)
+        // A running command or script host is refused like a launch of one:
+        // agents have their own shell tools.
+        || script_host(&identity.image_path)
         || operator_apps::identity_blocked(&identity.image_name)
         || identity
             .image_path
@@ -491,6 +497,36 @@ mod tests {
             resolve_in_inventory("Other App", &inventory).unwrap_err()["detail"]["reason"],
             "app_identity_unreadable"
         );
+    }
+
+    #[test]
+    fn windows_an_already_running_script_host_is_never_a_target() {
+        let windows = cerebellum_windows::system_windows_directory().unwrap();
+        for (program, display) in [
+            ("cmd.exe", "Command Prompt"),
+            ("powershell.exe", "Windows PowerShell"),
+        ] {
+            let mut host = fixture(30, 1, program, display);
+            host.identity.image_path = windows.join("System32").join(program);
+            host.identity.image_name = program.into();
+            let canonical = host.identity.principal.to_string();
+            assert!(blocked(&host.identity), "{program}");
+            let inventory = IdentityInventory {
+                apps: vec![host],
+                ..Default::default()
+            };
+            for target in [display, program, canonical.as_str()] {
+                assert_eq!(
+                    resolve_in_inventory(target, &inventory).unwrap_err()["reason"],
+                    "operator_app_blocked",
+                    "{target}"
+                );
+            }
+        }
+        // The same name outside the Windows folder is an ordinary program.
+        let mut lookalike = fixture(31, 2, "cmd.exe", "Some Tool");
+        lookalike.identity.image_path = r"C:\Tools\cmd.exe".into();
+        assert!(!blocked(&lookalike.identity));
     }
 
     fn packaged(pid: u32, publisher: &str) -> RunningIdentity {
