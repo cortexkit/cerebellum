@@ -17,6 +17,10 @@ const SCRATCH_PARENT: &str = "/tmp/cereb-desk";
 const LAUNCH_WAIT: Duration = Duration::from_secs(15);
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
+/// How long the driver waits for a test app it asked LaunchServices to
+/// bring forward to be reported frontmost, and how often it looks.
+const FRONT_WAIT: Duration = Duration::from_secs(3);
+const FRONT_POLL: Duration = Duration::from_millis(5);
 
 /// The scratch data folder from `XDG_DATA_HOME`, refused unless it is an
 /// owner-only folder directly under `/tmp/cereb-desk`.
@@ -64,6 +68,7 @@ pub struct Launch {
     pub ready: Ready,
     pub start: u64,
     bundle_id: &'static str,
+    bundle_folder: &'static str,
 }
 
 pub struct Desk {
@@ -153,14 +158,12 @@ impl Desk {
             .mode(0o700)
             .create(&state_dir)
             .map_err(|error| error.to_string())?;
-        // -g keeps the person's front app in front; -n starts a new instance.
         let status = Command::new("/usr/bin/open")
-            .args(["-g", "-n", "-F"])
-            .arg(self.data.join(bundle.folder))
-            .arg("--args")
-            .arg("--state-dir")
-            .arg(&state_dir)
-            .args(["--windows", mode.word()])
+            .args(launch_arguments(
+                &self.data.join(bundle.folder),
+                &state_dir,
+                mode,
+            ))
             .status()
             .map_err(|error| error.to_string())?;
         if !status.success() {
@@ -194,9 +197,48 @@ impl Desk {
             ready,
             start,
             bundle_id: bundle.id,
+            bundle_folder: bundle.folder,
         };
         self.live.lock().unwrap().push(launch.clone());
         Ok(launch)
+    }
+
+    /// Bring a launched test app to the front before its picture is read, and
+    /// return how long that took.
+    ///
+    /// The app is launched in the background, and macOS 27 does not let an
+    /// app launched that way activate itself. Without this step the read has
+    /// to front the app inside its own per-call picture limit (200 ms), which
+    /// a background-launched app overran on every read. Asking
+    /// LaunchServices to open the running bundle again activates it as a
+    /// person opening it from Finder would; the read then finds the app
+    /// already in front. The person's previous app is not put back
+    /// afterwards: the test app keeps the front until the driver closes it.
+    pub fn front(&self, launch: &Launch) -> Result<Duration, String> {
+        let began = Instant::now();
+        let status = Command::new("/usr/bin/open")
+            .args(front_arguments(&self.data.join(launch.bundle_folder)))
+            .status()
+            .map_err(|error| error.to_string())?;
+        if !status.success() {
+            return Err(format!("open exited with {status}"));
+        }
+        let fronted = wait_frontmost(
+            launch.ready.pid,
+            began + FRONT_WAIT,
+            cerebellum_macos::frontmost_process_id,
+            || std::thread::sleep(FRONT_POLL),
+        );
+        let elapsed = began.elapsed();
+        // A reopen that started a second instance would leave the read
+        // aimed at an app the driver did not launch with its arguments.
+        if running_pids(launch.bundle_id)? != [launch.ready.pid] {
+            return Err(format!(
+                "reopening {} started another instance",
+                launch.bundle_folder
+            ));
+        }
+        fronted.map(|()| elapsed)
     }
 
     /// The read target naming the launched app.
@@ -273,6 +315,45 @@ impl Desk {
     }
 }
 
+/// `open` arguments for a new test app instance with its own state folder.
+/// `-g` keeps the person's front app in front and `-n` starts a new instance.
+fn launch_arguments(bundle: &Path, state_dir: &Path, mode: Mode) -> Vec<std::ffi::OsString> {
+    let mut arguments: Vec<std::ffi::OsString> = vec!["-g".into(), "-n".into(), "-F".into()];
+    arguments.push(bundle.into());
+    arguments.extend(["--args".into(), "--state-dir".into()]);
+    arguments.push(state_dir.into());
+    arguments.extend(["--windows".into(), mode.word().into()]);
+    arguments
+}
+
+/// `open` arguments that activate the running instance of `bundle`: no `-g`,
+/// so it comes to the front, and no `-n` or `--args`, so no new instance.
+fn front_arguments(bundle: &Path) -> Vec<std::ffi::OsString> {
+    vec![bundle.into()]
+}
+
+/// Poll the frontmost process until it is `pid` or `deadline` passes.
+fn wait_frontmost(
+    pid: u32,
+    deadline: Instant,
+    mut frontmost: impl FnMut() -> Option<i32>,
+    mut pause: impl FnMut(),
+) -> Result<(), String> {
+    let wanted = i32::try_from(pid).map_err(|_| format!("pid {pid} is out of range"))?;
+    loop {
+        let seen = frontmost();
+        if seen == Some(wanted) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "pid {pid} was not frontmost within {FRONT_WAIT:?}; frontmost is {seen:?}"
+            ));
+        }
+        pause();
+    }
+}
+
 fn stage_bundle(data: &Path, program: &Path, bundle: &AppBundle) -> std::io::Result<()> {
     let path = data.join(bundle.folder);
     std::fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -346,6 +427,56 @@ fn close_process(launch: &Launch) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_launch_keeps_the_app_behind_and_only_it_starts_an_instance() {
+        let bundle = Path::new("/tmp/cereb-desk/data/PictureTextTest.app");
+        let launch = launch_arguments(bundle, Path::new("/tmp/cereb-desk/data/run-1"), Mode::A);
+        assert_eq!(
+            launch,
+            [
+                "-g",
+                "-n",
+                "-F",
+                "/tmp/cereb-desk/data/PictureTextTest.app",
+                "--args",
+                "--state-dir",
+                "/tmp/cereb-desk/data/run-1",
+                "--windows",
+                "a",
+            ]
+            .map(std::ffi::OsString::from)
+        );
+        // Fronting must activate the running instance: no -g (background),
+        // no -n (new instance) and no arguments for a fresh window program.
+        assert_eq!(
+            front_arguments(bundle),
+            [std::ffi::OsString::from(
+                "/tmp/cereb-desk/data/PictureTextTest.app"
+            )]
+        );
+    }
+
+    #[test]
+    fn the_front_wait_ends_when_the_app_is_frontmost() {
+        let mut readings = [Some(9), None, Some(42)].into_iter();
+        let mut pauses = 0;
+        let waited = wait_frontmost(
+            42,
+            Instant::now() + Duration::from_secs(60),
+            || readings.next().flatten(),
+            || pauses += 1,
+        );
+        assert_eq!(waited, Ok(()));
+        assert_eq!(pauses, 2);
+    }
+
+    #[test]
+    fn the_front_wait_reports_who_kept_the_front() {
+        let waited = wait_frontmost(42, Instant::now(), || Some(9), || {});
+        let error = waited.unwrap_err();
+        assert!(error.contains("frontmost is Some(9)"), "{error}");
+    }
 
     #[test]
     fn log_path_must_be_named_in_the_desk_root() {

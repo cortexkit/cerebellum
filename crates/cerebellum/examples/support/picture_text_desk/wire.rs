@@ -75,7 +75,10 @@ fn read_arguments(target: &str, picture: bool) -> Value {
     if picture {
         arguments["include_image"] = json!(true);
         // Background app-use mode is the default. In that mode this request
-        // uses the picture bracket, which restores focus after the capture.
+        // uses the picture bracket. The driver brings the test app forward
+        // first, so the bracket finds it already in front: it switches and
+        // restores nothing, and the capture gets the whole per-call limit.
+        // The request stays so a read whose front was lost still fronts.
         #[cfg(target_os = "macos")]
         {
             arguments["bring_to_front"] = json!(true);

@@ -8,7 +8,11 @@
 //! agent's session would. It never talks to the running module or daemon,
 //! and never reads the operator's settings or journal.
 //!
-//! It launches its own window program (`picture_text_window`) and checks:
+//! It launches its own window program (`picture_text_window`) and checks the
+//! rows below. On macOS each test app is launched in the background and then
+//! brought to the front through LaunchServices just before its picture is
+//! read, and the log records how long that took and the read's own fronting
+//! and capture timings.
 //!
 //! - a: window A's picture yields the approved header for the returned
 //!   picture and a row reading "Save copy";
@@ -53,6 +57,10 @@ mod wire;
 #[cfg(target_os = "macos")]
 #[path = "support/picture_text_desk/macos.rs"]
 mod platform;
+
+#[cfg(target_os = "macos")]
+#[path = "support/picture_text_desk/timing.rs"]
+mod timing;
 
 #[cfg(windows)]
 #[path = "support/windows_private_directory.rs"]
@@ -199,6 +207,99 @@ mod desk {
             (reply.map(|body| reply_facts(&body)), elapsed)
         }
 
+        /// One read with a picture of `mode`'s window in `launch`.
+        ///
+        /// On macOS the driver first brings the test app to the front, so the
+        /// read finds it already there and needs no front of its own, and the
+        /// log gets a timing line for the read from the product's probe hooks.
+        async fn picture(
+            &mut self,
+            label: &str,
+            target: &str,
+            launch: &Launch,
+            mode: Mode,
+        ) -> (Result<checks::ReplyFacts, String>, std::time::Duration) {
+            #[cfg(windows)]
+            {
+                let _ = (launch, mode);
+                self.read(label, target, true).await
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use cerebellum::desk_probe::{
+                    begin_passive_picture_bracket_probe, take_fronting_timings,
+                    take_picture_bracket_probe,
+                };
+                use cerebellum_macos::{
+                    begin_picture_timing_for_probe, take_picture_timing_for_probe,
+                };
+                let driver_front = match self.desk.front(launch) {
+                    Ok(took) => {
+                        self.log.line(&format!(
+                            "fronted {label}: pid {} frontmost after {}ms",
+                            launch.ready.pid,
+                            took.as_millis()
+                        ));
+                        Some(took)
+                    }
+                    Err(error) => {
+                        // Still read: the row then shows what the module
+                        // does with a test app left in the background.
+                        self.log.line(&format!("front {label} failed: {error}"));
+                        None
+                    }
+                };
+                let _ = take_fronting_timings();
+                if let Some(window) = launch
+                    .ready
+                    .window(mode)
+                    .and_then(|number| u32::try_from(number).ok())
+                {
+                    begin_picture_timing_for_probe(window);
+                }
+                begin_passive_picture_bracket_probe();
+                let origin = Instant::now();
+                let read = self.read(label, target, true).await;
+                let bracket = take_picture_bracket_probe().unwrap_or_default();
+                // A restore can be confirmed after the reply; wait as long as
+                // the module watches for a late activation before collecting.
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    cerebellum::budgets::LATE_ACTIVATION_WATCH_MS + 100,
+                ))
+                .await;
+                let mut stamps = take_picture_timing_for_probe();
+                stamps.sort_by_key(|&(_, at)| at);
+                let timings = take_fronting_timings();
+                let fronting = timings
+                    .iter()
+                    .find(|timing| timing.target_pid == launch.ready.pid);
+                let report = bracket.bracket.as_ref();
+                let line = super::timing::PictureTiming {
+                    origin,
+                    driver_front,
+                    bound_ms: cerebellum::budgets::FRONTING_BRACKET_MS,
+                    previous_frontmost: report.and_then(|report| report.previous_frontmost),
+                    longest_fronted_interval_ms: report
+                        .map(|report| report.longest_fronted_interval_ms),
+                    restore: report.map(|report| format!("{:?}", report.restore)),
+                    stop: report
+                        .and_then(|report| report.stop.as_ref())
+                        .map(|stop| format!("{stop:?}")),
+                    restore_started_by_cutoff: report
+                        .map(|report| report.restore_started_by_cutoff),
+                    cutoff: bracket.cutoff,
+                    deadline: bracket.deadline,
+                    front_requested_at: fronting.and_then(|timing| timing.front_requested_at),
+                    confirmed_front_ms: fronting.and_then(|timing| timing.confirmed_front_ms),
+                    restore_confirmed_ms: fronting.and_then(|timing| timing.restore_confirmed_ms),
+                    stamps: &stamps,
+                }
+                .json();
+                self.log.line(&format!("timing {label}: {line}"));
+                read
+            }
+        }
+
         fn recorded(&self, facts: &checks::ReplyFacts) -> Option<SourceWindow> {
             facts
                 .image_id
@@ -209,7 +310,7 @@ mod desk {
         async fn window_a(&mut self) -> Result<(), String> {
             let (launch, target) = self.launch(Mode::A)?;
             self.sample("A launched", &launch);
-            let (facts, elapsed) = self.read("A", &target, true).await;
+            let (facts, elapsed) = self.picture("A", &target, &launch, Mode::A).await;
             let expected = self.desk.window(&launch, Mode::A);
             self.log.line(&format!("driver window A: {expected:?}"));
             let rectangle_allowed = cfg!(target_os = "macos");
@@ -240,7 +341,7 @@ mod desk {
             name: &'static str,
         ) -> Result<(), String> {
             let peer = self.desk.window(other, other_mode)?;
-            let (facts, elapsed) = self.read(mode.word(), target, true).await;
+            let (facts, elapsed) = self.picture(mode.word(), target, launch, mode).await;
             let expected = self.desk.window(launch, mode);
             self.log
                 .line(&format!("driver window {mode:?}: {expected:?}"));
@@ -283,7 +384,7 @@ mod desk {
         async fn blank(&mut self) -> Result<(), String> {
             let (launch, target) = self.launch(Mode::Blank)?;
             self.sample("blank launched", &launch);
-            let (facts, elapsed) = self.read("blank", &target, true).await;
+            let (facts, elapsed) = self.picture("blank", &target, &launch, Mode::Blank).await;
             let verdict = facts.and_then(|facts| checks::judge_blank(&facts));
             self.row(Row::new(checks::ROW_D, verdict, elapsed));
             self.sample("blank after read", &launch);
