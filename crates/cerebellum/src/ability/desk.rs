@@ -3,7 +3,7 @@
 
 use std::{ffi::OsString, io::Write, sync::Arc};
 
-use cerebellum_ability::{Platform, Token};
+use cerebellum_ability::{tokens::ScopeCheck, Platform, Token};
 use cerebellum_core::identity::{ProfileDisposition, RouteIdentity, RouteSurface, SessionKind};
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
@@ -28,6 +28,8 @@ const USAGE: &str = "usage: macos_abilities_desk_check status | cleanup-check | 
                      (setup | choices | read) <calendar|reminders|contacts|messages|mail>";
 const HALF_WINDOW_MS: i64 = 46 * 24 * 60 * 60 * 1_000;
 const MAX_GETS: usize = 5;
+/// The most chats read under "All chats"; any beyond are reported unverified.
+const MAX_DESK_CHATS: usize = 20;
 const MAIL_COUNT_OP: &str = "desk.mailbox_counts";
 const MAIL_NAMES_OP: &str = "desk.account_names";
 /// Mailboxes checked per Mail account, so a large account stays a short check.
@@ -308,6 +310,9 @@ impl Driver {
     }
 
     async fn read(&self, token: Token, now_ms: i64, out: &mut impl Write) -> Verdict {
+        if token == Token::Messages {
+            return self.read_messages(now_ms, out).await;
+        }
         let choices = self
             .choices(token, PickRequest::ChoicesWithoutSetup)
             .await?;
@@ -333,15 +338,16 @@ impl Driver {
                 listed,
                 more,
                 matched,
-                texts,
                 ..
             } = counts;
             let more = u8::from(more);
             let verdict = if passed { "pass" } else { "fail" };
-            match token {
-                Token::Messages => line(out, format_args!("container {index}: listed={listed} more={more} text={texts} {verdict}"))?,
-                _ => line(out, format_args!("container {index}: listed={listed} more={more} matched={matched} {verdict}"))?,
-            }
+            line(
+                out,
+                format_args!(
+                    "container {index}: listed={listed} more={more} matched={matched} {verdict}"
+                ),
+            )?;
             all_passed &= passed;
         }
         if all_passed {
@@ -411,6 +417,139 @@ impl Driver {
             all_passed &= passed;
         }
         Ok(all_passed)
+    }
+
+    /// Messages picks are people, or "All chats", which only the helper can
+    /// map to chats. Bind "All chats", list its chats and read the first
+    /// `MAX_DESK_CHATS` of them; then bind one picked person, if any, list
+    /// the chats the helper says that person covers (the host checks each
+    /// item's covering pick) and read the first. Only counts and codes are
+    /// printed. Zero chats under "All chats" verifies nothing and fails.
+    async fn read_messages(&self, now_ms: i64, out: &mut impl Write) -> Verdict {
+        let token = Token::Messages;
+        let ScopeCheck::Covering { all } = token.info().scope_check else {
+            return Err("messages scope is not covering");
+        };
+        let choices = self
+            .choices(token, PickRequest::ChoicesWithoutSetup)
+            .await?;
+        let person = choices.iter().find(|choice| choice.id != all);
+        let people = choices.iter().filter(|choice| choice.id != all).count();
+        line(
+            out,
+            format_args!("choices: {} people={people}", choices.len()),
+        )?;
+        let mut passed = true;
+
+        let observed = match self.list_chats(token, all).await {
+            Ok((guard, chats, more)) => {
+                let listed = chats.len();
+                line(
+                    out,
+                    format_args!("all: chats={listed} more={}", u8::from(more)),
+                )?;
+                for (index, chat) in chats.iter().take(MAX_DESK_CHATS).enumerate() {
+                    passed &= self
+                        .read_chat(now_ms, chat, &guard, &format!("chat {}", index + 1), out)
+                        .await?;
+                }
+                if listed > MAX_DESK_CHATS || more {
+                    let checked = listed.min(MAX_DESK_CHATS);
+                    line(out, format_args!("all: checked={checked} rest unverified"))?;
+                }
+                listed
+            }
+            Err(code) => {
+                line(out, format_args!("all: failed code={code}"))?;
+                passed = false;
+                0
+            }
+        };
+
+        match person {
+            None => line(out, format_args!("person: none to pick"))?,
+            Some(person) => match self.list_chats(token, &person.id).await {
+                Ok((guard, chats, more)) => {
+                    line(
+                        out,
+                        format_args!("person: chats={} more={}", chats.len(), u8::from(more)),
+                    )?;
+                    match chats.first() {
+                        Some(chat) => {
+                            passed &= self
+                                .read_chat(now_ms, chat, &guard, "person chat 1", out)
+                                .await?;
+                        }
+                        None => line(out, format_args!("person: unverified"))?,
+                    }
+                }
+                Err(code) => {
+                    line(out, format_args!("person: failed code={code}"))?;
+                    passed = false;
+                }
+            },
+        }
+
+        if !passed {
+            Err("messages check failed")
+        } else if observed == 0 {
+            Err("no chats observed under all chats")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Bind `pick` alone and list the chats it covers through that binding.
+    async fn list_chats(
+        &self,
+        token: Token,
+        pick: &str,
+    ) -> Verdict<(Arc<InvocationGuard>, Vec<String>, bool)> {
+        let guard = self.bind(token, pick)?;
+        let page = self
+            .call(token, "conversations.list", json!({}), &guard)
+            .await?;
+        let chats = page["items"]
+            .as_array()
+            .ok_or("invalid list reply")?
+            .iter()
+            .map(|chat| chat["id"].as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("invalid list reply")?;
+        Ok((guard, chats, page.get("next_cursor").is_some()))
+    }
+
+    /// Read one listed chat's messages under `guard` and print its counts.
+    async fn read_chat(
+        &self,
+        now_ms: i64,
+        chat: &str,
+        guard: &InvocationGuard,
+        name: &str,
+        out: &mut impl Write,
+    ) -> Verdict<bool> {
+        let mut counts = ReadCounts::default();
+        let result = self
+            .read_container(Token::Messages, now_ms, chat, guard, &mut counts)
+            .await;
+        let ReadCounts {
+            listed,
+            more,
+            texts,
+            ..
+        } = counts;
+        let more = u8::from(more);
+        match &result {
+            Ok(()) => line(
+                out,
+                format_args!("{name}: listed={listed} more={more} text={texts} pass"),
+            )?,
+            Err(code) => line(
+                out,
+                format_args!("{name}: listed={listed} more={more} text={texts} fail code={code}"),
+            )?,
+        }
+        Ok(result.is_ok())
     }
 
     async fn read_container(
@@ -705,7 +844,8 @@ mod tests {
     use std::{collections::VecDeque, io, path::Path, sync::Mutex};
 
     use cerebellum_ability::items::{
-        BodyState, Contact, Event, MailMessage, MailSummary, Message, Reminder, TextState,
+        BodyState, Contact, Conversation, Event, MailMessage, MailSummary, Message, Reminder,
+        TextState,
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -1130,46 +1270,214 @@ mod tests {
         }
     }
 
-    fn message() -> Value {
-        json!(Message {
-            id: "message-id".into(),
-            conversation: BOUND.into(),
-            text_state: TextState::Ok,
-            text: Some(format!("leading {PRIVATE_TEXT} trailing")),
-            ..Message::default()
-        })
+    const PERSON: &str = "p:fixture-person";
+
+    /// A Messages helper reply item: a chat or message tagged with the pick
+    /// that covers it, as the FDA helper sends it.
+    fn tagged(mut item: Value, covering: &str) -> Value {
+        item["scope"] = json!(covering);
+        item
+    }
+
+    fn chat(id: &str, covering: &str) -> Value {
+        tagged(
+            json!(Conversation {
+                id: id.into(),
+                title: Some(format!("{PRIVATE_TEXT} title")),
+                participants: vec![format!("{PRIVATE_TEXT} member")],
+                ..Conversation::default()
+            }),
+            covering,
+        )
+    }
+
+    fn message(chat: &str, covering: &str, text: bool) -> Value {
+        tagged(
+            json!(Message {
+                id: format!("{chat}-message"),
+                conversation: chat.into(),
+                text_state: if text {
+                    TextState::Ok
+                } else {
+                    TextState::Absent
+                },
+                text: text.then(|| format!("leading {PRIVATE_TEXT} trailing")),
+                ..Message::default()
+            }),
+            covering,
+        )
+    }
+
+    fn messages_choices(people: bool) -> Reply {
+        let mut choices = vec![json!({"id":"all", "label":"All chats"})];
+        if people {
+            choices.push(json!({"id":PERSON, "label":PRIVATE_TEXT, "detail":PRIVATE_TEXT}));
+        }
+        response(json!({"choices":choices}))
+    }
+
+    /// One guarded read: the helper's status check, then the call under
+    /// exactly the one bound pick.
+    fn guarded(op: &str, args: Value, pick: &str) -> [Step; 2] {
+        let token = Token::Messages;
+        [
+            request_status(UnitKind::Fda, &[token]),
+            (
+                UnitKind::Fda,
+                json!({"method":"call", "token":token, "op":op, "args":args,
+                    "scope":{"conversation":[pick]}}),
+            ),
+        ]
+    }
+
+    fn list_chats(pick: &str) -> [Step; 2] {
+        guarded("conversations.list", json!({"limit":100}), pick)
+    }
+
+    fn list_messages(chat: &str, pick: &str) -> [Step; 2] {
+        guarded(
+            "messages.list",
+            json!({"conversation":chat, "limit":100}),
+            pick,
+        )
+    }
+
+    fn messages_start() -> Vec<Step> {
+        vec![
+            request_status(UnitKind::Fda, &[Token::Messages]),
+            request_choices(Token::Messages, "conversation"),
+        ]
+    }
+
+    async fn read_messages(replies: Vec<Reply>) -> (Verdict, String, Arc<Fake>) {
+        let (driver, fake) = token_driver(Token::Messages, replies);
+        let (verdict, out) = arm(&driver, &["read", "messages"]).await;
+        assert!(!out.contains(PRIVATE_TEXT) && !out.contains("c-"), "{out}");
+        assert!(!out.contains(PERSON), "{out}");
+        (verdict, out, fake)
     }
 
     #[tokio::test]
-    async fn messages_checks_listed_text_without_a_get() {
+    async fn messages_reads_all_chats_then_one_picked_person_by_counts_only() {
         let token = Token::Messages;
-        for (items, expect, output) in [
-            (
-                vec![message()],
-                Ok(()),
-                "container 1: listed=1 more=0 text=1 pass",
-            ),
-            (
-                vec![],
-                Err("container check failed"),
-                "container 1: listed=0 more=0 text=0 fail",
-            ),
-        ] {
-            let (driver, fake) = token_driver(token, read_replies(token, items));
-            assert_eq!(
-                arm(&driver, &["read", "messages"]).await,
-                (expect, format!("containers: 1\n{output}\n"))
-            );
-            assert_trace(
-                &fake,
-                &read_trace(
-                    token,
-                    "conversation",
-                    "messages.list",
-                    json!({"conversation":BOUND, "limit":100}),
-                ),
-            );
+        let replies = vec![
+            granted(token),
+            messages_choices(true),
+            granted(token),
+            response(json!({"items":[chat("c-1", "all"), chat("c-2", "all")]})),
+            granted(token),
+            response(json!({"items":[message("c-1", "all", true)]})),
+            granted(token),
+            response(json!({"items":[message("c-2", "all", true)]})),
+            granted(token),
+            response(json!({"items":[chat("c-2", PERSON)]})),
+            granted(token),
+            response(json!({"items":[message("c-2", PERSON, true)]})),
+        ];
+        let (verdict, out, fake) = read_messages(replies).await;
+        assert_eq!(verdict, Ok(()));
+        assert_eq!(
+            out,
+            "choices: 2 people=1\nall: chats=2 more=0\n\
+             chat 1: listed=1 more=0 text=1 pass\nchat 2: listed=1 more=0 text=1 pass\n\
+             person: chats=1 more=0\nperson chat 1: listed=1 more=0 text=1 pass\n"
+        );
+        let mut expected = messages_start();
+        expected.extend(list_chats("all"));
+        expected.extend(list_messages("c-1", "all"));
+        expected.extend(list_messages("c-2", "all"));
+        expected.extend(list_chats(PERSON));
+        expected.extend(list_messages("c-2", PERSON));
+        assert_trace(&fake, &expected);
+    }
+
+    #[tokio::test]
+    async fn zero_chats_under_all_chats_verifies_nothing() {
+        let token = Token::Messages;
+        let replies = vec![
+            granted(token),
+            messages_choices(false),
+            granted(token),
+            response(json!({"items":[]})),
+        ];
+        let (verdict, out, fake) = read_messages(replies).await;
+        assert_eq!(verdict, Err("no chats observed under all chats"));
+        assert_eq!(
+            out,
+            "choices: 1 people=0\nall: chats=0 more=0\nperson: none to pick\n"
+        );
+        let mut expected = messages_start();
+        expected.extend(list_chats("all"));
+        assert_trace(&fake, &expected);
+    }
+
+    #[tokio::test]
+    async fn a_chat_the_helper_tags_with_an_unbound_pick_is_refused_by_the_host() {
+        let token = Token::Messages;
+        let replies = vec![
+            granted(token),
+            messages_choices(true),
+            granted(token),
+            response(json!({"items":[chat("c-1", "all")]})),
+            granted(token),
+            response(json!({"items":[message("c-1", "all", false)]})),
+            granted(token),
+            // Under the person, a chat tagged "all" claims a pick not bound.
+            response(json!({"items":[chat("c-1", "all")]})),
+        ];
+        let (verdict, out, fake) = read_messages(replies).await;
+        assert_eq!(verdict, Err("messages check failed"));
+        assert_eq!(
+            out,
+            "choices: 2 people=1\nall: chats=1 more=0\n\
+             chat 1: listed=1 more=0 text=0 fail code=no message text\n\
+             person: failed code=ability_source_failed\n"
+        );
+        let mut expected = messages_start();
+        expected.extend(list_chats("all"));
+        expected.extend(list_messages("c-1", "all"));
+        expected.extend(list_chats(PERSON));
+        assert_trace(&fake, &expected);
+    }
+
+    #[tokio::test]
+    async fn only_the_first_twenty_chats_under_all_are_read_and_the_rest_named_unverified() {
+        let token = Token::Messages;
+        let chats: Vec<_> = (0..21).map(|n| format!("c-{n:02}")).collect();
+        let mut replies = vec![
+            granted(token),
+            messages_choices(true),
+            granted(token),
+            response(json!({"items":chats.iter().map(|id| chat(id, "all")).collect::<Vec<_>>()})),
+        ];
+        for id in &chats[..MAX_DESK_CHATS] {
+            replies.extend([
+                granted(token),
+                response(json!({"items":[message(id, "all", true)]})),
+            ]);
         }
+        // The person covers no chat: nothing more is read or claimed.
+        replies.extend([granted(token), response(json!({"items":[]}))]);
+        let (verdict, out, fake) = read_messages(replies).await;
+        assert_eq!(verdict, Ok(()));
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines[..2], ["choices: 2 people=1", "all: chats=21 more=0"]);
+        assert_eq!(lines[21], "chat 20: listed=1 more=0 text=1 pass");
+        assert_eq!(
+            lines[22..],
+            [
+                "all: checked=20 rest unverified",
+                "person: chats=0 more=0",
+                "person: unverified"
+            ]
+        );
+        let mut expected = messages_start();
+        expected.extend(list_chats("all"));
+        for id in &chats[..MAX_DESK_CHATS] {
+            expected.extend(list_messages(id, "all"));
+        }
+        expected.extend(list_chats(PERSON));
+        assert_trace(&fake, &expected);
     }
 
     /// A mailbox of the picked Mail account `BOUND`.
@@ -1334,38 +1642,32 @@ mod tests {
 
     #[tokio::test]
     async fn read_continues_after_a_failed_container_with_a_fresh_single_container_scope() {
-        let token = Token::Messages;
+        // Container picks (not Messages, whose picks are people).
+        let token = Token::Calendar;
         let next = "picked-id-1";
-        let mut no_text = message();
-        no_text["text"] = Value::Null;
-        no_text["text_state"] = json!("absent");
-        let mut with_text = message();
-        with_text["conversation"] = json!(next);
+        let window = json!({"from_ms":1796025600000_i64, "to_ms":1803974400000_i64, "limit":100});
         let replies = vec![
             granted(token),
             choice_reply(token, &[CONTAINER, CONTAINER]),
             granted(token),
-            response(json!({"items":[no_text]})),
+            Reply::Error {
+                code: ErrorCode::AbilitySourceFailed,
+            },
             granted(token),
-            response(json!({"items":[with_text]})),
+            response(json!({"items":[]})),
         ];
         let (driver, fake) = token_driver(token, replies);
         assert_eq!(
-            arm(&driver, &["read", "messages"]).await,
-            (Err("container check failed"), "containers: 2\ncontainer 1: listed=1 more=0 text=0 fail\ncontainer 2: listed=1 more=0 text=1 pass\n".into())
+            arm(&driver, &["read", "calendar"]).await,
+            (Err("container check failed"), "containers: 2\ncontainer 1: listed=0 more=0 matched=0 fail\ncontainer 2: listed=0 more=0 matched=0 pass\n".into())
         );
-        let mut expected = read_trace(
-            token,
-            "conversation",
-            "messages.list",
-            json!({"conversation":BOUND, "limit":100}),
-        );
+        let mut expected = read_trace(token, "calendar", "events.list", window.clone());
         expected.extend([
             request_status(unit(token), &[token]),
             (
                 unit(token),
-                json!({"method":"call", "token":token, "op":"messages.list",
-                "args":{"conversation":next, "limit":100}, "scope":{"conversation":[next]}}),
+                json!({"method":"call", "token":token, "op":"events.list",
+                "args":window, "scope":{"calendar":[next]}}),
             ),
         ]);
         assert_trace(&fake, &expected);
