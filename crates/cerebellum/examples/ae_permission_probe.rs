@@ -30,12 +30,11 @@ fn main() -> std::process::ExitCode {
 
     let uid = rustix::process::geteuid().as_raw();
     let private = |path: &Path| {
-        std::fs::symlink_metadata(path).is_ok_and(|meta| {
-            meta.is_dir() && meta.mode() & 0o7777 == 0o700 && meta.uid() == uid
-        })
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_dir() && meta.mode() & 0o7777 == 0o700 && meta.uid() == uid)
     };
-    let approved = std::env::var_os("CK_DESK_PROBE_APPROVED").as_deref()
-        == Some(std::ffi::OsStr::new("1"));
+    let approved =
+        std::env::var_os("CK_DESK_PROBE_APPROVED").as_deref() == Some(std::ffi::OsStr::new("1"));
     // The probe reads and writes no journal, but it follows the desk rule that
     // every desk program runs against a private scratch data home.
     let scratch_ready = std::env::var_os("XDG_DATA_HOME")
@@ -70,10 +69,7 @@ fn main() -> std::process::ExitCode {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let log = Path::new(ROOT).join(format!(
-        "run-ae-probe-{}-{stamp}.log",
-        std::process::id()
-    ));
+    let log = Path::new(ROOT).join(format!("run-ae-probe-{}-{stamp}.log", std::process::id()));
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
