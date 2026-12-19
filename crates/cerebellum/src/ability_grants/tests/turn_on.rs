@@ -877,7 +877,7 @@ async fn an_exclusive_option_must_be_the_only_pick_in_its_section() {
     .unwrap();
     let section = &offered.card_picks.sections[0];
     let [all, ada, bob] = [0, 1, 2].map(|index| section.options[index].id.clone());
-    assert_eq!(section.exclusive, [all.clone()]);
+    assert_eq!(section.exclusive, std::slice::from_ref(&all));
     let pick = |ids: &[&String]| {
         let ids = ids.iter().map(|id| (*id).clone()).collect();
         map_picks(&offered, &[("conversation".to_owned(), ids)].into())

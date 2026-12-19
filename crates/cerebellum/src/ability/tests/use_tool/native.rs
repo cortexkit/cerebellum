@@ -44,8 +44,8 @@ async fn message_container_outside_picks_is_refused_before_source_status() {
     let fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
     fixture.flow();
     // Mail picks are mailboxes, so the host can refuse an unpicked one itself.
-    // Messages picks are people the host can't map to chats; the FDA helper
-    // refuses a chat outside them (see the helper's own tests).
+    // Messages picks are people the host can't map to chats; the Messages
+    // reader helper (crates/cerebellum-ability-fda) refuses a chat outside them.
     for (token, ability) in [(Token::Mail, "@cortexkit/ability-mail")] {
         fixture.seed_picks(AGENT, token, &["first"]);
         assert_eq!(

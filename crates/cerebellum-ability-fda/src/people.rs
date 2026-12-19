@@ -209,6 +209,10 @@ struct Person {
     last_date: Option<i64>,
 }
 
+/// For one card: the addresses on it that are participants, those
+/// participants' handles, and their latest activity.
+type CardMatches<'a> = (BTreeSet<&'a str>, BTreeSet<String>, Option<i64>);
+
 /// The pick list: "All chats", then one option per person. When there are
 /// more than `MAX_PEOPLE` people, the most recently active are kept.
 pub(crate) fn choices(cards: &[Card], participants: Vec<Participant>) -> Vec<ScopeChoice> {
@@ -217,10 +221,7 @@ pub(crate) fn choices(cards: &[Card], participants: Vec<Participant>) -> Vec<Sco
             .iter()
             .map(move |address| (address.as_str(), index))
     }));
-    // Per card: the addresses on it that are participants, those handles, and
-    // their latest activity.
-    let mut matched: BTreeMap<usize, (BTreeSet<&str>, BTreeSet<String>, Option<i64>)> =
-        BTreeMap::new();
+    let mut matched: BTreeMap<usize, CardMatches<'_>> = BTreeMap::new();
     let mut people = Vec::new();
     for Participant { handle, last_date } in participants {
         let mut found = false;
