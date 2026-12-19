@@ -1,0 +1,15 @@
+{
+  "requests": [
+    {
+      "method": "agent_data.status",
+      "params": {"cutId":"11111111111111111111111111111111","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+      "result": {"step":"aborted"}
+    },
+    {
+      "method": "agent_data.diverged",
+      "params": {"cutId":"11111111111111111111111111111111","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+      "result": {"refs":[{"state":"at_cut"}]}
+    }
+  ],
+  "queries": [{"fonso":"agent-x","session":"probe","answer":{"private_content":false,"sources":[]}}]
+}

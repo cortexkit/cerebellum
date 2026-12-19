@@ -1,0 +1,5 @@
+{
+  "checkpoint_absent": true,
+  "requests": [{"method":"agent_data.describe","params":{},"error":"unavailable","message":"agent-data storage or door unavailable: \"checkpoint format floor is refused: names version 3 but the checkpoint is missing\""}],
+  "queries": [{"fonso":"agent-x","session":"probe","answer":{"private_content":true,"sources":["person_browser","desktop_app","signed_in_site"]}}]
+}

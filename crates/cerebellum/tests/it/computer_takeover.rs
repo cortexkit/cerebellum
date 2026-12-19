@@ -1214,7 +1214,7 @@ mod timed {
         );
         planes.management = Arc::clone(&rig.management);
         let clock = DispatchClock {
-            clock: planes.lease_clock.clone(),
+            clock: planes.lease_clock().clone(),
             dispatch_setup: Arc::new(tokio::sync::Notify::new()),
         };
         let first = serve_with_clock(

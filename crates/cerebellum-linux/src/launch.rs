@@ -20,6 +20,9 @@ use crate::exec_stop::{
 };
 use crate::{process_generation, ProcessGenerationReading};
 
+mod spawn_wait;
+use spawn_wait::{reap_terminal, SpawnWait};
+
 const CDP_COMMAND_FD: RawFd = 3;
 const CDP_RESPONSE_FD: RawFd = 4;
 // Normal helper reaping produces only a handful of stops. This allows a broad
@@ -76,6 +79,8 @@ pub enum SpawnError {
     Ptrace(io::ErrorKind),
     Signal(io::ErrorKind),
     Wait(io::ErrorKind),
+    DeadlineExpired,
+    TerminationUnproven,
     UnexpectedStop,
     ProcessMissing,
     ProcessInspectionDenied,
@@ -207,7 +212,7 @@ impl BarredChild {
             return Err(ProcessControlError::AlreadyReleased);
         }
         signal_kill(self.generation.pid as c_int)?;
-        wait_for_pid(self.generation.pid as c_int)
+        reap_terminal(self.generation.pid as c_int)
     }
 }
 
@@ -462,7 +467,7 @@ pub fn spawn_desktop_barred(
             .filter(|(name, _)| desktop_variable(name))
             .map(|(name, value)| (name.into(), value.into())),
     );
-    spawn(executable, arguments, &environment, None)
+    spawn(executable, arguments, &environment, None, None)
         .map(|child| DesktopBarredChild(child, std::marker::PhantomData))
 }
 
@@ -604,6 +609,26 @@ pub fn spawn_barred(
         arguments,
         environment,
         Some((cdp_command_read_fd, cdp_response_write_fd)),
+        None,
+    )
+}
+
+/// Observe the child after the kernel maps its first executable, before any
+/// instruction of that image runs. The wait shares the caller's deadline.
+pub fn spawn_barred_until(
+    executable: &Path,
+    arguments: &[OsString],
+    environment: &[(OsString, OsString)],
+    cdp_command_read_fd: RawFd,
+    cdp_response_write_fd: RawFd,
+    deadline: Instant,
+) -> Result<BarredChild, SpawnError> {
+    spawn(
+        executable,
+        arguments,
+        environment,
+        Some((cdp_command_read_fd, cdp_response_write_fd)),
+        Some(deadline),
     )
 }
 
@@ -612,6 +637,7 @@ fn spawn(
     arguments: &[OsString],
     environment: &[(OsString, OsString)],
     cdp: Option<(RawFd, RawFd)>,
+    deadline: Option<Instant>,
 ) -> Result<BarredChild, SpawnError> {
     if !executable.is_absolute() {
         return Err(SpawnError::InvalidExecutable);
@@ -685,6 +711,10 @@ fn spawn(
     let descriptor_limit = descriptor_limit();
     let real_time_min = libc::SIGRTMIN();
     let real_time_max = libc::SIGRTMAX();
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        close_descriptors(&[command_source, response_source, null_read, null_write]);
+        return Err(SpawnError::DeadlineExpired);
+    }
 
     // SAFETY: fork has no pointer arguments. The child calls only raw syscalls
     // before execve or _exit, avoiding allocator and runtime state after fork.
@@ -712,10 +742,17 @@ fn spawn(
     // These are parent-owned duplicates; the child has its own copies.
     close_descriptors(&[command_source, response_source, null_read, null_write]);
 
-    let status = wait_for_status_spawn(pid, libc::WUNTRACED)?;
+    let mut wait = SpawnWait::new(pid, deadline);
+    let result = finish_barred_spawn(pid, &mut wait);
+    if result.is_err() && wait.terminate_and_reap().is_err() {
+        return Err(SpawnError::TerminationUnproven);
+    }
+    result
+}
+
+fn finish_barred_spawn(pid: c_int, wait: &mut SpawnWait) -> Result<BarredChild, SpawnError> {
+    let status = wait.status(libc::WUNTRACED)?;
     if !is_stopped(status) || stop_signal(status) != libc::SIGSTOP {
-        let _ = signal_kill(pid);
-        let _ = wait_for_pid(pid);
         return Err(SpawnError::UnexpectedStop);
     }
     #[cfg(test)]
@@ -735,8 +772,6 @@ fn spawn(
     } != 0
     {
         let error = io::Error::last_os_error().kind();
-        let _ = signal_kill(pid);
-        let _ = wait_for_pid(pid);
         return Err(SpawnError::Ptrace(error));
     }
     #[cfg(test)]
@@ -744,14 +779,10 @@ fn spawn(
 
     if unsafe { libc::kill(pid, libc::SIGCONT) } != 0 {
         let error = io::Error::last_os_error().kind();
-        let _ = signal_kill(pid);
-        let _ = wait_for_pid(pid);
         return Err(SpawnError::Signal(error));
     }
-    let status = wait_for_status_spawn(pid, 0)?;
+    let status = wait.status(0)?;
     if !is_stopped(status) {
-        let _ = signal_kill(pid);
-        let _ = wait_for_pid(pid);
         return Err(SpawnError::UnexpectedStop);
     }
     // SAFETY: pid is this process's stopped tracee; LISTEN preserves its group stop.
@@ -765,25 +796,19 @@ fn spawn(
     } != 0
     {
         let error = io::Error::last_os_error().kind();
-        let _ = signal_kill(pid);
-        let _ = wait_for_pid(pid);
         return Err(SpawnError::Ptrace(error));
     }
     if unsafe { libc::kill(pid, libc::SIGCONT) } != 0 {
         let error = io::Error::last_os_error().kind();
-        let _ = signal_kill(pid);
-        let _ = wait_for_pid(pid);
         return Err(SpawnError::Signal(error));
     }
 
-    let mut status = wait_for_status_spawn(pid, 0)?;
+    let mut status = wait.status(0)?;
     for _ in 0..5 {
         if is_exec_stop(status) {
             break;
         }
         if !is_stopped(status) {
-            let _ = signal_kill(pid);
-            let _ = wait_for_pid(pid);
             return Err(SpawnError::UnexpectedStop);
         }
         // SAFETY: pid is this process's stopped tracee; no pointer is dereferenced.
@@ -797,27 +822,16 @@ fn spawn(
         } != 0
         {
             let error = io::Error::last_os_error().kind();
-            let _ = signal_kill(pid);
-            let _ = wait_for_pid(pid);
             return Err(SpawnError::Ptrace(error));
         }
-        status = wait_for_status_spawn(pid, 0)?;
+        status = wait.status(0)?;
     }
     if !is_exec_stop(status) {
-        let _ = signal_kill(pid);
-        let _ = wait_for_pid(pid);
         return Err(SpawnError::UnexpectedStop);
     }
     #[cfg(test)]
     test_parent_death_checkpoint(ParentDeathCheckpoint::AfterExecStop, pid);
-    let (boot_id, start_ticks) = match start_time_for_spawn(pid as u32) {
-        Ok(generation) => generation,
-        Err(error) => {
-            let _ = signal_kill(pid);
-            let _ = wait_for_pid(pid);
-            return Err(error);
-        }
-    };
+    let (boot_id, start_ticks) = start_time_for_spawn(pid as u32)?;
     Ok(BarredChild {
         generation: ProcessGeneration {
             pid: pid as u32,
@@ -875,6 +889,11 @@ pub fn executed_image_identity(pid: u32) -> Result<ExecutedImageIdentity, ImageI
         image_sha256,
         build_id,
     })
+}
+
+/// Open the kernel's mapped executable, not the current file at its pathname.
+pub fn open_mapped_executable(pid: u32) -> io::Result<File> {
+    File::open(format!("/proc/{pid}/exe"))
 }
 
 /// Enumerate descriptor numbers the kernel reports for a process.
@@ -1211,21 +1230,6 @@ fn signal_kill(pid: c_int) -> Result<(), ProcessControlError> {
         ));
     }
     Ok(())
-}
-
-fn wait_for_status_spawn(pid: c_int, options: c_int) -> Result<c_int, SpawnError> {
-    let mut status = 0;
-    loop {
-        // SAFETY: status points to owned storage and pid is passed by value.
-        let observed = unsafe { libc::waitpid(pid, &mut status, options) };
-        if observed == pid {
-            return Ok(status);
-        }
-        if observed < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(SpawnError::Wait(io::Error::last_os_error().kind()));
-    }
 }
 
 fn wait_for_status(pid: c_int) -> Result<c_int, ProcessControlError> {
@@ -1970,7 +1974,9 @@ mod tests {
             // SAFETY: _exit terminates the forked helper without running destructors.
             unsafe { libc::_exit(exit_code) };
         }
-        let status = wait_for_status_spawn(pid, 0).expect("wait for signal-reset helper");
+        let status = SpawnWait::new(pid, None)
+            .status(0)
+            .expect("wait for signal-reset helper");
         assert!(libc::WIFEXITED(status), "helper did not exit: {status}");
         assert_eq!(libc::WEXITSTATUS(status), 113, "query failure was skipped");
     }

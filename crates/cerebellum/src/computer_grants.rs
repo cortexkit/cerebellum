@@ -275,6 +275,28 @@ impl FilesystemGrantStorage {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Decode an existing store snapshot without opening or changing its file.
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<GrantStoreState, GrantStoreError> {
+        let value: Value =
+            serde_json::from_slice(bytes).map_err(|error| GrantStoreError::Corrupt {
+                detail: error.to_string(),
+            })?;
+        // The version is read before the records, so a file from a newer build
+        // is reported as a version this build does not read rather than as
+        // corruption: the remedy differs (run the newer build, not repair).
+        let Some(version) = value.get("version").and_then(Value::as_u64) else {
+            return Err(GrantStoreError::Corrupt {
+                detail: "version is missing or is not an unsigned integer".to_string(),
+            });
+        };
+        if version != GRANT_STORE_FORMAT.version {
+            return Err(GrantStoreError::UnknownVersion { found: version });
+        }
+        serde_json::from_value(value).map_err(|error| GrantStoreError::Corrupt {
+            detail: error.to_string(),
+        })
+    }
 }
 
 impl GrantStorage for FilesystemGrantStorage {
@@ -297,24 +319,7 @@ impl GrantStorage for FilesystemGrantStorage {
                 })
             }
         }
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|error| GrantStoreError::Corrupt {
-                detail: error.to_string(),
-            })?;
-        // The version is read before the records, so a file from a newer build
-        // is reported as a version this build does not read rather than as
-        // corruption: the remedy differs (run the newer build, not repair).
-        let Some(version) = value.get("version").and_then(Value::as_u64) else {
-            return Err(GrantStoreError::Corrupt {
-                detail: "version is missing or is not an unsigned integer".to_string(),
-            });
-        };
-        if version != GRANT_STORE_FORMAT.version {
-            return Err(GrantStoreError::UnknownVersion { found: version });
-        }
-        serde_json::from_value(value).map_err(|error| GrantStoreError::Corrupt {
-            detail: error.to_string(),
-        })
+        Self::decode_snapshot(&bytes)
     }
 
     fn save(&self, state: &GrantStoreState) -> Result<(), GrantStoreError> {
@@ -2018,7 +2023,6 @@ impl ComputerGrants {
                         crate::consent_card::LOGIN_CARD_LIFETIME,
                         request.carrier.requester_ref().as_deref(),
                         None,
-                        None,
                     ) {
                         Ok(card) => card,
                         Err(_) => return failed(CardEnding::DeliveryFailed),
@@ -2343,7 +2347,6 @@ impl ComputerGrants {
                 &body,
                 deadline,
                 carrier.requester_ref().as_deref(),
-                None,
                 None,
             )
             .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?

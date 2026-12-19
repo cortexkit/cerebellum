@@ -367,6 +367,44 @@ mod tests {
     }
 
     #[test]
+    fn blocked_face_versions_keep_the_neutral_badge_and_tint() {
+        // A stored version changes how the library draws a blocked agent.
+        // The cursor always shows the neutral face, even for these versions.
+        for (kind, previous, next) in [
+            (avatar::WILD, 4, 5),
+            (avatar::WILD_PLUS, 2, 3),
+            (avatar::SPROUTS, 2, 3),
+            (avatar::PIXEL_CRITTERS, 2, 3),
+            (avatar::KNITTED_TOYS, 2, 3),
+            (avatar::SMALL_ROBOTS, 2, 3),
+            (avatar::DRAWN_HEADS, 2, 3),
+        ] {
+            let draw = |version| {
+                let row = AvatarRow {
+                    avatar_type: kind.to_owned(),
+                    version: Some(version),
+                    ..fixture("agent-a")
+                };
+                Cache::default()
+                    .render(&row)
+                    .unwrap_or_else(|| panic!("{kind} v{version} did not render"))
+            };
+            let old = draw(previous);
+            let new = draw(next);
+            assert!(
+                new.pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[3] != 0),
+                "{kind}"
+            );
+            assert!(old.pixels == new.pixels, "{kind}: neutral badge changed");
+            assert_eq!(old.tint, new.tint, "{kind}");
+        }
+    }
+
+    #[test]
     fn stored_avatar_versions_newer_than_the_write_version_draw_badges() {
         let genome = REAL_GENOME.trim();
         let mut cache = Cache::default();

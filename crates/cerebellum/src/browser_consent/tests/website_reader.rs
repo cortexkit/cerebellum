@@ -1,0 +1,969 @@
+use super::*;
+use crate::authorization::{self, AuthorizationRequest, HazardClass, StandingCaller};
+use crate::cingulate_client::desk::{
+    AppliedWebsite, ConsentDesk, RegistryStore, WebsiteEffect, WebsiteScope,
+};
+use crate::management::BrowserGrantChoice::{
+    self, AllSitesAlways, AllSitesThirtyMinutes, OriginAlways, SiteThirtyMinutes,
+};
+use crate::website_access::WebsiteAccessOffer::{self, Browse, Edit, Full};
+
+const FIRST: &str = "https://first.example.org";
+const SECOND: &str = "https://second.example.net";
+const STARTED: u64 = 101;
+const EXPIRES: u64 = STARTED + crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
+
+struct Held;
+impl crate::cingulate_client::live_call::CallHold for Held {
+    fn held(&self) -> bool {
+        true
+    }
+}
+
+fn answer(id: &str, choice: BrowserGrantChoice, at: u64) -> Value {
+    json!({"elicitation_id":id,"state":"answered","answered_choice_id":choice.option_id(),"answered_at_ms":at})
+}
+
+impl Fixture {
+    fn live(&self) -> LiveCall {
+        let facts = self.planes.routes.get(4, 1).unwrap();
+        LiveCall::new(crate::permission_scope::card_stamp(&facts), Arc::new(Held))
+            .unwrap()
+            .with_authorizing_agent(Some("browser-tests".into()))
+    }
+
+    async fn question(
+        &self,
+        origins: &[&str],
+        offer: WebsiteAccessOffer,
+        choices: &[BrowserGrantChoice],
+    ) -> Question {
+        let facts = self.planes.routes.get(4, 1).unwrap();
+        let (_, question) = self
+            .planes
+            .management
+            .open_in_call_browser_grant(
+                &facts.identity.conversation_key,
+                origins.iter().map(|origin| (*origin).into()).collect(),
+                vec![],
+                Some(2),
+                Some("browser-tests"),
+            )
+            .await
+            .unwrap();
+        let mut question = question.unwrap();
+        question
+            .bind_holder(Some(GrantHolder::Head {
+                agent_id: "browser-tests".into(),
+            }))
+            .unwrap();
+        question.freeze_browser_fixture(offer, choices.to_vec());
+        question
+    }
+
+    async fn file(
+        &self,
+        id: &str,
+        origins: &[&str],
+        offer: WebsiteAccessOffer,
+        choices: &[BrowserGrantChoice],
+    ) {
+        let question = self.question(origins, offer, choices).await;
+        let live = self.live();
+        let mut session = self.planes.consent.session(&live).await.unwrap();
+        self.raised(id);
+        let (actual, _) = raise(
+            &self.planes.management,
+            &self.planes.consent,
+            &live,
+            &mut session,
+            CardKind::WebsiteAccessInAdvance,
+            &question,
+            true,
+            false,
+        )
+        .await
+        .unwrap_or_else(|ending| panic!("card {id} ({choices:?}) failed: {ending:?}"));
+        assert_eq!(actual, id);
+    }
+
+    async fn feed(&self, records: Vec<Value>) {
+        self.service.then(
+            "consent.answers",
+            Reply::Result(json!({"records":records,"cursor":3})),
+        );
+        self.service
+            .then("consent.ack", Reply::Result(json!({"cursor":3})));
+        self.call("test.drain", json!({})).await;
+    }
+
+    fn rows(&self) -> Vec<AgentGrant> {
+        let store = self.planes.management.agent_grants();
+        store.live_rows(None, store.now_ms()).unwrap()
+    }
+
+    fn registry_path(&self) -> std::path::PathBuf {
+        self.root.join("registry.json")
+    }
+
+    /// The effect as the live desk, the saved bytes and a re-opened desk
+    /// each read it. All three must agree.
+    fn effect(&self, id: &str) -> Option<WebsiteEffect> {
+        let live = self
+            .planes
+            .consent
+            .raised(id)
+            .unwrap()
+            .lifecycle
+            .website_effect;
+        let saved = FileRegistryStore::new(self.registry_path())
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|card| card.elicitation_id == id)
+            .unwrap()
+            .lifecycle
+            .website_effect;
+        let reopened = ConsentDesk::with_store(
+            Arc::new(ScriptedCingulate::new()),
+            Arc::new(FileRegistryStore::new(self.registry_path())),
+        )
+        .raised(id)
+        .unwrap()
+        .lifecycle
+        .website_effect;
+        assert_eq!(saved, live, "saved bytes differ from the live desk");
+        assert_eq!(
+            reopened, live,
+            "a re-opened desk differs from the live desk"
+        );
+        live
+    }
+
+    /// Raise an in-call card and answer it while the call still holds it.
+    /// `between` runs after the card is filed and before the answer is read.
+    async fn in_call(
+        &self,
+        choice: BrowserGrantChoice,
+        between: impl FnOnce(),
+    ) -> (InCall, BrowserGrantSettlement) {
+        let question = self.question(&[FIRST], Browse, &[choice]).await;
+        let live = self.live();
+        let mut session = self.planes.consent.session(&live).await.unwrap();
+        self.service.then(
+            "consent.request",
+            Reply::Result(json!({"elicitation_id":"held"})),
+        );
+        let (id, completion) = raise(
+            &self.planes.management,
+            &self.planes.consent,
+            &live,
+            &mut session,
+            CardKind::WebsiteAccessInCall,
+            &question,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(id, "held");
+        between();
+        self.clock.advance_ms(2);
+        self.service
+            .then("consent.await", Reply::Result(answer(&id, choice, STARTED)));
+        park(
+            &self.planes,
+            &mut session,
+            &id,
+            completion,
+            HANG_GUARD,
+            std::future::pending(),
+        )
+        .await
+    }
+}
+
+fn applied(
+    scopes: Vec<WebsiteScope>,
+    ceiling: u8,
+    hazards: &[HazardClass],
+    expires: Option<u64>,
+) -> AppliedWebsite {
+    AppliedWebsite {
+        target: BrowserTarget::AgentProfile,
+        scopes,
+        ceiling,
+        hazards: hazards.iter().copied().collect(),
+        started_at_ms: STARTED,
+        expires_no_later_than_ms: expires,
+    }
+}
+
+#[tokio::test]
+async fn a_drained_answer_records_exactly_the_rows_the_store_accepted() {
+    const PORT: &str = "https://first.example.org:8443";
+    let origin = |site: &str| WebsiteScope::Origin(site.into());
+    let cases: [(&[&str], _, _, AppliedWebsite); 6] = [
+        (
+            &[FIRST, SECOND],
+            Browse,
+            SiteThirtyMinutes,
+            applied(vec![origin(FIRST), origin(SECOND)], 2, &[], Some(EXPIRES)),
+        ),
+        (
+            &[PORT],
+            Browse,
+            OriginAlways,
+            applied(vec![origin(PORT)], 2, &[], None),
+        ),
+        (
+            &[FIRST],
+            Full,
+            SiteThirtyMinutes,
+            applied(vec![origin(FIRST)], 4, &HazardClass::ALL, Some(EXPIRES)),
+        ),
+        (
+            &[FIRST],
+            Full,
+            AllSitesThirtyMinutes,
+            applied(vec![WebsiteScope::AllPublicSites], 3, &[], Some(EXPIRES)),
+        ),
+        (
+            &[FIRST],
+            Full,
+            AllSitesAlways,
+            applied(vec![WebsiteScope::AllPublicSites], 3, &[], None),
+        ),
+        (
+            &[FIRST],
+            Browse,
+            OriginAlways,
+            applied(
+                vec![WebsiteScope::Domain("example.org".into())],
+                2,
+                &[],
+                None,
+            ),
+        ),
+    ];
+    for (origins, offer, choice, mut expected) in cases {
+        let fixture = Fixture::new(false);
+        let choices = if choice.all_sites() {
+            vec![SiteThirtyMinutes, choice]
+        } else {
+            vec![choice]
+        };
+        fixture.file("ahead", origins, offer, &choices).await;
+        assert_eq!(
+            fixture.effect("ahead"),
+            None,
+            "a pending card has no effect"
+        );
+        fixture.clock.advance_ms(2);
+        fixture.feed(vec![answer("ahead", choice, STARTED)]).await;
+        let rows = fixture.rows();
+        assert_eq!(rows.len(), expected.scopes.len(), "{choice:?}");
+        for row in &rows {
+            assert_eq!(row.max_level, expected.ceiling);
+            assert_eq!(row.granted_at_ms, expected.started_at_ms);
+            assert_eq!(row.expires_at_ms, expected.expires_no_later_than_ms);
+        }
+        let Some(WebsiteEffect::Applied(mut got)) = fixture.effect("ahead") else {
+            panic!("{choice:?}: no applied effect");
+        };
+        got.scopes.sort_by_key(|scope| format!("{scope:?}"));
+        expected.scopes.sort_by_key(|scope| format!("{scope:?}"));
+        assert_eq!(got, expected, "{choice:?}");
+        assert_eq!(fixture.writes(), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_saved_effect_names_only_the_installed_scope_and_terms() {
+    let fixture = Fixture::new(false);
+    fixture
+        .file("ahead", &[FIRST], Browse, &[SiteThirtyMinutes])
+        .await;
+    fixture.clock.advance_ms(2);
+    fixture
+        .feed(vec![answer("ahead", SiteThirtyMinutes, STARTED)])
+        .await;
+    let raw: Value =
+        serde_json::from_slice(&std::fs::read(fixture.registry_path()).unwrap()).unwrap();
+    let card = raw["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["elicitation_id"] == "ahead")
+        .unwrap();
+    assert_eq!(
+        card["lifecycle"]["website_effect"],
+        json!({"outcome":"applied","target":"agent_profile",
+            "scopes":[{"kind":"origin","value":FIRST}],
+            "ceiling":2,"hazards":[],"started_at_ms":STARTED,
+            "expires_no_later_than_ms":EXPIRES})
+    );
+}
+
+#[tokio::test]
+async fn a_settled_answer_that_installed_nothing_records_not_applied() {
+    for case in [
+        "declined",
+        "expired",
+        "store_refused",
+        "expired_during_save",
+    ] {
+        let fixture = Fixture::new(false);
+        fixture
+            .file("ahead", &[FIRST], Browse, &[SiteThirtyMinutes])
+            .await;
+        fixture.clock.advance_ms(2);
+        let mut record = answer("ahead", SiteThirtyMinutes, STARTED);
+        match case {
+            "declined" => {
+                record["answered_choice_id"] =
+                    json!(fixture.planes.consent.raised("ahead").unwrap().decline_id);
+            }
+            "expired" => fixture.clock.advance_ms(31 * 60_000),
+            "store_refused" => fixture
+                .grant_storage
+                .refuse
+                .store(true, std::sync::atomic::Ordering::SeqCst),
+            _ => {
+                // One millisecond is left when the grant write begins.
+                let now = fixture.planes.management.agent_grants().now_ms();
+                fixture.clock.advance_ms(EXPIRES - 1 - now);
+                *fixture.grant_storage.advance_on_save.lock().unwrap() =
+                    Some(fixture.clock.clone());
+            }
+        }
+        fixture.feed(vec![record.clone()]).await;
+        if case == "expired_during_save" {
+            assert_eq!(fixture.writes(), 1, "the rows were written");
+            assert_eq!(fixture.planes.management.agent_grants().now_ms(), EXPIRES);
+        }
+        assert!(fixture.rows().is_empty(), "{case}");
+        assert_eq!(
+            fixture.effect("ahead"),
+            Some(WebsiteEffect::NotApplied),
+            "{case}"
+        );
+        assert!(fixture.planes.consent.raised("ahead").unwrap().applied);
+        let writes = fixture.writes();
+        fixture.feed(vec![record]).await;
+        assert_eq!(fixture.writes(), writes, "{case}: replay wrote a grant");
+        assert!(fixture.rows().is_empty(), "{case}");
+        assert_eq!(fixture.effect("ahead"), Some(WebsiteEffect::NotApplied));
+    }
+}
+
+#[tokio::test]
+async fn an_in_call_answer_records_its_effect_once_across_replay() {
+    let fixture = Fixture::new(false);
+    let (ended, settled) = fixture.in_call(SiteThirtyMinutes, || {}).await;
+    assert!(matches!(ended, InCall::Settled(Ending::Granted { .. })));
+    assert_eq!(settled, BrowserGrantSettlement::Granted(SiteThirtyMinutes));
+    let expected = Some(WebsiteEffect::Applied(applied(
+        vec![WebsiteScope::Origin(FIRST.into())],
+        2,
+        &[],
+        Some(EXPIRES),
+    )));
+    assert_eq!(fixture.effect("held"), expected);
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    fixture
+        .feed(vec![answer("held", SiteThirtyMinutes, STARTED)])
+        .await;
+    assert_eq!(fixture.rows(), rows);
+    assert_eq!(fixture.writes(), 1);
+    assert_eq!(fixture.effect("held"), expected);
+}
+
+#[tokio::test]
+async fn a_failed_effect_save_keeps_the_grant_and_a_replay_never_reapplies_it() {
+    let fixture = Fixture::new(false);
+    let path = fixture.registry_path();
+    let kept = fixture.root.join("kept.json");
+    let (ended, settled) = fixture
+        .in_call(OriginAlways, || {
+            // The applied mark's registry save cannot replace a directory.
+            std::fs::rename(&path, &kept).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        })
+        .await;
+    assert!(matches!(ended, InCall::Settled(Ending::Granted { .. })));
+    assert_eq!(settled, BrowserGrantSettlement::Granted(OriginAlways));
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(fixture.writes(), 1);
+    let expected = Some(WebsiteEffect::Applied(applied(
+        vec![WebsiteScope::Domain("example.org".into())],
+        2,
+        &[],
+        None,
+    )));
+    assert_eq!(
+        fixture
+            .planes
+            .consent
+            .raised("held")
+            .unwrap()
+            .lifecycle
+            .website_effect,
+        expected
+    );
+    let on_disk = FileRegistryStore::new(kept.clone()).load().unwrap();
+    let held = on_disk
+        .iter()
+        .find(|card| card.elicitation_id == "held")
+        .unwrap();
+    assert_eq!(held.lifecycle.website_effect, None, "unknown until saved");
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&kept, &path).unwrap();
+    fixture
+        .feed(vec![answer("held", OriginAlways, STARTED)])
+        .await;
+    assert_eq!(fixture.rows(), rows);
+    assert_eq!(fixture.writes(), 1, "the replay wrote no grant");
+    assert_eq!(fixture.effect("held"), expected);
+    assert!(fixture.planes.consent.raised("held").unwrap().applied);
+}
+
+#[tokio::test]
+async fn rollback_held_browse_uses_the_service_time_and_never_promotes_to_edit() {
+    let fixture = Fixture::new(false);
+    let question = fixture
+        .question(&[FIRST], Browse, &[SiteThirtyMinutes])
+        .await;
+    let live = fixture.live();
+    let mut session = fixture.planes.consent.session(&live).await.unwrap();
+    fixture.service.then(
+        "consent.request",
+        Reply::Result(json!({"elicitation_id":"held"})),
+    );
+    let (id, completion) = raise(
+        &fixture.planes.management,
+        &fixture.planes.consent,
+        &live,
+        &mut session,
+        CardKind::WebsiteAccessInCall,
+        &question,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    fixture.clock.advance_ms(29 * 60_000);
+    fixture.service.then(
+        "consent.await",
+        Reply::Result(answer(&id, SiteThirtyMinutes, 101)),
+    );
+    let (_, settled) = park(
+        &fixture.planes,
+        &mut session,
+        &id,
+        completion,
+        HANG_GUARD,
+        std::future::pending(),
+    )
+    .await;
+    assert_eq!(settled, BrowserGrantSettlement::Granted(SiteThirtyMinutes));
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].max_level, 2);
+    assert_eq!(rows[0].granted_at_ms, 101);
+    assert_eq!(rows[0].expires_at_ms, Some(1_800_101));
+    authorization::with_standing_caller(Some(StandingCaller { holder: rows[0].holder.clone() }), async {
+        let grants = fixture.planes.management.browser_grants();
+        let grants = grants.lock().await;
+        let read = grants.authorize_document(AuthorizationRequest::snapshot("conv", "read", "browser-tests"), FIRST, false).unwrap();
+        assert!(grants.commit(&read).is_ok());
+        use crate::classification::{classify_click, ElementClassificationInput, NodeIdentityInput, NonTypeClassificationInput, TargetKind};
+        let target = classify_click(&NonTypeClassificationInput::new(1,
+            ElementClassificationInput::new(NodeIdentityInput::new("target", "frame", 1), TargetKind::Input).input_type("text"), FIRST)).unwrap();
+        let typing = AuthorizationRequest {
+            conversation_key: "conv", action: authorization::Action::Type,
+            requested_severity: authorization::Action::Type.floor(), invocation_id: "type",
+            bind_identity: "browser-tests", signed_in_profile: "default", classification: Some(&target),
+        };
+        assert!(matches!(grants.authorize_document(typing, FIRST, false),
+            Err(authorization::AuthorizationError::NoGrantForAction { required, .. }) if required.tier == 3));
+    }).await;
+    fixture.clock.advance_ms(60_001);
+    assert!(fixture.rows().is_empty());
+}
+
+#[tokio::test]
+async fn rollback_mixed_full_grants_only_the_frozen_public_edit_alternative() {
+    let fixture = Fixture::new(false);
+    fixture
+        .file(
+            "mixed",
+            &[FIRST, SECOND],
+            Full,
+            &[SiteThirtyMinutes, AllSitesThirtyMinutes],
+        )
+        .await;
+    fixture.clock.advance_ms(10);
+    fixture
+        .feed(vec![answer("mixed", AllSitesThirtyMinutes, 105)])
+        .await;
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].subject, GrantSubject::AllSites);
+    assert_eq!(rows[0].max_level, 3);
+    assert!(rows[0].hazards.is_empty());
+    assert_eq!(rows[0].expires_at_ms, Some(1_800_105));
+}
+
+#[tokio::test]
+async fn rollback_rejects_a_frozen_offer_if_delivery_would_remove_a_grant_id() {
+    let fixture = Fixture::new(false);
+    let question = fixture
+        .question(&[FIRST], Full, &[SiteThirtyMinutes, AllSitesThirtyMinutes])
+        .await;
+    fixture.service.report_features(None);
+    let live = fixture.live();
+    let mut session = fixture.planes.consent.session(&live).await.unwrap();
+    let result = raise(
+        &fixture.planes.management,
+        &fixture.planes.consent,
+        &live,
+        &mut session,
+        CardKind::WebsiteAccessInAdvance,
+        &question,
+        true,
+        false,
+    )
+    .await;
+    assert!(matches!(result, Err(Ending::DeliveryFailed)));
+    assert!(fixture.service.methods().is_empty());
+    assert_eq!(
+        fixture
+            .planes
+            .management
+            .browser_grant_pending_count()
+            .await,
+        0
+    );
+    assert!(fixture.rows().is_empty());
+}
+
+#[tokio::test]
+async fn the_same_site_in_both_browsers_has_independent_answer_order() {
+    use crate::cingulate_client::{desk::UserBrowserGrant, subject};
+    use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
+    let fixture = Fixture::new(false);
+    let live = fixture.live();
+    let desk = &fixture.planes.consent;
+    let store = fixture.planes.management.agent_grants();
+    let intent = UserBrowserGrant {
+        holder: GrantHolder::Head {
+            agent_id: "browser-tests".into(),
+        },
+        origin: FIRST.into(),
+        severity: Edit.severity(),
+        hazards: Default::default(),
+        first_insert_choices: Vec::new(),
+    };
+    let ids = vec![SiteThirtyMinutes.option_id().into()];
+    let subject = encode(
+        &subject::user_browser_site(FIRST),
+        ids.clone(),
+        WebsiteGrantTerms {
+            severity: intent.severity,
+            hazards: intent.hazards.clone(),
+        },
+        false,
+    )
+    .unwrap();
+    let observed = desk
+        .begin_website_raise(live.session(), &subject, &ids, &intent, store)
+        .unwrap();
+    let body = crate::user_browser::site_question_with_choices(
+        FIRST,
+        3,
+        &intent.hazards,
+        &[SiteThirtyMinutes],
+        false,
+    );
+    let request = consent_request(
+        CardKind::UserBrowserSite,
+        &body,
+        Duration::from_secs(60),
+        None,
+        None,
+    )
+    .unwrap();
+    fixture.raised("chrome");
+    let mut session = desk.session(&live).await.unwrap();
+    let id = session.raise_detached(request, &subject).await.unwrap();
+    observed
+        .register(&desk.raised(&id).unwrap(), store)
+        .unwrap();
+    fixture
+        .file("agent", &[FIRST], Browse, &[SiteThirtyMinutes])
+        .await;
+    fixture.clock.advance_ms(10);
+    fixture
+        .feed(vec![
+            answer("chrome", SiteThirtyMinutes, 105),
+            answer("agent", SiteThirtyMinutes, 104),
+        ])
+        .await;
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 2);
+    for (target, id, tier, at) in [
+        (BrowserTarget::UserBrowser, "chrome", 3, 105),
+        (BrowserTarget::AgentProfile, "agent", 2, 104),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row.browser_target == Some(target))
+            .unwrap();
+        assert_eq!(row.subject, GrantSubject::Origin(FIRST.into()));
+        assert_eq!(row.card_ref.as_deref(), Some(id));
+        assert_eq!(row.max_level, tier);
+        assert_eq!(row.granted_at_ms, at);
+    }
+}
+
+#[tokio::test]
+async fn held_calls_join_asked_ahead_only_on_equal_frozen_terms() {
+    let fixture = Fixture::new(false);
+    fixture
+        .file("ahead", &[FIRST, SECOND], Browse, &[SiteThirtyMinutes])
+        .await;
+    let question = fixture
+        .question(&[SECOND, FIRST], Browse, &[SiteThirtyMinutes])
+        .await;
+    let live = fixture.live();
+    let mut session = fixture.planes.consent.session(&live).await.unwrap();
+    let (id, _) = raise(
+        &fixture.planes.management,
+        &fixture.planes.consent,
+        &live,
+        &mut session,
+        CardKind::WebsiteAccessInCall,
+        &question,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(id, "ahead");
+    assert_eq!(
+        fixture.service.methods(),
+        ["consent.request", "consent.detach"]
+    );
+    fixture
+        .file("unlike", &[FIRST, SECOND], Edit, &[SiteThirtyMinutes])
+        .await;
+    assert_eq!(
+        fixture
+            .planes
+            .management
+            .browser_grant_pending_count()
+            .await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn overlap_requires_a_complete_feed_in_answer_order() {
+    for duplicate in [false, true] {
+        let fixture = Fixture::new(false);
+        fixture
+            .file("first", &[FIRST], Browse, &[SiteThirtyMinutes])
+            .await;
+        fixture
+            .file("second", &[FIRST, SECOND], Edit, &[SiteThirtyMinutes])
+            .await;
+        fixture.clock.advance_ms(10);
+        let first = answer("first", SiteThirtyMinutes, 102);
+        fixture.service.then(
+            "consent.answers",
+            Reply::Result(json!({"records":[first],"cursor":90,"continuation":90})),
+        );
+        fixture.service.then(
+            "consent.answers",
+            Reply::Result(
+                json!({"records":[answer("second", SiteThirtyMinutes, 103)], "cursor":91,
+            "continuation": if duplicate { Some(91) } else { None }}),
+            ),
+        );
+        if duplicate {
+            // A duplicate elsewhere in the walk invalidates both rows' proof,
+            // not the isolated first insert from a different card id.
+            let unrelated = json!({"elicitation_id":"untracked","state":"expired"});
+            fixture.service.then(
+                "consent.answers",
+                Reply::Result(json!({"records":[unrelated, unrelated], "cursor":93})),
+            );
+        }
+        fixture
+            .service
+            .then("consent.ack", Reply::Result(json!({"cursor":93})));
+        fixture.call("test.drain", json!({})).await;
+        let rows = fixture.rows();
+        assert_eq!(rows.len(), if duplicate { 1 } else { 2 });
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.subject == GrantSubject::Origin(FIRST.into()))
+                .unwrap()
+                .max_level,
+            if duplicate { 2 } else { 3 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn later_answer_then_revoke_does_not_restore_delayed_older_batch() {
+    let fixture = Fixture::new(false);
+    fixture
+        .file("older", &[FIRST, SECOND], Full, &[SiteThirtyMinutes])
+        .await;
+    fixture
+        .file("newer", &[FIRST], Browse, &[SiteThirtyMinutes])
+        .await;
+    fixture.clock.advance_ms(10);
+    fixture
+        .feed(vec![answer("newer", SiteThirtyMinutes, 104)])
+        .await;
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    let store = fixture.planes.management.agent_grants();
+    assert!(store.revoke(&rows[0].id, store.now_ms()).unwrap());
+    let writes = fixture.writes();
+    fixture
+        .feed(vec![answer("older", SiteThirtyMinutes, 103)])
+        .await;
+    assert!(fixture.rows().is_empty());
+    assert_eq!(fixture.writes(), writes);
+    // Neither receipt grants anything now. Only the newer answer ever did.
+    use crate::cingulate_client::desk::{RegistryStore, WebsiteEffect};
+    let cards = FileRegistryStore::new(fixture.root.join("registry.json"))
+        .load()
+        .unwrap();
+    let effect = |id: &str| {
+        let card = cards.iter().find(|card| card.elicitation_id == id).unwrap();
+        assert!(card.applied && card.lifecycle.answered, "{id}");
+        card.lifecycle.website_effect.clone()
+    };
+    assert!(matches!(effect("newer"), Some(WebsiteEffect::Applied(_))));
+    assert_eq!(effect("older"), Some(WebsiteEffect::NotApplied));
+}
+
+#[tokio::test]
+async fn a_request_after_revoke_can_observe_the_absence_and_exact_receipt() {
+    let fixture = Fixture::new(false);
+    fixture
+        .file("older", &[FIRST, SECOND], Full, &[SiteThirtyMinutes])
+        .await;
+    fixture
+        .file("newer", &[FIRST], Browse, &[SiteThirtyMinutes])
+        .await;
+    fixture.clock.advance_ms(10);
+    fixture
+        .feed(vec![answer("newer", SiteThirtyMinutes, 104)])
+        .await;
+    let store = fixture.planes.management.agent_grants();
+    let rows = fixture.rows();
+    assert!(store.revoke(&rows[0].id, store.now_ms()).unwrap());
+    fixture
+        .file("fresh", &[FIRST], Edit, &[SiteThirtyMinutes])
+        .await;
+    fixture.clock.advance_ms(10);
+    fixture
+        .feed(vec![answer("fresh", SiteThirtyMinutes, 113)])
+        .await;
+    fixture
+        .feed(vec![answer("older", SiteThirtyMinutes, 103)])
+        .await;
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].card_ref.as_deref(), Some("fresh"));
+    assert_eq!(rows[0].max_level, 3);
+}
+
+#[tokio::test]
+async fn always_deduplicates_two_eligible_hosts_of_one_domain() {
+    let fixture = Fixture::new(false);
+    fixture
+        .file(
+            "domain",
+            &["https://a.example.org", "https://b.example.org"],
+            Browse,
+            &[OriginAlways],
+        )
+        .await;
+    fixture.clock.advance_ms(5);
+    fixture
+        .feed(vec![answer("domain", OriginAlways, 104)])
+        .await;
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].subject, GrantSubject::Domain("example.org".into()));
+    assert_eq!(rows[0].expires_at_ms, None);
+}
+
+#[tokio::test]
+async fn rollback_asked_ahead_has_no_grant_when_the_memory_record_is_lost() {
+    for choice in [SiteThirtyMinutes, AllSitesThirtyMinutes] {
+        let mut fixture = Fixture::new(false);
+        let choices = [SiteThirtyMinutes, AllSitesThirtyMinutes];
+        fixture.file("lost", &[FIRST], Browse, &choices).await;
+        let store = Arc::new(
+            AgentGrants::open(
+                fixture.grant_storage.clone(),
+                fixture.grant_storage.as_ref(),
+                Some("machine-test".into()),
+            )
+            .with_clock(fixture.clock.clone())
+            .with_test_website_clock(),
+        );
+        fixture.planes.management = Arc::new(
+            ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
+                .with_agent_grants(store),
+        );
+        fixture.planes = fixture.planes.clone().with_cingulate(
+            Arc::new(fixture.service.clone()),
+            Arc::new(FileRegistryStore::new(fixture.root.join("registry.json"))),
+        );
+        assert!(fixture.planes.consent.raised("lost").is_some());
+        assert!(
+            !fixture
+                .planes
+                .management
+                .browser_grant_question_open("lost")
+                .await
+        );
+        fixture.clock.advance_ms(5);
+        let record = answer("lost", choice, 104);
+        fixture
+            .service
+            .then("consent.get", Reply::Result(record.clone()));
+        fixture.feed(vec![record]).await;
+        assert!(fixture.rows().is_empty());
+        fixture.file("fresh", &[FIRST], Browse, &choices).await;
+        fixture.clock.advance_ms(2);
+        fixture.feed(vec![answer("fresh", choice, 106)]).await;
+        let [row] = fixture.rows().try_into().unwrap();
+        assert_eq!(row.card_ref.as_deref(), Some("fresh"));
+    }
+}
+
+#[tokio::test]
+async fn legacy_batch_with_one_conflicting_row_inserts_neither_site() {
+    let fixture = Fixture::new(false);
+    fixture.raised("legacy");
+    let opened = fixture
+        .call(
+            crate::management::OPEN_GRANT,
+            json!({"origins":[FIRST,SECOND],"hazards":[]}),
+        )
+        .await;
+    assert_eq!(opened["ask_id"], "legacy");
+    let conflicting = fixture.grant(GrantSubject::Origin(SECOND.into()), None);
+    let writes = fixture.writes();
+    fixture
+        .feed(vec![
+            json!({"elicitation_id":"legacy","state":"answered","answered_choice_id":"allow_30m"}),
+        ])
+        .await;
+    assert_eq!(fixture.rows(), [conflicting]);
+    assert_eq!(fixture.writes(), writes);
+}
+
+#[tokio::test]
+async fn removed_private_origin_shapes_only_the_choices_it_still_needs() {
+    let fixture = Fixture::new(false);
+    let private = "http://127.0.0.1:8080";
+    let mut existing = fixture.grant(GrantSubject::Origin(private.into()), Some(500));
+    let store = fixture.planes.management.agent_grants();
+    existing.max_level = 3;
+    store.seed_grant(existing, store.now_ms()).unwrap();
+    fixture.raised("uncovered");
+    let opened = fixture
+        .call(
+            crate::management::OPEN_GRANT,
+            json!({"origins":[private,FIRST],"severity_tier":3,"hazards":[]}),
+        )
+        .await;
+    assert_eq!(
+        opened,
+        crate::management::website_offer::website_pending_reply("uncovered")
+    );
+    let request = &fixture.service.calls()[0].1;
+    assert_eq!(request["scope"], json!({"origins":[FIRST],"tier":3}));
+    assert!(request["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|option| option["id"] == AllSitesThirtyMinutes.option_id()));
+    fixture.clock.advance_ms(500);
+    fixture
+        .feed(vec![answer("uncovered", AllSitesThirtyMinutes, 599)])
+        .await;
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].subject, GrantSubject::AllSites);
+    assert_eq!(rows[0].max_level, 3);
+    let demand = |origin: &str| crate::agent_grants::GrantDemand::Browser {
+        target: BrowserTarget::AgentProfile,
+        origin: origin.into(),
+        severity: authorization::Severity::new(3, false, false),
+        hazards: Default::default(),
+    };
+    assert!(store
+        .authorize(&rows[0].holder, demand(FIRST))
+        .unwrap()
+        .is_live());
+    assert!(store.authorize(&rows[0].holder, demand(private)).is_none());
+}
+
+#[tokio::test]
+async fn always_on_a_trailing_dot_host_covers_the_page_that_asked() {
+    for (origin, saved) in [
+        (
+            "https://shop.example.org.",
+            GrantSubject::Origin("https://shop.example.org.".into()),
+        ),
+        (
+            "https://shop.example.org",
+            GrantSubject::Domain("example.org".into()),
+        ),
+    ] {
+        let fixture = Fixture::new(false);
+        fixture
+            .file("always", &[origin], Browse, &[OriginAlways])
+            .await;
+        fixture.clock.advance_ms(5);
+        fixture
+            .feed(vec![answer("always", OriginAlways, 104)])
+            .await;
+        let rows = fixture.rows();
+        assert_eq!(rows.len(), 1, "{origin}");
+        assert_eq!(rows[0].subject, saved, "{origin}");
+        assert_eq!(rows[0].expires_at_ms, None);
+        authorization::with_standing_caller(
+            Some(StandingCaller {
+                holder: rows[0].holder.clone(),
+            }),
+            async {
+                let grants = fixture.planes.management.browser_grants();
+                let grants = grants.lock().await;
+                // The page that produced the card is covered.
+                let read = grants.authorize_document(
+                    AuthorizationRequest::snapshot("conv", "read", "browser-tests"),
+                    origin,
+                    false,
+                );
+                assert!(read.is_ok(), "{origin}: {:?}", read.as_ref().err());
+            },
+        )
+        .await;
+    }
+}

@@ -47,6 +47,7 @@ pub(super) struct DomIndexes {
     pub(super) base_href: Option<String>,
     pub(super) document_order: Vec<Option<usize>>,
     pub(super) preceding_text_inputs: Vec<usize>,
+    contenteditable: Vec<Option<bool>>,
 }
 struct PreparedDocument {
     nodes: Vec<RawDomNode>,
@@ -239,6 +240,36 @@ pub(super) fn classify_refs(
     }
 }
 
+impl DomClassificationContext<'_> {
+    pub(super) fn with_native_input_effects(
+        &self,
+        record: NonTypeClassificationRecord,
+        hit: &RawDomNode,
+    ) -> Result<NonTypeClassificationRecord, ClassificationUnavailable> {
+        let backend_node_id = record.activation_backend_node_id;
+        let target = *self
+            .by_backend_id
+            .get(&backend_node_id)
+            .ok_or(ClassificationUnavailable::TargetNotInDocument { backend_node_id })?;
+        let node = &self.nodes[target];
+        let editable = self.indexes.contenteditable[target].ok_or(
+            ClassificationUnavailable::ComposedParentCycle {
+                node_id: node.node_id,
+            },
+        )?;
+        let mut record = record.with_native_input_tag(&hit.local_name);
+        record.native_multiline = match node.local_name.as_str() {
+            "textarea" => {
+                !node.attributes.contains_key("readonly")
+                    && !node.attributes.contains_key("disabled")
+            }
+            "input" | "button" | "select" | "option" | "area" | "summary" => false,
+            _ => editable,
+        };
+        Ok(record)
+    }
+}
+
 #[cfg(test)]
 pub(super) fn test_refs(nodes: &[RawDomNode], target: &str, frame: &str) -> Vec<RefRecord> {
     nodes
@@ -256,6 +287,55 @@ pub(super) fn test_refs(nodes: &[RawDomNode], target: &str, frame: &str) -> Vec<
             classification: Err(ClassificationUnavailable::NotCaptured),
         })
         .collect()
+}
+
+fn index_contenteditable(nodes: &CountedNodes<'_>, parents: &[Option<usize>]) -> Vec<Option<bool>> {
+    let mut resolved = vec![None; parents.len()];
+    let mut entered = vec![false; parents.len()];
+    let mut path = Vec::new();
+    for start in 0..parents.len() {
+        let mut current = Some(start);
+        let mut inherited = loop {
+            nodes.work.step();
+            let Some(index) = current else {
+                break Some(false);
+            };
+            if entered[index] {
+                // An unfinished path or a path into a known cycle has no result.
+                break resolved[index];
+            }
+            entered[index] = true;
+            path.push(index);
+            current = parents[index];
+        };
+        // Resolve parents first even when CDP listed descendants first. Each node
+        // joins a path at most once, so shared ancestors are not walked again.
+        for index in path.drain(..).rev() {
+            inherited =
+                inherited.map(|parent| local_contenteditable(&nodes[index]).unwrap_or(parent));
+            resolved[index] = inherited;
+        }
+    }
+    resolved
+}
+
+fn local_contenteditable(node: &RawDomNode) -> Option<bool> {
+    // The parent index uses DOM parents, not assigned slots. A shadow root
+    // starts a new inheritance scope, and invalid attribute values inherit.
+    if node.local_name == "#document-fragment" {
+        return Some(false);
+    }
+    let value = node.attributes.get("contenteditable")?;
+    if value.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else if value.is_empty()
+        || value.eq_ignore_ascii_case("true")
+        || value.eq_ignore_ascii_case("plaintext-only")
+    {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 impl PreparedDocument {
@@ -293,6 +373,7 @@ impl PreparedDocument {
             .iter()
             .map(|node| node.parent_id.and_then(|id| by_node.get(&id).copied()))
             .collect::<Vec<_>>();
+        let contenteditable = index_contenteditable(&counted, &parents);
         // Cache the nearest DOM form independently of explicit form attributes:
         // assigning a control to a form does not make it a form ancestor.
         let mut nearest = vec![None; nodes.len()];
@@ -426,6 +507,7 @@ impl PreparedDocument {
                 base_href,
                 document_order,
                 preceding_text_inputs,
+                contenteditable,
             },
         })
     }
@@ -434,7 +516,243 @@ impl PreparedDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authorization::{self, Action, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE};
+    use crate::browser::keys::Key;
     use serde_json::json;
+
+    fn classify(dom: &Value, backend: u64) -> NonTypeClassificationRecord {
+        super::super::classify_flattened_document(
+            dom.as_object().unwrap(),
+            &BackendNodeIdentity::new("target", "frame", backend).unwrap(),
+            1,
+            "https://example.com",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn native_reset_uses_the_activation_target_but_not_the_frozen_record() {
+        let mut dom = json!({"nodes":[
+            {"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"#document"},
+            {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"localName":"form","attributes":[]},
+            {"nodeId":3,"backendNodeId":3,"parentId":2,"nodeType":1,"localName":"button","attributes":["id","reset","type","ReSeT"]},
+            {"nodeId":4,"backendNodeId":4,"parentId":3,"nodeType":1,"localName":"span","attributes":[]},
+            {"nodeId":5,"backendNodeId":5,"parentId":2,"nodeType":1,"localName":"label","attributes":["for","reset"]},
+            {"nodeId":6,"backendNodeId":6,"parentId":5,"nodeType":3,"localName":"#text"},
+            {"nodeId":7,"backendNodeId":7,"parentId":2,"nodeType":1,"localName":"a","attributes":["href","/next"]}
+        ]});
+        let reset = classify(&dom, 3);
+        assert_eq!(reset.effective_input_type, None);
+        for backend in [3, 4, 5, 6] {
+            let record = classify(&dom, backend);
+            assert_eq!(
+                record.activation_target_identity,
+                reset.activation_target_identity
+            );
+            for (action, key) in [
+                (Action::Click, None),
+                (Action::ClickPoint, None),
+                (Action::Click, Some(Key::Enter)),
+            ] {
+                assert_eq!(
+                    authorization::site_input_floor(action, Some(&record), key, false).tier,
+                    MUTATE_REVERSIBLE
+                );
+            }
+            assert_eq!(
+                authorization::site_input_floor(
+                    Action::Click,
+                    Some(&record),
+                    Some(Key::Tab),
+                    false
+                )
+                .tier,
+                OBSERVE
+            );
+        }
+        dom["nodes"][2]["attributes"][3] = json!("button");
+        let ordinary = classify(&dom, 3);
+        for (record, tier) in [
+            (&ordinary, authorization::COMPOSE),
+            (&classify(&dom, 7), OBSERVE),
+        ] {
+            assert_eq!(
+                authorization::site_input_floor(Action::Click, Some(record), None, false).tier,
+                OBSERVE
+            );
+            assert_eq!(Key::Enter.policy(record).unwrap().severity.tier, tier);
+        }
+        assert_eq!(
+            reset.canonical_bytes().unwrap(),
+            ordinary.canonical_bytes().unwrap()
+        );
+        assert_eq!(reset.fingerprint(), ordinary.fingerprint());
+        assert_ne!(reset, ordinary);
+        assert!(classification::verify_classification_equality(&ordinary, &reset).is_err());
+
+        dom["nodes"][2]["attributes"][3] = json!("submit");
+        let submit = classify(&dom, 3);
+        assert_eq!(submit.required_tier, MUTATE_DURABLE);
+        assert_eq!(
+            Key::Enter.policy(&submit).unwrap().severity.tier,
+            MUTATE_DURABLE
+        );
+    }
+
+    #[test]
+    fn native_multiline_inherits_editability_and_rechecks_it_without_changing_canonical_bytes() {
+        let mut dom = json!({"nodes":[
+            {"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"#document"},
+            {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"localName":"div","attributes":["contenteditable","TRUE"]},
+            {"nodeId":3,"backendNodeId":3,"parentId":2,"nodeType":1,"localName":"div","attributes":["contenteditable","inherit"]},
+            {"nodeId":4,"backendNodeId":4,"parentId":3,"nodeType":1,"localName":"div","attributes":[]},
+            {"nodeId":5,"backendNodeId":5,"parentId":1,"nodeType":1,"localName":"textarea","attributes":["readonly",""]}
+        ]});
+        assert!(classify(&dom, 2).native_multiline);
+        let inherited = classify(&dom, 4);
+        assert!(inherited.native_multiline);
+        assert!(!classify(&dom, 5).native_multiline);
+        dom["nodes"][2]["attributes"][1] = json!("false");
+        let blocked = classify(&dom, 4);
+        assert!(!blocked.native_multiline);
+        assert_eq!(
+            inherited.canonical_bytes().unwrap(),
+            blocked.canonical_bytes().unwrap()
+        );
+        assert!(!Key::Enter.matches_classification(&blocked, &inherited));
+    }
+
+    fn deep_editable_nodes(depth: u64, leaves: u64) -> Vec<RawDomNode> {
+        // Flattened captures can list all the leaves before the shared trunk.
+        (1..=depth + leaves)
+            .rev()
+            .map(|id| RawDomNode {
+                node_id: id,
+                parent_id: (id > 1).then_some((id - 1).min(depth)),
+                backend_node_id: id,
+                local_name: "div".into(),
+                attributes: if id == 1 {
+                    HashMap::from([("contenteditable".into(), "plaintext-only".into())])
+                } else {
+                    HashMap::new()
+                },
+                assigned_slot_backend_node_id: None,
+            })
+            .collect()
+    }
+
+    fn native_effects(
+        document: &PreparedDocument,
+        work: &Work,
+        backend: u64,
+    ) -> Result<NonTypeClassificationRecord, ClassificationUnavailable> {
+        let context = DomClassificationContext {
+            nodes: CountedNodes::new(&document.nodes, work),
+            indexes: &document.indexes,
+            by_node_id: &document.by_node,
+            by_backend_id: &document.by_backend,
+            target_id: "target",
+            frame_id: "frame",
+            current_origin: "https://example.com",
+        };
+        let target = ElementClassificationInput::new(
+            NodeIdentityInput::new("target", "frame", backend),
+            TargetKind::Other,
+        );
+        let record = classification::classify_click(&NonTypeClassificationInput::new(
+            1,
+            target,
+            context.current_origin,
+        ))
+        .unwrap();
+        context.with_native_input_effects(record, &document.nodes[0])
+    }
+
+    #[test]
+    fn native_multiline_lookup_does_not_walk_shared_ancestors() {
+        const DEPTH: u64 = 128;
+        const LEAVES: u64 = 128;
+        let work = Work;
+        let document = PreparedDocument::new(deep_editable_nodes(DEPTH, LEAVES), &work).unwrap();
+        NODE_READS.with(|reads| reads.set(0));
+        for backend in DEPTH + 1..=DEPTH + LEAVES {
+            assert!(
+                native_effects(&document, &work, backend)
+                    .unwrap()
+                    .native_multiline
+            );
+        }
+        let reads = NODE_READS.with(Cell::get);
+        assert!(
+            reads <= LEAVES as usize,
+            "read {reads} DOM nodes for {LEAVES} lookups"
+        );
+    }
+
+    #[test]
+    fn native_multiline_missing_activation_backend_is_a_typed_refusal() {
+        let work = Work;
+        let document = PreparedDocument::new(deep_editable_nodes(2, 1), &work).unwrap();
+        assert!(matches!(
+            native_effects(&document, &work, 4),
+            Err(ClassificationUnavailable::TargetNotInDocument { backend_node_id: 4 })
+        ));
+    }
+
+    #[test]
+    fn native_multiline_index_work_is_linear_on_deep_shared_ancestry() {
+        for size in [128, 256] {
+            let nodes = deep_editable_nodes(size, size);
+            let parents = nodes
+                .iter()
+                .map(|node| node.parent_id.map(|id| nodes.len() - id as usize))
+                .collect::<Vec<_>>();
+            let work = Work;
+            let counted = CountedNodes::new(&nodes, &work);
+            NODE_READS.with(|reads| reads.set(0));
+            let editable = index_contenteditable(&counted, &parents);
+            let steps = NODE_READS.with(Cell::get);
+            assert_eq!(editable, vec![Some(true); nodes.len()]);
+            assert!(
+                (nodes.len()..=nodes.len() * 4).contains(&steps),
+                "the editability index took {steps} steps for {} nodes",
+                nodes.len()
+            );
+        }
+    }
+
+    #[test]
+    fn native_multiline_inheritance_stops_at_a_shadow_root() {
+        let dom = json!({"nodes":[
+            {"nodeId":7,"backendNodeId":7,"parentId":2,"nodeType":1,"localName":"div","attributes":[]},
+            {"nodeId":6,"backendNodeId":6,"parentId":5,"nodeType":1,"localName":"div","attributes":[]},
+            {"nodeId":5,"backendNodeId":5,"parentId":3,"nodeType":1,"localName":"div","attributes":["contenteditable",""]},
+            {"nodeId":4,"backendNodeId":4,"parentId":3,"nodeType":1,"localName":"div","attributes":[]},
+            {"nodeId":3,"backendNodeId":3,"nodeType":11,"localName":"#document-fragment"},
+            {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"localName":"div","attributes":["contenteditable","true"],"shadowRoots":[{"nodeId":3}]},
+            {"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"#document"}
+        ]});
+        assert!(!classify(&dom, 4).native_multiline);
+        assert!(classify(&dom, 6).native_multiline);
+        assert!(classify(&dom, 7).native_multiline);
+    }
+
+    #[test]
+    fn native_multiline_refuses_physical_cycles_even_with_explicit_editability() {
+        let work = Work;
+        let mut nodes = deep_editable_nodes(2, 1);
+        nodes[2].parent_id = Some(2);
+        nodes[0]
+            .attributes
+            .insert("contenteditable".into(), "true".into());
+        let document = PreparedDocument::new(nodes, &work).unwrap();
+        for backend in [1, 2, 3] {
+            assert!(matches!(
+                native_effects(&document, &work, backend),
+                Err(ClassificationUnavailable::ComposedParentCycle { .. })
+            ));
+        }
+    }
 
     fn settings_nodes(links: usize) -> Vec<RawDomNode> {
         let mut raw = vec![

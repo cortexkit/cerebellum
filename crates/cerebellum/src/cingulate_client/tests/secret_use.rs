@@ -76,7 +76,6 @@ fn request() -> CardRequest {
         Duration::from_secs(123),
         Some("not-sent"),
         Some("not-sent"),
-        Some("not-sent"),
     )
     .unwrap()
 }
@@ -118,6 +117,7 @@ fn dedicated_filing_stays_closed_for_every_generic_feature_combination() {
         "expires_in_ms",
         "late_execution",
         "requester_ref",
+        "at_console",
     ] {
         let mut params = request().params;
         params[extra] = json!("forbidden");
@@ -125,7 +125,6 @@ fn dedicated_filing_stays_closed_for_every_generic_feature_combination() {
             CardKind::SecretUse,
             &json!({"params": params}),
             Duration::ZERO,
-            None,
             None,
             None
         )
@@ -137,7 +136,6 @@ fn dedicated_filing_stays_closed_for_every_generic_feature_combination() {
         CardKind::SecretUse,
         &json!({"params": params}),
         Duration::ZERO,
-        None,
         None,
         None
     )

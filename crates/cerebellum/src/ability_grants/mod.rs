@@ -18,6 +18,7 @@ pub use coverage::{AllowedReach, OutOfReach};
 pub(crate) use invocation::{GuardRefusal, InvocationGuard};
 pub use removal::{MissingAbility, NamedResolution};
 pub use row::{AppReach, GrantRow, LinuxIdentity, MacosIdentity, Picks, Reach, WindowsIdentity};
+pub(crate) use storage::ABILITY_GRANTS_FORMAT;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -27,6 +28,12 @@ use std::sync::{Mutex, MutexGuard, Weak};
 use storage::Filesystem;
 
 pub const STORE_FILE: &str = "ability-grants.json";
+
+/// Validate a snapshot with the store's own strict decoder without opening it.
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+pub(crate) fn validate_store_snapshot(bytes: &[u8]) -> Result<(), StoreError> {
+    Filesystem::validate_snapshot(bytes)
+}
 
 #[derive(Debug)]
 pub enum StoreError {

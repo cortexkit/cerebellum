@@ -17,7 +17,15 @@ fn main() {
     println!("cargo:rerun-if-changed=Info.plist");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let plist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Info.plist");
+        // libc requests libiconv even though this helper uses none of its
+        // symbols. Drop unused libraries, but keep the frameworks whose
+        // classes we look up at runtime, without direct linker references.
         for arg in [
+            "-dead_strip_dylibs",
+            "-needed_framework",
+            "EventKit",
+            "-needed_framework",
+            "Foundation",
             "-sectcreate",
             "__TEXT",
             "__info_plist",

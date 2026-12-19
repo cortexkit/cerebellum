@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
+mod launch_attempts;
+
 struct FakePipe(Arc<AtomicBool>);
 
 impl CdpPipeIo for FakePipe {
@@ -128,7 +130,8 @@ async fn launch(
 ) -> (String, Arc<AtomicBool>) {
     let id = launch_slot(planes, identity);
     let (browser, exited) = fake_browser();
-    let reply = publish_browser_launch(planes, identity, config, &id, browser).await;
+    let pending = browser_session::PendingBrowser::new(browser, config);
+    let reply = publish_browser_launch(planes, identity, config, &id, pending).await;
     assert_eq!(reply["outcome"], "launched", "{reply}");
     (id, exited)
 }
@@ -159,8 +162,9 @@ async fn page_calls_cannot_be_admitted_until_the_relaunch_context_is_installed()
     let lane = planes.browser.lane_for_test(key).await;
     let id = launch_slot(&planes, identity);
     let (browser, _) = fake_browser();
+    let pending = browser_session::PendingBrowser::new(browser, &config);
     let mut launch = std::pin::pin!(publish_browser_launch(
-        &planes, identity, &config, &id, browser
+        &planes, identity, &config, &id, pending
     ));
     assert_eq!(
         launch

@@ -13,9 +13,11 @@ use std::{
 };
 
 use cerebellum_ability::{
+    caps::{self, ENTRY_BYTES, FREE_TEXT_BYTES},
     emlx,
     filter::TaggedItem,
     helper_server::{ErrorCode, PermissionStatus, Setup, Store, TokenStatus},
+    ids::MAX_ID_BYTES,
     items::{
         Address, BodyState, Conversation, Item, MailMessage, MailSummary, Mailbox, Message,
         TextState,
@@ -263,6 +265,19 @@ impl Store for FdaStore {
         scope: &Value,
         deadline: Instant,
     ) -> Result<Value> {
+        #[cfg(feature = "desk-probe")]
+        if token == Token::Mail && op == "desk.mailbox_counts" {
+            if !args.as_object().is_some_and(|args| args.is_empty()) {
+                return Err(FAILED);
+            }
+            let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
+            if scope.ids().len() != 1 {
+                return Err(FAILED);
+            }
+            return self.read(token, deadline, |_, reader| {
+                mail_index_count(reader, &scope)
+            });
+        }
         let args = validate_args(token, op, args).map_err(|_| FAILED)?;
         let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
         self.read(token, deadline, |root, reader| match (token, op) {
@@ -283,6 +298,7 @@ struct Chat {
     account: Option<String>,
     participants: Vec<String>,
     last_message_ms: Option<i64>,
+    truncated: Vec<String>,
 }
 
 impl Chat {
@@ -308,7 +324,7 @@ impl Chat {
             title: self.title,
             participants: self.participants,
             last_message_ms: self.last_message_ms,
-            truncated: Vec::new(),
+            truncated: self.truncated,
         })
     }
 }
@@ -316,24 +332,30 @@ impl Chat {
 fn chats(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<Chat>> {
     let mut chats: Vec<Chat> = Vec::new();
     let mut visit = |row: &cerebellum_macos::ability_store::SqliteRow<'_>| -> SqliteResult<()> {
-        let id: String = row.get(0)?;
-        let participant: Option<String> = row.get(4)?;
-        if let Some(chat) = chats.last_mut().filter(|chat| chat.id == id) {
-            chat.participants.extend(participant);
-        } else {
+        let id = bounded_id(row, 0)?;
+        if chats.last().is_none_or(|chat| chat.id != id) {
+            let mut truncated = Vec::new();
             chats.push(Chat {
                 id,
-                title: row
-                    .get::<_, Option<String>>(1)?
+                title: marked_text(row, 1, FREE_TEXT_BYTES, "title", &mut truncated)?
                     .filter(|name| !name.is_empty()),
-                identifier: row.get(2)?,
-                account: row.get(3)?,
-                participants: participant.into_iter().collect(),
+                identifier: bounded_text(row, 2, FREE_TEXT_BYTES)?.0,
+                account: bounded_text(row, 3, FREE_TEXT_BYTES)?.0,
+                participants: Vec::new(),
                 last_message_ms: row
                     .get::<_, Option<i64>>(5)?
                     .and_then(manifest::chat_date_ms),
+                truncated,
             });
         }
+        let chat = chats.last_mut().expect("pushed above");
+        chat.participants.extend(marked_text(
+            row,
+            4,
+            FREE_TEXT_BYTES,
+            "participants",
+            &mut chat.truncated,
+        )?);
         Ok(())
     };
     match id {
@@ -351,7 +373,7 @@ fn chats(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<Chat>> {
 fn mailboxes(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     let mut visit = |row: &cerebellum_macos::ability_store::SqliteRow<'_>| {
-        ids.push(row.get(0)?);
+        ids.push(bounded_id(row, 0)?);
         Ok(())
     };
     match id {
@@ -420,6 +442,26 @@ fn check_bound(reader: &SqliteReader, scope: &BoundScope) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "desk-probe")]
+fn mail_index_count(reader: &SqliteReader, scope: &BoundScope) -> Result<Value> {
+    check_bound(reader, scope)?;
+    let mailbox = scope.ids().first().ok_or(FAILED)?;
+    let mut count = None;
+    // Count all matching message rows in the local index, including deleted rows.
+    reader
+        .query(
+            "SELECT count(*) FROM main.messages m JOIN main.mailboxes b ON b.ROWID = m.mailbox
+         WHERE b.url = ?1 COLLATE BINARY",
+            [mailbox],
+            |row| {
+                count = Some(row.get::<_, u64>(0)?);
+                Ok(())
+            },
+        )
+        .map_err(sql_error)?;
+    Ok(serde_json::json!({"count": count.ok_or(FAILED)?}))
 }
 
 fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope) -> Result<Value> {
@@ -496,9 +538,57 @@ fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope)
     serde_json::to_value(page).map_err(|_| FAILED)
 }
 
+fn borrowed_text<'a>(row: &'a SqliteRow<'_>, index: usize) -> SqliteResult<Option<&'a str>> {
+    let value = row.get_ref(index)?;
+    value.as_str_or_null().map_err(|error| {
+        SqliteError::FromSqlConversionFailure(index, value.data_type(), Box::new(error))
+    })
+}
+
+fn bounded_text(
+    row: &SqliteRow<'_>,
+    index: usize,
+    cap: usize,
+) -> SqliteResult<(Option<String>, bool)> {
+    let Some(text) = borrowed_text(row, index)? else {
+        return Ok((None, false));
+    };
+    let prefix = caps::string_prefix(text, cap);
+    Ok((Some(prefix.to_owned()), prefix.len() != text.len()))
+}
+
+fn bounded_id(row: &SqliteRow<'_>, index: usize) -> SqliteResult<String> {
+    // IDs must match scope and cursor keys byte for byte, never a prefix.
+    borrowed_text(row, index)?
+        .filter(|text| text.len() <= MAX_ID_BYTES)
+        .map(str::to_owned)
+        .ok_or(SqliteError::InvalidQuery)
+}
+
+fn mark_cut(truncated: &mut Vec<String>, field: &str, cut: bool) {
+    if cut && !truncated.iter().any(|name| name == field) {
+        truncated.push(field.to_owned());
+    }
+}
+
+fn marked_text(
+    row: &SqliteRow<'_>,
+    index: usize,
+    cap: usize,
+    field: &str,
+    truncated: &mut Vec<String>,
+) -> SqliteResult<Option<String>> {
+    let (text, cut) = bounded_text(row, index, cap)?;
+    mark_cut(truncated, field, cut);
+    Ok(text)
+}
+
 fn chat_message(row: &SqliteRow<'_>) -> SqliteResult<Message> {
-    let (text, text_state, truncated) = if let Some(text) = row.get(4)? {
-        (Some(text), TextState::Ok, Vec::new())
+    let (text, cut) = bounded_text(row, 4, FREE_TEXT_BYTES)?;
+    let (text, text_state, mut truncated) = if text.is_some() {
+        let mut truncated = Vec::new();
+        mark_cut(&mut truncated, "text", cut);
+        (text, TextState::Ok, truncated)
     } else {
         match row.get_ref(5)?.as_blob_or_null() {
             Ok(Some(body)) => {
@@ -513,14 +603,17 @@ fn chat_message(row: &SqliteRow<'_>) -> SqliteResult<Message> {
             Err(_) => (None, TextState::Undecodable, Vec::new()),
         }
     };
+    let from_me = row.get(2)?;
+    let (sender, cut) = bounded_text(row, 3, ENTRY_BYTES)?;
+    mark_cut(&mut truncated, "sender", cut && from_me != Some(true));
     Ok(Message {
-        id: row.get(0)?,
-        conversation: row.get(6)?,
+        id: bounded_id(row, 0)?,
+        conversation: bounded_id(row, 6)?,
         sent_ms: row
             .get::<_, Option<i64>>(1)?
             .and_then(manifest::chat_date_ms),
-        from_me: row.get(2)?,
-        sender: row.get(3)?,
+        from_me,
+        sender,
         text,
         text_state,
         truncated,
@@ -538,19 +631,22 @@ fn mail_summary(reader: &SqliteReader, row: &SqliteRow<'_>) -> SqliteResult<(i64
 
 /// The summary columns shared by the get and page queries, without recipients.
 fn mail_summary_fields(row: &SqliteRow<'_>, rowid: i64) -> SqliteResult<MailSummary> {
+    let mut truncated = Vec::new();
+    let (from, cut) = address(row, 3, 4)?;
+    mark_cut(&mut truncated, "from", cut);
     Ok(MailSummary {
         id: rowid.to_string(),
-        mailbox: row.get(1)?,
+        mailbox: bounded_id(row, 1)?,
         date_ms: row
             .get::<_, Option<i64>>(2)?
             .and_then(manifest::mail_date_ms),
-        from: address(row, 3, 4)?,
+        from,
         to: Vec::new(),
         cc: Vec::new(),
-        subject: row.get(5)?,
+        subject: marked_text(row, 5, FREE_TEXT_BYTES, "subject", &mut truncated)?,
         read: row.get(6)?,
         flagged: row.get(7)?,
-        truncated: Vec::new(),
+        truncated,
     })
 }
 
@@ -562,24 +658,26 @@ fn add_recipient(
     addr: usize,
     name: usize,
 ) -> SqliteResult<()> {
-    if let Some(address) = address(row, addr, name)? {
-        match row.get::<_, Option<i64>>(kind)? {
-            Some(0) => summary.to.push(address),
-            Some(1) => summary.cc.push(address),
-            _ => (),
-        }
+    let (address, cut) = address(row, addr, name)?;
+    if let Some(address) = address {
+        let (recipients, field) = match row.get::<_, Option<i64>>(kind)? {
+            Some(0) => (&mut summary.to, "to"),
+            Some(1) => (&mut summary.cc, "cc"),
+            _ => return Ok(()),
+        };
+        recipients.push(address);
+        mark_cut(&mut summary.truncated, field, cut);
     }
     Ok(())
 }
 
-fn address(row: &SqliteRow<'_>, addr: usize, name: usize) -> SqliteResult<Option<Address>> {
-    let Some(address) = row.get(addr)? else {
-        return Ok(None);
+fn address(row: &SqliteRow<'_>, addr: usize, name: usize) -> SqliteResult<(Option<Address>, bool)> {
+    let (address, addr_cut) = bounded_text(row, addr, ENTRY_BYTES)?;
+    let Some(address) = address else {
+        return Ok((None, false));
     };
-    Ok(Some(Address {
-        name: row.get(name)?,
-        address,
-    }))
+    let (name, name_cut) = bounded_text(row, name, ENTRY_BYTES)?;
+    Ok((Some(Address { name, address }), addr_cut || name_cut))
 }
 
 fn mail_get(
@@ -611,7 +709,8 @@ fn mail_get(
     if !scope.contains(&summary.mailbox) {
         return Err(NOT_FOUND);
     }
-    let (body, body_state, truncated) = mail_body(root, &summary.mailbox, rowid);
+    let (body, body_state, mut truncated) = mail_body(root, &summary.mailbox, rowid);
+    truncated.extend(summary.truncated);
     let mut item = Item::MailMessage(MailMessage {
         id: summary.id,
         mailbox: summary.mailbox,
@@ -627,7 +726,9 @@ fn mail_get(
         truncated,
     });
     item.normalize().map_err(|_| FAILED)?;
-    serde_json::to_value(item).map_err(|_| FAILED)
+    serde_json::to_value(item)
+        .map(|item| serde_json::json!({"item":item}))
+        .map_err(|_| FAILED)
 }
 
 fn mail_body(
@@ -699,7 +800,7 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::json;
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::BTreeMap,
         fs,
         io::{BufRead, BufReader, Read, Write},
@@ -721,6 +822,45 @@ mod tests {
     const CHAT_DB: &str = "Library/Messages/chat.db";
     const MAIL_DB: &str = "Library/Mail/V10/MailData/Envelope Index";
 
+    #[test]
+    fn message_and_mail_projection_copy_only_bounded_text_prefixes() {
+        let fixture = Fixture::new();
+        drop(fixture.database(CHAT_DB, Token::Messages));
+        let root = StoreDirectory::fixture_home(&fixture.home).unwrap();
+        let reader = SqlitePreflight::read(&root, Path::new(CHAT_DB))
+            .unwrap()
+            .open_read_only(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let text = "\n".repeat(FREE_TEXT_BYTES);
+        let address = "é".repeat(ENTRY_BYTES);
+        reader
+            .query(
+                "SELECT 'id', NULL, 0, ?1, ?2, NULL, 'chat'",
+                (&address, &text),
+                |row| {
+                    let message = chat_message(row)?;
+                    assert_eq!(message.text, Some("\n".repeat(FREE_TEXT_BYTES / 2)));
+                    assert_eq!(message.sender, Some("é".repeat(ENTRY_BYTES / 2)));
+                    assert_eq!(message.truncated, ["text", "sender"]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        reader
+            .query(
+                "SELECT 1, 'mailbox', NULL, ?1, NULL, ?2, 0, 0",
+                (&address, &text),
+                |row| {
+                    let mail = mail_summary_fields(row, 1)?;
+                    assert_eq!(mail.subject, Some("\n".repeat(FREE_TEXT_BYTES / 2)));
+                    assert_eq!(mail.from.unwrap().address, "é".repeat(ENTRY_BYTES / 2));
+                    assert_eq!(mail.truncated, ["from", "subject"]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
     struct Fixture {
         home: PathBuf,
         _lock: MutexGuard<'static, ()>,
@@ -729,6 +869,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let lock = FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+            cerebellum_macos::ability_store::initialize_fda_sqlite();
             let home = PathBuf::from(format!(
                 "/tmp/cerebellum-ability-fda-{}",
                 std::process::id()
@@ -862,6 +1003,58 @@ mod tests {
 
     fn failure() -> Value {
         json!({"type":"error","code":"ability_source_failed"})
+    }
+
+    fn host_result(
+        helper: &mut Session,
+        token: Token,
+        op: &str,
+        args: Value,
+        scope: Value,
+    ) -> Value {
+        let reply = helper.call(token, op, args.clone(), scope.clone());
+        assert_eq!(reply["type"], "result");
+        let args = validate_args(token, op, &args).unwrap();
+        let scope = validate_scope(token, &scope).unwrap();
+        cerebellum_ability::page::validate_result(token, op, &args, &scope, reply["value"].clone())
+            .unwrap_or_else(|error| panic!("host refused {token:?} {op}: {error}"))
+    }
+
+    #[test]
+    fn desk_mail_index_count_is_feature_gated_and_limited_to_one_mailbox() {
+        let fx = Fixture::new();
+        fx.database(MAIL_DB, Token::Mail).execute_batch(
+            "INSERT INTO mailboxes VALUES (1, 'imap://fixture/Inbox'), (2, 'imap://fixture/Other');
+             INSERT INTO messages VALUES (1, 1, 0, NULL, NULL, 0, 0, 0),
+                (2, 1, 0, NULL, NULL, 0, 0, 1), (3, 2, 0, NULL, NULL, 0, 0, 0);",
+        ).unwrap();
+        let mut helper = fx.start();
+        let scope = json!({"mailbox":["imap://fixture/Inbox"]});
+        let reply = helper.call(Token::Mail, "desk.mailbox_counts", json!({}), scope.clone());
+        if cfg!(feature = "desk-probe") {
+            assert_eq!(reply, json!({"type":"result", "value":{"count":2}}));
+        } else {
+            assert_eq!(reply, failure());
+        }
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "desk.mailbox_counts",
+                json!({"extra":true}),
+                scope
+            ),
+            failure()
+        );
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "desk.mailbox_counts",
+                json!({}),
+                json!({"mailbox":["imap://fixture/Inbox","imap://fixture/Other"]})
+            ),
+            failure()
+        );
+        helper.close();
     }
 
     #[test]
@@ -1329,18 +1522,19 @@ mod tests {
         let decoded = json!({"id":"decoded","conversation":"chat-a","sent_ms":978307202000_i64,"from_me":true,
                              "sender":null,"text":"hello","text_state":"ok","truncated":[]});
         assert_eq!(
-            helper.call(
+            host_result(
+                &mut helper,
                 Token::Messages,
                 "messages.list",
                 json!({"conversation":"chat-a"}),
                 scope.clone()
             ),
-            json!({"type":"result","value":{"items":[plain, decoded,
+            json!({"items":[plain, decoded,
                 {"id":"broken","conversation":"chat-a","sent_ms":978307201000_i64,"from_me":false,
                  "sender":"Alpha","text":null,"text_state":"undecodable","truncated":[]},
                 {"id":"zero","conversation":"chat-a","sent_ms":null,"from_me":null,
                  "sender":null,"text":null,"text_state":"absent","truncated":[]}
-            ]}})
+            ]})
         );
         assert_eq!(
             helper.call(
@@ -1731,26 +1925,26 @@ mod tests {
             "to":[{"name":null,"address":"first@example.test"},{"name":"Second","address":"second@example.test"}],
             "cc":[{"name":null,"address":"cc@example.test"}],"subject":"Index subject",
             "read":true,"flagged":false,"truncated":[]});
-        assert_eq!(
-            helper.call(
-                Token::Mail,
-                "messages.list",
-                json!({"mailbox":a,"since_ms":1700000}),
-                scope.clone()
-            ),
-            json!({"type":"result","value":{"items":[expected_a]}})
+        let listed = host_result(
+            &mut helper,
+            Token::Mail,
+            "messages.list",
+            json!({"mailbox":a,"since_ms":1700000}),
+            scope.clone(),
         );
-        let mut expected_get = expected_a;
+        assert_eq!(listed, json!({"items":[expected_a]}));
+        let mut expected_get = listed["items"][0].clone();
         expected_get["body"] = json!("body for A");
         expected_get["body_state"] = json!("ok");
         assert_eq!(
-            helper.call(
+            host_result(
+                &mut helper,
                 Token::Mail,
                 "messages.get",
                 json!({"id":"2001"}),
                 scope.clone()
             ),
-            json!({"type":"result","value":expected_get})
+            json!({"item":expected_get})
         );
         assert_eq!(
             helper.call(
@@ -1759,9 +1953,9 @@ mod tests {
                 json!({"id":"2002"}),
                 scope.clone()
             ),
-            json!({"type":"result","value":{"id":"2002","mailbox":"imap://account-B/Inbox","date_ms":1800000,
+            json!({"type":"result","value":{"item":{"id":"2002","mailbox":"imap://account-B/Inbox","date_ms":1800000,
                 "from":null,"to":[],"cc":[],"subject":null,"read":false,"flagged":true,
-                "body":"body for B","body_state":"ok","truncated":[]}})
+                "body":"body for B","body_state":"ok","truncated":[]}}})
         );
         for (id, mailbox, date, state) in [
             (
@@ -1779,9 +1973,9 @@ mod tests {
         ] {
             assert_eq!(
                 helper.call(Token::Mail, "messages.get", json!({"id":id}), scope.clone()),
-                json!({"type":"result","value":{"id":id,"mailbox":mailbox,"date_ms":date,
+                json!({"type":"result","value":{"item":{"id":id,"mailbox":mailbox,"date_ms":date,
                     "from":null,"to":[],"cc":[],"subject":null,"read":null,"flagged":null,
-                    "body":null,"body_state":state,"truncated":[]}})
+                    "body":null,"body_state":state,"truncated":[]}}})
             );
         }
         let not_found = json!({"type":"error","code":"ability_item_not_found"});
@@ -1811,8 +2005,8 @@ mod tests {
         fs::rename(&segment, &displaced).unwrap();
         symlink(displaced, segment).unwrap();
         let reply = helper.call(Token::Mail, "messages.get", json!({"id":"2002"}), scope);
-        assert_eq!(reply["value"]["body"], Value::Null);
-        assert_eq!(reply["value"]["body_state"], "undecodable");
+        assert_eq!(reply["value"]["item"]["body"], Value::Null);
+        assert_eq!(reply["value"]["item"]["body_state"], "undecodable");
         helper.close();
     }
 
@@ -2050,6 +2244,70 @@ mod tests {
     }
 
     #[test]
+    fn growing_wal_after_preflight_refuses_the_read_without_rows() {
+        let fx = Fixture::new();
+        drop(WalWriter::start(&fx));
+        let wal = fx.home.join("Library/Messages/chat.db-wal");
+        let original_len = fs::metadata(&wal).unwrap().len();
+        let oversized_len = 64 * 1024 * 1024 + 1;
+        let mut store = fx.store();
+        assert_eq!(fixture_chat(&mut store).unwrap(), committed_page());
+
+        let path = wal.clone();
+        let opens = with_sqlite_test(
+            &mut store,
+            SqliteOpenTest {
+                before_wal_access: Some(Box::new(move || {
+                    assert!(original_len < oversized_len);
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(path)?
+                        .set_len(oversized_len)
+                })),
+                ..Default::default()
+            },
+        );
+        assert_error(fixture_chat(&mut store), FAILED);
+        assert_eq!(fs::metadata(&wal).unwrap().len(), oversized_len);
+        let identities = [
+            identity(&fx.home.join(CHAT_DB)),
+            identity(&wal),
+            identity(&fx.home.join("Library/Messages/chat.db-shm")),
+        ];
+        assert_opens(opens, &identities, &identities[..2]);
+    }
+
+    #[test]
+    fn deadline_during_private_wal_index_recovery_is_a_source_timeout() {
+        let fx = Fixture::new();
+        drop(WalWriter::start(&fx));
+        let mut store = fx.store();
+        let frame_read = Rc::new(Cell::new(false));
+        let reached = Rc::clone(&frame_read);
+        store.test_open = Some(Box::new(move |preflight, deadline| {
+            preflight.open_read_only_for_test(
+                deadline,
+                SqliteOpenTest {
+                    // Let SQLite read the header, then advance only the WAL read
+                    // callback's clock at the first frame. The outer SQL deadline
+                    // could otherwise hide a missing check by refusing the result later.
+                    wal_read_now: Some(Box::new(move |offset| {
+                        if offset == 0 {
+                            Instant::now()
+                        } else {
+                            reached.set(true);
+                            deadline
+                        }
+                    })),
+                    ..Default::default()
+                },
+            )
+        }));
+        assert_error(fixture_chat(&mut store), ErrorCode::AbilitySourceTimeout);
+        assert!(frame_read.get(), "SQLite did not begin reading WAL frames");
+    }
+
+    #[test]
     fn replacing_an_intermediate_directory_after_preflight_refuses_the_replacement() {
         let fx = Fixture::new();
         let main = fx.home.join(MAIL_DB);
@@ -2096,10 +2354,9 @@ mod tests {
             ),
             FAILED,
         );
-        // The rejected descriptor is recorded too: it was read-only but did
-        // not match the preflight identity, so the wrapper must refuse it.
+        // The changed name must now be refused before SQLite opens a descriptor.
         assert_ne!(replacement_id, original_id);
-        assert_opens(opens, &[replacement_id], &[replacement_id]);
+        assert!(opens.borrow().is_empty());
         assert_eq!(store_bytes(dir), replacement);
         assert_eq!(store_bytes(&detached), original);
     }

@@ -5,13 +5,13 @@ use crate::agent_grants::{
 
 #[tokio::test]
 async fn browser_dispatch_commit_refuses_a_row_revoked_after_authorization() {
-    let store = Arc::new(AgentGrants::in_memory(Some("machine".into())));
+    let store = Arc::new(AgentGrants::in_memory(Some("machine".into())).with_test_website_clock());
     let holder = GrantHolder::Head {
         agent_id: "head".into(),
     };
     let now = store.now_ms();
     let id = store
-        .upsert(
+        .seed_grant(
             AgentGrant {
                 id: String::new(),
                 holder: holder.clone(),

@@ -937,11 +937,16 @@ async fn described_scope_settles_once(login: bool) {
             .is_empty(),
         "plain close is not scope end"
     );
-    for (status, epoch) in [
-        ("not_live", None),
-        ("live", Some(key.scope_epoch + 1)),
-        ("ended", Some(key.scope_epoch + 1)),
-        ("ended", Some(key.scope_epoch)),
+    // The next question shows that the watcher processed the preceding reply.
+    // Synced absence fences the run but does not settle the held call.
+    for (status, epoch, synced, configured, current_before_reply) in [
+        ("not_live", None, false, false, true),
+        ("live", Some(key.scope_epoch), true, false, true),
+        ("not_live", None, true, false, true),
+        ("not_live", None, true, true, false),
+        ("live", Some(key.scope_epoch + 1), true, true, false),
+        ("ended", Some(key.scope_epoch + 1), true, true, false),
+        ("ended", Some(key.scope_epoch), true, true, false),
     ] {
         let question = tokio::time::timeout(HANG_GUARD, rx.recv())
             .await
@@ -958,8 +963,16 @@ async fn described_scope_settles_once(login: bool) {
                 .is_empty(),
             "only ended at the exact epoch settles a hold"
         );
+        assert_eq!(
+            planes
+                .scopes
+                .with_current_capture_epochs([&key], || ())
+                .is_some(),
+            current_before_reply,
+            "unexpected run fence before {status}, synced={synced}, configured={configured}"
+        );
         let answer = json!({"op":"scope.describe","status":status,"scope_epoch":epoch,
-        "daemon_incarnation":"scope-test","owner_synced":true,"owner_configured":true});
+        "daemon_incarnation":"scope-test","owner_synced":synced,"owner_configured":configured});
         let response = Frame::build_with_version(
             PROTOCOL_VERSION,
             FrameType::Response,
@@ -1812,9 +1825,17 @@ async fn a_run_watchers_end_fences_an_in_flight_resolve_of_a_newer_run() {
             "daemon_incarnation":"scope-test","owner_synced":true,"owner_configured":true,
             "scope":stamp})
     };
+    let request = crate::broker_scopes::Requested {
+        scope: scope_watch::ScopeKey::from_stamp(&newer),
+        parent: Some(scope_watch::ScopeKey {
+            owner: owner.clone(),
+            scope_ref: "head".into(),
+            scope_epoch: 7,
+        }),
+    };
     let resolve = planes
         .image_handles
-        .resolve_live(&handle, &["run"], &planes.scopes, None);
+        .resolve_live(&handle, &request, &planes.scopes, None);
     let drive = async {
         let (corr, body) = next_describe(&mut rx).await;
         assert_eq!(body["ref"], "run");
@@ -1859,7 +1880,9 @@ async fn a_run_watchers_end_fences_an_in_flight_resolve_of_a_newer_run() {
             }
         })
         .await;
-        let head = ScopeStamp::new(owner.clone(), "head", 7, ScopeKind::Head);
+        let head = ScopeStamp::new(owner.clone(), "head", 7, ScopeKind::Head)
+            .with_owner_authorized(true)
+            .with_attributes(ScopeAttributes::new().with_agent_id(Some("test-project".into())));
         assert!(planes
             .scopes
             .control

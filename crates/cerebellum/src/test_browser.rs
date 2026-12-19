@@ -6,6 +6,47 @@
 
 use std::ffi::OsString;
 
+#[cfg(target_os = "linux")]
+use cerebellum_linux as cdp_fixture_platform;
+#[cfg(target_os = "macos")]
+use cerebellum_macos as cdp_fixture_platform;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const CDP_FIXTURE_PATH: &str = "/bin/bash";
+
+/// A fixed shell answers DevTools pipe frames for launch and navigation tests.
+/// The script does not invoke other programs or open a window or network socket.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn spawn_cdp_fixture(
+    command_fd: std::os::fd::RawFd,
+    response_fd: std::os::fd::RawFd,
+) -> Result<cdp_fixture_platform::BarredChild, cdp_fixture_platform::SpawnError> {
+    let script = r#"
+while IFS= read -r -d '' command <&3; do
+    id=${command#*\"id\":}; id=${id%%[!0-9]*}
+    session=
+    case "$command" in *'"sessionId":"fixture-session"'*) session=',"sessionId":"fixture-session"';; esac
+    case "$command" in
+        *'"Browser.getVersion"'*) result='{"product":"Chrome/151.0.0.0","protocolVersion":"1.3"}';;
+        *'"Target.createTarget"'*) result='{"targetId":"fixture-target"}';;
+        *'"Target.attachToTarget"'*) result='{"sessionId":"fixture-session"}';;
+        *'"Page.getNavigationHistory"'*) result='{"currentIndex":0,"entries":[{"url":"https://example.com/fixture"}]}';;
+        *'"Page.getFrameTree"'*) result='{"frameTree":{"frame":{"id":"fixture-frame","url":"https://example.com/fixture"}}}';;
+        *) result='{}';;
+    esac
+    printf '{"id":%s,"result":%s%s}\000' "$id" "$result" "$session" >&4
+    case "$command" in *'"Browser.close"'*) break;; esac
+done
+"#;
+    cdp_fixture_platform::spawn_barred(
+        std::path::Path::new(CDP_FIXTURE_PATH),
+        &["-c".into(), script.into()],
+        &[],
+        command_fd,
+        response_fd,
+    )
+}
+
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) fn windows_headful_ci() -> bool {
     std::env::var_os("CI").as_deref() == Some(std::ffi::OsStr::new("true"))

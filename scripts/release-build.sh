@@ -17,7 +17,10 @@
 # THIS SCRIPT IS THE RECORD OF WHICH ATTESTATIONS EXIST. Adding one is how a
 # minted revision enters the build; a revision that lives only in the message
 # that announced it is one nobody can rebuild from.
-set -euo pipefail
+set -Eeuo pipefail
+# Several checks here fail with a bare status and no message, so name the
+# failing line and command.
+trap 'printf "release-build: line %s: exit %s: %s\n" "$LINENO" "$?" "$BASH_COMMAND" >&2' ERR
 # Call release_build from clean-env.sh to start this Bash with a clean environment.
 # These checks can refuse inherited functions and variables, but cannot undo shell startup.
 # An inherited function can shadow a shell builtin, so use external tools.
@@ -321,6 +324,30 @@ export CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION="takeover-timed-approv
 # ancestor of the release commit, and any later change under those paths goes
 # back to SUBC.
 export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@d2f93228"
+
+# The macOS built-in readers (Calendar, Reminders, Contacts, Mail, Messages):
+# the two signed helpers, their launch and caller checks, and the read-only
+# Mail and Messages store reader, which must never block the apps' own writes.
+# The release ships the two helpers only while this key is set (see
+# --readers-bound below), and only from a build whose train CI is green.
+#
+# The key is deliberately UNSET on main. It is bound only on a readers release
+# branch, after the reviewer has read the change to the reviewed paths since
+# the last review. Those paths (crates/cerebellum/readers_review_paths.rs)
+# cover the whole cerebellum crate, so any later change there makes the key
+# stale, and build.rs refuses to build with a stale key.
+#
+# On that branch, bind it with exactly one line of this form, unquoted, with
+# nothing after the value:
+#   export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@<sha>
+# build.rs ignores that one line when it compares this script with the
+# reviewed commit (crates/cerebellum/readers_review_binding.rs); any other
+# form, a second such line, or any other edit to this script makes the key
+# stale. A new key name (v2 and later) needs that guard updated first.
+#
+# Last minted value, kept as history: macos-ability-readers-review/v1@eee514ae
+# (minted by SUBC after its source reviews;
+# audits/macos-ability-readers-review-key-eee514ae.md).
 
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",

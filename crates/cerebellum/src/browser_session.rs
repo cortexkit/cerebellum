@@ -359,6 +359,18 @@ pub trait BrowserSessionLauncher: Send + Sync {
         accepted: &AcceptedBindFacts,
         browser_session_id: &str,
     ) -> Result<LaunchedBrowser, Value>;
+
+    fn launch_cancellable(
+        &self,
+        accepted: &AcceptedBindFacts,
+        browser_session_id: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<LaunchedBrowser, Value> {
+        if cancelled() {
+            return Err(json!({"outcome": "launch_cancelled"}));
+        }
+        self.launch(accepted, browser_session_id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2697,68 +2709,22 @@ impl BrowserSessions {
         Ok(())
     }
 
-    /// Give back a launch slot whose launch failed before readiness.
-    pub fn abandon_launch_slot(&self, route_key: &str) {
-        let removed = {
-            let mut registry = recovered(self.registry());
-            let Some(route) = registry.routes.get_mut(route_key) else {
-                return;
-            };
-            let Some(cell) = route.active.as_ref() else {
-                return;
-            };
-            // Marked while the registry lock is still held, so an
-            // establishment that already found this session sees it abandoned
-            // and hands its browser back instead of installing it.
-            {
-                let mut meta = recovered(cell.meta());
-                if meta.lifecycle != Lifecycle::Launching {
-                    return;
-                }
-                meta.lifecycle = Lifecycle::Abandoned;
-            }
-            route.active.take()
-        };
-        if let Some(cell) = removed {
-            cell.notify();
-        }
-        self.registry.1.notify_all();
-    }
-
-    /// Install a launched browser in the route's launching session.
-    ///
-    /// Returns the session id, its lease, and whether the session went
-    /// terminal while the browser was starting (a close won the race), in
-    /// which case the terminalizer now tears it down. A browser the table will
-    /// not take (the slot was abandoned or the table is poisoned) is dropped
-    /// here, outside every lock; use [`Self::try_establish_ready`] to get it
-    /// back instead.
-    pub fn establish_ready<C: MonotonicClock>(
+    fn try_establish_matching_slot<C: MonotonicClock>(
         &self,
         route_key: &str,
+        expected_session_id: Option<&str>,
         disposition: ProfileDisposition,
         config: &BrowserConfig,
         clock: &C,
-        process: Box<dyn OwnedBrowserProcess>,
-        cleanup: Box<dyn SessionCleanup>,
-    ) -> Option<(String, BrowserLease, bool)> {
-        self.try_establish_ready(route_key, disposition, config, clock, process, cleanup)
-            .ok()
-    }
-
-    /// [`Self::establish_ready`], handing a refused browser back.
-    pub fn try_establish_ready<C: MonotonicClock>(
-        &self,
-        route_key: &str,
-        disposition: ProfileDisposition,
-        config: &BrowserConfig,
-        clock: &C,
-        process: Box<dyn OwnedBrowserProcess>,
-        cleanup: Box<dyn SessionCleanup>,
+        UnestablishedBrowser { process, cleanup }: UnestablishedBrowser,
     ) -> Result<(String, BrowserLease, bool), UnestablishedBrowser> {
         let Ok(Some(cell)) = self.active_cell(route_key) else {
             return Err(UnestablishedBrowser { process, cleanup });
         };
+        // A stale completion must not wait on the replacement's driver.
+        if expected_session_id.is_some_and(|id| id != cell.browser_session_id) {
+            return Err(UnestablishedBrowser { process, cleanup });
+        }
         let killer = process.shutdown_killer();
         let exit_probe = process.exit_probe();
         // LD first, then the meta lock: the permitted order. Nothing has run
@@ -3748,8 +3714,8 @@ impl BrowserSessions {
             {
                 drop(process);
             } else {
-                // The platform handle's destructor would signal the pid or block in
-                // waitpid on a browser that may still be running, so the handle is
+                // The platform handle's destructor would signal a browser that
+                // may still be running, or wait for it, so the handle is
                 // leaked instead. When this module exits, the OS adopts and reaps
                 // the child. The launch journal still records this launch as
                 // unsettled, so the next start's recovery checks the browser's
@@ -5732,22 +5698,24 @@ mod tests {
         clock.advance(Duration::from_millis(config().browser_idle_timeout_ms));
         let expiry_sessions = sessions.clone();
         let expiry_clock = clock.clone();
-        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
         let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
             result_tx
                 .send(expiry_sessions.expire_idle("route", &expiry_clock, &config()))
                 .unwrap();
         });
-        started_rx.recv().unwrap();
-        let early_result = result_rx.recv_timeout(Duration::from_millis(100));
+        // Expiry refuses at once while an operation is pending; it never
+        // waits for the operation. So wait for its answer, however late its
+        // thread runs, and finish the operation only afterwards. An expiry
+        // that waited for the operation instead does not answer within the
+        // guard, and the assertion below fails.
+        let result = result_rx.recv_timeout(HANG_GUARD);
         guard.finish();
-        if early_result.is_err() {
+        if result.is_err() {
             let _ = result_rx.recv_timeout(HANG_GUARD);
         }
         assert!(
-            matches!(early_result, Ok(false)),
+            matches!(result, Ok(false)),
             "idle expiry did not refuse while an accepted operation was pending"
         );
     }
@@ -7274,6 +7242,12 @@ mod tests {
         let closing = sessions.clone();
         let id = session.id.clone();
         let close = in_thread(move || closing.close("route", &id, &config()));
+        // Present is refused only if close has marked the session terminal
+        // before present's driver calls end. Not having returned yet does not
+        // prove close has got that far: on a busy machine its thread may not
+        // have run at all. So wait for the terminal mark itself before
+        // letting present's calls through.
+        sessions.wait_until_terminal_for_test("route");
         assert_still_running(&close, "close under a present in progress");
         call_gate.open();
         assert_eq!(
@@ -7316,28 +7290,35 @@ mod tests {
     fn an_establishment_racing_an_abandon_hands_the_browser_back() {
         let sessions = BrowserSessions::default();
         let clock = FakeClock::new();
-        let _ = sessions.acquire_launch_slot("route");
+        let LaunchSlot::Acquired { browser_session_id } = sessions.acquire_launch_slot("route")
+        else {
+            panic!("expected a launch slot");
+        };
         let events = Arc::new(Mutex::new(Vec::new()));
         let killer_gate = Arc::new(Gate::default());
         let mut browser = TestBrowser::new(&events);
         browser.killer_gate = Arc::clone(&killer_gate);
         let establishing = sessions.clone();
+        let expected = browser_session_id.clone();
         let establishment = in_thread(move || {
             establishing
-                .try_establish_ready(
+                .try_establish_matching_slot(
                     "route",
+                    Some(&expected),
                     ProfileDisposition::Durable,
                     &config(),
                     &clock,
-                    Box::new(browser),
-                    Box::new(RecordingCleanup::default()),
+                    UnestablishedBrowser {
+                        process: Box::new(browser),
+                        cleanup: Box::new(RecordingCleanup::default()),
+                    },
                 )
                 .map(|(id, _, _)| id)
         });
         // The establishment has found its session and is paused before it
         // installs the browser; the launch slot is abandoned meanwhile.
         killer_gate.wait_entered(1);
-        sessions.abandon_launch_slot("route");
+        sessions.abandon_launch_attempt("route", &browser_session_id);
         killer_gate.open();
 
         let Err(mut handed_back) = establishment.recv_timeout(HANG_GUARD).unwrap() else {
@@ -7689,6 +7670,12 @@ mod tests {
         let closing = sessions.clone();
         let id = session.id.clone();
         let close = in_thread(move || closing.close("route", &id, &config()));
+        // The poll reports Gone only if close has marked the session terminal
+        // before the poll's driver calls end. Not having returned yet does not
+        // prove close has got that far: on a busy machine its thread may not
+        // have run at all. So wait for the terminal mark itself before
+        // letting the poll's calls through.
+        sessions.wait_until_terminal_for_test("route");
         assert_still_running(&close, "close under a handoff poll");
         call_gate.open();
         assert_eq!(
@@ -8366,6 +8353,8 @@ mod tests {
 pub mod connection_worker;
 mod held_idle;
 mod image_operations;
+mod launch_slots;
 mod shutdown_threads;
 mod sweep;
 pub(crate) use held_idle::IdleHold;
+pub(crate) use launch_slots::PendingBrowser;

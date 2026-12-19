@@ -1,0 +1,22 @@
+{
+  "format_version": 3,
+  "cuts": {
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "step": "activated",
+      "refs": null,
+      "payloads": {},
+      "replies": {
+        "agent_data.import": {
+          "request": {"cutId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+          "reply": {"items":[{"sessionRef":"0d4fb1b8398154d5bd409616fdd5e814","endOffset":54,"digest":"ea35f8de222d7eba8a2a443009694dfbb4abc3bd54b0ba60a67e26ef16af8f38"}]}
+        },
+        "agent_data.activate": {
+          "request": {"cutId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+          "reply": {}
+        }
+      }
+    }
+  },
+  "last": {"agent-x":["desktop_app"]},
+  "activated": {"agent-x":["desktop_app"]}
+}

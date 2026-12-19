@@ -1,6 +1,14 @@
 use super::*;
+use crate::browser_choice::{
+    BrowserChoice, BrowserSettings, BrowserTiming, PlaneInputs, SessionInputs,
+};
 
 impl Planes {
+    /// Share the clock used by existing leases without replacing its epoch.
+    pub fn lease_clock(&self) -> &Arc<cerebellum_core::clock::SystemClock> {
+        &self.lease_clock
+    }
+
     pub(crate) fn approval_settings(&self) -> settings::ApprovalSettings {
         *self
             .approvals
@@ -74,9 +82,7 @@ impl Planes {
             .with_cingulate(opener, store)
     }
 
-    /// A browser config with every deadline short and no executable, for
-    /// tests. A running module builds through `with_browser_config` with the
-    /// config it loaded, `None` when the file names no browser.
+    /// Isolated test planes with short browser deadlines and no executable.
     pub fn new(health: Arc<HealthState>) -> Self {
         Self::with_browser_config_journaling(
             health,
@@ -112,7 +118,7 @@ impl Planes {
         }
     }
 
-    /// Build with a durable journal. What a running module uses.
+    /// Build explicitly configured fixture planes with a durable journal.
     pub fn with_browser_config(
         health: Arc<HealthState>,
         browser_config: Option<BrowserConfig>,
@@ -172,65 +178,40 @@ impl Planes {
     ) -> Self {
         Self::with_browser_state_impl(
             health,
-            browser_config,
             journal,
             standing,
             signed_in,
-            #[cfg(all(windows, windows_agent_browser_reviewed))]
-            |config, persistence, registry| {
-                Arc::new(
-                    browser_launch_service::ProductionLaunchService::open_publishing(
-                        config,
-                        persistence,
-                        registry,
-                    ),
-                )
-            },
+            PlaneInputs::new(
+                browser_config.map_or_else(BrowserSettings::default, |config| BrowserSettings {
+                    timing: BrowserTiming::from_config(&config),
+                    choice: BrowserChoice::Explicit(BrowserSurface::Available(config)),
+                }),
+                false,
+            ),
         )
     }
 
-    fn with_browser_state_impl(
+    pub(crate) fn with_browser_state_impl(
         health: Arc<HealthState>,
-        browser_config: Option<BrowserConfig>,
         journal: JournalPersistence,
         standing: Option<Arc<browser_standing_grants::StandingBrowserGrants>>,
         signed_in: Option<Arc<browser_signed_in::SignedInDomains>>,
-        #[cfg(all(windows, windows_agent_browser_reviewed))] open_windows_launch: impl FnOnce(
-            BrowserConfig,
-            JournalPersistence,
-            &launch_recovery::LaunchRecoveryRegistry,
-        )
-            -> Arc<
-            browser_launch_service::ProductionLaunchService,
-        >,
+        browser: PlaneInputs,
     ) -> Self {
-        // The launch service picks its process launcher per platform and has
-        // done since the Linux barrier landed. This wiring stayed macOS-only,
-        // which left a merged Linux launcher unreachable and the refusal
-        // blaming profile storage several layers away from the cause.
-        //
-        // Platforms without a launcher still get None: ProductionLaunchService
-        // resolves one at construction, so this cannot advertise a launch it
-        // cannot perform.
-        let capture_deadline = browser_config
-            .as_ref()
-            .map_or(30_000, |config| config.navigation_settle_deadline_ms);
-        #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
-        let capture = Arc::new(login_capture::CaptureModule::new(
-            login_capture::CaptureEnv::production(capture_deadline),
-        ));
         // Built before the launch service, which publishes what its startup
         // recovery kept into this plane's registry.
         // Both modes use the unified grant path. Isolation changes storage,
         // not the authorization implementation exercised by tests and probes.
         // A synthetic machine identity keeps isolated answers recordable
         // without reading the operator's identity or grant stores.
+        let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());
         let (computer_grants, agent_grants) = match journal {
             JournalPersistence::Durable => {
                 let machine_uuid = computer_grants::this_machine_uuid();
                 let grants = Arc::new(
                     agent_grants::AgentGrants::open_durable(machine_uuid.clone())
-                        .unwrap_or_else(agent_grants::AgentGrants::unavailable),
+                        .unwrap_or_else(agent_grants::AgentGrants::unavailable)
+                        .with_lease_clock(lease_clock.clone()),
                 );
                 computer_grants::ComputerGrants::note_durable_store_health(&grants);
                 (
@@ -243,9 +224,10 @@ impl Planes {
             }
             JournalPersistence::Isolated => (
                 Arc::new(computer_grants::ComputerGrants::in_memory()),
-                Some(Arc::new(agent_grants::AgentGrants::in_memory(Some(
-                    "isolated-plane".into(),
-                )))),
+                Some(Arc::new(
+                    agent_grants::AgentGrants::in_memory(Some("isolated-plane".into()))
+                        .with_lease_clock(lease_clock.clone()),
+                )),
             ),
         };
         let user_grants = Arc::new(browser_standing_grants::StandingBrowserGrants::in_memory());
@@ -265,7 +247,7 @@ impl Planes {
         .with_isolated_storage(journal == JournalPersistence::Isolated)
         .with_standing_browser_grants(standing)
         .with_signed_in_domains(Arc::clone(&signed_in));
-        if journal == JournalPersistence::Durable {
+        if journal.is_durable() {
             management.ability_grants = crate::ability_grants::AbilityGrants::production()
                 .ok()
                 .map(Arc::new);
@@ -274,58 +256,18 @@ impl Planes {
             Some(grants) => management.with_agent_grants(grants),
             None => management,
         });
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let launch_service: Option<Arc<dyn browser_session::BrowserSessionLauncher>> =
-            browser_config
-                .clone()
-                .filter(|config| {
-                    config
-                        .executable_path
-                        .as_ref()
-                        .is_some_and(|path| path.is_file())
-                })
-                .map(|config| {
-                    // One service for route sessions and captures, so both
-                    // write the one launch journal whose startup recovery
-                    // reaps an orphan of either kind.
-                    let service = Arc::new(
-                        browser_launch_service::ProductionLaunchService::open_publishing(
-                            config,
-                            journal,
-                            &management.launch_recovery_registry(),
-                        )
-                        .with_signed_in_domains(Arc::clone(&signed_in)),
-                    );
-                    capture.set_launcher(service.clone());
-                    service as Arc<dyn browser_session::BrowserSessionLauncher>
-                });
-        #[cfg(all(windows, windows_agent_browser_reviewed))]
-        let (launch_service, capture) = {
-            let service = browser_config.clone().map(|config| {
-                open_windows_launch(config, journal, &management.launch_recovery_registry())
-            });
-            let capture = Arc::new(login_capture::CaptureModule::new(
-                browser_launch_service::capture::capture_env(
-                    capture_deadline,
-                    service.as_ref().and_then(|service| service.capture_root()),
-                ),
-            ));
-            let launch_service = service.map(|service| {
-                capture.set_launcher(service.clone());
-                service as Arc<dyn browser_session::BrowserSessionLauncher>
-            });
-            (launch_service, capture)
-        };
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            all(windows, windows_agent_browser_reviewed)
-        )))]
-        let launch_service = None;
+        let browser_timing = browser.timing;
+        let construction = browser.build(SessionInputs {
+            journal,
+            signed_in: Some(&signed_in),
+            recovery: &management.launch_recovery_registry(),
+        });
+        let capture = construction.capture();
+        let launch_service = construction.attach_launcher(&capture);
+        let browser_config = construction.config;
         let sessions = browser_session::BrowserSessions::default()
             .with_signed_in_domains(Arc::clone(&signed_in))
             .with_health(Arc::clone(&health));
-        let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());
         let browser_grants = management.browser_grants();
         // An own-browser action still requires a session, even when no
         // executable is configured.
@@ -432,8 +374,10 @@ impl Planes {
             signed_in,
             routes,
             browser,
+            browser_choice: construction.choice,
+            browser_timing,
             browser_config,
-            runtime_browser: None,
+            runtime_browser: construction.runtime_browser,
             sessions,
             user_browser: user_browser_bridge::UserBrowserBridge::with_user_grants(user_grants),
             lease_clock,
@@ -521,6 +465,8 @@ impl Planes {
             #[cfg(windows)]
             computer_admitted: Arc::default(),
             #[cfg(test)]
+            browser_detection_for_test: None,
+            #[cfg(test)]
             synthetic_browser_dispatch: false,
             #[cfg(test)]
             route_test_handler: None,
@@ -544,6 +490,12 @@ impl Planes {
             #[cfg(test)]
             consent_test: None,
         };
+        // Queries count the labels activated moves made effective, which the
+        // move checkpoint holds: read them before the first query. If the
+        // checkpoint can't be read, every query answers marked until it can.
+        planes
+            .agent_data
+            .publish_view_at_start(&planes.private_content);
         #[cfg(windows)]
         let planes = planes.with_windows_desktop(&computer_context);
         planes
@@ -604,6 +556,10 @@ impl Clone for Planes {
             drain_notice: self.drain_notice.clone(),
             routes: Arc::clone(&self.routes),
             browser: Arc::clone(&self.browser),
+            browser_choice: self.browser_choice.clone(),
+            browser_timing: self.browser_timing,
+            #[cfg(test)]
+            browser_detection_for_test: self.browser_detection_for_test.clone(),
             browser_config: self.browser_config.clone(),
             #[cfg(test)]
             synthetic_browser_dispatch: self.synthetic_browser_dispatch,
@@ -670,13 +626,23 @@ impl Planes {
         );
         let planes = Self::with_browser_state_impl(
             health,
-            Some(config),
             JournalPersistence::Isolated,
             None,
             None,
-            |_, _, registry| {
-                service.publish_recovery(registry);
-                Arc::clone(&service)
+            PlaneInputs {
+                timing: BrowserTiming::from_config(&config),
+                choice: BrowserChoice::Explicit(BrowserSurface::Available(config)),
+                real_module: false,
+                hooks: Some(crate::browser_choice::ConstructionHooks {
+                    open_launch: Some(Box::new({
+                        let service = Arc::clone(&service);
+                        move |_, _, registry| {
+                            service.publish_recovery(registry);
+                            service
+                        }
+                    })),
+                    windows_automatic: None,
+                }),
             },
         );
         Ok((planes, service))
