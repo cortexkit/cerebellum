@@ -838,18 +838,19 @@ fn conversation_text_counts_say_what_carries_each_empty_body() {
 }
 
 #[test]
-fn a_refused_conversation_read_names_only_the_sqlite_refusal() {
+fn a_payload_over_the_value_limit_is_counted_and_a_refused_read_is_named() {
     let fx = Fixture::new();
     let chat = fx.database(CHAT_DB, Token::Messages);
     chat.execute_batch(
         "ALTER TABLE message ADD COLUMN balloon_bundle_id TEXT;
          ALTER TABLE message ADD COLUMN payload_data BLOB;
-         INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS');",
+         INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS'),
+                                 (2, 'fixture-large-body', NULL, 'fallback', 'SMS');",
     )
     .unwrap();
     // A link preview whose payload (here 300 KiB) is larger than the
     // reader's 256 KiB SQLite value limit. The reader's own page never
-    // selects the payload; the desk diagnostic counts it as set or not.
+    // selects the payload, and the diagnostic only asks whether it is set.
     let empty = archive_with(b"\x05hello", b"\x00");
     chat.execute(
         "INSERT INTO message VALUES (1, 'guid-1', 1, 0, NULL, NULL, ?1,
@@ -857,8 +858,14 @@ fn a_refused_conversation_read_names_only_the_sqlite_refusal() {
         [&empty],
     )
     .unwrap();
-    chat.execute_batch("INSERT INTO chat_message_join VALUES (1, 1);")
-        .unwrap();
+    // A body over the same limit, which both the reader and the diagnostic
+    // select, so SQLite refuses the read.
+    chat.execute_batch(
+        "INSERT INTO message VALUES (2, 'guid-2', 2, 0, NULL, NULL, zeroblob(300 * 1024),
+            NULL, NULL);
+         INSERT INTO chat_message_join VALUES (1, 1), (2, 2);",
+    )
+    .unwrap();
     drop(chat);
 
     let mut helper = fx.start();
@@ -875,6 +882,18 @@ fn a_refused_conversation_read_names_only_the_sqlite_refusal() {
         "desk.conversation_text_counts",
         json!({}),
         scope,
+    );
+    assert_eq!(reply["type"], "result", "{reply}");
+    let value = &reply["value"];
+    assert_eq!(value["body_empty"], 1, "{value}");
+    assert_eq!(value["empty_balloon_bundle_id"], 1, "{value}");
+    assert_eq!(value["empty_payload_data"], 1, "{value}");
+
+    let reply = helper.call(
+        Token::Messages,
+        "desk.conversation_text_counts",
+        json!({}),
+        json!({"conversation":["fixture-large-body"]}),
     );
     assert_eq!(
         reply,

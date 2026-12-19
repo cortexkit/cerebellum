@@ -580,6 +580,10 @@ const EMPTY_BODY_COLUMNS: [&str; 9] = [
     "is_empty",
 ];
 
+/// The `EMPTY_BODY_COLUMNS` that hold blobs which can be large, such as a
+/// link preview's payload with its image.
+const LARGE_BLOB_COLUMNS: [&str; 2] = ["payload_data", "message_summary_info"];
+
 /// For the messages counted as `body_empty`, how many have each of
 /// `EMPTY_BODY_COLUMNS` set (non-NULL, non-zero, non-blank), how many have
 /// rows in `message_attachment_join` though `cache_has_attachments` is not
@@ -726,7 +730,14 @@ fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value>
                 .iter()
                 .any(|column| column.eq_ignore_ascii_case(name))
             {
-                format!("m.{name}")
+                // Only whether a payload is set matters, and a payload can
+                // be larger than the reader's SQLite value limit, which would
+                // refuse the whole query. `length` of a blob is its size.
+                if LARGE_BLOB_COLUMNS.contains(name) {
+                    format!("length(m.{name})")
+                } else {
+                    format!("m.{name}")
+                }
             } else {
                 empty.absent += 1;
                 "NULL".to_owned()
