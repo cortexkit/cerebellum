@@ -933,7 +933,7 @@ fn read_again(input_dispatched: bool) -> Value {
 
 /// The trusted page events the extension's observer (`extension/sentinel.js`)
 /// counts as a person's input. A cause code names one of these.
-const OBSERVED_INPUT_EVENTS: [&str; 13] = [
+const OBSERVED_INPUT_EVENTS: [&str; 14] = [
     "pointerdown",
     "pointerup",
     "mousedown",
@@ -941,6 +941,7 @@ const OBSERVED_INPUT_EVENTS: [&str; 13] = [
     "click",
     "dblclick",
     "keydown",
+    "keypress",
     "keyup",
     "beforeinput",
     "input",
@@ -2038,6 +2039,19 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
         if !object.contains_key(field) {
             return Err(invalid(field, "missing_field"));
         }
+    }
+    // Chrome skips C0 characters in char events. Tab and line breaks have
+    // explicit editor commands; refuse other controls before sending anything.
+    if action == "type"
+        && object
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| {
+                text.chars()
+                    .any(|scalar| scalar < ' ' && !matches!(scalar, '\t' | '\r' | '\n'))
+            })
+    {
+        return Err(invalid("text", "unsupported_value"));
     }
     if action == "snapshot" && object.get("mode").is_some_and(|mode| mode != "actionable") {
         for field in ["zoom", "text_filter", "role_filter"] {

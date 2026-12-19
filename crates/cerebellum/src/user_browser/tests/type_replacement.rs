@@ -1,5 +1,9 @@
 use super::*;
 
+pub(super) fn is_char(command: &Value) -> bool {
+    command["method"] == "Input.dispatchKeyEvent" && command["params"]["type"] == "char"
+}
+
 fn replacement_fixture(name: &str, role: &str, attrs: Value, frame: &str) -> Fixture {
     let fixture = Fixture::new();
     let mut tree = ax();
@@ -36,6 +40,138 @@ async fn type_search(fixture: &Fixture) -> Value {
 }
 
 #[tokio::test]
+async fn type_batches_unicode_scalars_and_rechecks_person_input() {
+    let prefix = format!("{}👨‍👩‍👧‍👦🇺🇦👍🏽e\u{301}中", "x".repeat(241));
+    assert_eq!(prefix.chars().count(), 255);
+    let complete = format!("{prefix}next");
+    for interrupted in [false, true] {
+        let fixture = Fixture::new();
+        let tab = fixture.claim(1).await;
+        let (snapshot, _) = fixture.snapshot(1, &tab, "allow_origin_always").await;
+        fixture.state.lock().unwrap().human_after_char_plan = interrupted;
+        let (reply, _) = fixture
+            .call(
+                1,
+                json!({"browser":"user","action":"type","tab":tab,
+            "ref":reference(&snapshot,"Message"),"text":complete}),
+                "allow_30m",
+            )
+            .await;
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(
+            state.typed_value,
+            if interrupted { &prefix } else { &complete }.as_str()
+        );
+        assert_eq!(reply["input_dispatched"], true, "{reply}");
+        if interrupted {
+            assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+            assert_eq!(reply["reason"], "state_changed_by_person", "{reply}");
+            assert!(
+                reply["remedy"]
+                    .as_str()
+                    .unwrap()
+                    .contains("take a fresh read"),
+                "{reply}"
+            );
+        } else {
+            assert_eq!(reply["outcome"], "ok", "{reply}");
+        }
+        let counts: Vec<_> = state
+            .commands
+            .iter()
+            .filter_map(|plan| plan["commands"].as_array())
+            .filter_map(|commands| {
+                assert!(commands
+                    .iter()
+                    .all(|command| command["method"] != "Input.insertText"));
+                let chars: Vec<_> = commands.iter().filter(|command| is_char(command)).collect();
+                if chars.is_empty() {
+                    return None;
+                }
+                assert_eq!(commands[0]["method"], "Emulation.setFocusEmulationEnabled");
+                assert!(chars.iter().all(|command| command["params"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.chars().count() == 1)
+                    && command["params"]["focusBackendNodeId"].as_u64().is_some()));
+                Some(chars.len())
+            })
+            .collect();
+        assert_eq!(counts, if interrupted { vec![255] } else { vec![255, 4] });
+    }
+}
+
+#[tokio::test]
+async fn type_keeps_neutral_editor_keys_together_at_a_batch_boundary() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_origin_always").await;
+    let (reply, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,
+        "ref":reference(&snapshot,"Message"),"text":format!("{}\t\r\n\r\ndone\r", "x".repeat(254))}), "allow_30m").await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    let state = fixture.state.lock().unwrap();
+    let pairs: Vec<_> = state
+        .commands
+        .iter()
+        .filter_map(|plan| plan["commands"].as_array())
+        .flat_map(|commands| {
+            assert!(commands.len() <= 256);
+            commands.windows(2)
+        })
+        .filter(|pair| pair[0]["params"].get("commands").is_some())
+        .map(|pair| {
+            assert_eq!(pair[0]["method"], "Input.dispatchKeyEvent");
+            assert_eq!(pair[0]["params"]["type"], "rawKeyDown");
+            assert_eq!(pair[0]["params"]["key"], "Unidentified");
+            assert!(pair[0]["params"].get("text").is_none());
+            assert!(pair[0]["params"].get("code").is_none());
+            assert!(pair[0]["params"]["focusBackendNodeId"].as_u64().is_some());
+            assert_eq!(
+                pair[1]["params"],
+                json!({"type":"keyUp","key":"Unidentified"})
+            );
+            pair[0]["params"]["commands"][0].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            "insertTab",
+            "insertLineBreak",
+            "insertLineBreak",
+            "insertLineBreak"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn type_refuses_unsupported_c0_without_dispatching_input() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_origin_always").await;
+    for scalar in '\0'..='\u{1f}' {
+        if matches!(scalar, '\t' | '\r' | '\n') {
+            continue;
+        }
+        let (reply, _) = fixture
+            .call(
+                1,
+                json!({"browser":"user","action":"type","tab":tab,
+            "ref":reference(&snapshot,"Message"),"text":format!("first{scalar}second")}),
+                "allow_30m",
+            )
+            .await;
+        assert_eq!(reply["outcome"], "invalid_request", "{reply}");
+        assert_eq!(reply["detail"]["field"], "text", "{reply}");
+        assert_eq!(
+            reply["detail"]["reason_code"], "unsupported_value",
+            "{reply}"
+        );
+        assert_eq!(reply["input_dispatched"], false, "{reply}");
+    }
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+}
+
+#[tokio::test]
 async fn focus_replacement_receives_text_in_the_new_node() {
     let fixture = safe_replacement();
     let reply = type_search(&fixture).await;
@@ -43,7 +179,7 @@ async fn focus_replacement_receives_text_in_the_new_node() {
     let state = fixture.state.lock().unwrap();
     assert_eq!(state.typed_value, "rust language");
     assert_eq!(state.type_resolved_backend, 40);
-    assert_eq!(state.inputs, ["DOM.focus", "Input.insertText"]);
+    assert_eq!(state.inputs, ["DOM.focus", "Input.dispatchKeyEvent(char)"]);
 }
 
 #[tokio::test]

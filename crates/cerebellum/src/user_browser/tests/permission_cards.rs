@@ -1277,7 +1277,7 @@ async fn ordinary_form_fill_needs_no_card_after_always_read_answer() {
     assert!(cards.is_empty());
     assert_eq!(
         fixture.state.lock().unwrap().inputs,
-        ["DOM.focus", "Input.insertText"]
+        ["DOM.focus", "Input.dispatchKeyEvent(char)"]
     );
 }
 
