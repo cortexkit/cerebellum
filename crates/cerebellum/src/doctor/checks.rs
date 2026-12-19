@@ -41,8 +41,8 @@ const WORDING: &[Wording] = &[
     },
     Wording {
         id: PROFILE_UNIDENTIFIED,
-        summary: "The Fonso browser's profile folder was moved or restored, so the Fonso browser won't open it until you confirm it.",
-        step: Some("Accept the moved folder as the Fonso browser's own profile folder."),
+        summary: "The Fonso browser's profile folder was moved or restored, so the Fonso browser won't open it. Ask a Fonso to use its browser, then choose \"Use them here\" on the \"Browser profiles moved\" card.",
+        step: None,
     },
     Wording {
         id: STORE_UNREADABLE,
@@ -77,14 +77,11 @@ fn diagnosed(id: &str, severity: Severity, evidence: Vec<Evidence>) -> Finding {
     let wording = wording(id);
     let finding_id = FindingId::new(id).expect("fixed doctor id");
     let fix = match (wording.step, id) {
-        (Some(step), PROFILE_UNIDENTIFIED) => {
-            Fix::risky(&finding_id, true, vec![step.to_owned()], 10_000)
-        }
         (Some(step), PERMISSIONS_OPEN) => {
             Fix::safe(&finding_id, false, vec![step.to_owned()], 10_000)
         }
         (None, _) => Ok(Fix::none(false)),
-        _ => unreachable!("only the two planned fixes have steps"),
+        _ => unreachable!("only the permissions fix has a step"),
     }
     .expect("valid doctor plan");
     finding(id, severity, wording.summary, evidence, fix)
@@ -437,33 +434,20 @@ fn read_data_file(data_home: &Path, relative: &Path, limit: u64) -> io::Result<V
     }
 }
 
-pub(super) fn preflight(doctor: &Doctor, finding: &Finding) -> Option<Result<(), PreflightError>> {
+// The moved profile folder finding has no fix here: accepting a moved folder
+// is the person's decision, made on the approval card that Browser and
+// Computer Use raises when an agent asks to re-identify the folder. A doctor
+// apply for that finding falls through to the refusal in `Doctor::fix`.
+pub(super) fn preflight(finding: &Finding) -> Option<Result<(), PreflightError>> {
     match finding.id().as_str() {
         PERMISSIONS_OPEN => Some(Ok(())),
-        PROFILE_UNIDENTIFIED => Some(profile_preflight(doctor)),
         _ => None,
-    }
-}
-
-fn profile_preflight(doctor: &Doctor) -> Result<(), PreflightError> {
-    use std::fs::{OpenOptions, TryLockError};
-    let path = crate::module_liveness::lock_path(&doctor.data_home);
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(PreflightError::Failed),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(()),
-        Err(TryLockError::WouldBlock) => Err(PreflightError::ModuleRunning),
-        Err(TryLockError::Error(_)) => Err(PreflightError::Failed),
     }
 }
 
 pub(super) fn fix(doctor: &Doctor, confirmed: Finding) -> Option<FixOutcome> {
     match confirmed.id().as_str() {
         PERMISSIONS_OPEN => Some(apply_permissions(doctor, confirmed)),
-        PROFILE_UNIDENTIFIED => Some(apply_profile_rebind(doctor, confirmed)),
         _ => None,
     }
 }
@@ -491,83 +475,6 @@ fn apply_permissions(doctor: &Doctor, confirmed: Finding) -> FixOutcome {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn apply_permissions(_doctor: &Doctor, _confirmed: Finding) -> FixOutcome {
     FixOutcome::refused(FixRefusal::PlanChanged)
-}
-
-fn apply_profile_rebind(doctor: &Doctor, confirmed: Finding) -> FixOutcome {
-    let expected = confirmed
-        .evidence()
-        .iter()
-        .find(|evidence| evidence.name() == "transition")
-        .and_then(|evidence| match evidence.value() {
-            EvidenceValue::Code(value) => Some(value.as_str()),
-            _ => None,
-        });
-    let Some(expected) = expected else {
-        return FixOutcome::refused(FixRefusal::PlanChanged);
-    };
-    let liveness = match cerebellum_core::private_fs::open_lock(&crate::module_liveness::lock_path(
-        &doctor.data_home,
-    )) {
-        Ok(file) => file,
-        Err(_) => {
-            return FixOutcome::failed("profile_rebind_failed", Vec::new())
-                .expect("valid profile failure")
-        }
-    };
-    match liveness.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            return FixOutcome::refused(FixRefusal::ModuleRunning)
-        }
-        Err(std::fs::TryLockError::Error(_)) => {
-            return FixOutcome::failed("profile_rebind_failed", Vec::new())
-                .expect("valid profile failure")
-        }
-    }
-    let _module_liveness = liveness;
-    let registry = match crate::profile::ProfileRegistry::open(doctor.module_root().join("browser"))
-    {
-        Ok(registry) => registry,
-        Err(_) => return FixOutcome::refused(FixRefusal::PlanChanged),
-    };
-    let at_unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
-    let Some(at_unix_ms) = at_unix_ms else {
-        return FixOutcome::failed("profile_rebind_failed", Vec::new())
-            .expect("valid profile failure");
-    };
-    let provenance = crate::profile::RebindProvenance {
-        ask_id: format!("doctor-rebind-{}", std::process::id()),
-        conversation_key: "doctor".to_owned(),
-        at_unix_ms,
-    };
-    #[cfg(not(windows))]
-    let result = registry
-        .rebind_managed_root_confirmed(&provenance, |report| transition_token(report) == expected);
-    #[cfg(windows)]
-    let result = registry
-        .rebind_windows_confirmed(&provenance, |report| transition_token(report) == expected);
-    match result {
-        Ok(_) => FixOutcome::fixed(Vec::new()).expect("valid profile fix"),
-        Err(error) => rebind_failure(error),
-    }
-}
-
-fn rebind_failure(error: crate::profile::RebindRefusal) -> FixOutcome {
-    use crate::profile::RebindRefusal;
-    match error {
-        RebindRefusal::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            FixOutcome::refused(FixRefusal::ModuleRunning)
-        }
-        RebindRefusal::AlreadyBound | RebindRefusal::RootUnstable => {
-            FixOutcome::refused(FixRefusal::PlanChanged)
-        }
-        _ => {
-            FixOutcome::failed("profile_rebind_failed", Vec::new()).expect("valid profile failure")
-        }
-    }
 }
 
 #[cfg(test)]

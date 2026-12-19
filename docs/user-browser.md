@@ -12,7 +12,9 @@ need to start the Fonso's own browser to hand over a tab.
 The extension controls only tabs in its coloured **Agent** group and tabs you
 hand over through its UI. A Fonso opens a background tab with `open_tab`, or
 claims a handed-over tab with `claim_tab`. Page actions must name the returned
-opaque `tab` handle. Tabs outside the group are not visible to the Fonso.
+short `tab` handle, such as `t-bak3f9q2`. Tabs outside the group are not visible to the Fonso.
+Handles change when you reload the extension or restart Chrome; the Fonso then
+finds the tab again in its tab list and claims it again.
 A Fonso and its programs share the tab claim. Ending a program does not
 release the Fonso's claim. To take a tab back, move it out of the **Agent**
 group. Releasing a claim does not close the tab or quit Chrome.
@@ -118,8 +120,9 @@ you, bring the tab forward with `present`, and wait.
 
 ## Snapshot completeness
 
-Navigation confirms the committed document, not page or network settlement, and
-reports `settled: false`. Snapshots make the same limitation explicit: a stable
+Navigation confirms the committed document, not page or network settlement.
+Unless the Fonso asks for `wait: "settle"`, navigation and snapshot replies
+leave `settled` out. Snapshots make the same limitation explicit: a stable
 document and interaction epoch do not prove that Chrome has finished loading the
 accessibility tree. An empty AX response, or missing declared children when only
 the document root was observed, refuses with `snapshot_not_ready` and `read again`.

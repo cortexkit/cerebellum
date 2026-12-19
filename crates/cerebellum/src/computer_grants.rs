@@ -530,6 +530,19 @@ impl AppIdentity {
         {
             return true;
         }
+        // A Windows package that passed the package check (Store or System
+        // signed, protected files): the requirement binds its family,
+        // application and publisher, which survive the package's updates.
+        // Only that check builds a requirement of this shape; classic Windows
+        // programs carry no lasting signer.
+        #[cfg(any(windows, test))]
+        if !self.ad_hoc
+            && cerebellum_computer::platform::windows_principal::is_package_requirement(
+                &self.designated_requirement,
+            )
+        {
+            return true;
+        }
         !self.ad_hoc && (self.team_id.is_some() || self.apple_anchored)
     }
 }
@@ -2216,6 +2229,28 @@ impl ComputerGrants {
     #[doc(hidden)]
     pub fn remembers_login_answer(&self) -> bool {
         !lock(&self.state).login_answers.is_empty()
+    }
+
+    /// Remember that the person refused `bundle` for `conversation_key`, as a
+    /// "deny for this conversation" answer would. For test fixtures.
+    #[doc(hidden)]
+    pub fn remember_conversation_app_deny_for_test(&self, conversation_key: &str, bundle: &str) {
+        lock(&self.state)
+            .conversation_app_denies
+            .insert((conversation_key.to_owned(), bundle.to_owned()));
+    }
+
+    /// Whether a refusal of `bundle` is remembered for `conversation_key`.
+    /// For tests.
+    #[doc(hidden)]
+    pub fn remembers_conversation_app_deny_for_test(
+        &self,
+        conversation_key: &str,
+        bundle: &str,
+    ) -> bool {
+        lock(&self.state)
+            .conversation_app_denies
+            .contains(&(conversation_key.to_owned(), bundle.to_owned()))
     }
 
     /// Wait for the desk's answer or the elected caller's stored effect.

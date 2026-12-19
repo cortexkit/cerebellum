@@ -214,7 +214,7 @@ export class Agent {
         const tab = await this.chrome.tabs.get(tabId).catch(() => null);
         if (tab?.groupId === this.tabs.group?.id) await this.chrome.tabs.ungroup(tabId);
       } else {
-        record.handle = crypto.randomUUID();
+        await this.rotateHandle(tabId, record);
       }
     }
     await this.tabs.save();
@@ -236,9 +236,17 @@ export class Agent {
       probeReadDiagnostic("baseline_cleared", { tabId, reason: "released", baselinePresent: this.baselines.has(tabId) });
       this.baselines.delete(tabId);
       const record = this.tabs.tabs.get(tabId);
-      if (record && record.kind !== "handed") record.handle = crypto.randomUUID();
+      if (record && record.kind !== "handed") await this.rotateHandle(tabId, record);
     }
     await this.tabs.save();
+  }
+
+  // Gives a released agent-opened tab a new handle, so the old one no longer
+  // names it. If no new handle can be recorded, the tab leaves custody
+  // instead, which also makes the old handle unknown.
+  async rotateHandle(tabId, record) {
+    try { record.handle = await this.tabs.mintHandle(); }
+    catch { this.tabs.withdraw(tabId); }
   }
 
   // The route whose CDP plan has dispatched input to tabId and is still

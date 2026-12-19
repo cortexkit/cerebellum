@@ -533,7 +533,7 @@ async fn a_run_acts_on_the_tab_its_head_claimed() {
         .await;
     assert_eq!(
         structured(&status)["tabs"],
-        json!([{"tab":tab,"claim":"claimed_by_this_route","interaction_epoch":1}]),
+        json!([{"tab":tab,"claim":"claimed_by_this_route"}]),
         "{status}"
     );
 }

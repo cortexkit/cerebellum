@@ -251,12 +251,28 @@ fn an_unidentified_profile_root_is_present_and_absent() {
     fixture.recreate_profile_root();
     let found = fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
     assert_eq!(found.severity(), Severity::Warning);
-    assert_eq!(found.fix().class(), FixClass::Risky);
-    assert!(found.fix().needs_stop());
     assert_eq!(
-        found.fix().plan().unwrap().steps(),
-        [wording(PROFILE_UNIDENTIFIED).step.unwrap()]
+        evidence(&found, "state"),
+        &EvidenceValue::Code("root_identity_changed".into())
     );
+    assert!(matches!(
+        evidence(&found, "transition"),
+        EvidenceValue::Code(token) if token.starts_with("rebind-")
+    ));
+    assert_eq!(evidence(&found, "count"), &EvidenceValue::Count(1));
+    assert_eq!(
+        evidence(&found, "path"),
+        &EvidenceValue::Path {
+            category: PathCategory::Data,
+            path: fixture.path("browser").to_string_lossy().into_owned(),
+        }
+    );
+    // Accepting a moved folder is the person's decision on the approval card,
+    // so the doctor reports the folder and names that route but offers no fix.
+    assert_eq!(found.fix().class(), FixClass::None);
+    assert!(!found.fix().needs_stop());
+    assert!(found.fix().plan().is_none());
+    assert!(found.summary().contains("Browser profiles moved"));
 }
 
 #[test]
@@ -507,64 +523,47 @@ fn permission_fix_reuses_the_startup_modes_and_refuses_a_stale_plan() {
     );
 }
 
+/// A moved profile folder is accepted only on the person's approval card, so a
+/// doctor apply for that finding is refused before anything is read or written.
+/// The second finding carries the risky, needs-stop plan that earlier releases
+/// offered for it, as a stale `ck doctor` plan or a hand-made request would.
 #[test]
-fn profile_fix_refuses_module_running_and_a_changed_plan() {
+fn a_confirmed_profile_fix_is_refused_and_leaves_the_registry_unchanged() {
     let fixture = Fixture::new();
     fixture.mint_registry();
     fixture.recreate_profile_root();
-    let confirmed = fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
-    let lock_path = crate::module_liveness::lock_path(&fixture.doctor.data_home);
-    fs::write(&lock_path, []).unwrap();
-    let locked = fs::File::open(&lock_path).unwrap();
-    locked.try_lock().unwrap();
-    assert_eq!(
-        preflight(&fixture.doctor, &confirmed),
-        Some(Err(PreflightError::ModuleRunning))
+    let reported = fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
+    let id = FindingId::new(PROFILE_UNIDENTIFIED).unwrap();
+    let earlier_plan = finding(
+        PROFILE_UNIDENTIFIED,
+        Severity::Warning,
+        reported.summary(),
+        reported.evidence().to_vec(),
+        Fix::risky(
+            &id,
+            true,
+            vec!["Accept the moved folder as the agent browser's own profile folder.".into()],
+            10_000,
+        )
+        .unwrap(),
     );
-    drop(locked);
-    assert_eq!(preflight(&fixture.doctor, &confirmed), Some(Ok(())));
-
-    assert_eq!(
-        fix(&fixture.doctor, confirmed.clone()),
-        Some(FixOutcome::fixed(Vec::new()).unwrap())
-    );
-    fixture.absent(PROFILE_UNIDENTIFIED, Mode::Quick);
-    assert_eq!(
-        fix(&fixture.doctor, confirmed),
-        Some(FixOutcome::refused(FixRefusal::PlanChanged))
-    );
-}
-
-#[test]
-fn profile_fix_refuses_module_running_without_changing_registry_or_provenance() {
-    let fixture = Fixture::new();
-    fixture.mint_registry();
-    fixture.recreate_profile_root();
-    let confirmed = fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
-    let registry = fixture.path("browser/.ck-browser-profile-registry-v1.json");
     let provenance = fixture.path("browser/.ck-browser-profile-root-rebinds.jsonl");
-    let registry_before = fs::read(&registry).unwrap();
-    let provenance_before = fs::read(&provenance).ok();
-    let locked = cerebellum_core::private_fs::open_lock(&crate::module_liveness::lock_path(
-        &fixture.doctor.data_home,
-    ))
-    .unwrap();
-    locked.try_lock().unwrap();
-
-    assert_eq!(
-        fix(&fixture.doctor, confirmed.clone()),
-        Some(FixOutcome::refused(FixRefusal::ModuleRunning))
-    );
-    assert_eq!(fs::read(&registry).unwrap(), registry_before);
-    assert_eq!(fs::read(&provenance).ok(), provenance_before);
-    fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
-
-    drop(locked);
-    assert_eq!(
-        fix(&fixture.doctor, confirmed),
-        Some(FixOutcome::fixed(Vec::new()).unwrap())
-    );
-    fixture.absent(PROFILE_UNIDENTIFIED, Mode::Quick);
+    let before = snapshot(&fixture.root);
+    for confirmed in [reported.clone(), earlier_plan] {
+        assert_eq!(preflight(&confirmed), None);
+        assert_eq!(
+            fixture.doctor.preflight(&confirmed),
+            Err(PreflightError::Failed)
+        );
+        assert_eq!(fix(&fixture.doctor, confirmed.clone()), None);
+        assert_eq!(
+            fixture.doctor.fix(confirmed),
+            FixOutcome::refused(FixRefusal::PlanChanged)
+        );
+        assert_eq!(snapshot(&fixture.root), before);
+        assert!(!provenance.exists());
+        assert_eq!(fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick), reported);
+    }
 }
 
 #[cfg(unix)]

@@ -397,22 +397,6 @@ impl ProfileRegistry {
         Ok(())
     }
 
-    #[cfg(windows_agent_browser_reviewed)]
-    pub(crate) fn rebind_windows_confirmed(
-        &self,
-        provenance: &RebindProvenance,
-        confirm: impl FnOnce(&WindowsRebindReport) -> bool,
-    ) -> Result<WindowsRebindReport, RebindRefusal> {
-        self.commit_windows_rebind_confirmed_with_staged_dacl_read(
-            provenance,
-            None,
-            File::sync_all,
-            || true,
-            |staged| staged.owner_and_dacl(),
-            confirm,
-        )
-    }
-
     pub(in crate::profile) fn commit_windows_rebind(
         &self,
         provenance: &RebindProvenance,
@@ -437,25 +421,6 @@ impl ProfileRegistry {
         before_deadline: impl Fn() -> bool,
         read_staged_dacl: impl FnOnce(&windows_fs::StagedFile<'_>) -> io::Result<String>,
     ) -> Result<WindowsRebindReport, RebindRefusal> {
-        self.commit_windows_rebind_confirmed_with_staged_dacl_read(
-            provenance,
-            Some(expected),
-            sync,
-            before_deadline,
-            read_staged_dacl,
-            |_| true,
-        )
-    }
-
-    fn commit_windows_rebind_confirmed_with_staged_dacl_read(
-        &self,
-        provenance: &RebindProvenance,
-        expected: Option<&WindowsRebindReport>,
-        sync: impl FnOnce(&File) -> io::Result<()>,
-        before_deadline: impl Fn() -> bool,
-        read_staged_dacl: impl FnOnce(&windows_fs::StagedFile<'_>) -> io::Result<String>,
-        confirm: impl FnOnce(&WindowsRebindReport) -> bool,
-    ) -> Result<WindowsRebindReport, RebindRefusal> {
         let private = PrivateDirectories::read()?;
         let root = self.windows_rebind_root(&private)?;
         let _slot = self.acquire_rebind_slot_lock()?;
@@ -464,10 +429,7 @@ impl ProfileRegistry {
             report,
             profile_holds,
             profiles_parent,
-        } = self.inspect_windows_rebind_locked(&root, &private, expected)?;
-        if !confirm(&report) {
-            return Err(RebindRefusal::RootUnstable);
-        }
+        } = self.inspect_windows_rebind_locked(&root, &private, Some(expected))?;
         if !before_deadline() {
             return Err(RebindRefusal::Io(io::ErrorKind::TimedOut.into()));
         }

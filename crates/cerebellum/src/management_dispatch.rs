@@ -302,6 +302,15 @@ pub(super) async fn handle_management_request_observed(
     if !dispatchable_management_operation(method) {
         return send_unknown_method(writer, (ver, channel, epoch, corr), method).await;
     }
+    // Every operation below, the operator's and the read-only ones included,
+    // runs under the route's flow stamp, so the parent check comes before the
+    // first of them. Bind refuses the same stamp on every surface; the check
+    // is repeated here so no branch depends on that alone. The facts are the
+    // route's own: an operator's call outside any conversation drops the stamp
+    // further down, and would otherwise skip it.
+    if let Some(refusal) = flow_parent_refusal(facts) {
+        return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
+    }
     if ability_access::is_operation(method) {
         return Box::pin(ability_access::handle(
             &frame, writer, facts, planes, method, object,

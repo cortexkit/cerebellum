@@ -101,7 +101,7 @@ impl Doctor {
     }
 
     fn preflight(&self, finding: &Finding) -> Result<(), PreflightError> {
-        if let Some(result) = checks::preflight(self, finding) {
+        if let Some(result) = checks::preflight(finding) {
             return result;
         }
         let _ = finding;

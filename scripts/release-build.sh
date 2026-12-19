@@ -325,6 +325,14 @@ export CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION="takeover-timed-approv
 # back to SUBC.
 export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@d2f93228"
 
+# The Fonso's own browser on Windows: launch, custody, profiles, the Automatic
+# browser mode and the final image check before resume. Minted by SUBC
+# (.cortexkit/internal-docs/audits/windows-agent-browser-review-key-0bf97107.md),
+# with Ufuk's acceptance of the same-user tampering limit. The build commit
+# must have 0bf971070 as an ancestor, and any later change to those paths goes
+# back to SUBC.
+export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-review/v1@0bf971070"
+
 # The macOS built-in readers (Calendar, Reminders, Contacts, Mail, Messages):
 # the two signed helpers, their launch and caller checks, and the read-only
 # Mail and Messages store reader, which must never block the apps' own writes.
