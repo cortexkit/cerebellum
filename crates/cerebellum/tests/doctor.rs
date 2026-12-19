@@ -203,7 +203,7 @@ fn production_doctor_passes_read_only_conformance() {
             "check.read_only",
             "cli.help",
             "fix.no_change_on_refusal",
-            "fix.no_terminal",
+            "fix.no_presence_prompt",
             "fix.stale_digest",
             "manifest.digest",
             "manifest.valid",
