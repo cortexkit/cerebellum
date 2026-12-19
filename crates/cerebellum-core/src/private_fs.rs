@@ -3,9 +3,124 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+/// Flush changes to the directory's entries, including a same-directory rename.
+#[cfg(not(windows))]
+pub fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// Establish a private directory before the first durable write into it.
+///
+/// Only directories this call finds missing are flushed: each new directory
+/// and the existing parent that received the first new entry. When the whole
+/// path already exists nothing is synced, so routine opens at startup pay no
+/// directory flush (on macOS each one is a full drive-cache flush, tens of
+/// milliseconds). The residual risk: if a process crashed after creating a
+/// directory but before flushing its parent, a later call finds the directory
+/// present and does not flush it, so a power loss before any other write
+/// flushes that parent could still lose the entry.
+#[cfg(not(windows))]
+pub fn create_dir_all_durable(path: &Path) -> io::Result<()> {
+    create_dir_all_and_sync(path, |directory| {
+        #[cfg(any(test, feature = "test-support"))]
+        if durable_directory_test::sync_fails(directory) {
+            return Err(io::Error::other("injected directory sync failure"));
+        }
+        sync_directory(directory)
+    })
+}
+
+#[cfg(all(not(windows), any(test, feature = "test-support")))]
+pub mod durable_directory_test {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn sync_fails(path: &Path) -> bool {
+        FAIL_SYNC.with(|failure| failure.borrow().as_deref() == Some(path))
+    }
+
+    /// Fail directory creation's sync of `path` on this thread while `run` executes.
+    pub fn with_failed_sync<T>(path: &Path, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FAIL_SYNC.with(|failure| failure.replace(self.0.take()));
+            }
+        }
+        let _restore = Restore(FAIL_SYNC.with(|failure| failure.replace(Some(path.into()))));
+        run()
+    }
+}
+
+#[cfg(not(windows))]
+fn create_dir_all_and_sync(
+    path: &Path,
+    mut sync: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut ancestor = path;
+    let existing = loop {
+        if ancestor.as_os_str().is_empty() {
+            ancestor = Path::new(".");
+        }
+        match fs::metadata(ancestor) {
+            Ok(metadata) if metadata.is_dir() => break ancestor,
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::NotADirectory)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(ancestor);
+                ancestor = ancestor.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let mut created = Vec::new();
+    let result = (|| {
+        for &directory in missing.iter().rev() {
+            match create_private_directory(directory) {
+                Ok(()) => created.push(directory),
+                Err(error)
+                    if error.kind() == io::ErrorKind::AlreadyExists && directory.is_dir() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Flush the new entries bottom-up, including the first existing
+        // parent. Higher ancestors have no entries changed by this creation.
+        for directory in missing.into_iter().chain([existing]) {
+            sync(directory)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        // A retry must not mistake an unsynced directory for an existing
+        // parent. Remove only empty directories created by this attempt.
+        for directory in created.into_iter().rev() {
+            let _ = fs::remove_dir(directory);
+        }
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn create_private_directory(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
 #[cfg(unix)]
 pub fn create_dir_all(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     let mut current = std::path::PathBuf::new();
     for component in path.components() {
         current.push(component);
@@ -18,7 +133,7 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
                 "an existing path component is not a directory",
             ));
         }
-        match fs::DirBuilder::new().mode(0o700).create(&current) {
+        match create_private_directory(&current) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && current.is_dir() => {}
             Err(error) => return Err(error),
@@ -32,6 +147,10 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
     reject_reparse_components(path)?;
     cortexkit_lease::create_private_dir(path)
 }
+
+/// Establish a private directory. On Windows this does not flush directory entries.
+#[cfg(windows)]
+pub use create_dir_all as create_dir_all_durable;
 
 #[cfg(not(any(unix, windows)))]
 pub fn create_dir_all(path: &Path) -> io::Result<()> {
@@ -105,15 +224,29 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().create(path)
 }
 
+/// Whether any entry the startup sweep protects is group- or other-readable.
+#[cfg(unix)]
+pub fn data_tree_permissions_open(root: &Path) -> bool {
+    inspect_data_tree(root, false).0
+}
+
 #[cfg(unix)]
 pub fn tighten_data_tree(root: &Path) -> usize {
+    inspect_data_tree(root, true).1
+}
+
+/// Share one traversal between diagnosis and repair so the quick check names
+/// exactly what startup would tighten. Inspection never calls `set_permissions`.
+#[cfg(unix)]
+fn inspect_data_tree(root: &Path, repair: bool) -> (bool, usize) {
     use std::os::unix::fs::PermissionsExt;
+    let mut open = false;
     let mut failures = 0;
     match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.file_type().is_symlink() => return 0,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return 0,
-        Err(_) => return 1,
-        Ok(metadata) if !metadata.is_dir() => return 0,
+        Ok(metadata) if metadata.file_type().is_symlink() => return (false, 0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (false, 0),
+        Err(_) => return (false, 1),
+        Ok(metadata) if !metadata.is_dir() => return (false, 0),
         Ok(_) => {}
     }
     let mut directories = vec![root.to_path_buf()];
@@ -142,7 +275,9 @@ pub fn tighten_data_tree(root: &Path) -> usize {
         match fs::symlink_metadata(&directory) {
             Ok(meta) if meta.file_type().is_symlink() => continue,
             Ok(meta) if meta.is_dir() => {
-                if meta.permissions().mode() & 0o777 != 0o700
+                open |= meta.permissions().mode() & 0o044 != 0;
+                if repair
+                    && meta.permissions().mode() & 0o777 != 0o700
                     && fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).is_err()
                 {
                     failures += 1;
@@ -166,14 +301,16 @@ pub fn tighten_data_tree(root: &Path) -> usize {
                         let path = entry.path();
                         match fs::symlink_metadata(&path) {
                             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {}
-                            Ok(meta) if meta.permissions().mode() & 0o777 != 0o600 => {
-                                if fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                                    .is_err()
+                            Ok(meta) => {
+                                open |= meta.permissions().mode() & 0o044 != 0;
+                                if repair
+                                    && meta.permissions().mode() & 0o777 != 0o600
+                                    && fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                                        .is_err()
                                 {
                                     failures += 1;
                                 }
                             }
-                            Ok(_) => {}
                             Err(_) => failures += 1,
                         }
                     }
@@ -183,7 +320,7 @@ pub fn tighten_data_tree(root: &Path) -> usize {
             }
         }
     }
-    failures
+    (open, failures)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -296,7 +433,7 @@ pub fn tighten_data_tree(root: &Path) -> usize {
         root.to_path_buf(),
         root.join("journal"),
         root.join("browser"),
-        root.join("browser/profiles"),
+        root.join("browser").join("profiles"),
     ] {
         let mut ancestor = directory.parent();
         let mut unsafe_parent = false;
@@ -366,7 +503,7 @@ mod tests {
         let scratch = std::env::temp_dir().join(format!("private-fs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&scratch);
         let nested = scratch.join("journal");
-        create_dir_all(&nested).unwrap();
+        create_dir_all_durable(&nested).unwrap();
         assert_eq!(
             fs::metadata(&scratch).unwrap().permissions().mode() & 0o777,
             0o700
@@ -381,6 +518,93 @@ mod tests {
             fs::metadata(file_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn durable_creation_does_not_open_an_execute_only_ancestor_above_the_data_home() {
+        let scratch =
+            std::env::temp_dir().join(format!("private-fs-traverse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let home = scratch.join("data-home");
+        let journal = home.join("journal");
+        let nested = journal.join("nested");
+        create_dir_all(&home).unwrap();
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o100)).unwrap();
+
+        let mut synced = Vec::new();
+        let result = create_dir_all_and_sync(&nested, |path| {
+            synced.push(path.to_path_buf());
+            let result = sync_directory(path);
+            // Privileged runners can open an execute-only directory; exercise
+            // the same permission failure there if the barrier reaches it.
+            if path == scratch && result.is_ok() {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                result
+            }
+        });
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&scratch).unwrap();
+        result.unwrap();
+        assert_eq!(synced, [nested, journal, home]);
+    }
+
+    #[test]
+    fn durable_creation_retries_all_new_directory_barriers_after_failure() {
+        let scratch =
+            std::env::temp_dir().join(format!("private-fs-durable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir(&scratch).unwrap();
+        let journal = scratch.join("journal");
+        let nested = journal.join("nested");
+        let mut synced = Vec::new();
+        let error = create_dir_all_and_sync(&nested, |path| {
+            assert!(path.is_dir());
+            synced.push(path.to_path_buf());
+            if path == journal {
+                Err(io::Error::other("injected ancestor sync failure"))
+            } else {
+                sync_directory(path)
+            }
+        });
+        assert!(error.is_err());
+        assert_eq!(synced, [nested.clone(), journal.clone()]);
+        assert!(!journal.exists());
+
+        synced.clear();
+        create_dir_all_and_sync(&nested, |path| {
+            synced.push(path.to_path_buf());
+            sync_directory(path)
+        })
+        .unwrap();
+        assert_eq!(synced, [nested, journal, scratch.clone()]);
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn durable_creation_flushes_only_the_levels_it_creates() {
+        let scratch =
+            std::env::temp_dir().join(format!("private-fs-existing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let journal = scratch.join("journal");
+        let nested = journal.join("nested");
+        create_dir_all(&journal).unwrap();
+        let synced = std::cell::RefCell::new(Vec::new());
+        let record = |path: &Path| {
+            synced.borrow_mut().push(path.to_path_buf());
+            sync_directory(path)
+        };
+
+        // One new level: flush it and the existing parent that gained its entry.
+        create_dir_all_and_sync(&nested, record).unwrap();
+        assert_eq!(*synced.borrow(), [nested.clone(), journal.clone()]);
+
+        // Every component exists, so nothing changed and nothing is flushed.
+        synced.borrow_mut().clear();
+        create_dir_all_and_sync(&nested, record).unwrap();
+        create_dir_all_and_sync(&journal, record).unwrap();
+        assert_eq!(*synced.borrow(), Vec::<std::path::PathBuf>::new());
         fs::remove_dir_all(scratch).unwrap();
     }
 

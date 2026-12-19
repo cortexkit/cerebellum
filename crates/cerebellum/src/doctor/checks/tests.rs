@@ -1,0 +1,583 @@
+use super::*;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use cortexkit_doctor::{EvidenceValue, FixClass, PathCategory};
+
+struct Fixture {
+    root: PathBuf,
+    doctor: Doctor,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut nonce = [0; 16];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let root = scratch_parent().join(format!(
+            "cerebellum-doctor-stores-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&root).unwrap();
+        let doctor = Doctor::new(&root.join("config"), &root.join("data"));
+        Self { root, doctor }
+    }
+
+    fn module(&self) -> PathBuf {
+        cerebellum_core::format_floor::module_directory(self.doctor.data_home.as_path())
+    }
+
+    /// The file under the module directory, joined one name at a time so a
+    /// Windows path uses only `\` separators, as the doctor's reads and evidence do.
+    fn path(&self, relative: &str) -> PathBuf {
+        relative
+            .split('/')
+            .fold(self.module(), |path, name| path.join(name))
+    }
+
+    fn write(&self, relative: &str, bytes: impl AsRef<[u8]>) {
+        let path = self.path(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn remove(&self, relative: &str) {
+        fs::remove_file(self.path(relative)).unwrap();
+    }
+
+    fn findings(&self, mode: Mode) -> Vec<Finding> {
+        findings(&self.doctor, mode).unwrap()
+    }
+
+    fn only(&self, id: &str, mode: Mode) -> Finding {
+        let found: Vec<_> = self
+            .findings(mode)
+            .into_iter()
+            .filter(|finding| finding.id().as_str() == id)
+            .collect();
+        assert_eq!(found.len(), 1, "expected exactly one {id}: {found:?}");
+        found.into_iter().next().unwrap()
+    }
+
+    fn absent(&self, id: &str, mode: Mode) {
+        assert!(
+            self.findings(mode)
+                .iter()
+                .all(|finding| finding.id().as_str() != id),
+            "unexpected {id}"
+        );
+    }
+
+    fn mint_registry(&self) -> Vec<u8> {
+        use crate::profile::{
+            stamped_bind_context, BindFacts, InvocationToken, JournalReservationHandle,
+            PrepareResult, ProfileLifecycle, RegistryConfig,
+        };
+        let root = self.path("browser");
+        fs::create_dir_all(self.module()).unwrap();
+        create_profile_root(&root);
+        let mut lifecycle = ProfileLifecycle::open_with_config(
+            &root,
+            RegistryConfig {
+                uuid_protocol_compatible: true,
+                grant_verifier_available: true,
+                grant_accepted: true,
+                sealing_available: true,
+                ..RegistryConfig::default()
+            },
+        )
+        .unwrap()
+        .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated());
+        let invocation = InvocationToken::for_test("doctor-fixture");
+        let reservation = JournalReservationHandle::for_test(&invocation, "doctor-reservation");
+        let context = stamped_bind_context(BindFacts {
+            principal: "direct:agent".into(),
+            conversation_key: "doctor-fixture".into(),
+            agent_project_id: "doctor-project".into(),
+            session_kind: Some("primary".into()),
+            session_kind_attested: true,
+            profile_disposition: Some("durable".into()),
+            effective_capability_scope: Some(vec!["browser.launch".into()]),
+            provenance: "daemon_attested_spec_a".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            lifecycle.prepare_context_open(&invocation, &reservation, &context),
+            PrepareResult::Prepared(_)
+        ));
+        drop(lifecycle);
+        fs::read(root.join(".ck-browser-profile-registry-v1.json")).unwrap()
+    }
+
+    fn recreate_profile_root(&self) {
+        let root = self.path("browser");
+        let displaced = self.path("browser-old");
+        fs::rename(&root, &displaced).unwrap();
+        create_profile_root(&root);
+        for entry in fs::read_dir(&displaced).unwrap() {
+            let entry = entry.unwrap();
+            fs::rename(entry.path(), root.join(entry.file_name())).unwrap();
+        }
+        fs::remove_dir(displaced).unwrap();
+    }
+}
+
+/// Create a browser profile root the way the module does. On Windows the module
+/// creates it with an owner-only DACL through `HeldManagedRoot`, and the Windows
+/// rebind preview refuses a root without that DACL, so a root made with
+/// `fs::create_dir` would never be reported as needing a rebind.
+fn create_profile_root(path: &Path) {
+    #[cfg(windows)]
+    drop(crate::profile::HeldManagedRoot::open_windows(path, true).unwrap());
+    #[cfg(not(windows))]
+    fs::create_dir(path).unwrap();
+}
+
+/// Unix uses `/tmp`. On Windows `/tmp` has no drive letter, so it is not an
+/// absolute path and the doctor's Windows reads refuse it. Use the system
+/// temporary folder there in the plain `C:\...` form a real data home such as
+/// `%LOCALAPPDATA%` has: canonicalizing turns a short `RUNNER~1` style name into
+/// the long name the doctor's reads compare against, and the `\\?\` prefix that
+/// canonicalizing adds is dropped again.
+fn scratch_parent() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let canonical = std::env::temp_dir().canonicalize().unwrap();
+        let forms =
+            cerebellum_windows::identity::checked_path_forms(canonical.as_os_str()).unwrap();
+        PathBuf::from(forms.spawn())
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/tmp")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn evidence<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
+    finding
+        .evidence()
+        .iter()
+        .find(|evidence| evidence.name() == name)
+        .unwrap_or_else(|| panic!("missing {name} evidence"))
+        .value()
+}
+
+#[test]
+fn wording_is_bounded_for_the_wire_and_mainstream_display() {
+    assert_eq!(WORDING.len(), 7);
+    for wording in WORDING {
+        assert!(
+            (1..=200).contains(&wording.summary.chars().count()),
+            "{}",
+            wording.id
+        );
+        assert!(
+            !wording.summary.chars().any(char::is_control),
+            "{}",
+            wording.id
+        );
+        if let Some(step) = wording.step {
+            assert!((1..=200).contains(&step.chars().count()), "{}", wording.id);
+            assert!(!step.chars().any(char::is_control), "{}", wording.id);
+        }
+    }
+}
+
+#[test]
+fn a_newer_format_floor_is_present_and_absent() {
+    let fixture = Fixture::new();
+    fixture.absent(FORMAT_NEWER, Mode::Quick);
+    let supported = crate::agent_grants::AGENT_GRANT_STORE_FORMAT;
+    for tree in cerebellum_core::format_floor::FLOOR_TREES {
+        let relative = format!("{tree}/format-floor.json");
+        fixture.write(
+            &relative,
+            format!(
+                "{{\"version\":1,\"floors\":{{\"{}\":{}}}}}",
+                supported.name,
+                supported.version + 1
+            ),
+        );
+        let found = fixture.only(FORMAT_NEWER, Mode::Quick);
+        assert_eq!(found.severity(), Severity::Error);
+        assert_eq!(found.fix().class(), FixClass::None);
+        assert_eq!(
+            evidence(&found, "format"),
+            &EvidenceValue::Code(supported.name.into())
+        );
+        assert_eq!(
+            evidence(&found, "version"),
+            &EvidenceValue::Version((supported.version + 1).to_string())
+        );
+        assert_eq!(evidence(&found, "count"), &EvidenceValue::Count(1));
+        assert_eq!(
+            evidence(&found, "path"),
+            &EvidenceValue::Path {
+                category: PathCategory::Data,
+                path: fixture.path(&relative).to_string_lossy().into_owned(),
+            }
+        );
+        fixture.remove(&relative);
+        fixture.absent(FORMAT_NEWER, Mode::Quick);
+    }
+}
+
+#[test]
+fn an_interrupted_grant_change_is_present_and_absent() {
+    let fixture = Fixture::new();
+    fixture.absent(GRANTS_PENDING, Mode::Quick);
+    fixture.write("journal/agent-grants.json.pending", []);
+    let found = fixture.only(GRANTS_PENDING, Mode::Quick);
+    assert_eq!(found.severity(), Severity::Warning);
+    assert_eq!(found.fix().class(), FixClass::None);
+    assert!(found.summary().contains("ck module restart cerebellum"));
+    fixture.remove("journal/agent-grants.json.pending");
+    fixture.absent(GRANTS_PENDING, Mode::Quick);
+}
+
+#[test]
+fn an_unidentified_profile_root_is_present_and_absent() {
+    let fixture = Fixture::new();
+    fixture.mint_registry();
+    fixture.absent(PROFILE_UNIDENTIFIED, Mode::Quick);
+    fixture.recreate_profile_root();
+    let found = fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
+    assert_eq!(found.severity(), Severity::Warning);
+    assert_eq!(found.fix().class(), FixClass::Risky);
+    assert!(found.fix().needs_stop());
+    assert_eq!(
+        found.fix().plan().unwrap().steps(),
+        [wording(PROFILE_UNIDENTIFIED).step.unwrap()]
+    );
+}
+
+#[test]
+fn every_small_authority_store_reports_decode_failure_and_valid_bytes_do_not() {
+    let fixture = Fixture::new();
+    let registry = fixture.mint_registry();
+    let stores = [
+        (
+            "agent_grants",
+            "journal/agent-grants.json",
+            br#"{"version":1,"grants":[]}"#.as_slice(),
+        ),
+        (
+            "computer_grants",
+            "journal/computer_grants.json",
+            br#"{"version":2,"records":[]}"#.as_slice(),
+        ),
+        (
+            "ability_grants",
+            "journal/ability-grants.json",
+            br#"{"format":1,"rows":[]}"#.as_slice(),
+        ),
+        (
+            "profile_registry",
+            "browser/.ck-browser-profile-registry-v1.json",
+            registry.as_slice(),
+        ),
+        (
+            "private_content",
+            "private-content/private-content-marks.json",
+            br#"{"version":2,"heads":{},"runs":{}}"#.as_slice(),
+        ),
+    ];
+    for (code, relative, valid) in stores {
+        fixture.write(relative, valid);
+        fixture.absent(STORE_UNREADABLE, Mode::Quick);
+        fixture.write(relative, b"{not json");
+        let found = fixture.only(STORE_UNREADABLE, Mode::Quick);
+        assert_eq!(found.severity(), Severity::Error);
+        assert_eq!(found.fix().class(), FixClass::None);
+        assert_eq!(evidence(&found, "store"), &EvidenceValue::Code(code.into()));
+        assert_eq!(evidence(&found, "count"), &EvidenceValue::Count(1));
+        assert_eq!(
+            evidence(&found, "path"),
+            &EvidenceValue::Path {
+                category: PathCategory::Data,
+                path: fixture.path(relative).to_string_lossy().into_owned(),
+            }
+        );
+        fixture.write(relative, valid);
+        fixture.absent(STORE_UNREADABLE, Mode::Quick);
+    }
+}
+
+#[test]
+fn large_journals_are_full_only_and_use_the_same_finding() {
+    let fixture = Fixture::new();
+    for (code, relative) in [
+        ("browser_journal", "journal/browser.json"),
+        ("computer_journal", "journal/computer.json"),
+        ("launch_journal", "journal/browser-launch.json"),
+        ("call_records", "journal/call_records.jsonl"),
+    ] {
+        fixture.write(relative, b"not a journal\n");
+        fixture.absent(STORE_UNREADABLE, Mode::Quick);
+        let found = fixture.only(STORE_UNREADABLE, Mode::Full);
+        assert_eq!(evidence(&found, "store"), &EvidenceValue::Code(code.into()));
+        fixture.remove(relative);
+        fixture.absent(STORE_UNREADABLE, Mode::Full);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_readers_are_reported_independently_and_executables_are_not() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    for (id, file) in [
+        (CALENDAR_HELPER_MISSING, "ck-cerebellum-pim"),
+        (MAIL_HELPER_MISSING, "ck-cerebellum-fda"),
+    ] {
+        let found: Vec<_> = reader_findings_at(&fixture.root, true)
+            .into_iter()
+            .filter(|finding| finding.id().as_str() == id)
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].severity(), Severity::Error);
+        assert_eq!(found[0].fix().class(), FixClass::None);
+        fs::write(fixture.root.join(file), b"fixture").unwrap();
+        fs::set_permissions(fixture.root.join(file), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(reader_findings_at(&fixture.root, true)
+            .iter()
+            .all(|finding| finding.id().as_str() != id));
+    }
+    assert!(reader_findings_at(&fixture.root, true).is_empty());
+    assert_eq!(reader_findings_at(&fixture.root, false).len(), 0);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn open_permissions_are_present_and_absent_without_widening_access() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("journal")).unwrap();
+    fs::set_permissions(fixture.module(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(fixture.path("journal"), fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.absent(PERMISSIONS_OPEN, Mode::Quick);
+    fs::set_permissions(fixture.module(), fs::Permissions::from_mode(0o755)).unwrap();
+    let found = fixture.only(PERMISSIONS_OPEN, Mode::Quick);
+    assert_eq!(found.severity(), Severity::Warning);
+    assert_eq!(found.fix().class(), FixClass::Safe);
+    assert!(!found.fix().needs_stop());
+    fs::set_permissions(fixture.module(), fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.absent(PERMISSIONS_OPEN, Mode::Quick);
+
+    fixture.write("journal/agent-grants.json", br#"{"version":1,"grants":[]}"#);
+    fs::set_permissions(
+        fixture.path("journal/agent-grants.json"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    fixture.only(PERMISSIONS_OPEN, Mode::Quick);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SnapshotEntry {
+    bytes: Option<Vec<u8>>,
+    modified: SystemTime,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, SnapshotEntry> {
+    fn visit(root: &Path, path: &Path, out: &mut BTreeMap<PathBuf, SnapshotEntry>) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        out.insert(
+            path.strip_prefix(root).unwrap().to_owned(),
+            SnapshotEntry {
+                bytes: metadata.is_file().then(|| fs::read(path).unwrap()),
+                modified: metadata.modified().unwrap(),
+                #[cfg(unix)]
+                mode: {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.permissions().mode()
+                },
+            },
+        );
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                visit(root, &entry.unwrap().path(), out);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    visit(root, root, &mut out);
+    out
+}
+
+#[test]
+fn quick_and_full_checks_leave_bytes_mtimes_modes_and_the_entry_set_unchanged() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "journal/format-floor.json",
+        br#"{"version":1,"floors":{"agent-grants":1}}"#,
+    );
+    fixture.write("journal/agent-grants.json", br#"{"version":1,"grants":[]}"#);
+    fixture.write(
+        "journal/computer_grants.json",
+        br#"{"version":2,"records":[]}"#,
+    );
+    fixture.write("journal/ability-grants.json", br#"{"format":1,"rows":[]}"#);
+    fixture.write(
+        "private-content/private-content-marks.json",
+        br#"{"version":2,"heads":{},"runs":{}}"#,
+    );
+    fixture.write("journal/agent-grants.json.pending", []);
+    fixture.mint_registry();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for relative in [
+            "",
+            "journal",
+            "browser",
+            "browser/profiles",
+            "private-content",
+        ] {
+            fs::set_permissions(
+                fixture.module().join(relative),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        for relative in [
+            "journal/format-floor.json",
+            "journal/agent-grants.json",
+            "journal/computer_grants.json",
+            "journal/ability-grants.json",
+            "journal/agent-grants.json.pending",
+            "browser/.ck-browser-profile-registry-v1.json",
+            "private-content/private-content-marks.json",
+        ] {
+            fs::set_permissions(fixture.path(relative), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    let before = snapshot(&fixture.root);
+    let _ = fixture.findings(Mode::Quick);
+    let _ = fixture.findings(Mode::Full);
+    assert_eq!(snapshot(&fixture.root), before);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn permission_fix_reuses_the_startup_modes_and_refuses_a_stale_plan() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fixture.write("journal/agent-grants.json", br#"{"version":1,"grants":[]}"#);
+    fs::set_permissions(fixture.module(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        fixture.path("journal/agent-grants.json"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let confirmed = fixture.only(PERMISSIONS_OPEN, Mode::Quick);
+    assert_eq!(
+        fix(&fixture.doctor, confirmed.clone()),
+        Some(FixOutcome::fixed(Vec::new()).unwrap())
+    );
+    assert_eq!(
+        fs::metadata(fixture.module()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(fixture.path("journal/agent-grants.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    fixture.absent(PERMISSIONS_OPEN, Mode::Quick);
+    assert_eq!(
+        fix(&fixture.doctor, confirmed),
+        Some(FixOutcome::refused(FixRefusal::PlanChanged))
+    );
+}
+
+#[test]
+fn profile_fix_refuses_module_running_and_a_changed_plan() {
+    let fixture = Fixture::new();
+    fixture.mint_registry();
+    fixture.recreate_profile_root();
+    let confirmed = fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
+    let lock_path = crate::module_liveness::lock_path(&fixture.doctor.data_home);
+    fs::write(&lock_path, []).unwrap();
+    let locked = fs::File::open(&lock_path).unwrap();
+    locked.try_lock().unwrap();
+    assert_eq!(
+        preflight(&fixture.doctor, &confirmed),
+        Some(Err(PreflightError::ModuleRunning))
+    );
+    drop(locked);
+    assert_eq!(preflight(&fixture.doctor, &confirmed), Some(Ok(())));
+
+    assert_eq!(
+        fix(&fixture.doctor, confirmed.clone()),
+        Some(FixOutcome::fixed(Vec::new()).unwrap())
+    );
+    fixture.absent(PROFILE_UNIDENTIFIED, Mode::Quick);
+    assert_eq!(
+        fix(&fixture.doctor, confirmed),
+        Some(FixOutcome::refused(FixRefusal::PlanChanged))
+    );
+}
+
+#[test]
+fn profile_fix_refuses_module_running_without_changing_registry_or_provenance() {
+    let fixture = Fixture::new();
+    fixture.mint_registry();
+    fixture.recreate_profile_root();
+    let confirmed = fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
+    let registry = fixture.path("browser/.ck-browser-profile-registry-v1.json");
+    let provenance = fixture.path("browser/.ck-browser-profile-root-rebinds.jsonl");
+    let registry_before = fs::read(&registry).unwrap();
+    let provenance_before = fs::read(&provenance).ok();
+    let locked = cerebellum_core::private_fs::open_lock(&crate::module_liveness::lock_path(
+        &fixture.doctor.data_home,
+    ))
+    .unwrap();
+    locked.try_lock().unwrap();
+
+    assert_eq!(
+        fix(&fixture.doctor, confirmed.clone()),
+        Some(FixOutcome::refused(FixRefusal::ModuleRunning))
+    );
+    assert_eq!(fs::read(&registry).unwrap(), registry_before);
+    assert_eq!(fs::read(&provenance).ok(), provenance_before);
+    fixture.only(PROFILE_UNIDENTIFIED, Mode::Quick);
+
+    drop(locked);
+    assert_eq!(
+        fix(&fixture.doctor, confirmed),
+        Some(FixOutcome::fixed(Vec::new()).unwrap())
+    );
+    fixture.absent(PROFILE_UNIDENTIFIED, Mode::Quick);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_data_tree_is_never_read_outside_the_runner_home() {
+    let fixture = Fixture::new();
+    let outside = fixture.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let floor = outside.join("format-floor.json");
+    fs::write(&floor, br#"{"version":1,"floors":{"agent-grants":999}}"#).unwrap();
+    fs::create_dir_all(fixture.module()).unwrap();
+    std::os::unix::fs::symlink(&outside, fixture.path("journal")).unwrap();
+    let before = fs::read(&floor).unwrap();
+    fixture.absent(FORMAT_NEWER, Mode::Quick);
+    assert_eq!(fs::read(&floor).unwrap(), before);
+}

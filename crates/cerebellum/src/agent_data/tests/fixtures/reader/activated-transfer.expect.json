@@ -1,0 +1,20 @@
+{
+  "requests": [
+    {
+      "method": "agent_data.status",
+      "params": {"cutId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+      "result": {"step":"activated"}
+    },
+    {
+      "method": "agent_data.activate",
+      "params": {"cutId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+      "result": {}
+    },
+    {
+      "method": "agent_data.diverged",
+      "params": {"cutId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","refs":[{"ref_kind":"agent","ref":"agent-x"}]},
+      "result": {"refs":[{"state":"at_cut"}]}
+    }
+  ],
+  "queries": [{"fonso":"agent-x","session":"probe","answer":{"private_content":true,"sources":["desktop_app"]}}]
+}

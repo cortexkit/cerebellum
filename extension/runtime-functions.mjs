@@ -7,6 +7,25 @@ export const RUNTIME_FUNCTION_SHA256 = Object.freeze([
 
 // The extension supplies these functions itself, only on isolated-world nodes.
 export const HAS_FOCUS = "function() { return this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this; }";
+export const LINE_BREAK_FOCUS = `function() {
+  if (!this.ownerDocument.hasFocus() || this.getRootNode().activeElement !== this) return false;
+  if (this instanceof HTMLInputElement) return "single_line";
+  return this instanceof HTMLTextAreaElement || this.isContentEditable === true ? "multiline" : false;
+}`;
+// Blink subtracts one step for ArrowDown on a default horizontal range. Only
+// use simple integer bounds and a unit step, so clamping cannot erase the edit.
+export const RANGE_DOWN_FOCUS = `function() {
+  if (!this.ownerDocument.hasFocus() || this.getRootNode().activeElement !== this) return false;
+  if (!(this instanceof HTMLInputElement) || this.type !== "range" || this.matches(":disabled")
+      || this.readOnly || this.list !== null || !["", "1"].includes(this.step)) return true;
+  const { direction, writingMode, appearance } = getComputedStyle(this);
+  if (direction !== "ltr" || writingMode !== "horizontal-tb" || appearance !== "auto") return true;
+  const integer = (attribute, fallback) => attribute === "" ? fallback
+    : /^-?(?:0|[1-9][0-9]*)$/.test(attribute) ? Number(attribute) : NaN;
+  const min = integer(this.min, 0), max = integer(this.max, 100), value = this.valueAsNumber;
+  return [min, max, value].every(n => Number.isInteger(n) && Math.abs(n) <= 2147483647)
+    && value > min && value <= max ? "can_step_down" : true;
+}`;
 export const CONFIRM_TAB_FOCUS = `function() {
   if (document.hasFocus() !== true || this.ownerDocument !== document || this.isConnected !== true) return false;
   // The original node can reveal its own shadow roots, including closed ones.

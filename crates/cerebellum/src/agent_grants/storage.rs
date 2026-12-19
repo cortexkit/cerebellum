@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,10 +11,72 @@ use super::{
     AGENT_GRANT_STORE_FORMAT,
 };
 
+mod pending;
+use pending::{PendingMarker, PendingStatus};
+
 /// `None` means never migrated; a present empty state means migration completed.
 pub trait AgentGrantStorage: Send + Sync {
     fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError>;
     fn save(&self, state: &AgentGrantStoreState) -> Result<(), AgentGrantStoreError>;
+
+    #[doc(hidden)]
+    fn save_with_recovery(
+        &self,
+        state: &AgentGrantStoreState,
+        _direction: GrantWriteDirection,
+    ) -> Result<(), GrantWriteFailure> {
+        self.save(state).map_err(GrantWriteFailure::NotReplaced)
+    }
+
+    #[doc(hidden)]
+    fn retry_recovery(&self) -> Result<(), AgentGrantStoreError> {
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    fn retry_cleanup(&self) -> Result<(), AgentGrantStoreError> {
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    fn pending_health(&self) -> Option<PendingGrantHealth> {
+        None
+    }
+}
+
+#[doc(hidden)]
+pub enum PendingGrantHealth {
+    RecoveryRequired,
+    ConfirmedWideningCleanup,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GrantWriteDirection {
+    Narrowing,
+    Widening,
+}
+
+#[doc(hidden)]
+pub enum GrantWriteFailure {
+    NotReplaced(AgentGrantStoreError),
+    Reconciled(AgentGrantStoreError),
+    Fenced {
+        original: AgentGrantStoreError,
+        recovery: AgentGrantStoreError,
+    },
+}
+
+impl GrantWriteFailure {
+    fn original(self) -> AgentGrantStoreError {
+        match self {
+            Self::NotReplaced(error)
+            | Self::Reconciled(error)
+            | Self::Fenced {
+                original: error, ..
+            } => error,
+        }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -36,6 +98,7 @@ impl AgentGrantStorage for InMemoryAgentGrantStorage {
 pub struct FilesystemAgentGrantStorage {
     path: PathBuf,
     floor: FormatFloor,
+    pending: Mutex<PendingStatus>,
 }
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -43,7 +106,11 @@ impl FilesystemAgentGrantStorage {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let floor = FormatFloor::governing(&path);
-        Self { path, floor }
+        Self {
+            path,
+            floor,
+            pending: Mutex::default(),
+        }
     }
     pub fn with_format_floor(mut self, floor: FormatFloor) -> Self {
         self.floor = floor;
@@ -59,83 +126,301 @@ impl FilesystemAgentGrantStorage {
                 detail: format!("{error:?}"),
             })
     }
+
+    /// Decode an existing store snapshot without opening or changing its file.
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<AgentGrantStoreState, AgentGrantStoreError> {
+        decode_state(bytes)
+    }
 }
 
 impl AgentGrantStorage for FilesystemAgentGrantStorage {
     fn load(&self) -> Result<Option<AgentGrantStoreState>, AgentGrantStoreError> {
-        let unreadable = |error: std::io::Error| AgentGrantStoreError::Unreadable {
-            detail: error.to_string(),
-        };
-        let mut file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(unreadable(error)),
-        };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(unreadable)?;
-        let value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|error| AgentGrantStoreError::Corrupt {
-                detail: error.to_string(),
-            })?;
-        let version = value
-            .get("version")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| AgentGrantStoreError::Corrupt {
-                detail: "missing unsigned version".into(),
-            })?;
-        if version != AGENT_GRANT_STORE_FORMAT.version {
-            return Err(AgentGrantStoreError::UnknownVersion { found: version });
+        let mut status = lock(&self.pending);
+        match PendingMarker::load(&self.marker_path()) {
+            Ok(Some(marker)) => self.reconcile(&marker, &mut status)?,
+            Ok(None) => {}
+            Err(error) => {
+                *status = PendingStatus::NeedsRecovery;
+                return Err(error);
+            }
         }
-        let state: AgentGrantStoreState =
-            serde_json::from_value(value).map_err(|error| AgentGrantStoreError::Corrupt {
-                detail: error.to_string(),
-            })?;
-        state.check()?;
-        Ok(Some(state))
+        read_optional(&self.path)
+            .map_err(unreadable)?
+            .as_deref()
+            .map(decode_state)
+            .transpose()
     }
 
     fn save(&self, state: &AgentGrantStoreState) -> Result<(), AgentGrantStoreError> {
+        self.save_with_recovery(state, GrantWriteDirection::Widening)
+            .map_err(GrantWriteFailure::original)
+    }
+
+    fn save_with_recovery(
+        &self,
+        state: &AgentGrantStoreState,
+        direction: GrantWriteDirection,
+    ) -> Result<(), GrantWriteFailure> {
+        let mut status = lock(&self.pending);
+        self.clear_pending(&mut status)
+            .and_then(|()| self.prepare_write(state, direction))
+            .map_err(GrantWriteFailure::NotReplaced)
+            .and_then(|marker| self.replace_grants(&marker, &mut status))
+    }
+
+    fn retry_recovery(&self) -> Result<(), AgentGrantStoreError> {
+        self.clear_pending(&mut lock(&self.pending))
+    }
+
+    fn retry_cleanup(&self) -> Result<(), AgentGrantStoreError> {
+        self.clear_pending_cleanup(&mut lock(&self.pending))
+    }
+
+    fn pending_health(&self) -> Option<PendingGrantHealth> {
+        match *lock(&self.pending) {
+            PendingStatus::NeedsRecovery => Some(PendingGrantHealth::RecoveryRequired),
+            PendingStatus::NeedsCleanup {
+                confirmed_widening: true,
+            } => Some(PendingGrantHealth::ConfirmedWideningCleanup),
+            _ => None,
+        }
+    }
+}
+
+impl FilesystemAgentGrantStorage {
+    fn prepare_write(
+        &self,
+        state: &AgentGrantStoreState,
+        direction: GrantWriteDirection,
+    ) -> Result<PendingMarker, AgentGrantStoreError> {
         state.check()?;
-        let failed = |error: std::io::Error| AgentGrantStoreError::WriteFailed {
-            detail: error.to_string(),
-        };
-        let bytes = serde_json::to_vec_pretty(state).map_err(|error| {
-            AgentGrantStoreError::WriteFailed {
-                detail: error.to_string(),
-            }
-        })?;
+        let before = read_optional(&self.path).map_err(write_failed)?;
+        let floor_directory = self
+            .floor
+            .path()
+            .filter(|path| !path.is_file())
+            .map(directory_of);
+        if let Some(directory) = floor_directory {
+            establish_directory(directory).map_err(write_failed)?;
+        }
         // Staging must know this format is present before any grant bytes are
         // written; a failed floor raise must leave even the temp file absent.
         self.floor
             .raise(AGENT_GRANT_STORE_FORMAT)
-            .map_err(|error| AgentGrantStoreError::WriteFailed {
-                detail: error.to_string(),
-            })?;
-        save_private_atomic(&self.path, &bytes).map_err(failed)
+            .map_err(write_failed)?;
+        let directory = directory_of(&self.path);
+        if before.is_none() && floor_directory != Some(directory) {
+            establish_directory(directory).map_err(write_failed)?;
+        }
+        let after = serde_json::to_vec_pretty(state).map_err(write_failed)?;
+        Ok(PendingMarker::new(direction, before, after))
     }
 }
 
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn unreadable(error: io::Error) -> AgentGrantStoreError {
+    AgentGrantStoreError::Unreadable {
+        detail: error.to_string(),
+    }
+}
+
+fn write_failed(error: impl std::fmt::Display) -> AgentGrantStoreError {
+    AgentGrantStoreError::WriteFailed {
+        detail: error.to_string(),
+    }
+}
+
+fn decode_state(bytes: &[u8]) -> Result<AgentGrantStoreState, AgentGrantStoreError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| AgentGrantStoreError::Corrupt {
+            detail: error.to_string(),
+        })?;
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| AgentGrantStoreError::Corrupt {
+            detail: "missing unsigned version".into(),
+        })?;
+    if version != AGENT_GRANT_STORE_FORMAT.version {
+        return Err(AgentGrantStoreError::UnknownVersion { found: version });
+    }
+    let state: AgentGrantStoreState =
+        serde_json::from_value(value).map_err(|error| AgentGrantStoreError::Corrupt {
+            detail: error.to_string(),
+        })?;
+    state.check()?;
+    Ok(state)
+}
+
 pub(super) fn save_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    cerebellum_core::private_fs::create_dir_all(directory)?;
-    let temporary = directory.join(format!(
+    cerebellum_core::private_fs::create_dir_all_durable(directory_of(path))?;
+    atomic_replace(path, bytes, FaultPoint::Other).map_err(|failure| failure.error)
+}
+
+fn directory_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn temporary_path(directory: &Path) -> PathBuf {
+    directory.join(format!(
         ".agent-grants.{}.{}.tmp",
         std::process::id(),
         TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
+    ))
+}
+
+#[cfg(not(windows))]
+fn establish_directory(directory: &Path) -> io::Result<()> {
+    check_fault(FaultPoint::FirstDirectory)?;
+    cerebellum_core::private_fs::create_dir_all_durable(directory)
+}
+
+#[cfg(windows)]
+fn establish_directory(directory: &Path) -> io::Result<()> {
+    if directory.is_dir() {
+        return Ok(());
+    }
+    let parent = directory_of(directory);
+    establish_directory(parent)?;
+    let temporary = temporary_path(parent);
+    cerebellum_core::private_fs::create_dir(&temporary)?;
+    let moved = cerebellum_windows::profile_fs::rename_write_through(&temporary, directory, false);
+    if moved.is_err() {
+        let _ = fs::remove_dir(&temporary);
+    }
+    moved
+}
+
+struct AtomicWriteFailure {
+    error: io::Error,
+    replaced: bool,
+}
+
+fn atomic_replace(path: &Path, bytes: &[u8], point: FaultPoint) -> Result<(), AtomicWriteFailure> {
+    let directory = directory_of(path);
+    let temporary = temporary_path(directory);
+    let mut replaced = false;
     let written = (|| {
         let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
         file.write_all(bytes)?;
+        if point == FaultPoint::Marker {
+            check_fault(FaultPoint::MarkerFileSync)?;
+        }
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)?;
-        if let Ok(directory) = File::open(directory) {
-            let _ = directory.sync_all();
+        #[cfg(windows)]
+        {
+            // Write-through has no separate directory sync. If the combined
+            // operation fails, conservatively let recovery inspect the result.
+            replaced = true;
+            cerebellum_windows::profile_fs::rename_write_through(&temporary, path, true)?;
         }
-        Ok(())
+        #[cfg(not(windows))]
+        {
+            fs::rename(&temporary, path)?;
+            replaced = true;
+        }
+        sync_directory(directory, point)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    written
+    written.map_err(|error| AtomicWriteFailure { error, replaced })
+}
+
+fn sync_directory(_directory: &Path, point: FaultPoint) -> io::Result<()> {
+    check_fault(point)?;
+    #[cfg(not(windows))]
+    return cerebellum_core::private_fs::sync_directory(_directory);
+    #[cfg(windows)]
+    Ok(())
+}
+
+fn remove_durable(path: &Path, sync_point: FaultPoint) -> io::Result<()> {
+    let directory = directory_of(path);
+    #[cfg(not(windows))]
+    let removed = fs::remove_file(path);
+    #[cfg(windows)]
+    let removed = {
+        // Move the live name away with write-through. Recovery depends on
+        // that name disappearing, not on deletion of the private scratch file.
+        let retired = temporary_path(directory);
+        let moved = cerebellum_windows::profile_fs::rename_write_through(path, &retired, true);
+        if moved.is_ok() {
+            let _ = fs::remove_file(retired);
+        }
+        moved
+    };
+    match removed {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    sync_directory(directory, sync_point)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FaultPoint {
+    Marker,
+    MarkerFileSync,
+    Grant,
+    Recovery,
+    RecoveryBefore,
+    Cleanup,
+    CleanupSync,
+    #[cfg(not(windows))]
+    FirstDirectory,
+    Other,
+}
+
+fn check_fault(_point: FaultPoint) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    if FAILURES.with_borrow_mut(|faults| {
+        let Some(index) = faults.iter().position(|(point, _)| *point == _point) else {
+            return false;
+        };
+        if faults[index].1 != 0 {
+            faults[index].1 -= 1;
+            return false;
+        }
+        faults.remove(index);
+        true
+    }) {
+        return Err(io::Error::other("injected grant filesystem failure"));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAILURES: std::cell::RefCell<Vec<(FaultPoint, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_grant_directory_sync() {
+    fail_grant_write_at(&[FaultPoint::Grant]);
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_grant_write_at(points: &[FaultPoint]) {
+    FAILURES.with_borrow_mut(|faults| faults.extend(points.iter().map(|point| (*point, 0))));
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn fail_grant_write_after(point: FaultPoint, skip: usize) {
+    FAILURES.with_borrow_mut(|faults| faults.push((point, skip)));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn clear_grant_write_faults() {
+    FAILURES.with_borrow_mut(Vec::clear);
 }

@@ -149,6 +149,19 @@ fn fixture(
     Arc<Clock>,
     Arc<InMemoryAgentGrantStorage>,
 ) {
+    let (planes, store, clock, backend, _) = fixture_with_uptime(rows);
+    (planes, store, clock, backend)
+}
+/// The fixture and the elapsed clock its temporary website leases run on.
+fn fixture_with_uptime(
+    rows: Vec<AgentGrant>,
+) -> (
+    Planes,
+    Arc<AgentGrants>,
+    Arc<Clock>,
+    Arc<InMemoryAgentGrantStorage>,
+    Arc<crate::agent_grants::TestWebsiteClock>,
+) {
     let backend = Arc::new(InMemoryAgentGrantStorage::default());
     backend
         .save(&AgentGrantStoreState {
@@ -157,10 +170,11 @@ fn fixture(
         })
         .unwrap();
     let clock = Arc::new(Clock(AtomicU64::new(NOW)));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
     let store = Arc::new(
         AgentGrants::open(backend.clone(), &Empty, Some(MACHINE.into()))
             .with_clock(clock.clone())
-            .with_test_website_clock(),
+            .with_lease_clock(uptime.clone()),
     );
     // The listing and revoke tests exercise permissions issued by the running
     // service. Issue the temporary website fixtures here with their fixed IDs.
@@ -177,7 +191,7 @@ fn fixture(
     );
     planes.management =
         Arc::new(management::ManagementPlane::new(Arc::new(Apps)).with_agent_grants(store.clone()));
-    (planes, store, clock, backend)
+    (planes, store, clock, backend, uptime)
 }
 fn facts(principal: Principal) -> AcceptedBindFacts {
     AcceptedBindFacts::from_bind(
@@ -224,6 +238,13 @@ async fn call(
         serde_json::from_slice(&reply.body).unwrap(),
     )
 }
+
+pub(crate) async fn operator_revoke_response(planes: &Planes, id: &str) -> Value {
+    let (kind, reply) = call(planes, aggregator(), REVOKE, json!({"id": id})).await;
+    assert_eq!(kind, FrameType::Response);
+    reply
+}
+
 fn vector(name: &str) -> Value {
     serde_json::from_slice(
         &std::fs::read(format!(
@@ -324,10 +345,12 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
 }
 async fn run_vector(name: &str) {
     let expected = vector(name);
-    let (planes, store, clock, _) = fixture(corpus_rows());
-    clock
-        .0
-        .store(expected["now_ms"].as_u64().unwrap(), Ordering::SeqCst);
+    let (planes, store, clock, _, uptime) = fixture_with_uptime(corpus_rows());
+    // The vector's time passes on both clocks: temporary website permissions
+    // end only on the elapsed clock.
+    let now_ms = expected["now_ms"].as_u64().unwrap();
+    clock.0.store(now_ms, Ordering::SeqCst);
+    uptime.advance_ms(now_ms.checked_sub(NOW).unwrap());
     if name.ends_with("after-upgrade") {
         let mut upgraded = corpus_rows().remove(0);
         upgraded.granted_at_ms = clock.now_ms();
@@ -742,7 +765,15 @@ async fn provider_does_not_report_finished_work_as_stopping_after_a_slow_revoke(
         },
     ));
     started.await.unwrap();
-    let revoke = std::thread::spawn(move || store.revoke_with_stopping("grt_02", NOW, None));
+    let revoke = std::thread::spawn(move || {
+        let mut agent = None;
+        let (outcome, stopping) = store
+            .revoke_with_stopping("grt_02", NOW, None, |withdrawn| {
+                agent = Some(withdrawn.to_owned());
+            })
+            .unwrap();
+        (outcome, stopping, agent)
+    });
     tokio::time::timeout(HANG_GUARD, writing.notified())
         .await
         .unwrap();
@@ -750,13 +781,13 @@ async fn provider_does_not_report_finished_work_as_stopping_after_a_slow_revoke(
     action.await.unwrap();
     resume.send(()).unwrap();
     assert_eq!(
-        revoke.join().unwrap().unwrap(),
+        revoke.join().unwrap(),
         (RevokeOutcome::Revoked, false, Some("agent-alf".into()))
     );
 }
 
 #[test]
-fn durable_revoke_checks_current_row_against_request_time() {
+fn timestamped_revoke_ignores_request_time_from_another_clock() {
     let original = corpus_rows().remove(0);
     let id = original.id.clone();
     let requested = NOW - 10;
@@ -778,13 +809,13 @@ fn durable_revoke_checks_current_row_against_request_time() {
         (RevokeOutcome::NotFound, false)
     );
 
+    // A later revoke from another clock can have an earlier numeric stamp.
     let id = store.upsert(upgraded.clone(), NOW).unwrap();
     upgraded.granted_at_ms = requested + 1;
-    assert_eq!(store.upsert(upgraded.clone(), NOW).unwrap(), id);
+    assert_eq!(store.upsert(upgraded, NOW).unwrap(), id);
     assert_eq!(
         revoke(&planes, &id, Some(requested)).unwrap(),
-        (RevokeOutcome::KeptRegranted, false)
+        (RevokeOutcome::Revoked, false)
     );
-    upgraded.id = id;
-    assert_eq!(store.live_rows(None, NOW).unwrap(), vec![upgraded]);
+    assert!(store.live_rows(None, NOW).unwrap().is_empty());
 }

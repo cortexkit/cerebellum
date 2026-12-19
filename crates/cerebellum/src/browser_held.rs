@@ -29,6 +29,16 @@ pub(crate) fn context() -> Option<ResumeContext> {
     RESUMING.try_with(Clone::clone).ok()
 }
 
+#[cfg(test)]
+pub(crate) fn resume_context_for_test() -> ResumeContext {
+    ResumeContext {
+        ask_id: "resume-test".into(),
+        call_key: "resume-test".into(),
+        may_cold_navigate: false,
+        dispatch: Arc::new(std::sync::Mutex::new(None)),
+    }
+}
+
 pub(crate) fn initial_cold_navigation() -> Option<bool> {
     RESUMING.try_with(|context| context.may_cold_navigate).ok()
 }

@@ -36,6 +36,37 @@ impl Drop for PrivateDirectory {
     }
 }
 
+#[tokio::test]
+async fn failed_data_ancestor_sync_prevents_bridge_socket_bind() {
+    use cerebellum_core::private_fs::durable_directory_test::with_failed_sync;
+
+    let home = PrivateDirectory::new();
+    let cortexkit = home.0.join("cortexkit");
+    let parent = cortexkit.join("run/cerebellum");
+    let socket = parent.join("b.sock");
+    let bind = || test_listener(UserBrowserBridge::new(), &socket, true);
+
+    for ancestor in [&cortexkit, &home.0] {
+        let error = with_failed_sync(ancestor, bind)
+            .err()
+            .unwrap_or_else(|| panic!("the bridge bound without syncing {ancestor:?}"));
+        assert_eq!(error.to_string(), "injected directory sync failure");
+        assert!(
+            !cortexkit.exists(),
+            "a retry must not reuse the unsynced tree"
+        );
+    }
+
+    let _listener = bind().unwrap();
+    let directory = std::fs::symlink_metadata(&parent).unwrap();
+    assert_eq!(directory.uid(), current_uid());
+    assert_eq!(directory.mode() & 0o777, 0o700);
+    assert!(std::fs::symlink_metadata(socket)
+        .unwrap()
+        .file_type()
+        .is_socket());
+}
+
 #[derive(Default)]
 struct Pause {
     released: Mutex<bool>,

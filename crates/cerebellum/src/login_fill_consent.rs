@@ -20,7 +20,7 @@ use crate::browser::fill::{
     SecretUseRequest, SourceUnavailable,
 };
 use crate::browser::BrowserError;
-use crate::cingulate_client::card::{consent_request, CardKind};
+use crate::cingulate_client::card::{CardKind, CardRequest};
 use crate::cingulate_client::desk::{
     Apply, ApplyFailed, Ending, InCall, LetGo, NoCard, RaisedCard,
 };
@@ -299,13 +299,7 @@ async fn approve_then_fill(
         )
         .await;
     }
-    let Ok(card) = consent_request(
-        CardKind::SecretUse,
-        &secret_use_card(&approval),
-        Duration::ZERO,
-        None,
-        None,
-    ) else {
+    let Ok(card) = CardRequest::secret_use(&secret_use_card(&approval)) else {
         return not_approved(planes, facts, &Ending::DeliveryFailed).await;
     };
     let subject = crate::cingulate_client::subject::secret_use(

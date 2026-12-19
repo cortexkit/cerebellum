@@ -125,6 +125,29 @@ jobs:
           cargo test --locked -p cerebellum --lib -- ability
           cargo test --locked -p cerebellum --features test-support --lib -- ability
 
+      # Run cerebellum's build script with the review keys release-build.sh
+      # exports, without packaging anything, so a key that no longer matches
+      # its reviewed commit fails the train rather than the release. The macOS
+      # readers key is the one this catches: any later change under its
+      # reviewed paths, which cover the whole cerebellum crate, makes it stale.
+      # The export lines are read the way scripts/test-release-review-keys.sh
+      # reads them, in a subshell so the keys reach no later step.
+      - name: Release review keys still match their reviewed commits
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          # The readers key check compares against its reviewed commit, so it
+          # needs the history a shallow checkout leaves out.
+          if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
+            git fetch --quiet --unshallow origin
+          fi
+          (
+            set -euo pipefail
+            exports=$(grep -E '^export CEREBELLUM_[A-Z0-9_]+=' scripts/release-build.sh)
+            eval "$exports"
+            cargo check --locked -p cerebellum --release
+          )
+
       # `!cancelled()` runs this even when the gate failed. Without it GitHub
       # skips every later step on a failure, so a formatting slip in phase 1
       # would suppress the conformance answer entirely and the job would show a
@@ -466,6 +489,9 @@ jobs:
             container_options: --cap-add=SYS_ADMIN
           - image: Windows Chrome Stable
             runner: windows-latest
+          - image: Windows Chrome Stable Arm
+            runner: windows-11-arm
+            probe_only: true
     env:
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY: d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
@@ -476,12 +502,13 @@ jobs:
         if: ${{ matrix.container != '' }}
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates chromium chromium-sandbox curl gcc git libc6-dev passwd pkg-config python3 util-linux xauth xvfb
+          apt-get install -y --no-install-recommends ca-certificates chromium chromium-sandbox curl gcc git libc6-dev passwd pkg-config python3 util-linux xauth xdotool xvfb
           useradd --system --create-home ck-browser-ci
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !matrix.probe_only }}
       - name: Install Ubuntu browser packages
         if: ${{ runner.os == 'Linux' && matrix.container == '' }}
         shell: bash
@@ -489,7 +516,7 @@ jobs:
           chrome_deb="$RUNNER_TEMP/google-chrome-stable.deb"
           curl --fail --location --retry 3 -o "$chrome_deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get update
-          sudo apt-get install -y "$chrome_deb" xauth xvfb
+          sudo apt-get install -y "$chrome_deb" xauth xdotool xvfb
           # Skip only the snap-refusal test, and only if all three failed installs
           # show snapd network errors downloading chromium/core* snaps, fetching
           # their assertions, or refreshing a Chromium prerequisite via the Snap
@@ -591,19 +618,30 @@ jobs:
         if: ${{ runner.os == 'Linux' && !cancelled() }}
         shell: bash
         run: bash crates/cerebellum-native-host/tests/real_browser_ci/release-linux.sh
+      - name: Linux Chrome input origin probe
+        if: ${{ runner.os == 'Linux' && !cancelled() }}
+        shell: bash
+        run: |
+          fixture=crates/cerebellum-native-host/tests/real_browser_ci/extension-session.py
+          . /etc/os-release
+          case "$ID" in
+            ubuntu) xvfb-run -a python3 -B "$fixture" --input-origin-probe /usr/bin/google-chrome-stable ;;
+            debian) runuser -u ck-browser-ci -- xvfb-run -a python3 -B "$fixture" --input-origin-probe /usr/bin/chromium ;;
+            *) echo "Unexpected browser fixture distribution: $ID" >&2; exit 2 ;;
+          esac
       - name: Keep Windows build output outside the release source tree
-        if: ${{ runner.os == 'Windows' }}
+        if: ${{ runner.os == 'Windows' && !matrix.probe_only }}
         shell: pwsh
         # release-cargo-config.rs watches the checkout for new .cargo/config files.
         # An in-tree target/ forces Cargo to rebuild cerebellum's library tests
         # between the frame privacy and signed process checks.
         run: '"CARGO_TARGET_DIR=$env:RUNNER_TEMP\browser-build" >> $env:GITHUB_ENV'
       - name: Windows signer isolation and revocation predicates
-        if: ${{ runner.os == 'Windows' }}
+        if: ${{ runner.os == 'Windows' && !matrix.probe_only }}
         shell: pwsh
         run: ./crates/cerebellum-windows/tests/windows-image-predicates.ps1
       - name: Windows release image predicates
-        if: ${{ runner.os == 'Windows' && !cancelled() }}
+        if: ${{ runner.os == 'Windows' && !matrix.probe_only && !cancelled() }}
         shell: pwsh
         run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1
       - uses: actions/setup-python@v6
@@ -611,18 +649,38 @@ jobs:
         with:
           python-version: '3.12'
       - name: Windows Chrome frame privacy and panned touch viewport
-        if: ${{ runner.os == 'Windows' && !cancelled() }}
+        if: ${{ runner.os == 'Windows' && !matrix.probe_only && !cancelled() }}
         shell: pwsh
         run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -FramePrivacy
       - name: Windows signed release process boundaries
-        if: ${{ runner.os == 'Windows' && !cancelled() }}
+        if: ${{ runner.os == 'Windows' && !matrix.probe_only && !cancelled() }}
         shell: pwsh
         run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -ReleaseTests
       - name: Windows Chrome startup diagnostics
-        if: ${{ runner.os == 'Windows' && !cancelled() }}
+        if: ${{ runner.os == 'Windows' && !matrix.probe_only && !cancelled() }}
         shell: pwsh
         continue-on-error: true
         run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -StartupDiagnostics
+      - name: Windows Chrome input origin probe
+        if: ${{ runner.os == 'Windows' && !cancelled() }}
+        shell: pwsh
+        run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -InputOriginProbe
+      # Measurement only, on train pushes: steps the runner's wall clock between
+      # Chrome's start and a new renderer's start, and prints how far each tab's
+      # input stamps move under each stamp conversion. These steps change the system
+      # clock, so they stay last in the job, and they do not gate the run.
+      - name: Linux Chrome clock step probe
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && matrix.image == 'Ubuntu Chrome Stable' && !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          fixture=crates/cerebellum-native-host/tests/real_browser_ci/extension-session.py
+          xvfb-run -a python3 -B "$fixture" --clock-step-probe /usr/bin/google-chrome-stable
+      - name: Windows Chrome clock step probe
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && matrix.image == 'Windows Chrome Stable' && !cancelled() }}
+        continue-on-error: true
+        shell: pwsh
+        run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -ClockStepProbe
 
   debian-automatic-browser:
     name: Native Automatic launch (Debian Chromium)

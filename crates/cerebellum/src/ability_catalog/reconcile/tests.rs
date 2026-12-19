@@ -2,6 +2,7 @@ use std::{fs, path::PathBuf, time::Duration};
 
 use cortexkit_test_support::ScratchDir;
 
+pub(crate) mod fixture_io;
 mod grant_effects;
 #[cfg(all(ability_package_host_reviewed, not(feature = "test-support")))]
 mod lifecycle;
@@ -11,6 +12,7 @@ mod packed_install;
 mod pin_status;
 mod records;
 mod removal_consumers;
+mod replaces;
 mod stop_use;
 mod use_reports;
 mod watch_triggers;
@@ -27,6 +29,7 @@ use crate::ability_catalog::{
     reader::CatalogReadReply,
     route::OpenedRoute,
 };
+use fixture_io::catalog_io;
 
 pub(crate) const ROOT: &str = "@acme/ability-sample";
 const DEP: &str = "@acme/ability-dependency";
@@ -266,13 +269,21 @@ fn active(revision: u64, id: &str, pins: &[Value], bytes: Vec<Published>) -> Rou
     )
 }
 
+/// The deadline for a reconcile, prefetch or catalog read whose timing the
+/// test does not check. Those calls make files and directories durable as they
+/// go. On macOS every such sync flushes the whole drive cache, so while other
+/// tests in a parallel run write to the same disk one call can take many times
+/// as long as it does alone, and a deadline of a few seconds can expire on a
+/// correct run. Like the hang guard, this only catches work that never
+/// finishes. Tests of what happens when a deadline expires keep their own
+/// short deadlines.
+fn untimed_deadline() -> Instant {
+    Instant::now() + crate::test_support::HANG_GUARD
+}
+
 async fn run(install: &Arc<Reconciler>, route: &Route, marker: &str) -> Result<(), Failure> {
     install
-        .reconcile(
-            route,
-            Some(marker),
-            Instant::now() + Duration::from_secs(10),
-        )
+        .reconcile(route, Some(marker), untimed_deadline())
         .await
 }
 
@@ -353,13 +364,13 @@ async fn active_adoption_and_already_matched_generations_do_not_ack() {
     let install = home.load();
     let (root, pin) = packages(ROOT, "1.0.0", "a", true);
     let initial = active(1, "current", std::slice::from_ref(&pin), vec![root]);
-    run(&install, &initial, "1").await.unwrap();
+    catalog_io!(run(&install, &initial, "1")).await.unwrap();
     assert!(!initial.methods().contains(&ACK));
     let previous = install.applied.get();
     assert_eq!(previous.generation_id.as_deref(), Some("current"));
     let repeated = active(1, "current", &[pin], vec![]);
     let reads = install.copies.prefetched_reads.load(Relaxed);
-    run(&install, &repeated, "1").await.unwrap();
+    catalog_io!(run(&install, &repeated, "1")).await.unwrap();
     assert_eq!(repeated.methods(), [INSTALL]);
     assert!(Arc::ptr_eq(&previous, &install.applied.get()));
     assert_eq!(install.copies.prefetched_reads.load(Relaxed), reads);
@@ -494,7 +505,7 @@ async fn blocked_ack_discards_pending_keeps_copies_and_retries_only_after_revisi
 
     let same = unchanged();
     install
-        .reconcile(&same, None, Instant::now() + Duration::from_secs(10))
+        .reconcile(&same, None, untimed_deadline())
         .await
         .unwrap();
     run(&install, &same, "marker-1").await.unwrap();
@@ -719,26 +730,45 @@ async fn failed_applied_write_retries_without_another_ack() {
     let applied_path = home.file(APPLIED_FILE);
     let obstacle = applied_path.clone();
     ready.before_ack = Some(Arc::new(move || fs::create_dir(&obstacle).unwrap()));
-    let task = tokio::spawn({
-        let install = install.clone();
-        let ready = ready.clone();
-        async move { run(&install, &ready, "2").await }
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !install.committing.load(Acquire) || !applied_path.is_dir() {
-            tokio::task::yield_now().await;
-        }
+
+    catalog_io!(async {
+        let (send_failure, mut failures) = tokio::sync::mpsc::unbounded_channel();
+        let reconcile =
+            commit::APPLIED_WRITE_FAILURE.scope(Some(send_failure), run(&install, &ready, "2"));
+        tokio::pin!(reconcile);
+        let failure = tokio::select! {
+            biased;
+            failure = failures.recv() => failure.expect("applied-write observer closed"),
+            result = &mut reconcile => panic!("reconcile finished before the applied write failed: {result:?}"),
+        };
+
+        assert_eq!(failure, Failure::new(Some("next"), UNAVAILABLE));
+        assert_eq!(ready.methods().last(), Some(&ACK));
+        assert!(install.committing.load(Acquire));
+        assert!(install.applied.get().packages.is_empty());
+        assert!(applied_path.is_dir());
+        let pending: Value =
+            serde_json::from_slice(&fs::read(home.file(PENDING_FILE)).unwrap()).unwrap();
+        assert_eq!(pending["record"]["target"]["generation_id"], "next");
+        assert!(pending["record"]["committing"].is_object());
+
+        fs::remove_dir(&applied_path).unwrap();
+        reconcile.await.unwrap();
     })
-    .await
-    .unwrap();
-    assert_eq!(ready.methods().last(), Some(&ACK));
-    assert!(install.applied.get().packages.is_empty());
-    assert!(home.file(PENDING_FILE).exists());
-    fs::remove_dir(&applied_path).unwrap();
-    task.await.unwrap().unwrap();
+    .await;
+    assert_eq!(
+        ready
+            .methods()
+            .iter()
+            .filter(|&&method| method == ACK)
+            .count(),
+        1
+    );
     let restarted = home.load();
     let now_active = active(2, "next", &[pin], vec![]);
-    run(&restarted, &now_active, "2").await.unwrap();
+    catalog_io!(run(&restarted, &now_active, "2"))
+        .await
+        .unwrap();
     assert_eq!(now_active.methods(), [INSTALL]);
     assert_eq!(restarted.copies.prefetched_reads.load(Relaxed), 0);
     assert!(restarted.applied.get().packages.contains_key(ROOT));

@@ -57,9 +57,23 @@ impl Planes {
         opener: Arc<dyn cingulate_client::route::CingulateOpener>,
         store: Arc<dyn cingulate_client::desk::RegistryStore>,
     ) -> Self {
-        self.consent = Arc::new(cingulate_client::desk::ConsentDesk::with_store(
-            opener, store,
-        ));
+        // The desk reads the plane's elapsed lease clock, the one its grant
+        // store's website leases run on, when an answer arrives, so a timed
+        // website answer is bounded on the same clock as its lease. The desk
+        // keeps the clock, not the store. Unit tests may give the store a
+        // test clock before installing the desk; the desk then shares it.
+        #[cfg(not(test))]
+        let receipt_clock = Some(self.lease_clock.clone());
+        #[cfg(test)]
+        let receipt_clock = self
+            .management
+            .agent_grants()
+            .website_clock()
+            .or_else(|| Some(self.lease_clock.clone() as Arc<agent_grants::WebsiteClock>));
+        self.consent = Arc::new(
+            cingulate_client::desk::ConsentDesk::with_store(opener, store)
+                .with_receipt_clock(receipt_clock),
+        );
         self.management
             .computer_grants()
             .register_drain(&self.consent_drain);
@@ -213,7 +227,7 @@ impl Planes {
                         .unwrap_or_else(agent_grants::AgentGrants::unavailable)
                         .with_lease_clock(lease_clock.clone()),
                 );
-                computer_grants::ComputerGrants::note_durable_store_health(&grants);
+                grants.note_durable_store_health();
                 (
                     Arc::new(
                         computer_grants::ComputerGrants::in_memory()
@@ -490,6 +504,12 @@ impl Planes {
             #[cfg(test)]
             consent_test: None,
         };
+        // Queries count the labels activated moves made effective, which the
+        // move checkpoint holds: read them before the first query. If the
+        // checkpoint can't be read, every query answers marked until it can.
+        planes
+            .agent_data
+            .publish_view_at_start(&planes.private_content);
         #[cfg(windows)]
         let planes = planes.with_windows_desktop(&computer_context);
         planes

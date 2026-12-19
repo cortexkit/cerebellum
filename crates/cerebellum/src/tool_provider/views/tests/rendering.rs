@@ -177,7 +177,7 @@ fn served_views_pass_the_registry_and_render_without_private_data() {
 
         if tool.name == flat_tools::BROWSER_USE && schema["properties"].get("key").is_some() {
             let sample = json!({"input":{"action":"press_key","key":"enter"}});
-            let row = render(&manifest, Profile::ToolRow, &sample);
+            let row = render(manifest, Profile::ToolRow, &sample);
             assert_eq!(
                 row[0]["children"][0]["props"]["title"], "Press key: enter",
                 "{pin}"
@@ -186,7 +186,7 @@ fn served_views_pass_the_registry_and_render_without_private_data() {
 
         let (_, samples) = samples(&tool.name);
         let empty = json!({"input": samples[0]["input"]});
-        let page = render(&manifest, Profile::ToolPage, &empty);
+        let page = render(manifest, Profile::ToolPage, &empty);
         assert_eq!(page.len(), 1, "{pin}: {page:?}");
         assert_eq!(page[0]["name"], "CardHeader", "{pin}");
 
@@ -207,8 +207,8 @@ fn served_views_pass_the_registry_and_render_without_private_data() {
                     height.width
                 );
             }
-            let row = render(&manifest, Profile::ToolRow, &sample);
-            let page = render(&manifest, Profile::ToolPage, &sample);
+            let row = render(manifest, Profile::ToolRow, &sample);
+            let page = render(manifest, Profile::ToolPage, &sample);
             assert_eq!(row.len(), 1, "{pin}: {row:?}");
             assert_eq!(row[0]["name"], "Slot", "{pin}");
             let header = &row[0]["children"][0];
@@ -282,7 +282,7 @@ fn export_published_checker_inputs() {
     let output = std::env::var_os("CK_TOOL_VIEW_CHECK_OUTPUT").expect("set the output directory");
     let output = std::path::Path::new(&output);
     std::fs::create_dir_all(output).unwrap();
-    for (index, (pin, view)) in published().into_iter().enumerate() {
+    for (index, (pin, view)) in published().iter().enumerate() {
         let tool = view.tool.as_ref().unwrap();
         let (plane, samples) = samples(&tool.name);
         let rendered = samples
@@ -290,8 +290,8 @@ fn export_published_checker_inputs() {
             .map(|sample| {
                 json!({
                     "sample": sample,
-                    "row": render(&view, Profile::ToolRow, sample),
-                    "page": render(&view, Profile::ToolPage, sample),
+                    "row": render(view, Profile::ToolRow, sample),
+                    "page": render(view, Profile::ToolPage, sample),
                 })
             })
             .collect::<Vec<_>>();
@@ -312,5 +312,96 @@ fn export_published_checker_inputs() {
             format!("{}\n", serde_json::to_string_pretty(&rendered).unwrap()),
         )
         .unwrap();
+    }
+}
+
+fn export_view_answers(
+    output: &std::path::Path,
+    status: &str,
+    views: &BTreeMap<String, ViewManifest>,
+) {
+    for (pin, view) in views {
+        let parsed = VersionedSchemaPin::parse(pin).unwrap();
+        let catalog = view.template["row"]["catalog"]["digest"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap();
+        assert_eq!(
+            view.template["page"]["catalog"]["digest"],
+            format!("sha256:{catalog}")
+        );
+        let arguments = json!({"pins":[pin]});
+        let answer = answer(arguments.as_object().unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&answer).unwrap();
+        let reply: ViewsReply = serde_json::from_slice(&bytes).unwrap();
+        reply
+            .validate_for(&ViewsRequest::new(vec![pin.clone()]))
+            .unwrap();
+        let prefix = format!(
+            "tool-views_{status}_catalog-{}_template-revision-{}",
+            &catalog[..8],
+            view.template_revision,
+        );
+        let filename = match parsed {
+            VersionedSchemaPin::Tp1(pin) => format!(
+                "{prefix}_{}_{}_semantics-{}.json",
+                pin.tool, pin.schema_digest, pin.semantics
+            ),
+            VersionedSchemaPin::Tp2(pin) => format!(
+                "{prefix}_{}_{}_major-{}.json",
+                pin.tool, pin.schema_digest, pin.major
+            ),
+            _ => panic!("unsupported published pin scheme"),
+        };
+        std::fs::write(output.join(filename), bytes).unwrap();
+    }
+}
+
+#[test]
+fn export_keeps_legacy_names_and_writes_separate_major_tagged_views() {
+    let output = std::env::temp_dir().join(format!(
+        "cerebellum-tool-view-export-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&output).unwrap();
+    let views = published();
+    export_view_answers(&output, "currently-served", views);
+    let files = std::fs::read_dir(&output)
+        .unwrap()
+        .map(|file| {
+            let file = file.unwrap();
+            (file.file_name(), std::fs::read(file.path()).unwrap())
+        })
+        .collect::<BTreeMap<_, _>>();
+    std::fs::remove_dir_all(&output).unwrap();
+
+    assert_eq!(files.len(), 13, "each exported pin must have its own file");
+    for (pin, view) in views {
+        let parsed = VersionedSchemaPin::parse(pin).unwrap();
+        let (digest, suffix) = match &parsed {
+            VersionedSchemaPin::Tp1(pin) => (&pin.schema_digest, "semantics-1"),
+            VersionedSchemaPin::Tp2(pin) => (&pin.schema_digest, "major-1"),
+            _ => panic!("unsupported published pin scheme"),
+        };
+        let filename = format!(
+            "tool-views_currently-served_catalog-91c70fc8_template-revision-{}_{}_{}_{suffix}.json",
+            view.template_revision,
+            parsed.tool(),
+            digest
+        );
+        let reply: ViewsReply =
+            serde_json::from_slice(&files[std::ffi::OsStr::new(&filename)]).unwrap();
+        reply
+            .validate_for(&ViewsRequest::new(vec![pin.clone()]))
+            .unwrap();
+        let ViewEntry::Manifest(exported) = &reply.views[pin] else {
+            panic!("{pin} was not exported as a view");
+        };
+        assert_eq!(exported, view, "{pin}");
     }
 }

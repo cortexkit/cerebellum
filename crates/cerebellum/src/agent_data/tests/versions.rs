@@ -1,6 +1,4 @@
-//! Checkpoint versions: this build reads and writes version 2, whose `last`
-//! member records each agent's flags at its last export or import, and still
-//! reads version 1.
+//! Legacy checkpoint writes stay at version 2 until a receiver must stage or activate labels.
 
 use super::*;
 
@@ -28,21 +26,21 @@ fn floor(scratch: &Scratch) -> u64 {
 }
 
 #[tokio::test]
-async fn a_version_2_checkpoint_answers_diverged_from_its_recorded_flags() {
+async fn a_version_2_baseline_survives_staging_and_activation_records_only_permanent_labels() {
     let scratch = Scratch::new();
-    let path = scratch.0.join("cuts.json");
+    let door = Arc::new(FakeDoor::default());
+    let receiver = durable_planes(&scratch, &door);
+    let path = receiver.agent_data.path.as_ref().unwrap().clone();
     std::fs::write(
         &path,
-        br#"{"format_version":2,"cuts":{},"last":{"agent-x":["desktop_app","person_browser"]}}"#,
+        br#"{"format_version":2,"cuts":{},"last":{"agent-x":["signed_in_site"]}}"#,
     )
     .unwrap();
-    let door = Arc::new(FakeDoor::default());
-    let receiver = durable(&door, &path);
     receiver
         .private_content
         .import_agent(AGENT, &BTreeSet::from([Source::PersonBrowser]))
         .await;
-    // Flags within the recorded set are at the cut, read from this computer alone.
+    // Both these labels and later local labels are kept rather than treated as a fork.
     assert_eq!(
         call(&receiver, "agent_data.diverged", params()).await,
         json!({"refs":[{"state":"at_cut"}]})
@@ -54,12 +52,11 @@ async fn a_version_2_checkpoint_answers_diverged_from_its_recorded_flags() {
         .await;
     assert_eq!(
         call(&receiver, "agent_data.diverged", params()).await,
-        json!({"refs":[{"state":"advanced"}]})
+        json!({"refs":[{"state":"at_cut"}]})
     );
     assert!(door.calls.lock().unwrap().is_empty());
 
-    // An import records the flags held here after the union, not the
-    // incoming set alone.
+    // Import parks the new label without changing the existing baseline.
     let source = planes(&door);
     source
         .private_content
@@ -68,11 +65,18 @@ async fn a_version_2_checkpoint_answers_diverged_from_its_recorded_flags() {
     let prepared = call(&source, "agent_data.prepare", params()).await;
     seal(&door, CUT, &prepared);
     call(&receiver, "agent_data.import", params()).await;
+    let staged = saved(&path);
+    assert_eq!(staged["format_version"], 3);
+    assert_eq!(staged["last"], json!({"agent-x":["signed_in_site"]}));
+    assert_eq!(staged["activated"], json!({}));
+    assert!(staged["cuts"][CUT]["stage"]["proof"].is_string());
+    call(&receiver, "agent_data.activate", params()).await;
     let saved = saved(&path);
-    assert_eq!(saved["format_version"], 2);
+    assert_eq!(saved["format_version"], 3);
+    assert_eq!(saved["activated"], json!({"agent-x":["desktop_app"]}));
     assert_eq!(
         saved["last"],
-        json!({"agent-x":["person_browser","desktop_app","unattributed"]})
+        json!({"agent-x":["person_browser","desktop_app"]})
     );
     assert_eq!(
         call(&receiver, "agent_data.diverged", params()).await,
@@ -100,7 +104,7 @@ async fn an_export_records_the_prepared_snapshot_for_its_agent_only() {
         saved(&path)["last"],
         json!({"agent-x":["desktop_app"],"agent-y":["desktop_app"]})
     );
-    // Flags written between prepare and export are past the cut.
+    // Labels written between prepare and export don't change the snapshot.
     source
         .private_content
         .import_agent(AGENT, &BTreeSet::from([Source::DesktopApp]))
@@ -112,7 +116,7 @@ async fn an_export_records_the_prepared_snapshot_for_its_agent_only() {
     );
     assert_eq!(
         call(&source, "agent_data.diverged", params()).await,
-        json!({"refs":[{"state":"advanced"}]})
+        json!({"refs":[{"state":"at_cut"}]})
     );
 }
 
@@ -139,6 +143,78 @@ async fn a_version_1_checkpoint_is_read_and_written_back_as_version_2() {
     assert_eq!(saved["cuts"][CUT]["step"], "aborted");
     assert!(saved.get("last").is_none());
     assert_eq!(floor(&scratch), 2);
+}
+
+#[tokio::test]
+async fn finished_version_one_snapshots_stay_inert_across_a_later_save() {
+    // The first writer kept the snapshot when it recorded the final step.
+    // Updating a different cut could carry it into a version 2 checkpoint.
+    for (step, method) in [
+        ("aborted", "agent_data.abort"),
+        ("activated", "agent_data.activate"),
+        ("released", "agent_data.release"),
+    ] {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("cuts.json");
+        let mut request = params();
+        let mut replies = json!({});
+        // The source snapshot can outlive the local run that contributed a
+        // label. Reopening its history must not make that label permanent.
+        let mut sources = json!([]);
+        let expected = if step == "activated" {
+            replies["agent_data.import"] = json!({"request":params(), "reply":{"items":[]}});
+            json!({})
+        } else {
+            sources = json!(["person_browser"]);
+            let session = "283f99f2e03607d7dfd9b0100dd64601";
+            replies["agent_data.prepare"] = json!({
+                "request":params(), "reply":{"items":[{
+                    "sessionRef":session,"endOffset":57,"stream":"reserved:cerebellum",
+                    "digest":"0559714dd398612f7b91e4b27c1bb2db56f6d4e025b5ef831500eb713450fbe5",
+                    "ref_kind":"agent","ref":AGENT,"format":"cerebellum-marks/v1","frozen":false
+                }],"external":[]}
+            });
+            if step == "released" {
+                request["holder"] = json!("02020202020202020202020202020202");
+                replies["agent_data.export"] = json!({
+                    "request":params(), "reply":{"items":[{"sessionRef":session,"endOffset":57}]}
+                });
+                json!({"enforced":false})
+            } else {
+                json!({})
+            }
+        };
+        replies[method] = json!({"request":request, "reply":expected});
+        let finished = json!({
+            "step":step, "refs":params()["refs"], "replies":replies,
+            "payloads":{(AGENT):{"v":1,"agent_id":AGENT,"sources":sources}}
+        });
+        let original = serde_json::to_vec(&json!({
+            "format_version":1, "cuts":{(CUT):finished}
+        }))
+        .unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let door = Arc::new(FakeDoor::default());
+        for version in [1, 2] {
+            let receiver = durable(&door, &path);
+            let before = std::fs::read(&path).unwrap();
+            assert_eq!(saved(&path)["format_version"], version);
+            assert_eq!(
+                call(&receiver, "agent_data.status", params()).await,
+                json!({"step":step})
+            );
+            assert_eq!(call(&receiver, method, request.clone()).await, expected);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(receiver.private_content.export_agent(AGENT).is_empty());
+            assert!(door.calls.lock().unwrap().is_empty());
+            if version == 1 {
+                let mut other = params();
+                other["cutId"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+                call(&receiver, "agent_data.abort", other).await;
+                assert_eq!(saved(&path)["cuts"][CUT], finished);
+            }
+        }
+    }
 }
 
 #[tokio::test]

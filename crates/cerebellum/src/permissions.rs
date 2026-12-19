@@ -16,17 +16,10 @@ pub(crate) const REVOKE: &str = "permissions.revoke";
 pub(crate) enum RevokeOutcome {
     NotFound,
     Revoked,
+    // Kept in the wire vocabulary for compatibility. Wall stamps do not
+    // prove a regrant happened after a revoke, so we no longer emit it.
+    #[allow(dead_code)]
     KeptRegranted,
-}
-
-impl RevokeOutcome {
-    pub(crate) fn for_live_row(granted_at_ms: u64, requested_at_ms: Option<u64>) -> Self {
-        if requested_at_ms.is_some_and(|requested| granted_at_ms > requested) {
-            Self::KeptRegranted
-        } else {
-            Self::Revoked
-        }
-    }
 }
 
 pub(crate) fn is_operation(method: &str) -> bool {
@@ -146,7 +139,7 @@ pub(crate) async fn handle(
     };
     let store = planes.management.agent_grants();
     let result = if method == LIST {
-        store.live_rows(value, store.now_ms()).map(|rows| {
+        store.shown_rows(value, store.now_ms()).map(|rows| {
             #[cfg(takeover_timed_approval_reviewed)]
             let timed = timed_takeover_rows(planes, value);
             let mut grants: Vec<_> = rows
@@ -173,6 +166,7 @@ pub(crate) async fn handle(
         // An unreadable inventory is not an empty inventory, and a failed
         // durable revoke must never be acknowledged as having removed access.
         Err(error) => {
+            let detail = store.store_error_detail(&error);
             crate::send_route_error(
                 writer,
                 ver,
@@ -180,7 +174,7 @@ pub(crate) async fn handle(
                 epoch,
                 corr,
                 "permissions_unavailable",
-                &format!("the agent grant store is unavailable: {error}"),
+                &format!("the agent grant store is unavailable: {detail}"),
             )
             .await
         }
@@ -198,27 +192,21 @@ pub(crate) fn revoke(
     {
         use cerebellum_core::clock::MonotonicClock;
         let grants = planes.management.computer_grants();
-        let timed = grants.revoke_timed_takeover(
-            id,
-            planes.lease_clock.suspend_inclusive_now(),
-            requested_at_ms,
-        );
+        let timed = grants.revoke_timed_takeover(id, planes.lease_clock.suspend_inclusive_now());
         if timed != RevokeOutcome::NotFound {
             return Ok((timed, false));
         }
     }
-    let (outcome, stopping, _whole_computer_agent) =
-        store.revoke_with_stopping(id, now, requested_at_ms)?;
-    #[cfg(takeover_timed_approval_reviewed)]
-    if let Some(agent) = _whole_computer_agent {
-        // Withdrawing whole-computer permission also withdraws older timed
-        // approvals. The reply still describes only the requested row.
+    store.revoke_with_stopping(id, now, requested_at_ms, |_agent| {
+        // Withdrawing whole-computer permission also withdraws all timed
+        // approvals for that agent, even when the durable revoke had to be
+        // recovered and is still reported as failed.
+        #[cfg(takeover_timed_approval_reviewed)]
         planes
             .management
             .computer_grants()
-            .revoke_timed_takeover_for_agent(&agent, requested_at_ms);
-    }
-    Ok((outcome, stopping))
+            .revoke_timed_takeover_for_agent(_agent);
+    })
 }
 
 #[cfg(takeover_timed_approval_reviewed)]
@@ -406,3 +394,5 @@ fn browser_scope_label(row: &AgentGrant, mut label: String) -> String {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::operator_revoke_response;

@@ -2,6 +2,8 @@
 mod capture_audit_tests;
 #[path = "tests/capture_cancel_tests.rs"]
 mod capture_cancel_tests;
+#[path = "tests/management_grant_fence.rs"]
+mod management_grant_fence;
 #[path = "tests/scripted_consent_tests.rs"]
 mod scripted_consent_tests;
 #[cfg(takeover_timed_approval_reviewed)]
@@ -646,7 +648,8 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
 
     assert!(planes.consent_test.as_ref().unwrap().answer(
         question_frame.header.corr,
-        cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))
+        cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m",
+            "answered_uptime_ms":planes.management.agent_grants().accepted_uptime_ms()}))
     ));
     assert_eq!(planes.browser.grant_count_for_test().await, 0);
     computer_grants::tests::drain_call(&planes, 4, 1).await;
@@ -1054,6 +1057,52 @@ async fn asked_ahead_device_check_call(planes: &Planes) -> Value {
 }
 
 #[tokio::test]
+async fn management_consent_refusal_uses_grant_store_remedy_only_while_fenced() {
+    use agent_grants::{AgentGrants, FilesystemAgentGrantStorage, LegacyGrantStores};
+
+    let scratch = cortexkit_test_support::ScratchDir::new("fenced-website-consent");
+    let path = scratch.path().join(agent_grants::AGENT_GRANT_STORE_FILE);
+    let marker = path.with_extension("json.pending");
+    let mut planes = open_grant_planes();
+    for (fenced, expected) in [
+        (
+            false,
+            "restore the grant store and machine identity before asking for permission",
+        ),
+        (true, agent_grants::PENDING_GRANT_RECOVERY_REMEDY),
+    ] {
+        let store = if fenced {
+            std::fs::write(&marker, b"unreadable pending write").unwrap();
+            AgentGrants::open(
+                Arc::new(
+                    FilesystemAgentGrantStorage::new(&path)
+                        .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+                ),
+                &LegacyGrantStores::beside(&path),
+                Some("machine-test".into()),
+            )
+        } else {
+            AgentGrants::in_memory(None)
+        };
+        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+        planes.management = Arc::new(
+            ManagementPlane::new(Arc::new(NothingRunning)).with_agent_grants(Arc::new(store)),
+        );
+
+        let reply = asked_ahead_device_check_call(&planes).await;
+        assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+        assert_eq!(
+            reply["detail"]["reason"], "grant_store_unavailable",
+            "{reply}"
+        );
+        assert!(reply.get("ask_id").is_none(), "{reply}");
+        assert_eq!(reply["remedy"], expected, "{reply}");
+    }
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(marker).unwrap(), b"unreadable pending write");
+}
+
+#[tokio::test]
 async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profile_access() {
     use cingulate_client::features::CingulateFeatures;
     use cingulate_client::wire::{CONSENT_ACK, CONSENT_ANSWERS, CONSENT_DETACH, CONSENT_REQUEST};
@@ -1062,6 +1111,7 @@ async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profi
     let service = ScriptedCingulate::new().accept_execution_reports();
     service.report_features(Some(CingulateFeatures {
         card_picks: true,
+        answer_uptime: true,
         ..Default::default()
     }));
     let planes = asked_ahead_device_check_planes(&service);
@@ -1084,11 +1134,13 @@ async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profi
         .unwrap()
         .1;
 
+    let accepted = planes.management.agent_grants().accepted_uptime_ms();
     service
         .then(
             CONSENT_ANSWERS,
             Reply::Result(json!({"records":[{"elicitation_id":"el_checked",
-            "state":"answered","answered_choice_id":"allow_30m"}],"cursor":1})),
+            "state":"answered","answered_choice_id":"allow_30m",
+            "answered_uptime_ms":accepted}],"cursor":1})),
         )
         .then(CONSENT_ACK, Reply::Result(json!({"cursor":1})));
     computer_grants::tests::drain_call(&planes, 4, 1).await;
@@ -4127,6 +4179,11 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             .unwrap()
             + 1;
         assert_eq!(provides.remove(revoke), "grant-revoke/v1");
+        // Version 2 requires the session owner and number alongside the reference.
+        // Check the new tag in place before comparing the historical bytes.
+        assert_eq!(provides[revoke], "private-content-marks/v2");
+        assert!(!provides.iter().any(|tag| tag == "private-content-marks/v1"));
+        provides[revoke] = json!("private-content-marks/v1");
         let index = provides
             .iter()
             .position(|capability| {
@@ -4141,7 +4198,13 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         provides
             .retain(|capability| capability != "operator-app/v1" && capability != "peer-build/v1");
         assert_eq!(before - provides.len(), 2);
-        // The catalog consumer was introduced after the historical HELLO pins.
+        // The catalog consumer and its replacement-check opt-in were introduced
+        // after the historical HELLO pins.
+        let index = provides
+            .iter()
+            .position(|capability| capability == "ck-catalog-consumer-check-replaces/v1")
+            .unwrap();
+        provides.remove(index);
         let index = provides
             .iter()
             .position(|capability| capability == "ck-catalog-consumer-ability/v1")

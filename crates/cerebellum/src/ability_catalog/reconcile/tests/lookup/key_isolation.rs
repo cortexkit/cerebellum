@@ -70,7 +70,7 @@ async fn package_host_release_key_isolated() {
     assert!(pins.iter().all(|pin| home.copy(pin).is_dir()));
 
     consumer
-        .reconcile_installations(Some("1"), Instant::now() + Duration::from_secs(10))
+        .reconcile_installations(Some("1"), untimed_deadline())
         .await
         .unwrap();
     assert_eq!(route.methods().last(), Some(&ACK));

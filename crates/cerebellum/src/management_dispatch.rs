@@ -218,6 +218,18 @@ pub(super) fn action_route_refusal(facts: &AcceptedBindFacts, method: &str) -> O
     None
 }
 
+pub(super) fn grant_reply_kind(method: &str) -> crate::permission_cards::GrantReply {
+    use crate::permission_cards::GrantReply;
+    match method {
+        management::IMPORT_LOGIN
+        | management::CAPTURE_LOGIN
+        | management::PRESENT
+        | management::CLEAR_LAUNCH_RECOVERY
+        | management::REBIND_PROFILE_ROOT => GrantReply::OtherConsent,
+        _ => GrantReply::Detect,
+    }
+}
+
 pub(super) async fn handle_management_request_observed(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -337,7 +349,12 @@ pub(super) async fn handle_management_request_observed(
         )
         .await;
     }
-    if let Some(refusal) = action_route_refusal(facts, method) {
+    if let Some(mut refusal) = action_route_refusal(facts, method) {
+        crate::permission_cards::finalize_fenced_reply(
+            &mut refusal,
+            planes.management.agent_grants(),
+            grant_reply_kind(method),
+        );
         return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
     }
     if method == management::WOULD_ASK
@@ -1148,7 +1165,10 @@ pub(super) async fn handle_management_request_observed(
             permission_scope::minting_holder(facts),
             approvals.browser_all_sites,
         ) {
-            error.apply_to_reply(&mut reply);
+            error.apply_to_reply(
+                &mut reply,
+                planes.management.unified_agent_grants().map(Arc::as_ref),
+            );
             return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
         }
         let raised = async {
@@ -1163,7 +1183,7 @@ pub(super) async fn handle_management_request_observed(
                 &planes.consent,
                 &live,
                 &mut session,
-                settlement,
+                browser_consent::WebsiteTiming::InAdvance,
                 &question,
                 true,
                 settlement == CardKind::WebsiteAccessInAdvance && approvals.device_check,
@@ -1185,6 +1205,12 @@ pub(super) async fn handle_management_request_observed(
                     },
                 );
             }
+        }
+        if settlement == CardKind::WebsiteAccessInAdvance {
+            crate::permission_cards::finalize_known_grant_reply(
+                &mut reply,
+                planes.management.agent_grants(),
+            );
         }
     }
 
@@ -1902,38 +1928,13 @@ async fn handle_image_resolve(
         frame.header.epoch,
         frame.header.corr,
     );
-    let params = request.get("params").and_then(Value::as_object);
-    let parsed = (|| {
-        let params = params.ok_or(("params", "wrong_type"))?;
-        // Largest frame first, so a query naming an unusual key is refused for
-        // that key rather than for whichever key happened to come first.
-        if let Some(field) = params
-            .keys()
-            .filter(|field| !matches!(field.as_str(), "handle" | "scope_ref" | "parent_scope_ref"))
-            .max()
-        {
-            return Err((field.as_str(), "unknown_field"));
-        }
-        let text = |field: &'static str| match params.get(field) {
-            Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.as_str())),
-            Some(Value::String(_)) => Err((field, "empty_value")),
-            Some(_) => Err((field, "wrong_type")),
-            None => Ok(None),
-        };
-        let handle = text("handle")?.ok_or(("handle", "missing_field"))?;
-        let scope = text("scope_ref")?.ok_or(("scope_ref", "missing_field"))?;
-        let parent = text("parent_scope_ref")?;
-        Ok((handle, scope, parent))
-    })();
-    let (handle, scope, parent) = match parsed {
+    let (scopes, handle) = match broker_scopes::Requested::image(request) {
         Ok(parsed) => parsed,
         Err((field, reason)) => {
-            return send_invalid_request_response(writer, ver, channel, epoch, corr, field, reason)
+            return send_invalid_request_response(writer, ver, channel, epoch, corr, &field, reason)
                 .await
         }
     };
-    let scopes = private_content::scope_union(planes, scope, parent);
-    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let resolved = planes
         .image_handles
         .resolve_live(

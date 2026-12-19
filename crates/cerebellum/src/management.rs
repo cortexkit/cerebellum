@@ -1220,7 +1220,14 @@ impl ManagementPlane {
                 admission.decorate(&mut reply);
                 reply
             }
-            Err(refusal) => refusal.reply(bundle_identity),
+            Err(refusal) => {
+                let mut reply = refusal.reply(bundle_identity);
+                crate::browser::apply_pending_grant_recovery_remedy(
+                    &mut reply,
+                    self.agent_grants(),
+                );
+                reply
+            }
         }
     }
 
@@ -3474,7 +3481,7 @@ mod tests {
         question: &Question,
         choice: BrowserGrantChoice,
     ) -> u64 {
-        use crate::cingulate_client::card::{consent_request, CardKind};
+        use crate::cingulate_client::card::GrantCardRequest;
         use crate::cingulate_client::desk::ConsentDesk;
         use crate::cingulate_client::double::{Reply, ScriptedCingulate};
         use crate::cingulate_client::live_call::{CallHold, LiveCall};
@@ -3487,20 +3494,20 @@ mod tests {
             }
         }
 
-        let peer = ScriptedCingulate::new();
+        let peer = ScriptedCingulate::new().advertise_answer_uptime();
         peer.then(
             wire::CONSENT_REQUEST,
             Reply::Result(json!({"elicitation_id": question.ask_id})),
         );
-        let desk = ConsentDesk::new(Arc::new(peer.clone()));
+        let desk = ConsentDesk::new(Arc::new(peer.clone()))
+            .with_receipt_clock(plane.agent_grants().website_clock());
         let live = LiveCall::new(
             Some(&crate::computer_grants::tests::stamp("head")),
             Arc::new(Held),
         )
         .unwrap();
         let subject = question.subject();
-        let card = consent_request(
-            CardKind::WebsiteAccessInAdvance,
+        let card = GrantCardRequest::website_access_in_advance(
             &question.body,
             question.deadline,
             None,
@@ -3518,12 +3525,17 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let id = session.raise(card, &subject).await.unwrap();
+        let id = session
+            .raise_grant(card, &subject, plane.agent_grants(), false)
+            .await
+            .unwrap();
         plane
             .register_agent_website(question, desk.raised(&id).unwrap(), observed)
             .unwrap();
         let choice_id = choice.option_id();
         let answered_at_ms = plane.agent_grants().now_ms();
+        // Accepted on this computer now, by the clock the grant store reads.
+        let answered_uptime_ms = plane.agent_grants().accepted_uptime_ms();
         peer.then(
             wire::CONSENT_GET,
             Reply::Result(json!({
@@ -3531,6 +3543,7 @@ mod tests {
                 "state": "answered",
                 "answered_choice_id": choice_id,
                 "answered_at_ms": answered_at_ms,
+                "answered_uptime_ms": answered_uptime_ms,
             })),
         );
         let record = session.get(&id).await.unwrap();
@@ -3554,8 +3567,12 @@ mod tests {
 
     #[tokio::test]
     async fn browser_grant_question_renders_and_mints_the_exact_disclosed_scope() {
+        const SETTLED_AT_MS: u64 = 100;
         let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
             crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+                .with_clock(Arc::new(
+                    crate::browser_standing_grants::ManualWallClock::at(SETTLED_AT_MS),
+                ))
                 .with_test_website_clock(),
         ));
         let (reply, question) = plane
@@ -3617,8 +3634,7 @@ mod tests {
         // five minutes an application-control question gets.
         assert_eq!(question.deadline, Duration::from_secs(30 * 60));
 
-        let answered_at_ms =
-            answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
+        answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
         let rows = plane
             .agent_grants()
             .live_rows(None, plane.agent_grants().now_ms())
@@ -3642,7 +3658,7 @@ mod tests {
                 ]
             );
             assert_eq!(row.max_level, MUTATE_DURABLE);
-            assert_eq!(row.granted_at_ms, answered_at_ms);
+            assert_eq!(row.granted_at_ms, SETTLED_AT_MS);
             assert_eq!(row.expires_at_ms, Some(row.granted_at_ms + 1_800_000));
             for origin in [
                 "https://example.com",
