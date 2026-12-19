@@ -2218,6 +2218,28 @@ impl ComputerGrants {
         !lock(&self.state).login_answers.is_empty()
     }
 
+    /// Remember that the person refused `bundle` for `conversation_key`, as a
+    /// "deny for this conversation" answer would. For test fixtures.
+    #[doc(hidden)]
+    pub fn remember_conversation_app_deny_for_test(&self, conversation_key: &str, bundle: &str) {
+        lock(&self.state)
+            .conversation_app_denies
+            .insert((conversation_key.to_owned(), bundle.to_owned()));
+    }
+
+    /// Whether a refusal of `bundle` is remembered for `conversation_key`.
+    /// For tests.
+    #[doc(hidden)]
+    pub fn remembers_conversation_app_deny_for_test(
+        &self,
+        conversation_key: &str,
+        bundle: &str,
+    ) -> bool {
+        lock(&self.state)
+            .conversation_app_denies
+            .contains(&(conversation_key.to_owned(), bundle.to_owned()))
+    }
+
     /// Wait for the desk's answer or the elected caller's stored effect.
     #[allow(clippy::too_many_arguments)]
     async fn wait_on_card(

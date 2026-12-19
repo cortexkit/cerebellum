@@ -1157,11 +1157,31 @@ async fn flow_navigate_on(planes: &Planes, channel: u16, corr: u64) -> Value {
     body(&reply)
 }
 
+/// Whether `conversation_key` still holds a browser grant, and still remembers
+/// a refusal of `app`.
+async fn conversation_answers_held(
+    planes: &Planes,
+    conversation_key: &str,
+    app: &str,
+) -> (bool, bool) {
+    (
+        planes
+            .management
+            .holds_conversation_browser_grant_for_test(conversation_key)
+            .await,
+        planes
+            .management
+            .computer_grants()
+            .remembers_conversation_app_deny_for_test(conversation_key, app),
+    )
+}
+
 /// After the daemon points a live flow at another agent within one epoch, the
 /// first route bound under the new stamp closes the browser launched for the
-/// previous agent, which no route of the flow acts for any more. The new agent
-/// launches its own browser under its own profile. Another bind acting for the
-/// same agent closes nothing.
+/// previous agent, which no route of the flow acts for any more, and ends the
+/// browser grants and "this conversation" answers its conversation held. The
+/// new agent launches its own browser under its own profile. Another bind
+/// acting for the same agent ends nothing.
 #[tokio::test]
 async fn flow_agent_change_in_one_epoch_closes_the_previous_agents_browser() {
     const OTHER_AGENT: &str = "ag_other";
@@ -1171,6 +1191,7 @@ async fn flow_agent_change_in_one_epoch_closes_the_previous_agents_browser() {
     let first = installed_flow_stamp("basal", false);
     let mut repointed = first.clone();
     repointed.attributes.agent_id = Some(OTHER_AGENT.into());
+    let first_again = first.clone();
     for (channel, stamp) in [(FLOW, first.clone()), (FLOW + 1, first)] {
         bind(
             &planes,
@@ -1196,6 +1217,39 @@ async fn flow_agent_change_in_one_epoch_closes_the_previous_agents_browser() {
     // that the second bind for the same agent left it alone.
     let served = flow_navigate_on(&planes, FLOW, 4).await;
     assert_eq!(served["outcome"], "ok", "{served}");
+    // What the person allowed or refused in the previous agent's flow
+    // conversation: a browser grant for a site, and a "deny for this
+    // conversation" answer for an app.
+    const DENIED_APP: &str = "com.example.denied";
+    planes
+        .management
+        .install_conversation_browser_grant_for_test(ActionGrant::new(
+            "previous-agent-flow-grant",
+            1,
+            &previous,
+            Severity::new(OBSERVE, false, false),
+            ["https://granted.example"],
+        ))
+        .await;
+    planes
+        .management
+        .computer_grants()
+        .remember_conversation_app_deny_for_test(&previous, DENIED_APP);
+    bind(
+        &planes,
+        FLOW + 3,
+        "basal",
+        "same-opener-label",
+        Some(first_again),
+        CallMode::Flow,
+        tools(),
+    )
+    .await;
+    assert_eq!(
+        conversation_answers_held(&planes, &previous, DENIED_APP).await,
+        (true, true),
+        "another bind for the same agent ended its conversation"
+    );
 
     bind(
         &planes,
@@ -1214,6 +1268,13 @@ async fn flow_agent_change_in_one_epoch_closes_the_previous_agents_browser() {
     })
     .await
     .expect("the previous agent's flow browser was not closed");
+    // The bind ends these before it is answered. Both are read before either
+    // is asserted, so a failure names every one that survived.
+    assert_eq!(
+        conversation_answers_held(&planes, &previous, DENIED_APP).await,
+        (false, false),
+        "(browser grant, conversation app deny) survived the re-point"
+    );
 
     launch_on(&planes, FLOW + 2).await;
     let current = planes
