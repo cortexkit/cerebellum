@@ -667,7 +667,7 @@ jobs:
         run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -InputOriginProbe
       # Measurement only, on train pushes: steps the runner's wall clock between
       # Chrome's start and a new renderer's start, and prints how far each tab's
-      # input stamps move under both conversions. These steps change the system
+      # input stamps move under each stamp conversion. These steps change the system
       # clock, so they stay last in the job, and they do not gate the run.
       - name: Linux Chrome clock step probe
         if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && matrix.image == 'Ubuntu Chrome Stable' && !cancelled() }}

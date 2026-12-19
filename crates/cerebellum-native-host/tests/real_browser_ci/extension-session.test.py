@@ -275,9 +275,9 @@ class InputOriginTests(unittest.TestCase):
         self.assertTrue(report["coalescing"]["oneWheelWithCombinedPixelDelta"])
         self.assertEqual([candidate["withinOneMs"] for candidate in report["rows"][0]["stampCandidates"]], [False, True])
 
-    def test_compares_both_stamp_conversions_and_applies_the_window_to_the_time_origin_one(self):
-        rows = [[{"kind": "pointerdown", "trusted": True, "timestampMs": 5.0,
-                  "eventEpochMinusStampMs": 0.1, "markConvertedErrorMs": -2.6}]]
+    def test_compares_three_stamp_conversions_and_applies_the_window_to_the_live_edge_one(self):
+        rows = [[{"kind": "pointerdown", "trusted": True, "timestampMs": 5.0, "edgeConvertedErrorMs": 0.1,
+                  "eventEpochMinusStampMs": -50.1, "markConvertedErrorMs": -2.6}]]
         comparisons = []
 
         def evaluate(expression):
@@ -296,14 +296,16 @@ class InputOriginTests(unittest.TestCase):
             origin_probe["measure"](lambda *_: None, evaluate, emit, burst=lambda _: None, assert_results=True)
         except AssertionError as error:
             failed = str(error)
-        # Other cases fail for missing events; the Date.now() error alone must not.
+        # Other cases fail for missing events; the errors of revision 33's and
+        # 32's conversions alone must not.
         self.assertIsNotNone(failed)
         self.assertNotIn("mouse-press-1: pointerdown stamp error", failed)
         [comparison] = comparisons
         self.assertEqual(comparison["window"], 2)
         self.assertIn("system", comparison["platform"])
         pointer = comparison["kinds"]["pointerdown"]
-        self.assertEqual(pointer["performanceTimeOrigin"]["outsideWindowCount"], 0)
+        self.assertEqual(pointer["liveEdge"]["outsideWindowCount"], 0)
+        self.assertEqual(pointer["performanceTimeOrigin"]["outsideWindowCount"], 1)
         self.assertEqual(pointer["dateNowMinusPerformanceNow"]["outsideWindowCount"], 1)
         self.assertNotIn("wheel", comparison["kinds"])
 
@@ -403,6 +405,34 @@ class ClockStepTests(unittest.TestCase):
         self.assertFalse(clock_step_probe.step_accepted(0.05, 24))
         self.assertFalse(clock_step_probe.step_accepted(-0.05, 50))
         self.assertTrue(clock_step_probe.step_accepted(-0.05, -74))
+
+    def test_live_edge_bars_hold_every_linux_row_and_only_late_windows_rows(self):
+        import clock_step_probe
+
+        def row(label, errors):
+            return {"label": label, "pooled": {"liveEdge": origin_probe["distribution"](errors)}}
+
+        rows = [row("tab-a-before-step", [0.1, -0.2]), row("tab-a-after-step", [0.6]),
+                row("tab-a-late", [0.9, -0.3]), row("tab-b-late", [0.2, None])]
+        linux = clock_step_probe.live_edge_check(rows, windows=False)
+        self.assertEqual(linux["barMs"], 0.25)
+        self.assertEqual([(entry["heldToBar"], entry["passed"]) for entry in linux["rows"]],
+                         [(True, True), (True, False), (True, False), (True, False)])
+        self.assertFalse(linux["passed"])
+        windows = clock_step_probe.live_edge_check(rows, windows=True)
+        self.assertEqual(windows["barMs"], 1.0)
+        # A row without a clean edge for every stamped event fails its bar.
+        self.assertEqual([(entry["heldToBar"], entry["passed"]) for entry in windows["rows"]],
+                         [(False, True), (False, True), (True, True), (True, False)])
+        self.assertFalse(windows["passed"])
+        self.assertTrue(clock_step_probe.live_edge_check(rows[:3], windows=True)["passed"])
+
+    def test_the_probe_installs_the_sentinel_edge_measurement_whole(self):
+        expression = origin_probe["sentinel_edge_offset"]()
+        self.assertTrue(expression.startswith("globalThis.inputOriginEdgeOffset = (() => {\n  const edgeOffset = () => {"))
+        self.assertTrue(expression.endswith("\n  };\n  return edgeOffset;\n})();"))
+        self.assertIn("next === wall + 1", expression)
+        self.assertEqual(expression.count("{"), expression.count("}"))
 
 
 if __name__ == "__main__":

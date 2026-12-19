@@ -16,6 +16,20 @@ STAMP_TOLERANCE_MS = 2
 OBSERVED_KINDS = ("pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick",
                   "wheel", "keydown", "keypress", "keyup", "beforeinput", "input")
 DERIVED_KINDS = {"keypress", "beforeinput", "input", "click"}
+SENTINEL = Path(__file__).resolve().parents[4] / "extension" / "sentinel.js"
+
+
+def sentinel_edge_offset():
+    """An expression that installs the extension sentinel's own edge measurement.
+
+    The sentinel reads Date.now() - performance.now() where Date.now() ticks
+    over to the next millisecond. Taking the function from sentinel.js keeps
+    the probe measuring exactly what the extension runs.
+    """
+    source = SENTINEL.read_text(encoding="utf-8")
+    start = source.index("  const edgeOffset = () => {")
+    end = source.index("\n  };\n", start) + len("\n  };")
+    return f"globalThis.inputOriginEdgeOffset = (() => {{\n{source[start:end]}\n  return edgeOffset;\n}})();"
 
 
 def os_input_control(browser_pid, env):
@@ -71,6 +85,7 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
     stamps_used = set()
     stamp_errors = {kind: [] for kind in OBSERVED_KINDS}
     converted_errors = {kind: [] for kind in OBSERVED_KINDS}
+    edge_errors = {kind: [] for kind in OBSERVED_KINDS}
     derived = []
     failures = []
 
@@ -136,15 +151,17 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
             require(not result["missingTrustedKinds"], name, f"missing trusted kinds: {result['missingTrustedKinds']}")
         for i, row in enumerate(trusted):
             if row["kind"] in stamped_kinds:
-                # The extension converts with performance.timeOrigin from
-                # revision 33, so the window applies to that error. The
-                # Date.now() - performance.now() conversion is still measured
-                # for comparison.
-                error = row["eventEpochMinusStampMs"]
-                stamp_errors[row["kind"]].append(error)
+                # From revision 34 the extension converts with the live
+                # Date.now() - performance.now() offset read at a millisecond
+                # edge, so the window applies to that error. Revision 33's
+                # performance.timeOrigin and revision 32's floored live offset
+                # are still measured for comparison.
+                error = row["edgeConvertedErrorMs"]
+                stamp_errors[row["kind"]].append(row["eventEpochMinusStampMs"])
                 converted_errors[row["kind"]].append(row["markConvertedErrorMs"])
+                edge_errors[row["kind"]].append(error)
                 require(error is not None and row["timestampMs"] > 0 and abs(error) <= STAMP_TOLERANCE_MS,
-                        name, f"{row['kind']} stamp error at time-origin conversion: {error} ms")
+                        name, f"{row['kind']} stamp error at the live edge conversion: {error} ms")
             if anchor and row["kind"] in DERIVED_KINDS and not row["startsAnchorWindow"]:
                 derived.append({"case": name, "kind": row["kind"], "trustedRowIndex": i,
                                 "beforeMessageChannelClear": row["beforeMessageChannelClear"],
@@ -299,12 +316,14 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
                                    "missingKinds": [kind for kind in OBSERVED_KINDS if kind not in observed]})
     emit("Input origin stamp error distribution (ms)", {kind: distribution(values) for kind, values in stamp_errors.items()})
     emit("Input origin mark-converted error distribution (ms)", {kind: distribution(values) for kind, values in converted_errors.items()})
+    emit("Input origin live edge error distribution (ms)", {kind: distribution(values) for kind, values in edge_errors.items()})
     emit("Input origin stamp conversion comparison (ms)", {
         "platform": host_platform(),
         "window": STAMP_TOLERANCE_MS,
-        "kinds": {kind: {"performanceTimeOrigin": distribution(stamp_errors[kind]),
+        "kinds": {kind: {"liveEdge": distribution(edge_errors[kind]),
+                         "performanceTimeOrigin": distribution(stamp_errors[kind]),
                          "dateNowMinusPerformanceNow": distribution(converted_errors[kind])}
-                  for kind in OBSERVED_KINDS if stamp_errors[kind] or converted_errors[kind]}})
+                  for kind in OBSERVED_KINDS if stamp_errors[kind] or converted_errors[kind] or edge_errors[kind]}})
     comparable = [row for row in derived if row["beforeMessageChannelClear"] is not None]
     differences = [row for row in comparable if row["beforeMessageChannelClear"] != row["beforeAnchorListenerReturn"]]
     emit("Input origin derived event boundaries", {"comparedCount": len(comparable),
@@ -313,9 +332,9 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
                                                     "differences": differences})
     if failures:
         raise AssertionError("Input origin predicates failed:\n" + "\n".join(failures))
-    # Each stamped kind's errors under both conversions, for callers that
-    # compare runs (the clock step probe).
-    return {"performanceTimeOrigin": stamp_errors, "dateNowMinusPerformanceNow": converted_errors}
+    # Each stamped kind's errors under revision 34's live edge conversion and
+    # the two earlier ones, for callers that compare runs (the clock step probe).
+    return {"liveEdge": edge_errors, "performanceTimeOrigin": stamp_errors, "dateNowMinusPerformanceNow": converted_errors}
 
 
 def prepare_tab(call, target, exited, wait_for, url=None):
@@ -348,6 +367,7 @@ def prepare_tab(call, target, exited, wait_for, url=None):
         return result["result"].get("value")
 
     wait_for("the input origin fixture body", lambda: evaluate("Boolean(document.body)"), exited, 5)
+    evaluate(sentinel_edge_offset())
     evaluate(Path(__file__).with_name("input-origin-listener.js").read_text(encoding="utf-8"))
     ready = "document.visibilityState === 'visible' && document.elementFromPoint(40, 35)?.id === 'pointer'"
     wait_for("the input origin fixture viewport", lambda: evaluate(ready), exited, 10)

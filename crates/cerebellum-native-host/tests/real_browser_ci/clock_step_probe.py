@@ -1,16 +1,22 @@
-"""Measure whether a wall-clock step moves Chrome's CDP input stamps against a
-document's performance.timeOrigin.
+"""Measure how a wall-clock step moves Chrome's CDP input stamps under each of
+the extension's stamp conversions.
 
-The extension converts the agent's CDP wall-clock stamp to a document's event
-timeline as `stamp - performance.timeOrigin`. Chrome converts the same stamp
-to monotonic ticks in the browser process, while the renderer derives
-timeOrigin's wall time from its own reading of the two clocks. This probe
-opens tab A on one site and measures it, stops the runner's time
-synchronization, steps the wall clock, then opens tab B on another site so a
-new renderer starts after the step. It measures both tabs, then a new
-document in tab A's renderer, and prints each measurement's error
-distributions for both conversions. It changes no attribution rule and
-asserts nothing about the errors: the numbers are the result.
+From revision 34 the extension converts the agent's CDP wall-clock stamp to a
+document's event timeline as `stamp - (Date.now() - performance.now())`, with
+that offset read where Date.now() ticks over to the next millisecond
+(`liveEdge`). Revision 33 subtracted `performance.timeOrigin`
+(`performanceTimeOrigin`), and revision 32 the floored live offset
+(`dateNowMinusPerformanceNow`). Chrome 152 and later convert the stamp to
+monotonic ticks in the browser process with its live clocks at dispatch,
+while timeOrigin keeps the renderer's reading of the two clocks from when the
+document was created. This probe opens tab A on one site and measures it,
+stops the runner's time synchronization, steps the wall clock, then opens tab
+B on another site so a new renderer starts after the step. It measures both
+tabs, then a new document in tab A's renderer, and prints each measurement's
+error distributions for all three conversions. It changes no attribution
+rule and does not fail on the errors: the numbers are the result, and the
+`Clock step live edge check` line compares the live edge errors with their
+pass bars.
 
 Run it only on a disposable GitHub-hosted runner; it changes the system clock.
 """
@@ -35,6 +41,12 @@ STEPS_SECONDS = (0.050, -0.050, 0.500)
 # resynchronizes it with the system clock about every 60 seconds, so tabs are
 # measured again after that.
 LATE_MEASUREMENT_SECONDS = 70
+# Pass bars for the live edge conversion's largest absolute error. On Linux
+# every row must meet it. On Windows the browser and each renderer re-read the
+# system clock at different times for up to 60 seconds after a step, so only
+# the rows measured after that must meet the looser bar.
+LIVE_EDGE_BAR_MS = {"linux": 0.25, "windows": 1.0}
+WINDOWS_LATE_ROWS = ("tab-a-late", "tab-b-late", "tab-a-new-document-after-step")
 SITE_HOSTS = ("site-a.test", "site-b.test")
 CHROME_ARGS = [f"--host-resolver-rules={', '.join(f'MAP {host} 127.0.0.1' for host in SITE_HOSTS)}",
                "--disable-features=HttpsUpgrades"]
@@ -178,8 +190,10 @@ def renderer_view(evaluate):
     return evaluate("""(() => {
       const age = performance.now();
       const live = Date.now() - age;
+      const edge = globalThis.inputOriginEdgeOffset?.();
       return { timeOriginMs: performance.timeOrigin, documentAgeMs: age,
-               dateNowMinusPerformanceNowMinusTimeOriginMs: live - performance.timeOrigin };
+               dateNowMinusPerformanceNowMinusTimeOriginMs: live - performance.timeOrigin,
+               liveEdgeMinusTimeOriginMs: edge === undefined ? null : edge - performance.timeOrigin };
     })()""")
 
 
@@ -187,6 +201,27 @@ def pooled(errors):
     """One distribution over every stamped kind, per conversion."""
     return {conversion: distribution([value for kind in OBSERVED_KINDS for value in by_kind[kind]])
             for conversion, by_kind in errors.items()}
+
+
+def live_edge_check(measurements, windows=WINDOWS):
+    """Compare each row's live edge errors with the platform's pass bar.
+
+    A row passes when every stamped event had a clean edge measurement and
+    its largest absolute error is within the bar. On Windows, rows measured
+    before both Chrome processes re-read the system clock are reported but
+    not held to the bar.
+    """
+    bar = LIVE_EDGE_BAR_MS["windows" if windows else "linux"]
+    rows = []
+    for row in measurements:
+        edge = row["pooled"]["liveEdge"]
+        held = not windows or row["label"] in WINDOWS_LATE_ROWS
+        passed = (edge["sampleCount"] > 0 and edge["invalidCount"] == 0
+                  and edge["maxAbsoluteErrorMs"] <= bar)
+        rows.append({"label": row["label"], "heldToBar": held, "passed": passed,
+                     "sampleCount": edge["sampleCount"], "invalidCount": edge["invalidCount"],
+                     "maxAbsoluteErrorMs": edge.get("maxAbsoluteErrorMs")})
+    return {"barMs": bar, "passed": all(row["passed"] for row in rows if row["heldToBar"]), "rows": rows}
 
 
 def run(call, exited, wait_for, clock=None):
@@ -285,4 +320,6 @@ def run(call, exited, wait_for, clock=None):
                 if target is not None:
                     with contextlib.suppress(AssertionError, RuntimeError):
                         call("Target.closeTarget", {"targetId": target})
+    summary["liveEdgeCheck"] = live_edge_check(summary["measurements"])
+    emit("Clock step live edge check", summary["liveEdgeCheck"])
     emit("Clock step summary", summary)

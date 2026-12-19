@@ -5,8 +5,9 @@ import vm from "node:vm";
 
 const source = await readFile(new URL("./input-origin-listener.js", import.meta.url), "utf8");
 
-test("the isolated listener reports stamp errors and whether the clearing task ran", async () => {
-  const origin = 1_700_000_000_000;
+const origin = 1_700_000_000_000;
+
+function load(globals = {}) {
   const listeners = new Map();
   const channelTasks = [];
   const timers = [];
@@ -20,10 +21,31 @@ test("the isolated listener reports stamp errors and whether the clearing task r
       port2 = { postMessage: data => channelTasks.push(() => this.port1.onmessage({ data })) };
     },
     setTimeout: fn => timers.push(fn),
+    ...globals,
   });
   vm.runInContext(source, world);
-  const probe = world.inputOriginProbe;
   const observe = (type, timeStamp) => listeners.get(type)({ type, isTrusted: true, timeStamp });
+  return { probe: world.inputOriginProbe, observe, channelTasks, timers };
+}
+
+test("the listener reports the sentinel's edge conversion when the probe loaded it", async () => {
+  // The edge measurement finds the offset 0.75 ms above the floored
+  // Date.now() - performance.now(), or no clean edge at all.
+  for (const [edge, expected] of [[() => origin + 2.75, 3], [() => undefined, null]]) {
+    const { probe, observe, timers } = load({ inputOriginEdgeOffset: edge });
+    probe.prepare({ focus: null, anchorKind: "keydown", referenceStampMs: origin + 1000 });
+    observe("keydown", 1000.25);
+    const pending = probe.collect();
+    timers.shift()();
+    const { rows, edgeOriginMs } = await pending;
+    assert.equal(edgeOriginMs, expected === null ? null : origin + 2.75);
+    assert.equal(rows[0].edgeConvertedErrorMs, expected);
+    assert.equal(rows[0].markConvertedErrorMs, 2.25);
+  }
+});
+
+test("the isolated listener reports stamp errors and whether the clearing task ran", async () => {
+  const { probe, observe, channelTasks, timers } = load();
 
   probe.prepare({ focus: null, anchorKind: "keydown", referenceStampMs: origin + 1000 });
   observe("keydown", 1000.25);
@@ -41,6 +63,7 @@ test("the isolated listener reports stamp errors and whether the clearing task r
   assert.equal(rows[0].dateMinusPerformanceNowMs, origin + 2);
   assert.equal(rows[0].eventEpochMinusStampMs, 0.25);
   assert.equal(rows[0].markConvertedErrorMs, 2.25);
+  assert.equal(rows[0].edgeConvertedErrorMs, null);
   assert.equal(rows[0].dateMinusPerformanceNowMinusStampMs, -998);
   assert.equal(rows[0].wallDerivedEventMinusStampMs, 2.25);
   assert.equal(rows[0].withinOneMsOfStamp, true);

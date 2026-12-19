@@ -56,6 +56,7 @@
         dateMinusPerformanceNowMs: clockOrigin,
         eventEpochMinusStampMs: stampError,
         markConvertedErrorMs: stamp === null ? null : event.timeStamp - (stamp - sample.markOriginMs),
+        edgeConvertedErrorMs: stamp === null || sample.edgeOriginMs === null ? null : event.timeStamp - (stamp - sample.edgeOriginMs),
         dateMinusPerformanceNowMinusStampMs: stamp === null ? null : clockOrigin - stamp,
         wallDerivedEventMinusStampMs: stamp === null ? null : clockOrigin + event.timeStamp - stamp,
         eventAgeMs: now - eventEpoch,
@@ -83,15 +84,19 @@
         if (document.activeElement !== element) throw new Error(`Could not focus fixture control: ${focus}`);
       }
       const markOriginMs = Date.now() - performance.now();
-      active = { id: ++serial, referenceStampMs, markOriginMs, anchorKind, rows: [], anchorRow: null, anchorWindowOpen: false, anchorListenerOpen: false };
+      // The extension sentinel's own millisecond-edge measurement of the same
+      // offset, when the probe loaded it into this world; null without a
+      // clean edge, as when the sentinel would refuse the stamp.
+      const edgeOriginMs = globalThis.inputOriginEdgeOffset?.() ?? null;
+      active = { id: ++serial, referenceStampMs, markOriginMs, edgeOriginMs, anchorKind, rows: [], anchorRow: null, anchorWindowOpen: false, anchorListenerOpen: false };
       return true;
     },
     // Keep recording through a separate task so that a late event can be
     // observed even after the MessageChannel callback has cleared the flag.
     collect: () => new Promise(resolve => setTimeout(() => {
-      const { rows, anchorRow, anchorWindowOpen, markOriginMs } = active;
+      const { rows, anchorRow, anchorWindowOpen, markOriginMs, edgeOriginMs } = active;
       active = undefined;
-      resolve({ rows, anchorRow, anchorWindowOpen, markOriginMs });
+      resolve({ rows, anchorRow, anchorWindowOpen, markOriginMs, edgeOriginMs });
     }, 100)),
   };
 })();
