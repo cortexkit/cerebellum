@@ -11,13 +11,20 @@ test("sentinel counts detached trusted input but reads no page content", () => {
   assert.equal(s.send("sample").sequence, 1);
 });
 
-test("sentinel timestamps every trusted click without a post-action grace period", () => {
+test("sentinel timestamps every trusted click without a post-action grace period", t => {
+  const wall = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => wall);
   const s = sentinel();
   s.advance(10);
   s.event({ type: "click", isTrusted: true });
   s.advance(1);
   s.event({ type: "click", isTrusted: true });
-  assert.deepEqual(s.send("sample").interactions, [{ sequence: 1, at: 10, kind: "click" }, { sequence: 2, at: 11, kind: "click" }]);
+  // Observation time is the fixed time origin plus the monotonic age. Outside
+  // the probe, history carries no miss code for events without a mark.
+  assert.deepEqual(s.send("sample").interactions, [
+    { sequence: 1, at: wall + 10, kind: "click" },
+    { sequence: 2, at: wall + 11, kind: "click" },
+  ]);
 });
 
 test("sentinel never records focus or tab visibility as interaction", () => {

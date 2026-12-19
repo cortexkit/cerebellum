@@ -1091,8 +1091,9 @@ def relay_windows_debugger_pipe(args):
                 pass
 
 
-def input_origin_session(browser, root):
+def input_origin_session(browser, root, clock_step=False):
     from input_origin_probe import os_input_control, run
+    import clock_step_probe
 
     env = {key: value for key, value in os.environ.items() if not key.startswith("LD_")}
     for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("LOCALAPPDATA", "appdata")):
@@ -1110,7 +1111,8 @@ def input_origin_session(browser, root):
         print(f"Input origin browser architecture: PE machine {machine:#06x} (x64=0x8664, Arm64=0xaa64)", flush=True)
 
     args = [str(browser), f"--user-data-dir={root / 'chrome-profile'}", "--no-first-run",
-            "--no-default-browser-check", "--disable-background-networking", "--remote-debugging-pipe", "about:blank"]
+            "--no-default-browser-check", "--disable-background-networking", "--remote-debugging-pipe",
+            *(clock_step_probe.CHROME_ARGS if clock_step else []), "about:blank"]
     with contextlib.ExitStack() as stack:
         command_read, command_write = os.pipe()
         response_read, response_write = os.pipe()
@@ -1123,7 +1125,10 @@ def input_origin_session(browser, root):
         pid, exited = stack.enter_context(launch(args, env, stderr, [child_in.fileno(), child_out.fileno()]))
         child_in.close()
         child_out.close()
-        run(cdp_pipe(command, response), exited, wait_for, lambda: os_input_control(pid, env))
+        if clock_step:
+            clock_step_probe.run(cdp_pipe(command, response), exited, wait_for)
+        else:
+            run(cdp_pipe(command, response), exited, wait_for, lambda: os_input_control(pid, env))
 
 
 def main(args):
@@ -1135,13 +1140,13 @@ def main(args):
     if WINDOWS and args and args[0] == "--relay-debugger-pipe":
         relay_windows_debugger_pipe(args[1:])
         return
-    if len(args) == 2 and args[0] == "--input-origin-probe":
+    if len(args) == 2 and args[0] in ("--input-origin-probe", "--clock-step-probe"):
         if not WINDOWS:
             assert os.geteuid() != 0 and os.environ.get("DISPLAY"), "use an unprivileged user under Xvfb"
         base = os.environ["RUNNER_TEMP"] if WINDOWS else "/tmp"
         root = Path(tempfile.mkdtemp(prefix="ck-input-origin-", dir=base))
         try:
-            input_origin_session(Path(args[1]), root)
+            input_origin_session(Path(args[1]), root, clock_step=args[0] == "--clock-step-probe")
         except Exception:
             print_evidence(root)
             raise

@@ -17,12 +17,58 @@
   let enabled = true;
   let activeMark;
   let lastStamp;
+  // Only a worker with the probe's diagnostics opt-in asks, in its marks, for
+  // the miss code and stamp offset of unattributed events. Without it, history
+  // carries no per-event timing of the person's input relative to the agent's
+  // marks. The latest mark decides, so the opt-in also covers events after it.
+  let diagnostics = false;
   const taskEnd = new MessageChannel();
   let nextAnchor = 0;
   taskEnd.port1.onmessage = ({ data }) => {
     if (activeMark?.anchor?.id === data) delete activeMark.anchor;
   };
   const interactions = [];
+  // Chrome 152 and later convert the agent's CDP wall-clock stamp W when they
+  // dispatch the event, with the browser's live clocks: the event happens on
+  // the monotonic clock at W minus (wall clock - monotonic clock) at that
+  // moment, and timeStamp counts from the document's time origin on the
+  // monotonic clock. So the sentinel predicts timeStamp as W minus the live
+  // Date.now() - performance.now(), read when the mark arrives, a few
+  // milliseconds before dispatch. performance.timeOrigin, which revision 33
+  // used, is fixed when the document is created: a sleep, a wall clock step or
+  // hours of clock slewing since then shift it, and every agent event in that
+  // tab then misses. Chrome 151 and earlier converted with an offset fixed
+  // once per browser process instead; there, after a sleep, the agent's
+  // events miss until Chrome restarts, which fails closed.
+  //
+  // Date.now() is floored to whole milliseconds, so the plain difference can
+  // be up to 1 ms off (revision 32). Instead the offset is read where
+  // Date.now() ticks over to the next millisecond. That tick happened after
+  // the performance.now() read taken just before the last unchanged
+  // Date.now() read, and before the performance.now() read just after the
+  // changed one. A tick counts only when those two reads are at most 0.2 ms
+  // apart, so a thread preempted anywhere between them cannot move the
+  // offset by the length of the preemption. The error is then at most that
+  // 0.2 ms plus Chrome's 100 microsecond rounding of performance.now(). Only
+  // a change of exactly one millisecond is a tick; any other change is a wall
+  // clock step. With no clean tick within 3 ms, this returns undefined and
+  // the mark refuses its stamp, so the worker sends no input.
+  const edgeOffset = () => {
+    let before = performance.now();
+    const start = before;
+    let wall = Date.now();
+    for (;;) {
+      const now = performance.now();
+      if (now - start > 3) return undefined;
+      const next = Date.now();
+      if (next !== wall) {
+        const after = performance.now();
+        if (next === wall + 1 && after - before <= 0.2) return next - after;
+        wall = next;
+      }
+      before = now;
+    }
+  };
   const observationTime = (age = performance.now()) => performance.timeOrigin + age;
   const observation = () => {
     const age = performance.now();
@@ -98,6 +144,24 @@
     }
     return elements;
   };
+  const fieldsMatch = (expected, event) => (expected.code === undefined || expected.code === event.code)
+    && (expected.key === undefined || expected.key === event.key)
+    && (expected.button === undefined || expected.button === event.button)
+    && (expected.x === undefined || Math.abs(expected.x - Math.round(event.clientX)) <= 1 && Math.abs(expected.y - Math.round(event.clientY)) <= 1);
+  const stampMatch = (mark, event) => mark.stamp !== undefined && event.timeStamp > 0 && Math.abs(event.timeStamp - mark.stamp) <= 2;
+  // Probe diagnostics only (see `diagnostics`): name the first rule an
+  // unattributed event failed, and how far its timeStamp was from the mark's
+  // stamp, in tenths of a millisecond. Neither carries page content.
+  const missed = (mark, event) => {
+    const offset = mark.stamp !== undefined && event.timeStamp > 0
+      ? { offsetTenthsMs: Math.max(-600000, Math.min(600000, Math.round((event.timeStamp - mark.stamp) * 10))) } : {};
+    const declared = mark.expectations.filter(expected => expected.kind === event.type);
+    if (!declared.length) return { miss: "undeclared", ...offset };
+    const fitting = declared.filter(expected => fieldsMatch(expected, event));
+    if (!fitting.length) return { miss: "fields", ...offset };
+    if (fitting.some(expected => !expected.anchor)) return { miss: "stamp", ...offset };
+    return { miss: mark.anchor ? "derived" : "no_anchor", ...offset };
+  };
   const derivedMatch = (anchor, expected, event) => anchor?.event.type === expected.anchor
     && anchor.sequence === sequence - 1 && !anchor.event.defaultPrevented
     && (event.type !== "input" || !expected.requiresBeforeInput || (anchor.beforeInput && !anchor.beforeInput.defaultPrevented))
@@ -107,19 +171,15 @@
   const match = event => {
     if (activeMark && performance.now() >= activeMark.expires) dropMark();
     const mark = activeMark;
-    if (!mark) return;
+    if (!mark) return diagnostics ? { miss: "no_mark" } : {};
     const target = event.composedPath?.()[0] ?? event.target;
-    const index = mark.expectations.findIndex(expected => expected.kind === event.type
-      && (expected.code === undefined || expected.code === event.code)
-      && (expected.key === undefined || expected.key === event.key)
-      && (expected.button === undefined || expected.button === event.button)
-      && (expected.x === undefined || Math.abs(expected.x - Math.round(event.clientX)) <= 1 && Math.abs(expected.y - Math.round(event.clientY)) <= 1)
+    const index = mark.expectations.findIndex(expected => expected.kind === event.type && fieldsMatch(expected, event)
       && (expected.target === undefined || target && mark.anchor?.elements.get(expected) === target)
-      && (expected.anchor ? derivedMatch(mark.anchor, expected, event)
-        : mark.stamp !== undefined && event.timeStamp > 0 && Math.abs(event.timeStamp - mark.stamp) <= 2));
+      && (expected.anchor ? derivedMatch(mark.anchor, expected, event) : stampMatch(mark, event)));
     if (index < 0) {
+      const miss = diagnostics ? missed(mark, event) : {};
       delete mark.anchor;
-      return;
+      return miss;
     }
     const [expected] = mark.expectations.splice(index, 1);
     if (expected.anchor) {
@@ -138,15 +198,16 @@
         taskEnd.port2.postMessage(mark.anchor.id);
       }
     }
-    return mark.id;
+    return { agent: mark.id };
   };
   const observe = (event) => {
     if (!event.isTrusted || !isAlive()) return;
     sequence += 1;
-    const agent = match(event);
+    const outcome = match(event);
     // Matching fields and element references die with the mark. History keeps
-    // only the fact that a declared event was consumed, not the event's data.
-    interactions.push({ sequence, at: observationTime(), kind: event.type, ...(agent !== undefined ? { agent } : {}) });
+    // only the fact that a declared event was consumed or, for the probe, the
+    // closed code and stamp offset of the rule it missed, never the event's data.
+    interactions.push({ sequence, at: observationTime(), kind: event.type, ...outcome });
     if (interactions.length > 256) interactions.shift();
     notify();
   };
@@ -164,10 +225,12 @@
       }
       if (!Array.isArray(message.expectations)) return;
       dropMark();
+      diagnostics = message.diagnostics === true;
       const age = performance.now();
       const wallStamp = Math.round(message.timestamp * 1000);
       const wall = Date.now();
-      const stamp = wallStamp - (wall - age);
+      const offset = Number.isFinite(message.timestamp) ? edgeOffset() : undefined;
+      const stamp = offset === undefined ? NaN : message.timestamp * 1000 - offset;
       const valid = Number.isFinite(stamp) && stamp > 2 && wall - wallStamp >= 1000
         && (lastStamp === undefined || wallStamp - lastStamp >= 5);
       if (valid) lastStamp = wallStamp;

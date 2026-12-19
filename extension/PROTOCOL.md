@@ -115,7 +115,7 @@ Native option selection requires revision 8; other operations still accept revis
 unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
 asking the person to reload the extension in `chrome://extensions`. Guarded plans
-require revision 32 at Attach, before Dispatch. Raise both
+require revision 34 at Attach, before Dispatch. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes; a test compares them. The manifest
 `version` is not this revision: Chrome keeps running whichever unpacked copy it
@@ -553,9 +553,38 @@ apart, but never sends with a backdate under one second. A frame younger than
 1.2 seconds waits and is sampled again within the action deadline; if there is
 not enough time it refuses as `observer_unavailable` before sending that command.
 The acknowledgement must confirm the document and an age no smaller than the
-sampled age. The sentinel converts the stamp at receipt using
-`Date.now() - performance.now()` and requires a nonzero `timeStamp` within 2 ms.
-Chrome clamps events before the document's time origin to zero, which is not
+sampled age. When the mark arrives, the sentinel converts the stamp to the
+document's timeline by subtracting the live offset `Date.now() -
+performance.now()`, and requires a nonzero `timeStamp` within 2 ms. Chrome 152
+and later convert the CDP stamp at dispatch with the browser's live wall and
+monotonic clocks, so the agent's event lands at the stamp minus that live
+offset. Chrome 151 and earlier used an offset fixed once per browser process;
+there the agent's events miss after a sleep until Chrome restarts, which stops
+the plan.
+
+`Date.now()` is floored to whole milliseconds, so the sentinel reads the offset
+where `Date.now()` ticks over to the next millisecond. Each turn reads
+`performance.now()` and then `Date.now()`; when `Date.now()` has advanced by
+exactly one, it reads `performance.now()` again and takes that difference. The
+tick happened between the `performance.now()` read before the last unchanged
+`Date.now()` read and the read just after the changed one. The sentinel accepts
+the tick only when those two reads are at most 0.2 ms apart, so a thread
+preempted between them cannot move the offset by the preemption. The error is
+then at most 0.2 ms plus Chrome's clamping of `performance.now()`. Any other
+change of `Date.now()` is a wall clock step, not a tick. With no clean tick
+within 3 ms of `performance.now()`, the acknowledgement refuses the stamp and
+the worker refuses `observer_unavailable` before sending that command.
+
+Revision 33 subtracted `performance.timeOrigin`, which Chrome fixes when the
+document is created: after a sleep, a wall clock step or hours of clock
+slewing, every stamped event in an older document missed. Revision 32
+subtracted the floored `Date.now() - performance.now()`, up to 1 ms off.
+Windows Chrome re-reads the system clock in each process only every 60
+seconds, so after a wall clock step the agent's events can miss for up to a
+minute.
+
+A `timeStamp` of zero is never a match: Chrome clamps events before the
+document's time origin to zero, which is not
 evidence. The chosen backdate and sampled frame age may appear in probe diagnostics
 only, not in product replies.
 
@@ -636,11 +665,22 @@ from key-down. Tab, Escape and other non-text keys declare no defaults.
 The sentinel matches and consumes at event time. Expected fields stay in
 extension memory for the mark's lifetime, and the bound elements and event
 objects stay only until the anchor is cleared. History and
-notifications contain only sequence, observation time, kind and, for a consumed
-expectation, its opaque mark ID. The worker credits only a mark it dispatched
-in the current action for that frame, sentinel identity and continuity. Missing
-history refuses input rather than hiding it. Cause codes stay
-`input.<event>.<main|subframe>`.
+notifications contain only sequence, observation time, kind and, for a
+consumed expectation, its opaque mark ID. In the probe build only, the worker
+sets `diagnostics: true` on its marks, and while the latest mark carries it
+an unattributed event also carries a closed miss
+code: `no_mark` (no mark was open), `undeclared` (no open expectation of its
+kind), `fields` (code, key, button or point differed), `stamp` (outside the
+stamp window), `derived` (the anchor, target or derived-event rule failed) or
+`no_anchor` (the anchor was already cleared). While a mark with a stamp is
+open, a missed event also carries `offsetTenthsMs`, its `timeStamp` minus the
+stamp in tenths of a millisecond, clamped to one minute. Outside the probe,
+history never times the person's events against the agent's marks. The worker
+writes the miss fields only to the probe build's `input_unattributed`
+diagnostic, for an event counted during a plan, and never to a reply. The worker credits only a
+mark it dispatched in the current action for that frame, sentinel identity and
+continuity. Missing history refuses input rather than hiding it. Cause codes
+stay `input.<event>.<main|subframe>`.
 
 A back-forward cache restore gives the sentinel a new observation identity and
 closes any pending mark even if Chrome reuses the document ID. A fresh read is

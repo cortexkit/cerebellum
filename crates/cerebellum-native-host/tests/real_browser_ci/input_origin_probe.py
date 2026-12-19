@@ -3,6 +3,7 @@
 import json
 import math
 from pathlib import Path
+import platform
 import shutil
 import statistics
 import subprocess
@@ -15,6 +16,20 @@ STAMP_TOLERANCE_MS = 2
 OBSERVED_KINDS = ("pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick",
                   "wheel", "keydown", "keypress", "keyup", "beforeinput", "input")
 DERIVED_KINDS = {"keypress", "beforeinput", "input", "click"}
+SENTINEL = Path(__file__).resolve().parents[4] / "extension" / "sentinel.js"
+
+
+def sentinel_edge_offset():
+    """An expression that installs the extension sentinel's own edge measurement.
+
+    The sentinel reads Date.now() - performance.now() where Date.now() ticks
+    over to the next millisecond. Taking the function from sentinel.js keeps
+    the probe measuring exactly what the extension runs.
+    """
+    source = SENTINEL.read_text(encoding="utf-8")
+    start = source.index("  const edgeOffset = () => {")
+    end = source.index("\n  };\n", start) + len("\n  };")
+    return f"globalThis.inputOriginEdgeOffset = (() => {{\n{source[start:end]}\n  return edgeOffset;\n}})();"
 
 
 def os_input_control(browser_pid, env):
@@ -50,7 +65,19 @@ def distribution(errors):
     return {**counts, "minErrorMs": min(finite), "maxErrorMs": max(finite),
             "medianAbsoluteErrorMs": statistics.median(absolute),
             "p95AbsoluteErrorMs": absolute[math.ceil(0.95 * len(absolute)) - 1],
-            "maxAbsoluteErrorMs": absolute[-1], "withinOneMsCount": sum(value <= 1 for value in absolute)}
+            "maxAbsoluteErrorMs": absolute[-1], "withinOneMsCount": sum(value <= 1 for value in absolute),
+            "outsideWindowCount": sum(value > STAMP_TOLERANCE_MS for value in absolute)}
+
+
+def host_platform():
+    """Name the runner so conversion errors can be compared across jobs."""
+    described = {"system": platform.system(), "release": platform.release(), "machine": platform.machine()}
+    if sys.platform.startswith("linux"):
+        try:
+            described["distribution"] = platform.freedesktop_os_release().get("PRETTY_NAME")
+        except (AttributeError, OSError):
+            described["distribution"] = None
+    return described
 
 
 def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=False):
@@ -58,6 +85,7 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
     stamps_used = set()
     stamp_errors = {kind: [] for kind in OBSERVED_KINDS}
     converted_errors = {kind: [] for kind in OBSERVED_KINDS}
+    edge_errors = {kind: [] for kind in OBSERVED_KINDS}
     derived = []
     failures = []
 
@@ -116,18 +144,24 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
         if control_for is not None:
             result["trustedControlRows"] = len(trusted)
             result["trustedControlsCurrentAndNotNearStamp"] = (
-                all(row["closeToNow"] and abs(row["markConvertedErrorMs"]) > STAMP_TOLERANCE_MS for row in trusted) if trusted else None)
+                all(row["closeToNow"] and abs(row["eventEpochMinusStampMs"]) > STAMP_TOLERANCE_MS for row in trusted) if trusted else None)
             if os_result is None or os_result["status"] == "sent":
                 require(result["trustedControlsCurrentAndNotNearStamp"] is True, name, "no current trusted control outside the stamp window")
         if os_result is None or os_result["status"] == "sent":
             require(not result["missingTrustedKinds"], name, f"missing trusted kinds: {result['missingTrustedKinds']}")
         for i, row in enumerate(trusted):
             if row["kind"] in stamped_kinds:
+                # From revision 34 the extension converts with the live
+                # Date.now() - performance.now() offset read at a millisecond
+                # edge, so the window applies to that error. Revision 33's
+                # performance.timeOrigin and revision 32's floored live offset
+                # are still measured for comparison.
+                error = row["edgeConvertedErrorMs"]
                 stamp_errors[row["kind"]].append(row["eventEpochMinusStampMs"])
-                error = row["markConvertedErrorMs"]
-                converted_errors[row["kind"]].append(error)
+                converted_errors[row["kind"]].append(row["markConvertedErrorMs"])
+                edge_errors[row["kind"]].append(error)
                 require(error is not None and row["timestampMs"] > 0 and abs(error) <= STAMP_TOLERANCE_MS,
-                        name, f"{row['kind']} stamp error at mark conversion: {error} ms")
+                        name, f"{row['kind']} stamp error at the live edge conversion: {error} ms")
             if anchor and row["kind"] in DERIVED_KINDS and not row["startsAnchorWindow"]:
                 derived.append({"case": name, "kind": row["kind"], "trustedRowIndex": i,
                                 "beforeMessageChannelClear": row["beforeMessageChannelClear"],
@@ -181,10 +215,10 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
                 for row, (_, params) in zip(wheels, dispatch):
                     stamp = params.get("timestamp")
                     if stamp is None:
-                        require(row["closeToNow"] and abs(row["markConvertedErrorMs"]) > STAMP_TOLERANCE_MS,
+                        require(row["closeToNow"] and abs(row["eventEpochMinusStampMs"]) > STAMP_TOLERANCE_MS,
                                 name, "the unstamped wheel inherited the stamped wheel timestamp")
                     else:
-                        error = row["timestampMs"] - (stamp * 1000 - capture["markOriginMs"])
+                        error = row["timestampMs"] - (stamp * 1000 - row["performanceTimeOriginMs"])
                         require(row["timestampMs"] > 0 and abs(error) <= STAMP_TOLERANCE_MS,
                                 name, f"wheel timestamp did not follow its own command: {error} ms")
         emit("Input origin observation", result)
@@ -282,6 +316,14 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
                                    "missingKinds": [kind for kind in OBSERVED_KINDS if kind not in observed]})
     emit("Input origin stamp error distribution (ms)", {kind: distribution(values) for kind, values in stamp_errors.items()})
     emit("Input origin mark-converted error distribution (ms)", {kind: distribution(values) for kind, values in converted_errors.items()})
+    emit("Input origin live edge error distribution (ms)", {kind: distribution(values) for kind, values in edge_errors.items()})
+    emit("Input origin stamp conversion comparison (ms)", {
+        "platform": host_platform(),
+        "window": STAMP_TOLERANCE_MS,
+        "kinds": {kind: {"liveEdge": distribution(edge_errors[kind]),
+                         "performanceTimeOrigin": distribution(stamp_errors[kind]),
+                         "dateNowMinusPerformanceNow": distribution(converted_errors[kind])}
+                  for kind in OBSERVED_KINDS if stamp_errors[kind] or converted_errors[kind] or edge_errors[kind]}})
     comparable = [row for row in derived if row["beforeMessageChannelClear"] is not None]
     differences = [row for row in comparable if row["beforeMessageChannelClear"] != row["beforeAnchorListenerReturn"]]
     emit("Input origin derived event boundaries", {"comparedCount": len(comparable),
@@ -290,6 +332,55 @@ def measure(page, evaluate, emit, *, burst, send_os_input=None, assert_results=F
                                                     "differences": differences})
     if failures:
         raise AssertionError("Input origin predicates failed:\n" + "\n".join(failures))
+    # Each stamped kind's errors under revision 34's live edge conversion and
+    # the two earlier ones, for callers that compare runs (the clock step probe).
+    return {"liveEdge": edge_errors, "performanceTimeOrigin": stamp_errors, "dateNowMinusPerformanceNow": converted_errors}
+
+
+def prepare_tab(call, target, exited, wait_for, url=None):
+    """Attach to a tab, load the listener into an isolated world and wait for it.
+
+    With a URL, first navigate the tab there and wait for the new document.
+    """
+    session = call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+
+    def page(method, params):
+        return call(method, params, session_id=session)
+
+    if url is not None:
+        navigated = page("Page.navigate", {"url": url})
+        if navigated.get("errorText"):
+            raise RuntimeError(f"Could not open {url}: {navigated['errorText']}")
+        loaded = f"location.href === {json.dumps(url)} && document.readyState === 'complete'"
+        wait_for(f"{url} to load", lambda: page("Runtime.evaluate", {"expression": loaded, "returnByValue": True})
+                 .get("result", {}).get("value") is True, exited, 10)
+    page("Page.bringToFront", {})
+    page("Emulation.setFocusEmulationEnabled", {"enabled": True})
+    frame_id = page("Page.getFrameTree", {})["frameTree"]["frame"]["id"]
+    context = page("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": "cerebellum-input-origin-probe"})["executionContextId"]
+
+    def evaluate(expression):
+        result = page("Runtime.evaluate", {"expression": expression, "contextId": context,
+                                           "awaitPromise": True, "returnByValue": True})
+        if "exceptionDetails" in result:
+            raise RuntimeError(f"Input origin listener evaluation failed: {result['exceptionDetails']}")
+        return result["result"].get("value")
+
+    wait_for("the input origin fixture body", lambda: evaluate("Boolean(document.body)"), exited, 5)
+    evaluate(sentinel_edge_offset())
+    evaluate(Path(__file__).with_name("input-origin-listener.js").read_text(encoding="utf-8"))
+    ready = "document.visibilityState === 'visible' && document.elementFromPoint(40, 35)?.id === 'pointer'"
+    wait_for("the input origin fixture viewport", lambda: evaluate(ready), exited, 10)
+    return session, page, evaluate
+
+
+def wait_for_stamp_age(evaluate, exited, wait_for):
+    """Wait until the document is older than the backdated stamps."""
+    # A document younger than the stamp can clamp its relative event time
+    # at zero even if Chrome passed the requested timestamp to the renderer.
+    age_ms = evaluate("performance.now()")
+    ready_at = time.monotonic() + max(0, STAMP_AGE_SECONDS + 1 - age_ms / 1000)
+    wait_for("a document older than the backdated stamp", lambda: time.monotonic() >= ready_at, exited, STAMP_AGE_SECONDS + 5)
 
 
 def run(call, exited, wait_for, send_os_input):
@@ -300,33 +391,8 @@ def run(call, exited, wait_for, send_os_input):
     emit("Input origin browser", call("Browser.getVersion", {}, timeout=180))
     target = call("Target.createTarget", {"url": "about:blank"})["targetId"]
     try:
-        session = call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
-
-        def page(method, params):
-            return call(method, params, session_id=session)
-
-        page("Page.bringToFront", {})
-        page("Emulation.setFocusEmulationEnabled", {"enabled": True})
-        frame_id = page("Page.getFrameTree", {})["frameTree"]["frame"]["id"]
-        context = page("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": "cerebellum-input-origin-probe"})["executionContextId"]
-
-        def evaluate(expression):
-            result = page("Runtime.evaluate", {"expression": expression, "contextId": context,
-                                               "awaitPromise": True, "returnByValue": True})
-            if "exceptionDetails" in result:
-                raise RuntimeError(f"Input origin listener evaluation failed: {result['exceptionDetails']}")
-            return result["result"].get("value")
-
-        wait_for("the input origin fixture body", lambda: evaluate("Boolean(document.body)"), exited, 5)
-        evaluate(Path(__file__).with_name("input-origin-listener.js").read_text(encoding="utf-8"))
-        ready = "document.visibilityState === 'visible' && document.elementFromPoint(40, 35)?.id === 'pointer'"
-        wait_for("the input origin fixture viewport", lambda: evaluate(ready), exited, 10)
-
-        # A document younger than the stamp can clamp its relative event time
-        # at zero even if Chrome passed the requested timestamp to the renderer.
-        age_ms = evaluate("performance.now()")
-        ready_at = time.monotonic() + max(0, STAMP_AGE_SECONDS + 1 - age_ms / 1000)
-        wait_for("a document older than the backdated stamp", lambda: time.monotonic() >= ready_at, exited, STAMP_AGE_SECONDS + 5)
+        session, page, evaluate = prepare_tab(call, target, exited, wait_for)
+        wait_for_stamp_age(evaluate, exited, wait_for)
         emit("Input origin setup", {"documentAgeMs": evaluate("performance.now()"),
                                     "backdateSeconds": STAMP_AGE_SECONDS, "captureTailMs": 100,
                                     "beforeMessageChannelClear": "MessageChannel callback has not run; not a task ID",

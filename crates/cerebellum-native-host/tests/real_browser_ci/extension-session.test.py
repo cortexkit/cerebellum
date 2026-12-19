@@ -275,6 +275,165 @@ class InputOriginTests(unittest.TestCase):
         self.assertTrue(report["coalescing"]["oneWheelWithCombinedPixelDelta"])
         self.assertEqual([candidate["withinOneMs"] for candidate in report["rows"][0]["stampCandidates"]], [False, True])
 
+    def test_compares_three_stamp_conversions_and_applies_the_window_to_the_live_edge_one(self):
+        rows = [[{"kind": "pointerdown", "trusted": True, "timestampMs": 5.0, "edgeConvertedErrorMs": 0.1,
+                  "eventEpochMinusStampMs": -50.1, "markConvertedErrorMs": -2.6}]]
+        comparisons = []
+
+        def evaluate(expression):
+            if expression == "inputOriginProbe.collect()":
+                return {"rows": rows.pop() if rows else [], "anchorRow": None, "anchorWindowOpen": False}
+            if expression.startswith("document.getElementById"):
+                return ""
+            return 0 if expression == "inputOriginProbe.singleSubmissions()" else True
+
+        def emit(label, result):
+            if label == "Input origin stamp conversion comparison (ms)":
+                comparisons.append(result)
+
+        failed = None
+        try:
+            origin_probe["measure"](lambda *_: None, evaluate, emit, burst=lambda _: None, assert_results=True)
+        except AssertionError as error:
+            failed = str(error)
+        # Other cases fail for missing events; the errors of revision 33's and
+        # 32's conversions alone must not.
+        self.assertIsNotNone(failed)
+        self.assertNotIn("mouse-press-1: pointerdown stamp error", failed)
+        [comparison] = comparisons
+        self.assertEqual(comparison["window"], 2)
+        self.assertIn("system", comparison["platform"])
+        pointer = comparison["kinds"]["pointerdown"]
+        self.assertEqual(pointer["liveEdge"]["outsideWindowCount"], 0)
+        self.assertEqual(pointer["performanceTimeOrigin"]["outsideWindowCount"], 1)
+        self.assertEqual(pointer["dateNowMinusPerformanceNow"]["outsideWindowCount"], 1)
+        self.assertNotIn("wheel", comparison["kinds"])
+
+
+class ClockStepTests(unittest.TestCase):
+    def test_measures_each_tab_around_an_accepted_step_and_steps_back_what_moved(self):
+        import clock_step_probe
+
+        offset = {"ms": 0.0}
+        printed = []
+
+        class Clock:
+            def __init__(self):
+                self.steps = []
+                self.restored = False
+
+            def stop_sync(self):
+                return {"stoppedUnits": ["chrony.service"]}
+
+            def step(self, seconds):
+                self.steps.append(seconds)
+                # The first step does not take, as if a time service undid it.
+                if len(self.steps) > 1:
+                    offset["ms"] += seconds * 1000
+                return {"status": 0}
+
+            def restore_sync(self):
+                self.restored = True
+                return []
+
+        class Browser:
+            def __init__(self):
+                self.targets = 0
+                self.renderers = [10]
+                self.navigated = []
+
+            def __call__(self, method, params, *, timeout=5, session_id=None):
+                if method == "Target.createTarget":
+                    self.targets += 1
+                    return {"targetId": f"tab-{self.targets}"}
+                if method == "Target.attachToTarget":
+                    return {"sessionId": f"session-{params['targetId']}"}
+                if method == "Page.navigate":
+                    self.navigated.append(params["url"])
+                    self.renderers.append(10 + len(self.navigated))
+                    return {"frameId": "main"}
+                if method == "Page.getFrameTree":
+                    return {"frameTree": {"frame": {"id": "main"}}}
+                if method == "Page.createIsolatedWorld":
+                    return {"executionContextId": 1}
+                if method == "SystemInfo.getProcessInfo":
+                    return {"processInfo": [{"type": "renderer", "id": pid} for pid in self.renderers]}
+                if method == "Runtime.evaluate":
+                    expression = params["expression"]
+                    if "contextId" not in params:
+                        return {"result": {"value": True}}
+                    if expression == "inputOriginProbe.collect()":
+                        value = {"rows": [], "anchorRow": None, "anchorWindowOpen": False}
+                    elif expression == "performance.now()":
+                        value = 40_000
+                    elif "timeOriginMs" in expression:
+                        value = {"timeOriginMs": 1.0}
+                    else:
+                        value = True
+                    return {"result": {"value": value}}
+                return {}
+
+            def burst(self, commands, *, session_id, timeout=5):
+                return [{} for _ in commands]
+
+        clock = Clock()
+        browser = Browser()
+        with patch.object(clock_step_probe, "wall_minus_monotonic_ms", lambda: offset["ms"]), \
+                patch.object(clock_step_probe.time, "sleep"), \
+                patch("builtins.print", lambda line, **_: printed.append(line)):
+            clock_step_probe.run(browser, lambda: False, lambda description, ready, exited, timeout: None, clock)
+
+        self.assertEqual(clock.steps[:2], [0.05, -0.05])
+        self.assertAlmostEqual(clock.steps[-1], 0.05)
+        self.assertTrue(clock.restored)
+        summary = json.loads(next(line for line in printed if line.startswith("Clock step summary: ")).split(": ", 1)[1])
+        self.assertEqual([attempt["observedMs"] for attempt in summary["stepAttempts"]], [0, -50])
+        self.assertEqual([row["label"] for row in summary["measurements"]], [
+            "tab-a-before-step", "tab-a-after-step", "tab-b-after-step", "tab-a-late", "tab-b-late",
+            "tab-a-new-document-after-step"])
+        self.assertEqual([row["wallStepSinceBaselineMs"] for row in summary["measurements"]][:2], [None, -50])
+        site_a, site_b, next_a = browser.navigated
+        self.assertTrue(site_a.startswith("http://site-a.test:") and site_b.startswith("http://site-b.test:"))
+        self.assertEqual(next_a, site_a + "next")
+        tabs = [json.loads(line.split(": ", 1)[1]) for line in printed if line.startswith("Clock step tab: ")]
+        self.assertEqual([tab["newRendererProcesses"] for tab in tabs], [[11], [12], [13]])
+
+    def test_a_step_counts_only_within_half_of_its_size(self):
+        import clock_step_probe
+
+        self.assertTrue(clock_step_probe.step_accepted(0.05, 26))
+        self.assertFalse(clock_step_probe.step_accepted(0.05, 24))
+        self.assertFalse(clock_step_probe.step_accepted(-0.05, 50))
+        self.assertTrue(clock_step_probe.step_accepted(-0.05, -74))
+
+    def test_live_edge_bars_hold_every_linux_row_and_only_late_windows_rows(self):
+        import clock_step_probe
+
+        def row(label, errors):
+            return {"label": label, "pooled": {"liveEdge": origin_probe["distribution"](errors)}}
+
+        rows = [row("tab-a-before-step", [0.1, -0.2]), row("tab-a-after-step", [0.6]),
+                row("tab-a-late", [0.9, -0.3]), row("tab-b-late", [0.2, None])]
+        linux = clock_step_probe.live_edge_check(rows, windows=False)
+        self.assertEqual(linux["barMs"], 0.25)
+        self.assertEqual([(entry["heldToBar"], entry["passed"]) for entry in linux["rows"]],
+                         [(True, True), (True, False), (True, False), (True, False)])
+        self.assertFalse(linux["passed"])
+        windows = clock_step_probe.live_edge_check(rows, windows=True)
+        self.assertEqual(windows["barMs"], 1.0)
+        # A row without a clean edge for every stamped event fails its bar.
+        self.assertEqual([(entry["heldToBar"], entry["passed"]) for entry in windows["rows"]],
+                         [(False, True), (False, True), (True, True), (True, False)])
+        self.assertFalse(windows["passed"])
+        self.assertTrue(clock_step_probe.live_edge_check(rows[:3], windows=True)["passed"])
+
+    def test_the_probe_installs_the_sentinel_edge_measurement_whole(self):
+        expression = origin_probe["sentinel_edge_offset"]()
+        self.assertTrue(expression.startswith("globalThis.inputOriginEdgeOffset = (() => {\n  const edgeOffset = () => {"))
+        self.assertTrue(expression.endswith("\n  };\n  return edgeOffset;\n})();"))
+        self.assertIn("next === wall + 1", expression)
+        self.assertEqual(expression.count("{"), expression.count("}"))
+
 
 if __name__ == "__main__":
     unittest.main()

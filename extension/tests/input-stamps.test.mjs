@@ -9,7 +9,7 @@ const point = { clientX: 10, clientY: 20, button: 0 };
 const expectedPoint = { x: 10, y: 20, button: 0 };
 
 function marked(expectations) {
-  const s = sentinel({ now: () => 60000 });
+  const s = sentinel();
   const wallStamp = (Date.now() - 30000) / 1000;
   const documentId = s.send("sample").documentId;
   const field = { localName: "textarea" };
