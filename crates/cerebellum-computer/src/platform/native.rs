@@ -6,8 +6,11 @@
 //! the system declines to give is reported as absence, never as a value that
 //! would satisfy a check.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
+use super::passive_permissions::read_setup_permissions;
+pub use super::passive_permissions::{SetupPermission, SetupPermissionStatus};
 #[cfg(test)]
 use super::PermissionLivenessProbe;
 use super::{
@@ -21,6 +24,7 @@ use crate::capture::{
 };
 #[cfg(test)]
 use cerebellum_macos::test_support as permission_test_support;
+use cerebellum_macos::InputMonitoringAccess;
 
 /// The process this system attributes our permission grants to.
 ///
@@ -30,6 +34,53 @@ use cerebellum_macos::test_support as permission_test_support;
 /// discard every real grant it has.
 pub fn responsible_process() -> Option<String> {
     cerebellum_macos::responsible_process()
+}
+
+/// Read only the requested setup permissions, without prompting or observation.
+/// An empty subset does not check anything; duplicates are read once.
+///
+/// Call off the main thread with attribution from startup, not a new lookup.
+/// The running process must be responsible for itself, and the responsible
+/// path must match before and after the probes. Path equality does not prove
+/// process generation or same-path image identity. These statuses are readings
+/// for the running process, not verification of an installed executable.
+pub fn probe_setup_permissions(
+    needs: &[SetupPermission],
+    startup_attribution: Option<&str>,
+) -> BTreeMap<SetupPermission, SetupPermissionStatus> {
+    let self_pid = std::process::id();
+    read_setup_permissions(
+        needs,
+        startup_attribution,
+        self_pid,
+        cerebellum_macos::is_off_main_thread,
+        responsible_process,
+        || cerebellum_macos::responsible_pid(self_pid),
+        read_setup_permission,
+    )
+}
+
+fn read_setup_permission(need: SetupPermission) -> SetupPermissionStatus {
+    match need {
+        SetupPermission::Accessibility => SetupPermissionStatus::from_boolean_preflight(
+            cerebellum_macos::accessibility_is_permitted(),
+        ),
+        SetupPermission::ScreenRecording => SetupPermissionStatus::from_boolean_preflight(
+            cerebellum_macos::screen_capture_is_permitted(),
+        ),
+        SetupPermission::InputMonitoring => {
+            input_monitoring_status(cerebellum_macos::input_monitoring_access())
+        }
+    }
+}
+
+fn input_monitoring_status(access: InputMonitoringAccess) -> SetupPermissionStatus {
+    match access {
+        InputMonitoringAccess::Granted => SetupPermissionStatus::Granted,
+        InputMonitoringAccess::Denied => SetupPermissionStatus::Denied,
+        InputMonitoringAccess::Undetermined => SetupPermissionStatus::NotRequested,
+        InputMonitoringAccess::Unrecognised(_) => SetupPermissionStatus::Unknown,
+    }
 }
 
 /// Read the permission state the system reports for this process.
@@ -79,10 +130,14 @@ pub fn probe_permission_services(services: &[PermissionService]) -> Vec<Permissi
 }
 
 fn read_permission(service: PermissionService) -> Option<PermissionLiveness> {
-    use cerebellum_macos::InputMonitoringAccess;
     let granted = match service {
-        PermissionService::ScreenRecording => cerebellum_macos::screen_capture_is_permitted(),
-        PermissionService::Accessibility => cerebellum_macos::accessibility_is_permitted(),
+        PermissionService::ScreenRecording => {
+            read_setup_permission(SetupPermission::ScreenRecording)
+                == SetupPermissionStatus::Granted
+        }
+        PermissionService::Accessibility => {
+            read_setup_permission(SetupPermission::Accessibility) == SetupPermissionStatus::Granted
+        }
         PermissionService::PostEvent => {
             // The posting half of the same IOKit TCC pair, read separately
             // because the vocabulary requires them separately:
@@ -127,7 +182,8 @@ fn read_permission(service: PermissionService) -> Option<PermissionLiveness> {
         // IOHIDCheckAccess is check-only. Only a recorded grant counts, not
         // an undetermined or unrecognized access status.
         PermissionService::InputMonitoring => {
-            cerebellum_macos::input_monitoring_access() == InputMonitoringAccess::Granted
+            read_setup_permission(SetupPermission::InputMonitoring)
+                == SetupPermissionStatus::Granted
         }
         PermissionService::RawHidObservation => return None,
     };
@@ -730,6 +786,20 @@ fn pending_vision_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn setup_permission_input_monitoring_preserves_the_iohid_decision() {
+        use InputMonitoringAccess::{Denied, Granted, Undetermined, Unrecognised};
+        use SetupPermissionStatus as Status;
+
+        for (access, expected) in [
+            (Granted, Status::Granted),
+            (Denied, Status::Denied),
+            (Undetermined, Status::NotRequested),
+            (Unrecognised(u32::MAX), Status::Unknown),
+        ] {
+            assert_eq!(input_monitoring_status(access), expected);
+        }
+    }
 
     /// Pixels are handed back only when the owner at capture is the granted one.
     ///
