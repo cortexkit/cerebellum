@@ -219,6 +219,90 @@ async fn release_waits_for_a_worker_already_in_its_consent_drain() {
 }
 
 #[tokio::test]
+async fn worker_catalog_does_not_settle_consent_without_resolving_its_head() {
+    let scratch = Scratch::new();
+    let worker = worker();
+    let store = pending_login(&scratch, worker.scope.as_ref().unwrap());
+    let service = ScriptedCingulate::new();
+    service
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({"records":[{
+                "elicitation_id":"el_pending_login", "state":"answered", "answered_choice_id":"allow"
+            }], "cursor":1})),
+        )
+        .then(wire::CONSENT_ACK, Reply::Result(json!({})));
+    let planes = planes(&Arc::new(FakeDoor::default()))
+        .with_synthetic_browser_dispatch()
+        .with_cingulate(Arc::new(service.clone()), store.clone());
+    planes.routes.insert(CHANNEL, EPOCH, worker);
+    let (_, descriptions) = describe(&planes, worker_head());
+    prepare_export(&planes).await;
+    release(&planes).await;
+
+    let (kind, catalog) = invoke(&planes, 1, json!({"name":"tool.catalog", "arguments":{}})).await;
+    assert_eq!(kind, FrameType::Response, "{catalog}");
+    let (kind, reply) = invoke(
+        &planes,
+        2,
+        json!({"name":"tool.withdraw", "arguments":{
+            "call_key":"unknown-worker-call", "carrier":"reserved:prefrontal"
+        }}),
+    )
+    .await;
+    assert_eq!(kind, FrameType::Response, "{reply}");
+    assert_eq!(reply, json!({"answer":"unknown_call"}));
+    assert!(descriptions.lock().unwrap().is_empty());
+    assert_eq!(service.opens(), 0, "discovery must not process an answer");
+    let card = store.load().unwrap().pop().unwrap();
+    assert!(!card.applied && !card.lifecycle.acked);
+}
+
+#[tokio::test]
+async fn discovery_leaves_answers_for_the_next_ordinary_head_call() {
+    let scratch = Scratch::new();
+    let stamp = head_stamp("discovery-head", AGENT);
+    let store = pending_login(&scratch, &stamp);
+    let service = ScriptedCingulate::new();
+    service
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({"records":[], "cursor":0})),
+        )
+        .then(wire::CONSENT_ACK, Reply::Result(json!({})));
+    let planes = planes(&Arc::new(FakeDoor::default()))
+        .with_synthetic_browser_dispatch()
+        .with_cingulate(Arc::new(service.clone()), store);
+    planes
+        .routes
+        .insert(CHANNEL, EPOCH, classic_fonso().with_scope(Some(stamp)));
+    let (kind, role) = invoke(&planes, 1, json!({"name":"role.describe", "arguments":{}})).await;
+    assert_eq!(kind, FrameType::Response, "{role}");
+    let (kind, catalog) = invoke(&planes, 2, json!({"name":"tool.catalog", "arguments":{}})).await;
+    assert_eq!(kind, FrameType::Response, "{catalog}");
+    let catalog: cortexkit_role_tool_provider::catalog::CatalogAnswer =
+        serde_json::from_value(catalog).unwrap();
+    let pin = catalog
+        .tools
+        .first()
+        .unwrap()
+        .schema_pin()
+        .encode()
+        .unwrap();
+    let (kind, views) = invoke(
+        &planes,
+        3,
+        json!({"name":"tool.views", "arguments":{"pins":[pin]}}),
+    )
+    .await;
+    assert_eq!(kind, FrameType::Response, "{views}");
+    assert_eq!(service.opens(), 0, "discovery reached Approvals");
+    let (kind, reply) = invoke(&planes, 4, browser_status()).await;
+    assert_eq!(kind, FrameType::Response, "{reply}");
+    assert_eq!(service.opens(), 1);
+}
+
+#[tokio::test]
 async fn a_moved_call_leaves_pending_consent_untouched() {
     let scratch = Scratch::new();
     let stamp = head_stamp("pending-consent-head", AGENT);

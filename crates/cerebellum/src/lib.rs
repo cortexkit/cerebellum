@@ -3929,12 +3929,14 @@ async fn handle_route_request(
     }
 
     let mut provider_operation = false;
+    let mut discovery = false;
     let mut ability_without_agent = false;
     // Draining can apply a permission, so reject an unsupported tool mode before
     // reading or settling any consent answers for that call.
     if facts.surface == RouteSurface::Tools {
         if let Ok(request) = serde_json::from_slice::<Value>(&frame.body) {
             if let Some(name) = request.get("name").and_then(Value::as_str) {
+                discovery = tool_provider::is_discovery(name);
                 provider_operation = tool_provider::is_operation(name)
                     || name == journal::call_records::WITHDRAW_OPERATION;
                 ability_without_agent =
@@ -3987,6 +3989,10 @@ async fn handle_route_request(
         None
     };
     let cursor_agent = permission_scope::cursor_agent(&facts, worker.as_ref());
+    // Discovery must not apply answers or start held calls. Other provider
+    // operations also skip the lookup needed to identify a worker's parent.
+    let skip_sweep =
+        discovery || (provider_operation && permission_scope::is_worker(facts.head_context()));
     let cursor_session = permission_scope::cursor_session(&facts);
     let detail = codemode::call_detail(&frame, &facts);
     permission_scope::WORKER_HOLDER
@@ -4000,7 +4006,7 @@ async fn handle_route_request(
                         std::cell::RefCell::new(detail),
                         codemode::CALL_MODE.scope(
                             facts.call_mode.clone(),
-                            dispatch_resolved_route(frame, writer, planes, &facts),
+                            dispatch_resolved_route(frame, writer, planes, &facts, skip_sweep),
                         ),
                     ),
                 ),
@@ -4014,6 +4020,7 @@ async fn dispatch_resolved_route(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
     facts: &AcceptedBindFacts,
+    skip_sweep: bool,
 ) -> Result<(), ModuleError> {
     let (ver, channel, epoch, corr) = (
         frame.header.ver,
@@ -4032,7 +4039,7 @@ async fn dispatch_resolved_route(
         None
     };
     let ability = facts.surface == RouteSurface::Tools && ability_use::is_request(&frame);
-    if !ability && !browser_held::resuming() {
+    if !skip_sweep && !ability && !browser_held::resuming() {
         if let Ok(live) = consent_drain::live_call(&frame, facts, planes) {
             // A failed drain is retried on a later call; it must not replace this
             // call's ordinary reply with a consent refusal.
