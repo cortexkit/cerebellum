@@ -10,6 +10,8 @@ use crate::private_content_marks_tests::{bind_tool_scope, head_stamp};
 use checkpoint::replacement::faults::{self, Point};
 use std::io;
 
+mod storage;
+
 const BACK: &str = "dddddddddddddddddddddddddddddddd";
 const ARCHIVE_ID: &str = "0123456789abcdef0123456789abcdef";
 const HOLDER_BOX: &str = "0123456789abcdef0123456789abcdef";
