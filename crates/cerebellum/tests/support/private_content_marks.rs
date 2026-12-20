@@ -2011,7 +2011,7 @@ async fn check_linked_flow(owner: &str) {
     let delivery = bind_tool_scope(&flow);
     planes.routes.insert(2, 1, bind_tool_scope(&head));
     let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
-    crate::image_handles::mint_reply(&planes, &delivery, &mut image);
+    crate::image_handles::mint_reply(&planes, &delivery, ReplyPlane::DesktopApp, &mut image);
     let handle = image["image_handle"].as_str().expect("flow capture");
     reply(&planes, &delivery, ReplyPlane::DesktopApp, image.clone()).await;
     assert_eq!(
@@ -2026,7 +2026,12 @@ async fn check_linked_flow(owner: &str) {
     assert_pixels(&resolve_image(&planes, &mut supervisor, &flow, None, handle).await);
     let mut head_image = image.clone();
     head_image.as_object_mut().unwrap().remove("image_handle");
-    crate::image_handles::mint_reply(&planes, &bind_tool_scope(&head), &mut head_image);
+    crate::image_handles::mint_reply(
+        &planes,
+        &bind_tool_scope(&head),
+        ReplyPlane::DesktopApp,
+        &mut head_image,
+    );
     let head_handle = head_image["image_handle"].as_str().unwrap();
     let requested = exact_scope(&flow);
     let mut params = scope_params(&requested, Some(&exact_scope(&head)));
@@ -2106,6 +2111,50 @@ async fn a_failed_floor_write_fails_closed_without_writing_marks() {
     );
 }
 
+fn capture_site() -> (Arc<agent_grants::AgentGrants>, agent_grants::GrantUse) {
+    use agent_grants::{
+        AgentGrant, AgentGrants, BrowserTarget, GrantDemand, GrantHolder, GrantSubject,
+    };
+    let store = Arc::new(AgentGrants::in_memory(Some("machine".into())));
+    let holder = GrantHolder::Head {
+        agent_id: FIXTURE_AGENT.into(),
+    };
+    let target = BrowserTarget::UserBrowser;
+    let origin = "https://example.com";
+    let now = store.now_ms();
+    store
+        .seed_grant(
+            AgentGrant {
+                id: String::new(),
+                holder: holder.clone(),
+                subject: GrantSubject::Origin(origin.into()),
+                browser_target: Some(target),
+                machine_uuid: "machine".into(),
+                granted_at_ms: now,
+                expires_at_ms: None,
+                card_ref: Some("fixture".into()),
+                max_level: 1,
+                hazards: vec![],
+                team_id: None,
+                designated_requirement: None,
+            },
+            now,
+        )
+        .unwrap();
+    let used = store
+        .authorize(
+            &holder,
+            GrantDemand::Browser {
+                target,
+                origin: origin.into(),
+                severity: authorization::Severity::new(1, false, false),
+                hazards: Default::default(),
+            },
+        )
+        .unwrap();
+    (store, used)
+}
+
 #[tokio::test]
 async fn delivered_codemode_image_handle_marks_before_resolve() {
     for (plane, source) in [
@@ -2128,7 +2177,14 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
             .record("fixture", "default", "https://example.com")
             .unwrap();
         let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
-        crate::image_handles::mint_reply(&planes, &capture_facts, &mut image);
+        let (store, used) = capture_site();
+        grant_enforcement::reply_release::COLLECTOR.sync_scope(Default::default(), || {
+            if matches!(plane, ReplyPlane::PersonBrowser) {
+                grant_enforcement::track(&used);
+                grant_enforcement::reply_release::mark_page().unwrap();
+            }
+            crate::image_handles::mint_reply(&planes, &capture_facts, plane, &mut image);
+        });
         let handle = image["image_handle"]
             .as_str()
             .expect("minted handle")
@@ -2160,15 +2216,17 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
         );
         assert_eq!(query(&planes, "head").await["sources"], json!([source]));
 
-        let resolved = resolve_image(
-            &planes,
-            &mut Supervisor::connect(&planes),
-            capture,
-            Some(head),
-            &handle,
-        )
-        .await;
+        let mut supervisor = Supervisor::connect(&planes);
+        let resolved = resolve_image(&planes, &mut supervisor, capture, Some(head), &handle).await;
         assert_pixels(&resolved);
+        assert!(store.revoke(&used.row().id, store.now_ms()).unwrap());
+        let after = resolve_image(&planes, &mut supervisor, capture, Some(head), &handle).await;
+        if matches!(plane, ReplyPlane::PersonBrowser) {
+            let body: Value = serde_json::from_slice(&after.body).unwrap();
+            assert_eq!(body["outcome"], "image_unavailable");
+        } else {
+            assert_pixels(&after);
+        }
         assert_eq!(
             query_scopes(&planes, capture, Some(head)).await["sources"],
             json!([source])
@@ -2209,7 +2267,7 @@ async fn private_content_query_after_restart_does_not_authorize_an_image() {
     let tuple = exact_scope(&scope);
     let capture_facts = bind_tool_scope(&scope);
     let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
-    crate::image_handles::mint_reply(&planes, &capture_facts, &mut image);
+    crate::image_handles::mint_reply(&planes, &capture_facts, ReplyPlane::OwnBrowser, &mut image);
     let handle = image["image_handle"].as_str().expect("minted handle");
     let mut supervisor = Supervisor::connect(&planes);
 
@@ -2441,7 +2499,12 @@ async fn self_only_images_preserve_the_presence_and_identity_of_the_fonso() {
     let other = head_stamp("global", "another-agent");
     for (owner, different) in [(&global, &named), (&named, &global), (&named, &other)] {
         let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
-        crate::image_handles::mint_reply(&planes, &bind_tool_scope(owner), &mut image);
+        crate::image_handles::mint_reply(
+            &planes,
+            &bind_tool_scope(owner),
+            ReplyPlane::OwnBrowser,
+            &mut image,
+        );
         let handle = image["image_handle"].as_str().unwrap();
         let refused = resolve_image(&planes, &mut supervisor, different, None, handle).await;
         assert_eq!(
@@ -2460,7 +2523,7 @@ async fn a_linked_program_cannot_resolve_a_different_agents_image() {
     let same_agent = program_stamp("local-program", FIXTURE_AGENT, head);
     let foreign = program_stamp("foreign-program", "other-agent", head);
     let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
-    crate::image_handles::mint_reply(&planes, &capture, &mut image);
+    crate::image_handles::mint_reply(&planes, &capture, ReplyPlane::OwnBrowser, &mut image);
     let handle = image["image_handle"].as_str().expect("minted handle");
     let mut supervisor = Supervisor::connect(&planes);
     assert_pixels(&resolve_image(&planes, &mut supervisor, head, None, handle).await);
@@ -2518,6 +2581,14 @@ async fn replay_and_withdraw_renew_marks_for_the_receiving_scope() {
             .unwrap(),
         )
         .unwrap();
+        // This fixture constructs the cached page directly, so supply the
+        // same site evidence that a live snapshot records before delivery.
+        let (_store, used) = capture_site();
+        let proof =
+            grant_enforcement::reply_release::COLLECTOR.sync_scope(Default::default(), || {
+                grant_enforcement::track(&used);
+                grant_enforcement::reply_release::mark_page().unwrap()
+            });
         planes.calls.settle(
             ticket,
             Settlement::from_reply(
@@ -2526,7 +2597,8 @@ async fn replay_and_withdraw_renew_marks_for_the_receiving_scope() {
                     committed: true,
                     ..Default::default()
                 },
-            ),
+            )
+            .with_release(grant_enforcement::reply_release::Release::Page(proof)),
             now,
         );
         let call = if withdraw {
@@ -2544,6 +2616,7 @@ async fn replay_and_withdraw_renew_marks_for_the_receiving_scope() {
             let answer: Value = serde_json::from_slice(&frame.body).unwrap();
             if withdraw {
                 assert_eq!(answer["answer"], "completed");
+                assert_eq!(answer["result"]["state_text"], "retained page");
             } else {
                 assert_eq!(answer["state_text"], "retained page");
             }
