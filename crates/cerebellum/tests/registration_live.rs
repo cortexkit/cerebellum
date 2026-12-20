@@ -707,7 +707,7 @@ async fn serves_binds_health_and_outbound_routes(test: &str, registration_channe
     let (reply, timing) = browser_status(client, *channel, *epoch).await;
     let elapsed = timing.status;
     if reply.header.ty != FrameType::Response || elapsed >= ANSWER_BUDGET {
-        timing.report(&homes, path);
+        timing.report_failure(&homes, path).await;
     }
     assert_eq!(
         reply.header.ty,
