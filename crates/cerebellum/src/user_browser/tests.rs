@@ -4,7 +4,9 @@ mod click_regressions;
 mod press_key;
 mod prompts;
 mod release_tab;
+mod tool_call;
 use click_regressions::click;
+use tool_call::tool_frame;
 #[test]
 fn user_actions_require_explicit_tabs_and_closed_arguments() {
     for action in [
@@ -591,35 +593,6 @@ impl Fixture {
         }
     }
 
-    /// Send one tool call on `channel`, its site cards answered `decision`,
-    /// without waiting for its reply.
-    fn start(&self, channel: u16, args: Value, decision: &str) -> Started {
-        *self.site.decision.lock().unwrap() = decision.into();
-        let corr = self.corr.fetch_add(1, Ordering::Relaxed);
-        let frame = tool_frame(channel, corr, args);
-        let registration = self.planes.cancellations.register((channel, 1, corr));
-        let (writer, replies) = mpsc::channel(16);
-        let planes = self.planes.clone();
-        let arrival = crate::browser_queue::arrive(&frame, &planes);
-        // `with_live` puts an in-flight guard in scope, as the frame loop does
-        // for a real call; the consent desk opens a route to Cingulate only
-        // while such a guard shows the call is still held.
-        let task = tokio::spawn(crate::computer_grants::tests::with_live(async move {
-            let _registration = registration;
-            crate::browser_queue::scope(
-                arrival,
-                crate::handle_route_request(frame, &writer, &planes),
-            )
-            .await
-            .unwrap();
-        }));
-        Started {
-            corr,
-            replies,
-            task,
-        }
-    }
-
     // Run the production handler under the frame loop's terminal arbiter. Keep
     // its handle so the scripted extension can stop dispatch between plans.
     fn start_arbitrated(&self, args: Value) -> Started {
@@ -742,18 +715,6 @@ impl Drop for Fixture {
         self.worker.abort();
         let _ = std::fs::remove_dir_all(&self.registry);
     }
-}
-
-fn tool_frame(channel: u16, corr: u64, args: Value) -> Frame {
-    Frame::build(
-        subc_protocol::FrameType::Request,
-        subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
-        channel,
-        1,
-        corr,
-        serde_json::to_vec(&json!({"name":"browser_use","arguments":args})).unwrap(),
-    )
-    .unwrap()
 }
 
 fn release_double(state: &mut DoubleState, route: Route) {

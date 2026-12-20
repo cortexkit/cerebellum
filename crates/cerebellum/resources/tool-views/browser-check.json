@@ -50,7 +50,7 @@
         "type": "string"
       },
       "browser_session_id": {
-        "description": "Own-only id from launch. Required for: close.",
+        "description": "Own-only id from launch; omit on browser:user. Required for: close.",
         "minLength": 1,
         "type": "string"
       },
@@ -126,8 +126,7 @@
         "type": "string"
       },
       "max_bytes": {
-        "default": 5000,
-        "description": "Output byte cap.",
+        "description": "Output byte cap; defaults vary by action.",
         "maximum": 262144,
         "minimum": 1,
         "type": "integer"
@@ -272,7 +271,7 @@
         "type": "string"
       },
       "tab": {
-        "description": "Required on user page actions; refused on own. Required for: claim_tab, release_tab.",
+        "description": "Exact handle from browser:user status or open_tab. Required on user page actions; refused on own. Required for: claim_tab, release_tab.",
         "minLength": 1,
         "type": "string"
       },
@@ -525,7 +524,8 @@
     },
     {
       "input": {
-        "action": "status"
+        "action": "status",
+        "browser": "user"
       },
       "record": {
         "durationMs": 10,
@@ -556,7 +556,7 @@
       "input": {
         "action": "release_tab",
         "browser": "user",
-        "tab": "tab-1"
+        "tab": "tab-example"
       },
       "record": {
         "durationMs": 10,
@@ -762,7 +762,6 @@
             "type": "string"
           },
           "max_bytes": {
-            "default": 5000,
             "maximum": 262144,
             "minimum": 1,
             "type": "integer"

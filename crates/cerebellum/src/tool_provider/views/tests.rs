@@ -243,6 +243,7 @@ fn versioned_views_match_each_supported_flat_schema_and_reuse_its_kept_reply() {
         .as_array()
         .unwrap()
         .contains(&json!("release_tab")));
+    assert_eq!(old_schema["properties"]["max_bytes"]["default"], 5000);
     let old_versioned =
         ViewTool::new_versioned("browser_use", old_schema.clone(), INITIAL_TOOL_VERSION);
     let old_versioned_pin = old_versioned.schema_pin().unwrap();
@@ -301,6 +302,10 @@ fn versioned_views_match_each_supported_flat_schema_and_reuse_its_kept_reply() {
             assert_eq!(
                 live_schema["properties"]["tab"],
                 json!({"type":"string","minLength":1})
+            );
+            assert_eq!(
+                live_schema["properties"]["max_bytes"],
+                json!({"type":"integer","minimum":1,"maximum":262144})
             );
         }
         let digest = schema_digest(&live.schema).unwrap();
@@ -852,12 +857,10 @@ fn export_checker_inputs() {
             samples.push(json!({"input":long_place,"record":{"outcome":"held","reason":reason,"durationMs":20}}));
         }
         if name == "browser" {
-            samples.push(
-                json!({"input":{"action":"status"},"record":{"outcome":"success","durationMs":10}}),
-            );
+            samples.push(json!({"input":{"browser":"user","action":"status"},"record":{"outcome":"success","durationMs":10}}));
             samples.push(json!({"input":{"action":"type","text":"Text kept only on the page"},"record":{"outcome":"success","durationMs":10}}));
             samples.push(json!({"input":{"action":"press_key","key":"enter"},"record":{"outcome":"success","durationMs":10}}));
-            samples.push(json!({"input":{"browser":"user","action":"release_tab","tab":"tab-1"},"record":{"outcome":"success","durationMs":10}}));
+            samples.push(json!({"input":{"browser":"user","action":"release_tab","tab":"tab-example"},"record":{"outcome":"success","durationMs":10}}));
             samples.push(json!({"input":{"action":"fill_login","secret":"must-not-render","username_ref":"user","password_ref":"pass","otp_ref":"otp"},"record":{"outcome":"success","durationMs":10}}));
             samples.push(json!({"input":{"action":"navigate","url":"https://user:password@example.com:8443/path?q=1#fragment"}}));
             samples.push(json!({"input":{"action":"navigate","url":"https://[::1]:8443/path"},"record":{"outcome":"success","durationMs":10,"site":"https://[::1]:8443"}}));

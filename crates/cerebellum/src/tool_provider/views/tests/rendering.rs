@@ -203,6 +203,24 @@ fn served_views_pass_the_registry_and_render_without_private_data() {
                 "{pin}"
             );
         }
+        if tool.name == flat_tools::BROWSER_USE {
+            let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+            for (action, title) in [("status", "Status"), ("release_tab", "Return tab")] {
+                if action == "release_tab" && !actions.contains(&json!(action)) {
+                    continue;
+                }
+                let mut input = json!({"browser":"user","action":action});
+                if action == "release_tab" {
+                    input["tab"] = json!("tab-example");
+                }
+                let sample = json!({"input":input,"record":{"outcome":"success","durationMs":10}});
+                let row = render(manifest, Profile::ToolRow, &sample);
+                let page = render(manifest, Profile::ToolPage, &sample);
+                assert_eq!(row[0]["children"][0]["props"]["title"], title, "{pin}");
+                assert_eq!(page[0]["name"], "CardHeader", "{pin}");
+                assert!(!json!([row, page]).to_string().contains("tab-example"));
+            }
+        }
 
         let (_, samples) = samples(&tool.name);
         let empty = json!({"input": samples[0]["input"]});

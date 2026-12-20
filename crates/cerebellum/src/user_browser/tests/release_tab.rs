@@ -455,6 +455,80 @@ async fn release_refuses_a_revision_35_probe_without_attaching_release() {
 }
 
 #[tokio::test]
+async fn pinned_user_browser_calls_and_single_tab_return_across_extension_revisions() {
+    use cortexkit_role_tool_provider::call::ToolMajorPin;
+
+    // Older callers may send a shipped legacy pin or a versioned pin with the same major.
+    let pins = [
+        "tp1:browser_use:1a91daf0ea738488ff8e10dbc4844f04ab333a5fbcf535823aca083c70aaabfc:1",
+        "tp1:browser_use:87247b7d017d8d89804236fe6077abf3b065475fe7b650e5243a7b7b01e0587c:1",
+        "tp1:browser_use:e1b534c70f50f0f50b03ab190ee62389011feac9a04dba6d54f965ac4228b786:1",
+        "tp1:browser_use:5b46497176a6e025850b51f527aa4d833d1b38cff32f9df6743b6ca7bb6a9a65:1",
+    ];
+    let versioned = ToolMajorPin::new(
+        "browser_use",
+        "5b46497176a6e025850b51f527aa4d833d1b38cff32f9df6743b6ca7bb6a9a65",
+        1,
+    )
+    .encode()
+    .unwrap();
+    let status = json!({"browser":"user","action":"status"});
+    for revision in [35, 36] {
+        let fixture = Fixture::new();
+        fixture.state.lock().unwrap().extension_revision = Some(Some(revision));
+        let mut tab = String::new();
+        for pin in pins.into_iter().chain([versioned.as_str()]) {
+            let started = fixture.start_with_pin(1, status.clone(), "deny", Some(pin));
+            let reply = fixture.finish(started).await;
+            assert_eq!(reply["outcome"], "ok", "status under a supported pin");
+            assert_eq!(reply["tabs"].as_array().unwrap().len(), 1);
+            assert_eq!(reply["tabs"][0]["claim"], "unclaimed_handed");
+            tab = reply["tabs"][0]["tab"].as_str().unwrap().to_owned();
+            assert_eq!(tab, "handed");
+        }
+        let claim = json!({"browser":"user","action":"claim_tab","tab":tab});
+        let started = fixture.start_with_pin(1, claim, "deny", Some(&versioned));
+        let reply = fixture.finish(started).await;
+        assert_eq!(
+            reply["outcome"], "ok",
+            "claim under the earlier catalog pin"
+        );
+        assert_eq!(reply["tab"], tab);
+
+        let (reply, cards) = fixture.call(1, args(&tab), "deny").await;
+        assert_eq!(reply["input_dispatched"], false);
+        assert!(cards.is_empty());
+        if revision == 35 {
+            assert_eq!(reply["reason"], "extension_outdated");
+            assert_eq!(reply["detail"]["required_revision"], 36);
+            assert!(reply.get("effect_status").is_none());
+            assert_eq!(release_dispatches(&fixture), 0);
+            assert_eq!(fixture.state.lock().unwrap().release.attaches, 0);
+            let snapshot = json!({"browser":"user","action":"snapshot","tab":tab});
+            let started = fixture.start_with_pin(1, snapshot, "allow_30m", Some(pins[0]));
+            let reply = fixture.finish(started).await;
+            assert_eq!(reply["outcome"], "ok", "the original claim is still usable");
+            let close = json!({"browser":"user","action":"close"});
+            let started = fixture.start_with_pin(1, close, "deny", Some(&versioned));
+            assert_eq!(fixture.finish(started).await["outcome"], "closed");
+        } else {
+            assert!(
+                reply
+                    == json!({"browser":"user","outcome":"ok","tab":tab,"input_dispatched":false}),
+                "return acknowledgement must not include any other fields"
+            );
+            assert_eq!(release_dispatches(&fixture), 1);
+        }
+        let (reply, _) = fixture.call(1, status.clone(), "deny").await;
+        assert_eq!(reply["outcome"], "ok", "status after return or close");
+        assert_eq!(reply["tabs"], json!([]));
+        let fake = fixture.state.lock().unwrap();
+        assert!(!fake.tabs[&tab].group, "returned tab stays open");
+        assert!(fake.inputs.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn release_uncertainty_never_leaves_a_live_target_snapshot_or_retries() {
     for script in [
         Script {

@@ -1,5 +1,5 @@
 {
-  "tp1:browser_use:b4ee90e9947ef6bac19a0cc0e532cf4e4e1d6925bde61a74c72f1e601aa7c8ae:1": {
+  "tp1:browser_use:794a7c29d6202c0fd6b87cea7149f635f0d5dbb9fa62bf92b46c7c44a588bc2d:1": {
     "reads": [],
     "record_schema": {
       "fields": {
@@ -126,7 +126,6 @@
             "type": "string"
           },
           "max_bytes": {
-            "default": 5000,
             "maximum": 262144,
             "minimum": 1,
             "type": "integer"
