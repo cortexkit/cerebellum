@@ -50,6 +50,8 @@ pub struct FdaStore {
     test_open: Option<TestOpen>,
     #[cfg(test)]
     before_mail_recheck: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    after_mail_identity_recheck: Option<Box<dyn FnOnce()>>,
 }
 
 pub fn open_store() -> FdaStore {
@@ -450,12 +452,9 @@ impl Store for FdaStore {
         self.with_mail_offer(deadline, |root, reader, offer| {
             offer.check_bound(&scope)?;
             match op {
-                "mailboxes.list" => mailbox_page(
-                    &args,
-                    &scope,
-                    offer.names.as_ref().ok_or(FAILED)?,
-                    offer.urls,
-                ),
+                "mailboxes.list" => {
+                    mailbox_page(&args, &scope, offer.names.ok_or(FAILED)?, offer.urls)
+                }
                 "messages.list" => message_page(reader, &args, &scope, None),
                 "messages.get" => mail_get(root, reader, &args, &scope),
                 _ => Err(FAILED),
@@ -540,13 +539,13 @@ fn mail_scope_choices(names: &AccountNames) -> Vec<ScopeChoice> {
 }
 
 /// Choices for a particular mailbox inventory and Accounts4 snapshot.
-struct MailOffer {
+struct MailOffer<'a> {
     urls: Vec<String>,
-    names: Option<AccountNames>,
+    names: Option<&'a AccountNames>,
     choices: Vec<ScopeChoice>,
 }
 
-impl MailOffer {
+impl MailOffer<'_> {
     fn check_inventory(&self, reader: &SqliteReader) -> Result<()> {
         if mailbox_inventory(reader)? != self.urls {
             return Err(ErrorCode::AbilityScopeStale);
@@ -573,27 +572,41 @@ impl FdaStore {
     fn with_mail_offer<T>(
         &mut self,
         deadline: Instant,
-        project: impl FnOnce(&StoreDirectory, &SqliteReader, MailOffer) -> Result<T>,
+        project: impl FnOnce(&StoreDirectory, &SqliteReader, MailOffer<'_>) -> Result<T>,
     ) -> Result<T> {
         // Open only one store at a time. Every account in the first index
         // inventory can affect which choices are visible; recheck that
         // inventory in the snapshot used for the actual read.
         let urls = self.read(Token::Mail, deadline, |_, reader| mailbox_inventory(reader))?;
-        let names = self.verified_account_names(&mail_accounts(&urls), deadline);
+        let accounts = mail_accounts(&urls);
+        let names = self.verified_account_names(&accounts, deadline);
         let choices = names.as_ref().map(mail_scope_choices).unwrap_or_default();
         let offer = MailOffer {
             urls,
-            names,
+            names: names.as_ref(),
             choices,
         };
         #[cfg(test)]
         if let Some(before_recheck) = self.before_mail_recheck.take() {
             before_recheck();
         }
-        self.read(Token::Mail, deadline, |root, reader| {
+        let prepared = self.read(Token::Mail, deadline, |root, reader| {
             offer.check_inventory(reader)?;
             project(root, reader, offer)
-        })
+        })?;
+        // The index is closed. Recheck all verified identities, not just the
+        // offered choices: other accounts can affect which identities are visible.
+        // Without an initial inventory, only the unavailable desk count can succeed.
+        if let Some(expected) = names.as_ref() {
+            if self.verified_account_names(&accounts, deadline).as_ref() != Some(expected) {
+                return Err(ErrorCode::AbilityScopeStale);
+            }
+            #[cfg(test)]
+            if let Some(after_recheck) = self.after_mail_identity_recheck.take() {
+                after_recheck();
+            }
+        }
+        Ok(prepared)
     }
 
     /// `None` for an unavailable or unreadable Accounts4 snapshot. An ID is
@@ -2391,6 +2404,155 @@ mod tests {
         };
         assert_error(get(), ErrorCode::AbilityScopeStale);
         assert_eq!(get().unwrap()["item"]["id"], "1");
+    }
+
+    #[test]
+    fn mail_identity_recheck_refuses_a_prepared_read_after_an_address_edit() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let mut store = fx.store();
+        assert_eq!(read_work_mail(&mut store).unwrap()["item"]["id"], "1");
+
+        let accounts = fx.home.join(ACCOUNTS4);
+        store.before_mail_recheck = Some(Box::new(move || {
+            Connection::open(accounts)
+                .unwrap()
+                .execute(
+                    "UPDATE ZACCOUNT SET ZUSERNAME = 'new@example.test' WHERE ZIDENTIFIER = ?1",
+                    [WORK],
+                )
+                .unwrap();
+        }));
+        assert_error(read_work_mail(&mut store), ErrorCode::AbilityScopeStale);
+    }
+
+    #[test]
+    fn mail_identity_recheck_refuses_prepared_choices_after_a_parent_rename() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let mut store = fx.store();
+        let choices = |store: &mut FdaStore| {
+            store.choices(Token::Mail, Instant::now() + Duration::from_secs(3))
+        };
+        assert!(choices(&mut store)
+            .unwrap()
+            .iter()
+            .any(|choice| choice.id == gmail_pick()));
+
+        let accounts = fx.home.join(ACCOUNTS4);
+        store.before_mail_recheck = Some(Box::new(move || {
+            Connection::open(accounts)
+                .unwrap()
+                .execute(
+                    "UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = 'Renamed' WHERE ZIDENTIFIER = 'google-parent'",
+                    [],
+                )
+                .unwrap();
+        }));
+        assert!(matches!(
+            choices(&mut store).unwrap_err(),
+            ErrorCode::AbilityScopeStale
+        ));
+        assert!(choices(&mut store)
+            .unwrap()
+            .iter()
+            .any(|choice| choice.id == pick(GMAIL, "Renamed", "me@gmail.test")));
+    }
+
+    #[test]
+    fn mail_identity_recheck_refuses_a_read_when_accounts4_disappears_after_projection() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let mut store = fx.store();
+        let args = validate_args(Token::Mail, "messages.get", &json!({"id":"1"})).unwrap();
+        let scope = validate_scope(Token::Mail, &json!({"mailbox":[work_pick()]})).unwrap();
+        let prepared = store.with_mail_offer(
+            Instant::now() + Duration::from_secs(3),
+            |root, reader, offer| {
+                offer.check_bound(&scope)?;
+                let item = mail_get(root, reader, &args, &scope)?;
+                assert_eq!(item["item"]["id"], "1");
+                fs::remove_file(fx.home.join(ACCOUNTS4)).unwrap();
+                Ok(item)
+            },
+        );
+        assert_error(prepared, ErrorCode::AbilityScopeStale);
+    }
+
+    #[test]
+    fn mail_identity_recheck_refuses_a_read_when_unpicked_accounts_stop_colliding() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let accounts = fx.home.join(ACCOUNTS4);
+        Connection::open(&accounts)
+            .unwrap()
+            .execute(
+                "INSERT INTO ZACCOUNT VALUES (6, ?1, 'Google', 'me@gmail.test', NULL)",
+                [REMOVED],
+            )
+            .unwrap();
+        let mut store = fx.store();
+        assert_eq!(read_work_mail(&mut store).unwrap()["item"]["id"], "1");
+
+        // The pick still identifies Work, but the other accounts no longer
+        // have the same visible label, so the inventory used to offer it changed.
+        store.before_mail_recheck = Some(Box::new(move || {
+            Connection::open(accounts)
+                .unwrap()
+                .execute("DELETE FROM ZACCOUNT WHERE ZIDENTIFIER = ?1", [REMOVED])
+                .unwrap();
+        }));
+        assert_error(read_work_mail(&mut store), ErrorCode::AbilityScopeStale);
+        assert_eq!(read_work_mail(&mut store).unwrap()["item"]["id"], "1");
+    }
+
+    #[test]
+    fn mail_identity_recheck_accepts_the_verified_snapshot_but_not_the_old_pick_again() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let mut store = fx.store();
+        let accounts = fx.home.join(ACCOUNTS4);
+        store.after_mail_identity_recheck = Some(Box::new(move || {
+            Connection::open(accounts)
+                .unwrap()
+                .execute(
+                    "UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = 'Renamed' WHERE ZIDENTIFIER = ?1",
+                    [WORK],
+                )
+                .unwrap();
+        }));
+
+        let list = |store: &mut FdaStore, pick: String| {
+            store.call(
+                Token::Mail,
+                "mailboxes.list",
+                &json!({}),
+                &json!({"mailbox":[pick]}),
+                Instant::now() + Duration::from_secs(3),
+            )
+        };
+        // A later rename does not revoke the already verified snapshot, but
+        // the next request must resolve the pick against the new identity.
+        assert_eq!(
+            list(&mut store, work_pick()).unwrap()["items"][0]["account"],
+            "Work"
+        );
+        assert_error(list(&mut store, work_pick()), ErrorCode::AbilityScopeStale);
+        let renamed = pick(WORK, "Renamed", "work@example.test");
+        assert_eq!(
+            list(&mut store, renamed).unwrap()["items"][0]["account"],
+            "Renamed"
+        );
+    }
+
+    fn read_work_mail(store: &mut FdaStore) -> Result<Value> {
+        store.call(
+            Token::Mail,
+            "messages.get",
+            &json!({"id":"1"}),
+            &json!({"mailbox":[work_pick()]}),
+            Instant::now() + Duration::from_secs(3),
+        )
     }
 
     #[test]
