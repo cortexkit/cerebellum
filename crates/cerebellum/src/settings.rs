@@ -236,7 +236,7 @@ fn schema_declaration() -> Value {
     );
     let mut website_access = bounded_approval(
         "Website access per approval",
-        "Choose how much access to offer when an agent asks to use a website.",
+        "Choose how much access to offer when a Fonso asks to use a website.",
         json!([full_site.0, by_level.0]),
         json!(by_level.0),
         safety_presets([full_site, full_site, by_level, by_level]),
