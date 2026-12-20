@@ -138,9 +138,8 @@ self_test() (
 )
 
 # Check the real release_build from clean-env.sh against a stand-in
-# release-build.sh in a scratch tree: a run that exits 0 without the success
-# marker must be refused, whatever it printed, and the marker must not reach
-# the caller.
+# release-build.sh in a scratch tree. Success requires one complete marker as
+# the last line and working writes. The marker must not reach the caller.
 launcher_test() (
   tree="$scratch/launcher"
   mkdir -p "$tree/scripts/release"
@@ -152,6 +151,11 @@ case $1 in
   unfinished) echo partial; exit 0 ;;
   finished) echo no; printf '%s\n' "$RELEASE_SUCCESS_MARKER" ;;
   failed) echo 'stand-in failure' >&2; exit 3 ;;
+  failed-after-output) echo partial; exit 3 ;;
+  output-after-marker) printf '%s\n' "$RELEASE_SUCCESS_MARKER"; echo last ;;
+  partial-after-marker) printf '%s\n%s' "$RELEASE_SUCCESS_MARKER" last ;;
+  duplicate-markers) printf '%s\n' "$RELEASE_SUCCESS_MARKER" "$RELEASE_SUCCESS_MARKER" ;;
+  unterminated-marker) printf '%s' "$RELEASE_SUCCESS_MARKER" ;;
 esac
 EOF
   source "$tree/scripts/release/clean-env.sh"
@@ -171,6 +175,37 @@ EOF
   expect 'output without the marker is refused' 1 "partial"$'\n'"$RELEASE_UNFINISHED_ERROR" unfinished
   expect 'a finished run succeeds with the marker removed' 0 no finished
   expect 'a failing status passes through' 3 'stand-in failure' failed
+  expect 'a marker followed by output is refused' 1 "last"$'\n'"$RELEASE_UNFINISHED_ERROR" output-after-marker
+  expect 'a marker followed by a partial line is refused' 1 "last"$'\n'"$RELEASE_UNFINISHED_ERROR" partial-after-marker
+  expect 'duplicate markers are refused' 1 "$RELEASE_UNFINISHED_ERROR" duplicate-markers
+  expect 'an unterminated marker is refused' 1 "$RELEASE_UNFINISHED_ERROR" unterminated-marker
+
+  # A read-only descriptor accepts duplication onto stdout but rejects writes.
+  : > "$tree/output-sink" || exit 1
+  broken_output() { release_build "$1" 3< "$tree/output-sink" >&3; }
+  # Force the marker write to fail even though the marker path exists.
+  blocked_marker_dir="$tree/blocked-marker"
+  mkdir -p "$blocked_marker_dir/finished" || exit 1
+  broken_marker() (
+    mktemp() { printf '%s\n' "$blocked_marker_dir"; }
+    release_build finished
+  )
+  # expect_write_failure NAME STATUS STDOUT STDERR_FRAGMENT COMMAND...
+  expect_write_failure() {
+    local name=$1 want_status=$2 want_output=$3 want_error=$4 status=0 output errors
+    shift 4
+    output=$("$@" 2> "$tree/write-errors") || status=$?
+    errors=$(< "$tree/write-errors")
+    if [[ $status == "$want_status" && $output == "$want_output" && $errors == *"$want_error"* ]]; then
+      printf 'launcher test ok: %s\n' "$name"
+    else
+      printf 'launcher test FAILED: %s: status %s, stdout %q, stderr %q\n' "$name" "$status" "$output" "$errors" >&2
+      failures=$((failures + 1))
+    fi
+  }
+  expect_write_failure 'a failed output write is refused even with the marker' 1 '' 'printf:' broken_output finished
+  expect_write_failure 'child failure takes priority over a failed output write' 3 '' 'printf:' broken_output failed-after-output
+  expect_write_failure 'a failed marker write is refused even when the path exists' 1 no "$blocked_marker_dir/finished" broken_marker
   if (( failures > 0 )); then
     printf 'launcher test: %s checks failed\n' "$failures" >&2
     exit 1
