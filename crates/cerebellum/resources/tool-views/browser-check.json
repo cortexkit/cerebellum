@@ -13,6 +13,7 @@
           "launch",
           "open_tab",
           "claim_tab",
+          "release_tab",
           "status",
           "close",
           "navigate",
@@ -49,7 +50,7 @@
         "type": "string"
       },
       "browser_session_id": {
-        "description": "Own-only id from launch. Required for: close.",
+        "description": "Own-only id from launch; omit on browser:user. Required for: close.",
         "minLength": 1,
         "type": "string"
       },
@@ -125,8 +126,7 @@
         "type": "string"
       },
       "max_bytes": {
-        "default": 5000,
-        "description": "Output byte cap.",
+        "description": "Output byte cap; defaults vary by action.",
         "maximum": 262144,
         "minimum": 1,
         "type": "integer"
@@ -271,7 +271,7 @@
         "type": "string"
       },
       "tab": {
-        "description": "Required on user page actions; refused on own. Required for: claim_tab.",
+        "description": "Exact handle from browser:user status or open_tab. Required on user page actions; refused on own. Required for: claim_tab, release_tab.",
         "minLength": 1,
         "type": "string"
       },
@@ -524,7 +524,8 @@
     },
     {
       "input": {
-        "action": "status"
+        "action": "status",
+        "browser": "user"
       },
       "record": {
         "durationMs": 10,
@@ -545,6 +546,17 @@
       "input": {
         "action": "press_key",
         "key": "enter"
+      },
+      "record": {
+        "durationMs": 10,
+        "outcome": "success"
+      }
+    },
+    {
+      "input": {
+        "action": "release_tab",
+        "browser": "user",
+        "tab": "tab-example"
       },
       "record": {
         "durationMs": 10,
@@ -632,7 +644,7 @@
         "profile": "tool_row",
         "reads": [],
         "schema": "occipital.template/1",
-        "source": "export const address = view.completion.site ?? view.record.site ?? (view.record == null && view.completion == null ? input.url : null) ?? \"\"\n\nexport const authority = StartsWith(address, \"https://\") || StartsWith(address, \"http://\") ? First(Slice(Split(address, \"/\"), 2, 3)) : \"\"\n\nexport const hostPort = Last(Split(First(Split(First(Split(First(Split(authority, \"?\")), \"#\")), \"\\\\\")), \"@\"))\n\nexport const host = StartsWith(hostPort, \"[\") && Contains(hostPort, \"]\") ? First(Split(hostPort, \"]\")) + \"]\" : First(Split(hostPort, \":\")) ?? \"\"\n\nexport const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.outcome == null ? view.record.reason : view.completion.reason\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"globe\"\n  title={input.action == \"snapshot\" ? \"Read page\" : input.action == \"navigate\" ? \"Navigate\" : input.action == \"click\" || input.action == \"click_point\" ? \"Click\" : input.action == \"type\" ? \"Type\" : input.action == \"press_key\" ? \"Press key: \" + (input.key ?? \"\") : input.action == \"screenshot\" ? \"Screenshot\" : input.action == \"open_tab\" ? \"Open tab\" : input.action == \"claim_tab\" ? \"Use tab\" : input.action == \"fill_login\" ? \"Fill login\" : input.action == \"open_grant\" ? \"Request approval\" : input.action == \"present\" ? \"Sign in\" : input.action == \"resume\" ? \"Resume\" : input.action == \"import_login\" ? \"Import login\" : input.action == \"capture_login\" ? \"Save login\" : input.action == \"revoke_access\" ? \"Revoke access\" : input.action == \"launch\" ? \"Open browser\" : input.action == \"close\" ? \"Close browser\" : input.action == \"scroll\" ? \"Scroll\" : input.action == \"status\" ? \"Status\" : Replace(input.action ?? \"Browser use\", \"_\", \" \")}\n  subtitle={host}\n  failed={outcome == \"error\"}>\n<Slot width=\"short\" needs={outcome}>\n{outcome == \"held\" ? <Badge text={reason == \"login_handoff\" ? \"Sign in\" : \"Asked you\"} tone=\"neutral\" /> : outcome == \"error\" ? <Badge text=\"Refused\" tone=\"danger\" /> : outcome == \"partial\" ? <Badge text={reason == \"outcome_unknown\" ? \"Unknown\" : \"Partial\"} tone=\"warning\" /> : outcome == \"success\" ? <Badge text=\"Done\" tone=\"neutral\" /> : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
+        "source": "export const address = view.completion.site ?? view.record.site ?? (view.record == null && view.completion == null ? input.url : null) ?? \"\"\n\nexport const authority = StartsWith(address, \"https://\") || StartsWith(address, \"http://\") ? First(Slice(Split(address, \"/\"), 2, 3)) : \"\"\n\nexport const hostPort = Last(Split(First(Split(First(Split(First(Split(authority, \"?\")), \"#\")), \"\\\\\")), \"@\"))\n\nexport const host = StartsWith(hostPort, \"[\") && Contains(hostPort, \"]\") ? First(Split(hostPort, \"]\")) + \"]\" : First(Split(hostPort, \":\")) ?? \"\"\n\nexport const outcome = view.completion.outcome ?? view.record.outcome\n\nexport const reason = view.completion.outcome == null ? view.record.reason : view.completion.reason\n\n<Slot width=\"fill\">\n<ToolHeader icon=\"globe\"\n  title={input.action == \"snapshot\" ? \"Read page\" : input.action == \"navigate\" ? \"Navigate\" : input.action == \"click\" || input.action == \"click_point\" ? \"Click\" : input.action == \"type\" ? \"Type\" : input.action == \"press_key\" ? \"Press key: \" + (input.key ?? \"\") : input.action == \"screenshot\" ? \"Screenshot\" : input.action == \"open_tab\" ? \"Open tab\" : input.action == \"claim_tab\" ? \"Use tab\" : input.action == \"release_tab\" ? \"Return tab\" : input.action == \"fill_login\" ? \"Fill login\" : input.action == \"open_grant\" ? \"Request approval\" : input.action == \"present\" ? \"Sign in\" : input.action == \"resume\" ? \"Resume\" : input.action == \"import_login\" ? \"Import login\" : input.action == \"capture_login\" ? \"Save login\" : input.action == \"revoke_access\" ? \"Revoke access\" : input.action == \"launch\" ? \"Open browser\" : input.action == \"close\" ? \"Close browser\" : input.action == \"scroll\" ? \"Scroll\" : input.action == \"status\" ? \"Status\" : Replace(input.action ?? \"Browser use\", \"_\", \" \")}\n  subtitle={host}\n  failed={outcome == \"error\"}>\n<Slot width=\"short\" needs={outcome}>\n{outcome == \"held\" ? <Badge text={reason == \"login_handoff\" ? \"Sign in\" : \"Asked you\"} tone=\"neutral\" /> : outcome == \"error\" ? <Badge text=\"Refused\" tone=\"danger\" /> : outcome == \"partial\" ? <Badge text={reason == \"outcome_unknown\" ? \"Unknown\" : \"Partial\"} tone=\"warning\" /> : outcome == \"success\" ? <Badge text=\"Done\" tone=\"neutral\" /> : null}\n</Slot>\n</ToolHeader>\n</Slot>\n"
       }
     },
     "template_revision": 12,
@@ -649,6 +661,7 @@
               "launch",
               "open_tab",
               "claim_tab",
+              "release_tab",
               "status",
               "close",
               "navigate",
@@ -749,7 +762,6 @@
             "type": "string"
           },
           "max_bytes": {
-            "default": 5000,
             "maximum": 262144,
             "minimum": 1,
             "type": "integer"

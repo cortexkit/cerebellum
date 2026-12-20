@@ -31,7 +31,7 @@ const INITIAL_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
 // description-only change. Computer Use stays at 1.0.0: its description has
 // not changed, and the capability guides are catalog text outside any tool
 // definition, so a guide edit alone does not bump a tool.
-const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 4, 0);
+const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 5, 0);
 
 #[cfg(test)]
 thread_local! {
@@ -1038,7 +1038,7 @@ mod tests {
                 let bytes = serde_json::to_vec(&json!({"name":definition.name,"description":definition.description,"input_schema":definition.input_schema})).unwrap();
                 let frozen = match definition.name.as_str() {
                     "browser_use" => {
-                        "4694cfceee9a123f0e37e3bc7a0ebcfa416ff83af7f6f26da8d1a3a2124fce28"
+                        "91e5b155a33359d1f6ad963c759db603172c91027871e400caab39e6e3b1768a"
                     }
                     "computer_use" if !pointer_fronting => {
                         "76491f4fde457660f1697f85a3eddc3df244b6008c3ed0751afb2dad8da28b11"

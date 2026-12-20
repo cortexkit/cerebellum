@@ -22,6 +22,26 @@ poll_popup_paint = fixture["poll_popup_paint"]
 URL = "http://127.0.0.1:8080/"
 
 
+class TabReturnTests(unittest.TestCase):
+    def test_only_the_named_tab_can_leave_its_group(self):
+        check = fixture["assert_tab_return"]
+        before = {
+            1: {"url": URL + "return", "groupId": 7},
+            2: {"url": URL + "keep", "groupId": 7},
+            3: {"url": URL + "outside", "groupId": -1},
+        }
+        returned = {**before, 1: {"url": URL + "return", "groupId": -1}}
+        check(before, returned, 1)
+        for case, observed in (
+            ("still grouped", before),
+            ("closed", {2: returned[2], 3: returned[3]}),
+            ("sibling ungrouped", {**returned, 2: {"url": URL + "keep", "groupId": -1}}),
+            ("outside tab navigated", {**returned, 3: {"url": URL + "another", "groupId": -1}}),
+        ):
+            with self.subTest(case=case), self.assertRaises(AssertionError):
+                check(before, observed, 1)
+
+
 class NavigationReportTests(unittest.TestCase):
     def test_line_break_report_is_not_visible_until_its_payload_is_written(self):
         opened = Event()

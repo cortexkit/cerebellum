@@ -2077,15 +2077,20 @@ pub(super) async fn handle_tool_request_inner(
         if planes.routes.get(channel, epoch).is_none() {
             return Ok(());
         }
-        return private_content::send_reply(
+        let returned_tab = action == "release_tab" && result["outcome"] == "ok";
+        let reply = private_content::send_reply(
             planes,
             &accepted_facts,
             private_content::ReplyPlane::PersonBrowser,
             writer,
             (ver, channel, epoch, corr),
             result,
-        )
-        .await;
+        );
+        return if returned_tab {
+            tool_result::RETURNED_BROWSER_TAB.scope((), reply).await
+        } else {
+            reply.await
+        };
     }
     let dispatch = match translated.as_ref() {
         Some(dispatch) => crate::ability_runtime::PlaneDispatch::Flat(dispatch),

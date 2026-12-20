@@ -45,7 +45,9 @@ The Fonso's browser closes automatically after a period of inactivity (see `/bro
 2. In Chrome, click the extension's toolbar button, **Hand this tab to Agent / take it back**, or right-click the page and choose **Hand tab to Agent / take it back**. The tab joins a blue tab group named **Agent**. You can also drag a tab into that group.
 3. If an existing approval does not cover the site and action, the Fonso asks for permission. Approving a site in your Chrome does not approve it in the Fonso's own browser, or vice versa.
 
-Chrome shows a debugging bar while the Fonso acts. To take a tab back, click the toolbar button again, drag the tab out of the **Agent** group, or close it. Tabs outside the group are invisible to the Fonso. When the Fonso is done it releases its tabs, but it never closes your tabs or quits Chrome.
+Chrome shows a debugging bar while the Fonso acts. To take a tab back, click the toolbar button again or drag the tab out of the **Agent** group. Tabs outside the group are invisible to the Fonso.
+
+You can also ask the Fonso to return one tab you handed over and keep working in the others. The tab stays open in Chrome. Returning it doesn't change your site permissions.
 
 If you click or type in a shared tab, your Fonso must read the page again before acting.
 

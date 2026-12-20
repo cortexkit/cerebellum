@@ -1,5 +1,5 @@
 import { observerUnavailable } from "./epochs.mjs";
-import { bounded, DEADLINES, Refusal } from "./errors.mjs";
+import { bounded, DEADLINES, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
 import { CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
@@ -11,6 +11,7 @@ import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
 import { navigationGuardBusy, PopupNavigationRules } from "./popup-navigation-rules.mjs";
+import { isMember, notInGroup } from "./tabs.mjs";
 
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
@@ -80,11 +81,13 @@ export function validatePlan(plan) {
   const fields = {
     status: ["version", "action"], close: ["version", "action"],
     open_tab: ["version", "action", "url", "opener_tab"], claim_tab: ["version", "action", "tab"],
+    release_tab: ["version", "action", "tab"],
     present: ["version", "action", "tab"],
     cdp: ["version", "action", "tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard"],
   }[plan.action];
   if (!fields || !closed(plan, fields)) throw new Refusal("invalid_plan", "use a supported extension action");
   if (["claim_tab", "present", "cdp"].includes(plan.action) && typeof plan.tab !== "string") throw new Refusal("invalid_plan");
+  if (plan.action === "release_tab" && (typeof plan.tab !== "string" || !plan.tab)) throw new Refusal("invalid_plan");
   if ("url" in plan && typeof plan.url !== "string" || "opener_tab" in plan && typeof plan.opener_tab !== "string") throw new Refusal("invalid_plan");
   if (plan.action === "cdp") {
     if (!Array.isArray(plan.commands) || !plan.commands.length || plan.commands.length > 256) throw new Refusal("invalid_plan");
@@ -152,7 +155,10 @@ export class Agent {
   async disconnect() {
     this.connectionEpoch = null;
     const active = [...this.active];
-    for (const state of active) state.cancelled = true;
+    for (const state of active) {
+      state.cancelled = true;
+      if (state.plan.action === "release_tab") this.active.delete(state);
+    }
     await Promise.all(active.map(state => this.detach(state)));
     // A dropped native port ends claims, not handovers. Handed tabs stay in
     // the recorded Agent group with their handles, so a reconnect lists them
@@ -180,13 +186,18 @@ export class Agent {
     this.claims.clear();
   }
 
-  withdraw(tabId) {
+  withdraw(tabId, record) {
     this.blankNavigations.delete(tabId);
     this.dropClaim(tabId);
     probeReadDiagnostic("baseline_cleared", { tabId, reason: "withdrawn", baselinePresent: this.baselines.has(tabId) });
     this.baselines.delete(tabId);
+    this.navigation.delete(tabId);
+    this.popupFlags.delete(tabId);
     this.epochs.forget(tabId);
     for (const state of this.active) if (state.tabId === tabId) {
+      // The ungroup can trigger withdrawal before Chrome acknowledges it.
+      // Only that record's release gets to continue to the confirmation read.
+      if (record && state.pendingRelease?.record === record) continue;
       state.cancelled = true;
       void this.detach(state).catch(() => {});
     }
@@ -199,20 +210,21 @@ export class Agent {
     const active = [...this.active].filter(state => state.route === key && state.tabId !== undefined);
     for (const state of active) state.cancelled = true;
     await Promise.all(active.map(state => this.detach(state)));
-    for (const [tabId, owner] of this.claims) {
-      if (owner !== key) continue;
+    const records = [...this.claims.keys()].map(tabId => [tabId, this.tabs.tabs.get(tabId)]);
+    for (const [tabId, record] of records) {
+      if (this.claims.get(tabId) !== key || this.tabs.tabs.get(tabId) !== record) continue;
       this.dropClaim(tabId);
       this.blankNavigations.delete(tabId);
       probeReadDiagnostic("baseline_cleared", { tabId, reason: "released", baselinePresent: this.baselines.has(tabId) });
       this.baselines.delete(tabId);
-      const record = this.tabs.tabs.get(tabId);
       if (!record) continue;
       if (record.kind === "handed") {
-        this.tabs.withdraw(tabId);
+        const group = this.tabs.group;
+        this.tabs.withdraw(tabId, record);
         // Only a still-eligible handed tab is ungrouped. An externally withdrawn
         // tab is already the person's tab and must not be driven during cleanup.
         const tab = await this.chrome.tabs.get(tabId).catch(() => null);
-        if (tab?.groupId === this.tabs.group?.id) await this.chrome.tabs.ungroup(tabId);
+        if (!this.tabs.tabs.has(tabId) && this.tabs.group === group && isMember(tab, group)) await this.chrome.tabs.ungroup(tabId);
       } else {
         await this.rotateHandle(tabId, record);
       }
@@ -229,13 +241,13 @@ export class Agent {
     // reconnecting route lists them as unclaimed and claims them again.
     // Agent-opened tabs stay grouped too, with rotated handles, matching
     // the explicit close action's release() behaviour.
-    for (const [tabId, owner] of [...this.claims]) {
-      if (owner !== key) continue;
+    const records = [...this.claims.keys()].map(tabId => [tabId, this.tabs.tabs.get(tabId)]);
+    for (const [tabId, record] of records) {
+      if (this.claims.get(tabId) !== key || this.tabs.tabs.get(tabId) !== record) continue;
       this.dropClaim(tabId);
       this.blankNavigations.delete(tabId);
       probeReadDiagnostic("baseline_cleared", { tabId, reason: "released", baselinePresent: this.baselines.has(tabId) });
       this.baselines.delete(tabId);
-      const record = this.tabs.tabs.get(tabId);
       if (record && record.kind !== "handed") await this.rotateHandle(tabId, record);
     }
     await this.tabs.save();
@@ -245,8 +257,10 @@ export class Agent {
   // names it. If no new handle can be recorded, the tab leaves custody
   // instead, which also makes the old handle unknown.
   async rotateHandle(tabId, record) {
-    try { record.handle = await this.tabs.mintHandle(); }
-    catch { this.tabs.withdraw(tabId); }
+    try {
+      const handle = await this.tabs.mintHandle();
+      if (this.tabs.tabs.get(tabId) === record) record.handle = handle;
+    } catch { this.tabs.withdraw(tabId, record); }
   }
 
   // The route whose CDP plan has dispatched input to tabId and is still
@@ -297,7 +311,7 @@ export class Agent {
       : matchesNavigation ? "matched_navigation" : click.navigationUrl ? "navigation_without_match"
         : click.download ? "event_only" : "no_signal";
     if (!completed || click.committed || (click.navigationUrl && !matchesNavigation)) {
-      if (click.navigationUrl) this.epochs.bump(state.tabId, click.webFrame);
+      if (click.navigationUrl && this.tabs.tabs.get(state.tabId) === state.tabRecord) this.epochs.bump(state.tabId, click.webFrame);
       return;
     }
     // A Chrome download event on the released button's session and frame
@@ -343,11 +357,71 @@ export class Agent {
     if (state.cancelled || this.connectionEpoch !== state.epoch) throw new Refusal("cancelled");
   }
 
+  releaseTarget(state) {
+    const { tabId, tabRecord } = state;
+    if (this.tabs.tabs.get(tabId) !== tabRecord || tabRecord.handle !== state.plan.tab) throw notInGroup();
+    const owner = this.claims.get(tabId);
+    if (owner && owner !== state.route) throw new Refusal("tab_claimed_by_other_route");
+    if (owner !== state.route) throw new Refusal("tab_not_claimed", "claim the tab before using it");
+    if (tabRecord.kind !== "handed") throw new Refusal("tab_not_handed");
+    this.alive(state);
+  }
+
+  guardReleasedTab(state) {
+    this.alive(state);
+    if (this.tabs.tabs.has(state.tabId)) throw releaseUnconfirmed();
+  }
+
+  async releaseTab(state) {
+    this.alive(state);
+    const { tabId, tabRecord } = state;
+    const group = this.tabs.group;
+    const member = await this.tabs.eligible(tabId, tabRecord);
+    if (this.tabs.group !== group || !isMember(member, group)) throw notInGroup();
+    this.releaseTarget(state);
+
+    let settle;
+    const settled = new Promise(resolve => { settle = resolve; });
+    state.pendingRelease = { record: tabRecord, settled };
+    try {
+      let acknowledged = false;
+      try {
+        await this.chrome.tabs.ungroup(tabId);
+        acknowledged = true;
+      } catch { /* The rejection alone does not establish whether the tab left. */ }
+      const tab = await this.chrome.tabs.get(tabId).catch(() => null);
+      // After a disconnect, let status on the new epoch reconcile custody.
+      // The old action must not withdraw a tab that another route can reclaim.
+      if (this.connectionEpoch !== state.epoch) this.alive(state);
+      const current = this.tabs.tabs.get(tabId);
+      if (current && (current !== tabRecord || current.handle !== state.plan.tab)) throw releaseUnconfirmed();
+
+      const stillMember = isMember(tab, group) || isMember(tab, this.tabs.group);
+      if (!acknowledged && current && this.tabs.group === group && stillMember) {
+        this.alive(state);
+        throw new Refusal("tab_release_refused", null);
+      }
+      const outside = tab && Number.isInteger(tab.groupId) && Number.isInteger(tab.windowId) && !stillMember;
+      if (!tab || outside) {
+        try { await (this.tabs.withdraw(tabId, tabRecord) ?? this.tabs.save()); }
+        catch { throw releaseUnconfirmed(); }
+      }
+      this.alive(state);
+      if (!acknowledged || !outside) throw releaseUnconfirmed();
+      this.guardReleasedTab(state);
+      return { tab: state.plan.tab, connection_epoch: state.epoch };
+    } finally {
+      delete state.pendingRelease;
+      settle();
+    }
+  }
+
   async guard(state) {
     this.alive(state);
     let tab;
     if (state.tabId !== undefined) {
-      tab = await this.tabs.eligible(state.tabId);
+      tab = await this.tabs.eligible(state.tabId, state.tabRecord);
+      if (state.tabRecord && (this.tabs.tabs.get(state.tabId) !== state.tabRecord || state.plan.tab && state.tabRecord.handle !== state.plan.tab)) throw notInGroup();
       if (this.claims.get(state.tabId) !== state.route) throw new Refusal("tab_not_claimed", "claim the tab before using it");
     }
     this.alive(state);
@@ -361,8 +435,15 @@ export class Agent {
     this.active.add(state);
     try {
       this.alive(state);
-      if (plan.action === "cdp") {
-        state.tabId = (await this.tabs.resolve(plan.tab)).tabId;
+      if (plan.action === "release_tab") {
+        const { tabId, record } = await this.tabs.resolve(plan.tab);
+        state.tabId = tabId;
+        state.tabRecord = record;
+        this.releaseTarget(state);
+      } else if (plan.action === "cdp") {
+        const { tabId, record } = await this.tabs.resolve(plan.tab);
+        state.tabId = tabId;
+        state.tabRecord = record;
         await this.guard(state);
         if (this.pendingAttaches.size) throw new Refusal("debugger_busy", "wait for debugger cleanup, then read again");
         state.attachSettled = false;
@@ -372,7 +453,7 @@ export class Agent {
         const pending = this.attach(state).then(async () => {
           probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "attach_done" });
           state.attached = true;
-          state.inputAction = this.epochs.beginAction(state.tabId);
+          if (this.tabs.tabs.get(state.tabId) === state.tabRecord) state.inputAction = this.epochs.beginAction(state.tabId);
           if (state.cancelled || this.connectionEpoch !== state.epoch) {
             await this.detach(state);
             if (!state.attached) this.active.delete(state);
@@ -422,6 +503,11 @@ export class Agent {
   async detach(state) {
     state.cancelWait?.();
     if (state.cancelled) state.navigationGuard?.cancel();
+    if (state.pendingRelease && this.connectionEpoch === state.epoch) {
+      // Keep the native invocation slot occupied until Chrome settles, but
+      // use the ordinary cancel deadline if Chrome never answers.
+      await bounded(state.pendingRelease.settled, "cancel");
+    }
     if (state.detaching) return state.detaching;
     if (!state.attached) return state.navigationGuard?.close();
     state.detaching = Promise.resolve().then(async () => {
@@ -607,9 +693,12 @@ export class Agent {
     state.replyDeadline = performance.now() + DEADLINES.reply;
     state.custodyGeneration = this.tabs.custodyGeneration;
     const p = state.plan;
+    if (p.action === "release_tab") return this.releaseTab(state);
     await this.guard(state);
     if (p.action === "present") {
-      state.tabId = (await this.tabs.resolve(p.tab)).tabId;
+      const { tabId, record } = await this.tabs.resolve(p.tab);
+      state.tabId = tabId;
+      state.tabRecord = record;
       await this.guard(state);
       // Only explicit present and popup focus restore (events.mjs) may
       // activate a tab or focus a window. Reads and page input stay in the background.
@@ -632,7 +721,10 @@ export class Agent {
       const visible = [];
       // list() has just checked each member's membership; checking it again
       // per tab would double the Chrome calls for nothing.
-      for (const tab of await this.tabs.list()) {
+      const tabs = await this.tabs.list();
+      this.alive(state);
+      for (const tab of tabs) {
+        if (this.tabs.tabs.get(tab.tabId)?.handle !== tab.tab) continue;
         const owner = this.claims.get(tab.tabId);
         if (owner && owner !== state.route || !owner && tab.kind !== "handed") continue;
         visible.push({ tab: tab.tab, claimed: owner === state.route, handed: tab.kind === "handed", interaction_epoch: this.epochs.record(tab.tabId).epoch });
@@ -650,23 +742,31 @@ export class Agent {
       }
       const tab = await this.tabs.open(p);
       state.tabId = tab.tabId;
+      state.tabRecord = tab.record;
       this.alive(state);
+      if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
       this.claim(tab.tabId, state.route);
       if (!p.opener_tab && (!p.url || p.url === "about:blank")) this.blankNavigations.set(tab.tabId, state.route);
       await this.guard(state);
       await this.epochs.install(tab.tabId);
+      this.alive(state);
+      if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
       return { tab: tab.handle, interaction_epoch: this.epochs.record(tab.tabId).epoch, connection_epoch: state.epoch };
     }
     if (p.action === "claim_tab") {
       const tab = await this.tabs.resolve(p.tab);
+      if (this.tabs.tabs.get(tab.tabId) !== tab.record || tab.record.handle !== p.tab) throw notInGroup();
       const owner = this.claims.get(tab.tabId);
       if (owner && owner !== state.route) throw new Refusal("tab_claimed_by_other_route");
       if (!owner && tab.kind !== "handed") throw new Refusal("tab_not_handed", "hand the tab over using the extension");
       this.alive(state);
       this.claim(tab.tabId, state.route);
       state.tabId = tab.tabId;
+      state.tabRecord = tab.record;
       await this.guard(state);
       await this.epochs.install(tab.tabId);
+      this.alive(state);
+      if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
       return { tab: tab.handle, interaction_epoch: this.epochs.record(tab.tabId).epoch, connection_epoch: state.epoch };
     }
     return this.executeCommands(state);
@@ -1089,7 +1189,6 @@ export class Agent {
       if (needsInputBaseline) throw error;
       covered = false;
       observerProblem = error.detail?.observer_problem;
-      epoch = this.epochs.record(state.tabId).epoch;
     }
     await this.guard(state);
     // Chrome can send the navigation and download events in either order.

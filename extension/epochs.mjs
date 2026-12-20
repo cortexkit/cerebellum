@@ -43,7 +43,7 @@ export class InteractionEpochs {
     this.chrome = chrome;
     this.tabs = tabs;
     this.records = new Map();
-    this.installing = new Map();
+    this.installing = new WeakMap();
     this.recentInputStamps = new Map();
     this.nextMark = 0;
     this.markPrefix = crypto.randomUUID();
@@ -204,7 +204,9 @@ export class InteractionEpochs {
 
   async observe(message, sender) {
     if (!sender.tab || sender.id !== this.chrome.runtime.id) return;
-    try { await this.tabs.eligible(sender.tab.id); } catch { return; }
+    const member = this.tabs.tabs.get(sender.tab.id);
+    try { await this.tabs.eligible(sender.tab.id, member); } catch { return; }
+    if (this.tabs.tabs.get(sender.tab.id) !== member) return;
     const record = this.record(sender.tab.id);
     const confirmed = record.confirmedDocuments.get(sender.frameId);
     // Chrome can deliver a message from the previous document after the new
@@ -257,7 +259,12 @@ export class InteractionEpochs {
   }
 
   async sample(tabId, stage = "sample", recover = false) {
-    await this.tabs.eligible(tabId);
+    const member = this.tabs.tabs.get(tabId);
+    await this.tabs.eligible(tabId, member);
+    const requireMember = () => {
+      if (this.tabs.tabs.get(tabId) !== member) throw observerUnavailable();
+    };
+    requireMember();
     const record = this.record(tabId);
     if (!recover && record.coverageLost) throw observerUnavailable(record.observerProblem);
     const generation = record.navigationGeneration;
@@ -268,6 +275,7 @@ export class InteractionEpochs {
       markUnavailable(record, "frame_list_unavailable");
       throw observerUnavailable(record.observerProblem);
     }
+    requireMember();
     if (!frames?.length || frames.length > 256 || frames.some(frame => !Number.isSafeInteger(frame.frameId) || frame.frameId < 0)) {
       markUnavailable(record, "frame_list_unavailable");
       probeReadDiagnostic("sample_failed", { tabId, stage, step: "frame_list", reason: frames?.length ? "observer_unavailable" : "no_frames", frameCount: frames?.length ?? 0 });
@@ -278,7 +286,8 @@ export class InteractionEpochs {
       if (!live.has(id)) { record.documents.delete(id); record.continuity += 1; }
     }
     for (const frame of frames) {
-      await this.tabs.eligible(tabId);
+      await this.tabs.eligible(tabId, member);
+      requireMember();
       const request = timeout => bounded(this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "sample" }, frame.documentId ? { documentId: frame.documentId } : { frameId: frame.frameId }), "dispatch", timeout);
       const saved = record.documents.get(frame.frameId);
       let observation;
@@ -290,7 +299,8 @@ export class InteractionEpochs {
         if (transient && frame.documentId && saved && record.confirmedDocuments.get(frame.frameId) === frame.documentId && !record.coverageLost) {
           // A dropped reply is not necessarily lost coverage. Ask the same
           // Chrome document once, without injecting or rebinding its observer.
-          await this.tabs.eligible(tabId);
+          await this.tabs.eligible(tabId, member);
+          requireMember();
           try { observation = await request(250); }
           catch (retryError) { reason = diagnosticReason(retryError); }
           if (observation && observation.documentId !== saved.documentId) {
@@ -307,8 +317,9 @@ export class InteractionEpochs {
           // Only a new read may repair a missing receiver and establish a new
           // baseline. Input never reinstalls an observer.
           if (!recover || !["no_receiver", "port_closed"].includes(reason)) throw observerUnavailable(record.observerProblem);
-          if (!await this.install(tabId, frame.frameId, frame.documentId, true)) throw observerUnavailable(record.observerProblem);
-          await this.tabs.eligible(tabId);
+          if (!await this.install(tabId, frame.frameId, frame.documentId, true, member)) throw observerUnavailable(record.observerProblem);
+          await this.tabs.eligible(tabId, member);
+          requireMember();
           try { observation = await request(); }
           catch (retryError) {
             probeReadDiagnostic("sample_failed", { tabId, stage, step: "frame_message", frameId: frame.frameId, reason: diagnosticReason(retryError) });
@@ -317,6 +328,7 @@ export class InteractionEpochs {
           }
         }
       }
+      requireMember();
       const previous = record.documents.get(frame.frameId);
       try { this.accept(tabId, frame.frameId, observation); }
       catch (error) {
@@ -328,7 +340,8 @@ export class InteractionEpochs {
         throw observerUnavailable(record.observerProblem);
       }
     }
-    await this.tabs.eligible(tabId);
+    await this.tabs.eligible(tabId, member);
+    requireMember();
     if (generation !== record.navigationGeneration) {
       markUnavailable(record, "document_changed");
       throw observerUnavailable(record.observerProblem);
@@ -341,20 +354,23 @@ export class InteractionEpochs {
     return record.epoch;
   }
 
-  async install(tabId, frameId, documentId, retry = false) {
-    await this.tabs.eligible(tabId);
+  async install(tabId, frameId, documentId, retry = false, member = this.tabs.tabs.get(tabId)) {
+    await this.tabs.eligible(tabId, member);
+    if (this.tabs.tabs.get(tabId) !== member) return false;
     const record = this.record(tabId);
     if (frameId === undefined) {
       let frames;
       try { frames = await bounded(this.chrome.webNavigation.getAllFrames({ tabId }), "dispatch"); }
       catch { markUnavailable(record, "frame_list_unavailable"); return false; }
       if (!frames?.length || frames.length > 256 || frames.some(frame => !Number.isSafeInteger(frame.frameId) || frame.frameId < 0)) { markUnavailable(record); return false; }
-      const installed = await Promise.all(frames.map(frame => this.install(tabId, frame.frameId, frame.documentId)));
+      const installed = await Promise.all(frames.map(frame => this.install(tabId, frame.frameId, frame.documentId, false, member)));
       return installed.every(Boolean);
     }
     const slot = frameId;
-    const key = `${tabId}:${slot}:${documentId ?? ""}`;
-    if (this.installing.has(key)) return this.installing.get(key);
+    const key = `${slot}:${documentId ?? ""}`;
+    let installing = this.installing.get(record);
+    if (!installing) this.installing.set(record, installing = new Map());
+    if (installing.has(key)) return installing.get(key);
     let attempts = record.installAttempts.get(slot);
     if (!attempts || attempts.documentId !== documentId) {
       attempts = { documentId, count: 0, installed: false };
@@ -390,13 +406,13 @@ export class InteractionEpochs {
         } catch { /* Unknown host access cannot authorize injection. */ }
         probeReadDiagnostic("observer_access", { tabId, frameId, documentKind, allowed, attempt: attempts.count });
         if (!allowed) { markUnavailable(record, "host_access_unavailable"); return false; }
-        await this.tabs.eligible(tabId);
+        await this.tabs.eligible(tabId, member);
         if (this.records.get(tabId) !== record || record.installAttempts.get(slot) !== attempts) return false;
         attempts.count += 1;
         try {
           const target = documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [frameId] };
           await bounded(this.chrome.scripting.executeScript({ target, files: ["sentinel.js"], world: "ISOLATED", injectImmediately: true }), "dispatch");
-          await this.tabs.eligible(tabId);
+          await this.tabs.eligible(tabId, member);
           if (this.records.get(tabId) !== record || record.installAttempts.get(slot) !== attempts) return false;
           attempts.installed = true;
           return true;
@@ -408,7 +424,7 @@ export class InteractionEpochs {
             await bounded(this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "disable" }, documentId ? { documentId } : { frameId }), "cancel").catch(() => {});
           }
           probeReadDiagnostic("observer_install_failed", { tabId, frameId, step: "observer_install", reason: diagnosticReason(error), errorMessage: diagnosticErrorMessage(error), continuity: record.continuity });
-          if (diagnosticReason(error) !== "host_permission_missing" || attempts.count >= 2 || !this.tabs.tabs.has(tabId)) return false;
+          if (diagnosticReason(error) !== "host_permission_missing" || attempts.count >= 2 || this.tabs.tabs.get(tabId) !== member) return false;
           // Chrome may acknowledge host access before its document binding is
           // ready. Reconfirm the same document/access before one bounded retry.
           await new Promise(resolve => setTimeout(resolve, 25));
@@ -416,13 +432,15 @@ export class InteractionEpochs {
       }
       return false;
     })();
-    this.installing.set(key, task);
+    installing.set(key, task);
     try { return await task; }
-    finally { this.installing.delete(key); }
+    finally { installing.delete(key); }
   }
 
   async committed(tabId, frameId, documentId) {
-    await this.tabs.eligible(tabId);
+    const member = this.tabs.tabs.get(tabId);
+    await this.tabs.eligible(tabId, member);
+    if (this.tabs.tabs.get(tabId) !== member) return false;
     const record = this.record(tabId);
     if (documentId) {
       let frames;
@@ -431,11 +449,12 @@ export class InteractionEpochs {
       const live = frames?.find(frame => frame.frameId === frameId);
       if (live?.documentId && live.documentId !== documentId) return false;
     }
+    if (this.tabs.tabs.get(tabId) !== member) return false;
     // A delayed commit event for the exact document already sampled must not
     // invalidate the successful read that confirmed its observer.
     if (documentId && record.available && !record.coverageLost && record.confirmedDocuments.get(frameId) === documentId) {
       probeReadDiagnostic("observer_commit", { tabId, frameId, invalidated: false, continuity: record.continuity });
-      return this.install(tabId, frameId, documentId);
+      return this.install(tabId, frameId, documentId, false, member);
     }
     record.navigationGeneration += 1;
     markUnavailable(record, "document_changed");
@@ -443,7 +462,7 @@ export class InteractionEpochs {
     // but only that child's receiver is installed. The parent is not disabled.
     probeReadDiagnostic("observer_commit", { tabId, frameId, invalidated: true, continuity: record.continuity });
     if (!documentId) record.installAttempts.delete(frameId);
-    return this.install(tabId, frameId, documentId);
+    return this.install(tabId, frameId, documentId, false, member);
   }
 
   async check(tabId, expected, continuity) {

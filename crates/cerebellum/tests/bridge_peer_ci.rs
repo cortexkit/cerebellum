@@ -6,6 +6,8 @@ mod managed_settings;
 #[path = "bridge_peer_ci/navigation_guard.rs"]
 mod navigation_guard;
 mod support;
+#[path = "bridge_peer_ci/tab_return.rs"]
+mod tab_return;
 
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -52,6 +54,10 @@ async fn signed_listener_round_trips_with_real_extension() {
     // A successful status request with this epoch proves the extension consumed
     // host_accepted; it ignores attach and dispatch frames until then.
     println!("host_accepted epoch={epoch}; extension status round trip completed");
+    if let Ok(url) = std::env::var("CK_BRIDGE_CI_TAB_RETURN_URL") {
+        tab_return::returns_one_handed_tab(&bridge, &coord, &url, epoch).await;
+        return;
+    }
     // The guard fixture leaves rules armed after its delayed popup click. Run
     // the unguarded downloads first: both servers use the same initiator host.
     #[cfg(target_os = "linux")]

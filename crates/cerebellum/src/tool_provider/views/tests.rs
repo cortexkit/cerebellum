@@ -123,6 +123,9 @@ fn every_published_pin_recomputes_from_its_stored_tool() {
         serde_json::from_str::<BTreeMap<String, Value>>(BROWSER_REGIONS_PUBLISHED).unwrap(),
     );
     kept.extend(serde_json::from_str::<BTreeMap<String, Value>>(LINUX_DESKTOP_PUBLISHED).unwrap());
+    kept.extend(
+        serde_json::from_str::<BTreeMap<String, Value>>(BROWSER_RELEASE_PUBLISHED).unwrap(),
+    );
     for (pin, entry) in &kept {
         let tool: ViewTool = serde_json::from_value(entry["tool"].clone()).unwrap();
         assert_eq!(tool.name, SchemaPin::parse(pin).unwrap().tool, "{pin}");
@@ -189,6 +192,14 @@ fn shipped_legacy_call_pins_match_the_pre_versioning_views_only() {
         "tp1:computer_use:cc555e755e3d90bb6374d365b15cdf8709814c0d294a1b6dd523bb85cc266ab4:1";
     let mut expected = shipped;
     assert!(expected.insert(linux_pin.into()));
+    let browser = current_definitions_requiring_views()
+        .find(|tool| tool.name == flat_tools::BROWSER_USE)
+        .unwrap();
+    let current = pin(&browser);
+    assert!(!shipped_legacy_pins()
+        .iter()
+        .any(|pin| pin.encode().unwrap() == current));
+    assert!(expected.insert(current));
     assert_eq!(on_disk, expected);
     assert_eq!(published_legacy, expected);
     let other = current_definitions()
@@ -211,7 +222,7 @@ fn versioned_views_match_each_supported_flat_schema_and_reuse_its_kept_reply() {
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
     let cases = [
-        (BROWSER_REGIONS_PUBLISHED, Vec::new()),
+        (BROWSER_RELEASE_PUBLISHED, Vec::new()),
         (PUBLISHED, computer_names(false, true)),
         (POINTER_FRONTING_PUBLISHED, computer_names(true, true)),
         (POINTER_MOVE_SCROLL_PUBLISHED, computer_names(false, false)),
@@ -223,7 +234,39 @@ fn versioned_views_match_each_supported_flat_schema_and_reuse_its_kept_reply() {
                 .collect(),
         ),
     ];
-    let mut expected = BTreeSet::new();
+    let historical: BTreeMap<String, Value> =
+        serde_json::from_str(BROWSER_REGIONS_PUBLISHED).unwrap();
+    let (old_pin, old_entry) = historical.iter().next().unwrap();
+    assert_eq!(historical.len(), 1);
+    let old_schema = old_entry["tool"]["input_schema"].clone();
+    assert!(!old_schema["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("release_tab")));
+    assert_eq!(old_schema["properties"]["max_bytes"]["default"], 5000);
+    let old_versioned =
+        ViewTool::new_versioned("browser_use", old_schema.clone(), INITIAL_TOOL_VERSION);
+    let old_versioned_pin = old_versioned.schema_pin().unwrap();
+    assert_eq!(
+        ViewTool::new_versioned("browser_use", old_schema, ToolVersion::new(1, 4, 0))
+            .schema_pin()
+            .unwrap(),
+        old_versioned_pin
+    );
+    let request = ViewsRequest::new(vec![old_pin.clone(), old_versioned_pin.clone()]);
+    let reply: ViewsReply =
+        serde_json::from_value(answer(json!({"pins":request.pins}).as_object().unwrap()).unwrap())
+            .unwrap();
+    reply.validate_for(&request).unwrap();
+    let ViewEntry::Manifest(old) = &reply.views[old_pin] else {
+        panic!("missing historical browser view");
+    };
+    assert_eq!(serde_json::to_value(&old.tool).unwrap(), old_entry["tool"]);
+    assert_eq!(
+        serde_json::to_value(&reply.views[&old_versioned_pin]).unwrap(),
+        serde_json::to_value(ViewEntry::Manifest(old.clone().with_tool(old_versioned))).unwrap()
+    );
+    let mut expected = BTreeSet::from([old_versioned_pin]);
     for (table, computer) in cases {
         let live = if computer.is_empty() {
             flat_tools::browser_tool(&browser)
@@ -236,7 +279,7 @@ fn versioned_views_match_each_supported_flat_schema_and_reuse_its_kept_reply() {
             .find(|tool| tool.name == live.name)
             .unwrap();
         let version = if computer.is_empty() {
-            ToolVersion::new(1, 4, 0)
+            ToolVersion::new(1, 5, 0)
         } else {
             ToolVersion::new(1, 0, 0)
         };
@@ -249,6 +292,22 @@ fn versioned_views_match_each_supported_flat_schema_and_reuse_its_kept_reply() {
         );
         let kept: BTreeMap<String, Value> = serde_json::from_str(table).unwrap();
         let live_schema = structural_schema(&live.schema);
+        if computer.is_empty() {
+            let actions = live_schema["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap();
+            assert!(actions
+                .windows(2)
+                .any(|pair| pair == [json!("claim_tab"), json!("release_tab")]));
+            assert_eq!(
+                live_schema["properties"]["tab"],
+                json!({"type":"string","minLength":1})
+            );
+            assert_eq!(
+                live_schema["properties"]["max_bytes"],
+                json!({"type":"integer","minimum":1,"maximum":262144})
+            );
+        }
         let digest = schema_digest(&live.schema).unwrap();
         let legacy = SchemaPin::new(&live.name, &digest, 1).encode().unwrap();
         assert_eq!(
@@ -357,6 +416,7 @@ fn retained_views_use_the_new_catalog_at_the_next_revision() {
         BROWSER_KEYS_PUBLISHED,
         BROWSER_REGIONS_PUBLISHED,
         LINUX_DESKTOP_PUBLISHED,
+        BROWSER_RELEASE_PUBLISHED,
     ] {
         let kept: BTreeMap<String, Value> = serde_json::from_str(table).unwrap();
         for (pin, entry) in kept {
@@ -531,6 +591,7 @@ fn catalog_tools_without_published_views_resolve_to_unknown() {
 
 #[test]
 fn wait_only_and_historical_only_schemas_do_not_gain_versioned_views() {
+    let release: BTreeMap<String, Value> = serde_json::from_str(BROWSER_RELEASE_PUBLISHED).unwrap();
     let wait = flat_tools::computer_tool(&["computer.wait".into()]).unwrap();
     let mut pins = vec![
         ViewTool::new_versioned(wait.name, wait.schema, INITIAL_TOOL_VERSION)
@@ -541,7 +602,7 @@ fn wait_only_and_historical_only_schemas_do_not_gain_versioned_views() {
         let VersionedSchemaPin::Tp1(_) = VersionedSchemaPin::parse(pin).unwrap() else {
             continue;
         };
-        if !VERSIONED_VIEW_SOURCES.contains(&pin.as_str()) {
+        if !VERSIONED_VIEW_SOURCES.contains(&pin.as_str()) && !release.contains_key(pin) {
             let tool = view.tool.as_ref().unwrap();
             pins.push(
                 ViewTool::new_versioned(
@@ -630,8 +691,8 @@ fn views_validate_requests_and_answer_only_requested_pins() {
             _ => panic!("unexpected pin scheme: {pin}"),
         }
     }
-    assert_eq!(legacy, 8);
-    assert_eq!(versioned, 5);
+    assert_eq!(legacy, 9);
+    assert_eq!(versioned, 6);
     let request = cortexkit_role_tool_provider::views::ViewsRequest::new(vec![
         pins[0].clone(),
         pins[0].clone(),
@@ -796,11 +857,10 @@ fn export_checker_inputs() {
             samples.push(json!({"input":long_place,"record":{"outcome":"held","reason":reason,"durationMs":20}}));
         }
         if name == "browser" {
-            samples.push(
-                json!({"input":{"action":"status"},"record":{"outcome":"success","durationMs":10}}),
-            );
+            samples.push(json!({"input":{"browser":"user","action":"status"},"record":{"outcome":"success","durationMs":10}}));
             samples.push(json!({"input":{"action":"type","text":"Text kept only on the page"},"record":{"outcome":"success","durationMs":10}}));
             samples.push(json!({"input":{"action":"press_key","key":"enter"},"record":{"outcome":"success","durationMs":10}}));
+            samples.push(json!({"input":{"browser":"user","action":"release_tab","tab":"tab-example"},"record":{"outcome":"success","durationMs":10}}));
             samples.push(json!({"input":{"action":"fill_login","secret":"must-not-render","username_ref":"user","password_ref":"pass","otp_ref":"otp"},"record":{"outcome":"success","durationMs":10}}));
             samples.push(json!({"input":{"action":"navigate","url":"https://user:password@example.com:8443/path?q=1#fragment"}}));
             samples.push(json!({"input":{"action":"navigate","url":"https://[::1]:8443/path"},"record":{"outcome":"success","durationMs":10,"site":"https://[::1]:8443"}}));
@@ -846,7 +906,7 @@ fn export_checker_inputs() {
     }
     if !browser_entries.is_empty() {
         std::fs::write(
-            root.join("published-v6.json"),
+            root.join("published-v8.json"),
             format!(
                 "{}\n",
                 serde_json::to_string_pretty(&browser_entries).unwrap()

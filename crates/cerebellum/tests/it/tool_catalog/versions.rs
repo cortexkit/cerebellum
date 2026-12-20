@@ -31,6 +31,15 @@ const COMPUTER_HISTORY: [&str; 3] = [
     "tp1:computer_use:60bc251692df735e657a97e196b3e10d0ae73d003b4da6a5765d2843a0d4de11:1",
 ];
 
+fn current_browser_legacy_pin() -> String {
+    let views: std::collections::BTreeMap<String, Value> = serde_json::from_str(include_str!(
+        "../../../resources/tool-views/published-v8.json"
+    ))
+    .unwrap();
+    assert_eq!(views.len(), 1);
+    views.into_keys().next().unwrap()
+}
+
 struct Wire {
     planes: Planes,
     storage: InMemoryCallRecordStorage,
@@ -224,10 +233,13 @@ async fn browser_status_accepts_shipped_legacy_exact_versioned_and_unkept_pins()
     let args = json!({"action":"status"});
     let unpinned = wire.exchange(call(BROWSER, args.clone(), None)).await;
     structured(&unpinned, "no_session");
-    assert!(BROWSER_HISTORY.contains(&legacy_pin(&tool).as_str()));
+    let current_legacy = current_browser_legacy_pin();
+    assert_eq!(legacy_pin(&tool), current_legacy);
+    assert!(!BROWSER_HISTORY.contains(&current_legacy.as_str()));
     for (index, pin) in [None, Some(current.as_str()), Some(unkept.as_str())]
         .into_iter()
         .chain(BROWSER_HISTORY.map(Some))
+        .chain([Some(current_legacy.as_str())])
         .enumerate()
     {
         let request = call(BROWSER, args.clone(), pin);
@@ -254,7 +266,12 @@ async fn legacy_browser_history_and_semantics_keep_their_refusal_order() {
     let wire = Wire::new(planes(true));
     bind(&wire.planes, CHANNEL, "prefrontal").await;
     let tool = wire.tool(BROWSER).await;
-    assert_noncurrent_history(&wire, &tool, &BROWSER_HISTORY).await;
+    let current = current_browser_legacy_pin();
+    let pins = BROWSER_HISTORY
+        .into_iter()
+        .chain([current.as_str()])
+        .collect::<Vec<_>>();
+    assert_noncurrent_history(&wire, &tool, &pins).await;
 
     let bad = json!({"action":SENTINEL});
     for (digest, code, detail) in [
@@ -299,10 +316,11 @@ async fn pin_syntax_and_name_precede_availability_which_precedes_major() {
         wire.assert_early_refusal(request, "invalid_request", json!({"field":"schema_pin"}))
             .await;
     }
-    let current_browser = SchemaPin::parse(BROWSER_HISTORY[3]).unwrap();
+    let current_browser_pin = current_browser_legacy_pin();
+    let current_browser = SchemaPin::parse(&current_browser_pin).unwrap();
     let current_computer = SchemaPin::parse(COMPUTER_HISTORY[0]).unwrap();
     for (name, pin, code) in [
-        (BROWSER, BROWSER_HISTORY[3].to_owned(), "tool_disabled"),
+        (BROWSER, current_browser_pin, "tool_disabled"),
         (
             BROWSER,
             tp2(BROWSER, &current_browser.schema_digest, 2),

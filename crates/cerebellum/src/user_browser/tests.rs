@@ -3,7 +3,10 @@ use super::*;
 mod click_regressions;
 mod press_key;
 mod prompts;
+mod release_tab;
+mod tool_call;
 use click_regressions::click;
+use tool_call::tool_frame;
 #[test]
 fn user_actions_require_explicit_tabs_and_closed_arguments() {
     for action in [
@@ -96,6 +99,7 @@ struct DoubleTab {
 
 #[derive(Default)]
 struct DoubleState {
+    release: release_tab::Script,
     settled: bool,
     attempted_navigation_after_click: Option<action_replies::BlockedNavigation>,
     click_landing: Option<String>,
@@ -414,24 +418,25 @@ impl Fixture {
                 }
                 match message.body {
                     MessageBody::Attach { route, command } => {
-                        worker_state.lock().unwrap().attaches += 1;
+                        let revision = {
+                            let mut state = worker_state.lock().unwrap();
+                            state.attaches += 1;
+                            release_tab::attach_revision(&mut state, &command)
+                        };
                         pending.insert(message.id, (route, command));
-                        if worker_state.lock().unwrap().hang_attach {
+                        let Some(extension_revision) = revision else {
                             continue;
-                        }
+                        };
                         bridge.receive_for_policy_test(Message {
                             id: message.id,
                             epoch,
-                            body: MessageBody::Attached {
-                                extension_revision: extension_revision(
-                                    &worker_state.lock().unwrap(),
-                                ),
-                            },
+                            body: MessageBody::Attached { extension_revision },
                         });
                     }
                     MessageBody::Dispatch => {
                         let (route, command) = pending.remove(&message.id).unwrap();
                         let mut state = worker_state.lock().unwrap();
+                        release_tab::note_dispatch(&mut state, &command, message.id);
                         let cdp = command["action"] == "cdp";
                         if cdp {
                             state.plan_count += 1;
@@ -487,7 +492,7 @@ impl Fixture {
                                 }
                             }
                              Err(reason) => MessageBody::Refused {
-                                 reason: stamp_revision(&state, json!({"reason":reason,"remedy":if reason == "state_changed_by_person" { "read again" } else { "use an eligible claimed Agent-group tab" }})).to_string(),
+                                  reason: release_tab::stamp_refusal(&state, &reason).to_string(),
                                  input_dispatched: reason == "type_focus_not_ready" && state.inputs.len() > inputs_before,
                                  detached: true,
                             },
@@ -585,35 +590,6 @@ impl Fixture {
             epoch,
             corr: AtomicU64::new(10),
             worker,
-        }
-    }
-
-    /// Send one tool call on `channel`, its site cards answered `decision`,
-    /// without waiting for its reply.
-    fn start(&self, channel: u16, args: Value, decision: &str) -> Started {
-        *self.site.decision.lock().unwrap() = decision.into();
-        let corr = self.corr.fetch_add(1, Ordering::Relaxed);
-        let frame = tool_frame(channel, corr, args);
-        let registration = self.planes.cancellations.register((channel, 1, corr));
-        let (writer, replies) = mpsc::channel(16);
-        let planes = self.planes.clone();
-        let arrival = crate::browser_queue::arrive(&frame, &planes);
-        // `with_live` puts an in-flight guard in scope, as the frame loop does
-        // for a real call; the consent desk opens a route to Cingulate only
-        // while such a guard shows the call is still held.
-        let task = tokio::spawn(crate::computer_grants::tests::with_live(async move {
-            let _registration = registration;
-            crate::browser_queue::scope(
-                arrival,
-                crate::handle_route_request(frame, &writer, &planes),
-            )
-            .await
-            .unwrap();
-        }));
-        Started {
-            corr,
-            replies,
-            task,
         }
     }
 
@@ -741,18 +717,6 @@ impl Drop for Fixture {
     }
 }
 
-fn tool_frame(channel: u16, corr: u64, args: Value) -> Frame {
-    Frame::build(
-        subc_protocol::FrameType::Request,
-        subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
-        channel,
-        1,
-        corr,
-        serde_json::to_vec(&json!({"name":"browser_use","arguments":args})).unwrap(),
-    )
-    .unwrap()
-}
-
 fn release_double(state: &mut DoubleState, route: Route) {
     for tab in state
         .tabs
@@ -783,6 +747,10 @@ fn execute(
     if name == "close" {
         release_double(state, route);
         return Ok((json!({"connection_epoch":epoch}), false));
+    }
+    if name == "release_tab" {
+        return release_tab::execute_release(state, route, epoch, command)
+            .map(|result| (result, false));
     }
     if name == "open_tab" {
         let handle = format!("opened{}", state.tabs.len());
@@ -2646,50 +2614,6 @@ async fn detached_human_input_and_reconnect_never_refresh_a_refused_baseline() {
         .await;
     assert_eq!(reply["reason"], "not_connected");
     assert_eq!(reply["browser"], "user");
-}
-
-#[tokio::test]
-async fn close_and_goodbye_release_without_closing_any_person_tab() {
-    let fixture = Fixture::new();
-    let tab = fixture.claim(1).await;
-    let (reply, _) = fixture
-        .call(1, json!({"browser":"user","action":"close"}), "allow_30m")
-        .await;
-    assert_eq!(reply["outcome"], "closed");
-    assert!(fixture
-        .planes
-        .user_browser
-        .target()
-        .state()
-        .claims
-        .is_empty());
-    assert_eq!(fixture.state.lock().unwrap().tabs.len(), 2);
-    assert!(fixture.state.lock().unwrap().tabs.contains_key("outside"));
-    assert!(!fixture.state.lock().unwrap().tabs[&tab].group);
-    let (opened, _) = fixture
-        .call(
-            1,
-            json!({"browser":"user","action":"open_tab"}),
-            "allow_30m",
-        )
-        .await;
-    fixture.planes.user_browser.goodbye(Route {
-        channel: 1,
-        epoch: 1,
-    });
-    assert!(fixture
-        .planes
-        .user_browser
-        .target()
-        .state()
-        .claims
-        .is_empty());
-    assert!(fixture
-        .state
-        .lock()
-        .unwrap()
-        .tabs
-        .contains_key(opened["tab"].as_str().unwrap()));
 }
 
 #[tokio::test]

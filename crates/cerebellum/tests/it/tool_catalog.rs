@@ -569,7 +569,7 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
 
 fn expected_tool_version(name: &str) -> ToolVersion {
     match name {
-        "browser_use" => ToolVersion::new(1, 4, 0),
+        "browser_use" => ToolVersion::new(1, 5, 0),
         "computer_use" | "ability_use" => ToolVersion::new(1, 0, 0),
         _ => panic!("unexpected catalog tool: {name}"),
     }
@@ -605,6 +605,7 @@ fn user_browser_budgets_are_target_specific_and_exhaustive() {
     let expected = [
         ("open_tab", 82_000, 1, 0),
         ("claim_tab", 82_000, 1, 0),
+        ("release_tab", 137_000, 2, 0),
         ("status", 76_000, 1, 0),
         ("close", 76_000, 1, 0),
         ("present", 82_000, 1, 0),
@@ -628,7 +629,7 @@ fn user_browser_budgets_are_target_specific_and_exhaustive() {
             budget
                 .phases
                 .iter()
-                .find(|phase| phase.name == "plan_acknowledgements")
+                .find(|phase| matches!(phase.name, "plan_acknowledgements" | "bridge_turn"))
                 .map_or(0, |phase| phase.count),
             plans,
             "{action}"
@@ -1102,6 +1103,31 @@ async fn browser_use_own_tab_actions_explain_how_to_open_a_page() {
             );
             assert_eq!(reply["structuredContent"]["remedy"], remedy, "{arguments}");
         }
+    }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn release_tab_on_own_browser_has_its_own_remedy() {
+    let planes = planes(true);
+    bind(&planes, 9, "prefrontal").await;
+    for arguments in [
+        json!({"action":"release_tab","tab":"tab-1"}),
+        json!({"action":"release_tab","browser":"own","tab":"tab-1"}),
+    ] {
+        let response = exchange(
+            &planes,
+            9,
+            json!({"name":"browser_use","arguments":arguments}),
+        )
+        .await;
+        assert_eq!(response.header.ty, FrameType::Response);
+        let reply = body(&response);
+        let remedy = r#"release_tab acts only on the person's Chrome (browser: "user"). Your own browser has no single-tab return; use close to end its session."#;
+        assert_eq!(
+            reply["structuredContent"],
+            json!({"outcome":"invalid_request","context":null,"session":null,"detail":{"field":"action","reason_code":"unsupported_value"},"remedy":remedy})
+        );
     }
 }
 

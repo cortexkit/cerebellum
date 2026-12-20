@@ -21,7 +21,9 @@
 //! action. Socket loss makes the extension detach and stop all work. Neither
 //! endpoint retries commands, including after a new connection epoch.
 
-use crate::user_browser::{EXTENSION_REVISION, NAVIGATION_GUARD_MIN_REVISION};
+use crate::user_browser::{
+    EXTENSION_REVISION, NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
+};
 use crate::CancelHandle;
 use cerebellum_bridge_protocol::MAX_FRAME_BYTES;
 use serde::{Deserialize, Serialize};
@@ -371,6 +373,63 @@ struct Inner {
 #[derive(Clone)]
 pub struct UserBrowserBridge(Arc<Inner>);
 
+#[derive(Default)]
+pub(crate) struct DispatchFence(Mutex<DispatchHandoff>);
+
+#[derive(Default, PartialEq)]
+enum DispatchHandoff {
+    #[default]
+    Pending,
+    Enqueued,
+    ConfirmedNonEffect,
+    Abandoned,
+}
+
+impl DispatchFence {
+    /// The caller can be dropped while the bridge task is still alive. Close
+    /// the handoff under the same lock used to enqueue Dispatch, so an attempt
+    /// that never reached the writer cannot dispatch after its caller is gone.
+    pub(crate) fn abandon(&self) -> bool {
+        let mut handoff = self.0.lock().unwrap();
+        if *handoff == DispatchHandoff::Enqueued {
+            return true;
+        }
+        if *handoff == DispatchHandoff::Pending {
+            *handoff = DispatchHandoff::Abandoned;
+        }
+        false
+    }
+
+    pub(crate) fn confirm_non_effect(&self) {
+        *self.0.lock().unwrap() = DispatchHandoff::ConfirmedNonEffect;
+    }
+
+    async fn dispatch(
+        &self,
+        outgoing: &mpsc::Sender<Message>,
+        message: Message,
+        cancel: &CancelHandle,
+        closed: &mut watch::Receiver<bool>,
+    ) -> Result<(), Reason> {
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Reason::CancelRequested),
+            _ = wait_closed(closed) => return Err(Reason::ConnectionLost),
+            result = tokio::time::timeout(WRITE_DEADLINE, outgoing.reserve()) => match result {
+                Ok(Ok(permit)) => permit,
+                _ => return Err(Reason::ConnectionLost),
+            },
+        };
+        let mut handoff = self.0.lock().unwrap();
+        if *handoff != DispatchHandoff::Pending {
+            return Err(Reason::CancelRequested);
+        }
+        permit.send(message);
+        *handoff = DispatchHandoff::Enqueued;
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct CallControl {
     terminal: Option<Arc<crate::TerminalArbiter>>,
@@ -509,6 +568,14 @@ impl UserBrowserBridge {
             .map(|connection| connection.epoch)
     }
 
+    pub(crate) fn connection_is_live(&self, epoch: u64) -> bool {
+        self.state().connection.as_ref().is_some_and(|connection| {
+            connection.epoch == epoch
+                && connection.ending.is_none()
+                && !connection.outgoing.is_closed()
+        })
+    }
+
     /// Call only after acquiring the request's FIFO turn in `browser_queue` and
     /// verifying route ownership of the named tab and site consent for
     /// `browser:"user"`. This bridge checks transport provenance, not permission
@@ -530,6 +597,18 @@ impl UserBrowserBridge {
         cancel: CancelHandle,
         expected_connection: Option<u64>,
     ) -> ActionOutcome {
+        self.invoke_with_handoff(route, command, cancel, expected_connection, None)
+            .await
+    }
+
+    pub(crate) async fn invoke_with_handoff(
+        &self,
+        route: Route,
+        command: Value,
+        cancel: CancelHandle,
+        expected_connection: Option<u64>,
+        handoff: Option<Arc<DispatchFence>>,
+    ) -> ActionOutcome {
         let bridge = self.clone();
         let control = CallControl::current();
         // Dropping the caller must still let the extension detach from Chrome.
@@ -543,6 +622,7 @@ impl UserBrowserBridge {
                 cancel.clone(),
                 &control,
                 expected_connection,
+                handoff.as_deref(),
             );
             tokio::pin!(action);
             let outcome = if let Some(end) = control.deadline {
@@ -706,6 +786,7 @@ impl UserBrowserBridge {
         cancel: CancelHandle,
         control: &CallControl,
         expected_connection: Option<u64>,
+        handoff: Option<&DispatchFence>,
     ) -> ActionOutcome {
         let (id, epoch, outgoing, mut closed) = {
             let mut state = self.state();
@@ -777,7 +858,13 @@ impl UserBrowserBridge {
             })
         });
         let mutating = crate::user_browser::mutating_plan(&command);
-        let guarded = command.get("navigation_guard").is_some();
+        let minimum_revision = if command["action"] == "release_tab" {
+            Some(RELEASE_TAB_MIN_REVISION)
+        } else if command.get("navigation_guard").is_some() {
+            Some(NAVIGATION_GUARD_MIN_REVISION)
+        } else {
+            None
+        };
         let attach = Message {
             id,
             epoch,
@@ -811,12 +898,12 @@ impl UserBrowserBridge {
             {
                 Ok(MessageBody::Attached { extension_revision }) => {
                     // Legacy extensions may attach successfully but cannot run
-                    // the current guard. Cancel that attachment without dispatch.
-                    if guarded
-                        && !extension_revision.is_some_and(|revision| {
-                            (NAVIGATION_GUARD_MIN_REVISION..=EXTENSION_REVISION).contains(&revision)
+                    // the plan. Cancel that attachment without dispatch.
+                    if minimum_revision.is_some_and(|minimum| {
+                        !extension_revision.is_some_and(|revision| {
+                            (minimum..=EXTENSION_REVISION).contains(&revision)
                         })
-                    {
+                    }) {
                         outcome.attachment_revision_mismatch = Some(extension_revision);
                         Some(Reason::ExtensionRefused)
                     } else {
@@ -863,7 +950,11 @@ impl UserBrowserBridge {
                 }
             }
             let sent = if allowed {
-                send_message(&outgoing, dispatch, &cancel, closed).await
+                if let Some(handoff) = handoff {
+                    handoff.dispatch(&outgoing, dispatch, &cancel, closed).await
+                } else {
+                    send_message(&outgoing, dispatch, &cancel, closed).await
+                }
             } else {
                 Err(Reason::CancelRequested)
             };

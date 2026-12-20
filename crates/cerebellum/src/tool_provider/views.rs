@@ -26,6 +26,8 @@ const BROWSER_KEYS_PUBLISHED: &str = include_str!("../../resources/tool-views/pu
 const BROWSER_REGIONS_PUBLISHED: &str =
     include_str!("../../resources/tool-views/published-v6.json");
 const LINUX_DESKTOP_PUBLISHED: &str = include_str!("../../resources/tool-views/published-v7.json");
+const BROWSER_RELEASE_PUBLISHED: &str =
+    include_str!("../../resources/tool-views/published-v8.json");
 
 // Freeze the source identities for the first versioned views. Tests match these
 // schemas against the flat builders; later catalog changes must not unpublish them.
@@ -104,6 +106,19 @@ fn tool_templates(tool: &str, input: &Value) -> Value {
     } else {
         std::borrow::Cow::Borrowed(row)
     };
+    let row = if tool == flat_tools::BROWSER_USE
+        && input["properties"]["action"]["enum"]
+            .as_array()
+            .is_some_and(|actions| actions.iter().any(|action| action == "release_tab"))
+    {
+        std::borrow::Cow::Owned(row.replacen(
+            "input.action == \"fill_login\"",
+            "input.action == \"release_tab\" ? \"Return tab\" : input.action == \"fill_login\"",
+            1,
+        ))
+    } else {
+        row
+    };
     json!({"row": template("tool_row", &row), "page": template("tool_page", page)})
 }
 
@@ -122,6 +137,11 @@ fn view(pin: &str, entry: &Value) -> ViewManifest {
 }
 
 fn build_published() -> BTreeMap<String, ViewManifest> {
+    let release: BTreeMap<String, Value> =
+        serde_json::from_str(BROWSER_RELEASE_PUBLISHED).expect("published release tab view");
+    let sources = VERSIONED_VIEW_SOURCES
+        .into_iter()
+        .chain(release.keys().map(String::as_str));
     let mut entries: BTreeMap<String, Value> =
         serde_json::from_str(PUBLISHED).expect("published views");
     for table in [
@@ -141,6 +161,12 @@ fn build_published() -> BTreeMap<String, ViewManifest> {
             );
         }
     }
+    for (pin, entry) in &release {
+        assert!(
+            entries.insert(pin.clone(), entry.clone()).is_none(),
+            "a published pin must never be replaced"
+        );
+    }
     let mut views: BTreeMap<_, _> = entries
         .into_iter()
         .map(|(pin, entry)| {
@@ -148,7 +174,7 @@ fn build_published() -> BTreeMap<String, ViewManifest> {
             (pin, view)
         })
         .collect();
-    for source in VERSIONED_VIEW_SOURCES {
+    for source in sources {
         let kept = views
             .get(source)
             .expect("versioned view has a frozen source");

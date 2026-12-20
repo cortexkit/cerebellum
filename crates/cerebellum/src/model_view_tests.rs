@@ -112,6 +112,7 @@ fn browser_calls() -> Vec<(&'static str, Value)> {
         ("launch", json!({})),
         ("open_tab", json!({"browser": "user"})),
         ("claim_tab", json!({"browser": "user", "tab": "tab-1"})),
+        ("release_tab", json!({"browser": "user", "tab": "tab-1"})),
         ("status", json!({})),
         ("status", json!({"browser": "user"})),
         ("close", json!({"browser_session_id": "session-1"})),

@@ -28,6 +28,7 @@ tokio::task_local! {
     pub(crate) static SETTLEMENT_NOTE_OMITTED: Cell<bool>;
     /// A background-mode explanation for this call's text, never structured content.
     pub(crate) static APP_USE_NOTE: RefCell<Option<String>>;
+    pub(crate) static RETURNED_BROWSER_TAB: ();
     /// Why this call's screenshot has no handle, for its text only: the bytes
     /// were returned, but too large for `image.resolve` to send back in one
     /// frame. The structured reply says the same through its own rule.
@@ -213,6 +214,9 @@ fn project(reply: Value) -> ToolResult {
         settlement_note(object),
         keys_sent_unconfirmed,
     );
+    if RETURNED_BROWSER_TAB.try_with(|()| ()).is_ok() {
+        facts.insert(0, "The tab was returned and left open in Chrome.".into());
+    }
     if let Some(note) = APP_USE_NOTE
         .try_with(|slot| slot.borrow().clone())
         .ok()

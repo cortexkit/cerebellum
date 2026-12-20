@@ -95,7 +95,7 @@ pub(super) async fn control(context: &Context<'_>, tab: &str) -> Result<Value, V
     {
         let mut state = target.state();
         if state.connection != Some(context.connection)
-            || state.claims.get(tab) != Some(&context.route)
+            || state.claim_owner(tab) != Some(context.route)
         {
             return Err(read_again(false));
         }
@@ -114,7 +114,7 @@ pub(super) async fn control(context: &Context<'_>, tab: &str) -> Result<Value, V
         if reply["input_dispatched"] == false {
             let mut state = target.state();
             if state.connection == Some(context.connection)
-                && state.claims.get(tab) == Some(&context.route)
+                && state.claim_owner(tab) == Some(context.route)
             {
                 state.prompts.entry(tab.into()).or_default().handoff = None;
             }
@@ -314,7 +314,7 @@ pub(super) fn observe(
 ) -> Option<Value> {
     let site = origin(&document.committed.url).ok()?;
     let mut state = context.target().state();
-    if state.connection != Some(context.connection) || state.claims.get(tab) != Some(&context.route)
+    if state.connection != Some(context.connection) || state.claim_owner(tab) != Some(context.route)
     {
         return None;
     }

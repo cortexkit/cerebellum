@@ -33,7 +33,9 @@ use crate::classification::{
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::snapshot_store::{BackendNodeIdentity, CommittedDocument, FrameDocument};
 use crate::tool_provider::argument_check::matches_schema;
-use crate::user_browser_bridge::{Route, Terminal, UserBrowserBridge};
+use crate::user_browser_bridge::{
+    ActionOutcome, DispatchFence, Route, Terminal, UserBrowserBridge,
+};
 use crate::{AcceptedBindFacts, CancelHandle, Planes};
 
 /// Bound the in-call site-card wait. If the person has not answered, detach the
@@ -130,6 +132,7 @@ pub(super) struct UserExecution {
     route: Route,
     tab: Option<String>,
     action: String,
+    release_handoff: Option<Arc<DispatchFence>>,
     state: Mutex<ExecutionState>,
     done: tokio::sync::Notify,
     clock: Mutex<WorkClock>,
@@ -398,7 +401,7 @@ struct State {
     /// Ended routes whose work was in flight when they ended (see `route_work`).
     ended_routes: BTreeSet<Route>,
     in_flight: BTreeMap<Route, usize>,
-    claims: BTreeMap<String, Route>,
+    claims: BTreeMap<String, Arc<Route>>,
     prompts: BTreeMap<String, prompts::TabPrompts>,
     unobserved_blank: BTreeSet<String>,
     /// Tabs that have had a reply reporting `settled: false` since they were
@@ -411,6 +414,12 @@ struct State {
     snapshots: BTreeMap<String, Snapshot>,
     snapshot_order: Vec<String>,
     executions: BTreeMap<String, Arc<UserExecution>>,
+}
+
+impl State {
+    fn claim_owner(&self, tab: &str) -> Option<Route> {
+        self.claims.get(tab).map(|owner| **owner)
+    }
 }
 
 pub(crate) struct UserBrowser {
@@ -444,7 +453,7 @@ impl UserBrowser {
 
     pub(crate) fn release(&self, route: Route) {
         let mut state = self.state();
-        state.claims.retain(|_, owner| *owner != route);
+        state.claims.retain(|_, owner| **owner != route);
         let claimed: BTreeSet<_> = state.claims.keys().cloned().collect();
         state.prompts.retain(|tab, _| claimed.contains(tab));
         state.unobserved_blank.retain(|tab| claimed.contains(tab));
@@ -519,6 +528,7 @@ impl UserBrowser {
             route,
             tab,
             action: action.into(),
+            release_handoff: (action == "release_tab").then(Arc::default),
             state: Mutex::new(ExecutionState::default()),
             done: tokio::sync::Notify::new(),
             clock: Mutex::new(WorkClock {
@@ -539,6 +549,9 @@ impl UserBrowser {
         });
         self.state().executions.insert(key, Arc::clone(&execution));
         if let Some(terminal) = crate::TerminalArbiter::current() {
+            if let Some(handoff) = &execution.release_handoff {
+                terminal.track_browser_release(Arc::clone(handoff));
+            }
             let watch = Arc::clone(&execution);
             if !terminal.publish_or_close(Box::new(move || watch.stop())) {
                 execution.stop();
@@ -566,7 +579,7 @@ impl UserBrowser {
         if state.connection != Some(connection) {
             return Err(read_again(false));
         }
-        if state.claims.get(tab) != Some(&route) {
+        if state.claim_owner(tab) != Some(route) {
             return Err(refusal("tab_not_claimed_by_route"));
         }
         Ok(())
@@ -1339,12 +1352,21 @@ async fn invoke(
     } else {
         (MINIMUM_EXTENSION_REVISION, EXTENSION_REVISION)
     };
-    let compatible = |revision: Option<u64>| {
-        revision.is_some_and(|revision| (minimum_revision..=EXTENSION_REVISION).contains(&revision))
-    };
     let outcome = bridge
         .invoke_on_connection(route, command, cancel.clone(), connection)
         .await;
+    decode_invocation(action, minimum_revision, required_revision, outcome)
+}
+
+fn decode_invocation(
+    action: &str,
+    minimum_revision: u64,
+    required_revision: u64,
+    outcome: ActionOutcome,
+) -> Result<(Value, Option<bool>), Value> {
+    let compatible = |revision: Option<u64>| {
+        revision.is_some_and(|revision| (minimum_revision..=EXTENSION_REVISION).contains(&revision))
+    };
     if let Some(found) = outcome.attachment_revision_mismatch {
         let mut reply = extension_revision_mismatch(found, Some(false), required_revision);
         reply["outcome"] = serde_json::to_value(outcome.terminal).expect("terminal serializes");
@@ -1423,7 +1445,10 @@ async fn invoke(
             _ => reply["reason"] = json!(reason),
         }
     }
-    if let Some(remedy) = outcome.remedy {
+    if let Some(remedy) = outcome
+        .remedy
+        .filter(|_| reply["reason"] != "tab_release_unconfirmed")
+    {
         let why = reply["remedy"]
             .as_str()
             .filter(|_| reply["reason"] == "observer_unavailable");
@@ -1837,7 +1862,8 @@ pub(crate) async fn serve(
         if let Some(terminal) = crate::TerminalArbiter::current() {
             terminal.stop(crate::TerminalCause::Deadline);
         }
-        static_refusal(json!({"outcome":"action_deadline_exceeded","detail":{"dispatched":false,"step":"dispatch"}}))
+        let dispatched = execution.release_handoff.as_ref().is_some_and(|handoff| handoff.abandon());
+        static_refusal(json!({"outcome":"action_deadline_exceeded","detail":{"dispatched":dispatched,"step":"dispatch"}}))
     })
 }
 
@@ -1913,6 +1939,12 @@ async fn serve_scoped(
             .get("input_dispatched")
             .cloned()
             .unwrap_or(Value::Null);
+        if action == "release_tab"
+            && (reply["outcome"] == "ok" || reply["effect_status"] == "effect_indeterminate")
+        {
+            failure["effect_status"] = json!("effect_indeterminate");
+            failure["remedy"] = json!(release_tab::STATUS_REMEDY);
+        }
         if POPUP_SEEN.with(Cell::get) {
             failure["popup_activated_briefly"] = json!(true);
         }
@@ -2792,14 +2824,16 @@ async fn serve_inner(
                 return Err(static_refusal(protocol_field_error("status_reply", "tab")));
             }
             if state
-                .claims
-                .get(&tab.tab)
-                .is_some_and(|owner| *owner != route)
+                .claim_owner(&tab.tab)
+                .is_some_and(|owner| owner != route)
             {
                 continue;
             }
             if tab.claimed {
-                state.claims.insert(tab.tab.clone(), route);
+                state
+                    .claims
+                    .entry(tab.tab.clone())
+                    .or_insert_with(|| Arc::new(route));
                 visible.push(json!({"tab":tab.tab,"claim":"claimed_by_this_route","interaction_epoch":tab.interaction_epoch}));
             } else if tab.handed {
                 visible.push(json!({"tab":tab.tab,"claim":"unclaimed_handed","interaction_epoch":tab.interaction_epoch}));
@@ -2808,6 +2842,10 @@ async fn serve_inner(
         return Ok(provider_metadata(
             json!({"browser":"user","outcome":"ok","connected":true,"connection_epoch":connection,"extension_revision":running,"tabs":visible}),
         ));
+    }
+    if action == "release_tab" {
+        let tab = args["tab"].as_str().expect("validated tab");
+        return release_tab::release(&context, tab).await;
     }
     if action == "close" {
         let result = invoke(
@@ -2833,9 +2871,8 @@ async fn serve_inner(
             }
             if target
                 .state()
-                .claims
-                .get(tab)
-                .is_some_and(|owner| *owner != route)
+                .claim_owner(tab)
+                .is_some_and(|owner| owner != route)
             {
                 return Err(static_refusal(refusal("tab_already_claimed")));
             }
@@ -2905,13 +2942,15 @@ async fn serve_inner(
                 return Err(static_refusal(refusal("route_closed")));
             }
             if state
-                .claims
-                .get(&claimed.tab)
-                .is_some_and(|owner| *owner != route)
+                .claim_owner(&claimed.tab)
+                .is_some_and(|owner| owner != route)
             {
                 return Err(static_refusal(refusal("tab_already_claimed")));
             }
-            state.claims.insert(claimed.tab.clone(), route);
+            state
+                .claims
+                .entry(claimed.tab.clone())
+                .or_insert_with(|| Arc::new(route));
             // A newly claimed tab's first reply prints the settlement note again.
             state.settlement_noted.remove(&claimed.tab);
             if action == "open_tab"
@@ -4446,7 +4485,11 @@ pub(crate) mod functions;
 use revision::{
     extension_revision_mismatch, MINIMUM_EXTENSION_REVISION, NATIVE_SELECT_MIN_REVISION,
 };
-pub(crate) use revision::{EXTENSION_REVISION, NAVIGATION_GUARD_MIN_REVISION};
+pub(crate) use revision::{
+    EXTENSION_REVISION, NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
+};
+mod release_tab;
+pub(crate) use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;
 mod revision;
 mod route_work;
 mod session_claims;

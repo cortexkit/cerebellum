@@ -19,6 +19,52 @@ const HEAD: Route = Route {
 };
 
 #[tokio::test]
+async fn release_tab_shares_the_head_claim_but_refuses_a_foreign_session() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    bind_direct_head_scope(&fixture, 23, "other-head", 1).await;
+    let (reply, _) = fixture.call(23, release_tab::args(&tab), "deny").await;
+    assert_eq!(reply, refusal("tab_claimed_by_other_route"));
+    assert!(fixture
+        .state
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .all(|plan| plan["action"] != "release_tab"));
+    let (reply, _) = fixture
+        .call(
+            1,
+            click(&tab, &snapshot, &reference(&snapshot, "Go")),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["outcome"], "ok");
+    bind_run(&fixture, false).await;
+    let returned = fixture
+        .finish(start_run(&fixture, release_tab::args(&tab), None))
+        .await;
+    assert_eq!(
+        *structured(&returned),
+        json!({"browser":"user","outcome":"ok","tab":tab,"input_dispatched":false})
+    );
+    let (next, _) = fixture.call(2, release_tab::args(&tab), "deny").await;
+    assert_eq!(next, refusal("tab_not_claimed"));
+    assert_eq!(
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|plan| plan["action"] == "release_tab")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn program_page_reads_unfold_with_large_default_and_explicit_lower_cap() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
@@ -298,9 +344,8 @@ async fn real_route_bind_direct_head_calls_share_claims_while_the_oldest_route_l
             .user_browser
             .target()
             .state()
-            .claims
-            .get(&tab),
-        Some(&Route {
+            .claim_owner(&tab),
+        Some(Route {
             channel: 20,
             epoch: 1
         })
@@ -373,9 +418,8 @@ async fn a_legacy_browser_claim_session_is_reused_by_current_routes() {
             .user_browser
             .target()
             .state()
-            .claims
-            .get(&tab),
-        Some(&alias)
+            .claim_owner(&tab),
+        Some(alias)
     );
     let (reply, _) = fixture.snapshot(21, &tab, "allow_30m").await;
     assert_eq!(reply["outcome"], "ok", "{reply}");
@@ -560,9 +604,8 @@ async fn a_run_acts_on_a_tab_claimed_on_its_heads_newer_tools_route() {
             .user_browser
             .target()
             .state()
-            .claims
-            .get(&tab),
-        Some(&HEAD)
+            .claim_owner(&tab),
+        Some(HEAD)
     );
     assert!(!fixture.state.lock().unwrap().inputs.is_empty());
 }
@@ -648,9 +691,8 @@ async fn a_noncanonical_head_route_goodbye_keeps_claims_and_refs_for_the_run() {
             .user_browser
             .target()
             .state()
-            .claims
-            .get(&tab),
-        Some(&HEAD)
+            .claim_owner(&tab),
+        Some(HEAD)
     );
     let reply = fixture
         .finish(start_run(
@@ -695,9 +737,8 @@ async fn closing_the_original_head_route_keeps_the_sessions_claim_and_refs() {
             .user_browser
             .target()
             .state()
-            .claims
-            .get(&tab),
-        Some(&Route {
+            .claim_owner(&tab),
+        Some(Route {
             channel: 1,
             epoch: 1
         })
@@ -801,8 +842,8 @@ async fn only_a_definitive_head_scope_end_releases_its_claims_and_refs() {
                 "{status}"
             );
             assert_eq!(
-                state.claims.get("other-tab"),
-                Some(&Route {
+                state.claim_owner("other-tab"),
+                Some(Route {
                     channel: 3,
                     epoch: 1
                 })
@@ -853,9 +894,8 @@ async fn a_tab_the_run_claims_is_still_the_heads_after_the_run_route_goodbye() {
             .user_browser
             .target()
             .state()
-            .claims
-            .get(&tab),
-        Some(&HEAD)
+            .claim_owner(&tab),
+        Some(HEAD)
     );
     // The extension saw the run's GOODBYE before this read, and the read
     // reaches the tab only while the extension still counts it as the head's.
@@ -881,7 +921,7 @@ async fn a_run_route_goodbye_leaves_the_heads_claims_and_snapshots_untouched() {
     goodbye(&fixture, RUN).await;
     {
         let state = fixture.planes.user_browser.target().state();
-        assert_eq!(state.claims.get(&tab), Some(&HEAD));
+        assert_eq!(state.claim_owner(&tab), Some(HEAD));
         assert!(state.snapshots.contains_key(&snapshot_id));
         assert!(!state.ended_routes.contains(&HEAD));
     }
@@ -1273,9 +1313,8 @@ async fn run_shares_the_heads_route(fixture: &Fixture, head_channel: u16) {
             .user_browser
             .target()
             .state()
-            .claims
-            .get(&run_tab),
-        Some(&head)
+            .claim_owner(&run_tab),
+        Some(head)
     );
     let (head_read, cards) = fixture.snapshot(head_channel, &run_tab, "allow_30m").await;
     assert_eq!(head_read["outcome"], "ok", "{head_read}");
@@ -1352,9 +1391,8 @@ async fn a_run_route_goodbye_cancels_its_hanging_plan_and_keeps_the_heads_claims
             .user_browser
             .target()
             .state()
-            .claims
-            .get(&tab),
-        Some(&HEAD)
+            .claim_owner(&tab),
+        Some(HEAD)
     );
     tokio::time::timeout(HANG_GUARD, &mut started.task)
         .await
