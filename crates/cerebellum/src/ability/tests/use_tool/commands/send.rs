@@ -288,7 +288,7 @@ async fn join_errors_after_make_disclose_a_possible_residual_message() {
 }
 
 #[tokio::test]
-async fn grant_loss_during_mark_recheck_and_final_read_back_has_three_distinct_settlements() {
+async fn grant_loss_through_final_read_back_prevents_send() {
     for at in ["before_mark", "between_check_and_mark", "after_recheck"] {
         let mut fake = Fake::default();
         let mut f = rig_for(&fake, true);
@@ -311,26 +311,19 @@ async fn grant_loss_during_mark_recheck_and_final_read_back_has_three_distinct_s
         with_adapter(&mut f, fake.driver());
         add(&f, Effect::Allow).await;
         let reply = send(&f, SEND).await;
-        let issued = at == "after_recheck";
         let marked = at != "before_mark";
-        let state = match (marked, issued) {
-            (_, true) => CallState::Replied,
-            (true, false) => CallState::Unknown,
-            (false, false) => CallState::Refused,
-        };
-        let expected = if issued { "sent" } else { "withdrawn" };
+        assert_eq!(reply["outcome"], "withdrawn", "{at}: {reply}");
         assert_eq!(
-            if issued {
-                &reply["result"]["status"]
+            snapshot(&f, "send-key").state,
+            if marked {
+                CallState::Unknown
             } else {
-                &reply["outcome"]
-            },
-            expected
+                CallState::Refused
+            }
         );
-        assert_eq!(snapshot(&f, "send-key").state, state);
-        evidence(&fake, marked, issued);
-        writes(&fake, usize::from(issued), usize::from(!issued));
-        assert_audit(&f, expected, None).await;
+        evidence(&fake, marked, false);
+        writes(&fake, 0, 1);
+        assert_audit(&f, "withdrawn", None).await;
     }
 }
 
@@ -352,17 +345,29 @@ async fn entered(signal: oneshot::Receiver<()>) {
 }
 
 fn pause_at(step: Step) -> (Fake, Arc<tokio::sync::Notify>, std::sync::mpsc::Sender<()>) {
+    pause_adapter(step, false)
+}
+
+fn pause_adapter(
+    step: Step,
+    after_issue: bool,
+) -> (Fake, Arc<tokio::sync::Notify>, std::sync::mpsc::Sender<()>) {
     let entering = Arc::new(tokio::sync::Notify::new());
     let (release, pause) = std::sync::mpsc::channel();
     let pause = Mutex::new(pause);
     let mut fake = Fake::default();
     let ready = Arc::clone(&entering);
-    fake.hook = Some(Arc::new(move |actual| {
+    let hook = Arc::new(move |actual| {
         if actual == step {
             ready.notify_one();
             pause.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }
         None
-    }));
+    });
+    if after_issue {
+        fake.after_issue = Some(hook);
+    } else {
+        fake.hook = Some(hook);
+    }
     (fake, entering, release)
 }

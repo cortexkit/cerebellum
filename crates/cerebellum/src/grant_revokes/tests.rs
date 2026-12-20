@@ -511,7 +511,9 @@ async fn mail_allow_withdrawal_waits_for_directory_sync_before_confirming_or_ack
     assert_eq!(
         rules
             .with_commit_rules(deadline(), |rules| {
-                rules.authorize(scope, &covered, Some(&rule.computer), &drain)
+                rules
+                    .authorize(scope, &covered, Some(&rule.computer), &drain)
+                    .map(drop)
             })
             .await,
         Ok(Err(Refusal::Withdrawn))

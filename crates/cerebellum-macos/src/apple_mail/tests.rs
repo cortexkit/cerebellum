@@ -315,8 +315,11 @@ fn stale_handles_and_exhausted_windows_do_not_reach_the_issue_notification() {
     };
     let mut window = EventWindow::new(Instant::now(), Duration::from_secs(1));
     let hook = || panic!("a refused event reached the issue hook");
+    let prepare = || -> Result<fn() -> Result<(), MailError>, MailError> {
+        panic!("a refused event reached issue preparation")
+    };
     assert_eq!(
-        mail.send(&mut stale, &mut window, hook),
+        mail.send(&mut stale, &mut window, prepare),
         Err(MailError::IdentityChanged)
     );
     assert_eq!(
@@ -324,7 +327,7 @@ fn stale_handles_and_exhausted_windows_do_not_reach_the_issue_notification() {
         Err(MailError::ObjectGone)
     );
     assert_eq!(
-        mail.send(&mut expired, &mut window, hook),
+        mail.send(&mut expired, &mut window, prepare),
         Err(MailError::Expired)
     );
     assert_eq!(window.spent(), Duration::ZERO);

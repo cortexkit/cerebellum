@@ -36,9 +36,10 @@ impl From<NativeError> for MailError {
                 Self::AutomationDenied
             }
             NativeError::ObjectGone => Self::ObjectGone,
-            NativeError::Transport(_) | NativeError::Reply(_) | NativeError::BadReply => {
-                Self::Failed
-            }
+            NativeError::Transport(_)
+            | NativeError::Reply(_)
+            | NativeError::BadReply
+            | NativeError::IssueRefused => Self::Failed,
         }
     }
 }
@@ -120,20 +121,32 @@ impl Adapter for Native {
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,
-        issue: impl FnOnce(),
+        issue: impl FnOnce() -> Result<(), MailError>,
     ) -> Result<(), MailError> {
         let process = self.process(time)?;
-        time.native(|window| process.save(target, window, issue))
+        let mut refused = None;
+        let result = time.native(|window| {
+            process.save(target, window, || record_refusal(issue(), &mut refused))
+        });
+        refused.map_or(result, Err)
     }
 
-    fn send(
+    fn send<I: FnOnce() -> Result<(), MailError>>(
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,
-        issue: impl FnOnce(),
+        prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<bool, MailError> {
         let process = self.process(time)?;
-        time.native(|window| process.send(target, window, issue))
+        let mut refused = None;
+        let result = time.native(|window| {
+            let refused = &mut refused;
+            process.send(target, window, move || {
+                let issue = record_refusal(prepare(), refused)?;
+                Ok(move || record_refusal(issue(), refused))
+            })
+        });
+        refused.map_or(result, Err)
     }
 
     fn id(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError> {
@@ -146,6 +159,16 @@ impl Adapter for Native {
         let process = self.process(time)?;
         time.native(|window| process.delete(target, window))
     }
+}
+
+fn record_refusal<T>(
+    result: Result<T, MailError>,
+    refused: &mut Option<MailError>,
+) -> Result<T, NativeError> {
+    result.map_err(|error| {
+        *refused = Some(error);
+        NativeError::IssueRefused
+    })
 }
 
 #[cfg(test)]

@@ -15,6 +15,8 @@ use crate::{email_rules, permissions, Planes};
 mod transport;
 #[cfg(not(test))]
 pub(crate) use transport::start;
+#[cfg(all(test, app_commands_reviewed))]
+pub(crate) mod mail_test_feed;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -39,6 +41,11 @@ tokio::task_local! {
 /// Ability access is withdrawn separately from Settings, not via permissions.revoke.
 pub(crate) struct FirstDrain(watch::Sender<DrainState>);
 
+#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+pub(crate) struct ReadyForMail<'a> {
+    _state: watch::Ref<'a, DrainState>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DrainState {
     Ready,
@@ -55,6 +62,12 @@ impl Default for FirstDrain {
 impl FirstDrain {
     pub(crate) fn ready(&self) -> bool {
         *self.0.borrow() == DrainState::Ready
+    }
+
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    pub(crate) fn hold_ready_for_mail(&self) -> Option<ReadyForMail<'_>> {
+        let state = self.0.borrow();
+        (*state == DrainState::Ready).then_some(ReadyForMail { _state: state })
     }
 
     pub(crate) fn begin(&self) {

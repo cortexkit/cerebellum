@@ -86,7 +86,8 @@ pub(in super::super) struct Commit {
 }
 
 pub(super) struct MarkedCommit(Arc<TerminalArbiter>);
-pub(super) struct AuthorizedCommit(Arc<TerminalArbiter>);
+pub(super) struct AuthorizedCommit(Arc<Context>);
+pub(super) struct IssueCommit(Arc<Context>);
 
 impl Commit {
     pub(super) async fn mark(
@@ -177,15 +178,35 @@ impl MarkedCommit {
             if !self.0.gate.ordinary_grants_live() || context.guard.check_grant().is_err() {
                 return Err(Refusal::new("withdrawn"));
             }
-            Ok(AuthorizedCommit(self.0))
+            Ok(AuthorizedCommit(context))
         })
         .await
     }
 }
 
 impl AuthorizedCommit {
-    pub(super) fn issue(self) {
-        self.0.witness.mark_committed();
+    pub(super) async fn prepare_issue(self, cutoff: Instant) -> Result<IssueCommit, Refusal> {
+        bounded_read(cutoff, move || {
+            self.0
+                .guard
+                .check_grant()
+                .map_err(|_| Refusal::new("withdrawn"))?;
+            Ok(IssueCommit(self.0))
+        })
+        .await
+    }
+}
+
+impl IssueCommit {
+    pub(super) fn issue(self, cutoff: Instant) -> Result<(), Refusal> {
+        self.0
+            .guard
+            .with_checked_grant(|| {
+                check_cutoff(cutoff)?;
+                self.0.terminal.witness.mark_committed();
+                Ok(())
+            })
+            .map_err(|_| Refusal::new("withdrawn"))?
     }
 }
 

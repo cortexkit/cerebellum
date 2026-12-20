@@ -4,6 +4,8 @@ use std::ffi::{c_long, c_void};
 use std::ptr;
 use std::time::Duration;
 
+use super::MailError;
+
 pub(super) type Code = u32;
 pub(super) const fn code(bytes: &[u8; 4]) -> Code {
     u32::from_be_bytes(*bytes)
@@ -168,15 +170,27 @@ impl Desc {
         })
     }
 
-    pub(super) fn send(&self, timeout: Ticks, on_issue: impl FnOnce()) -> Result<Self, i32> {
+    pub(super) fn send(
+        &self,
+        timeout: Ticks,
+        on_issue: impl FnOnce() -> Result<(), MailError>,
+    ) -> Result<Self, MailError> {
         // Wait for a reply, without requesting interaction, switching layers, reconnecting,
         // or recording the event in a script recorder.
         const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
         let mut reply = Self::empty();
-        on_issue();
+        on_issue()?;
         // SAFETY: the event is already constructed and the reply is initialized. The mode
         // asks for a synchronous reply and timeout cannot be zero or an unbounded sentinel.
-        status(unsafe { AESendMessage(&self.0, &mut reply.0, MODE, timeout.0) })?;
+        status(unsafe { AESendMessage(&self.0, &mut reply.0, MODE, timeout.0) }).map_err(
+            |status| {
+                if status == -1728 {
+                    MailError::ObjectGone
+                } else {
+                    MailError::Transport(status)
+                }
+            },
+        )?;
         Ok(reply)
     }
 
