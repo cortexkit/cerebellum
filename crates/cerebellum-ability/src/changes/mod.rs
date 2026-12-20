@@ -4,6 +4,7 @@
 //! the caller's authority, the place, or the current state of an item.
 
 mod input;
+pub mod target;
 
 pub use input::decode;
 
@@ -91,6 +92,44 @@ pub enum DecodeError {
     FieldTooLong,
     /// The raw input exceeds 128 KiB.
     TooLarge,
+}
+
+/// A fixed refusal code. No request or trusted fact is included in the error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refuse {
+    /// Missing, disabled, stale, or mismatched write grant or caller identity.
+    Grant,
+    /// The request place cannot be uniquely resolved as a picked writable place.
+    /// This also covers an unavailable target store.
+    Place,
+    /// The authorized read or fresh item does not match the request and its scope.
+    StaleRead,
+    /// A truncated read, incomplete fresh facts, unknown invitees or unknown names.
+    IncompleteTarget,
+    Recurring,
+    Role,
+    SpanKind,
+    DueKind,
+    /// Actual contact ownership or memberships are unknown, inconsistent or out of scope.
+    Membership,
+    LinkedContact,
+    Locked,
+    /// Unsafe Notes replacement or append, or a contact edit leaving no name.
+    Preservation,
+    PostalFacts,
+    /// The destination's projected create result is unknown or differs from the required result.
+    Projection,
+    /// Sharing identity or revision is not verified for an affected place.
+    Sharing,
+    Ambiguous,
+    LookupChanged,
+    ModeMismatch,
+    ContextMismatch,
+    Diverged,
+    Expired,
+    NotLive,
+    Declined,
+    AlwaysNotOfferable,
 }
 
 /// A fully decoded request. Only [`decode`] can construct one.
