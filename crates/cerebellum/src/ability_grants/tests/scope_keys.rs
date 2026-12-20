@@ -276,10 +276,7 @@ fn saving_borrows_every_row_whose_names_do_not_change() {
     }
     // A current row is copied only where its saved name differs.
     let fresh = mail_row(&["ACCOUNT-1"]);
-    assert!(matches!(
-        saved_form(&fresh, Platform::MacOs),
-        Cow::Owned(_)
-    ));
+    assert!(matches!(saved_form(&fresh, Platform::MacOs), Cow::Owned(_)));
     for platform in [Platform::Windows, Platform::Linux] {
         assert!(matches!(saved_form(&fresh, platform), Cow::Borrowed(_)));
     }
