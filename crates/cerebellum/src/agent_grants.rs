@@ -12,6 +12,7 @@ mod storage;
 mod website_lease;
 mod write;
 pub(crate) use enforcement::classification::{ClassificationUpgrade, ClassificationUse};
+pub(crate) use enforcement::WebsiteReleaseUse;
 pub use enforcement::{GrantDemand, GrantUse};
 #[cfg(test)]
 pub(crate) use website_lease::TestWebsiteClock;

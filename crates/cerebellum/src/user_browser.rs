@@ -1808,12 +1808,14 @@ pub(crate) async fn serve(
     args: &Value,
 ) -> Value {
     let Some(budget) = crate::budgets::user_browser_call(action, args) else {
-        return invalid("action", "unsupported_value");
+        return static_refusal(invalid("action", "unsupported_value"));
     };
     let _work = planes.user_browser.target().begin_work(route);
     let Some(permits) = planes.user_browser.target().workers.try_call() else {
-        return json!({"browser":"user","outcome":"blocking_capacity_exhausted",
-            "detail":{"dispatched":false,"step":"queue"}});
+        return static_refusal(
+            json!({"browser":"user","outcome":"blocking_capacity_exhausted",
+            "detail":{"dispatched":false,"step":"queue"}}),
+        );
     };
     if let Some(connection) = planes.user_browser.connected_epoch() {
         planes.user_browser.target().synchronize(connection);
@@ -1835,8 +1837,20 @@ pub(crate) async fn serve(
         if let Some(terminal) = crate::TerminalArbiter::current() {
             terminal.stop(crate::TerminalCause::Deadline);
         }
-        json!({"outcome":"action_deadline_exceeded","detail":{"dispatched":false,"step":"dispatch"}})
+        static_refusal(json!({"outcome":"action_deadline_exceeded","detail":{"dispatched":false,"step":"dispatch"}}))
     })
+}
+
+// Only mark a refusal at the point where it leaves the adapter. A refusal
+// caught by an intermediate check says nothing about the final page reply.
+fn static_refusal(reply: Value) -> Value {
+    crate::grant_enforcement::reply_release::static_refusal();
+    reply
+}
+
+fn provider_metadata(reply: Value) -> Value {
+    crate::grant_enforcement::reply_release::provider_metadata();
+    reply
 }
 
 async fn serve_scoped(
@@ -1849,7 +1863,7 @@ async fn serve_scoped(
     args: &Value,
 ) -> Value {
     let mut reply = match validate(action, args) {
-        Err(reply) => reply,
+        Err(reply) => static_refusal(reply),
         Ok(()) => crate::browser::filtered_wait::read(
             args["wait_for_ms"].as_u64(),
             args["max_bytes"].as_u64().map(|n| n as usize),
@@ -1872,7 +1886,7 @@ async fn serve_scoped(
             .get("input_dispatched")
             .cloned()
             .unwrap_or(Value::Null);
-        reply = refusal("result_schema_violation");
+        reply = static_refusal(refusal("result_schema_violation"));
         reply["input_dispatched"] = input;
     }
     reply = dispatched_outcome(reply);
@@ -1902,7 +1916,7 @@ async fn serve_scoped(
         if POPUP_SEEN.with(Cell::get) {
             failure["popup_activated_briefly"] = json!(true);
         }
-        return dispatched_outcome(failure);
+        return static_refusal(dispatched_outcome(failure));
     }
     reply
 }
@@ -2114,10 +2128,14 @@ impl InvocationGrant {
         {
             return false;
         }
-        (self.once || self.authorizing_row.is_some())
+        let covered = (self.once || self.authorizing_row.is_some())
             && self.origin == origin
             && self.severity.covers(severity)
-            && hazards.is_subset(&self.hazards)
+            && hazards.is_subset(&self.hazards);
+        if covered && self.once {
+            crate::grant_enforcement::reply_release::untracked_permission();
+        }
+        covered
     }
 }
 
@@ -2193,11 +2211,15 @@ impl Context<'_> {
                     true
                 });
         }
-        once.is_some_and(|grant| grant.covers(origin, severity, &hazards))
+        let covered = once.is_some_and(|grant| grant.covers(origin, severity, &hazards))
             || (!crate::permission_scope::is_worker(self.facts)
                 && self
                     .target()
-                    .covers(self.agent(), origin, severity, &hazards))
+                    .covers(self.agent(), origin, severity, &hazards));
+        if covered {
+            crate::grant_enforcement::reply_release::untracked_permission();
+        }
+        covered
     }
 
     async fn authorize(
@@ -2273,6 +2295,7 @@ impl Context<'_> {
                 .target()
                 .covers(self.agent(), origin, severity, &grant.hazards)
         {
+            crate::grant_enforcement::reply_release::untracked_permission();
             return Ok(grant);
         }
         if self.facts.flow_id.is_some() || crate::browser_held::resuming() {
@@ -2673,7 +2696,7 @@ async fn serve_inner(
     if matches!(action, "launch" | "import_login" | "capture_login") {
         let mut reply = refusal("unsupported_action");
         reply["remedy"] = json!("Load the extension, then use open_tab or claim_tab; login and launch tools apply only to browser:own.");
-        return Err(reply);
+        return Err(static_refusal(reply));
     }
     if action == "revoke_access" {
         let revoke = match args.get("origin").and_then(Value::as_str) {
@@ -2705,23 +2728,27 @@ async fn serve_inner(
                 .revoke(&facts.identity.agent_project_id, &revoke)
         };
         reply["browser"] = json!("user");
-        return Ok(reply);
+        return Ok(provider_metadata(reply));
     }
     let Some(cancel) = planes.cancellations.get(request) else {
-        return Err(refusal("request_not_interruptible"));
+        return Err(static_refusal(refusal("request_not_interruptible")));
     };
     let Some(connection) = bridge.connected_epoch() else {
         if action == "status" {
             target.disconnect();
-            return Ok(json!({"browser":"user","outcome":"ok","connected":false,"tabs":[]}));
+            return Ok(provider_metadata(
+                json!({"browser":"user","outcome":"ok","connected":false,"tabs":[]}),
+            ));
         }
         if action == "close" {
             target.release(route);
-            return Ok(json!({"browser":"user","outcome":"closed","input_dispatched":false}));
+            return Ok(provider_metadata(
+                json!({"browser":"user","outcome":"closed","input_dispatched":false}),
+            ));
         }
         let mut reply = refusal("not_connected");
         reply["remedy"] = json!("Load the Chrome extension and connect its native host, then use open_tab or claim_tab.");
-        return Err(reply);
+        return Err(static_refusal(reply));
     };
     target.synchronize(connection);
     let context = Context {
@@ -2753,16 +2780,16 @@ async fn serve_inner(
             .and_then(|raw| raw.remove("extension_revision"));
         let inventory: Inventory = decode("status_reply", raw)?;
         if inventory.connection_epoch != connection {
-            return Err(read_again(false));
+            return Err(static_refusal(read_again(false)));
         }
         let mut visible = Vec::new();
         let mut state = target.state();
         if state.ended_routes.contains(&route) || state.connection != Some(connection) {
-            return Err(refusal("route_closed"));
+            return Err(static_refusal(refusal("route_closed")));
         }
         for tab in inventory.tabs {
             if tab.tab.is_empty() {
-                return Err(protocol_field_error("status_reply", "tab"));
+                return Err(static_refusal(protocol_field_error("status_reply", "tab")));
             }
             if state
                 .claims
@@ -2778,9 +2805,9 @@ async fn serve_inner(
                 visible.push(json!({"tab":tab.tab,"claim":"unclaimed_handed","interaction_epoch":tab.interaction_epoch}));
             }
         }
-        return Ok(
+        return Ok(provider_metadata(
             json!({"browser":"user","outcome":"ok","connected":true,"connection_epoch":connection,"extension_revision":running,"tabs":visible}),
-        );
+        ));
     }
     if action == "close" {
         let result = invoke(
@@ -2794,7 +2821,9 @@ async fn serve_inner(
         .await;
         target.release(route);
         result?;
-        return Ok(json!({"browser":"user","outcome":"closed","input_dispatched":false}));
+        return Ok(provider_metadata(
+            json!({"browser":"user","outcome":"closed","input_dispatched":false}),
+        ));
     }
     if matches!(action, "open_tab" | "claim_tab") {
         if action == "claim_tab" {
@@ -2808,7 +2837,7 @@ async fn serve_inner(
                 .get(tab)
                 .is_some_and(|owner| *owner != route)
             {
-                return Err(refusal("tab_already_claimed"));
+                return Err(static_refusal(refusal("tab_already_claimed")));
             }
         }
         // `open_tab` with a page URL opens the tab blank and then navigates it
@@ -2827,7 +2856,12 @@ async fn serve_inner(
                     None,
                 )
                 .map_err(|_| refusal("severity_below_floor"))?;
-                Some(context.authorize(&site, severity, BTreeSet::new()).await?)
+                Some(
+                    context
+                        .authorize(&site, severity, BTreeSet::new())
+                        .await
+                        .map_err(static_refusal)?,
+                )
             }
             None => None,
         };
@@ -2860,22 +2894,22 @@ async fn serve_inner(
         .await?;
         let claimed: Claimed = decode("tab_reply", raw)?;
         if claimed.connection_epoch != connection || bridge.connected_epoch() != Some(connection) {
-            return Err(read_again(false));
+            return Err(static_refusal(read_again(false)));
         }
         if action == "claim_tab" && args["tab"] != claimed.tab {
-            return Err(protocol_field_error("tab_reply", "tab"));
+            return Err(static_refusal(protocol_field_error("tab_reply", "tab")));
         }
         {
             let mut state = target.state();
             if state.ended_routes.contains(&route) || state.connection != Some(connection) {
-                return Err(refusal("route_closed"));
+                return Err(static_refusal(refusal("route_closed")));
             }
             if state
                 .claims
                 .get(&claimed.tab)
                 .is_some_and(|owner| *owner != route)
             {
-                return Err(refusal("tab_already_claimed"));
+                return Err(static_refusal(refusal("tab_already_claimed")));
             }
             state.claims.insert(claimed.tab.clone(), route);
             // A newly claimed tab's first reply prints the settlement note again.
@@ -2891,9 +2925,9 @@ async fn serve_inner(
             }
         }
         let (Some(url), Some(once)) = (open_url, once) else {
-            return Ok(
+            return Ok(provider_metadata(
                 json!({"browser":"user","outcome":"ok","tab":claimed.tab,"interaction_epoch":claimed.interaction_epoch,"connection_epoch":connection,"input_dispatched":false}),
-            );
+            ));
         };
         let tab = claimed.tab;
         let navigation = json!({"tab":tab,"url":url});
@@ -2940,13 +2974,16 @@ async fn serve_inner(
                     PeerScope::Eligible
                 },
             )
-            .await?;
+            .await
+            .map_err(static_refusal)?;
         // The next user-browser call is scoped to this site, so name what was authorized.
-        return Ok(json!({"browser":"user","outcome":"ok","origin":site,"input_dispatched":false}));
+        return Ok(provider_metadata(
+            json!({"browser":"user","outcome":"ok","origin":site,"input_dispatched":false}),
+        ));
     }
     let tab = args["tab"].as_str().expect("validated tab");
     if matches!(action, "present" | "resume") {
-        return prompts::control(&context, tab).await;
+        return prompts::control(&context, tab).await.map(provider_metadata);
     }
     // A read issued just after a navigation can arrive before the new
     // document's observer is installed. Wait for it, bounded, rather than
@@ -2965,7 +3002,7 @@ async fn serve_inner(
         && current.committed.url == "about:blank"
         && target.state().unobserved_blank.contains(tab);
     if !created_blank {
-        current.check_observer(None)?;
+        current.check_observer(None).map_err(static_refusal)?;
     }
     if matches!(action, "snapshot" | "screenshot" | "navigate") {
         let site = if action == "navigate" {
@@ -2986,14 +3023,17 @@ async fn serve_inner(
         };
         let once = context
             .authorize_with_peer(&site, severity, BTreeSet::new(), peer)
-            .await?;
+            .await
+            .map_err(static_refusal)?;
         if action == "navigate" {
             return navigate(&context, tab, args, &current, &once).await;
         }
         let observed = context.document(tab).await?;
-        observed.check_observer(Some(current.observer_continuity))?;
+        observed
+            .check_observer(Some(current.observer_continuity))
+            .map_err(static_refusal)?;
         if observed.committed != current.committed || observed.interaction != current.interaction {
-            return Err(read_again(false));
+            return Err(static_refusal(read_again(false)));
         }
         bind_observer_continuity(observed.observer_continuity);
         let settlement = if args["wait"] == "settle" {

@@ -11,6 +11,8 @@ use crate::agent_grants::{ClassificationUse, GrantUse};
 use crate::computer_grants::process_approval::ProcessApprovalUse;
 use crate::CancelHandle;
 
+pub(crate) mod reply_release;
+
 #[derive(Default)]
 pub(crate) struct CallGrants {
     active: std::sync::atomic::AtomicBool,
@@ -166,6 +168,7 @@ pub(crate) fn track_classification(row: &GrantUse) -> Option<Arc<ClassificationU
 }
 
 fn track_grant(row: &GrantUse, classification: Option<Arc<ClassificationUse>>) {
+    reply_release::track(row, classification.as_ref());
     if let (Some(terminal), Some(id)) = (
         crate::TerminalArbiter::current(),
         row.row().elicitation_ref(),

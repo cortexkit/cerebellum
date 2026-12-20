@@ -1,6 +1,7 @@
 //! Owned, bounded continuations; none waits inside another browser queue ticket.
 
 use super::*;
+use grant_enforcement::reply_release::Release;
 use journal::call_records::{
     BrowserResume, CallRecords, DispatchEvidence as CallDispatchEvidence, ScopeIdentity,
     CACHE_MAX_BYTES, CACHE_MAX_REPLIES,
@@ -73,6 +74,7 @@ impl Drop for SettlementGuard {
                 &self.key.1,
                 reply,
                 CallDispatchEvidence::default(),
+                Release::StaticRefusal,
                 wall_clock_ms(),
             );
         }
@@ -141,6 +143,7 @@ impl Tasks {
                 &key.1,
                 reply,
                 CallDispatchEvidence::default(),
+                Release::StaticRefusal,
                 wall_clock_ms(),
             );
             return;
@@ -232,6 +235,7 @@ impl Tasks {
                     &key.1,
                     reply.0,
                     reply.1,
+                    reply.2,
                     wall_clock_ms(),
                 );
                 settlement.fallback = None;
@@ -331,19 +335,27 @@ async fn execute(
     call_key: &str,
     resume: BrowserResume,
     cancel: &CancelHandle,
-) -> (Frame, CallDispatchEvidence) {
+) -> (Frame, CallDispatchEvidence, Release) {
     if !still_live(planes, &resume) {
         let mut reply = resume.frame;
         reply.header.ty = FrameType::Response;
         reply.body=serde_json::to_vec(&json!({"outcome":"not_started","detail":{"consent":"approved","ask_id":resume.ask_id},"remedy":"Approved; call again to run it."})).unwrap();
-        return (reply, CallDispatchEvidence::default());
+        return (
+            reply,
+            CallDispatchEvidence::default(),
+            Release::StaticRefusal,
+        );
     }
     if cancel.is_cancelled() {
         let mut reply = resume.frame;
         reply.header.ty = FrameType::Response;
         reply.body =
             serde_json::to_vec(&json!({"outcome":"not_started","reason":"cancelled"})).unwrap();
-        return (reply, CallDispatchEvidence::default());
+        return (
+            reply,
+            CallDispatchEvidence::default(),
+            Release::StaticRefusal,
+        );
     }
     let (writer, mut replies) = mpsc::channel(16);
     let address = (
@@ -360,6 +372,7 @@ async fn execute(
         call_key: call_key.into(),
         may_cold_navigate: resume.may_cold_navigate,
         dispatch: Arc::new(Mutex::new(None)),
+        reply_release: Default::default(),
     };
     let _ = with_context(
         Some(context.clone()),
@@ -394,11 +407,15 @@ async fn execute(
             ..CallDispatchEvidence::default()
         },
     );
+    let release = match terminal.as_ref().map(|reply| reply.header.ty) {
+        Some(FrameType::Response) => context.reply_release.release(),
+        _ => Release::StaticRefusal,
+    };
     let reply = terminal.unwrap_or_else(|| {
         let mut reply = resume.frame;
         reply.header.ty = FrameType::Response;
         reply.body = serde_json::to_vec(&json!({"outcome":"outcome_unknown"})).unwrap();
         reply
     });
-    (reply, evidence)
+    (reply, evidence, release)
 }

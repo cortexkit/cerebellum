@@ -10,7 +10,8 @@ use crate::authorization::{HazardClass, Severity, OBSERVE};
 use crate::CancelHandle;
 use std::sync::{Arc, OnceLock, Weak};
 
-enum Issuance {
+#[derive(Clone)]
+pub(super) enum Issuance {
     Timed(Arc<WebsiteDeadline>),
     Permanent(Arc<()>),
 }
@@ -24,12 +25,20 @@ impl Issuance {
         }
     }
 
-    fn matches(&self, websites: &WebsiteLeases, row: &AgentGrant) -> bool {
+    pub(super) fn matches(&self, websites: &WebsiteLeases, row: &AgentGrant) -> bool {
         match self {
             Self::Timed(issued) => websites
                 .issuance(row)
                 .is_some_and(|at| Arc::ptr_eq(at, issued)),
             Self::Permanent(issued) => websites.matches_permanent_witness(row, issued),
+        }
+    }
+
+    pub(super) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Timed(a), Self::Timed(b)) => Arc::ptr_eq(a, b),
+            (Self::Permanent(a), Self::Permanent(b)) => Arc::ptr_eq(a, b),
+            _ => false,
         }
     }
 }
@@ -58,12 +67,7 @@ impl ClassificationUse {
         let issuance = if selected.row.temporary_website() {
             selected.issuance.clone().map(Issuance::Timed)
         } else {
-            let mut state = lock(&selected.store.state);
-            state
-                .stored
-                .as_ref()
-                .is_ok_and(|stored| stored.grants.contains(&selected.row))
-                .then(|| Issuance::Permanent(state.websites.permanent_witness(&selected.row)))
+            selected.permanent.clone().map(Issuance::Permanent)
         };
         Some(Arc::new(Self {
             predecessor: predecessor.clone(),
@@ -94,11 +98,7 @@ impl ClassificationUse {
         // The store publishes the successor and the proof under the same lock.
         // A watcher that no longer finds the predecessor can already see its
         // exact successor, if the held answer qualified for a handoff.
-        let selected = match self.successor.get() {
-            Some((row, issued)) => Some((row, issued)),
-            None => self.issuance.as_ref().map(|issued| (self.row(), issued)),
-        };
-        let Some((row, issued)) = selected else {
+        let Some((row, issued)) = self.selected() else {
             return false;
         };
         if matches!(issued, Issuance::Timed(_)) {
@@ -109,6 +109,13 @@ impl ClassificationUse {
 
     pub(crate) fn row(&self) -> &AgentGrant {
         self.predecessor.row()
+    }
+
+    pub(super) fn selected(&self) -> Option<(&AgentGrant, &Issuance)> {
+        match self.successor.get() {
+            Some((row, issued)) => Some((row, issued)),
+            None => self.issuance.as_ref().map(|issued| (self.row(), issued)),
+        }
     }
 }
 

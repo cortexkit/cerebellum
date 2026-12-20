@@ -545,15 +545,40 @@ impl CallRecordStorage for FilesystemCallRecordStorage {
 
 /// A terminal reply held in memory so a resend gets the same bytes.
 #[derive(Debug, Clone)]
-pub struct CachedReply {
+pub struct CachedReply(Arc<RetainedReply>);
+
+#[derive(Debug, Clone)]
+struct RetainedReply {
     frame: Frame,
-    pub(crate) action: Option<ReplayAction>,
+    action: Option<ReplayAction>,
+    release: crate::grant_enforcement::reply_release::Release,
+    outcome: Option<String>,
 }
 
 impl CachedReply {
+    pub(crate) fn action(&self) -> Option<&ReplayAction> {
+        self.0.action.as_ref()
+    }
+
+    pub(crate) fn outcome(&self) -> Option<&str> {
+        self.0.outcome.as_deref()
+    }
+
+    pub(crate) fn permits_disclosure(&self) -> bool {
+        !matches!(self.action(), Some(ReplayAction::UserBrowser { .. }))
+            || self.0.release.permits_disclosure()
+    }
+
+    fn replace_with_handoff_result(&mut self, result: &Value, outcome: Option<String>) {
+        let reply = Arc::make_mut(&mut self.0);
+        reply.frame.body = serde_json::to_vec(result).expect("handoff result serializes");
+        reply.release = crate::grant_enforcement::reply_release::Release::ProviderMetadata;
+        reply.outcome = outcome;
+    }
+
     /// The recorded reply, readdressed to the request now being answered.
     pub fn readdressed(&self, ver: u8, channel: u16, epoch: u32, corr: u64) -> Frame {
-        let mut frame = self.frame.clone();
+        let mut frame = self.0.frame.clone();
         frame.header.ver = ver;
         frame.header.channel = channel;
         frame.header.epoch = epoch;
@@ -563,8 +588,8 @@ impl CachedReply {
 
     /// The reply body as JSON, when it is a result rather than an error.
     pub fn result(&self) -> Option<Value> {
-        (self.frame.header.ty == FrameType::Response)
-            .then(|| serde_json::from_slice(&self.frame.body).ok())
+        (self.0.frame.header.ty == FrameType::Response)
+            .then(|| serde_json::from_slice(&self.0.frame.body).ok())
             .flatten()
     }
 }
@@ -612,6 +637,14 @@ pub struct DispatchEvidence {
 }
 
 impl Settlement {
+    pub(crate) fn with_release(
+        mut self,
+        release: crate::grant_enforcement::reply_release::Release,
+    ) -> Self {
+        Arc::make_mut(&mut self.reply.0).release = release;
+        self
+    }
+
     /// Read the facts to record from the call's terminal frame and what the
     /// handler observed.
     ///
@@ -619,10 +652,12 @@ impl Settlement {
     /// that put text where a code belongs records nothing for it.
     pub fn from_reply(frame: &Frame, evidence: DispatchEvidence) -> Self {
         let body: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
-        let reply = CachedReply {
+        let reply = CachedReply(Arc::new(RetainedReply {
             frame: frame.clone(),
             action: None,
-        };
+            release: Default::default(),
+            outcome: None,
+        }));
         let is_error = frame.header.ty == FrameType::Error;
         let structured = body.get("structuredContent").unwrap_or(&body);
         let outcome = if is_error {
@@ -825,9 +860,8 @@ pub enum Lookup {
 
 /// The `tool.withdraw` answer for a recorded call.
 ///
-/// A function of the record alone, never of live state such as whether a
-/// question is still open, so every permitted caller and every repeat gets the
-/// same bytes.
+/// A completed Your Chrome call keeps its outcome even if its original
+/// permissions no longer allow the result body to be disclosed.
 pub fn withdraw_answer(snapshot: &CallSnapshot) -> Value {
     match snapshot.state {
         CallState::Started | CallState::Unknown => {
@@ -844,7 +878,12 @@ pub fn withdraw_answer(snapshot: &CallSnapshot) -> Value {
         // The call only asked a person. The withdrawal handler releases any
         // pending browser continuation before returning this answer.
         CallState::Asked => json!({"answer": "withdrawn"}),
-        CallState::Replied => match snapshot.reply.as_ref().and_then(CachedReply::result) {
+        CallState::Replied => match snapshot
+            .reply
+            .as_ref()
+            .filter(|reply| reply.permits_disclosure())
+            .and_then(CachedReply::result)
+        {
             Some(result) => {
                 json!({"answer": "completed", "result": result, "result_retained": true})
             }
@@ -1445,7 +1484,7 @@ impl CallRecords {
                         && original.agent == caller.agent
                         && entry.reply.as_ref().is_none_or(|reply| {
                             caller.name.is_some()
-                                && reply.action.is_some()
+                                && reply.action().is_some()
                                 && (!caller.is_ability() || caller.agent.is_some())
                         })
                 }
@@ -1537,8 +1576,9 @@ impl CallRecords {
             settlement.state = entry.record.state;
             settlement.outcome = entry.record.outcome.clone();
             settlement.refusal_reason = entry.record.refusal_reason.clone();
-            settlement.reply.frame.body =
-                serde_json::to_vec(&result).expect("handoff result serializes");
+            settlement
+                .reply
+                .replace_with_handoff_result(&result, settlement.outcome.clone());
         } else if let Some((state, outcome)) = entry
             .record
             .handoff
@@ -1573,11 +1613,12 @@ impl CallRecords {
         }
         let record = entry.record.clone();
         let _ = self.write(inner, &record, now_ms);
-        let size = settlement.reply.frame.body.len();
+        let size = settlement.reply.0.frame.body.len();
         if size <= CACHE_MAX_REPLY_BYTES {
             if let Some(entry) = inner.entries.get_mut(&ticket.key) {
-                settlement.reply.action =
-                    entry.replay_tool.as_ref().map(|tool| tool.action.clone());
+                let reply = Arc::make_mut(&mut settlement.reply.0);
+                reply.action = entry.replay_tool.as_ref().map(|tool| tool.action.clone());
+                reply.outcome = entry.record.outcome.clone();
                 entry.reply = Some(settlement.reply);
                 entry.reply_bytes = size;
                 entry.cached_at = Some(Instant::now());

@@ -214,7 +214,8 @@ async fn input_inner(
             peer,
             SiteUse::Classification,
         )
-        .await?;
+        .await
+        .map_err(static_refusal)?;
     let mut classification_commands = flattened_document();
     if action == "click_point" {
         classification_commands.splice(
@@ -407,14 +408,16 @@ async fn input_inner(
                 peer,
                 SiteUse::Upgrade(read_grant.classification.as_ref()),
             )
-            .await?
+            .await
+            .map_err(static_refusal)?
     };
     let mut destination_grants = BTreeMap::new();
     for destination in destinations.iter().flatten() {
         if destination != &frame.origin && !destination_grants.contains_key(destination) {
             let grant = context
                 .authorize(destination, severity, hazards.clone())
-                .await?;
+                .await
+                .map_err(static_refusal)?;
             destination_grants.insert(destination.clone(), grant);
         }
     }

@@ -1363,6 +1363,7 @@ async fn resume_and_withdrawal_race_produce_exactly_one_result() {
                     "held-navigation",
                     result,
                     Default::default(),
+                    Default::default(),
                     wall_clock_ms(),
                 )
                 .unwrap();

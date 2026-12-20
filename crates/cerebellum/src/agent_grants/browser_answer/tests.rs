@@ -940,7 +940,7 @@ fn seed_browse(store: &Arc<AgentGrants>, timed: bool, hazards: Vec<HazardClass>)
 
 #[test]
 fn only_armed_classification_follows_one_exact_timed_or_permanent_replacement() {
-    use crate::agent_grants::ClassificationUse;
+    use crate::agent_grants::{ClassificationUse, WebsiteReleaseUse};
     for (old_timed, new_timed) in [(true, true), (true, false), (false, true)] {
         let storage = Arc::new(CountedStorage::default());
         let wall = Arc::new(ManualWallClock::at(T));
@@ -968,6 +968,8 @@ fn only_armed_classification_follows_one_exact_timed_or_permanent_replacement() 
             BrowserAnswerWrite::Applied(vec![old.row().id.clone()])
         );
         assert!(read.is_live());
+        let release = [old.website_release_use(Some(&read)).unwrap()];
+        assert!(WebsiteReleaseUse::all_live(&release));
         assert!(
             !old.is_live(),
             "the original grant does not follow the handoff"
@@ -1013,7 +1015,23 @@ fn only_armed_classification_follows_one_exact_timed_or_permanent_replacement() 
             );
         }
         assert!(!read.is_live(), "a handoff cannot follow a later rewrite");
+        assert!(!WebsiteReleaseUse::all_live(&release));
     }
+}
+
+#[test]
+fn release_evidence_does_not_acquire_a_witness_after_row_selection() {
+    use crate::agent_grants::{ClassificationUse, WebsiteReleaseUse};
+    let storage = Arc::new(CountedStorage::default());
+    let store = Arc::new(open(&storage));
+    let old = seed_browse(&store, false, vec![]);
+    assert_eq!(
+        store.upsert(old.row().clone(), store.now_ms()).unwrap(),
+        old.row().id
+    );
+    let reader = ClassificationUse::new(&old).unwrap();
+    let proof = [old.website_release_use(Some(&reader)).unwrap()];
+    assert!(!WebsiteReleaseUse::all_live(&proof));
 }
 
 #[test]

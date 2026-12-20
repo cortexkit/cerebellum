@@ -161,7 +161,14 @@ async fn resumed_notices_use_settled_codes_and_the_pulled_event_id() {
         )
         .unwrap();
         calls
-            .finish_browser_request(owner, "call:resume", frame, Default::default(), 102)
+            .finish_browser_request(
+                owner,
+                "call:resume",
+                frame,
+                Default::default(),
+                Default::default(),
+                102,
+            )
             .unwrap();
         settle().await;
         let writes = fake.writes.lock().unwrap();

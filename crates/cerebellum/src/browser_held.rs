@@ -19,6 +19,7 @@ pub(crate) struct ResumeContext {
     call_key: String,
     may_cold_navigate: bool,
     dispatch: Arc<std::sync::Mutex<Option<DispatchEvidence>>>,
+    reply_release: Arc<grant_enforcement::reply_release::Collector>,
 }
 
 pub(crate) fn resuming() -> bool {
@@ -29,6 +30,12 @@ pub(crate) fn context() -> Option<ResumeContext> {
     RESUMING.try_with(Clone::clone).ok()
 }
 
+pub(crate) fn reply_release() -> Option<Arc<grant_enforcement::reply_release::Collector>> {
+    RESUMING
+        .try_with(|context| Arc::clone(&context.reply_release))
+        .ok()
+}
+
 #[cfg(test)]
 pub(crate) fn resume_context_for_test() -> ResumeContext {
     ResumeContext {
@@ -36,6 +43,7 @@ pub(crate) fn resume_context_for_test() -> ResumeContext {
         call_key: "resume-test".into(),
         may_cold_navigate: false,
         dispatch: Arc::new(std::sync::Mutex::new(None)),
+        reply_release: Default::default(),
     }
 }
 

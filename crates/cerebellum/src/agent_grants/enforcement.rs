@@ -17,6 +17,8 @@ use super::{
 };
 
 pub(super) mod classification;
+mod release;
+pub(crate) use release::WebsiteReleaseUse;
 
 #[derive(Clone)]
 pub enum GrantDemand {
@@ -116,7 +118,14 @@ struct GrantUseState {
     row: AgentGrant,
     demand: GrantDemand,
     issuance: Option<Arc<super::WebsiteDeadline>>,
+    permanent: Option<Arc<()>>,
 }
+
+type SelectedGrant = (
+    AgentGrant,
+    Option<Arc<super::WebsiteDeadline>>,
+    Option<Arc<()>>,
+);
 
 impl PartialEq for GrantUse {
     fn eq(&self, other: &Self) -> bool {
@@ -390,12 +399,13 @@ impl AgentGrants {
                 }
             });
         }
-        row.map(|(row, issuance)| GrantUse {
+        row.map(|(row, issuance, permanent)| GrantUse {
             inner: Arc::new(GrantUseState {
                 store: Arc::clone(self),
                 row,
                 demand,
                 issuance,
+                permanent,
             }),
         })
         .filter(|used| used.inner.issuance.is_none() || used.is_live())
@@ -429,11 +439,40 @@ impl AgentGrants {
         holder: &GrantHolder,
         demand: &GrantDemand,
         eligible: impl Fn(&AgentGrant) -> bool,
-    ) -> Option<super::LiveGrant> {
+    ) -> Option<SelectedGrant> {
         let target = match demand {
             GrantDemand::Browser { target, .. } => Some(*target),
             GrantDemand::App { .. } | GrantDemand::Takeover => None,
         };
+        if target == Some(BrowserTarget::UserBrowser) {
+            // Browser demands are pure comparisons. Select the row and its
+            // issuance together, so even an identical replacement cannot lend
+            // a new witness to a caller that used the previous row.
+            let mut state = lock(&self.state);
+            state.websites.refresh(self);
+            let now = self.now_ms();
+            let row = state
+                .stored
+                .as_ref()
+                .ok()?
+                .grants
+                .iter()
+                .filter(|row| {
+                    row.holder == *holder
+                        && row.browser_target == target
+                        && self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
+                        && self.usable_row(row, now)
+                        && (!row.temporary_website() || state.websites.issuance(row).is_some())
+                        && eligible(row)
+                        && demand.covers(row)
+                })
+                .max_by(|left, right| compare_specificity(left, right))?
+                .clone();
+            let issuance = state.websites.issuance(&row).cloned();
+            let permanent =
+                (!row.temporary_website()).then(|| state.websites.permanent_witness(&row));
+            return Some((row, issuance, permanent));
+        }
         let rows = self
             .live_grants(self.now_ms(), |row| {
                 row.holder == *holder && row.browser_target == target
@@ -446,11 +485,8 @@ impl AgentGrants {
                         || row.is_usable(self.now_ms(), self.machine_uuid.as_deref()))
                     && demand.covers(row)
             })
-            .max_by(|(left, _), (right, _)| {
-                specificity(&left.subject)
-                    .cmp(&specificity(&right.subject))
-                    .then_with(|| right.id.cmp(&left.id))
-            })
+            .max_by(|(left, _), (right, _)| compare_specificity(left, right))
+            .map(|(row, issuance)| (row, issuance, None))
     }
 }
 
@@ -468,4 +504,10 @@ fn specificity(subject: &GrantSubject) -> (u8, usize) {
         GrantSubject::Domain(domain) => (1, domain.len()),
         GrantSubject::WholeComputer | GrantSubject::AllSites => (0, 0),
     }
+}
+
+fn compare_specificity(left: &AgentGrant, right: &AgentGrant) -> std::cmp::Ordering {
+    specificity(&left.subject)
+        .cmp(&specificity(&right.subject))
+        .then_with(|| right.id.cmp(&left.id))
 }

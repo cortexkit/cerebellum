@@ -113,6 +113,7 @@ impl Context<'_> {
                 {
                     continue;
                 }
+                crate::grant_enforcement::reply_release::untracked_permission();
                 match row.subject {
                     StandingSubject::Origin(origin) => policy.origins.insert(origin),
                     StandingSubject::Domain(domain) => policy.domains.insert(domain),
