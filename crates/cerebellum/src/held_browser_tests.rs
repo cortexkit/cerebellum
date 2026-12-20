@@ -13,9 +13,10 @@ use crate::snapshot_store::{
 };
 use std::sync::{atomic::AtomicUsize, Mutex};
 
+#[path = "held_browser_approval_snapshot_tests.rs"]
+mod approval_snapshot;
 #[path = "held_browser_press_key_tests.rs"]
-mod press_key;
-
+pub(crate) mod press_key;
 #[path = "held_browser_website_pending_tests.rs"]
 mod website_pending;
 
@@ -24,17 +25,18 @@ const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 #[derive(Default)]
-struct Page {
+pub(crate) struct Page {
     navigation_attempts: AtomicUsize,
-    navigations: AtomicUsize,
-    inputs: AtomicUsize,
-    submits: AtomicUsize,
+    pub(crate) navigations: AtomicUsize,
+    pub(crate) inputs: AtomicUsize,
+    pub(crate) submits: AtomicUsize,
     document_replaced: AtomicUsize,
     private_redirect: std::sync::atomic::AtomicBool,
     crashed: std::sync::atomic::AtomicBool,
     gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     navigation_started: tokio::sync::Notify,
-    url: Mutex<String>,
+    pub(crate) url: Mutex<String>,
+    pub(crate) peer: Mutex<Option<std::net::IpAddr>>,
 }
 
 struct Browser(Arc<Page>);
@@ -84,7 +86,7 @@ impl OwnedBrowserProcess for Browser {
         _: &str,
         _: u64,
     ) -> Result<CommittedDocument, NavigationDriveError> {
-        Ok(CommittedDocument::new(
+        let mut document = CommittedDocument::new(
             self.0.url.lock().unwrap().clone(),
             1,
             if self.0.document_replaced.load(Ordering::SeqCst) == 0 {
@@ -92,7 +94,9 @@ impl OwnedBrowserProcess for Browser {
             } else {
                 "new-loader"
             },
-        ))
+        );
+        document.network.remote_ip_address = *self.0.peer.lock().unwrap();
+        Ok(document)
     }
     fn snapshot(
         &mut self,
@@ -172,9 +176,11 @@ impl OwnedBrowserProcess for Browser {
             || matches!(target.expected.implicit_submit, Some(Ok(_)));
         let navigation = if target.key == crate::browser::keys::Key::Enter && submits {
             self.0.submits.fetch_add(1, Ordering::SeqCst);
-            *self.0.url.lock().unwrap() = "https://example.com/submitted".into();
+            let mut url = self.0.url.lock().unwrap();
+            let origin = crate::classification::canonical_origin_from_url(&url).unwrap();
+            *url = format!("{origin}/submitted");
             let mut tracker = browser::Tracker::default();
-            tracker.url_final = Some("https://example.com/submitted".into());
+            tracker.url_final = Some(url.clone());
             tracker.load_observed = true;
             ClickNavigation::MainFrame(Box::new(tracker))
         } else {
@@ -227,26 +233,39 @@ async fn fixture_with_consent(
     } else {
         consent.raises("browser-card");
     }
-    let (planes, page, storage) = fixture_service(&consent, config).await;
+    let (planes, page, storage) = fixture_service(&consent, config, None).await;
     (planes, consent, page, storage)
 }
 
-async fn fixture_service(
+pub(crate) async fn fixture_service(
     consent: &tests::ScriptedConsent,
     config: BrowserConfig,
+    grants: Option<Arc<agent_grants::AgentGrants>>,
 ) -> (
     Planes,
     Arc<Page>,
     journal::call_records::InMemoryCallRecordStorage,
 ) {
-    let mut planes = attach_consent(
-        Planes::with_browser_config_journaling(
-            Arc::new(HealthState::new()),
-            Some(config),
-            JournalPersistence::Isolated,
-        ),
-        consent,
+    let mut planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        Some(config),
+        JournalPersistence::Isolated,
     );
+    // The consent desk timestamps each answer on the grant store's clock.
+    // Install the final store before the desk captures that clock.
+    planes = if let Some(grants) = grants {
+        planes.management = Arc::new(
+            ManagementPlane::new(Arc::new(management::PlatformResolver::new()))
+                .with_signed_in_domains(Arc::clone(&planes.signed_in))
+                .with_agent_grants(grants),
+        );
+        planes.with_synthetic_browser_dispatch().with_cingulate(
+            Arc::new(Arc::clone(&consent.script)),
+            Arc::new(consent.store()),
+        )
+    } else {
+        attach_consent(planes, consent)
+    };
     let storage = journal::call_records::InMemoryCallRecordStorage::new();
     planes.calls = Arc::new(journal::call_records::CallRecords::open(
         Box::new(storage.clone()),
@@ -338,12 +357,8 @@ async fn agent_browser_fence_on_open_prevents_consent_request() {
         .then(CONSENT_REQUEST, Reply::Transport);
     let (_scratch, store) =
         crate::agent_grants::fenced_fixture::store_fenced_on_open(&consent.script);
-    let (mut planes, page, _) =
-        fixture_service(&consent, Planes::short_test_browser_config()).await;
-    planes.management = Arc::new(
-        ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
-            .with_agent_grants(store),
-    );
+    let (planes, page, _) =
+        fixture_service(&consent, Planes::short_test_browser_config(), Some(store)).await;
 
     let reply = decode(exchange(&planes, 8, 3, recovery_navigation()).await);
     assert_eq!(consent.script.opens(), 1);

@@ -901,6 +901,8 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
         .accept_execution_reports()
         .advertise_answer_uptime();
     let fixture = Fixture::scripted(&script);
+    fixture.planes.approvals.write().unwrap().website_access =
+        crate::website_access::WebsiteAccessMode::FullSite;
     bind_run(&fixture, true).await;
     let open = json!({"browser":"user","action":"open_tab","url":"https://example.com/start"});
     script
@@ -933,16 +935,16 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     .unwrap();
     assert!(saved[0].lifecycle.user_browser_detached);
     let intent = saved[0].lifecycle.user_browser_grant.as_ref().unwrap();
-    assert_eq!(intent.severity, Severity::new(3, false, false));
-    assert!(intent.hazards.is_empty());
+    assert_eq!(intent.severity, Severity::new(4, true, true));
+    assert_eq!(intent.hazards, BTreeSet::from(HazardClass::ALL));
     let card = &script.calls()[0].1;
     assert_eq!(
         card["prompt"],
-        "Allow use of https://example.com in your Chrome?"
+        "Your Chrome: allow Full site access, including sign-in and payment forms?"
     );
     assert_eq!(
         card["scope"],
-        json!({"browser":"user","origins":["https://example.com"],"severity_tier":3,"hazards":[]})
+        json!({"browser":"user","origins":["https://example.com"],"severity_tier":4,"hazards":HazardClass::ALL})
     );
     for scope in script.scopes() {
         assert_eq!(scope.scope_ref, "card-tests");
@@ -957,6 +959,8 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     // The next browser request already has a queue position when it drains
     // approval. The original held action must not block that request while
     // waiting behind its queue position.
+    fixture.planes.approvals.write().unwrap().website_access =
+        crate::website_access::WebsiteAccessMode::ByLevel;
     let store = fixture.planes.management.agent_grants();
     let answered_at = store.now_ms();
     assert!(store.live_rows(None, answered_at).unwrap().is_empty());
@@ -979,9 +983,10 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     assert_eq!(structured(&retry)["outcome"], "ok", "{retry}");
     let rows = store.live_rows(None, store.now_ms()).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].max_level, 3);
-    assert!(rows[0].hazards.is_empty());
-    assert_eq!(rows[0].expires_at_ms, Some(answered_at + 1_800_000));
+    let row = &rows[0];
+    assert_eq!(row.max_level, 4);
+    assert_eq!(row.hazards, HazardClass::ALL);
+    assert_eq!(row.expires_at_ms, Some(answered_at + 1_800_000));
     let opened = structured(&retry)["tab"].as_str().unwrap();
     assert_eq!(
         fixture.state.lock().unwrap().tabs[opened].url,
@@ -1448,9 +1453,11 @@ mod waiting_site_card {
     /// Two cards a waiting call can leave open.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Case {
-        /// A first read, on a card that also offers access to public sites.
+        /// A first read, on a card offering Full site access on the site and
+        /// Edit on eligible public sites.
         Mixed,
-        /// A head agent asks ahead to edit a site it can already read.
+        /// A Fonso with read access requests Edit before changing a field.
+        /// Its settings offer Full site access for that site.
         Partial,
     }
 
@@ -1463,6 +1470,7 @@ mod waiting_site_card {
         }));
         let fixture = Fixture::scripted(script);
         *fixture.planes.approvals.write().unwrap() = crate::settings::ApprovalSettings {
+            website_access: crate::website_access::WebsiteAccessMode::FullSite,
             user_browser_all_sites: true,
             ..Default::default()
         };
@@ -1587,21 +1595,22 @@ mod waiting_site_card {
             panic!("{case:?}: one card: {requests:?}")
         };
         assert_eq!(
-            card["prompt"], "Allow use of https://example.com in your Chrome?",
+            card["prompt"],
+            match case {
+                Case::Mixed => "Your Chrome: allow Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?",
+                Case::Partial => "Your Chrome: switch to Full site access, including sign-in and payment forms?",
+            },
             "{case:?}"
         );
         assert_eq!(
             card["scope"],
-            json!({"browser":"user","origins":[SITE],"severity_tier":3,"hazards":[]}),
+            json!({"browser":"user","origins":[SITE],"severity_tier":4,"hazards":HazardClass::ALL}),
             "{case:?}"
         );
         let options = card["options"].as_array().unwrap();
         let site = options.iter().find(|o| o["id"] == "allow_30m").unwrap();
-        assert_eq!(site["label"], "Allow on example.com for 30 minutes");
-        assert_eq!(
-            site["detail"],
-            "Up to filling in forms and other changes that can be undone."
-        );
+        assert_eq!(site["label"], "Allow on example.com for up to 30 minutes");
+        assert_eq!(site["detail"], "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.");
         assert_eq!(
             options.iter().any(|o| o["id"] == "allow_all_sites_30m"),
             case == Case::Mixed,

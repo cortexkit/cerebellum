@@ -111,13 +111,13 @@ impl Fixture {
         store.live_rows(None, store.now_ms()).unwrap()
     }
 
-    fn registry_path(&self) -> std::path::PathBuf {
+    pub(super) fn registry_path(&self) -> std::path::PathBuf {
         self.root.join("registry.json")
     }
 
     /// The effect as the live desk, the saved bytes and a re-opened desk
     /// each read it. All three must agree.
-    fn effect(&self, id: &str) -> Option<WebsiteEffect> {
+    pub(super) fn effect(&self, id: &str) -> Option<WebsiteEffect> {
         let live = self
             .planes
             .consent
@@ -1061,14 +1061,36 @@ async fn rollback_asked_ahead_has_no_grant_when_the_memory_record_is_lost() {
 #[tokio::test]
 async fn legacy_batch_with_one_conflicting_row_inserts_neither_site() {
     let fixture = Fixture::new(false);
-    fixture.raised("legacy");
-    let opened = fixture
-        .call(
-            crate::management::OPEN_GRANT,
-            json!({"origins":[FIRST,SECOND],"hazards":[]}),
+    let facts = fixture.planes.routes.get(4, 1).unwrap();
+    let (_, question) = fixture
+        .planes
+        .management
+        .open_in_call_browser_grant(
+            &facts.identity.conversation_key,
+            vec![FIRST.into(), SECOND.into()],
+            vec![],
+            None,
+            Some("browser-tests"),
         )
-        .await;
-    assert_eq!(opened["ask_id"], "legacy");
+        .await
+        .unwrap();
+    let question = question.unwrap();
+    let live = fixture.live();
+    let mut session = fixture.planes.consent.session(&live).await.unwrap();
+    fixture.raised("legacy");
+    let (id, _) = raise(
+        &fixture.planes.management,
+        &fixture.planes.consent,
+        &live,
+        &mut session,
+        WebsiteTiming::InAdvance,
+        &question,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(id, "legacy");
     let conflicting = fixture.grant(GrantSubject::Origin(SECOND.into()), None);
     let writes = fixture.writes();
     fixture

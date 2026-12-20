@@ -2193,11 +2193,9 @@ async fn serve_browser_with_consent_inner(
     else {
         return Ok(reply);
     };
-    let approvals = planes.approval_settings();
-    if let Err(error) = question.bind_holder_for_website_approval(
-        permission_scope::minting_holder(facts),
-        approvals.browser_all_sites,
-    ) {
+    if let Err(error) =
+        question.bind_holder_for_website_approval(permission_scope::minting_holder(facts))
+    {
         error.apply_to_reply(
             &mut reply,
             planes.management.unified_agent_grants().map(Arc::as_ref),
@@ -2238,18 +2236,26 @@ async fn serve_browser_with_consent_inner(
             return planes.browser.finish_reply(capability.name(), reply);
         }
     };
-    let (id, completion) = match browser_consent::raise(
-        &planes.management,
-        &planes.consent,
-        &live,
-        &mut session,
-        browser_consent::WebsiteTiming::InCall,
-        &question,
-        detached,
-        approvals.device_check,
-    )
-    .await
-    {
+    let approvals = planes.approval_settings();
+    let timing = browser_consent::WebsiteTiming::InCall;
+    let raised = async {
+        planes
+            .management
+            .freeze_browser_offer(&mut question, &session, timing, approvals)?;
+        browser_consent::raise(
+            &planes.management,
+            &planes.consent,
+            &live,
+            &mut session,
+            timing,
+            &question,
+            detached,
+            approvals.device_check,
+        )
+        .await
+    }
+    .await;
+    let (id, completion) = match raised {
         Ok(raised) => raised,
         Err(ending) => {
             browser_consent::settle_failed(

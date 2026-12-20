@@ -14,6 +14,10 @@ use std::time::Duration;
 /// arrives after the call returned is remembered for the agent's retry.
 pub(crate) const LOGIN_CARD_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
+/// Cingulate counts Unicode scalar values, not bytes, and rejects the whole
+/// request if any option label exceeds this limit. Option details are uncapped.
+pub(crate) const MAX_OPTION_LABEL_CHARS: usize = 200;
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Effect {

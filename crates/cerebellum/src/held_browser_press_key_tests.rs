@@ -23,7 +23,7 @@ async fn read_input_at(
     read_control_at(planes, origin, "input", field_attributes, override_action).await
 }
 
-async fn read_control_at(
+pub(crate) async fn read_control_at(
     planes: &Planes,
     origin: &str,
     tag: &str,
@@ -98,11 +98,11 @@ async fn read_control_at(
         .unwrap()
 }
 
-fn key(read: &Value, reference: &str, key: &str, call: &str) -> Value {
+pub(crate) fn key(read: &Value, reference: &str, key: &str, call: &str) -> Value {
     json!({"name":"browser_use","call_key":call,"arguments":{"action":"press_key","ref":reference,"snapshot_id":read["snapshot_id"],"key":key}})
 }
 
-fn model_body(reply: &Value) -> &Value {
+pub(crate) fn model_body(reply: &Value) -> &Value {
     reply.get("structuredContent").unwrap_or(reply)
 }
 
@@ -286,9 +286,7 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
             assert!(
                 request["options"].as_array().unwrap().iter().any(|option| {
                     option["id"] == "allow_30m"
-                        && option["detail"]
-                            .as_str()
-                            .is_some_and(|detail| detail.contains("filling in forms"))
+                        && option["detail"] == "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts."
                 }),
                 "{request}"
             );

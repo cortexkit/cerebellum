@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn click(tab: &str, snapshot: &Value, reference: &str) -> Value {
+pub(crate) fn click(tab: &str, snapshot: &Value, reference: &str) -> Value {
     json!({"browser":"user","action":"click","tab":tab,"snapshot_id":snapshot["snapshot_id"],"ref":reference,"intent":"press Go","severity":{"tier":2,"credential":false,"financial":false}})
 }
 

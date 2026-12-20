@@ -22,7 +22,7 @@ use crate::browser::dom_layout::{self, DomLandmark};
 use crate::browser::navigation::{classify_flattened_document, snapshot_from_capture};
 use crate::browser::state_text::{self, Filters, RenderInput, Zoom};
 use crate::browser_standing_grants::{always_subject, RevokeTarget, StandingBrowserGrants};
-use crate::cingulate_client::card::{CardKind, GrantCardRequest};
+use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{Apply, ApplyFailed, Detach, Ending, InCall, RaisedCard};
 #[cfg(test)]
 use crate::cingulate_client::subject;
@@ -1003,14 +1003,13 @@ fn invalid(field: &str, reason: &str) -> Value {
 /// An unanswered user-browser site card chooses `deny`.
 const SITE_DENY: &str = "deny";
 
-/// The consent card asking the person whether the agent may use their own
+/// A legacy card fixture asking the person whether the agent may use their own
 /// signed-in Chrome on `origin`, at severity `tier` with `hazards`. "Always
 /// on this site" is offered only when `standing`: this route's agent may hold
 /// standing grants and the grant store can record one.
 ///
-/// The card's params are sent to Cingulate (see
-/// `cingulate_client::card::GrantCardRequest::user_browser_site`), and the id the agent and the
-/// standing grant are given is the elicitation id Cingulate returns.
+/// `GrantCardRequest::user_browser_site` builds the params sent to Cingulate.
+/// The agent and the standing grant use the elicitation id Cingulate returns.
 #[cfg(test)]
 pub(crate) fn site_question(
     origin: &str,
@@ -1034,6 +1033,7 @@ pub(crate) fn site_question(
     site_question_with_choices(origin, tier, hazards, &choices, false)
 }
 
+#[cfg(test)]
 pub(crate) fn site_question_with_choices(
     origin: &str,
     tier: u8,
@@ -1116,6 +1116,7 @@ pub(crate) fn site_question_with_choices(
 /// The option's main line when the card carries hazards: the ceiling's own
 /// words plus the sensitive forms, so the person sees them without opening
 /// Details. A lasting-changes card keeps saying lasting changes.
+#[cfg(test)]
 fn site_hazard_detail(tier: u8, hazards: &BTreeSet<HazardClass>) -> Option<String> {
     let sensitive_forms = match (
         hazards.contains(&HazardClass::CredentialFormSubmit),
@@ -1143,6 +1144,7 @@ fn site_hazard_detail(tier: u8, hazards: &BTreeSet<HazardClass>) -> Option<Strin
     (!forms.is_empty()).then(|| format!("{reach}, including {}.", forms.join(" and ")))
 }
 
+#[cfg(test)]
 fn site_hazard_words(hazard: &str) -> &'static str {
     match hazard {
         "credential_form_submit" => "submitting sign-in forms",
@@ -1152,8 +1154,7 @@ fn site_hazard_words(hazard: &str) -> &'static str {
     }
 }
 
-/// Both site answers cover reversible changes even when a read raised the
-/// card. Lasting changes need a higher ceiling; hazards are granted separately.
+/// A legacy card offered reversible changes even when a read raised the card.
 pub(crate) fn site_grant_tier(tier: u8) -> u8 {
     tier.max(authorization::MUTATE_REVERSIBLE)
 }
@@ -2278,49 +2279,26 @@ impl Context<'_> {
         if self.facts.flow_id.is_some() || crate::browser_held::resuming() {
             return Err(refusal("consent_unavailable"));
         }
-        let can_record = self.planes.management.unified_agent_grants().map_or_else(
+        let store = self
+            .planes
+            .management
+            .unified_agent_grants()
+            .map(Arc::as_ref);
+        let can_record = store.map_or_else(
             || self.target().grants.can_record(),
             |store| store.can_record(),
         );
-        let holder = crate::permission_scope::minting_holder(self.facts);
-        let approvals = self.planes.approval_settings();
-        let offer_all_sites = approvals.user_browser_all_sites && peer == PeerScope::Eligible;
-        let choices = crate::permission_cards::user_browser_choices(
-            &[origin.into()],
-            &grant.hazards,
-            severity,
-            holder.as_ref(),
-            can_record,
-            offer_all_sites,
-        );
-        let body = site_question_with_choices(
-            origin,
-            severity.tier,
-            &grant.hazards,
-            &choices,
-            offer_all_sites,
-        );
-        crate::permission_cards::require_grant_choice(&body, holder.as_ref()).map_err(|error| {
+        let holder = crate::permission_scope::minting_holder(self.facts)
+            .ok_or_else(|| refusal("no_grant_holder"))?;
+        if !can_record {
+            let error = crate::permission_cards::GrantCardRefusal::GrantStoreUnavailable;
             let mut reply = refusal(error.reason());
-            let store = self
-                .planes
-                .management
-                .unified_agent_grants()
-                .map(Arc::as_ref);
             if let Some(remedy) = error.pending_recovery_remedy(store) {
                 reply["remedy"] = json!(remedy);
             }
-            reply
-        })?;
+            return Err(reply);
+        }
         register(self.planes);
-        let card = GrantCardRequest::user_browser_site(
-            &body,
-            CONSENT_DEADLINE,
-            crate::call_context::current_call_key().as_deref(),
-            None,
-        )
-        .map_err(|_| consent_unavailable(&Ending::DeliveryFailed))?
-        .with_device_check(approvals.device_check);
         let live = crate::browser_consent::live(
             self.facts,
             self.planes,
@@ -2334,18 +2312,16 @@ impl Context<'_> {
             .session(&live)
             .await
             .map_err(|error| consent_unavailable(&Ending::of_refusal(&error)))?;
+        let approvals = self.planes.approval_settings();
         session
             .check_device_presence(approvals.device_check)
             .map_err(|ending| consent_unavailable(&ending))?;
-        let grant_ids = session.delivered_grant_ids(&card);
-        let subject = crate::permission_cards::website_subject::chrome_demand(
-            origin,
-            severity,
-            &grant.hazards,
-            &grant_ids,
-            approvals.device_check,
-        )
-        .map_err(|_| consent_unavailable(&Ending::DeliveryFailed))?;
+        let website_offer::FrozenSiteOffer {
+            card,
+            subject,
+            grant_ids,
+            intent,
+        } = self.freeze_site_offer(&session, approvals, holder, &grant, peer)?;
         if self
             .planes
             .consent
@@ -2358,17 +2334,9 @@ impl Context<'_> {
         let codemode = crate::codemode::active();
         let serialization = self.planes.consent.settlement_lock(live.session());
         let settlement = serialization.lock().await;
-        let intent = crate::cingulate_client::desk::UserBrowserGrant {
-            holder: holder.ok_or_else(|| refusal("agent_not_attested"))?,
-            origin: grant.origin.clone(),
-            severity: Severity::new(
-                site_grant_tier(grant.severity.tier),
-                grant.severity.credential,
-                grant.severity.financial,
-            ),
-            hazards: grant.hazards.clone(),
-            first_insert_choices: Vec::new(),
-        };
+        if session.delivered_grant_ids(&card) != grant_ids {
+            return Err(consent_unavailable(&Ending::DeliveryFailed));
+        }
         let expected = match self
             .planes
             .consent
@@ -2402,7 +2370,7 @@ impl Context<'_> {
                     .begin_website_raise(live.session(), &subject, &grant_ids, &intent, store)
                     .map_err(|_| refusal("grant_storage_unavailable"))?;
                 let ask_id = session
-                    .raise_grant(card, &subject, store, false)
+                    .raise_with_grant_ids(card, &subject, &grant_ids, store)
                     .await
                     .map_err(|ending| consent_unavailable(&ending))?;
                 let raised = self
@@ -2507,9 +2475,7 @@ impl Context<'_> {
             return Err(refusal("consent_unavailable"));
         }
         let decided = match &ending {
-            Ending::Granted { choice_id }
-                if choices.iter().any(|choice| choice.option_id() == choice_id) =>
-            {
+            Ending::Granted { choice_id } if grant_ids.contains(choice_id) => {
                 if let Some(terminal) = crate::TerminalArbiter::current() {
                     terminal.track_consent(Arc::clone(&self.planes.consent), ask_id);
                 }
@@ -4421,9 +4387,10 @@ mod scroll;
 use scroll::{device_pixels_per_css_pixel, scroll};
 mod settle;
 mod typing;
+mod website_offer;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 fn viewport_transform(viewport: &Value) -> Result<crate::coordinate::TransformInputs, Value> {
     let number = |field: &str| {

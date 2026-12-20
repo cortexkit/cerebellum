@@ -74,6 +74,34 @@ pub(super) fn answer(id: &str, choice: &str, time: Option<u64>) -> Value {
     record
 }
 
+/// A pre-offer card stored the requested actions in its subject and the
+/// actual grant ceiling in the answer intent.
+pub(super) fn legacy_card(
+    id: &str,
+    origin: &str,
+    demand: Severity,
+    hazards: BTreeSet<HazardClass>,
+    ids: &[&str],
+) -> RaisedCard {
+    let mut card = saved_card(id, origin, Edit, ids);
+    card.subject = crate::permission_cards::website_subject::chrome_demand(
+        origin,
+        demand,
+        &hazards,
+        &card.grant_ids,
+        true,
+    )
+    .unwrap();
+    let intent = card.lifecycle.user_browser_grant.as_mut().unwrap();
+    intent.severity = Severity::new(
+        site_grant_tier(demand.tier),
+        demand.credential,
+        demand.financial,
+    );
+    intent.hazards = hazards;
+    card
+}
+
 /// [`answer`] as accepted on this computer now: the record also reports the
 /// suspend-inclusive clock that `store` reads, as the computer that raised the
 /// card stamps it when the person's answer arrives.
@@ -179,10 +207,19 @@ pub(super) async fn detach_offers(
     raising
 }
 
-fn saved_registry(fixture: &Fixture) -> Vec<RaisedCard> {
+pub(crate) fn saved_registry(fixture: &Fixture) -> Vec<RaisedCard> {
     FileRegistryStore::new(fixture.registry.join("registry.json"))
         .load()
         .unwrap()
+}
+
+pub(crate) fn require_connected_peers(fixture: &Fixture) {
+    fixture
+        .planes
+        .user_browser
+        .target()
+        .strict_document_peers
+        .store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn effect(fixture: &Fixture, id: &str) -> Option<WebsiteEffect> {
@@ -328,7 +365,7 @@ fn open_recovery_store(
     )
 }
 
-async fn drain(fixture: &Fixture, records: Vec<Value>) {
+pub(super) async fn drain(fixture: &Fixture, records: Vec<Value>) {
     fixture.site.answers.lock().unwrap().extend(records);
     crate::computer_grants::tests::drain_call(&fixture.planes, 1, 1).await;
 }
@@ -765,6 +802,44 @@ async fn a_real_detached_chrome_offer_proves_the_exact_scope_of_the_first_answer
             assert_eq!(row.subject, GrantSubject::Domain("example.com".into()));
             assert_eq!(row.card_ref.as_deref(), Some("el_join"));
             assert_eq!(row.max_level, 3);
+            assert_eq!(row.expires_at_ms, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_new_card_policy_cannot_reinterpret_a_pending_chrome_demand() {
+    for choice in [SITE, ALWAYS] {
+        let (store, clock) = store_at(T - 1);
+        let mut old = saved_card("el_old", ORIGIN, WebsiteAccessOffer::Edit, &[SITE, ALWAYS]);
+        let hazards = BTreeSet::from([HazardClass::CredentialFormSubmit]);
+        let severity = Severity::new(3, true, false);
+        old.subject = crate::permission_cards::website_subject::chrome_demand(
+            ORIGIN,
+            severity,
+            &hazards,
+            &old.grant_ids,
+            true,
+        )
+        .unwrap();
+        let intent = old.lifecycle.user_browser_grant.as_mut().unwrap();
+        intent.severity = severity;
+        intent.hazards = hazards.clone();
+        let pending = persisted_after_detach(&store, &[old]).await;
+        clock.advance_ms(MINUTE);
+        let f = recovered(&store, &pending);
+        f.planes.approvals.write().unwrap().website_access =
+            crate::website_access::WebsiteAccessMode::FullSite;
+        drain(&f, vec![answer_accepted(&store, "el_old", choice, Some(T))]).await;
+        assert!(f.state.lock().unwrap().inputs.is_empty());
+        if choice == SITE {
+            assert!(rows(&store).is_empty());
+        } else {
+            let [row] = rows(&store).try_into().unwrap();
+            assert_eq!(row.subject, GrantSubject::Domain("example.com".into()));
+            assert_eq!(row.card_ref.as_deref(), Some("el_old"));
+            assert_eq!(row.max_level, 3);
+            assert_eq!(row.hazards, [HazardClass::CredentialFormSubmit]);
             assert_eq!(row.expires_at_ms, None);
         }
     }
@@ -2249,10 +2324,13 @@ async fn restart_cannot_prove_a_legacy_card_was_first_after_a_revocation_with_no
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
 
     *fixture.site.clock.lock().unwrap() = Some(clock);
+    // The supported new answer must cover the typing used as the control.
+    fixture.planes.approvals.write().unwrap().website_access =
+        crate::website_access::WebsiteAccessMode::FullSite;
     let (snapshot, cards) = fixture.snapshot(1, &tab, ALWAYS).await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
     assert_eq!(cards.len(), 1);
-    assert_eq!(rows(&store)[0].max_level, 3);
+    assert_eq!(rows(&store)[0].max_level, 4);
     let (typed, _) = fixture.call(1, type_message(&tab, &snapshot), "deny").await;
     assert_eq!(typed["outcome"], "ok", "{typed}");
     assert_eq!(
@@ -2312,6 +2390,8 @@ async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_reg
                 assert!(state.inputs.is_empty() && state.captures.is_empty());
             }
             *fixture.site.clock.lock().unwrap() = Some(clock.clone());
+            fixture.planes.approvals.write().unwrap().website_access =
+                crate::website_access::WebsiteAccessMode::FullSite;
             let (fresh, cards) = fixture.snapshot(1, &tab, ALWAYS).await;
             assert_eq!(fresh["outcome"], "ok", "{fresh}");
             assert_eq!(cards.len(), 1);

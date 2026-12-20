@@ -4,7 +4,7 @@ use crate::test_support::HANG_GUARD;
 use crate::*;
 
 #[path = "held_reply_tests.rs"]
-mod held_reply_tests;
+pub(crate) mod held_reply_tests;
 use subc_protocol::call_mode::CallMode;
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 
@@ -299,7 +299,7 @@ fn attach_consent(mut planes: Planes, consent: &tests::ScriptedConsent) -> Plane
     )
 }
 
-fn detach(consent: &tests::ScriptedConsent, id: &str) {
+pub(crate) fn detach(consent: &tests::ScriptedConsent, id: &str) {
     consent.raises(id);
     consent.script.then(
         cingulate_client::wire::CONSENT_DETACH,

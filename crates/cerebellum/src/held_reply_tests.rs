@@ -6,13 +6,13 @@ use cortexkit_role_tool_provider::{result, HELD_REPLY_V1, TOOL_RESULT_V1_CAPABIL
 use std::sync::atomic::Ordering;
 
 #[path = "held_browser_tests.rs"]
-mod held_browser_tests;
+pub(crate) mod held_browser_tests;
 
 fn vectors() -> Value {
     serde_json::from_str(cortexkit_role_tool_provider::vectors::HELD_REPLY_V1_JSON).unwrap()
 }
 
-async fn exchange(planes: &Planes, channel: u16, corr: u64, body: Value) -> Frame {
+pub(crate) async fn exchange(planes: &Planes, channel: u16, corr: u64, body: Value) -> Frame {
     let (tx, mut rx) = mpsc::channel(16);
     handle_frame_for_test(request(channel, corr, body), &tx, planes)
         .await
@@ -42,7 +42,7 @@ async fn bind_held(planes: &Planes) {
     );
 }
 
-fn decode(frame: Frame) -> Value {
+pub(crate) fn decode(frame: Frame) -> Value {
     assert_eq!(
         frame.header.ty,
         FrameType::Response,
@@ -52,7 +52,7 @@ fn decode(frame: Frame) -> Value {
     serde_json::from_slice(&frame.body).unwrap()
 }
 
-fn assert_held(reply: &Value, reason: &str) {
+pub(crate) fn assert_held(reply: &Value, reason: &str) {
     assert_eq!(reply["held"]["reason"], reason, "{reply}");
     assert_ne!(reply["isError"], true, "{reply}");
     assert!(reply.get("errorCode").is_none(), "{reply}");
@@ -82,7 +82,7 @@ async fn late(planes: &Planes, channel: u16) -> Value {
     )
 }
 
-async fn late_key(planes: &Planes, channel: u16, key: &str) -> Value {
+pub(crate) async fn late_key(planes: &Planes, channel: u16, key: &str) -> Value {
     tokio::time::timeout(HANG_GUARD, async {
         loop {
             let reply = late(planes, channel).await;
@@ -125,8 +125,13 @@ fn accepted_now(store: &crate::agent_grants::AgentGrants) -> Value {
 
 /// [`answered`] for a timed website choice, accepted on this computer now.
 fn answered_accepted(planes: &Planes, id: &str, choice: &str) -> Value {
+    website_answer(planes.management.agent_grants(), id, choice)
+}
+
+fn website_answer(store: &agent_grants::AgentGrants, id: &str, choice: &str) -> Value {
     let mut record = answered(id, choice);
-    record["answered_uptime_ms"] = accepted_now(planes.management.agent_grants());
+    record["answered_at_ms"] = json!(store.now_ms());
+    record["answered_uptime_ms"] = accepted_now(store);
     record
 }
 
@@ -143,9 +148,7 @@ fn accepted_on_await(
     let store = Arc::clone(planes.management.agent_grants());
     tokio::spawn(async move {
         if waiting.await.is_ok() {
-            let mut record = answered(id, choice);
-            record["answered_uptime_ms"] = accepted_now(&store);
-            let _ = approve.send(record);
+            let _ = approve.send(website_answer(&store, id, choice));
         }
     });
     cingulate_client::Reply::Controlled { called, reply }
@@ -500,6 +503,100 @@ async fn approved_consent_resumes_basal_call_and_keeps_cached_result_until_ackno
     assert_ne!(retry["isError"], true, "{retry}");
     assert_eq!(consent.cards().len(), 1);
     assert!(!planes.calls.has_pending_consents());
+}
+
+#[tokio::test]
+async fn held_open_grant_reports_public_edit_in_full_site_mode() {
+    assert_held_open_grant_reports(
+        "allow_all_sites_30m",
+        agent_grants::GrantSubject::AllSites,
+        authorization::Severity::new(3, false, false),
+        &[],
+        "mutate_reversible",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn held_open_grant_reports_named_full_in_full_site_mode() {
+    assert_held_open_grant_reports(
+        "allow_30m",
+        agent_grants::GrantSubject::Origin("https://example.com".into()),
+        authorization::Severity::new(4, true, true),
+        &authorization::HazardClass::ALL,
+        "mutate_durable",
+    )
+    .await;
+}
+
+async fn assert_held_open_grant_reports(
+    choice: &str,
+    subject: agent_grants::GrantSubject,
+    severity: authorization::Severity,
+    hazards: &[authorization::HazardClass],
+    level_name: &str,
+) {
+    use crate::agent_grants::{BrowserTarget, GrantDemand};
+
+    let consent = tests::ScriptedConsent::new();
+    consent
+        .script
+        .report_features(Some(cingulate_client::features::CingulateFeatures {
+            option_group: true,
+            card_picks: true,
+            // The 30-minute answer below must be trusted on receipt.
+            answer_uptime: true,
+            ..Default::default()
+        }));
+    detach(&consent, "full-site-mode");
+    let planes = attach_consent(
+        isolated_test_planes(&Arc::new(HealthState::new())),
+        &consent,
+    );
+    planes.approvals.write().unwrap().website_access =
+        crate::website_access::WebsiteAccessMode::FullSite;
+    bind_held(&planes).await;
+
+    let mut request = grant_request(Some("full-site-mode-key"));
+    request["arguments"]["severity_tier"] = json!(2);
+    assert_held(&decode(exchange(&planes, 9, 3, request).await), "consent");
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "full-site-mode",
+        choice
+    )]));
+
+    let entries = late_key(&planes, 9, "full-site-mode-key").await;
+    let facts = planes.routes.get(9, 3).unwrap();
+    let holder = permission_scope::authorizing_holder(&facts).unwrap();
+    let selected = planes
+        .management
+        .agent_grants()
+        .authorize(
+            &holder,
+            GrantDemand::Browser {
+                target: BrowserTarget::AgentProfile,
+                origin: "https://example.com".into(),
+                severity,
+                hazards: hazards.iter().copied().collect(),
+            },
+        )
+        .expect("dispatch can use the permission the person selected");
+    assert_eq!(selected.row().subject, subject);
+    assert_eq!(selected.row().max_level, severity.tier);
+    assert_eq!(selected.row().hazards, hazards);
+
+    let result = &entries["entries"][0]["result"]["structuredContent"];
+    assert_eq!(result["outcome"], "granted", "{entries}");
+    assert_eq!(result["origins"], json!(["https://example.com"]));
+    assert_eq!(result["hazards"], json!(hazards));
+    assert_eq!(
+        result["severity_ceiling"],
+        json!({
+            "tier":severity.tier,"name":level_name,
+            "credential":severity.credential,"financial":severity.financial
+        })
+    );
 }
 
 #[tokio::test]

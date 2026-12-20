@@ -1169,11 +1169,9 @@ pub(super) async fn handle_management_request_observed(
     };
 
     if let Some(mut question) = question {
-        let approvals = planes.approval_settings();
-        if let Err(error) = question.bind_holder_for_website_approval(
-            permission_scope::minting_holder(facts),
-            approvals.browser_all_sites,
-        ) {
+        if let Err(error) =
+            question.bind_holder_for_website_approval(permission_scope::minting_holder(facts))
+        {
             error.apply_to_reply(
                 &mut reply,
                 planes.management.unified_agent_grants().map(Arc::as_ref),
@@ -1187,12 +1185,17 @@ pub(super) async fn handle_management_request_observed(
                 .session(&live)
                 .await
                 .map_err(|error| cingulate_client::desk::Ending::of_refusal(&error))?;
+            let approvals = planes.approval_settings();
+            let timing = browser_consent::WebsiteTiming::InAdvance;
+            planes
+                .management
+                .freeze_browser_offer(&mut question, &session, timing, approvals)?;
             browser_consent::raise(
                 &planes.management,
                 &planes.consent,
                 &live,
                 &mut session,
-                browser_consent::WebsiteTiming::InAdvance,
+                timing,
                 &question,
                 true,
                 settlement == CardKind::WebsiteAccessInAdvance && approvals.device_check,

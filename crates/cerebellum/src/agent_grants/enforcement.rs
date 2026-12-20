@@ -18,6 +18,16 @@ use super::{
 
 pub(super) mod classification;
 
+impl AgentGrant {
+    pub(crate) fn browser_severity(&self) -> Severity {
+        Severity::new(
+            self.max_level,
+            self.hazards.contains(&HazardClass::CredentialFormSubmit),
+            self.hazards.contains(&HazardClass::FinancialFormSubmit),
+        )
+    }
+}
+
 #[derive(Clone)]
 pub enum GrantDemand {
     Browser {
@@ -57,12 +67,7 @@ impl GrantDemand {
                 hazards,
             } => {
                 if row.browser_target != Some(*target)
-                    || !Severity::new(
-                        row.max_level,
-                        row.hazards.contains(&HazardClass::CredentialFormSubmit),
-                        row.hazards.contains(&HazardClass::FinancialFormSubmit),
-                    )
-                    .covers(*severity)
+                    || !row.browser_severity().covers(*severity)
                     || !hazards.iter().all(|hazard| row.hazards.contains(hazard))
                 {
                     return false;
