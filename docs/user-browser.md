@@ -25,7 +25,10 @@ does not release it.
 
 - `release_tab` takes the exact handle of a tab you handed over and the
   Fonso claimed. It moves only that tab out of the group and leaves it open.
-  The Fonso can keep working in its other tabs.
+  The Fonso can keep working in its other tabs. For example:
+  `{"browser":"user","action":"release_tab","tab":"t-bak3f9q2"}`.
+  If Chrome doesn't confirm the return, check `status` before doing anything
+  else. Don't repeat the command or use `close` as a fallback.
 - `open_tab` creates a background tab for the Fonso. It stays in the group
   when the Fonso gives up its claim. `release_tab` does not apply to it.
 - `close` with `browser: "user"` gives up all of the Fonso's claims in
@@ -182,12 +185,11 @@ Use an unpacked extension for development. Branded Chrome 137 and later ignores
 6. Start your configured cerebellum instance. The extension connects its native
    host automatically; use its toolbar button to hand over a tab when desired.
 
-Cerebellum and the extension share a contract revision (`EXTENSION_REVISION`
-in `extension/revision.mjs`), stamped on every extension reply. If the copy
-Chrome runs is older or newer than the cerebellum build, every `browser:"user"`
-action, `status` included, refuses as `extension_outdated` or
-`extension_newer` with a remedy to reload the extension; install the matching
-copy and reload it.
+`status` reports the extension revision Chrome is running. An older extension
+can support some actions but not others. For example, revision 35 supports
+guarded navigation, but returning a single tab requires revision 36. If an
+action reports `extension_outdated` or `extension_newer`, install the extension
+that came with this build and reload it in `chrome://extensions`.
 
 Only Google Chrome is supported for this feature. The helper does not install
 into Brave, Edge or Arc, modify browser profiles, launch a browser, or install
