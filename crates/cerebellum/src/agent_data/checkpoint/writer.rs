@@ -79,6 +79,14 @@ impl Participant {
             let guard = self
                 .rewrite_if_needed(&path, guard, marks, writes, replay)
                 .await?;
+            #[cfg(windows)]
+            let guard = if replay {
+                // A pending checkpoint reply already owns outcome protection.
+                // Leave unrelated tombstone recovery for the next request.
+                guard
+            } else {
+                self.recover_released(guard, writes).await?
+            };
             let generation = guard.generation;
             drop(guard);
 
