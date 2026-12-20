@@ -268,7 +268,14 @@ fn write_file(path: &Path, agents: &Tombstones) -> Result<(), ReplaceError> {
         checkpoint::replacement::faults::Point::BeforeReplace,
     )
     .map_err(ReplaceError::BeforeRename)?;
-    private_content::replace_atomically(path, &bytes, private_content::sync_directory)
+    private_content::replace_atomically(path, &bytes, |directory| {
+        #[cfg(test)]
+        checkpoint::replacement::faults::run(
+            path,
+            checkpoint::replacement::faults::Point::AfterRename,
+        )?;
+        private_content::sync_directory(directory)
+    })
 }
 
 #[cfg(not(windows))]
@@ -414,15 +421,27 @@ impl Released {
             .uncertain_release
             .take()
             .expect("only an uncertain release needs confirmation");
+        // The surviving file may predate compaction of a completed return.
+        // Keep the checkpoint's projection and confirm only the blocks that
+        // this outgoing write tried to install.
+        let Inner {
+            known: Known::Read(effective),
+            provisional,
+            dirty,
+            ..
+        } = &mut *inner
+        else {
+            unreachable!("an outgoing release starts from a known map");
+        };
         for agent in pending.agents {
-            if tombstones.get(&agent).is_some_and(|entry| {
+            if let Some(entry) = tombstones.get(&agent).filter(|entry| {
                 entry.cut == pending.cut && entry.to == pending.to && entry.bound_import.is_none()
             }) {
-                inner.provisional.remove(&agent);
+                provisional.remove(&agent);
+                effective.insert(agent, entry.clone());
             }
         }
-        inner.known = Known::Read(tombstones);
-        inner.dirty = false;
+        *dirty = *effective != tombstones;
         Ok(())
     }
 
@@ -605,8 +624,8 @@ impl Released {
     }
 
     /// Record the incoming cut before its checkpoint write, without admitting
-    /// any more calls. Even a failed write can leave this file on disk, so
-    /// keep the marker in memory for the next durable read to reconcile.
+    /// any more calls. Only a failure after replacement can leave a new
+    /// marker to reconcile. Earlier failures must preserve the prior binding.
     fn arm(
         &self,
         path: Option<&Path>,
@@ -614,7 +633,11 @@ impl Released {
         writes: &WriteContext,
     ) -> Outcome<()> {
         writes.authorize(AgentDataWrite::Intermediate)?;
-        let written = persist_map(path, &tombstones);
+        let written = match replace_map(path, &tombstones) {
+            Err(ReplaceError::BeforeRename(error)) => return Err(write_failure(error).into()),
+            Err(ReplaceError::AfterRename(error)) => Err(write_failure(error)),
+            Ok(()) => Ok(()),
+        };
         let mut inner = self.inner.lock().unwrap();
         inner.known = Known::Read(tombstones);
         inner.dirty = written.is_err();

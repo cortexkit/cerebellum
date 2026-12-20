@@ -69,6 +69,83 @@ impl Drop for SyncFault {
 }
 
 #[tokio::test]
+async fn failed_replacement_preserves_the_original_parked_import() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let (planes, original) = pending_return(&scratch, &door).await;
+    let record = released_file(&scratch);
+    let fault = faults::install(&record, |point| {
+        if point == Point::BeforeReplace {
+            return Err(io::Error::other("replacement never started"));
+        }
+        Ok(())
+    });
+    door.sealed
+        .lock()
+        .unwrap()
+        .insert(SECOND_BACK.into(), json!([]));
+    assert_unavailable(&planes, "agent_data.import", cut(SECOND_BACK)).await;
+    drop(fault);
+    assert_eq!(stored(&record)["agents"][AGENT], armed(CUT, BACK));
+    assert_moved(&planes, 2).await;
+    // Do not reopen: the running service must still know about the first import.
+    assert_eq!(
+        call(&planes, "agent_data.activate", original).await,
+        json!({})
+    );
+    assert!(admitted(&planes, &bind(&planes, 2, AGENT)));
+}
+
+#[tokio::test]
+async fn old_survivor_after_uncertain_replacement_keeps_the_completed_return_open() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let planes = durable_planes(&scratch, &door);
+    let record = released_file(&scratch);
+    prepare_and_export(&planes).await;
+    let replay = pending_compaction(&planes, &door, &record).await;
+    let staying = bind(&planes, 3, OTHER);
+    bind(&planes, 2, AGENT);
+    assert!(admitted(&planes, &staying));
+
+    // Windows can return an uncertain result with the old file still in place.
+    // Its stale marker belongs to OTHER, whose return already committed.
+    let before = std::fs::read(&record).unwrap();
+    let target = record.clone();
+    let fault = faults::install(&record, move |point| {
+        if point == Point::AfterRename {
+            assert_eq!(stored(&target)["agents"], json!({(AGENT):tombstone(CUT)}));
+            std::fs::write(&target, &before).unwrap();
+            return Err(io::Error::other("old file survived"));
+        }
+        Ok(())
+    });
+    assert_unavailable(&planes, "agent_data.release", to_computer()).await;
+    drop(fault);
+    assert_eq!(
+        stored(&record)["agents"],
+        json!({(OTHER):armed(NEXT, BACK)})
+    );
+    assert!(
+        admitted(&planes, &staying),
+        "a completed return was blocked again"
+    );
+    assert_moved(&planes, 2).await;
+    assert_no_release_receipt(&planes);
+    assert_eq!(
+        call(&planes, "agent_data.activate", replay).await,
+        json!({})
+    );
+    assert_eq!(stored(&record)["agents"], json!({}));
+    assert_moved(&planes, 2).await;
+    assert_eq!(
+        call(&planes, "agent_data.release", to_computer()).await,
+        json!({"enforced":true})
+    );
+    assert_eq!(stored(&record)["agents"], json!({(AGENT):tombstone(CUT)}));
+}
+
+#[tokio::test]
 async fn post_rename_sync_failure_survives_unrelated_compaction_and_restart() {
     let scratch = Scratch::new();
     let door = Arc::new(FakeDoor::default());
