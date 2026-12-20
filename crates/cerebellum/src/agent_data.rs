@@ -454,7 +454,7 @@ impl Participant {
                 // Arm only the current tombstones. They still refuse calls
                 // until a durable checkpoint proves this activation.
                 guard = self
-                    .arm_activation(guard, &writes, &ref_ids(refs), id)
+                    .arm_activation(guard, &writes, &ref_ids(refs), id, &document)
                     .await?;
                 json!({})
             }
@@ -467,9 +467,8 @@ impl Participant {
             // Both release targets, another computer or an archive file, are
             // recorded the same way: the saved request names the target, and
             // the local flags stay. The agents' tool calls are refused from
-            // here on (see `released`); the tombstones are durable before
-            // this release is saved, so a saved `enforced: true` is always
-            // backed by them.
+            // here on (see `released`). The block is durable before draining
+            // earlier calls; only the checkpoint saved after drain is a receipt.
             Op::Release => {
                 let Request::Release(release) = &request else {
                     unreachable!("op is release");
@@ -479,9 +478,8 @@ impl Participant {
                     _ => released::Destination::Computer,
                 };
                 let agents = ref_ids(refs);
-                let path = self.released_path();
-                self.released
-                    .publish(path.as_deref(), &agents, id, to)
+                guard = self
+                    .persist_release(guard, &writes, &agents, id, to)
                     .await?;
                 // A call admitted before the tombstone may still be writing
                 // flags. Answer only once it has finished.
@@ -502,7 +500,6 @@ impl Participant {
                         }
                     })
                     .await?;
-                guard = self.persist_release(guard, &writes).await?;
                 json!({"enforced":true})
             }
             _ => unreachable!("reads returned above"),

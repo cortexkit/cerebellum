@@ -12,11 +12,10 @@
 //! `{"enforced": false}` anyway.
 //!
 //! Ordering against tool calls: a call is admitted and counted under one
-//! lock, and `release` publishes the tombstone under the same lock. A call
-//! counted before the tombstone keeps running, and `release` waits for it to
-//! finish (including its private-content flag writes) before it answers. A
-//! call that arrives after the tombstone is refused. So no flag for a
-//! released agent is written after `release` has answered.
+//! lock, and `release` publishes an admission block under the same lock. It
+//! syncs that block before waiting for calls already counted to finish their
+//! flag writes. Only after they finish does it save a receipt in the move
+//! checkpoint. A restarted process can refuse calls without having a receipt.
 
 use super::{
     checkpoint, unavailable, ErrorBody, Op, Outcome, Participant, Request, Step, WriteContext,
@@ -82,6 +81,9 @@ struct Inner {
     known: Known,
     /// The effective map differs from the last synced file.
     dirty: bool,
+    /// Blocks whose initial write has not been confirmed. They refuse calls
+    /// in this process, but unrelated writes must not include them.
+    provisional: BTreeMap<String, Destination>,
     /// Admitted tool calls still running, per agent.
     running: BTreeMap<String, usize>,
 }
@@ -123,6 +125,8 @@ pub(crate) struct Released {
     /// Bumped each time an admitted call finishes, so `release` can wait
     /// for the calls that started before its tombstone.
     finished: tokio::sync::watch::Sender<()>,
+    #[cfg(test)]
+    pub(super) before_drain_wait: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl Default for Released {
@@ -131,9 +135,12 @@ impl Default for Released {
             inner: Mutex::new(Inner {
                 known: Known::Unread,
                 dirty: false,
+                provisional: BTreeMap::new(),
                 running: BTreeMap::new(),
             }),
             finished: tokio::sync::watch::Sender::new(()),
+            #[cfg(test)]
+            before_drain_wait: Mutex::default(),
         }
     }
 }
@@ -278,8 +285,14 @@ impl Released {
             Known::Unread => unreachable!("read above"),
             Known::Unreadable => return Err(Refusal::Unknown),
             Known::Read(tombstones) => {
-                if let Some(tombstone) = agents.iter().find_map(|agent| tombstones.get(agent)) {
-                    return Err(Refusal::Moved(tombstone.to));
+                if let Some(to) = agents.iter().find_map(|agent| {
+                    inner
+                        .provisional
+                        .get(agent)
+                        .copied()
+                        .or_else(|| tombstones.get(agent).map(|tombstone| tombstone.to))
+                }) {
+                    return Err(Refusal::Moved(to));
                 }
             }
         }
@@ -331,18 +344,18 @@ impl Released {
         Ok(tombstones.clone())
     }
 
-    /// Publish tombstones for `agents`, so their new tool calls are refused.
-    /// The caller then waits with [`Self::drained`] and makes them durable
-    /// with [`Self::persist`] before answering `release`.
-    pub(super) async fn publish(
+    /// Publish the admission block before touching disk. Promote it into the
+    /// map shared by other durable updates only after the write succeeds.
+    fn block_and_persist_release(
         &self,
         path: Option<&Path>,
-        agents: &[String],
+        mut tombstones: Tombstones,
+        agents: Vec<String>,
         cut: &str,
         to: Destination,
-    ) -> Result<(), ErrorBody> {
-        let mut tombstones = self.current(path).await?;
-        for agent in agents {
+        writes: &WriteContext,
+    ) -> Outcome<()> {
+        for agent in &agents {
             tombstones.insert(
                 agent.clone(),
                 Tombstone {
@@ -352,9 +365,20 @@ impl Released {
                 },
             );
         }
+        writes.authorize(AgentDataWrite::Intermediate)?;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner
+                .provisional
+                .extend(agents.iter().cloned().map(|agent| (agent, to)));
+        }
+        persist_map(path, &tombstones)?;
         let mut inner = self.inner.lock().unwrap();
         inner.known = Known::Read(tombstones);
-        inner.dirty = true;
+        inner.dirty = false;
+        for agent in agents {
+            inner.provisional.remove(&agent);
+        }
         Ok(())
     }
 
@@ -370,6 +394,10 @@ impl Released {
                 {
                     return;
                 }
+            }
+            #[cfg(test)]
+            if let Some(entered) = self.before_drain_wait.lock().unwrap().take() {
+                let _ = entered.send(());
             }
             // The sender lives in `self`, so this only fails if it is gone.
             if finished.changed().await.is_err() {
@@ -400,17 +428,35 @@ impl Released {
         Ok(())
     }
 
-    /// Prepare a marker only for incoming agents that are still refused.
+    /// Only a committed release can be followed by a fresh activation. A
+    /// synced admission block on its own does not show the old calls drained.
     async fn activation_candidate(
         &self,
         path: Option<&Path>,
         agents: &[String],
         cut: &str,
+        document: &checkpoint::Document,
     ) -> Result<Option<Tombstones>, ErrorBody> {
+        let blocked = {
+            let inner = self.inner.lock().unwrap();
+            agents
+                .iter()
+                .any(|agent| inner.provisional.contains_key(agent))
+        };
+        if blocked {
+            return Err(unavailable("a release admission block is not durable"));
+        }
         let mut tombstones = self.current(path).await?;
         let mut armed = false;
+        let mut proofs = BTreeMap::new();
         for agent in agents {
             if let Some(tombstone) = tombstones.get_mut(agent) {
+                let released = proofs.entry(tombstone.cut.clone()).or_insert_with(|| {
+                    committed_agents(document, &tombstone.cut, Op::Release, Step::Released)
+                });
+                if !released.contains(agent) {
+                    return Err(unavailable("an agent release has not committed"));
+                }
                 tombstone.pending_activation = Some(cut.to_owned());
                 armed = true;
             }
@@ -459,9 +505,9 @@ impl Released {
         let resolved = pending
             .iter()
             .map(|(agent, id)| {
-                let agents = proofs
-                    .entry(id.as_str())
-                    .or_insert_with(|| activated_agents(document, id));
+                let agents = proofs.entry(id.as_str()).or_insert_with(|| {
+                    committed_agents(document, id, Op::Activate, Step::Activated)
+                });
                 (agent, agents.contains(agent))
             })
             .collect::<Vec<_>>();
@@ -487,10 +533,11 @@ impl Participant {
         writes: &WriteContext,
         agents: &[String],
         cut: &str,
+        document: &checkpoint::Document,
     ) -> Outcome<checkpoint::Guard> {
         let Some(tombstones) = self
             .released
-            .activation_candidate(self.released_path().as_deref(), agents, cut)
+            .activation_candidate(self.released_path().as_deref(), agents, cut, document)
             .await?
         else {
             return Ok(guard);
@@ -508,11 +555,19 @@ impl Participant {
         &self,
         guard: checkpoint::Guard,
         writes: &WriteContext,
+        agents: &[String],
+        cut: &str,
+        to: Destination,
     ) -> Outcome<checkpoint::Guard> {
+        let tombstones = self
+            .released
+            .current(self.released_path().as_deref())
+            .await?;
         let worker_writes = writes.clone();
+        let agents = agents.to_vec();
+        let cut = cut.to_owned();
         let worker = self.update_released(guard, move |released, path| {
-            worker_writes.authorize(AgentDataWrite::Intermediate)?;
-            Ok(released.persist(path)?)
+            released.block_and_persist_release(path, tombstones, agents, &cut, to, &worker_writes)
         });
         writes
             .until_stopped(async { worker.await.map_err(|error| writes.worker_failed(error))? })
@@ -568,28 +623,44 @@ fn persist_map(path: Option<&Path>, tombstones: &Tombstones) -> Result<(), Error
     Ok(())
 }
 
-fn activated_agents(document: &checkpoint::Document, id: &str) -> BTreeSet<String> {
+fn committed_agents(
+    document: &checkpoint::Document,
+    id: &str,
+    op: Op,
+    step: Step,
+) -> BTreeSet<String> {
     let Some(saved) = document
         .cuts
         .get(id)
-        .filter(|cut| cut.step == Step::Activated)
-        .and_then(|cut| cut.replies.get(Op::Activate.method()))
+        .filter(|cut| cut.step == step)
+        .and_then(|cut| cut.replies.get(op.method()))
     else {
         return BTreeSet::new();
     };
-    let Ok(request) = Request::decode(Op::Activate.method(), &saved.request) else {
+    let Ok(request) = Request::decode(op.method(), &saved.request) else {
         return BTreeSet::new();
     };
     let Some(refs) = request.refs() else {
         return BTreeSet::new();
     };
-    if request.cut_id().map(|cut| cut.as_str()) != Some(id)
-        || request.with_sorted_refs().params() != saved.request
-        || !saved
+    let confirmed = match op {
+        Op::Activate => saved
             .reply
             .as_object()
-            .is_some_and(serde_json::Map::is_empty)
-        || super::check_ref_kinds(Op::Activate, refs).is_err()
+            .is_some_and(serde_json::Map::is_empty),
+        Op::Release => {
+            saved
+                .reply
+                .get("enforced")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        }
+        _ => false,
+    };
+    if !confirmed
+        || request.cut_id().map(|cut| cut.as_str()) != Some(id)
+        || request.with_sorted_refs().params() != saved.request
+        || super::check_ref_kinds(op, refs).is_err()
     {
         return BTreeSet::new();
     }
