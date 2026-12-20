@@ -6,6 +6,7 @@ scratch=$(mktemp -d)
 scratch=$(cd "$scratch" && pwd -P)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
+unset CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
 
 # Use the real build script in a small Cargo workspace so this checks Cargo's
 # cached build-script output, not just a fresh invocation of its stale check.
@@ -24,6 +25,8 @@ cat > crates/cerebellum/Cargo.toml <<'EOF'
 name = "reader-key-fixture"
 version = "0.0.0"
 edition = "2021"
+[features]
+desk-probe = []
 [lib]
 path = "fixture.rs"
 EOF
@@ -254,11 +257,19 @@ expect_refused 'release-build.sh with --config=value' \
   'usage: release-build.sh' release_preflight '--config=build.rustflags=[]'
 
 effective_desk_probe() {
-  CARGO_ENCODED_RUSTFLAGS=$'--cfg\x1ffeature="desk-probe"' helper_build fda
+  CARGO_ENCODED_RUSTFLAGS=$'--cfg\x1ffeature="desk-probe"' "$@"
 }
-expect_refused 'FDA helper with effective desk-probe cfg' 'desk-probe pairs this helper' effective_desk_probe
+expect_refused 'FDA helper with effective desk-probe cfg' 'desk-probe pairs this helper' effective_desk_probe helper_build fda
 
 key="fixture@$(git rev-parse HEAD)"
+reader_build --features desk-probe
+reader_build --profile test --features desk-probe
+desk_refusal='desk-probe must not be used in a cerebellum release build'
+expect_refused 'cerebellum release with desk-probe feature' "$desk_refusal" \
+  reader_build --release --features desk-probe
+expect_refused 'cerebellum release with effective desk-probe cfg' "$desk_refusal" \
+  effective_desk_probe reader_build --release
+
 reader_build --release
 printf '\n' >> engram-catalog.json
 git add engram-catalog.json
@@ -267,7 +278,6 @@ expect_refused 'committed backup catalog edit' 'the key is stale' reader_build -
 
 # Exercise the same pair of exports against both production build guards in
 # this disposable workspace. The fixture never builds the real tools.
-unset CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
 picture_anchor='# macOS picture-text review binding (leave unbound until reviewed).'
 awk '!/^export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=/' "$unbound" > "$release_script"
 cat >> crates/cerebellum/fixture.rs <<'EOF'
@@ -276,6 +286,8 @@ compile_error!("the paired fixture did not bind the picture review key");
 #[cfg(all(not(target_os = "macos"), macos_picture_text_reviewed))]
 compile_error!("the picture review key admitted another platform");
 EOF
+git config core.filemode true
+chmod +x "$release_script"
 git add "$release_script" crates/cerebellum/fixture.rs
 git commit -qm 'Review the unbound pair'
 tip=$(git rev-parse HEAD)
@@ -289,6 +301,7 @@ awk -v a="$anchor" -v b="$picture_anchor" -v r="$key" -v p="$picture" '
 ' "$unbound" > "$release_script"
 git add "$release_script"
 git commit -qm 'Bind both fixture reviews'
+bound_tip=$(git rev-parse HEAD)
 paired_build() {
   CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION="$picture" reader_build --release
 }
@@ -299,15 +312,55 @@ printf 'unreviewed\n' > scripts/fixture-picture-only
 expect_refused 'picture-only change in a paired build' 'reviewed picture-text paths changed' paired_build
 rm scripts/fixture-picture-only
 paired_build
-picture="macos-picture-text-review/v1@$(git rev-parse HEAD)"
+picture="macos-picture-text-review/v1@$bound_tip"
 expect_refused 'two different active review revisions' 'both macOS reviews must name the same revision' paired_build
+abbrev=$(git rev-parse --short=7 "$tip")
+picture="macos-picture-text-review/v1@$abbrev"
+expect_refused 'two spellings of the same review revision' 'both macOS reviews must name the same revision' paired_build
 picture="macos-picture-text-review/v1@$tip"
+
+unknown=0000000000000000000000000000000000000000
+key="macos-ability-readers-review/v1@$unknown" picture="macos-picture-text-review/v1@$unknown" \
+  expect_refused 'paired unknown review revision' 'names an unknown or ambiguous commit' paired_build
+descendant=$(git commit-tree 'HEAD^{tree}' -p "$bound_tip" -m 'Not an ancestor of the build')
+key="macos-ability-readers-review/v1@$descendant" picture="macos-picture-text-review/v1@$descendant" \
+  expect_refused 'paired non-ancestor review revision' 'is not an ancestor of the commit being built' paired_build
+
+invalid_utf8=$(printf '\377')
+key="$invalid_utf8" expect_refused 'non-UTF-8 readers value in a paired build' \
+  'CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION must be UTF-8' paired_build
+picture="$invalid_utf8" expect_refused 'non-UTF-8 picture value in a paired build' \
+  'CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION must be UTF-8' paired_build
 paired_build
+
+# Change only one release script copy at a time: working tree, index, then HEAD.
 printf '\n' >> "$release_script"
-expect_refused 'unreviewed edit beside both binding lines' 'the key is stale' paired_build
+expect_refused 'working copy edit beside both binding lines' 'the key is stale' paired_build
+git add "$release_script"
+git restore --source=HEAD -- "$release_script"
+expect_refused 'index-only edit beside both binding lines' 'the key is stale' paired_build
+git commit -qm 'Keep the unreviewed script only in HEAD'
+git restore --source="$bound_tip" --staged --worktree -- "$release_script"
+expect_refused 'HEAD-only edit beside both binding lines' 'the key is stale' paired_build
+git reset -q --hard "$bound_tip"
+
+chmod -x "$release_script"
+expect_refused 'release script executable mode changed' 'its mode or type changed' paired_build
 git restore -- "$release_script"
+cp "$release_script" "$scratch/paired-script"
+rm "$release_script"
+ln -s "$scratch/paired-script" "$release_script"
+expect_refused 'release script replaced with a symlink to the same bytes' 'its mode or type changed' paired_build
+git restore -- "$release_script"
+
+for flag in assume-unchanged skip-worktree; do
+  git update-index --"$flag" "$release_script"
+  expect_refused "release script marked $flag" \
+    'picture-text index has entries Git cannot treat as ordinary tracked files' paired_build
+  git update-index --"no-$flag" "$release_script"
+done
 paired_build
 
 if [ "$failures" -ne 0 ]; then exit 1; fi
-echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs and the effective FDA probe cfg checked'
+echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe and paired reviews checked'
 finished=1
