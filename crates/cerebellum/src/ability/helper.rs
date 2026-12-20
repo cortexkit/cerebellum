@@ -431,6 +431,7 @@ async fn collect_choices(
                 choice.id.len()
                     + choice.label.len()
                     + choice.account.as_ref().map_or(0, String::len)
+                    + choice.detail.as_ref().map_or(0, String::len)
             })
             .sum::<usize>();
         if held_bytes > MAX_HELPER_CHOICE_BYTES {
@@ -500,6 +501,9 @@ fn validate_result(token: Token, operation: ReadOperation, value: Value) -> Resu
     let ReadOperation::Call { op, args, scope } = operation else {
         return Err(Refusal::SourceFailed);
     };
+    // The signed helper enforces actual record provenance and scope membership.
+    // The host checks the response tags against the requested scope; it does
+    // not independently join the source database to verify those tags.
     page::validate_result(token, &op, &args, &scope, value).map_err(|_| Refusal::SourceFailed)
 }
 

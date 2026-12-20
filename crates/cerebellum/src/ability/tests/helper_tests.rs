@@ -1178,6 +1178,65 @@ async fn helper_choices_cap_each_account_and_the_bytes_one_enumeration_holds() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn helper_choices_count_detail_utf8_bytes_at_the_cumulative_boundary() {
+    use cerebellum_ability::page::{build_choices_page, ScopeChoice};
+
+    const BUDGET: usize = 8 * 1024 * 1024;
+    const PAGE: usize = 200;
+    const ID_AND_LABEL_BYTES: usize = 10;
+    const DETAIL_BYTES: usize = 1024;
+    const CHOICE_BYTES: usize = ID_AND_LABEL_BYTES + DETAIL_BYTES;
+    let token = Token::Calendar;
+    let count = BUDGET / CHOICE_BYTES + 1;
+    let last_detail_bytes = BUDGET % CHOICE_BYTES - ID_AND_LABEL_BYTES;
+    let detail = |bytes| "é".repeat(bytes / 2);
+    let mut replies = VecDeque::new();
+    for start in (0..count).step_by(PAGE) {
+        // The extra choice makes the builder emit a cursor for nonfinal pages.
+        let choices = (start..(start + PAGE + 1).min(count)).map(|index| ScopeChoice {
+            id: format!("{index:06}"),
+            label: "Work".into(),
+            kind: None,
+            account: None,
+            detail: Some(detail(if index == count - 1 {
+                last_detail_bytes
+            } else {
+                DETAIL_BYTES
+            })),
+        });
+        let page = build_choices_page(token, "calendar", Some(PAGE), None, choices).unwrap();
+        replies.push_back(Some(serde_json::to_value(page).unwrap()));
+    }
+
+    let request =
+        json!({"method":SCOPE_CHOICES,"params":{"token":token,"key":"calendar","limit":1}});
+    let (planes, fake) = fixture_helper(Config::default());
+    fake.config.lock().unwrap().choice_replies = replies.clone();
+    let response = body(&reserved(&planes, request.clone()).await);
+    assert_eq!(response["choices"][0]["id"], "000000");
+    assert_eq!(response["choices"][0]["detail"], detail(DETAIL_BYTES));
+
+    // Only the last detail changes, putting the same enumeration one byte over.
+    let last_page = replies.back_mut().unwrap().as_mut().unwrap();
+    assert!(last_page.get("next_cursor").is_none());
+    last_page["choices"][(count - 1) % PAGE]["detail"] = json!(detail(last_detail_bytes) + "x");
+    fake.frames.lock().unwrap().clear();
+    fake.config.lock().unwrap().choice_replies = replies;
+    let response = body(&reserved(&planes, request).await);
+    assert_eq!(response["code"], "ability_source_failed");
+    assert!(response.get("choices").is_none());
+    assert!(response.get("next_cursor").is_none());
+    let pages_read = fake
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame["method"] == "choices")
+        .count();
+    assert_eq!(pages_read, count.div_ceil(PAGE));
+}
+
+#[tokio::test(start_paused = true)]
 async fn helper_slow_preflight_leaves_only_the_remaining_source_budget_for_a_stalled_call() {
     let (planes, fake) = fixture_helper(Config {
         status_delay: Duration::from_secs(7),

@@ -209,6 +209,118 @@ fn a_fresh_macos_grant_is_saved_privately_and_an_earlier_reader_cannot_use_it() 
 }
 
 #[test]
+fn a_legacy_messages_grant_for_only_the_literal_all_chat_stays_inactive() {
+    let home = DataHome::new();
+    let mut legacy = rows_json(EARLIER_MACOS)
+        .into_iter()
+        .find(|row| row["ability"] == MESSAGES)
+        .unwrap();
+    legacy["picks"]["stores"] = json!({"cap/messages.read@1": ["all"]});
+    home.seed(&serde_json::to_vec(&json!({"format": 1, "rows": [&legacy]})).unwrap());
+
+    let open = || AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
+    let reach = current(Token::Messages);
+    let assert_inactive = |store: &AbilityGrants| {
+        let messages = store.snapshot(AGENT, MESSAGES).unwrap().row.unwrap();
+        assert!(!messages.covers(&reach, false));
+        assert_eq!(messages.allowed_reach(&reach, false), None);
+        assert!(messages
+            .preselected_picks(&reach, |_, _| true)
+            .stores
+            .is_empty());
+        assert_eq!(messages.scopes_to_pick_again(&reach), [Token::Messages]);
+    };
+
+    let store = open();
+    assert_inactive(&store);
+    save(&store, earlier_calendar_row());
+    drop(store);
+
+    let saved = rows_json(&fs::read(home.path()).unwrap());
+    assert_eq!(saved.len(), 2);
+    assert!(saved.contains(&legacy));
+    assert_inactive(&open());
+}
+
+#[test]
+fn a_current_macos_all_chats_grant_survives_an_earlier_writer() {
+    assert_current_messages_grant_survives_an_earlier_writer(&["all"]);
+}
+
+#[test]
+fn a_current_macos_picked_people_grant_survives_an_earlier_writer() {
+    assert_current_messages_grant_survives_an_earlier_writer(&[
+        "p:00000000-0000-4000-8000-000000000001:ABPerson",
+        "p:00000000-0000-4000-8000-000000000002:ABPerson",
+    ]);
+}
+
+fn earlier_calendar_row() -> GrantRow {
+    decode(EARLIER_MACOS, Platform::MacOs).unwrap()[&pair(AGENT, CALENDAR)].clone()
+}
+
+fn assert_current_messages_grant_survives_an_earlier_writer(ids: &[&str]) {
+    let home = DataHome::new();
+    let open = |platform| AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), platform);
+    let reach = current(Token::Messages);
+    let ids: Vec<_> = ids.iter().map(|id| (*id).to_owned()).collect();
+    let messages = GrantRow {
+        agent_id: AGENT.into(),
+        ability: MESSAGES.into(),
+        reach: reach.clone(),
+        reach_digest: "sha256:messages".into(),
+        acts_allowed: false,
+        picks: Picks {
+            apps: vec![],
+            sites: vec![],
+            stores: [(Token::Messages.as_str().into(), ids.clone())].into(),
+        },
+        granted_at_ms: 2,
+        machine_uuid: Some(MACHINE.into()),
+    };
+    save(&open(Platform::MacOs), messages.clone());
+    let assert_private_names = |bytes: &[u8]| {
+        let (reach_names, picks) = stored_names(bytes, AGENT, MESSAGES);
+        assert_eq!(reach_names, json!(["macos:messages.people/v1"]));
+        assert_eq!(picks, json!({"macos:messages.people/v1": ids}));
+    };
+    assert_private_names(&fs::read(home.path()).unwrap());
+
+    // The pass-through codec reads and writes names verbatim, as an earlier
+    // build did. Its public Messages token must not match the saved name.
+    let earlier = open(Platform::Linux);
+    let inactive = earlier.snapshot(AGENT, MESSAGES).unwrap().row.unwrap();
+    assert!(!inactive.covers(&reach, false));
+    assert_eq!(inactive.allowed_reach(&reach, false), None);
+    assert!(inactive
+        .preselected_picks(&reach, |_, _| true)
+        .stores
+        .is_empty());
+    save(&earlier, earlier_calendar_row());
+    drop(earlier);
+
+    let saved = fs::read(home.path()).unwrap();
+    assert_private_names(&saved);
+    assert_eq!(
+        stored_names(&saved, AGENT, CALENDAR),
+        (
+            json!(["cap/calendar.read@1"]),
+            json!({"cap/calendar.read@1": ["work"]})
+        )
+    );
+    let reopened = open(Platform::MacOs);
+    let restored = reopened.snapshot(AGENT, MESSAGES).unwrap().row.unwrap();
+    assert_eq!(restored, messages);
+    assert_eq!(
+        restored
+            .allowed_reach(&reach, false)
+            .unwrap()
+            .store_ids(Token::Messages.as_str()),
+        Ok(ids.as_slice())
+    );
+}
+
+#[test]
 fn ambiguous_or_unknown_private_names_refuse_the_whole_file_on_macos() {
     let mutate = |change: &dyn Fn(&mut Value)| {
         let mut document: Value = serde_json::from_slice(EARLIER_MACOS).unwrap();
