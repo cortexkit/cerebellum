@@ -344,11 +344,16 @@ async fn mail_read_failures_are_not_empty_successes() {
         "automation_permission_required",
     ] {
         *f.accounts.lock().unwrap() = Err(outcome);
+        let expected = if outcome == "automation_permission_required" {
+            json!({"outcome":outcome,"message":"Alfonso needs permission to control Mail. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Mail is listed under Browser and Computer Use or ck-cerebellum, turn it on."})
+        } else {
+            json!({"outcome":outcome})
+        };
         assert_eq!(
             f.call(SENDERS_LIST, json!({"agent_id":AGENT})).await,
-            refusal(outcome)
+            expected
         );
-        assert_eq!(f.call(RULES_ADD, add("allow")).await, refusal(outcome));
+        assert_eq!(f.call(RULES_ADD, add("allow")).await, expected);
     }
     assert_eq!(f.reads.load(Ordering::SeqCst), 8);
     assert!(f.rows().await.is_empty());

@@ -31,7 +31,7 @@ impl From<NativeError> for MailError {
             // the person turned Mail off for this program under Automation or
             // because it refused without asking. -1744
             // (errAEEventWouldRequireUserConsent): macOS would have to ask the
-            // person first. Either way the person allows it in System Settings.
+            // person first. The Automation switch may not exist yet.
             NativeError::Transport(-1743 | -1744) | NativeError::Reply(-1743 | -1744) => {
                 Self::AutomationDenied
             }

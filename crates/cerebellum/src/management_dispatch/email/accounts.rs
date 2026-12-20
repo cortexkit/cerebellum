@@ -138,7 +138,21 @@ fn mail_refusal(error: cerebellum_macos::apple_mail::MailError) -> &'static str 
     match error {
         MailError::NotRunning => "mail_not_running",
         MailError::IdentityChanged => "mail_identity_refused",
-        MailError::Transport(-1743) | MailError::Reply(-1743) => "automation_permission_required",
+        MailError::Transport(-1743 | -1744) | MailError::Reply(-1743 | -1744) => {
+            "automation_permission_required"
+        }
         _ => "mail_failed",
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn permission_needed_and_permission_denied_both_name_automation() {
+    use cerebellum_macos::apple_mail::MailError;
+    for code in [-1743, -1744] {
+        for error in [MailError::Transport(code), MailError::Reply(code)] {
+            assert_eq!(mail_refusal(error), "automation_permission_required");
+        }
+    }
+    assert_eq!(mail_refusal(MailError::Reply(-1745)), "mail_failed");
 }

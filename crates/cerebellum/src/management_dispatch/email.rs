@@ -202,7 +202,11 @@ impl Call<'_> {
 }
 
 fn refusal(outcome: &str) -> Value {
-    json!({"outcome": outcome})
+    if outcome == "automation_permission_required" {
+        json!({"outcome": outcome, "message": email_rules::AUTOMATION_PERMISSION_REMEDY})
+    } else {
+        json!({"outcome": outcome})
+    }
 }
 
 #[derive(Debug)]
