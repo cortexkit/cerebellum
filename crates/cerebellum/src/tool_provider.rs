@@ -8,7 +8,7 @@ use cortexkit_role_tool_provider::catalog::{
     session_capabilities, CatalogAnswer, CatalogRequest, CatalogTool, Reply, ToolVersion,
 };
 use cortexkit_role_tool_provider::describe::{Major, RoleDescribe};
-use cortexkit_role_tool_provider::late_results::{AckRequest, LateResultsRequest};
+use cortexkit_role_tool_provider::late_results::{AckRequest, LateEntry, LateResultsRequest};
 use cortexkit_role_tool_provider::ops;
 use cortexkit_role_tool_provider::result::ResultFormat;
 use cortexkit_role_tool_provider::{
@@ -686,27 +686,42 @@ pub(crate) async fn serve(
                         .await
                     }
                 };
-                let mut reply = tokio::task::spawn_blocking(move || {
-                    calls.late_results(&principal, &request, wall_clock_ms())
+                let reply = tokio::task::spawn_blocking(move || {
+                    calls.late_results_with_proof(&principal, &request, wall_clock_ms())
                 })
                 .await
                 .map_err(|error| ModuleError::Message(error.to_string()))?;
-                // Wrap results in tool-result/v1 only for readers that declare it.
-                // Store outcome/origin unchanged so legacy pulls and replays
-                // can still receive their original JSON.
-                if reads_content {
-                    if let Ok(reply) = &mut reply {
+                match reply {
+                    Ok((mut reply, overlays)) => {
                         for entry in &mut reply.entries {
-                            if let Some(result) = entry.result.take() {
-                                entry.result = Some(
-                                    serde_json::from_slice(&crate::tool_result::encode(result)?)
-                                        .map_err(ModuleError::Json)?,
-                                );
-                            }
+                            render_late_entry(entry, reads_content)?;
                         }
+                        if !overlays.is_empty() {
+                            let mut page = crate::egress::LatePage::new(reply.cursor, reply.more)?;
+                            let mut overlays = overlays.into_iter().peekable();
+                            for (index, entry) in reply.entries.into_iter().enumerate() {
+                                let body = serde_json::to_vec(&entry).map_err(ModuleError::Json)?;
+                                if overlays
+                                    .peek()
+                                    .is_some_and(|overlay| overlay.index == index)
+                                {
+                                    let mut overlay = overlays.next().unwrap();
+                                    render_late_entry(&mut overlay.durable, reads_content)?;
+                                    let fallback = serde_json::to_vec(&overlay.durable)
+                                        .map_err(ModuleError::Json)?;
+                                    page.push(fallback, Some((overlay.proof, body)));
+                                } else {
+                                    page.push(body, None);
+                                }
+                            }
+                            let template =
+                                tool_response_frame(ver, channel, epoch, corr, json!({}))?;
+                            return page.prepare(template)?.send(writer, planes).await;
+                        }
+                        Ok(serde_json::to_value(reply).expect("published reply serializes"))
                     }
+                    Err(error) => Err(error),
                 }
-                reply.map(|reply| serde_json::to_value(reply).expect("published reply serializes"))
             } else {
                 let request =
                     match serde_json::from_value::<AckRequest>(Value::Object(arguments.clone())) {
@@ -753,6 +768,20 @@ pub(crate) async fn serve(
             send(writer, out).await
         }
     }
+}
+
+// Render only for readers that declared tool-result/v1, and leave the stored
+// result unchanged for legacy pulls and keyed replays.
+fn render_late_entry(entry: &mut LateEntry, reads_content: bool) -> Result<(), ModuleError> {
+    if reads_content {
+        if let Some(result) = entry.result.take() {
+            entry.result = Some(
+                serde_json::from_slice(&crate::tool_result::encode(result)?)
+                    .map_err(ModuleError::Json)?,
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

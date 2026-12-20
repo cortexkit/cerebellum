@@ -2155,6 +2155,31 @@ fn capture_site() -> (Arc<agent_grants::AgentGrants>, agent_grants::GrantUse) {
     (store, used)
 }
 
+fn capture_planes() -> (Planes, agent_grants::GrantUse) {
+    let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let (store, used) = capture_site();
+    planes.management = Arc::new(
+        management::ManagementPlane::new(Arc::new(management::PlatformResolver::new()))
+            .with_agent_grants(store),
+    );
+    (planes, used)
+}
+
+#[test]
+fn a_live_page_proof_cannot_authorize_delivery_from_a_different_store() {
+    let (planes, _) = capture_planes();
+    let (other, used) = capture_site();
+    let proof = grant_enforcement::reply_release::COLLECTOR.sync_scope(Default::default(), || {
+        grant_enforcement::track(&used);
+        grant_enforcement::reply_release::mark_page().unwrap()
+    });
+    let permits = |store: &agent_grants::AgentGrants| {
+        grant_enforcement::reply_release::PageProof::with_live_check(store, |live| live(&proof))
+    };
+    assert!(permits(&other));
+    assert!(!permits(planes.management.agent_grants()));
+}
+
 #[tokio::test]
 async fn delivered_codemode_image_handle_marks_before_resolve() {
     for (plane, source) in [
@@ -2162,7 +2187,7 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
         (ReplyPlane::DesktopApp, "desktop_app"),
         (ReplyPlane::OwnBrowser, "signed_in_site"),
     ] {
-        let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+        let (planes, used) = capture_planes();
         let capture_facts = run(&planes, "withheld", 2);
         let capture = capture_facts.scope.as_ref().unwrap();
         let head = capture_facts
@@ -2177,7 +2202,7 @@ async fn delivered_codemode_image_handle_marks_before_resolve() {
             .record("fixture", "default", "https://example.com")
             .unwrap();
         let mut image = json!({"image":{"data_b64":"cGl4ZWxz", "mime":"image/png"}});
-        let (store, used) = capture_site();
+        let store = planes.management.agent_grants();
         grant_enforcement::reply_release::COLLECTOR.sync_scope(Default::default(), || {
             if matches!(plane, ReplyPlane::PersonBrowser) {
                 grant_enforcement::track(&used);
@@ -2546,7 +2571,7 @@ async fn replay_and_withdraw_renew_marks_for_the_receiving_scope() {
     for withdraw in [false, true] {
         let scratch = Scratch::new();
         scratch.seed_v4();
-        let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
+        let (mut planes, used) = capture_planes();
         planes.private_content = Arc::new(durable_store(scratch.path()));
         let original = run(&planes, "original-run", 2);
         assert!(codemode::admitted_head_scope(original.codemode_head.as_ref().unwrap()).is_some());
@@ -2583,7 +2608,6 @@ async fn replay_and_withdraw_renew_marks_for_the_receiving_scope() {
         .unwrap();
         // This fixture constructs the cached page directly, so supply the
         // same site evidence that a live snapshot records before delivery.
-        let (_store, used) = capture_site();
         let proof =
             grant_enforcement::reply_release::COLLECTOR.sync_scope(Default::default(), || {
                 grant_enforcement::track(&used);

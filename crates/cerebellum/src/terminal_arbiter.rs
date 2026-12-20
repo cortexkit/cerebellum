@@ -1364,6 +1364,7 @@ impl OwnBrowserStartup {
 
 pub(crate) struct TerminalState {
     pub(crate) chosen: Option<Frame>,
+    stored: Option<stored::Relay>,
     silent: Option<SilentDecision>,
     agent_data_outcome: bool,
     pub(crate) cause: Option<TerminalCause>,
@@ -1428,6 +1429,7 @@ pub(crate) use late_fronting::x11_watch_stop_for_test;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub(crate) mod probe_timing;
 mod restore_claim;
+mod stored;
 pub(crate) use restore_claim::deciding_restores;
 use restore_claim::{ClaimedRestore, DecidingRestore, ForgoClaimOnUnwind};
 pub(crate) mod restore_preparation;
@@ -1460,6 +1462,7 @@ pub struct TerminalArbiter {
     pub(crate) state: std::sync::Mutex<TerminalState>,
     request: Frame,
     delivery: Option<crate::egress::DeliveryId>,
+    stored_proxy: std::sync::OnceLock<mpsc::WeakSender<Frame>>,
     changed: tokio::sync::Notify,
     #[cfg(ability_package_host_reviewed)]
     packaged_invocation: std::sync::atomic::AtomicBool,
@@ -1495,6 +1498,7 @@ impl TerminalArbiter {
             gate_dispatched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             state: std::sync::Mutex::new(TerminalState {
                 chosen: None,
+                stored: None,
                 silent: None,
                 agent_data_outcome: false,
                 cause: None,
@@ -1519,6 +1523,7 @@ impl TerminalArbiter {
             }),
             request,
             delivery: None,
+            stored_proxy: Default::default(),
             changed: tokio::sync::Notify::new(),
             #[cfg(ability_package_host_reviewed)]
             packaged_invocation: std::sync::atomic::AtomicBool::new(false),
@@ -1826,6 +1831,11 @@ impl TerminalArbiter {
             TerminalChoice::Silent(_) if !state.agent_data_outcome => return false,
             other => other,
         };
+        if state.stored.as_ref().is_some_and(
+            |relay| !matches!(&choice, TerminalChoice::Reply(frame) if relay.matches(frame)),
+        ) {
+            state.stored = None;
+        }
         state.agent_data_outcome = false;
         let open_app_possible = state.open_app_launch.as_ref().map(|launch| launch.stop());
         let dispatched = self.gate.stop();
@@ -2212,7 +2222,7 @@ pub(crate) async fn run_arbitrated_route(
                     if terminal.packaged_invocation() && cancellation.handle.is_cancelled() {
                         terminal.stop(cancel_cause());
                     }
-                    if !terminal.complete(out.clone()) { terminal.preserve_stop_refusal(out); }
+                    terminal.accept_route_reply(out);
                 } else {
                     if !matches!(tokio::time::timeout_at(envelope_end.min(connection_end), send(&writer, out)).await, Ok(Ok(()))) {
                         outgoing.close();
@@ -2227,7 +2237,7 @@ pub(crate) async fn run_arbitrated_route(
                     terminal.stop(cancel_cause());
                 }
                 while let Ok(out) = outgoing.try_recv() {
-                    if terminal_frame(&out, request) { if !terminal.complete(out.clone()) { terminal.preserve_stop_refusal(out); } }
+                    if terminal_frame(&out, request) { terminal.accept_route_reply(out); }
                     else { let _ = tokio::time::timeout_at(connection_end, send(&writer, out)).await; }
                 }
                 // A worker can unwind after authorizing a replacement. Without
@@ -2252,10 +2262,21 @@ pub(crate) async fn run_arbitrated_route(
             },
         }
     }
-    let (chosen, silent, release, mut restore, pending) = {
+    let (chosen, mut disclosure, silent, release, mut restore, pending) = {
         let mut state = terminal.state.lock().unwrap();
+        let (chosen, disclosure) = match state.stored.take() {
+            Some(relay) => {
+                debug_assert!(state
+                    .chosen
+                    .as_ref()
+                    .is_some_and(|frame| relay.matches(frame)));
+                (Some(relay.reply.frame), Some(relay.reply.check))
+            }
+            None => (state.chosen.clone(), None),
+        };
         (
-            state.chosen.clone(),
+            chosen,
+            disclosure,
             state.silent,
             state.release.take(),
             late_fronting::TakenRestore::take(&mut state, &terminal),
@@ -2307,7 +2328,7 @@ pub(crate) async fn run_arbitrated_route(
                 terminal.packaged_invocation(),
             );
             state.reply_finalized = true;
-            if let Some(reply) = &state.chosen {
+            if let Some(reply) = state.chosen.as_ref().filter(|_| disclosure.is_none()) {
                 chosen = reply.clone();
             }
             // The launch worker may have settled during cooperative cleanup. Only
@@ -2435,10 +2456,26 @@ pub(crate) async fn run_arbitrated_route(
                 if let Some(mut pending) = pending {
                     crate::tool_dispatch::record_reply(&chosen, &mut pending, &planes).await;
                 }
-                planes
-                    .egress_deadlines
-                    .send_terminal(&writer, chosen, terminal.delivery(), receipt)
-                    .await
+                if let Some(mut check) = disclosure.take() {
+                    check.finish_arbitrated(&planes, &terminal.request);
+                    planes
+                        .egress_deadlines
+                        .send_stored(
+                            &writer,
+                            crate::egress::StoredReply {
+                                frame: chosen,
+                                check,
+                            },
+                            &planes,
+                            Some((terminal.delivery(), receipt, connection_end)),
+                        )
+                        .await
+                } else {
+                    planes
+                        .egress_deadlines
+                        .send_terminal(&writer, chosen, terminal.delivery(), receipt)
+                        .await
+                }
             })
             .await;
         }

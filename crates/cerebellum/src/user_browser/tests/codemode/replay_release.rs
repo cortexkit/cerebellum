@@ -123,6 +123,16 @@ async fn keyed_page_retry_does_not_follow_an_identical_permanent_reissue() {
 }
 
 async fn request(fixture: &Fixture, channel: u16, body: Value) -> Value {
+    let reply = wire_request(fixture, channel, body, None).await;
+    serde_json::from_slice(&reply.body).unwrap()
+}
+
+async fn wire_request(
+    fixture: &Fixture,
+    channel: u16,
+    body: Value,
+    before_outbound: Option<&mut dyn FnMut(bool)>,
+) -> Frame {
     let corr = fixture.corr.fetch_add(1, Ordering::Relaxed);
     let frame = Frame::build(
         FrameType::Request,
@@ -133,16 +143,255 @@ async fn request(fixture: &Fixture, channel: u16, body: Value) -> Value {
         serde_json::to_vec(&body).unwrap(),
     )
     .unwrap();
-    let (writer, mut replies) = mpsc::channel(4);
+    let (writer, mut replies) = mpsc::channel(1);
+    let barrier = before_outbound.map(|at_barrier| {
+        let filler =
+            Frame::build(FrameType::Ping, crate::control_flags(), 0, 0, 0, vec![]).unwrap();
+        writer.try_send(filler).unwrap();
+        let (arrived, wait_for_arrival) = mpsc::channel(1);
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *fixture
+            .planes
+            .egress_deadlines
+            .stored_test_barrier
+            .lock()
+            .unwrap() = Some(Arc::new({
+            let proceed = proceed.clone();
+            move |rebuilding| {
+                let arrived = arrived.clone();
+                let proceed = proceed.clone();
+                Box::pin(async move {
+                    arrived.send(rebuilding).await.unwrap();
+                    proceed.notified().await;
+                })
+            }
+        }));
+        (at_barrier, wait_for_arrival, proceed)
+    });
     crate::handle_frame_for_test(frame, &writer, &fixture.planes)
         .await
         .unwrap();
-    let reply = tokio::time::timeout(HANG_GUARD, replies.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let reply = tokio::time::timeout(HANG_GUARD, async {
+        if let Some((at_barrier, mut arrived, proceed)) = barrier {
+            at_barrier(arrived.recv().await.unwrap());
+            proceed.notify_one();
+            assert_eq!(replies.recv().await.unwrap().header.ty, FrameType::Ping);
+            loop {
+                tokio::select! {
+                    Some(rebuilding) = arrived.recv() => {
+                        at_barrier(rebuilding);
+                        proceed.notify_one();
+                    }
+                    reply = replies.recv() => break reply.unwrap(),
+                }
+            }
+        } else {
+            replies.recv().await.unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    *fixture
+        .planes
+        .egress_deadlines
+        .stored_test_barrier
+        .lock()
+        .unwrap() = None;
     assert_eq!(reply.header.corr, corr);
-    serde_json::from_slice(&reply.body).unwrap()
+    reply
+}
+
+#[tokio::test]
+async fn keyed_page_retry_rechecks_before_the_final_outbound_permit() {
+    for rendered in [false, true] {
+        let (fixture, store, clock) = fixture();
+        fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));
+        seed(&store, ROOT, Some(LEASE));
+        seed(&store, CHILD, Some(100));
+        let tab = fixture.claim(1).await;
+        let call =
+            json!({"name":"browser_use","call_key":"final-replay","arguments":snapshot_args(&tab)});
+        let original = request(&fixture, 1, call.clone()).await;
+        let mut facts = fixture.planes.routes.get(1, 1).unwrap();
+        if rendered {
+            facts.consumer_capabilities =
+                vec![cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into()];
+            fixture.planes.routes.insert(1, 1, facts);
+        }
+        let before = requests(&fixture);
+        let live = wire_request(
+            &fixture,
+            1,
+            call.clone(),
+            Some(&mut |rebuilding| assert!(!rebuilding)),
+        )
+        .await;
+        let live: Value = serde_json::from_slice(&live.body).unwrap();
+        if rendered {
+            assert_eq!(structured(&live)["state_text"], original["state_text"]);
+            assert_eq!(structured(&live)["outcome"], "ok");
+        } else {
+            assert_eq!(live, original);
+        }
+        assert!(live.to_string().contains("Child message"), "{live}");
+        let expired = wire_request(
+            &fixture,
+            1,
+            call,
+            Some(&mut |rebuilding| {
+                assert!(!rebuilding);
+                clock.suspend_ms(100);
+            }),
+        )
+        .await;
+        let expired: Value = serde_json::from_slice(&expired.body).unwrap();
+        assert_eq!(expired["code"], "call_result_not_retained", "{expired}");
+        assert!(!expired.to_string().contains("Child message"));
+        assert_eq!(requests(&fixture), before);
+    }
+}
+
+#[tokio::test]
+async fn completed_withdraw_rechecks_before_the_final_outbound_permit() {
+    let (fixture, store, _) = fixture();
+    fixture.state.lock().unwrap().top_level_only = true;
+    let root = seed(&store, ROOT, None);
+    let tab = fixture.claim(1).await;
+    let original = request(
+        &fixture,
+        1,
+        json!({
+        "name":"browser_use","call_key":"final-withdraw","arguments":{
+            "browser":"user","action":"navigate","tab":tab,"url":"https://example.com/start",
+            "intent":"read the fixture page","severity":{"tier":1,"credential":false,"financial":false},"read_page":true
+        }
+        }),
+    )
+    .await;
+    assert!(original.to_string().contains("button Go"), "{original}");
+    let withdraw = json!({"name":"tool.withdraw","arguments":{"call_key":"final-withdraw"}});
+    let before = requests(&fixture);
+    let live = wire_request(
+        &fixture,
+        1,
+        withdraw.clone(),
+        Some(&mut |rebuilding| {
+            assert!(!rebuilding);
+        }),
+    )
+    .await;
+    let live: Value = serde_json::from_slice(&live.body).unwrap();
+    assert_eq!(
+        live,
+        json!({"answer":"completed", "result":original, "result_retained":true})
+    );
+    let ended = wire_request(
+        &fixture,
+        1,
+        withdraw,
+        Some(&mut |rebuilding| {
+            assert!(!rebuilding);
+            assert!(store.revoke(&root.id, store.now_ms()).unwrap());
+        }),
+    )
+    .await;
+    let ended: Value = serde_json::from_slice(&ended.body).unwrap();
+    assert_eq!(
+        ended,
+        json!({"answer":"completed", "outcome":"ok", "result_retained":false})
+    );
+    assert_eq!(requests(&fixture), before);
+}
+
+#[tokio::test]
+async fn saved_image_rechecks_before_the_final_outbound_permit() {
+    use crate::scope_watch::ControlAnswer;
+    use subc_protocol::{BindIdentity, Principal, RouteTarget};
+
+    let (fixture, store, _) = fixture();
+    fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));
+    let root = seed(&store, ROOT, None);
+    let child = seed(&store, CHILD, None);
+    let tab = fixture.claim(1).await;
+    let original = request(
+        &fixture,
+        1,
+        json!({
+            "name":"browser_use","arguments":{"browser":"user","action":"screenshot","tab":tab}
+        }),
+    )
+    .await;
+    let handle = original["image_handle"].as_str().expect("minted handle");
+    let image =
+        cerebellum_core::serde_base64::decode(original["image"]["data_b64"].as_str().unwrap())
+            .unwrap();
+
+    let broker = crate::AcceptedBindFacts::from_bind(
+        &BindIdentity::new("test", "broker"),
+        Some(Principal::Reserved {
+            module_id: "broca".into(),
+        }),
+        None,
+        None,
+        &RouteTarget::ManagementSurface {
+            module_id: "cerebellum".into(),
+        },
+    );
+    let channel = 8;
+    fixture.planes.routes.insert(channel, 1, broker);
+    let (control, mut sent) = mpsc::channel::<Frame>(4);
+    let scopes = &fixture.planes.scopes;
+    assert!(scopes.control.connect(&control));
+    let stamp = crate::computer_grants::tests::stamp("test-project");
+    let body = json!({"method":"image.resolve", "params":{
+        "scope":{"owner":stamp.owner,"ref":stamp.scope_ref,"scope_epoch":stamp.scope_epoch},
+        "handle":handle
+    }});
+    let before = requests(&fixture);
+    for ending in [false, true] {
+        let answer = async {
+            let frame = sent.recv().await.unwrap();
+            let request: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(request["op"], "scope.describe");
+            assert!(scopes.control.deliver(
+                frame.header.corr,
+                ControlAnswer::Response(json!({
+                    "op":"scope.describe", "status":"live", "scope_epoch":1,
+                    "daemon_incarnation":"test", "owner_synced":true, "owner_configured":true,
+                    "scope":stamp,
+                }))
+            ));
+        };
+        let mut at_barrier = |rebuilding: bool| {
+            assert!(!rebuilding);
+            if ending {
+                assert!(store.revoke(&child.id, store.now_ms()).unwrap());
+            }
+        };
+        let (reply, ()) = tokio::time::timeout(HANG_GUARD, async {
+            tokio::join!(
+                wire_request(&fixture, channel, body.clone(), Some(&mut at_barrier)),
+                answer
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response);
+        if ending {
+            assert!(!reply.header.flags.is_binary());
+            let refusal: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(
+                refusal,
+                json!({"outcome":"image_unavailable", "context":null, "session":null, "detail":{"field":"handle"}})
+            );
+        } else {
+            assert!(reply.header.flags.is_binary());
+            let head_len = u32::from_be_bytes(reply.body[..4].try_into().unwrap()) as usize;
+            assert_eq!(&reply.body[4 + head_len..], image);
+        }
+    }
+    assert_eq!(store.live_rows(None, store.now_ms()).unwrap(), [root]);
+    assert_eq!(requests(&fixture), before);
 }
 
 #[tokio::test]
@@ -225,6 +474,40 @@ async fn live_website_row_cannot_release_a_page_while_revocations_are_unchecked(
     let retry = run(&fixture, args, "ready").await;
     assert_eq!(retry["code"], "call_result_not_retained", "{retry}");
     assert_eq!(requests(&fixture), before);
+}
+
+async fn add_resumed_snapshot(fixture: &Fixture, tab: &str, key: &str) {
+    use crate::journal::call_records::{DispatchEvidence, HandoffEnding, Lookup};
+    let reply = run(fixture, snapshot_args(tab), key).await;
+    assert!(reply.to_string().contains("Child message"), "{reply}");
+    let calls = &fixture.planes.calls;
+    let carrier = "reserved:basal";
+    let Lookup::Own(snapshot) = calls.lookup(carrier, key) else {
+        panic!("the keyed snapshot has no record");
+    };
+    let retained = snapshot.reply.unwrap();
+    let proof = retained
+        .page_proof()
+        .expect("the snapshot used page grants");
+    let now = crate::wall_clock_ms();
+    // Simulate an already settled continuation by persisting its durable
+    // outcome and overlaying a reply produced by the real browser tool.
+    calls
+        .hold_handoff(carrier, key, key, snapshot.scope.unwrap(), ROOT, now)
+        .unwrap();
+    calls
+        .finish_handoff(carrier, key, HandoffEnding::Unknown, now)
+        .unwrap();
+    calls
+        .finish_browser_request(
+            carrier,
+            key,
+            retained.readdressed(1, RUN, 1, 1),
+            DispatchEvidence::default(),
+            crate::grant_enforcement::reply_release::Release::Page(proof),
+            now,
+        )
+        .unwrap();
 }
 
 #[tokio::test]
@@ -311,7 +594,59 @@ async fn late_page_pull_falls_back_to_the_durable_result_after_expiry() {
         "{live}"
     );
     assert_eq!(pull().await, live);
+    fixture.state.lock().unwrap().top_level_only = false;
+    for (origin, key, lease) in [
+        (CHILD, "first-overlay", 100),
+        ("https://other-fixture.example", "second-overlay", 200),
+    ] {
+        seed(&store, origin, Some(lease));
+        fixture.state.lock().unwrap().child_url_override = Some(format!("{origin}/secret"));
+        add_resumed_snapshot(&fixture, &tab, key).await;
+    }
+    let body = json!({"name":"late_results","arguments":{"since":null}});
+    let mut live_barrier = |rebuilding: bool| assert!(!rebuilding);
+    let all_live = wire_request(&fixture, RUN, body.clone(), Some(&mut live_barrier)).await;
+    let all_live: Value = serde_json::from_slice(&all_live.body).unwrap();
+    assert_eq!(
+        all_live["entries"].as_array().unwrap().len(),
+        3,
+        "{all_live}"
+    );
+    assert_eq!(&all_live["entries"][0], entry);
+    for index in 1..3 {
+        assert!(all_live["entries"][index]["result"]
+            .to_string()
+            .contains("Child message"));
+    }
     let before = requests(&fixture);
+    let mut passes = Vec::new();
+    let mixed = wire_request(
+        &fixture,
+        RUN,
+        body,
+        Some(&mut |rebuilding| {
+            passes.push(rebuilding);
+            if passes.len() <= 2 {
+                clock.suspend_ms(100);
+            }
+        }),
+    )
+    .await;
+    assert_eq!(passes, [false, true, true]);
+    let mixed: Value = serde_json::from_slice(&mixed.body).unwrap();
+    assert_eq!(mixed["cursor"], all_live["cursor"]);
+    assert_eq!(mixed["more"], all_live["more"]);
+    assert_eq!(mixed["entries"][0], all_live["entries"][0]);
+    for index in 1..3 {
+        let before = &all_live["entries"][index];
+        let after = &mixed["entries"][index];
+        assert_eq!(after["call_key"], before["call_key"]);
+        assert_eq!(after["event_id"], before["event_id"]);
+        assert_eq!(after["kind"], "result");
+        assert_eq!(structured(&after["result"])["outcome"], "unknown");
+        assert!(!after.to_string().contains("Child message"));
+    }
+    assert_eq!(pull().await, mixed);
     assert_eq!(
         fixture
             .state
@@ -326,7 +661,7 @@ async fn late_page_pull_falls_back_to_the_durable_result_after_expiry() {
     );
     clock.suspend_ms(LEASE);
     let expired = pull().await;
-    assert_eq!(expired["cursor"], live["cursor"]);
+    assert_eq!(expired["cursor"], all_live["cursor"]);
     assert_eq!(expired["entries"][0]["event_id"], entry["event_id"]);
     assert_eq!(expired["entries"][0]["kind"], "result");
     assert_eq!(

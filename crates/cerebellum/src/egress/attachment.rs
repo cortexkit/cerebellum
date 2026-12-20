@@ -45,6 +45,18 @@ impl Attachments {
         if frame.body.capacity() == 0 {
             frame.body.reserve(1);
         }
+        self.enqueue(writer, permit, frame, delivery)
+    }
+
+    pub(super) fn enqueue(
+        &self,
+        writer: &mpsc::Sender<Frame>,
+        permit: mpsc::Permit<'_, Frame>,
+        frame: Frame,
+        delivery: TerminalDelivery,
+    ) -> Result<(), crate::ModuleError> {
+        let closed = || crate::ModuleError::Message("egress writer closed".into());
+        debug_assert_ne!(frame.body.capacity(), 0);
         let mut state = self.0.lock().unwrap();
         if state.stopped {
             return Err(closed());

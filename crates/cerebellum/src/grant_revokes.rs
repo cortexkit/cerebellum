@@ -57,6 +57,11 @@ impl FirstDrain {
         *self.0.borrow() == DrainState::Ready
     }
 
+    pub(crate) fn while_checking_ready<T>(&self, check: impl FnOnce(bool) -> T) -> T {
+        let state = self.0.borrow();
+        check(*state == DrainState::Ready)
+    }
+
     pub(crate) fn begin(&self) {
         self.0.send_if_modified(|state| {
             if *state != DrainState::Ready {

@@ -684,7 +684,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
                         if !reply.permits_disclosure() {
                             return send_not_retained(writer, address, reply.outcome()).await;
                         }
-                        send(writer, response).await
+                        send_cached_replay(writer, planes, &reply, address, response).await
                     };
                     if was_held {
                         return call_context::CALL_KEY.scope(call_key, send_reply).await;
@@ -702,7 +702,14 @@ pub(super) async fn handle_keyed_tool_request_inner(
             if !reply.permits_disclosure() {
                 return send_not_retained(writer, address, reply.outcome()).await;
             }
-            return send(writer, reply.readdressed(ver, channel, epoch, corr)).await;
+            return send_cached_replay(
+                writer,
+                planes,
+                &reply,
+                address,
+                reply.readdressed(ver, channel, epoch, corr),
+            )
+            .await;
         }
         Begin::InFlight => {
             return send_route_error(
@@ -866,11 +873,33 @@ pub(super) async fn handle_keyed_tool_request_inner(
 
 async fn send_not_retained(
     writer: &mpsc::Sender<Frame>,
-    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    address: (u8, u16, u32, u64),
     outcome: Option<&str>,
 ) -> Result<(), ModuleError> {
-    send_route_error(
-        writer,
+    send(writer, not_retained_frame(address, outcome)?).await
+}
+
+async fn send_cached_replay(
+    writer: &mpsc::Sender<Frame>,
+    planes: &Planes,
+    cached: &crate::journal::call_records::CachedReply,
+    address: (u8, u16, u32, u64),
+    response: Frame,
+) -> Result<(), ModuleError> {
+    if let Some(proof) = cached.page_proof() {
+        let fallback = not_retained_frame(address, cached.outcome())?;
+        return crate::egress::StoredReply::single(response, proof, fallback)
+            .send(writer, planes)
+            .await;
+    }
+    send(writer, response).await
+}
+
+fn not_retained_frame(
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    outcome: Option<&str>,
+) -> Result<Frame, ModuleError> {
+    crate::build_error_frame(
         ver,
         channel,
         epoch,
@@ -882,7 +911,7 @@ async fn send_not_retained(
             outcome.unwrap_or("unrecorded")
         ),
     )
-    .await
+    .map_err(|error| ModuleError::Message(error.to_string()))
 }
 
 /// What the tool handler watches while one request runs, so a keyed call's
@@ -1293,6 +1322,14 @@ async fn handle_tool_withdraw(
             // Interruption does not undo dispatched input. Only a record that
             // merely asked a person proves the action will never run; a started
             // call keeps its honest outcome even after cancellation is fired.
+            let proof = if answer["result_retained"] == true {
+                snapshot
+                    .reply
+                    .as_ref()
+                    .and_then(call_records::CachedReply::page_proof)
+            } else {
+                None
+            };
             let plane = private_content::replay_plane(&answer);
             let reply = tool_response_frame(ver, channel, epoch, corr, answer)?;
             let delivered = serde_json::from_slice(&reply.body).map_err(ModuleError::Json)?;
@@ -1314,6 +1351,19 @@ async fn handle_tool_withdraw(
                     call_records::withdraw_answer(&snapshot),
                 )
                 .await;
+            }
+            if let Some(proof) = proof {
+                snapshot.reply = None;
+                let fallback = tool_response_frame(
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    call_records::withdraw_answer(&snapshot),
+                )?;
+                return crate::egress::StoredReply::single(reply, proof, fallback)
+                    .send(writer, planes)
+                    .await;
             }
             send(writer, reply).await
         }

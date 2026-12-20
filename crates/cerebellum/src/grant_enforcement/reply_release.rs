@@ -24,6 +24,13 @@ impl PageProof {
     pub(crate) fn is_live(&self) -> bool {
         WebsiteReleaseUse::all_live(&self.0)
     }
+
+    pub(crate) fn with_live_check<T>(
+        store: &crate::agent_grants::AgentGrants,
+        check: impl FnOnce(&dyn Fn(&Self) -> bool) -> T,
+    ) -> T {
+        WebsiteReleaseUse::with_live_check(store, |live| check(&|proof| live(&proof.0)))
+    }
 }
 
 impl std::fmt::Debug for Release {

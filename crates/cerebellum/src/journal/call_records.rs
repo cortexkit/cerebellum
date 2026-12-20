@@ -569,6 +569,16 @@ impl CachedReply {
             || self.0.release.permits_disclosure()
     }
 
+    pub(crate) fn page_proof(&self) -> Option<crate::grant_enforcement::reply_release::PageProof> {
+        match (self.action(), &self.0.release) {
+            (
+                Some(ReplayAction::UserBrowser { .. }),
+                crate::grant_enforcement::reply_release::Release::Page(proof),
+            ) => Some(proof.clone()),
+            _ => None,
+        }
+    }
+
     fn replace_with_handoff_result(&mut self, result: &Value, outcome: Option<String>) {
         let reply = Arc::make_mut(&mut self.0);
         reply.frame.body = serde_json::to_vec(result).expect("handoff result serializes");

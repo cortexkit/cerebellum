@@ -12,6 +12,12 @@ const RESULT_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_RESULTS: usize = 1000;
 const MAX_EXPIRED: usize = 1000;
 
+pub(crate) struct LateOverlay {
+    pub(crate) index: usize,
+    pub(crate) proof: crate::grant_enforcement::reply_release::PageProof,
+    pub(crate) durable: LateEntry,
+}
+
 #[derive(Hash, PartialEq, Eq)]
 enum RetentionGroup {
     Session {
@@ -972,6 +978,16 @@ impl CallRecords {
         request: &LateResultsRequest,
         now_ms: u64,
     ) -> Result<LateResultsReply, subc_protocol::ErrorBody> {
+        self.late_results_with_proof(principal, request, now_ms)
+            .map(|(reply, _)| reply)
+    }
+
+    pub(crate) fn late_results_with_proof(
+        &self,
+        principal: &str,
+        request: &LateResultsRequest,
+        now_ms: u64,
+    ) -> Result<(LateResultsReply, Vec<LateOverlay>), subc_protocol::ErrorBody> {
         let mut inner = self.lock();
         self.bound_late(&mut inner, now_ms).map_err(store_error)?;
         if let Some(error) = inner.broken.clone() {
@@ -1008,19 +1024,32 @@ impl CallRecords {
         // The grant store can write call records while settling revocation.
         // Do not check grant evidence while holding the record lock.
         drop(inner);
-        Ok(LateResultsReply {
-            entries: entries
-                .into_iter()
-                .map(|(mut entry, reply)| {
-                    if let Some(reply) = reply {
-                        Self::overlay_browser_result(&mut entry, reply);
+        let mut overlays = Vec::new();
+        let entries = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, (mut entry, reply))| {
+                if let Some(reply) = reply {
+                    let fallback = reply.page_proof().map(|proof| LateOverlay {
+                        index,
+                        proof,
+                        durable: entry.clone(),
+                    });
+                    if Self::overlay_browser_result(&mut entry, reply) {
+                        overlays.extend(fallback);
                     }
-                    entry
-                })
-                .collect(),
-            cursor,
-            more,
-        })
+                }
+                entry
+            })
+            .collect();
+        Ok((
+            LateResultsReply {
+                entries,
+                cursor,
+                more,
+            },
+            overlays,
+        ))
     }
 
     pub fn ack_late_results(
