@@ -135,7 +135,7 @@ impl Call<'_> {
         // Check the route and gate again inside the store lock, even after a
         // successful read or confirmation. The replacement id is checked there too.
         let rules = store
-            .add(
+            .add_for_settings(
                 Add {
                     agent_id: params.agent_id,
                     computer: &computer,
@@ -146,7 +146,14 @@ impl Call<'_> {
                 },
                 || self.live(),
             )
-            .await?;
+            .await
+            .map_err(|error| match error {
+                email_rules::AddError::Normal(error) => Failure::from(error),
+                email_rules::AddError::SaveUnconfirmed => Failure::Reply(json!({
+                    "outcome":"save_unconfirmed",
+                    "message":"Mail couldn’t confirm the change. Check Permissions before trying again."
+                })),
+            })?;
         Ok(json!({"result": {"rules": rules}}))
     }
 

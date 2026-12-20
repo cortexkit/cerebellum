@@ -6,6 +6,44 @@ fn replacing(effect: &str, old: &Value) -> Value {
     params
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_mail_replacement_reports_uncertainty_and_reopens_without_either_allow() {
+    let scratch = cortexkit_test_support::ScratchDir::new("mail-rule-replacement");
+    let path = scratch.join("journal").join("email-rules.json");
+    let mut f = Setup::new(Some(true), true);
+    Arc::get_mut(&mut f.planes.management).unwrap().email_rules =
+        email_rules::Store::isolated_disk(path.clone());
+    let (writer, mut outgoing) = mpsc::channel(8);
+    f.start(&writer, RULES_ADD, add("allow")).await;
+    f.approve(confirmation(&mut outgoing).await);
+    let original = reply(&mut outgoing).await["result"]["rules"][0].clone();
+    assert_eq!(original["effect"], "allow");
+    assert_eq!(
+        serde_json::to_value(f.rows().await).unwrap(),
+        json!([original])
+    );
+
+    let mut change = replacing("allow", &original);
+    change["recipients"]["value"] = json!("replacement@example.org");
+    f.start(&writer, RULES_ADD, change).await;
+    let check = confirmation(&mut outgoing).await;
+    // Fail after the new rows are visible, before the directory confirms them.
+    email_rules::fail_next_directory_sync(&path);
+    f.approve(check);
+    assert_eq!(
+        reply(&mut outgoing).await,
+        json!({
+            "outcome":"save_unconfirmed",
+            "message":"Mail couldn’t confirm the change. Check Permissions before trying again."
+        })
+    );
+    assert!(outgoing.try_recv().is_err());
+    drop(f);
+    let reopened = email_rules::Store::isolated_disk(path);
+    assert!(reopened.list(Some(AGENT)).await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn allow_and_block_replacement_confirm_but_narrowing_skips_confirmation() {
     let f = Setup::new(Some(true), true);

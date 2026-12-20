@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use cerebellum_core::format_floor::{read_floors, FormatFloor};
 use serde::{Deserialize, Serialize};
 
-use super::{AddError, Error, Rule, State, FORMAT};
+use super::{AddError, Effect, Error, Rule, State, FORMAT};
 use crate::private_content::{replace_atomically, sync_directory, ReplaceError};
 
 pub(super) enum Storage {
@@ -24,7 +24,27 @@ struct Document<R> {
 
 enum Snapshot {
     Primary(Vec<Rule>, bool),
-    Pending { rows: Vec<Rule>, present: bool },
+    Pending { rows: Vec<Rule>, armed: bool },
+}
+
+/// A backup can restore the two files from different moments. Keep only
+/// identical Allows in both, but honor a Block from either. An id names one
+/// immutable rule; disagreement about its contents is not recoverable here.
+fn stricter(mut rows: Vec<Rule>, other: &[Rule]) -> Result<Vec<Rule>, Error> {
+    let mut remaining: HashMap<_, _> = other.iter().map(|r| (&r.rule_id, r)).collect();
+    for row in &rows {
+        if remaining.get(&row.rule_id).is_some_and(|r| *r != row) {
+            return Err(Error::Unavailable);
+        }
+    }
+    rows.retain(|row| remaining.remove(&row.rule_id).is_some() || row.effect == Effect::Block);
+    rows.extend(
+        other
+            .iter()
+            .filter(|row| row.effect == Effect::Block && remaining.contains_key(&row.rule_id))
+            .cloned(),
+    );
+    Ok(rows)
 }
 
 impl Storage {
@@ -49,12 +69,12 @@ impl Storage {
         }
         match snapshot? {
             Snapshot::Primary(rows, present) => Ok((rows, present)),
-            Snapshot::Pending { rows, present } => {
+            Snapshot::Pending { rows, armed } => {
                 let Self::Filesystem { path, .. } = self else {
                     unreachable!("pending rules are only stored on disk");
                 };
                 state.recovery = Some(rows);
-                restore(path, present, &mut state.recovery).map(|rows| (rows, true))
+                restore(path, armed, &mut state.recovery).map(|rows| (rows, true))
             }
         }
     }
@@ -62,20 +82,20 @@ impl Storage {
     fn snapshot(&self, state: &State) -> Result<Snapshot, Error> {
         if let Self::Filesystem { path, .. } = self {
             let pending = read_document(&pending_path(path))?;
-            if let Some(rows) = &state.recovery {
-                if pending.as_ref().is_some_and(|pending| pending != rows) {
+            if pending.is_some() || state.recovery.is_some() {
+                let (primary, present) = self.read_primary(&state.memory)?;
+                if !present {
                     return Err(Error::Unavailable);
                 }
-                return Ok(Snapshot::Pending {
-                    rows: rows.clone(),
-                    present: pending.is_some(),
-                });
-            }
-            if let Some(rows) = pending {
-                return Ok(Snapshot::Pending {
-                    rows,
-                    present: true,
-                });
+                let mut rows = match &pending {
+                    Some(rows) => stricter(rows.clone(), &primary)?,
+                    None => primary,
+                };
+                if let Some(fenced) = &state.recovery {
+                    rows = stricter(rows, fenced)?;
+                }
+                let armed = pending.as_ref() == Some(&rows);
+                return Ok(Snapshot::Pending { rows, armed });
             }
         }
         let (rows, present) = self.read_primary(&state.memory)?;
@@ -147,9 +167,7 @@ impl Storage {
         state.recovery = Some(safe);
         // Keep the recovery rows in memory if anything prevents durable
         // recovery; a failed cleanup may have removed the pending file.
-        if let Ok(Snapshot::Pending { present, .. }) = self.snapshot(state) {
-            let _ = restore(path, present, &mut state.recovery);
-        }
+        let _ = self.load(state, || true);
         Err(AddError::SaveUnconfirmed)
     }
 
@@ -200,7 +218,7 @@ fn read_document(path: &Path) -> Result<Option<Vec<Rule>>, Error> {
 
 fn restore(
     path: &Path,
-    pending_present: bool,
+    pending_matches: bool,
     fence: &mut Option<Vec<Rule>>,
 ) -> Result<Vec<Rule>, Error> {
     let safe = fence.as_deref().expect("fenced safe rules");
@@ -208,13 +226,16 @@ fn restore(
     // An uncertain unlink can leave the pending name absent. Try to put it
     // back to protect another restart, but attempt to restore the primary
     // even if that write fails.
-    let armed = if pending_present {
+    let armed = if pending_matches {
         Ok(())
     } else {
         publish(&pending, safe, Boundary::Rearm)
     };
     let restored = publish(path, safe, Boundary::Recovery);
     armed.and(restored).map_err(|_| Error::Unavailable)?;
+    if read_document(path)?.as_deref() != Some(safe) {
+        return Err(Error::Unavailable);
+    }
     clear_pending(&pending, Boundary::RecoveryCleanup).map_err(|_| Error::Unavailable)?;
     Ok(fence.take().expect("restored safe rules"))
 }

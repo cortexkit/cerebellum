@@ -314,6 +314,51 @@ async fn only_guarded_live_reads_can_recover_pending_and_retry_cleanup() {
 }
 
 #[tokio::test]
+async fn either_file_can_hold_the_stricter_mail_rules_after_a_partial_restore() {
+    for pending_stricter in [false, true] {
+        let disk = Disk::new();
+        let store = disk.open();
+        let common = add_for(&store, "another-agent").await;
+        let old = add(&store, &RecipientScope::Anyone {}, Effect::Allow).await;
+        let wider = fs::read(&disk.rules).unwrap();
+        assert!(store.revoke(&old.rule_id).await.unwrap());
+        let block = add(&store, &RecipientScope::Anyone {}, Effect::Block).await;
+        let narrower = fs::read(&disk.rules).unwrap();
+        drop(store);
+        let (primary, pending) = if pending_stricter {
+            (&wider, &narrower)
+        } else {
+            (&narrower, &wider)
+        };
+        fs::write(&disk.rules, primary).unwrap();
+        fs::write(disk.pending(), pending).unwrap();
+        let expected = vec![common, block];
+        assert_eq!(disk.open().list(None).await.unwrap(), expected);
+        assert!(!disk.pending().exists());
+        assert_eq!(disk_rows(&disk.rules), expected);
+        assert_eq!(disk.open().list(None).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn pending_mail_rules_cannot_replace_an_unreadable_or_conflicting_primary() {
+    let disk = Disk::new();
+    let store = disk.open();
+    let mut rule = add(&store, &RecipientScope::Anyone {}, Effect::Allow).await;
+    let pending = fs::read(&disk.rules).unwrap();
+    drop(store);
+    fs::write(disk.pending(), &pending).unwrap();
+    rule.effect = Effect::Block;
+    let conflict = serde_json::to_vec(&json!({"version":1,"rules":[rule]})).unwrap();
+    for primary in [b"{broken".as_slice(), &conflict] {
+        fs::write(&disk.rules, primary).unwrap();
+        assert_eq!(disk.open().list(None).await, Err(Error::Unavailable));
+        assert_eq!(fs::read(&disk.rules).unwrap(), primary);
+        assert_eq!(fs::read(disk.pending()).unwrap(), pending);
+    }
+}
+
+#[tokio::test]
 async fn invalid_pending_is_not_absence_and_is_never_overwritten() {
     let disk = Disk::new();
     let store = Arc::new(disk.open());

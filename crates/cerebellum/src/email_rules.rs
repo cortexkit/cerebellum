@@ -241,6 +241,7 @@ impl Store {
             .ok_or(Error::RuleUnknown)
     }
 
+    #[cfg(any(test, app_commands_test_support))]
     pub(crate) async fn add(
         &self,
         add: Add<'_>,
