@@ -4,7 +4,9 @@
 use serde_json::{json, Value};
 
 use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
-use crate::authorization::{HazardClass, COMPOSE, MUTATE_REVERSIBLE, OBSERVE};
+use crate::authorization::{HazardClass, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE};
+use crate::management::website_offer::{access_name, exact_site_label};
+use crate::website_access::WebsiteAccessOffer;
 use crate::{management, AcceptedBindFacts, Frame, ModuleError, Planes};
 
 pub(crate) const CAPABILITY: &str = "permissions/v1";
@@ -330,15 +332,24 @@ fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value
             "Whole computer".into(),
             "the whole computer, including your mouse and keyboard".into(),
         ),
-        GrantSubject::Origin(site) | GrantSubject::Domain(site) => (
-            "site",
-            format!("{site}: {}", browser_access(row)),
-            browser_scope_label(row, format!("the site {site} in {browser}")),
-        ),
-        GrantSubject::AllSites => (
+        GrantSubject::Origin(origin) => {
+            let site = exact_site_label(origin);
+            browser_labels(
+                row,
+                "site",
+                site,
+                format!("the exact site {site} in {browser}"),
+            )
+        }
+        GrantSubject::Domain(domain) => {
+            let sites = format!("{domain} and its subdomains");
+            browser_labels(row, "site", &sites, format!("{sites} in {browser}"))
+        }
+        GrantSubject::AllSites => browser_labels(
+            row,
             "all_sites",
-            format!("All sites: {}", browser_access(row)),
-            format!("every site in {browser}"),
+            "Eligible public sites",
+            format!("eligible public sites in {browser}"),
         ),
     };
     let subject = if row.browser_target == Some(BrowserTarget::UserBrowser) {
@@ -365,31 +376,58 @@ fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value
 }
 
 fn browser_access(row: &AgentGrant) -> &'static str {
-    // Browser rows are validated before listing: their ceiling is one through
-    // four. Describe that ceiling without exposing internal tier numbers.
-    match row.max_level {
-        OBSERVE => "read",
-        COMPOSE => "read, click and type",
-        MUTATE_REVERSIBLE => "read, click, type and make reversible changes",
-        _ => "read, click, type and make lasting changes",
+    // Older rows may allow only some of the actions and forms in a modern
+    // approval. Use its name only when the stored ceiling and forms match.
+    match (row.max_level, row.hazards.is_empty()) {
+        (COMPOSE, true) => access_name(WebsiteAccessOffer::Browse),
+        (MUTATE_REVERSIBLE, true) => access_name(WebsiteAccessOffer::Edit),
+        (MUTATE_DURABLE, false)
+            if !matches!(row.subject, GrantSubject::AllSites)
+                && WebsiteAccessOffer::Full
+                    .hazards()
+                    .iter()
+                    .all(|hazard| row.hazards.contains(hazard)) =>
+        {
+            access_name(WebsiteAccessOffer::Full)
+        }
+        (OBSERVE, true) => "Read only",
+        (OBSERVE, false) => "Read",
+        (COMPOSE, false) => "Read and use ordinary links and buttons",
+        (MUTATE_REVERSIBLE, false) => "Read, type and change form fields",
+        // The store rejects ceilings above the lasting-changes level.
+        _ => "Read, fill in forms and make lasting changes",
     }
 }
 
-fn browser_scope_label(row: &AgentGrant, mut label: String) -> String {
+fn browser_labels(
+    row: &AgentGrant,
+    scope: &'static str,
+    sites: &str,
+    mut label: String,
+) -> (&'static str, String, String) {
     let hazards: Vec<_> = HazardClass::ALL
         .iter()
         .filter(|hazard| row.hazards.contains(hazard))
         .map(|hazard| match hazard {
             HazardClass::CredentialFormSubmit => "sign-in forms",
             HazardClass::FinancialFormSubmit => "payment forms",
-            HazardClass::UnverifiedFormContents => "forms with unverified contents",
+            HazardClass::UnverifiedFormContents => "unchecked forms",
         })
         .collect();
     if !hazards.is_empty() {
-        label.push_str("; consent includes ");
+        label.push_str("; form consent includes ");
         label.push_str(&hazards.join(", "));
     }
-    label
+    if matches!(row.subject, GrantSubject::Domain(_)) {
+        label.push_str(". Only over HTTPS on the standard port (443).");
+    }
+    if row.expires_at_ms.is_some() {
+        if !label.ends_with('.') {
+            label.push('.');
+        }
+        label.push_str(" Ends early if Browser and Computer Use restarts.");
+    }
+    (scope, format!("{sites}: {}", browser_access(row)), label)
 }
 
 #[cfg(test)]

@@ -619,7 +619,11 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
     );
     assert_eq!(
         question["params"]["scope"]["hazards"],
-        json!(["credential_form_submit", "unverified_form_contents"])
+        json!([
+            "credential_form_submit",
+            "financial_form_submit",
+            "unverified_form_contents"
+        ])
     );
     // A disclosed hazard raises the ceiling to tier 4 (mutate_durable).
     // The open_grant call replies consent_pending without waiting for the
@@ -628,14 +632,11 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
     assert_eq!(question["params"]["urgency"], "normal");
     // The person must be told, in words they can act on, what the grant
     // unlocks: each disclosed hazard names the kind of form it allows.
-    let message = json!([question["params"]["prompt"], question["params"]["facts"]]).to_string();
+    let message = json!([question["params"]["prompt"], question["params"]["options"]]).to_string();
     for disclosed in [
         "requested.example",
-        // A disclosed hazard mints the durable tier, so the question must
-        // state that tier's whole reach, not only the form kinds.
-        "It can also follow links that lead to other sites",
-        "It can also submit sign-in forms and forms whose purpose it couldn't check",
-        "It can't submit payment forms",
+        "Full site access",
+        "sign-in forms, payment forms and forms the browser can't fully check.",
     ] {
         assert!(
             message.contains(disclosed),
@@ -649,6 +650,7 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
     assert!(planes.consent_test.as_ref().unwrap().answer(
         question_frame.header.corr,
         cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m",
+            "answered_at_ms":planes.management.agent_grants().now_ms(),
             "answered_uptime_ms":planes.management.agent_grants().accepted_uptime_ms()}))
     ));
     assert_eq!(planes.browser.grant_count_for_test().await, 0);
@@ -1140,6 +1142,7 @@ async fn asked_ahead_device_check_is_required_on_the_card_that_mints_agent_profi
             CONSENT_ANSWERS,
             Reply::Result(json!({"records":[{"elicitation_id":"el_checked",
             "state":"answered","answered_choice_id":"allow_30m",
+            "answered_at_ms":planes.management.agent_grants().now_ms(),
             "answered_uptime_ms":accepted}],"cursor":1})),
         )
         .then(CONSENT_ACK, Reply::Result(json!({"cursor":1})));
@@ -1270,9 +1273,11 @@ async fn drain_leaves_an_already_detached_browser_card_answerable() {
     .unwrap();
     handle_frame(draining, &tx, &planes).await.unwrap();
     assert!(rx.try_recv().is_err());
+    let store = planes.management.agent_grants();
     assert!(planes.consent_test.as_ref().unwrap().answer(
         question.header.corr,
-        cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))
+        cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m",
+            "answered_at_ms":store.now_ms(),"answered_uptime_ms":store.accepted_uptime_ms()}))
     ));
     assert_eq!(planes.management.browser_grant_count().await, 0);
     assert!(planes

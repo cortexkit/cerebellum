@@ -226,10 +226,9 @@ pub(crate) mod website_subject {
         Frozen(WebsiteGrantTerms),
     }
 
-    /// These Chrome cards offer individual form permissions, not necessarily
-    /// one of the three site levels. Keep the requested tier in the join key
-    /// even when the displayed ceiling is higher. Older services must not
-    /// match this key and rebuild a pending permission from a joining call.
+    /// Reproduce the earlier Chrome card format, which disclosed individual
+    /// form permissions and kept the requested tier in its join key.
+    #[cfg(test)]
     pub(crate) fn chrome_demand(
         origin: &str,
         severity: Severity,
@@ -272,7 +271,6 @@ pub(crate) mod website_subject {
     /// Append the immutable offer to a base website subject, before the device
     /// suffix. The base is the JSON key for the conversation and sites (or for
     /// one Your Chrome site), without legacy demand or breadth suffixes.
-    #[cfg(test)]
     pub(crate) fn encode(
         base: &str,
         grant_ids: Vec<String>,

@@ -1,6 +1,6 @@
 use super::*;
 
-mod click_regressions;
+pub(crate) mod click_regressions;
 mod press_key;
 mod prompts;
 mod release_tab;
@@ -88,25 +88,25 @@ const FAKE_DEVICE_SCALE: f64 = 2.0;
 const HANG_GUARD: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
-struct DoubleTab {
+pub(crate) struct DoubleTab {
     owner: Option<Route>,
     handed: bool,
     group: bool,
-    url: String,
+    pub(crate) url: String,
     loader: u64,
     interaction: u64,
 }
 
 #[derive(Default)]
-struct DoubleState {
+pub(crate) struct DoubleState {
     release: release_tab::Script,
     settled: bool,
     attempted_navigation_after_click: Option<action_replies::BlockedNavigation>,
     click_landing: Option<String>,
     screenshot_metrics: Option<Value>,
-    tabs: BTreeMap<String, DoubleTab>,
-    commands: Vec<Value>,
-    inputs: Vec<String>,
+    pub(crate) tabs: BTreeMap<String, DoubleTab>,
+    pub(crate) commands: Vec<Value>,
+    pub(crate) inputs: Vec<String>,
     typed_value: String,
     typed_selected: bool,
     typed_caret: usize,
@@ -120,7 +120,7 @@ struct DoubleState {
     type_lose_focus_after_input: bool,
     captures: Vec<String>,
     redirect: Option<String>,
-    main_peer: Option<&'static str>,
+    pub(crate) main_peer: Option<&'static str>,
     child_peer: Option<&'static str>,
     incomplete_frame_coverage: bool,
     human_before_input: bool,
@@ -160,14 +160,14 @@ struct DoubleState {
     /// `<button>` defaults to type submit, so this checks that a submit-type
     /// control without a form owner is not rated as a form submit.
     untyped_button: bool,
-    submit_button: bool,
+    pub(crate) submit_button: bool,
     ax_override: Option<Value>,
     ax_script: std::collections::VecDeque<Value>,
-    dom_override: Option<Value>,
+    pub(crate) dom_override: Option<Value>,
     dom_after_hit: Option<Value>,
     outer_html: BTreeMap<(String, u64), String>,
     option_reverted: bool,
-    top_level_only: bool,
+    pub(crate) top_level_only: bool,
     unmapped_child_owner: bool,
     same_origin_child: bool,
     child_url_override: Option<String>,
@@ -180,7 +180,7 @@ struct DoubleState {
     child_ax_unavailable: bool,
     child_ax_oversized: bool,
     plan_delay: Duration,
-    consent_delay: Duration,
+    pub(crate) consent_delay: Duration,
     observer_unavailable: bool,
     /// How many more CDP plans report the observer unavailable before it
     /// arrives, as for a document whose observer is still being installed.
@@ -268,18 +268,18 @@ fn same_url_push_state(tab: &DoubleTab) -> Value {
 use action_replies::{extension_revision, stamp_revision};
 use site_cingulate::SiteCingulate;
 
-struct Fixture {
-    planes: Arc<Planes>,
-    state: Arc<Mutex<DoubleState>>,
-    site: Arc<SiteCingulate>,
+pub(crate) struct Fixture {
+    pub(crate) planes: Arc<Planes>,
+    pub(crate) state: Arc<Mutex<DoubleState>>,
+    pub(crate) site: Arc<SiteCingulate>,
     registry: std::path::PathBuf,
-    epoch: u64,
+    pub(crate) epoch: u64,
     corr: AtomicU64,
     worker: tokio::task::JoinHandle<()>,
 }
 
 /// A call started with [`Fixture::start`] and still running.
-struct Started {
+pub(crate) struct Started {
     corr: u64,
     replies: mpsc::Receiver<Frame>,
     task: tokio::task::JoinHandle<()>,
@@ -332,7 +332,7 @@ impl Fixture {
         Self::with_saved_cards(opener, agent_grants, recordable_user_store, &[])
     }
 
-    fn with_saved_cards(
+    pub(crate) fn with_saved_cards(
         opener: Option<Arc<dyn CingulateOpener>>,
         agent_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
         recordable_user_store: bool,
@@ -655,7 +655,7 @@ impl Fixture {
         frame
     }
 
-    async fn finish(&self, mut started: Started) -> Value {
+    pub(crate) async fn finish(&self, mut started: Started) -> Value {
         let frame = tokio::time::timeout(HANG_GUARD, started.replies.recv())
             .await
             .expect("bounded tool invocation")
@@ -679,7 +679,12 @@ impl Fixture {
 
     /// One tool call, its site cards answered `decision`: the reply and the
     /// cards (`consent.request` params) it raised.
-    async fn call(&self, channel: u16, args: Value, decision: &str) -> (Value, Vec<Value>) {
+    pub(crate) async fn call(
+        &self,
+        channel: u16,
+        args: Value,
+        decision: &str,
+    ) -> (Value, Vec<Value>) {
         let before = self.site.cards.lock().unwrap().len();
         let started = self.start(channel, args, decision);
         let response = self.finish(started).await;
@@ -687,7 +692,7 @@ impl Fixture {
         (response, cards)
     }
 
-    async fn claim(&self, channel: u16) -> String {
+    pub(crate) async fn claim(&self, channel: u16) -> String {
         let (reply, _) = self
             .call(
                 channel,
@@ -1343,7 +1348,7 @@ fn ax() -> Value {
     ]})
 }
 
-fn dom(new_tab: bool, password: bool, payment: bool, untyped_button: bool) -> Value {
+pub(crate) fn dom(new_tab: bool, password: bool, payment: bool, untyped_button: bool) -> Value {
     let button_attributes = if new_tab {
         json!(["href", "/new", "target", "_blank"])
     } else if untyped_button {
@@ -1756,7 +1761,7 @@ async fn a_form_less_untyped_button_click_reuses_the_ordinary_site_grant() {
         .await;
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
     assert!(cards.is_empty(), "{cards:?}");
-    assert_eq!(read_cards[0]["scope"]["severity_tier"], 3);
+    assert_eq!(read_cards[0]["scope"]["severity_tier"], 2);
 }
 
 /// A click on an input button (GitHub's settings "Save changes") verifies its
@@ -3406,7 +3411,7 @@ async fn authority_changing_severity_is_never_grantable_in_the_user_browser() {
 // --- the site card through Cingulate ----------------------------------------
 
 /// Wait until `check` holds, for a test that acts while a call is held.
-async fn until(mut check: impl FnMut() -> bool) {
+pub(crate) async fn until(mut check: impl FnMut() -> bool) {
     tokio::time::timeout(HANG_GUARD, async {
         while !check() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3749,20 +3754,20 @@ async fn the_drain_leaves_a_held_site_card_and_withdraws_an_abandoned_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-mod permission_cards;
-mod worker;
-
 mod agent_enforcement;
 mod codemode;
 mod dom_full;
 mod frame_privacy;
 mod native_select;
 mod observer_wait;
+mod permission_cards;
 mod person_check;
 mod site_cingulate;
 mod type_combobox;
 mod type_replacement;
-mod website_reader;
+pub(crate) mod website_reader;
+mod website_writer;
+mod worker;
 
 #[tokio::test]
 async fn same_origin_child_click_routes_to_the_verified_frame_without_a_new_card() {

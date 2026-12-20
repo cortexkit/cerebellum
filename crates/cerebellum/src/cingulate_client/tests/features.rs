@@ -261,6 +261,38 @@ async fn check_filed_cards(reported: Option<CingulateFeatures>, full: bool) {
 }
 
 #[tokio::test]
+async fn changed_website_grant_choices_are_not_sent_to_the_peer() {
+    use crate::management::BrowserGrantChoice::{AllSitesThirtyMinutes, SiteThirtyMinutes};
+    let body = crate::user_browser::site_question_with_choices(
+        "https://example.com",
+        1,
+        &Default::default(),
+        &[SiteThirtyMinutes, AllSitesThirtyMinutes],
+        true,
+    );
+    let card = request_for(
+        CardKind::UserBrowserSite,
+        &body,
+        crate::user_browser::CONSENT_DEADLINE,
+    );
+    let service = ScriptedCingulate::new();
+    let desk = ConsentDesk::new(Arc::new(service.clone()));
+    let (live, _) = live_call("head-features");
+    let mut session = desk.session(&live).await.unwrap();
+    let ids = session.delivered_grant_ids(&card);
+    assert_eq!(ids, ["allow_30m", "allow_all_sites_30m"]);
+    service.report_features(Some(CingulateFeatures::default()));
+    let store = crate::agent_grants::AgentGrants::in_memory(Some("test-machine".into()));
+    assert!(matches!(
+        session
+            .raise_with_grant_ids(card.grant(), "site", &ids, &store)
+            .await,
+        Err(Ending::DeliveryFailed)
+    ));
+    assert!(service.calls().is_empty());
+}
+
+#[tokio::test]
 async fn old_or_unknown_cingulate_receives_only_safe_options_and_records_only_safe_answers() {
     check_filed_cards(None, false).await;
     check_filed_cards(

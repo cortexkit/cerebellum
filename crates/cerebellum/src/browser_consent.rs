@@ -151,9 +151,25 @@ impl Drop for Creating<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum WebsiteTiming {
     InCall,
     InAdvance,
+}
+
+impl WebsiteTiming {
+    pub(crate) fn build(
+        self,
+        body: &Value,
+        deadline: Duration,
+        requester_ref: Option<&str>,
+    ) -> Result<GrantCardRequest, crate::cingulate_client::card::NotACard> {
+        let build = match self {
+            Self::InCall => GrantCardRequest::website_access_in_call,
+            Self::InAdvance => GrantCardRequest::website_access_in_advance,
+        };
+        build(body, deadline, requester_ref, None)
+    }
 }
 
 /// File the permission snapshot under the consent service's returned id before
@@ -196,14 +212,9 @@ pub(crate) async fn raise(
     let requester = crate::call_context::current_call_key();
     let reference = requester.as_deref();
     let request = match &question.prepared {
-        PreparedConsent::Browser(_) => {
-            let build = match website_timing {
-                WebsiteTiming::InAdvance => GrantCardRequest::website_access_in_advance,
-                WebsiteTiming::InCall => GrantCardRequest::website_access_in_call,
-            };
-            build(body, deadline, reference, None)
-                .map(|card| Request::Website(card.with_device_check(device_check)))
-        }
+        PreparedConsent::Browser(_) => website_timing
+            .build(body, deadline, reference)
+            .map(|card| Request::Website(card.with_device_check(device_check))),
         PreparedConsent::Rebind(_) => {
             CardRequest::profile_reidentification(body, deadline, reference, None)
                 .map(|card| Request::Ordinary(card.with_device_check(device_check)))
@@ -220,6 +231,9 @@ pub(crate) async fn raise(
     };
     let kind = card.kind;
     let grant_ids = session.delivered_grant_ids(card);
+    if !question.matches_delivered_browser_grants(&grant_ids) {
+        return Err(Ending::DeliveryFailed);
+    }
     #[cfg(windows)]
     let saved_rebind = management.uses_saved_windows_rebind(kind);
     let open = if matches!(request, Request::Website(_)) {
@@ -661,6 +675,7 @@ pub(crate) fn register_rebind_fixture(
 #[cfg(test)]
 mod tests {
     mod website_reader;
+    mod website_writer;
     use super::*;
     use crate::agent_grants::{
         AgentGrant, AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, AgentGrants,
@@ -1237,12 +1252,18 @@ mod tests {
         let request = fixture.service.calls()[0].1.to_string();
         assert!(request.contains("missing.example.org"), "{request}");
         assert!(!request.contains("example.com"), "{request}");
+        let raised = fixture.planes.consent.raised("el_partial").unwrap();
         assert_eq!(
             fixture
                 .planes
                 .management
                 .consent_subject(CardKind::WebsiteAccessInAdvance, "el_partial")
-                .unwrap(),
+                .as_deref(),
+            Some(raised.subject.as_str())
+        );
+        let (base, _) = raised.subject.split_once(":website_access_v1=").unwrap();
+        assert_eq!(
+            base,
             crate::cingulate_client::subject::website_access_in_call(
                 &fixture
                     .planes
@@ -1268,6 +1289,7 @@ mod tests {
                     "elicitation_id":"el_late_always",
                     "state":"answered",
                     "answered_choice_id":crate::management::BrowserGrantChoice::OriginAlways.option_id(),
+                    "answered_at_ms":100,
                 }],"cursor":1})),
             );
             fixture.service.then(
@@ -1307,6 +1329,7 @@ mod tests {
                         "elicitation_id":"el_late_always",
                         "state":"answered",
                         "answered_choice_id":crate::management::BrowserGrantChoice::OriginAlways.option_id(),
+                        "answered_at_ms":100,
                     }],"cursor":1})),
                 );
                 fixture
@@ -1354,7 +1377,7 @@ mod tests {
     /// file without them while both sites are live in memory.
     #[tokio::test]
     async fn a_multi_site_answer_grants_every_site_or_none() {
-        for refuse in [true, false] {
+        for (refuse, answer_delayed) in [(true, false), (false, false), (false, true)] {
             let fixture = Fixture::new(false);
             let second = GrantSubject::Origin("https://second.example.net".into());
             fixture
@@ -1371,11 +1394,13 @@ mod tests {
                 .await;
             assert_eq!(reply["outcome"], "consent_pending", "{reply}");
             fixture.advance_ms(29 * 60_000);
+            let settled_at = fixture.planes.management.agent_grants().now_ms();
+            let answered_at = if answer_delayed { 100 } else { settled_at };
             fixture.service.then(
                 "consent.answers",
                 Reply::Result(json!({"records":[{"elicitation_id":"el_two_sites",
                     "state":"answered","answered_choice_id":"allow_30m",
-                    "answered_uptime_ms":fixture.accepted_now_ms()}],"cursor":1})),
+                    "answered_at_ms":answered_at,"answered_uptime_ms":fixture.accepted_at_ms(answered_at)}],"cursor":1})),
             );
             fixture
                 .service
@@ -1404,9 +1429,8 @@ mod tests {
                         second
                     ]
                 );
-                let settled_at = 100 + 29 * 60_000;
                 assert!(live.iter().all(|row| row.granted_at_ms == settled_at
-                    && row.expires_at_ms == Some(settled_at + 30 * 60_000)));
+                    && row.expires_at_ms == Some(answered_at + 30 * 60_000)));
                 assert_eq!(durable.map(|state| state.grants), Some(Vec::new()));
             }
         }
@@ -1422,8 +1446,11 @@ mod tests {
             let fixture = Fixture::new(false);
             fixture.raised("el_browser_late");
             assert_eq!(fixture.open().await["outcome"], "consent_pending");
-            let record = json!({"elicitation_id":"el_browser_late","state":state,"answered_choice_id":choice,
-                "answered_uptime_ms":fixture.accepted_now_ms()});
+            let mut record = json!({"elicitation_id":"el_browser_late","state":state,"answered_choice_id":choice});
+            if granted {
+                record["answered_at_ms"] = json!(100);
+                record["answered_uptime_ms"] = json!(fixture.accepted_now_ms());
+            }
             fixture.service.then(
                 "consent.answers",
                 Reply::Result(json!({"records":[record],"cursor":1})),

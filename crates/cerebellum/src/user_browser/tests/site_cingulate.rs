@@ -6,20 +6,20 @@ use crate::cingulate_client::{features::CingulateFeatures, wire};
 
 /// A consent service double that answers a site card with the chosen option
 /// and keeps both the request and its answer available for assertions.
-pub(super) struct SiteCingulate {
+pub(crate) struct SiteCingulate {
     state: Arc<Mutex<DoubleState>>,
     pub(super) decision: Mutex<String>,
-    pub(super) cards: Mutex<Vec<Value>>,
+    pub(crate) cards: Mutex<Vec<Value>>,
     pub(super) next_id: Mutex<Option<String>>,
     pub(super) answers: Mutex<Vec<Value>>,
-    pub(super) clock: Mutex<Option<Arc<ManualWallClock>>>,
+    pub(crate) clock: Mutex<Option<Arc<ManualWallClock>>>,
     /// The grant store whose suspend-inclusive clock the computer reads when it
     /// accepts an answer. When set, each answer reports that reading.
     pub(super) uptime: Mutex<Option<Arc<crate::agent_grants::AgentGrants>>>,
     /// A suspend-inclusive test clock that advances with `clock`, so the
     /// millisecond an answer takes passes on both clocks.
-    pub(super) elapsed: Mutex<Option<Arc<crate::agent_grants::TestWebsiteClock>>>,
-    pub(super) features: Mutex<CingulateFeatures>,
+    pub(crate) elapsed: Mutex<Option<Arc<crate::agent_grants::TestWebsiteClock>>>,
+    pub(crate) features: Mutex<CingulateFeatures>,
 }
 
 impl SiteCingulate {

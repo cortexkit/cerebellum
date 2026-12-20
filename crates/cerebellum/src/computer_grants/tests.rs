@@ -133,6 +133,9 @@ impl CardService {
         match outcome {
             ScriptedAnswer::Answered(body) => {
                 let mut record = json!({"elicitation_id":id,"state":"answered","answered_choice_id":body["decision"]});
+                if let Some(answered_at) = body.get("answered_at_ms") {
+                    record["answered_at_ms"] = answered_at.clone();
+                }
                 // A test that answers a timed website card names the elapsed
                 // reading at which this computer accepted the answer.
                 if let Some(accepted) = body.get("answered_uptime_ms") {

@@ -1396,7 +1396,11 @@ pub struct DeskSession<'a> {
 
 enum RaiseRequest<'a> {
     Ordinary(CardRequest),
-    Grant(GrantCardRequest, &'a crate::agent_grants::AgentGrants),
+    Grant {
+        card: GrantCardRequest,
+        store: &'a crate::agent_grants::AgentGrants,
+        frozen_grant_ids: Option<&'a [String]>,
+    },
 }
 
 /// What ended a held call's wait on its card.
@@ -1498,13 +1502,40 @@ impl DeskSession<'_> {
         detached: bool,
     ) -> Result<String, Ending> {
         let id = self
-            .raise_inner(RaiseRequest::Grant(card, store), subject)
+            .raise_inner(
+                RaiseRequest::Grant {
+                    card,
+                    store,
+                    frozen_grant_ids: None,
+                },
+                subject,
+            )
             .await?;
         if detached {
             self.detach_raised(id).await
         } else {
             Ok(id)
         }
+    }
+
+    /// Raise a website grant card only if the negotiated choices still match
+    /// the frozen offer and the grant store does not need recovery.
+    pub(crate) async fn raise_with_grant_ids(
+        &mut self,
+        card: GrantCardRequest,
+        subject: &str,
+        grant_ids: &[String],
+        store: &crate::agent_grants::AgentGrants,
+    ) -> Result<String, Ending> {
+        self.raise_inner(
+            RaiseRequest::Grant {
+                card,
+                store,
+                frozen_grant_ids: Some(grant_ids),
+            },
+            subject,
+        )
+        .await
     }
 
     /// Raise `card` about `subject` and remember it. Returns the card's
@@ -1514,9 +1545,13 @@ impl DeskSession<'_> {
         request: RaiseRequest<'_>,
         subject: &str,
     ) -> Result<String, Ending> {
-        let (card, store) = match request {
+        let (card, grant) = match request {
             RaiseRequest::Ordinary(card) => (card.into_details(), None),
-            RaiseRequest::Grant(card, store) => (card.into_details(), Some(store)),
+            RaiseRequest::Grant {
+                card,
+                store,
+                frozen_grant_ids,
+            } => (card.into_details(), Some((store, frozen_grant_ids))),
         };
         if !self.live.is_held() {
             return Err(Ending::NoCard(NoCard::CallEnded));
@@ -1543,12 +1578,15 @@ impl DeskSession<'_> {
             )));
         }
         let card = card.for_features(features);
-        // A pending write may have put the store into recovery after the offer
-        // was prepared. Check at the only send, for held and detached cards.
-        if let Some(remedy) =
-            store.and_then(crate::agent_grants::AgentGrants::pending_recovery_remedy)
-        {
-            return Err(Ending::NoCard(NoCard::GrantStoreUnavailable { remedy }));
+        if let Some((store, frozen_grant_ids)) = grant {
+            if frozen_grant_ids.is_some_and(|ids| ids != card.grant_ids) {
+                return Err(Ending::DeliveryFailed);
+            }
+            // A pending write may have put the store into recovery after the offer
+            // was prepared. Check at the only send, for held and detached cards.
+            if let Some(remedy) = store.pending_recovery_remedy() {
+                return Err(Ending::NoCard(NoCard::GrantStoreUnavailable { remedy }));
+            }
         }
         let result = self
             .route

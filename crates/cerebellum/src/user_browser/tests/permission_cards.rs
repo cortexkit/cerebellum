@@ -219,7 +219,20 @@ async fn default_isolated_planes_record_user_browser_answers_in_unified_store() 
     // `an_in_call_site_answer_on_coherent_clocks_expires_exactly_thirty_minutes_later`.
     assert!(row.expires_at_ms.is_some());
     assert_eq!(row.card_ref.as_deref(), Some("el_site_1"));
-    assert_eq!(row.max_level, 3);
+    assert_eq!(row.max_level, 2);
+    assert_eq!(
+        cards[0]["options"][0]["label"],
+        "Allow on http://127.0.0.1:53967 for up to 30 minutes"
+    );
+    assert_eq!(
+        cards[0]["options"][1]["label"],
+        "Always allow on http://127.0.0.1:53967"
+    );
+    // An HTTP site keeps its scheme and is never described as HTTPS on 443.
+    assert_eq!(
+        cards[0]["options"][1]["detail"],
+        "Browse: Read pages and click ordinary links and buttons."
+    );
     assert!(row.hazards.is_empty());
 }
 
@@ -496,31 +509,23 @@ async fn user_site_answer_write_failure_reports_pending_recovery_only_while_fenc
 
 #[tokio::test]
 async fn site_grant_answer_lost_uses_recovery_only_while_fenced() {
-    check_site_grant_answer_remedy(
-        AnswerRefusal::Lost,
-        "answer_lost",
-        "The answer was lost; ask again.",
-    )
-    .await;
+    check_site_grant_answer_remedy(AnswerRefusal::Lost).await;
+    check_site_grant_answer_remedy(AnswerRefusal::LegacyLost).await;
 }
 
 #[tokio::test]
 async fn site_grant_answer_unrecognized_uses_recovery_only_while_fenced() {
-    check_site_grant_answer_remedy(
-        AnswerRefusal::Unrecognized,
-        "unrecognized_answer",
-        "The answer could not be read; retry this call to ask again.",
-    )
-    .await;
+    check_site_grant_answer_remedy(AnswerRefusal::Unrecognized).await;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnswerRefusal {
     Lost,
+    LegacyLost,
     Unrecognized,
 }
 
-async fn check_site_grant_answer_remedy(ending: AnswerRefusal, reason: &str, old_remedy: &str) {
+async fn check_site_grant_answer_remedy(ending: AnswerRefusal) {
     use crate::agent_grants::{
         LegacyGrantStores, AGENT_GRANT_STORE_FILE, PENDING_GRANT_RECOVERY_REMEDY,
     };
@@ -542,7 +547,7 @@ async fn check_site_grant_answer_remedy(ending: AnswerRefusal, reason: &str, old
             .with_test_website_clock(),
         );
         let mut saved = Vec::new();
-        if ending == AnswerRefusal::Lost {
+        if ending != AnswerRefusal::Unrecognized {
             let ids = ["allow_30m", "allow_origin_always"];
             let mut tombstone = website_reader::saved_card(
                 "el_lost",
@@ -550,34 +555,70 @@ async fn check_site_grant_answer_remedy(ending: AnswerRefusal, reason: &str, old
                 crate::website_access::WebsiteAccessOffer::Browse,
                 &ids,
             );
-            tombstone.subject = crate::permission_cards::website_subject::chrome_demand(
-                ORIGIN,
-                Severity::new(1, false, false),
-                &BTreeSet::new(),
-                &ids.map(str::to_owned),
-                false,
-            )
-            .unwrap();
+            if ending == AnswerRefusal::LegacyLost {
+                // A card saved in the older subject format does not match a new offer.
+                tombstone.subject = crate::permission_cards::website_subject::chrome_demand(
+                    ORIGIN,
+                    Severity::new(1, false, false),
+                    &BTreeSet::new(),
+                    &ids.map(str::to_owned),
+                    false,
+                )
+                .unwrap();
+            }
             tombstone.applied = true;
             tombstone.lifecycle.answer_lost = true;
             saved.push(tombstone);
         }
+        let requests = Arc::new(AtomicU64::new(0));
         let service = SiteAnswerRefusalService {
             storage,
             ending,
             fenced,
+            requests: requests.clone(),
         };
         let fixture =
             Fixture::with_saved_cards(Some(Arc::new(service)), Some(store.clone()), true, &saved);
+        fixture.planes.approvals.write().unwrap().device_check = ending == AnswerRefusal::Lost;
         assert!(store.can_record());
-        let reply = fixture.call(1, ask(1, json!([]), ORIGIN), "").await.0;
+        let started = fixture.start(1, ask(1, json!([]), ORIGIN), "");
+        let reply = fixture.finish_frame(started).await.body;
         assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
-        let expected = json!({
+        let (reason, remedy) = match (ending, fenced) {
+            (AnswerRefusal::Lost, _) => ("answer_lost", "The answer was lost; ask again."),
+            (AnswerRefusal::LegacyLost, true) => ("consent_unavailable", ""),
+            (AnswerRefusal::LegacyLost, false) => ("consent_declined", ""),
+            (AnswerRefusal::Unrecognized, _) => (
+                "unrecognized_answer",
+                "The answer could not be read; retry this call to ask again.",
+            ),
+        };
+        let mut expected = json!({
             "browser":"user", "outcome":"refused", "reason":reason,
             "input_dispatched":false,
-            "remedy":if fenced { PENDING_GRANT_RECOVERY_REMEDY } else { old_remedy },
         });
-        assert_eq!(reply, expected, "fenced={fenced}");
+        if fenced {
+            expected["remedy"] = json!(PENDING_GRANT_RECOVERY_REMEDY);
+            if ending == AnswerRefusal::LegacyLost {
+                expected["detail"] = json!({"reason":"grant_store_unavailable"});
+            }
+        } else if ending == AnswerRefusal::LegacyLost {
+            expected["detail"] = json!({"decision":"deny"});
+        } else {
+            expected["remedy"] = json!(remedy);
+        }
+        assert_eq!(
+            String::from_utf8(reply).unwrap(),
+            expected.to_string(),
+            "{ending:?}, fenced={fenced}"
+        );
+        let expects_request = ending == AnswerRefusal::Unrecognized
+            || (ending == AnswerRefusal::LegacyLost && !fenced);
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            u64::from(expects_request),
+            "{ending:?}, fenced={fenced}"
+        );
     }
 }
 
@@ -586,14 +627,15 @@ struct SiteAnswerRefusalService {
     storage: Arc<crate::agent_grants::FilesystemAgentGrantStorage>,
     ending: AnswerRefusal,
     fenced: bool,
+    requests: Arc<AtomicU64>,
 }
 
 impl SiteAnswerRefusalService {
-    fn fence_at(&self, ending: AnswerRefusal) {
+    fn fence(&self) {
         use crate::agent_grants::AgentGrantStorage;
 
         // The card must have grant choices before the store becomes fenced.
-        if self.fenced && self.ending == ending {
+        if self.fenced {
             std::fs::write(
                 self.storage.path().with_extension("json.pending"),
                 b"corrupt marker",
@@ -610,13 +652,22 @@ impl CingulateOpener for SiteAnswerRefusalService {
         _live: &'a crate::cingulate_client::live_call::LiveCall,
     ) -> BoxFuture<'a, Result<Box<dyn CingulateRoute>, CallError>> {
         Box::pin(async move {
-            self.fence_at(AnswerRefusal::Lost);
+            if self.ending != AnswerRefusal::Unrecognized {
+                self.fence();
+            }
             Ok(Box::new(self.clone()) as Box<dyn CingulateRoute>)
         })
     }
 }
 
 impl CingulateRoute for SiteAnswerRefusalService {
+    fn features(&self) -> Option<crate::cingulate_client::features::CingulateFeatures> {
+        Some(crate::cingulate_client::features::CingulateFeatures {
+            card_picks: self.ending == AnswerRefusal::Lost,
+            ..Default::default()
+        })
+    }
+
     fn call<'a>(
         &'a mut self,
         method: &'a str,
@@ -624,16 +675,27 @@ impl CingulateRoute for SiteAnswerRefusalService {
     ) -> BoxFuture<'a, Result<Value, CallError>> {
         Box::pin(async move {
             assert!(
-                self.ending == AnswerRefusal::Unrecognized,
-                "unexpected {method} for a tombstone"
+                self.ending == AnswerRefusal::Unrecognized
+                    || (self.ending == AnswerRefusal::LegacyLost && !self.fenced),
+                "unexpected {method} for {:?}, fenced={}",
+                self.ending,
+                self.fenced,
             );
             match method {
-                wire::CONSENT_REQUEST => Ok(json!({"elicitation_id":"el_site"})),
+                wire::CONSENT_REQUEST => {
+                    self.requests.fetch_add(1, Ordering::Relaxed);
+                    Ok(json!({"elicitation_id":"el_site"}))
+                }
                 wire::CONSENT_AWAIT => {
-                    self.fence_at(AnswerRefusal::Unrecognized);
+                    let choice = if self.ending == AnswerRefusal::Unrecognized {
+                        self.fence();
+                        "not-an-offered-choice"
+                    } else {
+                        SITE_DENY
+                    };
                     Ok(
                         json!({"elicitation_id":params["elicitation_id"],"state":"answered",
-                        "answered_choice_id":"not-an-offered-choice"}),
+                        "answered_choice_id":choice}),
                     )
                 }
                 _ => panic!("the site card made an unexpected call: {method}"),
@@ -815,7 +877,11 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
     assert_eq!(cards.len(), 1);
     let first = rows(&fixture).remove(0);
     assert_eq!(first.expires_at_ms, Some(1_801_000));
-    assert_eq!(first.max_level, 3);
+    assert_eq!(first.max_level, 2);
+    assert_eq!(
+        cards[0]["options"][0]["label"],
+        "Allow on example.com:8443 for up to 30 minutes"
+    );
     let (reply, cards) = fixture
         .call(
             1,
@@ -825,6 +891,15 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
         .await;
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_eq!(cards.len(), 1);
+    assert_eq!(
+        cards[0]["options"][1]["label"],
+        "Always allow on example.com:8443"
+    );
+    // An exact site on an unusual port gets no note about port 443.
+    assert_eq!(
+        cards[0]["options"][1]["detail"],
+        "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
+    );
     let upgraded = rows(&fixture);
     assert_eq!(upgraded.len(), 1);
     assert_eq!(upgraded[0].id, first.id);
@@ -867,11 +942,7 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
 /// grant row is created from it.
 #[tokio::test]
 async fn a_cancelled_site_card_never_grants_whatever_the_withdrawal_says() {
-    for withdrawal in [
-        Reply::Transport,
-        Reply::Result(json!({"elicitation_id":"el_site_stop","state":"answered",
-            "answered_choice_id":"allow_30m"})),
-    ] {
+    for withdrawal_reports_answer in [false, true] {
         let script = ScriptedCingulate::new().accept_execution_reports();
         let fixture = Fixture::scripted(&script);
         let tab = fixture.claim(1).await;
@@ -880,10 +951,24 @@ async fn a_cancelled_site_card_never_grants_whatever_the_withdrawal_says() {
                 wire::CONSENT_REQUEST,
                 Reply::Result(json!({"elicitation_id":"el_site_stop"})),
             )
-            .then(wire::CONSENT_AWAIT, Reply::Hang)
-            .then(wire::CONSENT_WITHDRAW, withdrawal);
+            .then(wire::CONSENT_AWAIT, Reply::Hang);
         let started = fixture.start(1, snapshot_args(&tab), "");
         until(|| script.methods().len() == 2).await;
+        let store = fixture.planes.management.agent_grants();
+        let answered = super::website_reader::answer_accepted(
+            store,
+            "el_site_stop",
+            "allow_30m",
+            Some(store.now_ms()),
+        );
+        script.then(
+            wire::CONSENT_WITHDRAW,
+            if withdrawal_reports_answer {
+                Reply::Result(answered.clone())
+            } else {
+                Reply::Transport
+            },
+        );
         fixture
             .planes
             .cancellations
@@ -907,8 +992,6 @@ async fn a_cancelled_site_card_never_grants_whatever_the_withdrawal_says() {
             "a later call must not join the cancelled card"
         );
 
-        let answered = json!({"elicitation_id":"el_site_stop","state":"answered",
-            "answered_choice_id":"allow_30m"});
         script
             .then(wire::CONSENT_GET, Reply::Result(answered.clone()))
             .then(
@@ -1404,45 +1487,86 @@ async fn restarted_consent_desk_waits_for_scope_evidence_before_settling_an_unus
 
 #[tokio::test]
 async fn retrying_open_grant_does_not_report_the_saved_permission_as_executed() {
-    let (fixture, script) = late_site_answer_with_hazards(
-        "allow_origin_always",
-        3,
-        json!(["unverified_form_contents"]),
-    )
-    .await;
-    let reply = fixture
-        .finish(fixture.start_arbitrated(ask(
-            3,
-            json!(["unverified_form_contents"]),
-            "https://example.com",
-        )))
-        .await;
-    assert_eq!(reply["outcome"], "ok", "{reply}");
-    assert_eq!(reply["input_dispatched"], false);
-    let card = fixture.planes.consent.raised("el_late_site").unwrap();
-    assert_eq!(card.lifecycle.final_report, None);
-    assert!(!card.lifecycle.dispatch_started);
-    assert_eq!(rows(&fixture).len(), 1);
-    assert!(!script
-        .methods()
-        .iter()
-        .any(|m| m == wire::CONSENT_REPORT_EXECUTION));
+    for choice in ["allow_30m", "allow_origin_always"] {
+        let hazards = json!(["unverified_form_contents"]);
+        let (fixture, script) = late_site_answer_with_hazards(choice, 3, hazards.clone()).await;
+        let granted = rows(&fixture);
+        assert_eq!(granted.len(), 1);
+        assert_eq!(granted[0].max_level, 4);
+        assert_eq!(granted[0].hazards, HazardClass::ALL);
+        assert_eq!(granted[0].expires_at_ms.is_some(), choice == "allow_30m");
+        let reply = fixture
+            .finish(fixture.start_arbitrated(ask(3, hazards, "https://example.com")))
+            .await;
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        assert_eq!(reply["input_dispatched"], false);
+        let card = fixture.planes.consent.raised("el_late_site").unwrap();
+        assert_eq!(card.lifecycle.final_report, None);
+        assert!(!card.lifecycle.dispatch_started);
+        assert_eq!(rows(&fixture), granted);
+        assert!(!script
+            .methods()
+            .iter()
+            .any(|m| m == wire::CONSENT_REPORT_EXECUTION));
+    }
+}
+
+#[tokio::test]
+async fn late_site_approval_waits_for_retry_before_reporting_execution() {
+    assert_late_site_approval_waits_for_retry(false).await;
 }
 
 #[tokio::test]
 async fn late_durable_site_approval_waits_for_retry_before_reporting_execution() {
+    assert_late_site_approval_waits_for_retry(true).await;
+}
+
+async fn assert_late_site_approval_waits_for_retry(legacy: bool) {
     use crate::cingulate_client::wire::Execution;
 
     for choice in ["allow_30m", "allow_origin_always"] {
-        let (fixture, script) =
-            late_site_answer_with_hazards(choice, 3, json!(["unverified_form_contents"])).await;
+        let legacy_hazards = BTreeSet::from([HazardClass::UnverifiedFormContents]);
+        let (fixture, script) = if legacy {
+            let (store, _) = website_reader::store_at(crate::wall_clock_ms());
+            let script = ScriptedCingulate::new().accept_execution_reports();
+            let card = website_reader::legacy_card(
+                "el_late_site",
+                "https://example.com",
+                Severity::new(3, false, false),
+                legacy_hazards.clone(),
+                &["allow_30m", "allow_origin_always"],
+            );
+            let fixture = website_reader::detach_offers(&store, &[card], Some(&script)).await;
+            let answer = website_reader::answer_accepted(
+                &store,
+                "el_late_site",
+                choice,
+                Some(store.now_ms()),
+            );
+            script.advertise_answer_uptime();
+            script
+                .then(
+                    wire::CONSENT_ANSWERS,
+                    Reply::Result(json!({"records":[answer],"cursor":1})),
+                )
+                .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
+            let status = fixture
+                .finish(fixture.start_arbitrated(json!({"browser":"user","action":"status"})))
+                .await;
+            assert_eq!(status["outcome"], "ok", "{status}");
+            (fixture, script)
+        } else {
+            late_site_answer_with_hazards(choice, 3, json!([])).await
+        };
         let granted = rows(&fixture);
         assert_eq!(granted.len(), 1);
         assert_eq!(granted[0].max_level, 3);
         assert_eq!(granted[0].card_ref.as_deref(), Some("el_late_site"));
-        assert!(granted[0]
-            .hazards
-            .contains(&crate::authorization::HazardClass::UnverifiedFormContents));
+        if legacy {
+            assert_eq!(granted[0].hazards, Vec::from_iter(legacy_hazards));
+        } else {
+            assert!(granted[0].hazards.is_empty());
+        }
         let card = fixture.planes.consent.raised("el_late_site").unwrap();
         assert!(card.applied && card.lifecycle.acked && card.lifecycle.deferred_use);
         assert!(!card.lifecycle.approval_taken && !card.lifecycle.dispatch_started);
@@ -1544,7 +1668,7 @@ async fn late_read_site_answer_covers_click_without_another_card() {
     let fixture = late_site_answer("allow_30m", 1).await;
     let granted = rows(&fixture);
     assert_eq!(granted.len(), 1);
-    assert_eq!(granted[0].max_level, 3);
+    assert_eq!(granted[0].max_level, 2);
     assert_eq!(granted[0].card_ref.as_deref(), Some("el_late_site"));
     assert_eq!(granted[0].browser_target, Some(BrowserTarget::UserBrowser));
     assert_eq!(
@@ -1606,7 +1730,7 @@ async fn late_always_read_answer_grants_ordinary_site_use() {
     let granted = rows(&fixture);
     assert_eq!(granted.len(), 1);
     assert_eq!(granted[0].expires_at_ms, None);
-    assert_eq!(granted[0].max_level, 3);
+    assert_eq!(granted[0].max_level, 2);
     let holder = &granted[0].holder;
     assert!(fixture
         .planes
@@ -1617,7 +1741,7 @@ async fn late_always_read_answer_grants_ordinary_site_use() {
             crate::agent_grants::GrantDemand::Browser {
                 target: BrowserTarget::UserBrowser,
                 origin: "https://example.com".into(),
-                severity: Severity::new(3, false, false),
+                severity: Severity::new(2, false, false),
                 hazards: BTreeSet::new(),
             }
         )
@@ -1629,7 +1753,7 @@ async fn late_always_read_answer_grants_ordinary_site_use() {
 }
 
 #[tokio::test]
-async fn in_call_read_site_answers_cover_clicks_and_typing() {
+async fn by_level_browse_covers_ordinary_clicks_and_edit_covers_typing() {
     for decision in ["allow_30m", "allow_origin_always"] {
         let fixture = Fixture::new();
         fixture.state.lock().unwrap().top_level_only = true;
@@ -1637,30 +1761,71 @@ async fn in_call_read_site_answers_cover_clicks_and_typing() {
         let (snapshot, cards) = fixture.snapshot(1, &tab, decision).await;
         assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
         assert_eq!(cards.len(), 1);
-        assert_eq!(rows(&fixture)[0].max_level, 3);
-        assert_eq!(cards[0]["scope"]["severity_tier"], 3);
+        assert_eq!(rows(&fixture)[0].max_level, 2);
+        assert_eq!(cards[0]["scope"]["severity_tier"], 2);
         assert_eq!(
             cards[0]["options"][0]["label"],
-            "Allow on example.com for 30 minutes"
+            "Allow on example.com for up to 30 minutes"
         );
         assert_eq!(
             cards[0]["options"][0]["detail"],
-            "Up to filling in forms and other changes that can be undone."
+            "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts."
         );
-        let mut reversible_click = click(&tab, &snapshot, &reference(&snapshot, "Go"));
-        reversible_click["severity"]["tier"] = json!(3);
-        let (clicked, cards) = fixture.call(1, reversible_click, "deny").await;
+        let ordinary_click = click(&tab, &snapshot, &reference(&snapshot, "Go"));
+        let (clicked, cards) = fixture.call(1, ordinary_click.clone(), "deny").await;
         assert_eq!(clicked["outcome"], "ok", "{clicked}");
         assert!(cards.is_empty());
-        let (typed, cards) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&snapshot, "Message"),"text":"ordinary site use","clear_first":true}), "deny").await;
+
+        let mut reversible_click = ordinary_click;
+        reversible_click["severity"]["tier"] = json!(3);
+        let (clicked, cards) = fixture.call(1, reversible_click, decision).await;
+        assert_eq!(clicked["outcome"], "ok", "{clicked}");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["prompt"], "Your Chrome: increase access to Edit?");
+        assert_eq!(cards[0]["scope"]["severity_tier"], 3);
+        assert_eq!(rows(&fixture).len(), 1);
+        assert_eq!(rows(&fixture)[0].max_level, 3);
+        let (page, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert_eq!(page["outcome"], "ok", "{page}");
+        assert!(cards.is_empty());
+        let (typed, cards) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":reference(&page, "Message"),"text":"ordinary site use","clear_first":true}), "deny").await;
         assert_eq!(typed["outcome"], "ok", "{typed}");
         assert!(cards.is_empty());
     }
 }
 
 #[tokio::test]
-async fn ordinary_form_fill_needs_no_card_after_always_read_answer() {
+async fn ordinary_form_fill_needs_edit_not_an_always_browse_answer() {
     let fixture = Fixture::new();
+    put_message_in_form(&fixture);
+    let tab = fixture.claim(1).await;
+    let (snapshot, cards) = fixture.snapshot(1, &tab, "allow_origin_always").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["scope"]["severity_tier"], 2);
+    assert_eq!(cards[0]["scope"]["hazards"], json!([]));
+
+    let fill = json!({
+        "browser":"user","action":"type","tab":tab,
+        "ref":reference(&snapshot, "Message"),"text":"A message","clear_first":true
+    });
+    let (refused, cards) = fixture.call(1, fill.clone(), "deny").await;
+    assert_eq!(refused["reason"], "consent_declined", "{refused}");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["scope"]["severity_tier"], 3);
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+
+    let (typed, cards) = fixture.call(1, fill, "allow_origin_always").await;
+    assert_eq!(typed["outcome"], "ok", "{typed}");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["scope"]["severity_tier"], 3);
+    assert_eq!(
+        fixture.state.lock().unwrap().inputs,
+        ["DOM.focus", "Input.dispatchKeyEvent(char)"]
+    );
+}
+
+fn put_message_in_form(fixture: &Fixture) {
     {
         let mut state = fixture.state.lock().unwrap();
         state.top_level_only = true;
@@ -1672,12 +1837,35 @@ async fn ordinary_form_fill_needs_no_card_after_always_read_answer() {
         }));
         state.dom_override = Some(capture);
     }
+}
+
+#[tokio::test]
+async fn ordinary_form_fill_needs_no_card_after_legacy_always_read_answer() {
+    let (store, _) = website_reader::store_at(website_reader::T);
+    let card = website_reader::legacy_card(
+        "el_legacy_read",
+        "https://example.com",
+        Severity::new(1, false, false),
+        BTreeSet::new(),
+        &["allow_30m", "allow_origin_always"],
+    );
+    let fixture = website_reader::detach_offers(&store, &[card], None).await;
+    website_reader::drain(
+        &fixture,
+        vec![website_reader::answer(
+            "el_legacy_read",
+            "allow_origin_always",
+            Some(store.now_ms()),
+        )],
+    )
+    .await;
+    assert_eq!(rows(&fixture)[0].max_level, 3);
+    assert!(rows(&fixture)[0].hazards.is_empty());
+    put_message_in_form(&fixture);
     let tab = fixture.claim(1).await;
-    let (snapshot, cards) = fixture.snapshot(1, &tab, "allow_origin_always").await;
+    let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
-    assert_eq!(cards.len(), 1);
-    assert_eq!(cards[0]["scope"]["severity_tier"], 3);
-    assert_eq!(cards[0]["scope"]["hazards"], json!([]));
+    assert!(cards.is_empty());
 
     let (typed, cards) = fixture
         .call(
@@ -1720,13 +1908,10 @@ async fn financial_submit_declared_by_caller_needs_only_one_site_card() {
     assert_eq!(first["outcome"], "ok", "{first}");
     assert_eq!(retry["outcome"], "ok", "{retry}");
     assert_eq!(retry["input_dispatched"], true);
-    assert_eq!(
-        cards[0]["scope"]["hazards"],
-        json!(["financial_form_submit"])
-    );
+    assert_eq!(cards[0]["scope"]["hazards"], json!(HazardClass::ALL));
     assert!(rows(&fixture)
         .iter()
-        .any(|row| { row.max_level == 3 && row.hazards == [HazardClass::FinancialFormSubmit] }));
+        .any(|row| row.max_level == 4 && row.hazards == HazardClass::ALL));
 }
 
 #[tokio::test]
@@ -1753,20 +1938,13 @@ async fn ordinary_read_site_grant_still_asks_for_hazards_and_lasting_submits() {
         let (reply, cards) = fixture.call(1, action, "deny").await;
         assert_eq!(reply["reason"], "consent_declined", "{reply}");
         assert_eq!(cards.len(), 1);
-        // A native submit still needs tier four even when the form has no
-        // sensitive controls. A risk declared at tier three still needs its hazard.
-        assert_eq!(
-            cards[0]["scope"]["severity_tier"],
-            if form_submit { 4 } else { 3 }
-        );
-        assert_eq!(
-            cards[0]["scope"]["hazards"],
-            json!(hazard.into_iter().collect::<Vec<_>>())
-        );
+        // A native submit or a sensitive declared risk needs the Full offer.
+        assert_eq!(cards[0]["scope"]["severity_tier"], 4);
+        assert_eq!(cards[0]["scope"]["hazards"], json!(HazardClass::ALL));
         assert!(fixture.state.lock().unwrap().inputs.is_empty());
         let granted = rows(&fixture);
         assert_eq!(granted.len(), 1);
-        assert_eq!(granted[0].max_level, 3);
+        assert_eq!(granted[0].max_level, 2);
         for hazard in [
             HazardClass::CredentialFormSubmit,
             HazardClass::FinancialFormSubmit,

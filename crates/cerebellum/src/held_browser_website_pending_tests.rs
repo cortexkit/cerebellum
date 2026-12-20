@@ -15,7 +15,7 @@ const ASKED: &str = "https://asked.example.net";
 
 #[derive(Clone, Copy, Debug)]
 enum Surface {
-    /// A direct `open_grant` from the head agent, which replies without waiting.
+    /// `open_grant` on the head's own route, which replies without waiting.
     Ahead,
     /// The same `open_grant` again while the first card still waits.
     AheadRetry,
@@ -23,7 +23,7 @@ enum Surface {
     HeldAhead,
     /// A second held `open_grant` while the first card still waits.
     HeldAheadRetry,
-    /// A direct navigation whose card is still open when the
+    /// A navigation on the head's route whose card is still open when the
     /// call stops waiting.
     InCall,
     /// The same navigation in a codemode run that holds the call.
@@ -144,14 +144,18 @@ async fn waiting_fixture() -> (Planes, tests::ScriptedConsent) {
             card_picks: true,
             ..Default::default()
         }));
-    let (planes, _, _) = fixture_service(&consent, Planes::short_test_browser_config()).await;
-    // Enable tool-result/v1 on the direct route so those replies also have
-    // the text the agent reads.
+    let (planes, _, _) = fixture_service(&consent, Planes::short_test_browser_config(), None).await;
+    // The head's own route reads tool-result/v1 too, so its direct replies
+    // have the text an agent reads.
     let mut head = planes.routes.get(8, 3).unwrap();
     head.consumer_capabilities
         .push(TOOL_RESULT_V1_CAPABILITY.into());
     planes.routes.insert(8, 3, head);
-    planes.approvals.write().unwrap().browser_all_sites = true;
+    {
+        let mut approvals = planes.approvals.write().unwrap();
+        approvals.website_access = crate::website_access::WebsiteAccessMode::FullSite;
+        approvals.browser_all_sites = true;
+    }
     let store = planes.management.agent_grants();
     let holder = permission_scope::authorizing_holder(&planes.routes.get(8, 3).unwrap()).unwrap();
     let now = store.now_ms();
@@ -177,9 +181,11 @@ async fn waiting_fixture() -> (Planes, tests::ScriptedConsent) {
     (planes, consent)
 }
 
-/// The card keeps the terms for the site that needs approval. The plain
-/// and held replies omit those terms, even if the agent asks again before
-/// the person answers.
+/// The card offers Full site access on the named site and Edit on eligible
+/// public sites, and one of the two requested sites is already covered. The
+/// reply the agent reads while the person decides names none of that, in the
+/// plain reply, the held structured result or its text, including when the
+/// agent asks again before the first card is answered.
 #[tokio::test]
 async fn a_waiting_website_card_tells_the_agent_only_the_request_and_the_next_step() {
     use cingulate_client::wire::CONSENT_REQUEST;
@@ -265,30 +271,22 @@ async fn a_waiting_website_card_tells_the_agent_only_the_request_and_the_next_st
             "{surface:?}"
         );
         let card = &cards[0];
-        let tier = if matches!(surface, Surface::InCall | Surface::HeldInCall) {
-            3
-        } else {
-            2
-        };
         assert_eq!(
             card["scope"],
-            json!({"origins":[ASKED],"tier":tier}),
-            "{surface:?}"
-        );
-        assert_eq!(
-            card["prompt"], "Allow use of asked.example.net in the Fonso browser?",
+            json!({"origins":[ASKED],"tier":4,"hazards":crate::authorization::HazardClass::ALL}),
             "{surface:?}"
         );
         let options = card["options"].as_array().unwrap();
         let site = options.iter().find(|o| o["id"] == "allow_30m").unwrap();
-        assert_eq!(site["label"], "Allow on asked.example.net for 30 minutes");
         assert_eq!(
-            site["detail"],
-            if tier == 2 {
-                "Up to clicking ordinary links and buttons."
-            } else {
-                "Up to filling in forms and other changes that can be undone."
-            }
+            site["label"],
+            "Allow on asked.example.net for up to 30 minutes"
+        );
+        assert_eq!(site["detail"], "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.");
+        assert_eq!(
+            card["prompt"],
+            "Fonso's own browser: allow Full site access on the listed sites, including sign-in and payment forms, or Edit on eligible public sites?",
+            "{surface:?}"
         );
         // Nothing is granted while the card waits: only the earlier grant.
         assert_eq!(

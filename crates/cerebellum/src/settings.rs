@@ -18,6 +18,8 @@ use crate::browser_config::{
     MAX_TERMINATION_DEADLINE_MS,
 };
 
+use crate::website_access::WebsiteAccessMode;
+
 mod session;
 pub(crate) use session::{ApplyReport, Session};
 
@@ -30,6 +32,7 @@ const USER_BROWSER_WEBSITE_APPROVAL: &str = "/user_browser/website_approval";
 const APP_APPROVAL: &str = "/computer_use/app_approval";
 const TAKEOVER_APPROVAL: &str = "/computer_use/takeover_approval";
 const DEVICE_CHECK: &str = "/approvals/device_check";
+const WEBSITE_ACCESS: &str = "/approvals/website_access";
 const IDLE_MINUTES: &str = "/browser/browser_idle_timeout_minutes";
 const IDLE_MS: &str = "/browser/browser_idle_timeout_ms";
 // After a day, a stale queue or idle browser should already have expired.
@@ -223,6 +226,35 @@ fn schema_declaration() -> Value {
     let each_chrome_site = ("each_site", "Each new website in your Chrome asks you");
     let tap = (false, "Approve with a tap");
     let device_check = (true, "Verify it's you to approve");
+    let full_site = (
+        "full_site",
+        "One approval gives Full site access on named sites",
+    );
+    let by_level = (
+        "by_level",
+        "Approve Browse, Edit or Full site access as needed",
+    );
+    let mut website_access = bounded_approval(
+        "Website access per approval",
+        "Choose how much access to offer when a Fonso asks to use a website.",
+        json!([full_site.0, by_level.0]),
+        json!(by_level.0),
+        safety_presets([full_site, full_site, by_level, by_level]),
+    );
+    // Titled constants replace the enum without changing the saved values or their order.
+    website_access.as_object_mut().unwrap().remove("enum");
+    website_access["oneOf"] = json!([
+        {
+            "const": full_site.0,
+            "title": "Full site access",
+            "description": "One approval covers lasting changes and submitting forms, including sign-in and payment forms."
+        },
+        {
+            "const": by_level.0,
+            "title": "Ask by level",
+            "description": "Ask for Browse, Edit or Full site access as needed."
+        }
+    ]);
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Browser and desktop control",
@@ -240,7 +272,10 @@ fn schema_declaration() -> Value {
                     "Choose whether one approval covers public websites or each website asks separately.",
                     json!(["all_sites", "each_site"]),
                     json!("each_site"),
-                    safety_presets([("all_sites", "One approval covers every website"), each_site, each_site, each_site]),
+                    safety_presets([
+                        ("all_sites", "Eligible public sites up to Edit; Full site access only on named sites"),
+                        each_site, each_site, each_site,
+                    ]),
                 ),
                 "executable_path": hidden(level(executable_path, "advanced")),
                 "expected_identity": hidden(level(expected_identity, "advanced")),
@@ -260,7 +295,7 @@ fn schema_declaration() -> Value {
                     json!(["all_sites", "each_site"]),
                     json!("each_site"),
                     safety_presets([
-                        ("all_sites", "One approval covers every website in tabs you hand over"),
+                        ("all_sites", "Your Chrome: eligible public sites up to Edit; Full only on named sites"),
                         each_chrome_site, each_chrome_site, each_chrome_site,
                     ]),
                 ),
@@ -273,6 +308,7 @@ fn schema_declaration() -> Value {
                     json!(false),
                     safety_presets([tap, tap, device_check, device_check]),
                 ),
+                "website_access": website_access,
             }))
         }
     })
@@ -423,6 +459,7 @@ fn review(
                 | APP_APPROVAL
                 | TAKEOVER_APPROVAL
                 | DEVICE_CHECK
+                | WEBSITE_ACCESS
         ) {
             ApplyKind::Live
         } else {
@@ -457,6 +494,7 @@ pub(crate) struct ApprovalSettings {
     #[cfg(takeover_timed_approval_reviewed)]
     pub(crate) takeover_timed: bool,
     pub(crate) device_check: bool,
+    pub(crate) website_access: WebsiteAccessMode,
 }
 
 impl ApprovalSettings {
@@ -491,6 +529,18 @@ impl ApprovalSettings {
                         "settings delivery has an invalid value for {DEVICE_CHECK}"
                     ))
                 }
+            },
+            website_access: match effective.pointer(WEBSITE_ACCESS) {
+                None => WebsiteAccessMode::default(),
+                Some(value) => match value.as_str() {
+                    Some("by_level") => WebsiteAccessMode::ByLevel,
+                    Some("full_site") => WebsiteAccessMode::FullSite,
+                    _ => {
+                        return Err(format!(
+                            "settings delivery has an invalid value for {WEBSITE_ACCESS}"
+                        ))
+                    }
+                },
             },
         })
     }

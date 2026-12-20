@@ -305,9 +305,14 @@ async fn press_key_enter_discloses_sign_in_and_honors_the_submitters_destination
         .await;
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_eq!(cards.len(), 2, "{cards:?}");
-    let expected = site_hazard_words("credential_form_submit");
     for card in &cards {
-        assert!(card.to_string().contains(expected), "{card}");
+        assert_eq!(card["scope"]["hazards"], json!(HazardClass::ALL));
+        assert!(
+            card["options"][0]["detail"].as_str().unwrap().contains(
+                "submitting sign-in forms, payment forms and forms the browser can't fully check"
+            ),
+            "{card}"
+        );
     }
     assert!(
         cards[1].to_string().contains("https://identity.example"),

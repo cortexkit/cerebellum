@@ -3,7 +3,7 @@ use super::{json, mpsc, Fixture, Frame, Ordering, Started, Value};
 impl Fixture {
     /// Send one tool call on `channel`, its site cards answered `decision`,
     /// without waiting for its reply.
-    pub(super) fn start(&self, channel: u16, args: Value, decision: &str) -> Started {
+    pub(crate) fn start(&self, channel: u16, args: Value, decision: &str) -> Started {
         self.start_with_pin(channel, args, decision, None)
     }
 

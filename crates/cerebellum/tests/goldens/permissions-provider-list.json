@@ -32,8 +32,8 @@
       "id": "grt_03",
       "module": "cerebellum",
       "scope": "site",
-      "scope_label": "the site github.com in the Fonso browser",
-      "subject_label": "github.com: read, click, type and make reversible changes"
+      "scope_label": "github.com and its subdomains in the Fonso browser. Only over HTTPS on the standard port (443).",
+      "subject_label": "github.com and its subdomains: Edit"
     },
     {
       "agent_id": "agent-alf",
@@ -45,8 +45,8 @@
       "id": "grt_04",
       "module": "cerebellum",
       "scope": "all_sites",
-      "scope_label": "every site in the Fonso browser",
-      "subject_label": "All sites: read, click, type and make reversible changes"
+      "scope_label": "eligible public sites in the Fonso browser. Ends early if Browser and Computer Use restarts.",
+      "subject_label": "Eligible public sites: Edit"
     },
     {
       "agent_id": "agent-alf",

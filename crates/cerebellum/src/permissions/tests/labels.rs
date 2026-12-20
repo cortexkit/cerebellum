@@ -4,17 +4,22 @@ use crate::authorization::HazardClass;
 #[tokio::test]
 async fn provider_site_labels_explain_access_without_internal_tiers() {
     for (level, access) in [
-        (1, "read"),
-        (2, "read, click and type"),
-        (3, "read, click, type and make reversible changes"),
-        (4, "read, click, type and make lasting changes"),
+        (1, "Read only"),
+        (2, "Browse"),
+        (3, "Edit"),
+        (4, "Read, fill in forms and make lasting changes"),
     ] {
-        for (subject, site) in [
+        for (subject, site, scope) in [
             (
                 GrantSubject::Origin("https://github.com".into()),
-                "https://github.com",
+                "github.com",
+                "the exact site github.com in the Fonso browser",
             ),
-            (GrantSubject::Domain("github.com".into()), "github.com"),
+            (
+                GrantSubject::Domain("github.com".into()),
+                "github.com and its subdomains",
+                "github.com and its subdomains in the Fonso browser. Only over HTTPS on the standard port (443).",
+            ),
         ] {
             let mut grant = row("site", head("agent-alf"), subject, None, "card");
             grant.max_level = level;
@@ -23,6 +28,7 @@ async fn provider_site_labels_explain_access_without_internal_tiers() {
             assert_eq!(ty, FrameType::Response);
             let listed = &reply["grants"][0];
             assert_eq!(listed["subject_label"], format!("{site}: {access}"));
+            assert_eq!(listed["scope_label"], scope);
             assert_eq!(
                 listed["holder"],
                 json!({"kind":"agent","agent_id":"agent-alf"})
@@ -36,17 +42,14 @@ async fn provider_site_labels_describe_disclosed_form_hazards() {
     for (hazards, consent) in [
         (vec![HazardClass::CredentialFormSubmit], "sign-in forms"),
         (vec![HazardClass::FinancialFormSubmit], "payment forms"),
-        (
-            vec![HazardClass::UnverifiedFormContents],
-            "forms with unverified contents",
-        ),
+        (vec![HazardClass::UnverifiedFormContents], "unchecked forms"),
         (
             vec![
                 HazardClass::CredentialFormSubmit,
                 HazardClass::FinancialFormSubmit,
                 HazardClass::UnverifiedFormContents,
             ],
-            "sign-in forms, payment forms, forms with unverified contents",
+            "sign-in forms, payment forms, unchecked forms",
         ),
     ] {
         let mut grant = row(
@@ -57,13 +60,22 @@ async fn provider_site_labels_describe_disclosed_form_hazards() {
             "card",
         );
         grant.max_level = 4;
+        let access = if hazards.len() == HazardClass::ALL.len() {
+            "Full site access"
+        } else {
+            "Read, fill in forms and make lasting changes"
+        };
         grant.hazards = hazards;
         let (planes, _, _, _) = fixture(vec![grant]);
         let (ty, reply) = call(&planes, aggregator(), LIST, json!({})).await;
         assert_eq!(ty, FrameType::Response);
         assert_eq!(
+            reply["grants"][0]["subject_label"],
+            format!("github.com: {access}")
+        );
+        assert_eq!(
             reply["grants"][0]["scope_label"],
-            format!("the site https://github.com in the Fonso browser; consent includes {consent}")
+            format!("the exact site github.com in the Fonso browser; form consent includes {consent}. Ends early if Browser and Computer Use restarts.")
         );
     }
 }

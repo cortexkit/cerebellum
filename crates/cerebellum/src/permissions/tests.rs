@@ -288,8 +288,8 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
         // Keep their shape, lifetimes and provenance pinned, but compare the
         // display text against a literal served-reply golden instead.
         //
-        // The frozen examples also name the browser by its former name in
-        // the two site rows. Only those two scope labels are swapped, and only
+        // The frozen examples also use the former scope labels in the two
+        // site rows. Only those two scope labels are swapped, and only
         // after checking the frozen row holds exactly the former text and the
         // served golden exactly the current text; every other byte still
         // comes from the frozen example.
@@ -297,12 +297,12 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
             (
                 "grt_03",
                 "the site github.com in the agent browser",
-                "the site github.com in the Fonso browser",
+                "github.com and its subdomains in the Fonso browser. Only over HTTPS on the standard port (443).",
             ),
             (
                 "grt_04",
                 "every site in the agent browser",
-                "every site in the Fonso browser",
+                "eligible public sites in the Fonso browser. Ends early if Browser and Computer Use restarts.",
             ),
         ];
         let mut original: Value = serde_json::from_slice(&canonical).unwrap();
@@ -508,11 +508,11 @@ async fn provider_filters_agent_machine_and_target_labels_without_leaking_worker
     let user = reply["grants"].as_array().unwrap().last().unwrap();
     assert_eq!(
         user["subject_label"],
-        "github.com: read, click, type and make reversible changes in the person's Chrome"
+        "github.com and its subdomains: Edit in the person's Chrome"
     );
     assert_eq!(
         user["scope_label"],
-        "the site github.com in the person's Chrome"
+        "github.com and its subdomains in the person's Chrome. Only over HTTPS on the standard port (443). Ends early if Browser and Computer Use restarts."
     );
     assert_eq!(
         call(&planes, aggregator(), REVOKE, json!({"id":"foreign"}))

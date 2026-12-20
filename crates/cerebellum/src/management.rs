@@ -1421,6 +1421,7 @@ impl ManagementPlane {
         // recorded by a late answer. Reusing the dispatch check keeps domain,
         // public-site, hazard and expiry rules identical without renewing rows.
         let mut already_covered_origins = Vec::new();
+        let mut common_terms: Option<(Severity, BTreeSet<HazardClass>)> = None;
         if let (Some(store), Some(holder)) = (&self.unified_grants, holder) {
             let demand = |origin: &String| crate::agent_grants::GrantDemand::Browser {
                 target: crate::agent_grants::BrowserTarget::AgentProfile,
@@ -1435,7 +1436,18 @@ impl ManagementPlane {
                 store.revoke_drain.wait().await;
             }
             authorized_origins.retain(|origin| {
-                if store.authorize(holder, demand(origin)).is_some() {
+                if let Some(selected) = store.authorize(holder, demand(origin)) {
+                    // Report only what every selected row allows on its site.
+                    let row = selected.row();
+                    let severity = row.browser_severity();
+                    if let Some((common_severity, common_hazards)) = &mut common_terms {
+                        common_severity.tier = common_severity.tier.min(severity.tier);
+                        common_severity.credential &= severity.credential;
+                        common_severity.financial &= severity.financial;
+                        common_hazards.retain(|hazard| row.hazards.contains(hazard));
+                    } else {
+                        common_terms = Some((severity, row.hazards.iter().copied().collect()));
+                    }
                     already_covered_origins.push(origin.clone());
                     false
                 } else {
@@ -1444,12 +1456,13 @@ impl ManagementPlane {
             });
         }
         if authorized_origins.is_empty() {
+            let (severity, hazards) = common_terms.expect("at least one covered origin");
             return Ok((
                 json!({
-                    "outcome": "granted",
-                    "origins": already_covered_origins,
-                    "hazards": disclosed_hazards_wire,
-                    "severity_ceiling": severity_value,
+                      "outcome": "granted",
+                      "origins": already_covered_origins,
+                      "hazards": hazards.into_iter().map(HazardClass::as_str).collect::<Vec<_>>(),
+                      "severity_ceiling": browser_grant_severity_value(severity),
                 }),
                 None,
             ));
@@ -2323,11 +2336,10 @@ pub enum BrowserGrantRequestError {
 /// predicts the tier a grant will be minted at must start from here.
 pub(crate) const NO_HAZARD_GRANT_TIER: u8 = COMPOSE;
 
-/// The ceiling `browser.open_grant` mints for these disclosed hazards and this
-/// optional requested tier. The requested tier can only raise the ceiling the
-/// hazards imply; the credential and financial flags come only from hazards.
-/// Refusals that suggest `open_grant` arguments call this too, so the tier they
-/// name is the tier the grant will really carry.
+/// The demand implied by `browser.open_grant` arguments. The requested tier
+/// can only raise the floor the hazards imply; flags here come from hazards.
+/// Legacy offers retained these terms. New cards check whether an existing
+/// grant meets the demand and whether an all-sites choice could meet it.
 pub(crate) fn browser_grant_minted_severity(
     hazards: &BTreeSet<HazardClass>,
     severity_tier: Option<u8>,
@@ -3238,6 +3250,204 @@ pub(crate) fn browser_missing_grant(origin: &str, level: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
+
+    fn browser_report_holder() -> GrantHolder {
+        GrantHolder::Head {
+            agent_id: "head".into(),
+        }
+    }
+
+    fn browser_report_plane() -> ManagementPlane {
+        plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(AgentGrants::in_memory(
+            Some("machine-test".into()),
+        )))
+    }
+
+    fn seed_browser_report_row(
+        plane: &ManagementPlane,
+        subject: GrantSubject,
+        tier: u8,
+        hazards: &[HazardClass],
+    ) {
+        let store = plane.agent_grants();
+        let now = store.now_ms();
+        store
+            .seed_grant(
+                AgentGrant {
+                    id: String::new(),
+                    holder: browser_report_holder(),
+                    subject,
+                    browser_target: Some(BrowserTarget::AgentProfile),
+                    machine_uuid: "machine-test".into(),
+                    granted_at_ms: now,
+                    expires_at_ms: None,
+                    card_ref: Some("fixture-card".into()),
+                    max_level: tier,
+                    hazards: hazards.to_vec(),
+                    team_id: None,
+                    designated_requirement: None,
+                },
+                now,
+            )
+            .unwrap();
+    }
+
+    async fn open_browser_report(
+        plane: &ManagementPlane,
+        origins: &[&str],
+        can_raise_card: bool,
+    ) -> (Value, Option<Question>) {
+        plane
+            .open_browser_grant_for_holder(
+                "conversation",
+                origins.iter().map(|origin| (*origin).into()).collect(),
+                vec![],
+                Some(COMPOSE),
+                can_raise_card,
+                Some("head"),
+                Some(&browser_report_holder()),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn browser_grant_report_uses_the_minimum_of_the_selected_scopes() {
+        let plane = browser_report_plane();
+        let exact = "https://app.example.org";
+        seed_browser_report_row(&plane, GrantSubject::AllSites, MUTATE_REVERSIBLE, &[]);
+        seed_browser_report_row(
+            &plane,
+            GrantSubject::Domain("example.org".into()),
+            MUTATE_DURABLE,
+            &HazardClass::ALL,
+        );
+        seed_browser_report_row(&plane, GrantSubject::Origin(exact.into()), COMPOSE, &[]);
+
+        // The common ceiling is MUTATE_REVERSIBLE in either order. Echoing
+        // the requested COMPOSE level would understate the permission.
+        let domain = "https://docs.example.org";
+        let public = "https://example.net";
+        for pair in [[domain, public], [public, domain]] {
+            let (reply, question) = open_browser_report(&plane, &pair, true).await;
+            assert!(question.is_none());
+            assert_eq!(
+                reply,
+                json!({
+                    "outcome":"granted", "origins":pair, "hazards":[],
+                    "severity_ceiling":{"tier":3,"name":"mutate_reversible","credential":false,"financial":false}
+                })
+            );
+        }
+
+        let origins = [domain, exact, public];
+        let (reply, question) = open_browser_report(&plane, &origins, true).await;
+        assert!(question.is_none());
+        // The exact row wins even though both the domain and public rows have higher tiers.
+        assert_eq!(
+            reply,
+            json!({
+                "outcome":"granted", "origins":origins, "hazards":[],
+                "severity_ceiling":{"tier":2,"name":"compose","credential":false,"financial":false}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_grant_report_preserves_legacy_hazards_without_pooling_flags() {
+        use HazardClass::{CredentialFormSubmit, FinancialFormSubmit, UnverifiedFormContents};
+
+        let plane = browser_report_plane();
+        let credential = "https://example.org";
+        let financial = "https://example.net";
+        let unverified = "https://example.com";
+        let rows: [(_, &[HazardClass]); 3] = [
+            (credential, &[CredentialFormSubmit, UnverifiedFormContents]),
+            (financial, &[FinancialFormSubmit, UnverifiedFormContents]),
+            (unverified, &[UnverifiedFormContents]),
+        ];
+        for (origin, hazards) in rows {
+            seed_browser_report_row(
+                &plane,
+                GrantSubject::Origin(origin.into()),
+                MUTATE_DURABLE,
+                hazards,
+            );
+        }
+
+        for (origins, hazards, credential, financial) in [
+            (
+                vec![credential],
+                vec!["credential_form_submit", "unverified_form_contents"],
+                true,
+                false,
+            ),
+            (
+                vec![financial],
+                vec!["financial_form_submit", "unverified_form_contents"],
+                false,
+                true,
+            ),
+            (
+                vec![unverified],
+                vec!["unverified_form_contents"],
+                false,
+                false,
+            ),
+            (
+                vec![credential, financial],
+                vec!["unverified_form_contents"],
+                false,
+                false,
+            ),
+        ] {
+            let (reply, question) = open_browser_report(&plane, &origins, false).await;
+            assert!(question.is_none());
+            assert_eq!(
+                reply,
+                json!({
+                    "outcome":"granted", "origins":origins, "hazards":hazards,
+                    "severity_ceiling":{
+                        "tier":4,"name":"mutate_durable","credential":credential,"financial":financial
+                    }
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_grant_report_keeps_request_terms_for_partial_coverage() {
+        let plane = browser_report_plane();
+        let covered = "https://example.org";
+        let missing = "https://example.net";
+        seed_browser_report_row(
+            &plane,
+            GrantSubject::Origin(covered.into()),
+            MUTATE_DURABLE,
+            &HazardClass::ALL,
+        );
+
+        for can_raise_card in [true, false] {
+            let (reply, question) =
+                open_browser_report(&plane, &[covered, missing], can_raise_card).await;
+            assert_eq!(reply["origins"], json!([missing]));
+            assert_eq!(reply["hazards"], json!([]));
+            assert_eq!(
+                reply["severity_ceiling"],
+                json!({"tier":2,"name":"compose","credential":false,"financial":false})
+            );
+            if can_raise_card {
+                assert_eq!(reply["outcome"], "consent_pending");
+                assert_eq!(reply["already_covered_origins"], json!([covered]));
+                assert_eq!(reply["ask_id"], question.unwrap().ask_id);
+            } else {
+                assert_eq!(reply["outcome"], "consent_unavailable");
+                assert!(reply.get("already_covered_origins").is_none());
+                assert!(question.is_none());
+            }
+        }
+    }
 
     #[test]
     fn clearance_evidence_uses_plain_sentences_for_every_reading() {

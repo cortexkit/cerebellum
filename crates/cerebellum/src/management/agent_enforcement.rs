@@ -20,6 +20,11 @@ use crate::permission_cards::website_subject::{
 };
 
 impl Question {
+    pub(crate) fn matches_delivered_browser_grants(&self, ids: &[String]) -> bool {
+        !matches!(&self.prepared, PreparedConsent::Browser(pending)
+            if pending.frozen_subject.is_some() && pending.grant_ids() != ids)
+    }
+
     #[cfg(test)]
     pub(crate) fn freeze_browser_fixture(
         &mut self,
@@ -62,13 +67,12 @@ impl Question {
         &mut self,
         holder: Option<GrantHolder>,
     ) -> Result<(), crate::permission_cards::GrantCardRefusal> {
-        self.bind_holder_for_website_approval(holder, false)
+        self.bind_holder_for_website_approval(holder)
     }
 
     pub(crate) fn bind_holder_for_website_approval(
         &mut self,
         holder: Option<GrantHolder>,
-        all_sites: bool,
     ) -> Result<(), crate::permission_cards::GrantCardRefusal> {
         if let PreparedConsent::Browser(pending) = &mut self.prepared {
             pending.holder = holder;
@@ -79,9 +83,6 @@ impl Question {
                 pending.holder.as_ref(),
                 pending.can_record,
             );
-            if all_sites {
-                crate::permission_cards::prioritize_all_sites(&mut pending.choices);
-            }
             self.body = super::browser_grant_question(
                 &pending.authorized_origins,
                 &pending
@@ -104,7 +105,7 @@ impl Question {
 }
 
 impl PendingBrowserGrant {
-    fn base_subject(&self) -> String {
+    pub(super) fn base_subject(&self) -> String {
         crate::cingulate_client::subject::website_access_in_call(
             &self.conversation_key,
             &self.authorized_origins,
@@ -117,8 +118,7 @@ impl PendingBrowserGrant {
             .unwrap_or_else(|| self.base_subject())
     }
 
-    #[cfg(test)]
-    fn grant_ids(&self) -> Vec<String> {
+    pub(super) fn grant_ids(&self) -> Vec<String> {
         self.choices
             .iter()
             .map(|choice| choice.option_id().into())
