@@ -9,15 +9,30 @@ matching extension and a [registered native host](module/cerebellum.md#install-t
 On Windows the build must also support the Fonso's own browser. You do not
 need to start the Fonso's own browser to hand over a tab.
 
-The extension controls only tabs in its coloured **Agent** group and tabs you
-hand over through its UI. A Fonso opens a background tab with `open_tab`, or
-claims a handed-over tab with `claim_tab`. Page actions must name the returned
-short `tab` handle, such as `t-bak3f9q2`. Tabs outside the group are not visible to the Fonso.
-Handles change when you reload the extension or restart Chrome; the Fonso then
-finds the tab again in its tab list and claims it again.
-A Fonso and its programs share the tab claim. Ending a program does not
-release the Fonso's claim. To take a tab back, move it out of the **Agent**
-group. Releasing a claim does not close the tab or quit Chrome.
+## Hand over a tab and take it back
+
+Hand over a tab with the extension or move it into the **Agent** group.
+Tabs outside that group are not visible to the Fonso. You can take a tab
+back at any time by moving it out of the group.
+
+The Fonso calls `status` with `browser: "user"` to find the short `tab`
+handle, such as `t-bak3f9q2`, then uses `claim_tab` before working in that
+tab. If the tab is missing, the Fonso should ask you to hand it over, not
+guess the handle or use Chrome's numeric tab ID. After an extension reload
+or Chrome restart, the Fonso needs a new handle from `status` and must claim
+the tab again. The Fonso and its programs share the claim. Ending a program
+does not release it.
+
+- `release_tab` takes the exact handle of a tab you handed over and the
+  Fonso claimed. It moves only that tab out of the group and leaves it open.
+  The Fonso can keep working in its other tabs.
+- `open_tab` creates a background tab for the Fonso. It stays in the group
+  when the Fonso gives up its claim. `release_tab` does not apply to it.
+- `close` with `browser: "user"` gives up all of the Fonso's claims in
+  this session. It returns the tabs you handed over without closing them.
+
+Neither return action changes site permissions. In the Fonso's own browser
+(`browser: "own"`), `close` ends the named browser session instead.
 
 ## Permission and freshness
 
