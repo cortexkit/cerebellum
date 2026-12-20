@@ -20,9 +20,9 @@ mod ability_source {
     pub(crate) use cerebellum::ability_source::UnitKind;
 }
 
-// Only HANG_GUARD is used here; the rest of the shared test support is unused.
-#[allow(dead_code)]
-#[path = "../src/test_support.rs"]
+// The Mail fixtures in the library's test support depend on its private modules.
+// The standalone launcher needs only the shared timeout.
+#[path = "../src/test_support/hang_guard.rs"]
 mod test_support;
 
 #[path = "../src/ability_helper/paths.rs"]

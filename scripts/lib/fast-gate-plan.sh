@@ -203,6 +203,7 @@ standalone_sources = {
     # from these library files, and runs the hardened-runtime signing cases.
     "ability_helper_signing": (
         "lib.rs", "ability_helper*", "ability_source.rs", "login_capture/mod.rs", "test_support.rs",
+        "test_support/hang_guard.rs",
     ),
     "bridge_peer_ci": ("lib.rs", "main.rs", "user_browser_bridge*"),
     "browser_own_golden": browser_sources + dispatch_sources,
