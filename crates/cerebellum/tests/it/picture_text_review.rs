@@ -1,8 +1,7 @@
-#[path = "../../readers_review_binding.rs"]
-mod readers_review_binding;
 #[path = "../../picture_text_review.rs"]
 mod review;
 
+use super::readers_review_binding::binding as readers_review_binding;
 use review::{release_script_matches_review, reviewed_sha, ANCHOR, KEY, PROTECTED_PATHS};
 
 const SHA: &str = "012abcd";
