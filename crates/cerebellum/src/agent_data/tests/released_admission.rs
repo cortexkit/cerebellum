@@ -74,7 +74,7 @@ async fn invoke(planes: &Planes, corr: u64, body: Value) -> (FrameType, Value) {
         .unwrap();
     let reply = tokio::time::timeout(HANG_GUARD, rx.recv())
         .await
-        .expect("tool route did not reply")
+        .expect("route did not reply")
         .unwrap();
     assert_eq!(reply.header.corr, corr);
     (
@@ -300,6 +300,102 @@ async fn discovery_leaves_answers_for_the_next_ordinary_head_call() {
     let (kind, reply) = invoke(&planes, 4, browser_status()).await;
     assert_eq!(kind, FrameType::Response, "{reply}");
     assert_eq!(service.opens(), 1);
+}
+
+#[tokio::test]
+async fn released_session_management_leaves_pending_approval_untouched() {
+    check_management_approval(head_stamp("management-consent-head", AGENT), true).await;
+}
+
+#[tokio::test]
+async fn worker_management_leaves_pending_approval_untouched_if_its_head_was_released() {
+    check_management_approval(worker_stamp(), true).await;
+}
+
+#[tokio::test]
+async fn active_session_management_still_settles_pending_approval() {
+    check_management_approval(head_stamp("management-consent-head", AGENT), false).await;
+}
+
+async fn check_management_approval(stamp: ScopeStamp, released: bool) {
+    let scratch = Scratch::new();
+    let store = pending_login(&scratch, &stamp);
+    let service = ScriptedCingulate::new();
+    service
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({"records":[{
+                "elicitation_id":"el_pending_login", "state":"answered", "answered_choice_id":"allow"
+            }], "cursor":1})),
+        )
+        .then(wire::CONSENT_ACK, Reply::Result(json!({})));
+    let planes = planes(&Arc::new(FakeDoor::default()))
+        .with_synthetic_browser_dispatch()
+        .with_cingulate(Arc::new(service.clone()), store.clone());
+    let descriptions = (stamp.kind == subc_protocol::scope::ScopeKind::Worker)
+        .then(|| describe(&planes, worker_head()).1);
+    if released {
+        prepare_export(&planes).await;
+        release(&planes).await;
+    }
+    let management = |principal| {
+        AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", "release-admission"),
+            Some(principal),
+            None,
+            None,
+            &RouteTarget::ManagementSurface {
+                module_id: "cerebellum".into(),
+            },
+        )
+    };
+    let list = json!({"method":crate::management::LIST_APP_GRANTS, "params":{}});
+    let listed = (
+        FrameType::Response,
+        json!({"grants":[], "other_machine_grants":[], "unbound_grants":[], "store":{"state":"loaded"}}),
+    );
+
+    planes
+        .routes
+        .insert(CHANNEL, EPOCH, management(Principal::Direct));
+    assert_eq!(invoke(&planes, 1, list.clone()).await, listed);
+    assert_eq!(
+        invoke(
+            &planes,
+            2,
+            json!({"method":crate::management::REVOKE_APP_GRANT, "params":{
+                "grantee":AGENT, "bundle_identity":"com.example.Fixture", "dry_run":true
+            }}),
+        )
+        .await,
+        (FrameType::Response, json!({"outcome":"grant_not_found"}))
+    );
+    assert_eq!(service.opens(), 0, "agentless operator reached Approvals");
+
+    let session = management(stamp.owner.clone()).with_scope(Some(stamp.clone()));
+    assert_eq!(crate::permission_scope::card_stamp(&session), Some(&stamp));
+    planes.routes.insert(CHANNEL, EPOCH, session);
+    assert_eq!(invoke(&planes, 3, list).await, listed);
+    if let Some(descriptions) = descriptions {
+        let descriptions = descriptions.lock().unwrap();
+        assert_eq!(descriptions.len(), 1);
+        assert_eq!(descriptions[0]["ref"], "sc_head_alf");
+    }
+    let card = store.load().unwrap().pop().unwrap();
+    if released {
+        assert_eq!(service.opens(), 0, "released management reached Approvals");
+        assert!(service.methods().is_empty());
+        assert!(!planes.consent.has_single_use_approvals());
+        assert!(!card.applied && !card.lifecycle.acked);
+    } else {
+        assert_eq!(service.opens(), 1);
+        assert_eq!(
+            service.methods(),
+            [wire::CONSENT_ANSWERS, wire::CONSENT_ACK]
+        );
+        assert!(planes.consent.has_single_use_approvals());
+        assert!(card.applied && card.lifecycle.acked);
+    }
 }
 
 #[tokio::test]
