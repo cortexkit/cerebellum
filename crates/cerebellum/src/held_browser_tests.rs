@@ -869,6 +869,68 @@ async fn a_resumed_result_is_pulled_again_until_acknowledged() {
 }
 
 #[tokio::test]
+async fn ready_navigation_waits_through_unscoped_management_for_the_next_tool_call() {
+    let (planes, consent, page, _) = fixture().await;
+    start_navigation(&planes).await;
+    // Reserve the browser queue slot so the approval takes effect without
+    // immediately starting the navigation.
+    let key = (
+        String::from("reserved:basal"),
+        String::from("held-navigation"),
+    );
+    let bytes = planes.calls.browser_request_bytes(&key.0, &key.1).unwrap();
+    let slot = planes.browser_resumes.reserve(key.clone(), bytes).unwrap();
+    consent.feed(json!([answered_accepted(
+        &planes,
+        "browser-card",
+        "allow_30m"
+    )]));
+    let _ = late(&planes, 9).await;
+    drop(slot);
+    assert_eq!(
+        planes.calls.approved_browser_requests(),
+        std::slice::from_ref(&key)
+    );
+    let before = consent.methods();
+    consent.feed(json!([]));
+
+    let management = AcceptedBindFacts::from_bind(
+        &subc_protocol::BindIdentity::new("test", "operator"),
+        Some(subc_protocol::Principal::Direct),
+        None,
+        None,
+        &subc_protocol::RouteTarget::ManagementSurface {
+            module_id: "cerebellum".into(),
+        },
+    );
+    planes.routes.insert(10, 3, management);
+    let list = json!({"method":crate::management::LIST_APP_GRANTS, "params":{}});
+    let reply = decode(exchange(&planes, 10, 51, list).await);
+    assert_eq!(reply["store"]["state"], "loaded", "{reply}");
+    assert_eq!(consent.methods(), before);
+    assert_eq!(planes.calls.approved_browser_requests(), [key]);
+    assert_eq!(page.navigation_attempts.load(Ordering::SeqCst), 0);
+
+    let status = json!({"name":"browser_use","arguments":{"action":"status"}});
+    let _ = decode(exchange(&planes, 8, 52, status).await);
+    // The status call must start the approved navigation. Polling for a
+    // result first could start it instead and hide a missed pickup.
+    assert!(planes.calls.approved_browser_requests().is_empty());
+    tokio::time::timeout(HANG_GUARD, async {
+        while planes.browser_resumes.counts().0 != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the status call started the approved navigation");
+    assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
+    let result = late_key(&planes, 9, "held-navigation").await;
+    let body = &result["entries"][0]["result"]["structuredContent"];
+    assert_eq!(body["outcome"], "ok", "{result}");
+    assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn approval_while_held_runs_navigate_and_returns_its_page_without_persisting_text() {
     let (planes, consent, page, storage) = fixture().await;
     start_navigation(&planes).await;
