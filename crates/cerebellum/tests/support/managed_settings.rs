@@ -17,6 +17,15 @@ pub async fn fenced_home(test: &str, hang_guard: Duration) -> Option<PathBuf> {
         record_phase("entered exact child test");
         return Some(home.into());
     }
+    // Concurrent cold daemon launches on the Mac test host can stall before
+    // any child publishes its connection file. Serialize the parent launches
+    // within this test binary, not the concurrent clients inside each child.
+    // The full startup and shutdown of each child still has one hang guard.
+    #[cfg(target_os = "macos")]
+    let _launch = {
+        static LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        LAUNCH.lock().await
+    };
     let home = cortexkit_test_support::ScratchDir::new("cerebellum-managed-settings");
     // Keep parent diagnostics out of the service's home, even on timeout.
     let diagnostics = cortexkit_test_support::ScratchDir::new("cerebellum-settings-phases");
