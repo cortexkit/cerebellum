@@ -323,6 +323,7 @@ impl CallRecords {
         call_key: &str,
         mut reply: Frame,
         evidence: DispatchEvidence,
+        release: crate::grant_enforcement::reply_release::Release,
         now: u64,
     ) -> Result<(), CallRecordError> {
         let mut inner = self.lock();
@@ -410,10 +411,12 @@ impl CallRecords {
         entry.cached_at = None;
         entry.resumed_result = true;
         if size <= CACHE_MAX_REPLY_BYTES {
-            entry.reply = Some(CachedReply {
+            entry.reply = Some(CachedReply(Arc::new(RetainedReply {
                 frame: reply,
                 action: entry.replay_tool.as_ref().map(|tool| tool.action.clone()),
-            });
+                release,
+                outcome: entry.record.outcome.clone(),
+            })));
             entry.reply_bytes = size;
             entry.cached_at = Some(Instant::now());
             inner.cached_bytes += size;
@@ -439,23 +442,27 @@ impl CallRecords {
         Ok(())
     }
 
-    pub(super) fn overlay_browser_result(inner: &Inner, key: &Key, late: &mut LateEntry) {
+    pub(super) fn retained_browser_result(inner: &Inner, late: &LateEntry) -> Option<CachedReply> {
         if late.kind == cortexkit_role_tool_provider::late_results::kinds::EXPIRED {
-            return;
+            return None;
         }
-        if let Some(entry) = inner.entries.get(key).filter(|entry| entry.resumed_result) {
-            if entry
+        let key = (late.custodian.clone(), late.call_key.clone());
+        let entry = inner.entries.get(&key)?;
+        (entry.resumed_result
+            && entry
                 .cached_at
-                .is_some_and(|at| at.elapsed() <= CACHE_MAX_AGE)
-            {
-                if let Some(result) = entry.reply.as_ref().and_then(CachedReply::result) {
-                    if result["outcome"] == "not_started" {
-                        late.kind = "not_started".into();
-                        late.reason = result["reason"].as_str().map(str::to_owned);
-                    }
-                    late.result = Some(result);
-                }
+                .is_some_and(|at| at.elapsed() <= CACHE_MAX_AGE))
+        .then(|| entry.reply.clone())
+        .flatten()
+    }
+
+    pub(super) fn overlay_browser_result(late: &mut LateEntry, reply: CachedReply) {
+        if let Some(result) = reply.result().filter(|_| reply.permits_disclosure()) {
+            if result["outcome"] == "not_started" {
+                late.kind = "not_started".into();
+                late.reason = result["reason"].as_str().map(str::to_owned);
             }
+            late.result = Some(result);
         }
     }
 

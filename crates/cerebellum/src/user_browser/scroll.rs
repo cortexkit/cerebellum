@@ -169,7 +169,8 @@ pub(super) async fn scroll(
             BTreeSet::new(),
             context.peer_scope(&site, current.root_network()),
         )
-        .await?;
+        .await
+        .map_err(static_refusal)?;
     let policy = context.navigation_policy(once.severity, &once.hazards, [&once]);
     let interaction = Some(snapshot.interaction);
     let metrics = || command("Page.getLayoutMetrics", json!({}));

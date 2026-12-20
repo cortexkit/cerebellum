@@ -846,9 +846,9 @@ impl CallRecords {
         // A resend must not receive login_pending after its entry was acked:
         // that would create another hold with no remaining settlement to pull.
         if let Some(reply) = entry.reply.as_mut() {
-            reply.frame.body = serde_json::to_vec(&result).expect("handoff result serializes");
+            reply.replace_with_handoff_result(&result, entry.record.outcome.clone());
             inner.cached_bytes -= entry.reply_bytes;
-            entry.reply_bytes = reply.frame.body.len();
+            entry.reply_bytes = reply.0.frame.body.len();
             inner.cached_bytes += entry.reply_bytes;
         }
         inner.handoffs.retain(|_, held_key| held_key != key);
@@ -991,19 +991,34 @@ impl CallRecords {
         let limit = request.limit.unwrap_or(100) as usize;
         let more = entries.len() > limit;
         entries.truncate(limit);
-        for (_, entry) in &mut entries {
-            let key = (entry.custodian.clone(), entry.call_key.clone());
-            Self::overlay_browser_result(&inner, &key, entry);
-        }
         let seq = entries
             .last()
             .map_or(if more { since } else { head }, |(seq, _)| *seq);
+        let cursor = Cursor {
+            provider_incarnation: inner.incarnation.clone(),
+            seq,
+        };
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|(_, entry)| {
+                let reply = Self::retained_browser_result(&inner, &entry);
+                (entry, reply)
+            })
+            .collect();
+        // The grant store can write call records while settling revocation.
+        // Do not check grant evidence while holding the record lock.
+        drop(inner);
         Ok(LateResultsReply {
-            entries: entries.into_iter().map(|(_, entry)| entry).collect(),
-            cursor: Cursor {
-                provider_incarnation: inner.incarnation.clone(),
-                seq,
-            },
+            entries: entries
+                .into_iter()
+                .map(|(mut entry, reply)| {
+                    if let Some(reply) = reply {
+                        Self::overlay_browser_result(&mut entry, reply);
+                    }
+                    entry
+                })
+                .collect(),
+            cursor,
             more,
         })
     }

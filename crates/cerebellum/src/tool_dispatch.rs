@@ -467,6 +467,11 @@ pub(super) async fn handle_keyed_tool_request_inner(
         &call_key,
         planes.cancellations.get((channel, epoch, corr)),
     );
+    let original_action = replay_action(name, object.get("arguments"));
+    let collect_release = matches!(
+        original_action,
+        call_records::ReplayAction::UserBrowser { .. }
+    );
     // Only an admission completed within its budget can authorize execution.
     // The worker keeps its permit through any late refusal write.
     let begun = {
@@ -494,7 +499,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
         let replay_tool = call_records::ReplayTool {
             name: name.map(str::to_owned),
             agent: agent.map(str::to_owned),
-            action: replay_action(name, object.get("arguments")),
+            action: original_action,
         };
         let origin = origin.clone();
         begin_call_record(planes, (ver, channel, epoch, corr), move || {
@@ -514,10 +519,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
         // The journal only returns a cached reply with matching caller facts
         // and a remembered original action.
         let name = name.expect("a replay has a recorded tool name");
-        let action = reply
-            .action
-            .as_ref()
-            .expect("a replay has a recorded action");
+        let action = reply.action().expect("a replay has a recorded action");
         let Some(capability) =
             admitted_capability(name, planes, planes.browser_dispatch_admitted())
         else {
@@ -636,6 +638,10 @@ pub(super) async fn handle_keyed_tool_request_inner(
         Begin::Replay(reply) => {
             use crate::permission_cards::{finalize_fenced_reply, GrantRecovery, GrantReply};
 
+            let address = (ver, channel, epoch, corr);
+            if !reply.permits_disclosure() {
+                return send_not_retained(writer, address, reply.outcome()).await;
+            }
             if let Some(mut result) = reply.result() {
                 let was_held = flat_tool && result.get("held").is_some();
                 let is_content =
@@ -649,7 +655,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
                         })
                     })
                     .unwrap_or(false);
-                let kind = match reply.action.as_ref() {
+                let kind = match reply.action() {
                     Some(call_records::ReplayAction::Management(method)) => {
                         management_dispatch::grant_reply_kind(method)
                     }
@@ -669,14 +675,17 @@ pub(super) async fn handle_keyed_tool_request_inner(
                 // served. Leave the recorded reply unchanged.
                 if updated || was_held || (flat_tool && is_content != wants_content) {
                     let legacy = std::mem::take(structured);
-                    let send_reply = private_content::send_reply(
-                        planes,
-                        &facts,
-                        private_content::replay_plane(&legacy),
-                        writer,
-                        (ver, channel, epoch, corr),
-                        legacy,
-                    );
+                    let send_reply = async {
+                        let plane = private_content::replay_plane(&legacy);
+                        let response = tool_response_frame(ver, channel, epoch, corr, legacy)?;
+                        let delivered =
+                            serde_json::from_slice(&response.body).map_err(ModuleError::Json)?;
+                        private_content::mark_delivered(planes, &facts, plane, &delivered).await;
+                        if !reply.permits_disclosure() {
+                            return send_not_retained(writer, address, reply.outcome()).await;
+                        }
+                        send(writer, response).await
+                    };
                     if was_held {
                         return call_context::CALL_KEY.scope(call_key, send_reply).await;
                     }
@@ -689,6 +698,9 @@ pub(super) async fn handle_keyed_tool_request_inner(
                     &result,
                 )
                 .await;
+            }
+            if !reply.permits_disclosure() {
+                return send_not_retained(writer, address, reply.outcome()).await;
             }
             return send(writer, reply.readdressed(ver, channel, epoch, corr)).await;
         }
@@ -706,20 +718,8 @@ pub(super) async fn handle_keyed_tool_request_inner(
             .await;
         }
         Begin::NotRetained { outcome } => {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "call_result_not_retained",
-                &format!(
-                    "a call with this call_key already replied with outcome '{}'; its result \
-                     body is no longer retained, and the call is not run again",
-                    outcome.as_deref().unwrap_or("unrecorded")
-                ),
-            )
-            .await;
+            return send_not_retained(writer, (ver, channel, epoch, corr), outcome.as_deref())
+                .await;
         }
         Begin::OutcomeUnknown => {
             return send_route_error(
@@ -760,7 +760,8 @@ pub(super) async fn handle_keyed_tool_request_inner(
     if let Some(terminal) = TerminalArbiter::current() {
         let observation = CallObservation::new()
             .with_origin(origin)
-            .with_key(call_key.clone());
+            .with_key(call_key.clone())
+            .with_reply_release(collect_release);
         let mut pending = Some(PendingSettlement {
             ticket: Some(ticket),
             observation: observation.clone(),
@@ -815,7 +816,8 @@ pub(super) async fn handle_keyed_tool_request_inner(
         ticket: Some(ticket),
         observation: CallObservation::new()
             .with_origin(origin)
-            .with_key(call_key.clone()),
+            .with_key(call_key.clone())
+            .with_reply_release(collect_release),
         unattributed_at_start: cerebellum_core::dispatch_witness::unattributed_commit_count(),
         request: (channel, epoch, corr),
     };
@@ -862,6 +864,27 @@ pub(super) async fn handle_keyed_tool_request_inner(
     result
 }
 
+async fn send_not_retained(
+    writer: &mpsc::Sender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    outcome: Option<&str>,
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        ver,
+        channel,
+        epoch,
+        corr,
+        "call_result_not_retained",
+        &format!(
+            "a call with this call_key already replied with outcome '{}'; its result \
+                  body is no longer retained, and the call is not run again",
+            outcome.unwrap_or("unrecorded")
+        ),
+    )
+    .await
+}
+
 /// What the tool handler watches while one request runs, so a keyed call's
 /// record can say whether the action was dispatched, and who the request says
 /// it was relayed for.
@@ -885,6 +908,7 @@ pub(super) struct CallObservation {
     /// writes. Attribution only: admission reads the route's own facts.
     pub(super) origin: cerebellum_core::journal::CallOriginRecord,
     pub(super) call_key: Option<String>,
+    reply_release: Option<Arc<grant_enforcement::reply_release::Collector>>,
 }
 
 impl CallObservation {
@@ -902,6 +926,7 @@ impl CallObservation {
             commit_point: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             origin: cerebellum_core::journal::CallOriginRecord::Absent,
             call_key: None,
+            reply_release: None,
             terminal: terminal.as_ref().map(Arc::downgrade),
         }
     }
@@ -918,6 +943,11 @@ impl CallObservation {
 
     fn with_key(mut self, key: String) -> Self {
         self.call_key = Some(key);
+        self
+    }
+
+    fn with_reply_release(mut self, collect: bool) -> Self {
+        self.reply_release = collect.then(Default::default);
         self
     }
 }
@@ -1045,7 +1075,17 @@ pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, p
             // Freeze the evidence and reply before detaching the write, so late
             // worker completion cannot replace the terminal settlement.
             let calls = Arc::clone(&planes.calls);
-            let settlement = journal::call_records::Settlement::from_reply(out, evidence);
+            let release = if out.header.ty == FrameType::Error {
+                grant_enforcement::reply_release::Release::StaticRefusal
+            } else {
+                pending
+                    .observation
+                    .reply_release
+                    .as_ref()
+                    .map_or_else(Default::default, |collector| collector.release())
+            };
+            let settlement =
+                journal::call_records::Settlement::from_reply(out, evidence).with_release(release);
             // Register before queueing: a caller can withdraw as soon as this
             // frame is sent, even if the settlement exhausts its wait budget.
             let transition = planes.call_record_workers.track_settlement(&ticket);
@@ -1231,7 +1271,7 @@ async fn handle_tool_withdraw(
         .await;
     }
     match lookup {
-        Lookup::Own(snapshot) => {
+        Lookup::Own(mut snapshot) => {
             if snapshot.state == call_records::CallState::Asked {
                 let _ = planes
                     .calls
@@ -1253,15 +1293,29 @@ async fn handle_tool_withdraw(
             // Interruption does not undo dispatched input. Only a record that
             // merely asked a person proves the action will never run; a started
             // call keeps its honest outcome even after cancellation is fired.
-            private_content::send_reply(
-                planes,
-                &facts,
-                private_content::replay_plane(&answer),
-                writer,
-                (ver, channel, epoch, corr),
-                answer,
-            )
-            .await
+            let plane = private_content::replay_plane(&answer);
+            let reply = tool_response_frame(ver, channel, epoch, corr, answer)?;
+            let delivered = serde_json::from_slice(&reply.body).map_err(ModuleError::Json)?;
+            private_content::mark_delivered(planes, &facts, plane, &delivered).await;
+            // The delivery record can take time. If the permission ended in
+            // the meantime, report the completed call without its body.
+            if snapshot
+                .reply
+                .as_ref()
+                .is_some_and(|retained| !retained.permits_disclosure())
+            {
+                snapshot.reply = None;
+                return send_tool_response(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    call_records::withdraw_answer(&snapshot),
+                )
+                .await;
+            }
+            send(writer, reply).await
         }
         Lookup::Unknown => {
             send_tool_response(
@@ -1343,7 +1397,17 @@ pub(super) async fn handle_tool_request(
         }
         Ok::<(), ModuleError>(())
     });
-    let result = Box::pin(handle_tool_request_enforced(frame, &tagged, planes, call)).await;
+    let release = call
+        .reply_release
+        .clone()
+        .or_else(browser_held::reply_release)
+        .unwrap_or_default();
+    let result = grant_enforcement::reply_release::COLLECTOR
+        .scope(
+            release,
+            Box::pin(handle_tool_request_enforced(frame, &tagged, planes, call)),
+        )
+        .await;
     drop(tagged);
     forwarding
         .await
@@ -1443,6 +1507,7 @@ async fn refuse_tool_admission(
     (ver, channel, epoch, corr): (u8, u16, u32, u64),
 ) -> Result<bool, ModuleError> {
     if let Some(refusal) = session_flow_refusal(facts) {
+        grant_enforcement::reply_release::static_refusal();
         send_tool_response(writer, ver, channel, epoch, corr, refusal).await?;
     } else if !facts.admits_session_calls() {
         send_session_caller_not_admitted(writer, ver, channel, epoch, corr, facts).await?;
@@ -1909,6 +1974,7 @@ pub(super) async fn handle_tool_request_inner(
     }) = translated.as_ref()
     {
         if let Some(refusal) = user_browser_route_refusal(&accepted_facts, capability.as_deref()) {
+            grant_enforcement::reply_release::static_refusal();
             return refusal
                 .send(
                     writer,
@@ -1950,6 +2016,7 @@ pub(super) async fn handle_tool_request_inner(
             arguments,
         )
         .await;
+        let _ = grant_enforcement::reply_release::mark_page();
         image_handles::mint_reply(
             planes,
             &accepted_facts,

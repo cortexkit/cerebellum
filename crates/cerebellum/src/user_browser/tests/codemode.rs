@@ -8,6 +8,8 @@ use subc_protocol::call_mode::CallMode;
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{Flags, FrameType, Priority};
 
+mod replay_release;
+
 /// The run route's channel. The fixture binds its head routes on channels 1
 /// and 2, both under the `card-tests` head scope; a run borrows the first.
 const RUN: u16 = 9;
