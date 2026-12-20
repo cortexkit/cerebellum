@@ -99,6 +99,87 @@ async fn worker_user_site_never_borrows_the_heads_standing_grant() {
 }
 
 #[tokio::test]
+async fn released_parent_only_worker_cannot_repeat_a_granted_chrome_snapshot() {
+    use crate::agent_data::tests::released_admission::{
+        release_fixture_agent, worker, worker_head,
+    };
+    use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
+    use subc_protocol::FrameType;
+
+    let consent = ScriptedCingulate::new();
+    let fixture = Fixture::scripted(&consent);
+    // Populate the claimed-tab state with the fixture's launch-admitted route.
+    // The parent-only worker will only ask to read the tab already held there.
+    let tab = fixture.claim(1).await;
+    let facts = worker();
+    let scope_ref = facts.scope.as_ref().unwrap().scope_ref.clone();
+    let head = worker_head();
+    let agent_id = head["scope"]["attributes"]["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fixture.planes.routes.insert(1, 1, facts);
+    let (_, descriptions) = crate::permission_scope::test_support::describe(&fixture.planes, head);
+
+    let store = fixture.planes.management.agent_grants();
+    let now = store.now_ms();
+    store
+        .seed_grant(
+            AgentGrant {
+                id: String::new(),
+                holder: GrantHolder::Worker {
+                    agent_id,
+                    scope_ref,
+                },
+                subject: GrantSubject::Domain("example.com".into()),
+                browser_target: Some(BrowserTarget::UserBrowser),
+                machine_uuid: store.machine_uuid().unwrap().into(),
+                granted_at_ms: now,
+                expires_at_ms: Some(now + 1_800_000),
+                card_ref: Some("fixture-worker-grant".into()),
+                max_level: 3,
+                hazards: vec![],
+                team_id: None,
+                designated_requirement: None,
+            },
+            now,
+        )
+        .unwrap();
+
+    let args = json!({"browser":"user", "action":"snapshot", "tab":tab});
+    let before = fixture.state.lock().unwrap().commands.len();
+    let frame = fixture
+        .finish_frame(fixture.start(1, args.clone(), "deny"))
+        .await;
+    let snapshot: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(frame.header.ty, FrameType::Response, "{snapshot}");
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    assert_eq!(snapshot["tab"], tab);
+    reference(&snapshot, "Go");
+    let chrome_traffic = || {
+        let state = fixture.state.lock().unwrap();
+        (state.attaches, state.commands.len(), state.cancels)
+    };
+    let traffic = chrome_traffic();
+    assert!(
+        traffic.1 > before,
+        "the granted snapshot never reached Chrome"
+    );
+    assert_eq!(consent.opens(), 0, "the fixture grant should avoid consent");
+    assert_eq!(descriptions.lock().unwrap().len(), 1);
+
+    release_fixture_agent(&fixture.planes).await;
+
+    let frame = fixture.finish_frame(fixture.start(1, args, "deny")).await;
+    let refusal: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(frame.header.ty, FrameType::Error, "{refusal}");
+    assert_eq!(refusal["code"], "agent_moved", "{refusal}");
+    assert_eq!(chrome_traffic(), traffic, "the moved call reached Chrome");
+    assert_eq!(consent.opens(), 0, "the moved call reached Cingulate");
+    assert_eq!(descriptions.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn worker_user_revoke_preserves_head_sibling_and_agent_profile_rows() {
     use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
     let fixture = worker_fixture();

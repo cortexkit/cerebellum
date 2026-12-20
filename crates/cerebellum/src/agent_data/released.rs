@@ -171,24 +171,32 @@ impl Drop for Hold<'_> {
     }
 }
 
-/// The agents a tool call's private-content flags are recorded for: the
-/// route's own agent and, for a codemode run, its head's agent.
+/// Agents verified for this route and any head it borrows, including a worker's
+/// live parent resolved by the daemon for this call.
 pub(crate) fn call_agents(facts: &AcceptedBindFacts) -> Vec<String> {
-    let own = facts
-        .scope
-        .as_ref()
-        .and_then(|stamp| stamp.attributes.agent_id.as_deref());
-    let head = facts
-        .codemode_head
-        .as_deref()
-        .and_then(|head| head.scope.as_ref())
-        .and_then(|stamp| stamp.attributes.agent_id.as_deref());
-    let mut agents: Vec<String> = own
-        .into_iter()
-        .chain(head)
+    let mut agents: Vec<String> = std::iter::once(facts)
+        .chain(facts.codemode_head.as_deref())
+        .flat_map(|facts| {
+            [
+                facts
+                    .scope
+                    .as_ref()
+                    .and_then(|stamp| stamp.attributes.agent_id.as_deref()),
+                facts
+                    .agent_project_id_attested
+                    .then_some(facts.identity.agent_project_id.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+        })
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .collect();
+    if let Some(crate::agent_grants::GrantHolder::Worker { agent_id, .. }) =
+        crate::permission_scope::authorizing_holder(facts)
+    {
+        agents.push(agent_id);
+    }
     agents.sort();
     agents.dedup();
     agents
