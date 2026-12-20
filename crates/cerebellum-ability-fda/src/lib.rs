@@ -404,9 +404,10 @@ impl Store for FdaStore {
             if scope.ids().len() != 1 {
                 return Err(FAILED);
             }
-            let removed = self.removed_picks(&scope, deadline).1;
+            let accounts = self.verified_account_names(scope.ids(), deadline);
             return self.read(token, deadline, |_, reader| {
-                mail_index_count(reader, &scope, &removed, &mailbox)
+                check_bound(&mailboxes(reader, None)?, &scope, accounts.as_ref())?;
+                mail_index_count(reader, &scope, &mailbox)
             });
         }
         let args = validate_args(token, op, args).map_err(|_| FAILED)?;
@@ -434,52 +435,58 @@ impl Store for FdaStore {
             return Err(FAILED);
         }
         // Accounts4 is read first and closed again, because only one store
-        // may be open at a time; the Envelope Index read then refuses a
-        // saved pick of an account removed from Mail.
-        let (names, removed) = self.removed_picks(&scope, deadline);
-        if op == "mailboxes.list" {
-            return self.mailbox_page(&args, &scope, &names, &removed, deadline);
-        }
-        self.read(token, deadline, |root, reader| match op {
-            "messages.list" => {
-                check_bound(reader, &scope, &removed)?;
-                message_page(reader, &args, &scope, None)
+        // may be open at a time. Verify every picked account in both stores
+        // before any message data is read, including for direct IDs.
+        let accounts = self.verified_account_names(scope.ids(), deadline);
+        self.read(token, deadline, |root, reader| {
+            let urls = mailboxes(reader, None)?;
+            let accounts = check_bound(&urls, &scope, accounts.as_ref())?;
+            match op {
+                "mailboxes.list" => mailbox_page(&args, &scope, accounts, urls),
+                "messages.list" => message_page(reader, &args, &scope, None),
+                "messages.get" => mail_get(root, reader, &args, &scope),
+                _ => Err(FAILED),
             }
-            "messages.get" => mail_get(root, reader, &args, &scope, &removed),
-            _ => Err(FAILED),
         })
     }
 }
 
-/// Mail's accounts with at least one readable mailbox, each with one of its
-/// mailbox URLs to derive a fallback label from. Junk, spam and trash
-/// mailboxes do not make an account offerable on their own.
-fn mail_accounts(urls: &[String]) -> BTreeMap<String, String> {
-    let mut accounts = BTreeMap::new();
+/// Only IMAP has an established mapping from mailbox authority to Accounts4
+/// UUID. Compare UUIDs case-insensitively to detect collisions, but require
+/// consistent spelling for the binding itself. Excluded folders cannot make
+/// an account readable, but they can still contradict its identity.
+fn mail_accounts(urls: &[String]) -> BTreeSet<String> {
+    let mut identities = BTreeMap::new();
+    let mut readable = BTreeSet::new();
     for url in urls {
-        if let Some(account) = mailboxes::readable_account(url) {
-            accounts.entry(account).or_insert_with(|| url.clone());
+        let Some(mailbox) = mailboxes::parse(url).filter(|url| manifest::is_uuid(url.authority))
+        else {
+            continue;
+        };
+        let identity = Some((mailbox.scheme, mailbox.authority));
+        let seen = identities
+            .entry(mailbox.authority.to_ascii_lowercase())
+            .or_insert(identity);
+        if *seen != identity {
+            *seen = None;
+        }
+        if mailbox.scheme == "imap" && !mailboxes::is_excluded(url) {
+            readable.insert(mailbox.authority.to_owned());
         }
     }
-    accounts
+    readable.retain(|id| {
+        identities.get(&id.to_ascii_lowercase()) == Some(&Some(("imap", id.as_str())))
+    });
+    readable
 }
 
-fn account_label(names: &AccountNames, account: &str, url: &str) -> (String, Option<String>) {
-    let row = names
-        .as_ref()
-        .and_then(|names| names.get(account))
-        .and_then(Option::as_ref);
-    match mailboxes::parse(url) {
-        Some(url) => manifest::account_label(&url, row),
-        None => ("Mail account".to_owned(), None),
-    }
+fn bound_mailbox(scope: &BoundScope, url: &str) -> bool {
+    mailboxes::parse(url)
+        .is_some_and(|url| url.scheme == "imap" && manifest::is_uuid(url.authority))
+        && scope.binds_container(url)
 }
 
-/// What Accounts4 says about Mail's accounts. `None` when the store could
-/// not be read (missing, refused, unrecognised schema or out of time).
-/// Otherwise every account id with at least one `ZACCOUNT` row, with its row
-/// when there is exactly one; a repeated identifier is present but unnamed.
-type AccountNames = Option<BTreeMap<String, Option<manifest::AccountRow>>>;
+type AccountNames = BTreeMap<String, (String, String)>;
 
 /// Mail's account choices and which case produced them. Only the desk check
 /// reads the two counts, so they are unused in other builds.
@@ -488,85 +495,54 @@ struct MailOffer {
     choices: Vec<ScopeChoice>,
     /// Accounts4 was read, so its rows decided which accounts exist.
     names_read: bool,
-    /// Accounts in the Envelope Index left out because Accounts4 has no row
-    /// for them: accounts the person removed from Mail.
+    /// Accounts with readable folders in the index that could not be offered.
     hidden: usize,
 }
 
-fn is_local(url: &str) -> bool {
-    mailboxes::parse(url).is_some_and(|url| url.scheme.eq_ignore_ascii_case("local"))
-}
-
 impl FdaStore {
-    /// The accounts offered for a Mail pick. Mail keeps the index rows of an
-    /// account the person removed, but Accounts4 drops its row, so when
-    /// Accounts4 can be read only accounts with a row are offered, plus local
-    /// "On My Mac" mailboxes, which are always offered. When it can't be read
-    /// nothing is hidden: every account is offered under its fallback label,
-    /// so no account disappears without a reason.
     fn mail_choices(&mut self, deadline: Instant) -> Result<MailOffer> {
         let urls = self.read(Token::Mail, deadline, |_, reader| mailboxes(reader, None))?;
-        let accounts = mail_accounts(&urls);
-        let names = self.account_names(accounts.keys(), deadline);
-        let total = accounts.len();
-        let choices: Vec<_> = accounts
-            .into_iter()
-            .filter(|(id, url)| {
-                names
-                    .as_ref()
-                    .is_none_or(|names| names.contains_key(id) || is_local(url))
-            })
-            .map(|(id, url)| {
-                let (label, detail) = account_label(&names, &id, &url);
-                ScopeChoice {
-                    detail,
-                    id,
-                    label,
-                    account: None,
-                    kind: None,
-                }
+        // These raw groupings are used only for the desk diagnostic count.
+        let total = if cfg!(feature = "desk-probe") {
+            urls.iter()
+                .filter_map(|url| mailboxes::readable_account(url))
+                .collect::<BTreeSet<_>>()
+                .len()
+        } else {
+            0
+        };
+        let names = self.verified_account_names(&mail_accounts(&urls), deadline);
+        let names_read = names.is_some();
+        let names = names.unwrap_or_default();
+        let mut labels = BTreeMap::new();
+        for (label, _) in names.values() {
+            *labels.entry(label.as_str()).or_insert(0) += 1;
+        }
+        let choices: Vec<_> = names
+            .iter()
+            .filter(|(_, (label, _))| labels[label.as_str()] == 1)
+            .map(|(id, (label, address))| ScopeChoice {
+                detail: Some(address.clone()),
+                id: id.clone(),
+                label: label.clone(),
+                account: None,
+                kind: None,
             })
             .collect();
         Ok(MailOffer {
-            hidden: total - choices.len(),
-            names_read: names.is_some(),
+            hidden: total.saturating_sub(choices.len()),
+            names_read,
             choices,
         })
     }
 
-    /// Accounts4's rows for a Mail scope's accounts, and the picked accounts
-    /// it has no row for. Those were removed from Mail after the pick; the
-    /// Envelope Index read refuses them unless they are local (see
-    /// `check_bound`). When Accounts4 can't be read nothing is refused here.
-    fn removed_picks(
-        &mut self,
-        scope: &BoundScope,
-        deadline: Instant,
-    ) -> (AccountNames, BTreeSet<String>) {
-        let names = self.account_names(scope.ids(), deadline);
-        let removed = match &names {
-            Some(names) => scope
-                .ids()
-                .iter()
-                .filter(|id| !names.contains_key(*id))
-                .cloned()
-                .collect(),
-            None => BTreeSet::new(),
-        };
-        (names, removed)
-    }
-
-    /// Accounts4's rows for Mail's accounts, keyed by account id (see
-    /// `AccountNames`). The store opens through the same read-only, bounded
-    /// opener as the Envelope Index and must match the declared
-    /// `manifest::ACCOUNTS` tables. Only one store may be open at a time, so
-    /// call this while no Envelope Index read is open. A store that can't be
-    /// read yields `None`; it never fails the call.
-    fn account_names<'a>(
+    /// `None` for an unavailable or unreadable Accounts4 snapshot. An ID is
+    /// included only when exactly one row matches and can identify the account.
+    fn verified_account_names<'a>(
         &mut self,
         accounts: impl IntoIterator<Item = &'a String>,
         deadline: Instant,
-    ) -> AccountNames {
+    ) -> Option<AccountNames> {
         if self.home.is_none() {
             self.home = StoreDirectory::home().ok();
         }
@@ -581,26 +557,26 @@ impl FdaStore {
                 return Err(FAILED);
             }
             let mut names = BTreeMap::new();
-            for account in accounts {
+            for account in accounts.into_iter().filter(|id| manifest::is_uuid(id)) {
                 let mut rows = Vec::new();
                 reader
                     .query(manifest::ACCOUNT_BY_IDENTIFIER, [account], |row| {
-                        rows.push(manifest::AccountRow {
-                            description: bounded_text(row, 0, FREE_TEXT_BYTES)?.0,
-                            username: bounded_text(row, 1, ENTRY_BYTES)?.0,
-                            parent_description: bounded_text(row, 2, FREE_TEXT_BYTES)?.0,
-                        });
+                        let identity = if borrowed_text(row, 0)? == Some(account.as_str()) {
+                            manifest::account_name(
+                                borrowed_text(row, 1)?,
+                                borrowed_text(row, 2)?,
+                                borrowed_text(row, 3)?,
+                            )
+                        } else {
+                            None
+                        };
+                        rows.push(identity);
                         Ok(())
                     })
                     .map_err(sql_error)?;
-                match rows.as_slice() {
-                    [] => {}
-                    [row] => {
-                        names.insert(account.clone(), Some(row.clone()));
-                    }
-                    // A repeated identifier is ambiguous: present, unnamed.
-                    _ => {
-                        names.insert(account.clone(), None);
+                if rows.len() == 1 {
+                    if let Some(identity) = rows.pop().flatten() {
+                        names.insert(account.clone(), identity);
                     }
                 }
             }
@@ -608,47 +584,33 @@ impl FdaStore {
         })
         .ok()
     }
+}
 
-    /// `mailboxes.list` for Mail: every readable mailbox of the bound
-    /// accounts, including mailboxes added after the grant, each carrying its
-    /// account's label from `names`.
-    fn mailbox_page(
-        &mut self,
-        args: &ValidatedArgs,
-        scope: &BoundScope,
-        names: &AccountNames,
-        removed: &BTreeSet<String>,
-        deadline: Instant,
-    ) -> Result<Value> {
-        let urls = self.read(Token::Mail, deadline, |_, reader| {
-            check_bound(reader, scope, removed)?;
-            mailboxes(reader, None)
-        })?;
-        let accounts: BTreeMap<_, _> = mail_accounts(&urls)
-            .into_iter()
-            .filter(|(account, _)| scope.contains(account))
-            .collect();
-        let mut items = Vec::new();
-        for url in urls {
-            let Some(account) = mailboxes::readable_account(&url) else {
-                continue;
-            };
-            let Some(sample) = accounts.get(&account) else {
-                continue;
-            };
-            let title = manifest::mailbox_title(&url).ok_or(FAILED)?;
-            let (label, _) = account_label(names, &account, sample);
-            items.push(TaggedItem::from_item(Item::Mailbox(Mailbox {
-                id: url,
-                title: Some(title),
-                account: Some(label),
-                truncated: Vec::new(),
-            })));
+/// Every readable mailbox of the verified accounts, including mailboxes
+/// added since the pick.
+fn mailbox_page(
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    names: &AccountNames,
+    urls: Vec<String>,
+) -> Result<Value> {
+    let mut items = Vec::new();
+    for url in urls {
+        if !bound_mailbox(scope, &url) {
+            continue;
         }
-        let page =
-            build_page(Token::Mail, "mailboxes.list", args, scope, items).map_err(|_| FAILED)?;
-        serde_json::to_value(page).map_err(|_| FAILED)
+        let account = mailboxes::parse(&url).ok_or(FAILED)?.authority;
+        let (label, _) = names.get(account).ok_or(FAILED)?;
+        let title = manifest::mailbox_title(&url).ok_or(FAILED)?;
+        items.push(TaggedItem::from_item(Item::Mailbox(Mailbox {
+            id: url,
+            title: Some(title),
+            account: Some(label.clone()),
+            truncated: Vec::new(),
+        })));
     }
+    let page = build_page(Token::Mail, "mailboxes.list", args, scope, items).map_err(|_| FAILED)?;
+    serde_json::to_value(page).map_err(|_| FAILED)
 }
 
 const ACCOUNTS_DIR: &str = "Library/Accounts";
@@ -893,44 +855,37 @@ fn only_bound<T>(mut rows: Vec<T>) -> Result<T> {
     }
 }
 
-/// A saved Mail account must still have a readable mailbox. Local mailboxes
-/// can exist without an account registration.
-fn check_bound(
-    reader: &SqliteReader,
+/// A saved Mail account must still have a verified registration and a
+/// readable mailbox under the same, unambiguous account identifier.
+fn check_bound<'a>(
+    urls: &[String],
     scope: &BoundScope,
-    removed: &BTreeSet<String>,
-) -> Result<()> {
+    names: Option<&'a AccountNames>,
+) -> Result<&'a AccountNames> {
     if scope.token() != Token::Mail {
         return Err(FAILED);
     }
-    let accounts = mail_accounts(&mailboxes(reader, None)?);
-    let current = |id: &String| match accounts.get(id) {
-        Some(url) => !removed.contains(id) || is_local(url),
-        None => false,
-    };
-    if !scope.ids().iter().all(current) {
-        return Err(ErrorCode::AbilityScopeStale);
-    }
-    Ok(())
+    let names = names.ok_or(ErrorCode::AbilityScopeStale)?;
+    let accounts = mail_accounts(urls);
+    scope
+        .ids()
+        .iter()
+        .all(|id| names.contains_key(id) && accounts.contains(id))
+        .then_some(names)
+        .ok_or(ErrorCode::AbilityScopeStale)
 }
 
 /// A Mail mailbox named by a call: readable, in a bound account, and still
 /// in the index. Junk, spam and trash are refused like a foreign mailbox.
 fn check_mailbox(reader: &SqliteReader, scope: &BoundScope, mailbox: &str) -> Result<()> {
-    if !scope.binds_container(mailbox) {
+    if !bound_mailbox(scope, mailbox) {
         return Err(FAILED);
     }
     only_bound(mailboxes(reader, Some(mailbox))?).map(drop)
 }
 
 #[cfg(feature = "desk-probe")]
-fn mail_index_count(
-    reader: &SqliteReader,
-    scope: &BoundScope,
-    removed: &BTreeSet<String>,
-    mailbox: &str,
-) -> Result<Value> {
-    check_bound(reader, scope, removed)?;
+fn mail_index_count(reader: &SqliteReader, scope: &BoundScope, mailbox: &str) -> Result<Value> {
     check_mailbox(reader, scope, mailbox).map_err(|_| FAILED)?;
     let mut count = None;
     // Count all matching message rows in the local index, including deleted rows.
@@ -1190,9 +1145,7 @@ fn mail_get(
     reader: &SqliteReader,
     args: &ValidatedArgs,
     scope: &BoundScope,
-    removed: &BTreeSet<String>,
 ) -> Result<Value> {
-    check_bound(reader, scope, removed)?;
     let id = args.as_json()["id"].as_str().ok_or(FAILED)?;
     let rowid: i64 = id.parse().map_err(|_| NOT_FOUND)?;
     if rowid.to_string() != id {
@@ -1204,7 +1157,7 @@ fn mail_get(
     let mut rows = Vec::new();
     reader
         .query(manifest::MAIL_BY_ID, [rowid], |row| {
-            if borrowed_text(row, 1)?.is_some_and(|mailbox| scope.binds_container(mailbox)) {
+            if borrowed_text(row, 1)?.is_some_and(|mailbox| bound_mailbox(scope, mailbox)) {
                 rows.push(mail_summary(reader, row)?);
             }
             Ok(())
@@ -1215,7 +1168,7 @@ fn mail_get(
         1 => rows.pop().ok_or(FAILED)?,
         _ => return Err(FAILED),
     };
-    if !scope.binds_container(&summary.mailbox) {
+    if !bound_mailbox(scope, &summary.mailbox) {
         return Err(NOT_FOUND);
     }
     let (body, body_state, mut truncated) = mail_body(root, &summary.mailbox, rowid);
@@ -1555,16 +1508,19 @@ mod tests {
     #[test]
     fn desk_mail_index_count_is_feature_gated_and_limited_to_one_readable_mailbox() {
         let fx = Fixture::new();
-        fx.database(MAIL_DB, Token::Mail).execute_batch(
-            "INSERT INTO mailboxes VALUES (1, 'imap://fixture/Inbox'), (2, 'imap://fixture/Other'),
-                (3, 'imap://fixture/Junk'), (4, 'imap://foreign/Inbox');
+        register_mail_accounts(&fx);
+        fx.database(MAIL_DB, Token::Mail)
+            .execute_batch(&format!(
+            "INSERT INTO mailboxes VALUES (1, 'imap://{WORK}/Inbox'), (2, 'imap://{WORK}/Other'),
+                (3, 'imap://{WORK}/Junk'), (4, 'imap://{GMAIL}/Inbox');
              INSERT INTO messages VALUES (1, 1, 0, NULL, NULL, 0, 0, 0),
                 (2, 1, 0, NULL, NULL, 0, 0, 1), (3, 2, 0, NULL, NULL, 0, 0, 0),
                 (4, 3, 0, NULL, NULL, 0, 0, 0), (5, 4, 0, NULL, NULL, 0, 0, 0);",
-        ).unwrap();
+        ))
+            .unwrap();
         let mut helper = fx.start();
-        let scope = json!({"mailbox":["fixture"]});
-        let inbox = json!({"mailbox":"imap://fixture/Inbox"});
+        let scope = json!({"mailbox":[WORK]});
+        let inbox = json!({"mailbox":format!("imap://{WORK}/Inbox")});
         let reply = helper.call(
             Token::Mail,
             "desk.mailbox_counts",
@@ -1579,13 +1535,22 @@ mod tests {
         for (args, scope) in [
             (json!({}), scope.clone()),
             (
-                json!({"mailbox":"imap://fixture/Inbox","extra":true}),
+                json!({"mailbox":format!("imap://{WORK}/Inbox"),"extra":true}),
                 scope.clone(),
             ),
-            (json!({"mailbox":"imap://fixture/Junk"}), scope.clone()),
-            (json!({"mailbox":"imap://foreign/Inbox"}), scope.clone()),
-            (json!({"mailbox":"imap://fixture/Missing"}), scope.clone()),
-            (inbox.clone(), json!({"mailbox":["fixture","foreign"]})),
+            (
+                json!({"mailbox":format!("imap://{WORK}/Junk")}),
+                scope.clone(),
+            ),
+            (
+                json!({"mailbox":format!("imap://{GMAIL}/Inbox")}),
+                scope.clone(),
+            ),
+            (
+                json!({"mailbox":format!("imap://{WORK}/Missing")}),
+                scope.clone(),
+            ),
+            (inbox.clone(), json!({"mailbox":[WORK,GMAIL]})),
         ] {
             assert_eq!(
                 helper.call(Token::Mail, "desk.mailbox_counts", args.clone(), scope),
@@ -1763,10 +1728,11 @@ mod tests {
     #[test]
     fn schema_drift_between_choice_pages_never_returns_a_partial_page() {
         let fx = Fixture::new();
+        register_mail_accounts(&fx);
         let db = fx.database(MAIL_DB, Token::Mail);
-        db.execute_batch(
-            "INSERT INTO mailboxes VALUES (1, 'imap://a/INBOX'), (2, 'imap://b/INBOX')",
-        )
+        db.execute_batch(&format!(
+            "INSERT INTO mailboxes VALUES (1, 'imap://{WORK}/INBOX'), (2, 'imap://{GMAIL}/INBOX')",
+        ))
         .unwrap();
         let mut helper = fx.start();
         assert_eq!(
@@ -1777,7 +1743,7 @@ mod tests {
         let first = helper.request(request.clone());
         assert_eq!(
             first["value"]["choices"],
-            json!([{"id":"a","label":"IMAP account"}])
+            json!([{"id":WORK,"label":"Work","detail":"work@example.test"}])
         );
         let cursor = first["value"]["next_cursor"].as_str().unwrap();
         db.execute_batch("ALTER TABLE recipients DROP COLUMN position")
@@ -1946,11 +1912,16 @@ mod tests {
             INSERT INTO chat_message_join VALUES (1, 1);",
             )
             .unwrap();
-        fx.database(MAIL_DB, Token::Mail).execute_batch(
-            "INSERT INTO mailboxes VALUES
-                (1, 'imap://a/INBOX'), (2, 'imap://b/INBOX'), (3, 'local:///Saved%20Mail/%E2%9C%93');
-            INSERT INTO subjects VALUES (1, 'not a label either');",
-        ).unwrap();
+        register_mail_accounts(&fx);
+        let inbox = format!("imap://{WORK}/INBOX");
+        let saved = format!("imap://{WORK}/Saved%20Mail/%E2%9C%93");
+        fx.database(MAIL_DB, Token::Mail)
+            .execute_batch(&format!(
+                "INSERT INTO mailboxes VALUES
+                 (1, '{inbox}'), (2, '{saved}');
+             INSERT INTO subjects VALUES (1, 'not a label either');",
+            ))
+            .unwrap();
         let mut helper = fx.start();
         // Without Contacts, each participant is a person of its own.
         assert_eq!(
@@ -1965,19 +1936,17 @@ mod tests {
         assert_eq!(
             helper.request(json!({"method":"choices","token":Token::Mail,"key":"mailbox"})),
             json!({"type":"result","value":{"choices":[
-                {"id":"a","label":"IMAP account"},
-                {"id":"b","label":"IMAP account"},
-                {"id":"local://","label":"On My Mac"}
+                {"id":WORK,"label":"Work","detail":"work@example.test"}
             ]}})
         );
         assert_eq!(
             helper.request(
                 json!({"method":"call","token":Token::Mail,"op":"mailboxes.list",
-            "args":{},"scope":{"mailbox":["a","local://"]}})
+            "args":{},"scope":{"mailbox":[WORK]}})
             ),
             json!({"type":"result","value":{"items":[
-                {"id":"imap://a/INBOX","title":"INBOX","account":"IMAP account","truncated":[]},
-                {"id":"local:///Saved%20Mail/%E2%9C%93","title":"Saved Mail/✓","account":"On My Mac","truncated":[]}
+                {"id":inbox,"title":"INBOX","account":"Work","truncated":[]},
+                {"id":saved,"title":"Saved Mail/✓","account":"Work","truncated":[]}
             ]}})
         );
         assert_eq!(
@@ -1993,7 +1962,7 @@ mod tests {
         assert_eq!(
             helper.request(
                 json!({"method":"call","token":Token::Mail,"op":"mailboxes.list",
-            "args":{},"scope":{"mailbox":["a","deleted"]}})
+            "args":{},"scope":{"mailbox":[WORK,"deleted"]}})
             ),
             json!({"type":"error","code":"ability_scope_stale"})
         );
@@ -2005,6 +1974,16 @@ mod tests {
     const REMOVED: &str = "33333333-AAAA-4AAA-8AAA-333333333333";
     const ON_MY_MAC: &str = "44444444-AAAA-4AAA-8AAA-444444444444";
     const ONLY_TRASH: &str = "55555555-AAAA-4AAA-8AAA-555555555555";
+
+    fn register_mail_accounts(fx: &Fixture) {
+        fx.accounts()
+            .execute_batch(&format!(
+                "INSERT INTO ZACCOUNT VALUES
+                    (1, '{WORK}', 'Work', 'work@example.test', NULL),
+                    (2, '{GMAIL}', 'Google', 'me@gmail.test', NULL);"
+            ))
+            .unwrap();
+    }
 
     /// Mail's index with seven kinds of account: one named in Accounts4, one
     /// named only by its parent, one missing from Accounts4 (removed), On My
@@ -2020,7 +1999,7 @@ mod tests {
                     (7, 'imap://{GMAIL}/%5BGmail%5D/Trash'), (8, 'imap://{REMOVED}/INBOX'),
                     (9, 'local://{ON_MY_MAC}/Saved'), (10, 'local://{ON_MY_MAC}/Trash'),
                     (11, 'imap://user%40example.test;AUTH=*@imap.example.test/INBOX'),
-                    (12, 'ews://{ONLY_TRASH}/Deleted%20Items'), (14, 'local:///Archive');
+                     (12, 'imap://{ONLY_TRASH}/Deleted%20Items'), (14, 'local:///Archive');
                  INSERT INTO messages VALUES (1, 1, 1000, NULL, NULL, 0, 0, 0),
                     (2, 2, 2000, NULL, NULL, 0, 0, 0), (3, 4, 3000, NULL, NULL, 0, 0, 0),
                     (4, 6, 4000, NULL, NULL, 0, 0, 0), (5, 5, 5000, NULL, NULL, 0, 0, 0),
@@ -2034,7 +2013,7 @@ mod tests {
                     (2, 'google-parent', 'Google', 'me@gmail.test', NULL),
                     (3, '{GMAIL}', NULL, 'me@gmail.test', 2),
                     (4, '{ON_MY_MAC}', 'Sur mon Mac', NULL, NULL),
-                    (5, '{ONLY_TRASH}', 'Exchange', 'me@corp.test', NULL);"
+                    (5, '{ONLY_TRASH}', 'Archive', 'me@corp.test', NULL);"
             ))
             .unwrap();
     }
@@ -2068,28 +2047,23 @@ mod tests {
         let fx = Fixture::new();
         named_accounts_fixture(&fx);
         let mut helper = fx.start();
-        // Grouped by URL authority; Accounts4's description is the label and
-        // its user name the detail. A nameless account takes its parent's
-        // name. An account with no Accounts4 row was removed from Mail and is
-        // hidden, except local mailboxes, which are always offered. An
-        // account with only Junk, Spam or Trash is not offered.
+        // Only verified IMAP accounts are offered. Accounts4 supplies their
+        // names (which can come from the parent) and addresses.
         assert_eq!(
             mail_choices(&mut helper),
             json!({"type":"result","value":{"choices":[
                 {"id":WORK,"label":"Work","detail":"work@example.test"},
-                {"id":GMAIL,"label":"Google","detail":"me@gmail.test"},
-                {"id":ON_MY_MAC,"label":"Sur mon Mac"},
-                {"id":"local://","label":"On My Mac"}
+                {"id":GMAIL,"label":"Google","detail":"me@gmail.test"}
             ]}})
         );
-        desk_account_names(&mut helper, json!({"source":"accounts4","hidden":2}));
+        desk_account_names(&mut helper, json!({"source":"accounts4","hidden":4}));
         // Nothing reaches a hidden account's mail without a pick naming it.
         assert_eq!(
             helper.call(
                 Token::Mail,
                 "messages.get",
                 json!({"id":"7"}),
-                json!({"mailbox":[WORK, GMAIL, ON_MY_MAC, "local://"]})
+                json!({"mailbox":[WORK, GMAIL]})
             ),
             json!({"type":"error","code":"ability_item_not_found"})
         );
@@ -2097,9 +2071,15 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_pick_of_an_account_later_removed_from_mail_is_stale_for_every_read() {
+    fn removed_mail_account_stays_stale_after_accounts4_disappears() {
         let fx = Fixture::new();
         named_accounts_fixture(&fx);
+        write_emlx(
+            &fx.home.join(format!(
+                "Library/Mail/V10/{WORK}/INBOX.mbox/55555555-A000-4000-B000-000000000001/Data/Messages/1.emlx"
+            )),
+            "Content-Type: text/plain\r\n\r\nSynthetic body for the removed account",
+        );
         let mut helper = fx.start();
         let scope = json!({"mailbox":[WORK]});
         let inbox = format!("imap://{WORK}/INBOX");
@@ -2108,7 +2088,18 @@ mod tests {
             ("messages.list", json!({"mailbox":inbox})),
             ("mailboxes.list", json!({})),
         ];
-        for (op, args) in &reads {
+        let item = host_result(
+            &mut helper,
+            Token::Mail,
+            reads[0].0,
+            reads[0].1.clone(),
+            scope.clone(),
+        );
+        assert_eq!(
+            item["item"]["body"],
+            "Synthetic body for the removed account"
+        );
+        for (op, args) in &reads[1..] {
             host_result(&mut helper, Token::Mail, op, args.clone(), scope.clone());
         }
         // The person removes the account from Mail. Mail keeps its index rows
@@ -2135,42 +2126,42 @@ mod tests {
         } else {
             assert_eq!(count, failure());
         }
-        // Local mailboxes never have a row to lose and stay readable.
-        host_result(
-            &mut helper,
-            Token::Mail,
-            "mailboxes.list",
-            json!({}),
-            json!({"mailbox":["local://"]}),
-        );
-        // Without a readable Accounts4 nothing is refused for a missing row:
-        // that case keeps the fallback behaviour.
+        // The stale index and the downloaded body are still present after
+        // Accounts4 goes away. Losing the inventory cannot restore the pick.
         fs::remove_file(fx.home.join(ACCOUNTS4)).unwrap();
+        // Check the direct ID first, while the message body is still on disk.
         for (op, args) in &reads {
-            host_result(&mut helper, Token::Mail, op, args.clone(), scope.clone());
+            assert_eq!(
+                helper.call(Token::Mail, op, args.clone(), scope.clone()),
+                stale(),
+                "{op}"
+            );
         }
+        assert_eq!(mail_choices(&mut helper), no_mail_choices());
         helper.close();
     }
 
+    fn no_mail_choices() -> Value {
+        json!({"type":"result","value":{"choices":[]}})
+    }
+
     #[test]
-    fn without_accounts4_every_account_is_offered_under_a_url_label() {
+    fn missing_accounts4_offers_no_mail_accounts_and_refuses_a_current_uuid() {
         let fx = Fixture::new();
         named_accounts_fixture(&fx);
         fs::remove_file(fx.home.join(ACCOUNTS4)).unwrap();
         let mut helper = fx.start();
-        // Labels come from the URL, never the account id.
+        assert_eq!(mail_choices(&mut helper), no_mail_choices());
         assert_eq!(
-            mail_choices(&mut helper),
-            json!({"type":"result","value":{"choices":[
-                {"id":WORK,"label":"IMAP account"},
-                {"id":GMAIL,"label":"IMAP account"},
-                {"id":REMOVED,"label":"IMAP account"},
-                {"id":ON_MY_MAC,"label":"On My Mac"},
-                {"id":"local://","label":"On My Mac"},
-                {"id":"user%40example.test;AUTH=*@imap.example.test","label":"user@example.test"}
-            ]}})
+            helper.call(
+                Token::Mail,
+                "messages.get",
+                json!({"id":"1"}),
+                json!({"mailbox":[WORK]})
+            ),
+            stale()
         );
-        desk_account_names(&mut helper, json!({"source":"unavailable","hidden":0}));
+        desk_account_names(&mut helper, json!({"source":"unavailable","hidden":6}));
         helper.close();
     }
 
@@ -2278,64 +2269,157 @@ mod tests {
     }
 
     #[test]
-    fn an_unusable_accounts4_leaves_accounts_unnamed_but_readable() {
+    fn duplicate_mail_uuid_and_unknown_accounts4_schema_are_refused() {
         let fx = Fixture::new();
         named_accounts_fixture(&fx);
-        let labels = |fx: &Fixture| {
-            let mut helper = fx.start();
-            let reply =
-                helper.request(json!({"method":"choices","token":Token::Mail,"key":"mailbox"}));
-            helper.close();
-            reply["value"]["choices"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|choice| choice["label"].as_str().unwrap().to_owned())
-                .collect::<Vec<_>>()
-        };
-        let unnamed = [
-            "IMAP account",
-            "IMAP account",
-            "IMAP account",
-            "On My Mac",
-            "On My Mac",
-            "user@example.test",
-        ];
-        // A repeated identifier is ambiguous: the account exists, so it is
-        // offered, but unnamed.
         let accounts = Connection::open(fx.home.join(ACCOUNTS4)).unwrap();
-        accounts
-            .execute_batch(&format!(
-                "INSERT INTO ZACCOUNT VALUES (6, '{WORK}', 'Other', NULL, NULL);"
-            ))
-            .unwrap();
-        assert_eq!(
-            labels(&fx),
-            ["IMAP account", "Google", "Sur mon Mac", "On My Mac"]
-        );
-        // A schema without a declared column is not read at all, so nothing
-        // is hidden.
+        let mut helper = fx.start();
+        let scope = json!({"mailbox":[WORK]});
+        for id in [WORK.to_owned(), WORK.to_ascii_lowercase()] {
+            accounts
+                .execute(
+                    "INSERT INTO ZACCOUNT VALUES (6, ?1, 'Other', 'other@example.test', NULL)",
+                    [&id],
+                )
+                .unwrap();
+            assert_eq!(
+                mail_choices(&mut helper),
+                json!({"type":"result","value":{"choices":[{"id":GMAIL,"label":"Google","detail":"me@gmail.test"}]}})
+            );
+            assert_eq!(
+                helper.call(
+                    Token::Mail,
+                    "messages.get",
+                    json!({"id":"1"}),
+                    scope.clone()
+                ),
+                stale()
+            );
+            accounts
+                .execute("DELETE FROM ZACCOUNT WHERE Z_PK = 6", [])
+                .unwrap();
+        }
         accounts
             .execute_batch("ALTER TABLE ZACCOUNT DROP COLUMN ZPARENTACCOUNT")
             .unwrap();
-        drop(accounts);
-        assert_eq!(labels(&fx), unnamed);
-        let mut helper = fx.start();
-        desk_account_names(&mut helper, json!({"source":"unavailable","hidden":0}));
-        helper.close();
-        // Nor is a missing store.
-        fs::remove_file(fx.home.join(ACCOUNTS4)).unwrap();
-        assert_eq!(labels(&fx), unnamed);
-        let mut helper = fx.start();
+        assert_eq!(mail_choices(&mut helper), no_mail_choices());
+        desk_account_names(&mut helper, json!({"source":"unavailable","hidden":6}));
         assert_eq!(
-            host_result(
-                &mut helper,
+            helper.call(Token::Mail, "messages.get", json!({"id":"1"}), scope),
+            stale()
+        );
+        helper.close();
+    }
+
+    #[test]
+    fn mail_refuses_unverified_schemes_and_authorities_and_detects_excluded_folder_collisions() {
+        let fx = Fixture::new();
+        register_mail_accounts(&fx);
+        let db = fx.database(MAIL_DB, Token::Mail);
+        db.execute_batch(&format!(
+            "INSERT INTO mailboxes VALUES (1, 'imap://{WORK}/Inbox');
+             INSERT INTO messages VALUES (1, 1, 1000, NULL, NULL, 0, 0, 0);"
+        ))
+        .unwrap();
+        let mut helper = fx.start();
+        let work_scope = json!({"mailbox":[WORK]});
+        let get = json!({"id":"1"});
+        assert_eq!(mail_choices(&mut helper)["value"]["choices"][0]["id"], WORK);
+        host_result(
+            &mut helper,
+            Token::Mail,
+            "messages.get",
+            get.clone(),
+            work_scope.clone(),
+        );
+
+        // Even a competing scheme's unreadable folder makes the whole UUID
+        // ambiguous. Mixed-case UUIDs still name the same identity.
+        let lower = WORK.to_ascii_lowercase();
+        for scheme in ["ews", "local", "IMAP"] {
+            db.execute(
+                "INSERT INTO mailboxes VALUES (2, ?1)",
+                [format!("{scheme}://{lower}/Trash")],
+            )
+            .unwrap();
+            assert_eq!(mail_choices(&mut helper), no_mail_choices(), "{scheme}");
+            assert_eq!(
+                helper.call(Token::Mail, "messages.get", get.clone(), work_scope.clone()),
+                stale(),
+                "{scheme}"
+            );
+            db.execute("DELETE FROM mailboxes WHERE ROWID = 2", [])
+                .unwrap();
+        }
+
+        // Even rows in Accounts4 cannot verify a legacy host or empty
+        // authority, or establish a mapping for another scheme.
+        let accounts = Connection::open(fx.home.join(ACCOUNTS4)).unwrap();
+        accounts
+            .execute_batch(
+                "INSERT INTO ZACCOUNT VALUES
+                (3, 'imap://', 'Empty', 'empty@example.test', NULL),
+                (4, 'user@imap.example.test', 'Legacy', 'user@example.test', NULL);",
+            )
+            .unwrap();
+        for (mailbox, id) in [
+            (format!("ews://{WORK}/Inbox"), WORK),
+            (format!("IMAP://{WORK}/Inbox"), WORK),
+            (format!("local://{WORK}/Inbox"), WORK),
+            ("local:///Inbox".to_owned(), "local://"),
+            ("imap:///Inbox".to_owned(), "imap://"),
+            (
+                "imap://user@imap.example.test/Inbox".to_owned(),
+                "user@imap.example.test",
+            ),
+        ] {
+            db.execute("UPDATE mailboxes SET url = ?1 WHERE ROWID = 1", [&mailbox])
+                .unwrap();
+            assert_eq!(mail_choices(&mut helper), no_mail_choices(), "{mailbox}");
+            let scope = json!({"mailbox":[id]});
+            assert_eq!(
+                helper.call(Token::Mail, "messages.get", get.clone(), scope.clone()),
+                stale(),
+                "{mailbox}"
+            );
+            assert_eq!(
+                helper.call(
+                    Token::Mail,
+                    "messages.list",
+                    json!({"mailbox":mailbox}),
+                    scope
+                ),
+                stale(),
+                "{mailbox}"
+            );
+        }
+        helper.close();
+    }
+
+    #[test]
+    fn mail_choices_need_usable_identity_fields_and_unambiguous_labels() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let accounts = Connection::open(fx.home.join(ACCOUNTS4)).unwrap();
+        accounts
+            .execute(
+                "UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = ' Google ' WHERE ZIDENTIFIER = ?1",
+                [WORK],
+            )
+            .unwrap();
+        let mut helper = fx.start();
+        assert_eq!(mail_choices(&mut helper), no_mail_choices());
+        accounts.execute("UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = 'Work', ZUSERNAME = '' WHERE ZIDENTIFIER = ?1", [WORK]).unwrap();
+        accounts.execute("UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = NULL WHERE ZIDENTIFIER = 'google-parent'", []).unwrap();
+        assert_eq!(mail_choices(&mut helper), no_mail_choices());
+        assert_eq!(
+            helper.call(
                 Token::Mail,
                 "messages.get",
                 json!({"id":"1"}),
                 json!({"mailbox":[WORK]})
-            )["item"]["id"],
-            "1"
+            ),
+            stale()
         );
         helper.close();
     }
@@ -2906,12 +2990,13 @@ mod tests {
     #[test]
     fn mail_pages_skip_deleted_rows_and_carry_each_messages_recipients() {
         let fx = Fixture::new();
-        let inbox = "imap://acct/Inbox";
+        register_mail_accounts(&fx);
+        let inbox = format!("imap://{WORK}/Inbox");
         fx.database(MAIL_DB, Token::Mail)
             .execute_batch(
                 // 10 and 9 tie on date and order by their ids' bytes; 12's
                 // seconds overflow milliseconds, so it has no date like 13.
-                "INSERT INTO mailboxes VALUES (1, 'imap://acct/Inbox'), (2, 'imap://acct/Other');
+                &format!("INSERT INTO mailboxes VALUES (1, 'imap://{WORK}/Inbox'), (2, 'imap://{WORK}/Other');
                  INSERT INTO addresses VALUES (1, 'one@example.test', NULL), (2, 'two@example.test', 'Two'),
                      (3, 'three@example.test', NULL);
                  INSERT INTO messages VALUES (9, 1, 2000, NULL, NULL, 0, 0, 0),
@@ -2919,11 +3004,11 @@ mod tests {
                      (12, 1, 9223372036854776, NULL, NULL, 0, 0, 0), (13, 1, 0, NULL, NULL, 0, 0, 0),
                      (14, 1, 1000, NULL, NULL, 0, 0, NULL), (15, 2, 5000, NULL, NULL, 0, 0, 0);
                  INSERT INTO recipients VALUES (10, 1, 0, 0), (10, 2, 1, 0), (9, 1, 0, 1), (9, 3, 0, 0),
-                     (9, 2, 2, 0), (11, 1, 0, 0);",
+                     (9, 2, 2, 0), (11, 1, 0, 0);",)
             )
             .unwrap();
         let mut helper = fx.start();
-        let scope = json!({"mailbox":["acct"]});
+        let scope = json!({"mailbox":[WORK]});
         assert_eq!(
             list_pages(
                 &mut helper,
@@ -2962,17 +3047,18 @@ mod tests {
     #[test]
     fn mail_page_bounds_to_and_cc_before_sorting_full_summaries() {
         let fx = Fixture::new();
-        let inbox = "imap://acct/Inbox";
+        register_mail_accounts(&fx);
+        let inbox = format!("imap://{WORK}/Inbox");
         let db = fx.database(MAIL_DB, Token::Mail);
         let cap = cerebellum_ability::caps::ADDRESS_ENTRIES;
-        db.execute_batch(
-            "INSERT INTO mailboxes VALUES (1, 'imap://acct/Inbox');
+        db.execute_batch(&format!(
+            "INSERT INTO mailboxes VALUES (1, 'imap://{WORK}/Inbox');
              INSERT INTO messages VALUES (1, 1, 1000, NULL, 1, 0, 0, 0);
              INSERT INTO subjects VALUES (1, hex(zeroblob(8192)));
              INSERT INTO addresses VALUES (1, NULL, NULL);
              INSERT INTO recipients VALUES (1, 1, 0, -1), (1, 1, 1, -1);
              CREATE INDEX recipients_message_type_position ON recipients(message, type, position);",
-        )
+        ))
         .unwrap();
         for i in 0..(cap + 20) {
             let position = i64::try_from(i).unwrap();
@@ -2991,7 +3077,7 @@ mod tests {
         let mut statement = db.prepare(manifest::MAIL_PAGE_IN_MAILBOX).unwrap();
         let mut rows = statement
             .query((
-                inbox,
+                &inbox,
                 None::<i64>,
                 0,
                 None::<i64>,
@@ -3018,7 +3104,7 @@ mod tests {
             Token::Mail,
             "messages.list",
             json!({"mailbox":inbox,"limit":1}),
-            json!({"mailbox":["acct"]}),
+            json!({"mailbox":[WORK]}),
         );
         let item = &reply["value"]["items"][0];
         for field in ["to", "cc"] {
@@ -3039,6 +3125,7 @@ mod tests {
         // The oldest row of each store holds a value its reader refuses. A
         // page of two reads three rows, so that row is never read.
         let fx = Fixture::new();
+        register_mail_accounts(&fx);
         fx.database(CHAT_DB, Token::Messages)
             .execute_batch(
                 "INSERT INTO chat VALUES (1, 'c', NULL, 'fallback', 'SMS');
@@ -3049,12 +3136,12 @@ mod tests {
             )
             .unwrap();
         fx.database(MAIL_DB, Token::Mail)
-            .execute_batch(
-                "INSERT INTO mailboxes VALUES (1, 'imap://acct/Inbox');
+            .execute_batch(&format!(
+                "INSERT INTO mailboxes VALUES (1, 'imap://{WORK}/Inbox');
                  INSERT INTO messages VALUES (4, 1, 4000, NULL, NULL, 0, 0, 0),
                      (3, 1, 3000, NULL, NULL, 0, 0, 0), (2, 1, 2000, NULL, NULL, 0, 0, 0),
                      (1, 1, 1000, NULL, NULL, 'not a flag', 0, 0);",
-            )
+            ))
             .unwrap();
         let mut helper = fx.start();
         let page = helper.call(
@@ -3067,8 +3154,8 @@ mod tests {
         let page = helper.call(
             Token::Mail,
             "messages.list",
-            json!({"mailbox":"imap://acct/Inbox","limit":2}),
-            json!({"mailbox":["acct"]}),
+            json!({"mailbox":format!("imap://{WORK}/Inbox"),"limit":2}),
+            json!({"mailbox":[WORK]}),
         );
         assert_eq!(page["value"]["items"][1]["id"], "3", "{page}");
         helper.close();
@@ -3077,10 +3164,11 @@ mod tests {
     #[test]
     fn mail_get_keeps_index_summary_and_never_uses_another_mailboxs_body() {
         let fx = Fixture::new();
-        let a = "imap://account-A/Inbox";
-        fx.database(MAIL_DB, Token::Mail).execute_batch(
-            "INSERT INTO mailboxes VALUES (1, 'imap://account-A/Inbox'), (2, 'imap://account-B/Inbox'),
-                                         (3, 'imap://account-A/%2E%2E');
+        register_mail_accounts(&fx);
+        let a = format!("imap://{WORK}/Inbox");
+        fx.database(MAIL_DB, Token::Mail).execute_batch(&format!(
+            "INSERT INTO mailboxes VALUES (1, 'imap://{WORK}/Inbox'), (2, 'imap://{GMAIL}/Inbox'),
+                                         (3, 'imap://{WORK}/%2E%2E');
              INSERT INTO addresses VALUES (1, 'from@example.test', 'Index Sender'), (2, 'first@example.test', NULL),
                  (3, 'second@example.test', 'Second'), (4, 'cc@example.test', NULL), (5, 'bcc@example.test', NULL);
              INSERT INTO subjects VALUES (1, 'Index subject');
@@ -3090,11 +3178,17 @@ mod tests {
                  (7, 1, 0, NULL, NULL, NULL, NULL, 0), (8, 1, 0, NULL, NULL, NULL, NULL, 0),
                  (9, 3, 0, NULL, NULL, NULL, NULL, 0);
              INSERT INTO recipients VALUES (2001, 3, 0, 1), (2001, 2, 0, 0), (2001, 4, 1, 0), (2001, 5, 2, 0);",
-        ).unwrap();
+        )).unwrap();
         let root = fx.home.join("Library/Mail/V10");
-        let account_a = root.join("account-A/Inbox.mbox/55555555-A000-4000-B000-000000000001/Data");
-        let account_b = root.join("account-B/Inbox.mbox/55555555-A000-4000-B000-000000000001/Data");
-        let second_a = root.join("account-A/Inbox.mbox/55555555-A000-4000-B000-000000000002/Data");
+        let account_a = root.join(format!(
+            "{WORK}/Inbox.mbox/55555555-A000-4000-B000-000000000001/Data"
+        ));
+        let account_b = root.join(format!(
+            "{GMAIL}/Inbox.mbox/55555555-A000-4000-B000-000000000001/Data"
+        ));
+        let second_a = root.join(format!(
+            "{WORK}/Inbox.mbox/55555555-A000-4000-B000-000000000002/Data"
+        ));
         for (dir, filename, content) in [
             (&account_a, "2/Messages/2001.emlx", "body for A"),
             (&account_b, "2/Messages/2002.emlx", "body for B"),
@@ -3131,8 +3225,8 @@ mod tests {
         );
 
         let mut helper = fx.start();
-        let scope = json!({"mailbox":["account-A","account-B"]});
-        let expected_a = json!({"id":"2001","mailbox":"imap://account-A/Inbox","date_ms":1700000,
+        let scope = json!({"mailbox":[WORK,GMAIL]});
+        let expected_a = json!({"id":"2001","mailbox":format!("imap://{WORK}/Inbox"),"date_ms":1700000,
             "from":{"name":"Index Sender","address":"from@example.test"},
             "to":[{"name":null,"address":"first@example.test"},{"name":"Second","address":"second@example.test"}],
             "cc":[{"name":null,"address":"cc@example.test"}],"subject":"Index subject",
@@ -3165,23 +3259,23 @@ mod tests {
                 json!({"id":"2002"}),
                 scope.clone()
             ),
-            json!({"type":"result","value":{"item":{"id":"2002","mailbox":"imap://account-B/Inbox","date_ms":1800000,
+            json!({"type":"result","value":{"item":{"id":"2002","mailbox":format!("imap://{GMAIL}/Inbox"),"date_ms":1800000,
                 "from":null,"to":[],"cc":[],"subject":null,"read":false,"flagged":true,
                 "body":"body for B","body_state":"ok","truncated":[]}}})
         );
         for (id, mailbox, date, state) in [
             (
                 "3",
-                "imap://account-A/Inbox",
+                format!("imap://{WORK}/Inbox"),
                 Some(1500000),
                 "not_downloaded",
             ),
-            ("4", "imap://account-A/Inbox", None, "not_downloaded"),
-            ("5", "imap://account-A/Inbox", None, "undecodable"),
-            ("6", "imap://account-A/Inbox", None, "undecodable"),
-            ("7", "imap://account-A/Inbox", None, "undecodable"),
-            ("8", "imap://account-A/Inbox", None, "no_plain_text"),
-            ("9", "imap://account-A/%2E%2E", None, "undecodable"),
+            ("4", format!("imap://{WORK}/Inbox"), None, "not_downloaded"),
+            ("5", format!("imap://{WORK}/Inbox"), None, "undecodable"),
+            ("6", format!("imap://{WORK}/Inbox"), None, "undecodable"),
+            ("7", format!("imap://{WORK}/Inbox"), None, "undecodable"),
+            ("8", format!("imap://{WORK}/Inbox"), None, "no_plain_text"),
+            ("9", format!("imap://{WORK}/%2E%2E"), None, "undecodable"),
         ] {
             assert_eq!(
                 helper.call(Token::Mail, "messages.get", json!({"id":id}), scope.clone()),
@@ -3197,7 +3291,7 @@ mod tests {
                     Token::Mail,
                     "messages.get",
                     json!({"id":id}),
-                    json!({"mailbox":["account-A"]})
+                    json!({"mailbox":[WORK]})
                 ),
                 not_found
             );
@@ -3207,7 +3301,7 @@ mod tests {
                 Token::Mail,
                 "messages.list",
                 json!({"mailbox":a}),
-                json!({"mailbox":["account-A","missing"]})
+                json!({"mailbox":[WORK,"missing"]})
             ),
             stale()
         );
