@@ -16,7 +16,7 @@ pub(crate) fn paired_script_matches_review(
 ) -> Result<(), &'static str> {
     use super::readers_review_binding as personal;
 
-    let sha = reviewed_sha(Some(picture), "macos")?.ok_or("missing picture review")?;
+    let sha = parse_revision(picture)?;
     if readers != format!("macos-ability-readers-review/v1@{sha}") {
         return Err("both macOS reviews must name the same revision");
     }
@@ -61,16 +61,26 @@ pub(crate) const PROTECTED_PATHS: &[&str] = &[
     "scripts",
 ];
 
-/// An absent key leaves the reader unbound. Parse supplied values even on
-/// other targets to catch mistakes, but never attest those targets.
-pub(crate) fn reviewed_sha<'a>(
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Review<'a> {
+    pub(crate) sha: &'a str,
+    pub(crate) activate: bool,
+}
+
+/// A supplied key requires the same source checks on every target. Only
+/// emission of the feature flag depends on the target operating system.
+pub(crate) fn review_for_target<'a>(
     revision: Option<&'a str>,
     target_os: &str,
-) -> Result<Option<&'a str>, &'static str> {
-    let Some(revision) = revision else {
-        return Ok(None);
-    };
-    let sha = revision
+) -> Result<Option<Review<'a>>, &'static str> {
+    Ok(revision.map(parse_revision).transpose()?.map(|sha| Review {
+        sha,
+        activate: target_os == "macos",
+    }))
+}
+
+fn parse_revision(revision: &str) -> Result<&str, &'static str> {
+    revision
         .strip_prefix(PREFIX)
         .filter(|sha| {
             (7..=40).contains(&sha.len())
@@ -78,8 +88,7 @@ pub(crate) fn reviewed_sha<'a>(
                     .bytes()
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         })
-        .ok_or("must have the form macos-picture-text-review/v1@<7–40 lowercase hex digits>")?;
-    Ok((target_os == "macos").then_some(sha))
+        .ok_or("must have the form macos-picture-text-review/v1@<7–40 lowercase hex digits>")
 }
 
 /// The reviewed script must be unbound. A later copy can be identical or add

@@ -29,7 +29,7 @@ fn main() {
 }
 
 fn bind_macos_picture_text_review() {
-    use picture_text_review::{reviewed_sha, KEY};
+    use picture_text_review::{review_for_target, Review, KEY};
 
     println!("cargo:rerun-if-env-changed={KEY}");
     println!("cargo:rustc-check-cfg=cfg(macos_picture_text_reviewed)");
@@ -39,7 +39,7 @@ fn bind_macos_picture_text_review() {
         Err(std::env::VarError::NotUnicode(_)) => panic!("{KEY} must be UTF-8"),
     };
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo supplies the target OS");
-    let Some(sha) = reviewed_sha(revision.as_deref(), &target_os)
+    let Some(Review { sha, activate }) = review_for_target(revision.as_deref(), &target_os)
         .unwrap_or_else(|message| panic!("{KEY}: {message}"))
     else {
         return;
@@ -64,7 +64,9 @@ fn bind_macos_picture_text_review() {
     if let Err(message) = checked {
         panic!("{KEY} ({sha}): {message}");
     }
-    println!("cargo:rustc-cfg=macos_picture_text_reviewed");
+    if activate {
+        println!("cargo:rustc-cfg=macos_picture_text_reviewed");
+    }
 }
 
 fn check_picture_review_index() -> Result<(), String> {

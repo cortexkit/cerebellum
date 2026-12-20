@@ -293,6 +293,12 @@ paired_build() {
   CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION="$picture" reader_build --release
 }
 paired_build
+# Only the picture review covers the whole scripts directory. Even a target
+# that cannot activate picture text must reject a stale pair.
+printf 'unreviewed\n' > scripts/fixture-picture-only
+expect_refused 'picture-only change in a paired build' 'reviewed picture-text paths changed' paired_build
+rm scripts/fixture-picture-only
+paired_build
 picture="macos-picture-text-review/v1@$(git rev-parse HEAD)"
 expect_refused 'two different active review revisions' 'both macOS reviews must name the same revision' paired_build
 picture="macos-picture-text-review/v1@$tip"

@@ -2,7 +2,9 @@
 mod review;
 
 use super::readers_review_binding::binding as readers_review_binding;
-use review::{release_script_matches_review, reviewed_sha, ANCHOR, KEY, PROTECTED_PATHS};
+use review::{
+    release_script_matches_review, review_for_target, Review, ANCHOR, KEY, PROTECTED_PATHS,
+};
 
 const SHA: &str = "012abcd";
 const REVISION: &str = "macos-picture-text-review/v1@012abcd";
@@ -60,21 +62,36 @@ fn both_mac_reviews_require_the_same_tip_and_two_exact_insertions() {
 }
 
 #[test]
-fn an_absent_key_or_non_mac_target_is_not_reviewed() {
+fn every_target_checks_supplied_keys_but_only_mac_can_activate() {
     for os in ["macos", "linux", "windows"] {
-        assert_eq!(reviewed_sha(None, os), Ok(None));
+        assert_eq!(review_for_target(None, os), Ok(None));
     }
     for os in ["linux", "windows"] {
-        assert_eq!(reviewed_sha(Some(REVISION), os), Ok(None));
+        assert_eq!(
+            review_for_target(Some(REVISION), os),
+            Ok(Some(Review {
+                sha: SHA,
+                activate: false
+            }))
+        );
     }
-    assert_eq!(reviewed_sha(Some(REVISION), "macos"), Ok(Some(SHA)));
+    assert_eq!(
+        review_for_target(Some(REVISION), "macos"),
+        Ok(Some(Review {
+            sha: SHA,
+            activate: true
+        }))
+    );
     let full = "0123456789abcdef0123456789abcdef01234567";
     assert_eq!(
-        reviewed_sha(
+        review_for_target(
             Some(&format!("macos-picture-text-review/v1@{full}")),
             "macos"
         ),
-        Ok(Some(full))
+        Ok(Some(Review {
+            sha: full,
+            activate: true
+        }))
     );
 }
 
@@ -93,7 +110,10 @@ fn malformed_keys_fail_even_when_the_target_cannot_activate_picture_text() {
         "macos-picture-text-review/v1@refs/heads/main",
     ] {
         for os in ["macos", "linux", "windows"] {
-            assert!(reviewed_sha(Some(value), os).is_err(), "{os}: {value:?}");
+            assert!(
+                review_for_target(Some(value), os).is_err(),
+                "{os}: {value:?}"
+            );
         }
     }
 }
