@@ -1012,7 +1012,9 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, label)| {
-                let id = if index == 0 {
+                let id = if token == Token::Mail && index == 0 {
+                    desk_mail_pick()
+                } else if index == 0 {
                     BOUND.into()
                 } else {
                     format!("picked-id-{index}")
@@ -1035,9 +1037,14 @@ mod tests {
     }
 
     fn request_call(token: Token, op: &str, args: Value, key: &str) -> Step {
+        let picked = if token == Token::Mail {
+            desk_mail_pick()
+        } else {
+            BOUND.to_owned()
+        };
         (
             unit(token),
-            json!({"method":"call", "token":token, "op":op, "args":args, "scope":{key:[BOUND]}}),
+            json!({"method":"call", "token":token, "op":op, "args":args, "scope":{key:[picked]}}),
         )
     }
 
@@ -1480,8 +1487,18 @@ mod tests {
         assert_trace(&fake, &expected);
     }
 
-    /// A mailbox of the picked Mail account `BOUND`.
-    const MAILBOX: &str = "imap://picked-id/INBOX";
+    /// A mailbox of the picked Mail account.
+    const MAILBOX: &str = "imap://11111111-AAAA-4AAA-8AAA-111111111111/INBOX";
+
+    fn desk_mail_pick() -> String {
+        use cerebellum_ability::mailboxes::{parse, MacMailPick};
+        MacMailPick::encode(
+            parse(MAILBOX).unwrap().authority,
+            CONTAINER,
+            "work@example.test",
+        )
+        .unwrap()
+    }
 
     fn summary(id: &str) -> Value {
         json!(MailSummary {

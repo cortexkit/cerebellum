@@ -797,7 +797,11 @@ mod tests {
 
     #[test]
     fn a_mail_account_scope_pages_its_mailboxes_but_refuses_junk_before_reading() {
-        let scope = validate_scope(Token::Mail, &json!({"mailbox": ["acct"]})).unwrap();
+        let uuid = "11111111-AAAA-4AAA-8AAA-111111111111";
+        let pick =
+            crate::mailboxes::MacMailPick::encode(uuid, "Work", "work@example.test").unwrap();
+        let scope = validate_scope(Token::Mail, &json!({"mailbox": [pick]})).unwrap();
+        let junk = format!("imap://{uuid}/Junk");
         let summary = |id: &str, mailbox: &str| {
             TaggedItem::from_item(Item::MailSummary(MailSummary {
                 id: id.into(),
@@ -812,14 +816,14 @@ mod tests {
                 "messages.list",
                 &validate_args(Token::Mail, "messages.list", &args).unwrap(),
                 &scope,
-                [summary("1", mailbox), summary("2", "imap://acct/Junk")],
+                [summary("1", mailbox), summary("2", &junk)],
             )
         };
-        let page = list("imap://acct/INBOX").unwrap();
+        let page = list(&format!("imap://{uuid}/INBOX")).unwrap();
         assert_eq!(page.items.iter().map(Item::id).collect::<Vec<_>>(), ["1"]);
         for refused in [
-            "imap://acct/Junk",
-            "imap://acct/Spam/Old",
+            &junk,
+            &format!("imap://{uuid}/Spam/Old"),
             "imap://other/INBOX",
         ] {
             assert_eq!(list(refused).unwrap_err().field, "mailbox", "{refused}");

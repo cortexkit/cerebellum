@@ -32,9 +32,9 @@ impl BoundScope {
         self.ids.contains(id)
     }
     /// Whether a container named in a call's arguments is reachable. A Mail
-    /// scope names accounts: an Apple Mail mailbox is bound when its account
-    /// is, and a junk, spam or trash mailbox never is (see `mailboxes`).
-    /// Every other container must be bound by its own id.
+    /// scope binds Apple Mail IMAP mailboxes by the UUID in a Mac pick, which
+    /// the reader must separately verify. Junk, spam and trash are never
+    /// bound. Every other container must be bound by its own id.
     pub fn binds_container(&self, id: &str) -> bool {
         if self.token != Token::Mail {
             return self.contains(id);
@@ -42,7 +42,14 @@ impl BoundScope {
         if mailboxes::is_excluded(id) {
             return false;
         }
-        self.contains(id) || mailboxes::readable_account(id).is_some_and(|a| self.contains(&a))
+        self.contains(id)
+            || mailboxes::parse(id).is_some_and(|url| {
+                url.scheme == "imap"
+                    && self.ids.iter().any(|id| {
+                        mailboxes::MacMailPick::parse(id)
+                            .is_some_and(|pick| pick.account_uuid() == url.authority)
+                    })
+            })
     }
     pub fn is_subset_of(&self, other: &Self) -> bool {
         self.token == other.token && self.ids.is_subset(&other.ids)
@@ -109,19 +116,33 @@ mod tests {
 
     #[test]
     fn a_mail_scope_binds_the_readable_mailboxes_of_its_accounts() {
-        let scope =
-            validate_scope(Token::Mail, &json!({"mailbox": ["acct", "folder-id"]})).unwrap();
-        assert!(scope.binds_container("imap://acct/INBOX"));
-        assert!(scope.binds_container("imap://acct/Added/Later"));
-        assert!(!scope.binds_container("imap://acct/Junk"));
-        assert!(!scope.binds_container("imap://acct/Trash/Old"));
+        let uuid = "11111111-AAAA-4AAA-8AAA-111111111111";
+        let pick = mailboxes::MacMailPick::encode(uuid, "Work", "work@example.test").unwrap();
+        let scope = validate_scope(Token::Mail, &json!({"mailbox": [pick]})).unwrap();
+        assert!(scope.binds_container(&format!("imap://{uuid}/INBOX")));
+        assert!(scope.binds_container(&format!("imap://{uuid}/Added/Later")));
+        assert!(!scope.binds_container(&format!("imap://{uuid}/Junk")));
+        assert!(!scope.binds_container(&format!("imap://{uuid}/Trash/Old")));
+        assert!(!scope.binds_container(&format!("ews://{uuid}/INBOX")));
+        assert!(!scope.binds_container(&format!("imap://{}/INBOX", uuid.to_ascii_lowercase())));
         assert!(!scope.binds_container("imap://other/INBOX"));
-        // An opaque folder id (Outlook) is bound only by itself.
-        assert!(scope.binds_container("folder-id"));
-        assert!(!scope.binds_container("other-folder"));
         // Other tokens never widen a container to its account.
-        let calendar = validate_scope(Token::Calendar, &json!({"calendar": ["acct"]})).unwrap();
-        assert!(!calendar.binds_container("imap://acct/INBOX"));
+        let calendar = validate_scope(Token::Calendar, &json!({"calendar": [pick]})).unwrap();
+        assert!(!calendar.binds_container(&format!("imap://{uuid}/INBOX")));
+    }
+
+    #[test]
+    fn an_opaque_mail_folder_id_binds_only_itself_and_legacy_ids_do_not_widen() {
+        let uuid = "11111111-AAAA-4AAA-8AAA-111111111111";
+        let outlook = crate::ids::windows_id(b"outlook-store", uuid.as_bytes()).unwrap();
+        let malformed = format!("mac-mail:v1:{uuid}:not-a-digest");
+        let scope =
+            validate_scope(Token::Mail, &json!({"mailbox": [uuid, outlook, malformed]})).unwrap();
+        assert!(scope.binds_container(&outlook));
+        assert!(!scope.binds_container("other-folder"));
+        for id in [uuid, &outlook, &malformed] {
+            assert!(!scope.binds_container(&format!("imap://{id}/INBOX")));
+        }
     }
 
     #[test]

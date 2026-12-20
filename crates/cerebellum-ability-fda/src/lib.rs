@@ -24,7 +24,7 @@ use cerebellum_ability::{
         Address, BodyState, Conversation, Item, MailMessage, MailSummary, Mailbox, Message,
         TextState,
     },
-    mailboxes,
+    mailboxes::{self, MacMailPick},
     page::{build_page, covering_page_value, resume_after, ScopeChoice, CHOICE_LABEL_BYTES},
     typedstream::{decode_attributed_body, DecodedText},
     validate_args, validate_scope, BoundScope, Token, ValidatedArgs,
@@ -48,6 +48,8 @@ pub struct FdaStore {
     home: Option<StoreDirectory>,
     #[cfg(test)]
     test_open: Option<TestOpen>,
+    #[cfg(test)]
+    before_mail_recheck: Option<Box<dyn FnOnce()>>,
 }
 
 pub fn open_store() -> FdaStore {
@@ -362,9 +364,9 @@ impl Store for FdaStore {
                     Ok(people::choices(&cards, participants(reader)?))
                 })
             }
-            Token::Mail => self
-                .mail_choices(deadline)
-                .and_then(|offer| offer.names_read.then_some(offer.choices).ok_or(FAILED)),
+            Token::Mail => self.with_mail_offer(deadline, |_, _, offer| {
+                offer.names.is_some().then_some(offer.choices).ok_or(FAILED)
+            }),
             _ => Err(FAILED),
         }
     }
@@ -385,13 +387,23 @@ impl Store for FdaStore {
             if !empty(args) || !empty(scope) {
                 return Err(FAILED);
             }
-            let offer = self.mail_choices(deadline)?;
-            let source = if offer.names_read {
-                "accounts4"
-            } else {
-                "unavailable"
-            };
-            return Ok(serde_json::json!({"source": source, "hidden": offer.hidden}));
+            return self.with_mail_offer(deadline, |_, _, offer| {
+                let source = if offer.names.is_some() {
+                    "accounts4"
+                } else {
+                    "unavailable"
+                };
+                // Count all mailbox account groupings for the diagnostic,
+                // including accounts that could not be verified and offered.
+                let total = offer
+                    .urls
+                    .iter()
+                    .filter_map(|url| mailboxes::readable_account(url))
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                let hidden = total.saturating_sub(offer.choices.len());
+                Ok(serde_json::json!({"source": source, "hidden": hidden}))
+            });
         }
         #[cfg(feature = "desk-probe")]
         if token == Token::Mail && op == "desk.mailbox_counts" {
@@ -406,9 +418,8 @@ impl Store for FdaStore {
             if scope.ids().len() != 1 {
                 return Err(FAILED);
             }
-            let accounts = self.verified_account_names(scope.ids(), deadline);
-            return self.read(token, deadline, |_, reader| {
-                check_bound(&mailboxes(reader, None)?, &scope, accounts.as_ref())?;
+            return self.with_mail_offer(deadline, |_, reader, offer| {
+                offer.check_bound(&scope)?;
                 mail_index_count(reader, &scope, &mailbox)
             });
         }
@@ -436,15 +447,15 @@ impl Store for FdaStore {
         if token != Token::Mail {
             return Err(FAILED);
         }
-        // Accounts4 is read first and closed again, because only one store
-        // may be open at a time. Verify every picked account in both stores
-        // before any message data is read, including for direct IDs.
-        let accounts = self.verified_account_names(scope.ids(), deadline);
-        self.read(token, deadline, |root, reader| {
-            let urls = mailboxes(reader, None)?;
-            let accounts = check_bound(&urls, &scope, accounts.as_ref())?;
+        self.with_mail_offer(deadline, |root, reader, offer| {
+            offer.check_bound(&scope)?;
             match op {
-                "mailboxes.list" => mailbox_page(&args, &scope, accounts, urls),
+                "mailboxes.list" => mailbox_page(
+                    &args,
+                    &scope,
+                    offer.names.as_ref().ok_or(FAILED)?,
+                    offer.urls,
+                ),
                 "messages.list" => message_page(reader, &args, &scope, None),
                 "messages.get" => mail_get(root, reader, &args, &scope),
                 _ => Err(FAILED),
@@ -461,7 +472,7 @@ fn mail_accounts(urls: &[String]) -> BTreeSet<String> {
     let mut identities = BTreeMap::new();
     let mut readable = BTreeSet::new();
     for url in urls {
-        let Some(mailbox) = mailboxes::parse(url).filter(|url| manifest::is_uuid(url.authority))
+        let Some(mailbox) = mailboxes::parse(url).filter(|url| mailboxes::is_uuid(url.authority))
         else {
             continue;
         };
@@ -484,7 +495,7 @@ fn mail_accounts(urls: &[String]) -> BTreeSet<String> {
 
 fn bound_mailbox(scope: &BoundScope, url: &str) -> bool {
     mailboxes::parse(url)
-        .is_some_and(|url| url.scheme == "imap" && manifest::is_uuid(url.authority))
+        .is_some_and(|url| url.scheme == "imap" && mailboxes::is_uuid(url.authority))
         && scope.binds_container(url)
 }
 
@@ -497,6 +508,9 @@ fn mail_scope_choices(names: &AccountNames) -> Vec<ScopeChoice> {
     }
     let mut by_label = BTreeMap::new();
     for (id, (name, address)) in names {
+        let Some(id) = MacMailPick::encode(id, name, address) else {
+            continue;
+        };
         // Some clients show only the label. Put the full address in that
         // label when the account name alone cannot identify the account.
         let (label, detail) = if name_counts[name.as_str()] > 1 {
@@ -515,7 +529,7 @@ fn mail_scope_choices(names: &AccountNames) -> Vec<ScopeChoice> {
             .or_insert_with(|| {
                 Some(ScopeChoice {
                     detail,
-                    id: id.clone(),
+                    id,
                     label,
                     account: None,
                     kind: None,
@@ -525,41 +539,68 @@ fn mail_scope_choices(names: &AccountNames) -> Vec<ScopeChoice> {
     by_label.into_values().flatten().collect()
 }
 
-/// Mail's account choices and whether the inventory could be read.
+/// Choices for a particular mailbox inventory and Accounts4 snapshot.
 struct MailOffer {
+    urls: Vec<String>,
+    names: Option<AccountNames>,
     choices: Vec<ScopeChoice>,
-    /// Accounts4 was read, so its rows decided which accounts exist.
-    names_read: bool,
-    /// Accounts with readable folders in the index that could not be offered.
-    #[cfg(feature = "desk-probe")]
-    hidden: usize,
+}
+
+impl MailOffer {
+    fn check_inventory(&self, reader: &SqliteReader) -> Result<()> {
+        if mailbox_inventory(reader)? != self.urls {
+            return Err(ErrorCode::AbilityScopeStale);
+        }
+        Ok(())
+    }
+
+    fn check_bound(&self, scope: &BoundScope) -> Result<()> {
+        // The choices have unique IDs. An exact match verifies both the
+        // displayed identity and that the account is still offered.
+        let matched = self
+            .choices
+            .iter()
+            .filter(|choice| scope.contains(&choice.id))
+            .count();
+        if matched != scope.ids().len() {
+            return Err(ErrorCode::AbilityScopeStale);
+        }
+        Ok(())
+    }
 }
 
 impl FdaStore {
-    fn mail_choices(&mut self, deadline: Instant) -> Result<MailOffer> {
-        let urls = self.read(Token::Mail, deadline, |_, reader| mailboxes(reader, None))?;
-        // These raw groupings are used only for the desk diagnostic count.
-        #[cfg(feature = "desk-probe")]
-        let total = urls
-            .iter()
-            .filter_map(|url| mailboxes::readable_account(url))
-            .collect::<BTreeSet<_>>()
-            .len();
+    fn with_mail_offer<T>(
+        &mut self,
+        deadline: Instant,
+        project: impl FnOnce(&StoreDirectory, &SqliteReader, MailOffer) -> Result<T>,
+    ) -> Result<T> {
+        // Open only one store at a time. Every account in the first index
+        // inventory can affect which choices are visible; recheck that
+        // inventory in the snapshot used for the actual read.
+        let urls = self.read(Token::Mail, deadline, |_, reader| mailbox_inventory(reader))?;
         let names = self.verified_account_names(&mail_accounts(&urls), deadline);
         let choices = names.as_ref().map(mail_scope_choices).unwrap_or_default();
-        Ok(MailOffer {
-            #[cfg(feature = "desk-probe")]
-            hidden: total.saturating_sub(choices.len()),
-            names_read: names.is_some(),
+        let offer = MailOffer {
+            urls,
+            names,
             choices,
+        };
+        #[cfg(test)]
+        if let Some(before_recheck) = self.before_mail_recheck.take() {
+            before_recheck();
+        }
+        self.read(Token::Mail, deadline, |root, reader| {
+            offer.check_inventory(reader)?;
+            project(root, reader, offer)
         })
     }
 
     /// `None` for an unavailable or unreadable Accounts4 snapshot. An ID is
     /// included only when exactly one row matches and can identify the account.
-    fn verified_account_names<'a>(
+    fn verified_account_names(
         &mut self,
-        accounts: impl IntoIterator<Item = &'a String>,
+        accounts: &BTreeSet<String>,
         deadline: Instant,
     ) -> Option<AccountNames> {
         if self.home.is_none() {
@@ -576,7 +617,7 @@ impl FdaStore {
                 return Err(FAILED);
             }
             let mut names = BTreeMap::new();
-            for account in accounts.into_iter().filter(|id| manifest::is_uuid(id)) {
+            for account in accounts {
                 let mut rows = Vec::new();
                 reader
                     .query(manifest::ACCOUNT_BY_IDENTIFIER, [account], |row| {
@@ -784,6 +825,12 @@ fn mailboxes(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+fn mailbox_inventory(reader: &SqliteReader) -> Result<Vec<String>> {
+    let mut urls = mailboxes(reader, None)?;
+    urls.sort_unstable();
+    Ok(urls)
+}
+
 /// The chats the bound picks cover, each tagged with the pick that covers it.
 fn conversation_page(
     reader: &SqliteReader,
@@ -884,26 +931,6 @@ fn only_bound<T>(mut rows: Vec<T>) -> Result<T> {
         1 => rows.pop().ok_or(FAILED),
         _ => Err(FAILED),
     }
-}
-
-/// A saved Mail account must still have a verified registration and a
-/// readable mailbox under the same, unambiguous account identifier.
-fn check_bound<'a>(
-    urls: &[String],
-    scope: &BoundScope,
-    names: Option<&'a AccountNames>,
-) -> Result<&'a AccountNames> {
-    if scope.token() != Token::Mail {
-        return Err(FAILED);
-    }
-    let names = names.ok_or(ErrorCode::AbilityScopeStale)?;
-    let accounts = mail_accounts(urls);
-    scope
-        .ids()
-        .iter()
-        .all(|id| names.contains_key(id) && accounts.contains(id))
-        .then_some(names)
-        .ok_or(ErrorCode::AbilityScopeStale)
 }
 
 /// A Mail mailbox named by a call: readable, in a bound account, and still
@@ -1553,7 +1580,7 @@ mod tests {
         ))
             .unwrap();
         let mut helper = fx.start();
-        let scope = json!({"mailbox":[WORK]});
+        let scope = json!({"mailbox":[work_pick()]});
         let inbox = json!({"mailbox":format!("imap://{WORK}/Inbox")});
         let reply = helper.call(
             Token::Mail,
@@ -1584,7 +1611,7 @@ mod tests {
                 json!({"mailbox":format!("imap://{WORK}/Missing")}),
                 scope.clone(),
             ),
-            (inbox.clone(), json!({"mailbox":[WORK,GMAIL]})),
+            (inbox.clone(), json!({"mailbox":[work_pick(),gmail_pick()]})),
         ] {
             assert_eq!(
                 helper.call(Token::Mail, "desk.mailbox_counts", args.clone(), scope),
@@ -1777,7 +1804,7 @@ mod tests {
         let first = helper.request(request.clone());
         assert_eq!(
             first["value"]["choices"],
-            json!([{"id":WORK,"label":"Work","detail":"work@example.test"}])
+            json!([{"id":work_pick(),"label":"Work","detail":"work@example.test"}])
         );
         let cursor = first["value"]["next_cursor"].as_str().unwrap();
         db.execute_batch("ALTER TABLE recipients DROP COLUMN position")
@@ -1970,13 +1997,13 @@ mod tests {
         assert_eq!(
             helper.request(json!({"method":"choices","token":Token::Mail,"key":"mailbox"})),
             json!({"type":"result","value":{"choices":[
-                {"id":WORK,"label":"Work","detail":"work@example.test"}
+                {"id":work_pick(),"label":"Work","detail":"work@example.test"}
             ]}})
         );
         assert_eq!(
             helper.request(
                 json!({"method":"call","token":Token::Mail,"op":"mailboxes.list",
-            "args":{},"scope":{"mailbox":[WORK]}})
+             "args":{},"scope":{"mailbox":[work_pick()]}})
             ),
             json!({"type":"result","value":{"items":[
                 {"id":inbox,"title":"INBOX","account":"Work","truncated":[]},
@@ -1996,7 +2023,7 @@ mod tests {
         assert_eq!(
             helper.request(
                 json!({"method":"call","token":Token::Mail,"op":"mailboxes.list",
-            "args":{},"scope":{"mailbox":[WORK,"deleted"]}})
+             "args":{},"scope":{"mailbox":[work_pick(),"deleted"]}})
             ),
             json!({"type":"error","code":"ability_scope_stale"})
         );
@@ -2008,6 +2035,18 @@ mod tests {
     const REMOVED: &str = "33333333-AAAA-4AAA-8AAA-333333333333";
     const ON_MY_MAC: &str = "44444444-AAAA-4AAA-8AAA-444444444444";
     const ONLY_TRASH: &str = "55555555-AAAA-4AAA-8AAA-555555555555";
+
+    fn pick(uuid: &str, name: &str, address: &str) -> String {
+        MacMailPick::encode(uuid, name, address).unwrap()
+    }
+
+    fn work_pick() -> String {
+        pick(WORK, "Work", "work@example.test")
+    }
+
+    fn gmail_pick() -> String {
+        pick(GMAIL, "Google", "me@gmail.test")
+    }
 
     fn register_mail_accounts(fx: &Fixture) {
         fx.accounts()
@@ -2086,8 +2125,8 @@ mod tests {
         assert_eq!(
             mail_choices(&mut helper),
             json!({"type":"result","value":{"choices":[
-                {"id":WORK,"label":"Work","detail":"work@example.test"},
-                {"id":GMAIL,"label":"Google","detail":"me@gmail.test"}
+                {"id":work_pick(),"label":"Work","detail":"work@example.test"},
+                {"id":gmail_pick(),"label":"Google","detail":"me@gmail.test"}
             ]}})
         );
         desk_account_names(&mut helper, json!({"source":"accounts4","hidden":4}));
@@ -2097,7 +2136,7 @@ mod tests {
                 Token::Mail,
                 "messages.get",
                 json!({"id":"7"}),
-                json!({"mailbox":[WORK, GMAIL]})
+                json!({"mailbox":[work_pick(), gmail_pick()]})
             ),
             json!({"type":"error","code":"ability_item_not_found"})
         );
@@ -2115,7 +2154,7 @@ mod tests {
             "Content-Type: text/plain\r\n\r\nSynthetic body for the removed account",
         );
         let mut helper = fx.start();
-        let scope = json!({"mailbox":[WORK]});
+        let scope = json!({"mailbox":[work_pick()]});
         let inbox = format!("imap://{WORK}/INBOX");
         let reads = [
             ("messages.get", json!({"id":"1"})),
@@ -2180,6 +2219,155 @@ mod tests {
     }
 
     #[test]
+    fn mail_pick_rejects_a_renamed_account_or_changed_address_before_projecting_messages() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let db = Connection::open(fx.home.join(MAIL_DB)).unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES (8, 1, 2000, NULL, NULL, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        let accounts = Connection::open(fx.home.join(ACCOUNTS4)).unwrap();
+        let mut helper = fx.start();
+        let inbox = format!("imap://{WORK}/INBOX");
+        let get = json!({"id":"1"});
+        let mut id = mail_choices(&mut helper)["value"]["choices"][0]["id"].clone();
+        assert_eq!(id, work_pick());
+        // A UUID from an older grant is stale even when the account still
+        // exists and has readable mail.
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "messages.get",
+                get.clone(),
+                json!({"mailbox":[WORK]})
+            ),
+            stale()
+        );
+
+        for (name, address) in [
+            ("Renamed Work", "work@example.test"),
+            ("Renamed Work", "new@example.test"),
+        ] {
+            let scope = json!({"mailbox":[id]});
+            let first = host_result(
+                &mut helper,
+                Token::Mail,
+                "messages.list",
+                json!({"mailbox":inbox,"limit":1}),
+                scope.clone(),
+            );
+            assert_eq!(first["items"][0]["id"], "8");
+            let cursor = first["next_cursor"].as_str().unwrap();
+            let next = json!({"mailbox":inbox,"limit":1,"cursor":cursor});
+            assert_eq!(
+                host_result(
+                    &mut helper,
+                    Token::Mail,
+                    "messages.list",
+                    next.clone(),
+                    scope.clone()
+                )["items"][0]["id"],
+                "1"
+            );
+            accounts.execute(
+                "UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = ?1, ZUSERNAME = ?2 WHERE ZIDENTIFIER = ?3",
+                (name, address, WORK),
+            ).unwrap();
+            // Both the direct ID and the next page would hit this malformed
+            // summary if they projected a message before checking the pick.
+            db.execute(
+                "UPDATE messages SET read = 'not a flag' WHERE ROWID = 1",
+                [],
+            )
+            .unwrap();
+            for (op, args) in [
+                ("messages.get", get.clone()),
+                ("messages.list", next),
+                ("mailboxes.list", json!({})),
+            ] {
+                assert_eq!(
+                    helper.call(Token::Mail, op, args, scope.clone()),
+                    stale(),
+                    "{op}"
+                );
+            }
+            let count = helper.call(
+                Token::Mail,
+                "desk.mailbox_counts",
+                json!({"mailbox":inbox}),
+                scope,
+            );
+            assert_eq!(
+                count,
+                if cfg!(feature = "desk-probe") {
+                    stale()
+                } else {
+                    failure()
+                }
+            );
+            host_result(
+                &mut helper,
+                Token::Mail,
+                "messages.get",
+                json!({"id":"5"}),
+                json!({"mailbox":[gmail_pick()]}),
+            );
+
+            let current = mail_choices(&mut helper);
+            let choice = &current["value"]["choices"][0];
+            assert_eq!(
+                choice,
+                &json!({"id":pick(WORK,name,address),"label":name,"detail":address})
+            );
+            assert_ne!(id, choice["id"]);
+            id = choice["id"].clone();
+            let fresh = json!({"mailbox":[id]});
+            assert_eq!(
+                helper.call(Token::Mail, "messages.get", get.clone(), fresh.clone()),
+                failure()
+            );
+            db.execute("UPDATE messages SET read = 0 WHERE ROWID = 1", [])
+                .unwrap();
+            assert_eq!(
+                host_result(&mut helper, Token::Mail, "messages.get", get.clone(), fresh)["item"]
+                    ["id"],
+                "1"
+            );
+        }
+        helper.close();
+    }
+
+    #[test]
+    fn mail_read_rechecks_the_whole_mailbox_inventory_before_using_an_offer() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let mut store = fx.store();
+        let db = Connection::open(fx.home.join(MAIL_DB)).unwrap();
+        store.before_mail_recheck = Some(Box::new(move || {
+            db.execute(
+                "INSERT INTO mailboxes VALUES (13, ?1)",
+                [format!("imap://{GMAIL}/Later")],
+            )
+            .unwrap();
+        }));
+        let args = json!({"id":"1"});
+        let scope = json!({"mailbox":[work_pick()]});
+        let mut get = || {
+            store.call(
+                Token::Mail,
+                "messages.get",
+                &args,
+                &scope,
+                Instant::now() + Duration::from_secs(3),
+            )
+        };
+        assert_error(get(), ErrorCode::AbilityScopeStale);
+        assert_eq!(get().unwrap()["item"]["id"], "1");
+    }
+
+    #[test]
     fn mail_choices_distinguish_verified_empty_from_unavailable_accounts4() {
         let fx = Fixture::new();
         named_accounts_fixture(&fx);
@@ -2193,7 +2381,7 @@ mod tests {
                 Token::Mail,
                 "messages.get",
                 json!({"id":"1"}),
-                json!({"mailbox":[WORK]})
+                json!({"mailbox":[work_pick()]})
             ),
             stale()
         );
@@ -2212,7 +2400,7 @@ mod tests {
         let fx = Fixture::new();
         named_accounts_fixture(&fx);
         let mut helper = fx.start();
-        let scope = json!({"mailbox":[WORK, GMAIL]});
+        let scope = json!({"mailbox":[work_pick(), gmail_pick()]});
         let listed = |helper: &mut Session| {
             host_result(
                 helper,
@@ -2299,7 +2487,7 @@ mod tests {
         );
         // An account with nothing readable left is stale, like a removed one.
         for stale_scope in [
-            json!({"mailbox":[WORK, ONLY_TRASH]}),
+            json!({"mailbox":[work_pick(), pick(ONLY_TRASH, "Archive", "me@corp.test")]}),
             json!({"mailbox":["gone"]}),
         ] {
             assert_eq!(
@@ -2316,7 +2504,7 @@ mod tests {
         named_accounts_fixture(&fx);
         let accounts = Connection::open(fx.home.join(ACCOUNTS4)).unwrap();
         let mut helper = fx.start();
-        let scope = json!({"mailbox":[WORK]});
+        let scope = json!({"mailbox":[work_pick()]});
         for id in [WORK.to_owned(), WORK.to_ascii_lowercase()] {
             accounts
                 .execute(
@@ -2326,7 +2514,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 mail_choices(&mut helper),
-                json!({"type":"result","value":{"choices":[{"id":GMAIL,"label":"Google","detail":"me@gmail.test"}]}})
+                json!({"type":"result","value":{"choices":[{"id":gmail_pick(),"label":"Google","detail":"me@gmail.test"}]}})
             );
             assert_eq!(
                 helper.call(
@@ -2364,9 +2552,12 @@ mod tests {
         ))
         .unwrap();
         let mut helper = fx.start();
-        let work_scope = json!({"mailbox":[WORK]});
+        let work_scope = json!({"mailbox":[work_pick()]});
         let get = json!({"id":"1"});
-        assert_eq!(mail_choices(&mut helper)["value"]["choices"][0]["id"], WORK);
+        assert_eq!(
+            mail_choices(&mut helper)["value"]["choices"][0]["id"],
+            work_pick()
+        );
         host_result(
             &mut helper,
             Token::Mail,
@@ -2418,7 +2609,11 @@ mod tests {
             db.execute("UPDATE mailboxes SET url = ?1 WHERE ROWID = 1", [&mailbox])
                 .unwrap();
             assert_eq!(mail_choices(&mut helper), no_mail_choices(), "{mailbox}");
-            let scope = json!({"mailbox":[id]});
+            let scope = if id == WORK {
+                work_scope.clone()
+            } else {
+                json!({"mailbox":[id]})
+            };
             assert_eq!(
                 helper.call(Token::Mail, "messages.get", get.clone(), scope.clone()),
                 stale(),
@@ -2452,7 +2647,7 @@ mod tests {
                 Token::Mail,
                 "messages.get",
                 json!({"id":"1"}),
-                json!({"mailbox":[WORK]})
+                json!({"mailbox":[work_pick()]})
             ),
             stale()
         );
@@ -2471,12 +2666,23 @@ mod tests {
             )
             .unwrap();
         let mut helper = fx.start();
+        let work = pick(WORK, "Gmail", "work@example.test");
+        let gmail = pick(GMAIL, "Gmail", "me@gmail.test");
         assert_eq!(
             mail_choices(&mut helper),
             json!({"type":"result","value":{"choices":[
-                {"id":WORK,"label":"Gmail · work@example.test"},
-                {"id":GMAIL,"label":"Gmail · me@gmail.test"}
+                {"id":work,"label":"Gmail · work@example.test"},
+                {"id":gmail,"label":"Gmail · me@gmail.test"}
             ]}})
+        );
+        let work_scope = json!({"mailbox":[work]});
+        let args = json!({"id":"1"});
+        host_result(
+            &mut helper,
+            Token::Mail,
+            "messages.get",
+            args.clone(),
+            work_scope.clone(),
         );
 
         accounts
@@ -2486,6 +2692,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mail_choices(&mut helper), no_mail_choices());
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "messages.get",
+                args.clone(),
+                work_scope.clone()
+            ),
+            stale()
+        );
 
         accounts
             .execute(
@@ -2497,8 +2712,19 @@ mod tests {
         assert_eq!(
             mail_choices(&mut helper),
             json!({"type":"result","value":{"choices":[
-                {"id":GMAIL,"label":"Gmail · me@gmail.test"}
+                {"id":gmail,"label":"Gmail · me@gmail.test"}
             ]}})
+        );
+        assert_eq!(
+            helper.call(Token::Mail, "messages.get", args, work_scope),
+            stale()
+        );
+        host_result(
+            &mut helper,
+            Token::Mail,
+            "messages.get",
+            json!({"id":"5"}),
+            json!({"mailbox":[gmail]}),
         );
         helper.close();
     }
@@ -2513,16 +2739,36 @@ mod tests {
         let name = "\"".repeat((cerebellum_ability::page::CHOICE_LABEL_BYTES - 20) / 2);
         accounts
             .execute(
-                "UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = ?1 WHERE ZIDENTIFIER IN (?2, ?3)",
-                [name.as_str(), WORK, GMAIL],
+                "UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = ?1 WHERE ZIDENTIFIER = ?2",
+                [name.as_str(), WORK],
             )
             .unwrap();
         let mut helper = fx.start();
+        let work = pick(WORK, &name, "work@example.test");
+        let scope = json!({"mailbox":[work]});
+        assert_eq!(mail_choices(&mut helper)["value"]["choices"][0]["id"], work);
+        host_result(
+            &mut helper,
+            Token::Mail,
+            "mailboxes.list",
+            json!({}),
+            scope.clone(),
+        );
+        accounts
+            .execute(
+                "UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = ?1 WHERE ZIDENTIFIER = ?2",
+                [name.as_str(), GMAIL],
+            )
+            .unwrap();
         assert_eq!(
             mail_choices(&mut helper),
             json!({"type":"result","value":{"choices":[
-                {"id":GMAIL,"label":format!("{name} · me@gmail.test")}
+                {"id":pick(GMAIL,&name,"me@gmail.test"),"label":format!("{name} · me@gmail.test")}
             ]}})
+        );
+        assert_eq!(
+            helper.call(Token::Mail, "mailboxes.list", json!({}), scope),
+            stale()
         );
         helper.close();
     }
@@ -2549,7 +2795,7 @@ mod tests {
                 assert_eq!(
                     mail_choices(&mut helper),
                     json!({"type":"result","value":{"choices":[
-                        {"id":GMAIL,"label":"Google","detail":"me@gmail.test"}
+                        {"id":gmail_pick(),"label":"Google","detail":"me@gmail.test"}
                     ]}}),
                     "{marker:?} {name:?} {address:?}"
                 );
@@ -3280,7 +3526,7 @@ mod tests {
             )
             .unwrap();
         let mut helper = fx.start();
-        let scope = json!({"mailbox":[WORK]});
+        let scope = json!({"mailbox":[work_pick()]});
         assert_eq!(
             list_pages(
                 &mut helper,
@@ -3376,7 +3622,7 @@ mod tests {
             Token::Mail,
             "messages.list",
             json!({"mailbox":inbox,"limit":1}),
-            json!({"mailbox":[WORK]}),
+            json!({"mailbox":[work_pick()]}),
         );
         let item = &reply["value"]["items"][0];
         for field in ["to", "cc"] {
@@ -3427,7 +3673,7 @@ mod tests {
             Token::Mail,
             "messages.list",
             json!({"mailbox":format!("imap://{WORK}/Inbox"),"limit":2}),
-            json!({"mailbox":[WORK]}),
+            json!({"mailbox":[work_pick()]}),
         );
         assert_eq!(page["value"]["items"][1]["id"], "3", "{page}");
         helper.close();
@@ -3497,7 +3743,7 @@ mod tests {
         );
 
         let mut helper = fx.start();
-        let scope = json!({"mailbox":[WORK,GMAIL]});
+        let scope = json!({"mailbox":[work_pick(),gmail_pick()]});
         let expected_a = json!({"id":"2001","mailbox":format!("imap://{WORK}/Inbox"),"date_ms":1700000,
             "from":{"name":"Index Sender","address":"from@example.test"},
             "to":[{"name":null,"address":"first@example.test"},{"name":"Second","address":"second@example.test"}],
@@ -3563,7 +3809,7 @@ mod tests {
                     Token::Mail,
                     "messages.get",
                     json!({"id":id}),
-                    json!({"mailbox":[WORK]})
+                    json!({"mailbox":[work_pick()]})
                 ),
                 not_found
             );
@@ -3573,7 +3819,7 @@ mod tests {
                 Token::Mail,
                 "messages.list",
                 json!({"mailbox":a}),
-                json!({"mailbox":[WORK,"missing"]})
+                json!({"mailbox":[work_pick(),"missing"]})
             ),
             stale()
         );

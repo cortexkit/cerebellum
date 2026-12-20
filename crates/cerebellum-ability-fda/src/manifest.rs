@@ -463,14 +463,6 @@ pub(crate) fn account_name(
     .then(|| (name.to_owned(), address.to_owned()))
 }
 
-pub(crate) fn is_uuid(text: &str) -> bool {
-    text.len() == 36
-        && text.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        })
-}
-
 /// A route from one Envelope Index row, relative to the selected V<n> root.
 /// Only `mailbox_dir` needs enumeration: its UUID children are the store
 /// directories. None of the derived paths may be opened outside that root.
@@ -496,7 +488,7 @@ impl EmlxLocation {
 
     /// The full and partial paths for a UUID entry of the exact mailbox.
     pub fn files_in_store(&self, store: &str) -> Option<(PathBuf, PathBuf)> {
-        if !is_uuid(store) {
+        if !mailboxes::is_uuid(store) {
             return None;
         }
         let mut dir = self.mailbox_dir.join(store).join("Data");

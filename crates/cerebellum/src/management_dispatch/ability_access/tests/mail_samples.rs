@@ -5,6 +5,7 @@
 //! refresh their lines in `SHA256SUMS`; normal runs compare exact bytes.
 
 use super::*;
+use cerebellum_ability::mailboxes::MacMailPick;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -223,6 +224,69 @@ async fn same_name_mail_accounts_are_distinct_without_a_second_line() {
         row.picks.stores,
         [(Token::Mail.as_str().into(), vec![ACCOUNT_B.to_owned()])].into()
     );
+}
+
+#[tokio::test]
+async fn a_mail_identity_edit_after_confirmation_is_requested_requires_a_fresh_pick() {
+    let choice = |name: &str, address: &str| ScopeChoice {
+        id: MacMailPick::encode(ACCOUNT_A, name, address).unwrap(),
+        label: name.into(),
+        detail: Some(address.into()),
+        account: None,
+        kind: None,
+    };
+    let name = "Work";
+    let old = choice(name, "old@example.test");
+    let new = choice(name, "new@example.test");
+    let f = Fixture::on(Platform::MacOs, vec![old]);
+    let choices_request = serde_json::to_vec(
+        &json!({"method": CHOICES, "params": {"ability": MAIL, "agent_id": AGENT}}),
+    )
+    .unwrap();
+    let grant_request = |choices: &[u8]| {
+        let offer: Value = serde_json::from_slice(choices).unwrap();
+        serde_json::to_vec(&json!({"method": GRANT, "params": {
+            "ability": MAIL,
+            "agent_id": AGENT,
+            "picks": {"mailbox": [options(choices)[0]["id"]]},
+            "reach_digest": offer["result"]["reach_digest"],
+        }}))
+        .unwrap()
+    };
+
+    let old_offer = roundtrip(&f, &choices_request, false).await;
+    let old_request = grant_request(&old_offer);
+    let (writer, mut outgoing) = mpsc::channel(8);
+    crate::handle_frame(frame(&old_request), &writer, &f.planes)
+        .await
+        .unwrap();
+    let corr = grant::confirmation(&mut outgoing, SUMMARY).await;
+    *f.choices.lock().unwrap() = vec![new.clone()];
+    grant::allow(&f, corr);
+    let reply: Value = serde_json::from_slice(&grant::recv(&mut outgoing).await.body).unwrap();
+    assert_eq!(reply, refusal("ability_changed"));
+    assert!(f.store().snapshot(AGENT, MAIL).unwrap().row.is_none());
+
+    let refused = roundtrip(&f, &old_request, false).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused).unwrap(),
+        invalid("picks", "not_offered")
+    );
+    let fresh = roundtrip(&f, &choices_request, false).await;
+    assert_ne!(options(&old_offer)[0]["id"], options(&fresh)[0]["id"]);
+    let saved = roundtrip(&f, &grant_request(&fresh), true).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved).unwrap(),
+        json!({"result":{"state":"granted"}})
+    );
+    let saved = f.saved_row(MAIL);
+    assert_eq!(
+        saved["picks"]["stores"],
+        json!({"macos:mail.accounts/v1":[new.id]})
+    );
+    let stored = saved.to_string();
+    assert!(!stored.contains(name));
+    assert!(!stored.contains("@example.test"));
 }
 
 /// A Mail grant saved by an earlier macOS build picked mailboxes. Its saved id

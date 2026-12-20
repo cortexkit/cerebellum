@@ -46,21 +46,21 @@ impl TaggedItem {
     }
 }
 
-/// A mail record is tagged with its mailbox and, for an Apple Mail mailbox
-/// URL, the account the mailbox belongs to, because a Mail grant names
-/// accounts. A junk, spam or trash mailbox gets no tag at all, so no scope
-/// ever reaches it. See `mailboxes` for both rules.
+/// A mail record is tagged with its mailbox. Scope membership matches the
+/// UUID of an IMAP mailbox against the UUID in a macOS Mail account choice.
 fn mailbox_tags(mailbox: &str) -> Vec<String> {
     if mailboxes::is_excluded(mailbox) {
         return Vec::new();
     }
-    let mut tags = vec![mailbox.to_owned()];
-    tags.extend(mailboxes::readable_account(mailbox));
-    tags
+    vec![mailbox.to_owned()]
+}
+
+fn has_bound_container(scope: &BoundScope, ids: &BTreeSet<String>) -> bool {
+    ids.iter().any(|id| scope.binds_container(id))
 }
 
 pub fn retain_in_scope(scope: &BoundScope, mut tagged: TaggedItem) -> Option<Item> {
-    if tagged.container_ids.is_disjoint(scope.ids()) {
+    if !has_bound_container(scope, &tagged.container_ids) {
         return None;
     }
     if let Item::Contact(contact) = &mut tagged.item {
@@ -76,11 +76,10 @@ pub fn retain_in_scope(scope: &BoundScope, mut tagged: TaggedItem) -> Option<Ite
 /// Apply to a whole helper reply before forwarding any item or its cursor.
 /// Contact helpers carry the bound account/group tags in `groups`.
 pub fn check_page_scope(scope: &BoundScope, items: &[Item]) -> Result<(), ValidationError> {
-    if items.iter().any(|item| {
-        TaggedItem::from_item(item.clone())
-            .container_ids
-            .is_disjoint(scope.ids())
-    }) {
+    if items
+        .iter()
+        .any(|item| !has_bound_container(scope, &TaggedItem::from_item(item.clone()).container_ids))
+    {
         return Err(ValidationError::new(
             "items",
             "source page contains an out-of-scope item",
@@ -134,9 +133,12 @@ mod tests {
     #[test]
     fn mail_records_are_reached_through_their_account_but_never_in_junk_or_trash() {
         use crate::items::{MailSummary, Mailbox};
+        let uuid = "11111111-AAAA-4AAA-8AAA-111111111111";
+        let pick =
+            crate::mailboxes::MacMailPick::encode(uuid, "Work", "work@example.test").unwrap();
         let scope = validate_scope(
             Token::Mail,
-            &json!({"mailbox": ["acct", "imap://other/Junk"]}),
+            &json!({"mailbox": [pick, "imap://other/Junk"]}),
         )
         .unwrap();
         let summary = |mailbox: &str| {
@@ -153,19 +155,19 @@ mod tests {
             })
         };
         for item in [
-            summary("imap://acct/INBOX"),
-            summary("imap://acct/Folder/Added%20Later"),
-            mailbox("imap://acct/INBOX"),
+            summary(&format!("imap://{uuid}/INBOX")),
+            summary(&format!("imap://{uuid}/Folder/Added%20Later")),
+            mailbox(&format!("imap://{uuid}/INBOX")),
         ] {
             assert!(retain_in_scope(&scope, TaggedItem::from_item(item.clone())).is_some());
             check_page_scope(&scope, &[item]).unwrap();
         }
         // Even a scope naming the Junk mailbox itself does not reach it.
         for item in [
-            summary("imap://acct/Junk"),
-            summary("imap://acct/Trash/2024"),
+            summary(&format!("imap://{uuid}/Junk")),
+            summary(&format!("imap://{uuid}/Trash/2024")),
             summary("imap://other/Junk"),
-            mailbox("imap://acct/%5BGmail%5D/Spam"),
+            mailbox(&format!("imap://{uuid}/%5BGmail%5D/Spam")),
             summary("imap://elsewhere/INBOX"),
         ] {
             assert!(retain_in_scope(&scope, TaggedItem::from_item(item.clone())).is_none());

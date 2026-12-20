@@ -21,6 +21,59 @@
 
 use std::{collections::BTreeSet, sync::OnceLock};
 
+use sha2::{Digest, Sha256};
+
+const MAC_MAIL_PICK_PREFIX: &str = "mac-mail:v1:";
+const MAC_MAIL_PICK_DOMAIN: &[u8] = b"cerebellum/mac-mail-pick/v1\0";
+
+/// A syntactically valid Apple Mail pick. Filtering can use its UUID, but
+/// authorization requires rebuilding the entire pick from verified metadata.
+pub struct MacMailPick<'a> {
+    account_uuid: &'a str,
+}
+
+impl<'a> MacMailPick<'a> {
+    pub fn parse(id: &'a str) -> Option<Self> {
+        let (account_uuid, digest) = id.strip_prefix(MAC_MAIL_PICK_PREFIX)?.split_once(':')?;
+        (is_uuid(account_uuid)
+            && digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then_some(Self { account_uuid })
+    }
+
+    pub fn account_uuid(&self) -> &'a str {
+        self.account_uuid
+    }
+
+    /// Encode the exact verified account fields without putting the name or
+    /// address into the pick. Lengths count UTF-8 bytes, not characters.
+    pub fn encode(uuid: &str, name: &str, address: &str) -> Option<String> {
+        if !is_uuid(uuid) {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(MAC_MAIL_PICK_DOMAIN);
+        for field in [uuid, name, address] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        Some(format!(
+            "{MAC_MAIL_PICK_PREFIX}{uuid}:{:x}",
+            hash.finalize()
+        ))
+    }
+}
+
+pub fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 /// The parts of a mailbox URL the reader uses. Query and fragment are
 /// dropped; the path stays percent-encoded.
 pub struct MailboxUrl<'a> {
@@ -249,6 +302,43 @@ fn compose(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_mail_pick_encodes_exact_utf8_fields_and_rejects_noncanonical_strings() {
+        let uuid = "11111111-AAAA-4AAA-8AAA-111111111111";
+        let address = "work@example.test";
+        let id = MacMailPick::encode(uuid, "İş", address).unwrap();
+        assert_eq!(
+            id,
+            concat!(
+                "mac-mail:v1:11111111-AAAA-4AAA-8AAA-111111111111:",
+                "3e8ce98ce0a456448f45245fb3294ac2a51aaa5701358ce766c44a9ec865853c"
+            )
+        );
+        assert_eq!(MacMailPick::parse(&id).unwrap().account_uuid(), uuid);
+        for (u, n, a) in [
+            (uuid.to_ascii_lowercase(), "İş", address),
+            (uuid.to_owned(), "İŞ", address),
+            (uuid.to_owned(), "İş", "Work@example.test"),
+        ] {
+            assert_ne!(MacMailPick::encode(&u, n, a).unwrap(), id);
+        }
+        assert_ne!(
+            MacMailPick::encode(uuid, "a", "bc"),
+            MacMailPick::encode(uuid, "ab", "c"),
+        );
+        let (prefix, digest) = id.rsplit_once(':').unwrap();
+        for malformed in [
+            uuid.to_owned(),
+            id.replace("v1:", "v2:"),
+            id.replace("-AAAA-", "-ZZZZ-"),
+            format!("{prefix}:{}", digest.to_ascii_uppercase()),
+            format!("{prefix}:{}", &digest[..63]),
+            format!("{id}:extra"),
+        ] {
+            assert!(MacMailPick::parse(&malformed).is_none(), "{malformed}");
+        }
+    }
 
     #[test]
     fn a_mailbox_belongs_to_the_account_in_its_authority() {
