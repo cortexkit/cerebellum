@@ -9,7 +9,7 @@ pub mod manifest;
 mod people;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -424,6 +424,7 @@ impl Store for FdaStore {
 }
 
 struct Chat {
+    rowid: i64,
     id: String,
     title: Option<String>,
     /// Display copies of the members' handles, cut to the free-text cap.
@@ -432,7 +433,7 @@ struct Chat {
     /// cover the chat.
     members: Vec<String>,
     /// False when a membership row names no readable handle id: a missing,
-    /// NULL, non-text, empty or overlong one. Such a chat's members are
+    /// NULL, non-text, blank or overlong one. Such a chat's members are
     /// unknown, so picked people never cover it.
     complete: bool,
     last_message_ms: Option<i64>,
@@ -473,25 +474,26 @@ fn chats(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<Chat>> {
     let mut rows = 0;
     let mut visit = |row: &cerebellum_macos::ability_store::SqliteRow<'_>| -> SqliteResult<()> {
         rows += 1;
-        let id = bounded_id(row, 0)?;
-        if chats.last().is_none_or(|chat| chat.id != id) {
+        let rowid = row.get(0)?;
+        if chats.last().is_none_or(|chat| chat.rowid != rowid) {
             let mut truncated = Vec::new();
             chats.push(Chat {
-                id,
-                title: marked_text(row, 1, FREE_TEXT_BYTES, "title", &mut truncated)?
+                rowid,
+                id: bounded_id(row, 1)?,
+                title: marked_text(row, 2, FREE_TEXT_BYTES, "title", &mut truncated)?
                     .filter(|name| !name.is_empty()),
                 participants: Vec::new(),
                 members: Vec::new(),
                 complete: true,
                 last_message_ms: row
-                    .get::<_, Option<i64>>(5)?
+                    .get::<_, Option<i64>>(4)?
                     .and_then(manifest::chat_date_ms),
                 truncated,
             });
         }
         let chat = chats.last_mut().expect("pushed above");
-        let membership = row.get::<_, bool>(6)?;
-        match row.get_ref(4)?.as_str().ok() {
+        let membership = row.get::<_, bool>(5)?;
+        match row.get_ref(3)?.as_str().ok() {
             Some(handle) => {
                 let display = caps::string_prefix(handle, FREE_TEXT_BYTES);
                 mark_cut(
@@ -500,7 +502,7 @@ fn chats(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<Chat>> {
                     display.len() != handle.len(),
                 );
                 chat.participants.push(display.to_owned());
-                if handle.is_empty() || handle.len() > MAX_ID_BYTES {
+                if handle.len() > MAX_ID_BYTES || handle.trim().is_empty() {
                     chat.complete = false;
                 } else {
                     chat.members.push(handle.to_owned());
@@ -512,14 +514,20 @@ fn chats(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<Chat>> {
         Ok(())
     };
     match id {
-        Some(id) => reader.query(manifest::CHAT_BY_GUID, [id], &mut visit),
+        Some(id) => reader.query(manifest::CHAT_BY_GUID, (id, row_limit()), &mut visit),
         None => reader.query(manifest::CHAT_LIST, [row_limit()], &mut visit),
     }
     .map_err(sql_error)?;
     if rows > MAX_LISTED_ROWS {
         return Err(FAILED);
     }
+    // A public id must name exactly one chat row, even if a duplicate row
+    // would not be covered by the picks or would fall outside the page.
+    let mut guids = HashSet::new();
     for chat in &mut chats {
+        if !guids.insert(chat.id.as_str()) {
+            return Err(FAILED);
+        }
         chat.participants.sort_unstable();
         chat.participants.dedup();
         chat.members.sort_unstable();
@@ -577,13 +585,13 @@ fn conversation_page(
         let Some(id) = chat.covering(rule) else {
             continue;
         };
-        if let Some(visible) = visible_messages(reader, &chat.id, rule)? {
+        if let Some(visible) = visible_messages(reader, chat.rowid, rule)? {
             // The latest message must not reveal when a hidden sender wrote.
             let mut last = None;
             reader
                 .query(
                     &manifest::chat_last_visible_date(&visible),
-                    [&chat.id],
+                    [chat.rowid],
                     |row| {
                         last = row.get::<_, Option<i64>>(0)?;
                         Ok(())
@@ -609,7 +617,7 @@ const MAX_CHAT_SENDERS: usize = 1_000;
 /// members are all picked, but someone who has left it is no longer a member
 /// and may not be picked: their messages, like those with no known sender,
 /// stay hidden. `None` under "All chats".
-fn visible_messages(reader: &SqliteReader, chat: &str, rule: &Rule) -> Result<Option<String>> {
+fn visible_messages(reader: &SqliteReader, chat_rowid: i64, rule: &Rule) -> Result<Option<String>> {
     if matches!(rule, Rule::All) {
         return Ok(None);
     }
@@ -617,10 +625,14 @@ fn visible_messages(reader: &SqliteReader, chat: &str, rule: &Rule) -> Result<Op
     let mut rows = 0;
     let mut picked = Vec::new();
     reader
-        .query(manifest::CHAT_SENDERS, (chat, limit), |row| {
+        .query(manifest::CHAT_SENDERS, (chat_rowid, limit), |row| {
             rows += 1;
             let sender = row.get_ref(0)?.as_i64().ok();
-            let handle = row.get_ref(1)?.as_str().ok();
+            let handle = row
+                .get_ref(1)?
+                .as_str()
+                .ok()
+                .filter(|h| !h.trim().is_empty());
             if let (Some(sender), Some(handle)) = (sender, handle) {
                 if rule.covering_handle(handle).is_some() {
                     picked.push(sender);
@@ -650,8 +662,8 @@ fn chat_message_page(
         _ => return Err(FAILED),
     };
     let covering = chat.covering(rule).ok_or(NOT_FOUND)?;
-    let visible = visible_messages(reader, &chat.id, rule)?.unwrap_or_default();
-    message_page(reader, args, scope, Some((&covering, &visible)))
+    let visible = visible_messages(reader, chat.rowid, rule)?.unwrap_or_default();
+    message_page(reader, args, scope, Some((chat.rowid, &covering, &visible)))
 }
 
 fn container_page(
@@ -713,16 +725,16 @@ fn check_bound(reader: &SqliteReader, scope: &BoundScope) -> Result<()> {
 }
 
 /// One page of a chat's or mailbox's messages. A Messages chat has already
-/// been checked against the picks: `chat` holds the pick that covers it and
-/// the condition from `visible_messages` (empty under "All chats").
+/// been checked against the picks: `chat` holds its row id, the pick that
+/// covers it and the condition from `visible_messages` (empty under "All chats").
 fn message_page(
     reader: &SqliteReader,
     args: &ValidatedArgs,
     scope: &BoundScope,
-    chat: Option<(&str, &str)>,
+    chat: Option<(i64, &str, &str)>,
 ) -> Result<Value> {
     const OP: &str = "messages.list";
-    let covering = chat.map(|(covering, _)| covering);
+    let covering = chat.map(|(_, covering, _)| covering);
     let token = scope.token();
     let id = args.as_json()[token.info().scope_key]
         .as_str()
@@ -744,11 +756,11 @@ fn message_page(
     let mut items = Vec::new();
     match token {
         Token::Messages => {
-            let visible = chat.map_or("", |(_, visible)| visible);
+            let (rowid, _, visible) = chat.ok_or(FAILED)?;
             reader.query(
                 &manifest::messages_page_in_chat(visible),
                 (
-                    id,
+                    rowid,
                     since,
                     resumes,
                     after_ms,
@@ -2328,6 +2340,144 @@ mod tests {
                 json!({"conversation":["all"]})
             )["items"][0]["id"],
             "m2"
+        );
+        helper.close();
+    }
+
+    #[test]
+    fn messages_refuse_duplicate_chat_guids_before_scope_or_paging() {
+        // The second row with the GUID can be next to the first, with no
+        // membership rows, or separated from it, with a dangling member.
+        for (rowid, extra_membership) in [(9, ""), (30, "(30, 99),")] {
+            let fx = Fixture::new();
+            fx.database(CHAT_DB, Token::Messages)
+                .execute_batch(&format!(
+                    "INSERT INTO chat VALUES (10, 'shared', 'Picked chat', 'f', 'SMS'),
+                        (20, 'control', 'Control', 'f', 'SMS'),
+                        ({rowid}, 'shared', 'Unrelated title', 'f', 'SMS');
+                     INSERT INTO handle VALUES (1, 'Ada');
+                     INSERT INTO chat_handle_join VALUES {extra_membership} (10, 1), (20, 1);
+                     INSERT INTO message VALUES (1, 'picked', 1000000000, 0, 1, 'Picked text', NULL),
+                        (2, 'unrelated', 3000000000, 1, NULL, 'Unrelated text', NULL),
+                        (3, 'control-message', 2000000000, 0, 1, 'Control text', NULL);
+                     INSERT INTO chat_message_join VALUES (10, 1), ({rowid}, 2), (20, 3);"
+                ))
+                .unwrap();
+            let mut helper = fx.start();
+            for scope in [
+                json!({"conversation":["h:Ada"]}),
+                json!({"conversation":["all"]}),
+            ] {
+                let listed = helper.call(
+                    Token::Messages,
+                    "conversations.list",
+                    json!({"limit":1}),
+                    scope.clone(),
+                );
+                let direct = helper.call(
+                    Token::Messages,
+                    "messages.list",
+                    json!({"conversation":"shared", "limit":1}),
+                    scope.clone(),
+                );
+                assert_eq!(
+                    [listed, direct],
+                    [failure(), failure()],
+                    "row {rowid}, {scope}"
+                );
+                assert_eq!(
+                    host_result(
+                        &mut helper,
+                        Token::Messages,
+                        "messages.list",
+                        json!({"conversation":"control"}),
+                        scope,
+                    )["items"],
+                    json!([{"id":"control-message","conversation":"control","sent_ms":978307202000_i64,
+                        "from_me":false,"sender":"Ada","text":"Control text","text_state":"ok","truncated":[]}])
+                );
+            }
+            helper.close();
+        }
+    }
+
+    #[test]
+    fn messages_hide_blank_members_and_senders_under_people_picks() {
+        let fx = Fixture::new();
+        fx.database(CHAT_DB, Token::Messages)
+            .execute_batch(
+                "INSERT INTO chat VALUES (10, 'control', 'Control', 'f', 'SMS'),
+                    (20, 'blank-member', NULL, 'f', 'SMS');
+                 INSERT INTO handle VALUES (1, 'Ada'), (2, char(9, 8195, 10));
+                 INSERT INTO chat_handle_join VALUES (10, 1), (20, 1), (20, 2);
+                 INSERT INTO message VALUES (1, 'picked', 1000000000, 0, 1, 'Picked text', NULL),
+                    (2, 'blank-sender', 3000000000, 0, 2, 'Unknown sender', NULL),
+                    (3, 'other-chat', 2000000000, 0, 1, 'Other text', NULL);
+                 INSERT INTO chat_message_join VALUES (10, 1), (10, 2), (20, 3);",
+            )
+            .unwrap();
+        let mut helper = fx.start();
+        let picked = json!({"conversation":["h:Ada", "h: "]});
+        let all = json!({"conversation":["all"]});
+        let conversations = |helper: &mut Session, scope| {
+            host_result(
+                helper,
+                Token::Messages,
+                "conversations.list",
+                json!({}),
+                scope,
+            )["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|chat| (chat["id"].clone(), chat["last_message_ms"].clone()))
+                .collect::<Vec<_>>()
+        };
+        let messages = |helper: &mut Session, conversation, scope| {
+            host_result(
+                helper,
+                Token::Messages,
+                "messages.list",
+                json!({"conversation":conversation}),
+                scope,
+            )["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| message["id"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (
+                conversations(&mut helper, picked.clone()),
+                messages(&mut helper, "control", picked.clone()),
+                helper.call(
+                    Token::Messages,
+                    "messages.list",
+                    json!({"conversation":"blank-member"}),
+                    picked
+                ),
+            ),
+            (
+                vec![(json!("control"), json!(978307201000_i64))],
+                vec![json!("picked")],
+                json!({"type":"error","code":"ability_item_not_found"}),
+            )
+        );
+        assert_eq!(
+            conversations(&mut helper, all.clone()),
+            [
+                (json!("control"), json!(978307203000_i64)),
+                (json!("blank-member"), json!(978307202000_i64)),
+            ]
+        );
+        assert_eq!(
+            messages(&mut helper, "control", all.clone()),
+            [json!("blank-sender"), json!("picked")]
+        );
+        assert_eq!(
+            messages(&mut helper, "blank-member", all),
+            [json!("other-chat")]
         );
         helper.close();
     }
