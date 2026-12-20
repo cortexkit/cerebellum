@@ -1,7 +1,6 @@
 //! Synthetic wire samples for Mail account picks on macOS: two accounts
-//! with the same name told apart by their address (`detail`), and a control
-//! recorded from a source that sends no detail, as a client that predates
-//! `detail` sees the same offer. Run with
+//! with the same name distinguished by their addresses, plus controls for
+//! clients that ignore the optional `detail` field. Run with
 //! `CEREBELLUM_WRITE_ABILITY_ACCESS_VECTORS=1` to rewrite the files, then
 //! refresh their lines in `SHA256SUMS`; normal runs compare exact bytes.
 
@@ -57,7 +56,7 @@ fn write_or_compare(name: &str, body: &[u8]) {
 }
 
 /// The built-in Mail ability on macOS, offering two accounts both named
-/// "Gmail". With `detail`, each carries its address as Mail's helper sends it.
+/// "Gmail". These controls vary only whether the source sends `detail`.
 fn mail_fixture(detail: bool) -> Fixture {
     Fixture::on(
         Platform::MacOs,
@@ -190,6 +189,39 @@ async fn mail_account_picks_match_the_recorded_samples_with_and_without_detail()
     assert_eq!(
         granted["result"]["picks"],
         json!({"mailbox": [detailed_options[1]["id"]]})
+    );
+}
+
+/// When names collide, the helper includes the address in the label itself.
+/// Even a client that ignores detail must be able to identify both accounts.
+#[tokio::test]
+async fn same_name_mail_accounts_are_distinct_without_a_second_line() {
+    let f = mail_fixture(true);
+    for choice in f.choices.lock().unwrap().iter_mut() {
+        choice.label = format!("Gmail · {}", choice.detail.take().unwrap());
+    }
+    let request = serde_json::to_vec(
+        &json!({"method": CHOICES, "params": {"ability": MAIL, "agent_id": AGENT}}),
+    )
+    .unwrap();
+    let reply = roundtrip(&f, &request, false).await;
+    write_or_compare("choices.same-name.reply", &reply);
+    let offered = options(&reply);
+    assert_eq!(offered.len(), 2);
+    assert_eq!(offered[0]["label"], "Gmail · a@example.test");
+    assert_eq!(offered[1]["label"], "Gmail · b@example.test");
+    assert!(offered.iter().all(|o| o.get("detail").is_none()));
+    assert_ne!(offered[0]["id"], offered[1]["id"]);
+    let grant = fs::read(vectors_dir().join("management/mail/grant.request.json")).unwrap();
+    let saved = roundtrip(&f, &grant, true).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved).unwrap(),
+        json!({"result":{"state":"granted"}})
+    );
+    let row = f.store().snapshot(AGENT, MAIL).unwrap().row.unwrap();
+    assert_eq!(
+        row.picks.stores,
+        [(Token::Mail.as_str().into(), vec![ACCOUNT_B.to_owned()])].into()
     );
 }
 

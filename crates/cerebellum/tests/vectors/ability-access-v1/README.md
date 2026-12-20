@@ -72,7 +72,8 @@ named "Gmail".
 | File | Shows |
 | --- | --- |
 | `choices.request` | The `choices` request for `@cortexkit/ability-mail`. |
-| `choices.reply` | Each option carries `detail`, the account's address, under its label. Labels still get the ` · 1`, ` · 2` suffixes that keep duplicates apart. |
+| `choices.same-name.reply` | The Mail reader puts each address in the label when names match. Both accounts remain identifiable even when a client ignores `detail`. |
+| `choices.reply` | Compatibility control: a source sends the address in `detail` only. The generic picker adds numbered suffixes to duplicate labels. |
 | `choices.no-detail.reply` | Control: the same offer from a source that sends no `detail`. Options are otherwise identical, ids included. |
 | `grant.request` | A client that ignores `detail` picks the second option from the control reply. |
 | `grant.reply` | The current handler, whose source sends `detail`, grants that pick. |
