@@ -5,10 +5,14 @@ use subc_client_rs::config::{ConfigStatus, ConfigView, Layer};
 
 const PROJECT: &str = "startup-test-project";
 
-pub(crate) fn startup(mode: Option<&str>, launch_deadline: u64) -> BrowserSettings {
+/// Startup settings delivered with `mode` and an idle timeout in minutes. The
+/// idle timeout is the delivered value the engine must see; the former
+/// time-limit settings are delivered too and must not reach it.
+pub(crate) fn startup(mode: Option<&str>, idle_minutes: u64) -> BrowserSettings {
     let mut effective = json!({"browser": {
-        "launch_handshake_deadline_ms": launch_deadline,
+        "launch_handshake_deadline_ms": 700,
         "termination_grace_period_ms": 1_234,
+        "browser_idle_timeout_minutes": idle_minutes,
         "browser_idle_timeout_ms": 4_567,
         "browser_exit_observation_deadline_ms": 2_345,
         "navigation_settle_deadline_ms": 3_456,
@@ -39,17 +43,14 @@ pub(crate) fn startup_planes(settings: BrowserSettings, real_module: bool) -> Pl
     )
 }
 
-fn assert_pathless_at_engine(config: &BrowserConfig, launch_deadline: u64) {
+fn assert_pathless_at_engine(config: &BrowserConfig, idle_minutes: u64) {
     assert_eq!(
         config,
         &BrowserConfig {
             executable_path: None,
             expected_identity: None,
-            launch_handshake_deadline_ms: launch_deadline,
-            termination_grace_period_ms: 1_234,
-            browser_idle_timeout_ms: 4_567,
-            browser_exit_observation_deadline_ms: 2_345,
-            navigation_settle_deadline_ms: 3_456,
+            browser_idle_timeout_ms: idle_minutes * 60_000,
+            ..BrowserTiming::default().into_pathless_config()
         }
     );
 }
@@ -62,16 +63,16 @@ fn ready_without_a_record() -> ClearRefusal {
 }
 
 #[test]
-fn automatic_keeps_all_timeouts_and_opens_the_launcher_only_in_approved_builds() {
+fn automatic_keeps_the_idle_timeout_and_opens_the_launcher_only_in_approved_builds() {
     assert!(JournalPersistence::for_module(true).is_durable());
     assert!(!JournalPersistence::for_module(false).is_durable());
-    for deadline in [700, 20_000] {
-        let mut input = PlaneInputs::new(startup(Some("automatic"), deadline), true);
+    for idle_timeout in [700, 30] {
+        let mut input = PlaneInputs::new(startup(Some("automatic"), idle_timeout), true);
         input.hooks = Some(ConstructionHooks {
             open_launch: Some(Box::new(move |config, journal, registry| {
                 assert!(crate::browser_build_admits());
                 assert_eq!(journal, JournalPersistence::Isolated);
-                assert_pathless_at_engine(config, deadline);
+                assert_pathless_at_engine(config, idle_timeout);
                 Arc::new(ProductionLaunchService::open_publishing(
                     config.clone(),
                     JournalPersistence::Isolated,
@@ -90,7 +91,7 @@ fn automatic_keeps_all_timeouts_and_opens_the_launcher_only_in_approved_builds()
             construction.service.is_some(),
             crate::browser_build_admits()
         );
-        assert_pathless_at_engine(construction.config.as_ref().unwrap(), deadline);
+        assert_pathless_at_engine(construction.config.as_ref().unwrap(), idle_timeout);
         assert_eq!(
             registry.preview(PROJECT, None),
             Err(if crate::browser_build_admits() {

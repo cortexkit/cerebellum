@@ -8,9 +8,11 @@ use std::time::Duration;
 use subc_protocol::{FrameType, Principal, RouteTarget};
 
 mod archive;
+mod archive_recorder;
 mod carried_streams;
 mod fixture_replay;
 mod floor;
+mod released;
 mod route_matrix;
 mod schema;
 mod serve;
@@ -723,7 +725,7 @@ async fn round_trip_through_engram_preserves_marks_and_release_keeps_source_copy
     release["holderBox"] = json!("0123456789abcdef0123456789abcdef");
     assert_eq!(
         call(&source, "agent_data.release", release.clone()).await,
-        json!({"enforced":false})
+        json!({"enforced":true})
     );
     assert_eq!(
         source.private_content.export_agent(AGENT),
@@ -731,7 +733,7 @@ async fn round_trip_through_engram_preserves_marks_and_release_keeps_source_copy
     );
     assert_eq!(
         call(&source, "agent_data.release", release.clone()).await,
-        json!({"enforced":false})
+        json!({"enforced":true})
     );
     release["holder"] = json!("03030303030303030303030303030303");
     let (ty, e) = wire(
@@ -1054,7 +1056,7 @@ async fn release_vectors_validate_before_save_and_compare_holder_box_after_resta
         .as_array()
         .unwrap()
         .iter()
-        .find(|sample| sample["method"] == method && sample["reply"]["enforced"] == false)
+        .find(|sample| sample["method"] == method && sample["reply"]["enforced"] == true)
         .unwrap()["reply"];
     let mut changed = boxed["params"].clone();
     changed["holderBox"] = json!("fedcba9876543210fedcba9876543210");

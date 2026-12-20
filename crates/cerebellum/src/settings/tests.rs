@@ -109,8 +109,8 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             json!({
                 "open": {"value": false, "line": "Approve with a tap"},
                 "balanced": {"value": false, "line": "Approve with a tap"},
-                "careful": {"value": true, "line": "Approve with Face ID or Touch ID"},
-                "locked": {"value": true, "line": "Approve with Face ID or Touch ID"},
+                "careful": {"value": true, "line": "Verify it's you to approve"},
+                "locked": {"value": true, "line": "Verify it's you to approve"},
             }),
         ),
     ] {
@@ -237,7 +237,7 @@ fn existing_macos_jsonc_reviews_without_conversion() {
     assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
     assert_eq!(
         reply.fields.len(),
-        16 + usize::from(cfg!(takeover_timed_approval_reviewed))
+        17 + usize::from(cfg!(takeover_timed_approval_reviewed))
     );
     let expected = browser_config::parse_browser_config(legacy)
         .unwrap()
@@ -264,6 +264,10 @@ fn existing_macos_jsonc_reviews_without_conversion() {
         BrowserTiming::from_config(&expected)
     );
     assert_eq!(startup.health, config::parse_config(legacy).unwrap().health);
+    // The file names every former time-limit and health setting, some with
+    // values other than the fixed ones; they load and are ignored.
+    assert_eq!(startup.health, HealthConfig::DEFAULT);
+    assert_eq!(startup.browser.timing, BrowserTiming::default());
 }
 
 fn absolute_path() -> &'static str {
@@ -370,11 +374,10 @@ fn browser_mode_alone_decides_startup_choice_for_each_status() {
                 }
             );
             let config = startup.browser.timing.into_pathless_config();
+            // A former time-limit setting in the file is ignored.
             assert_eq!(
                 config.launch_handshake_deadline_ms,
-                value["browser"]["launch_handshake_deadline_ms"]
-                    .as_u64()
-                    .unwrap_or(10_000)
+                browser_config::LAUNCH_HANDSHAKE_DEADLINE_MS
             );
             assert_eq!(config.expected_identity, None);
             assert_eq!(config.executable_path, None);
@@ -525,7 +528,7 @@ fn review_reports_every_changed_field_and_source() {
     let new_install = review_text("{}", None);
     assert_eq!(
         new_install.fields.len(),
-        16 + usize::from(cfg!(takeover_timed_approval_reviewed))
+        17 + usize::from(cfg!(takeover_timed_approval_reviewed))
     );
     assert!(new_install
         .fields
@@ -535,14 +538,17 @@ fn review_reports_every_changed_field_and_source() {
 
 #[test]
 fn review_refuses_invalid_values_with_legacy_reasons() {
+    // Former settings are ignored by the parsers but stay declared with their
+    // old bounds, so the settings schema still refuses values out of them.
+    let schema_refused = "settings schema refused this field";
     let cases = [
         (
             "health",
             "dispatch_heartbeat_stale_ms",
             json!(0),
-            "not_positive",
+            schema_refused,
         ),
-        ("health", "queue_age_stale_ms", json!(23.5), "not_integer"),
+        ("health", "queue_age_stale_ms", json!(23.5), schema_refused),
         ("computer_use", "agent_cursor", json!(1), "not_boolean"),
         ("computer_use", "app_use", json!("front"), "not_one_of"),
         (
@@ -556,13 +562,13 @@ fn review_refuses_invalid_values_with_legacy_reasons() {
             "browser",
             "launch_handshake_deadline_ms",
             json!(MAX_LAUNCH_DEADLINE_MS + 1),
-            "above_deadline_cap",
+            schema_refused,
         ),
         (
             "browser",
             "termination_grace_period_ms",
             json!(MAX_TERMINATION_DEADLINE_MS + 1),
-            "above_deadline_cap",
+            schema_refused,
         ),
         (
             "browser",
@@ -574,13 +580,13 @@ fn review_refuses_invalid_values_with_legacy_reasons() {
             "browser",
             "browser_exit_observation_deadline_ms",
             json!(MAX_TERMINATION_DEADLINE_MS + 1),
-            "above_deadline_cap",
+            schema_refused,
         ),
         (
             "browser",
             "navigation_settle_deadline_ms",
             json!(crate::browser::QUIET_MS),
-            "below_settlement_quiet_window",
+            schema_refused,
         ),
     ];
     for (section, field, value, reason) in cases {
@@ -800,6 +806,7 @@ fn every_leaf_setting_resolves_to_its_intended_level() {
             "/browser/browser_idle_timeout_ms".to_owned(),
             "advanced".to_owned(),
         ),
+        (IDLE_MINUTES.to_owned(), "advanced".to_owned()),
         (
             "/browser/browser_exit_observation_deadline_ms".to_owned(),
             "expert".to_owned(),
@@ -856,7 +863,16 @@ fn agent_cursor_is_macos_only() {
             }
             let hidden = matches!(
                 path,
-                PATH | IDENTITY | "/browser/expected_identity/windows_publisher"
+                PATH | IDENTITY
+                    | "/browser/expected_identity/windows_publisher"
+                    | "/health"
+                    | "/health/dispatch_heartbeat_stale_ms"
+                    | "/health/queue_age_stale_ms"
+                    | "/browser/launch_handshake_deadline_ms"
+                    | "/browser/termination_grace_period_ms"
+                    | "/browser/browser_exit_observation_deadline_ms"
+                    | "/browser/navigation_settle_deadline_ms"
+                    | IDLE_MS
             );
             assert_eq!(
                 object.get("x-ck-hidden"),
@@ -921,4 +937,45 @@ fn every_declared_setting_has_a_heading_in_the_module_page() {
         unknown.is_empty(),
         "docs/module/cerebellum.md has a `### `<key>`` heading for no setting: {unknown:?}"
     );
+}
+
+/// "Close an unused browser after" is set in minutes. A settings file that
+/// sets only the older milliseconds member keeps working, rounded up to whole
+/// minutes; when both are set, the minutes win; with neither, it is 10 minutes.
+#[test]
+fn idle_timeout_is_in_minutes_and_reads_a_legacy_millisecond_value() {
+    let leaf = &SCHEMA.1.normalized()["properties"]["browser"]["properties"];
+    assert_eq!(leaf["browser_idle_timeout_minutes"]["default"], 10);
+    assert_eq!(leaf["browser_idle_timeout_minutes"]["minimum"], 1);
+    assert_eq!(leaf["browser_idle_timeout_minutes"]["maximum"], 1_440);
+    assert_eq!(leaf["browser_idle_timeout_ms"]["x-ck-hidden"], true);
+    for (browser, expected_ms) in [
+        (json!({}), 600_000),
+        (json!({"browser_idle_timeout_minutes": 3}), 180_000),
+        (json!({"browser_idle_timeout_ms": 90_001}), 120_000),
+        (json!({"browser_idle_timeout_ms": 600_000}), 600_000),
+        (json!({"browser_idle_timeout_ms": 1}), 60_000),
+        (
+            json!({"browser_idle_timeout_minutes": 3, "browser_idle_timeout_ms": 90_001}),
+            180_000,
+        ),
+    ] {
+        let value = json!({ "browser": browser });
+        let reply = review_text(&value.to_string(), None);
+        assert!(reply.refusals.is_empty(), "{value}: {:?}", reply.refusals);
+        for status in STARTUP_STATUSES {
+            let view = user_browser_view(value.clone(), status);
+            let config = StartupSettings::from_view(&view)
+                .unwrap()
+                .browser
+                .timing
+                .into_pathless_config();
+            assert_eq!(config.browser_idle_timeout_ms, expected_ms, "{value}");
+        }
+    }
+    for invalid in [json!(0), json!(1_441), json!(1.5)] {
+        let value = json!({"browser": {"browser_idle_timeout_minutes": invalid}});
+        let reply = review_text(&value.to_string(), None);
+        assert_eq!(reply.refusals[0].paths, [IDLE_MINUTES], "{value}");
+    }
 }

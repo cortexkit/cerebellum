@@ -246,7 +246,7 @@ async fn settings_startup_serves_review_and_waits_for_the_effective_view() {
         );
         let mut view = ConfigView::new(
             12,
-            json!({"health":{"queue_age_stale_ms":1234},"computer_use":{"agent_cursor":false,"app_use":"foreground"}}),
+            json!({"computer_use":{"agent_cursor":false,"app_use":"foreground"}}),
             Default::default(),
             vec![],
             ConfigStatus::Pending,
@@ -269,7 +269,6 @@ async fn settings_startup_serves_review_and_waits_for_the_effective_view() {
     .unwrap();
     let (startup, report) = result.unwrap().unwrap();
     assert_eq!(waiting.pop_front().unwrap().header.corr, 21);
-    assert_eq!(startup.health.queue_age_stale_ms, 1234);
     assert!(!startup.agent_cursor);
     assert!(startup.live.approved);
     let report = report.unwrap().request;
@@ -394,7 +393,7 @@ async fn settings_startup_times_out_early_calls_without_falling_back() {
 
         let view = ConfigView::new(
             0,
-            json!({"health":{"queue_age_stale_ms":4321}}),
+            json!({"computer_use":{"agent_cursor":false}}),
             Default::default(),
             vec![],
             ConfigStatus::Unstamped,
@@ -421,7 +420,8 @@ async fn settings_startup_times_out_early_calls_without_falling_back() {
     .await
     .unwrap();
     let (startup, _) = result.unwrap().expect("wait for the managed view");
-    assert_eq!(startup.health.queue_age_stale_ms, 4321);
+    // The cursor defaults to shown, so this proves the delivered view applied.
+    assert!(!startup.agent_cursor);
     assert!(waiting.is_empty());
 }
 
@@ -450,7 +450,7 @@ async fn settings_startup_retries_a_config_get_whose_reply_never_came() {
         assert_ne!(get.header.corr, lost.header.corr);
         let view = ConfigView::new(
             0,
-            json!({"health":{"queue_age_stale_ms":4321}}),
+            json!({"computer_use":{"agent_cursor":false}}),
             Default::default(),
             vec![],
             ConfigStatus::Unstamped,
@@ -464,7 +464,8 @@ async fn settings_startup_retries_a_config_get_whose_reply_never_came() {
     .await
     .unwrap();
     let (startup, _) = result;
-    assert_eq!(startup.health.queue_age_stale_ms, 4321);
+    // The cursor defaults to shown, so this proves the delivered view applied.
+    assert!(!startup.agent_cursor);
 }
 
 #[tokio::test]
@@ -557,7 +558,7 @@ async fn settings_live_hint_fetches_and_applies_a_new_view_without_restart() {
         assert_eq!(body(&get)["op"], "config.get");
         let view = ConfigView::new(
             0,
-            json!({"computer_use":{"app_use":"foreground"},"health":{"queue_age_stale_ms":4242}}),
+            json!({"computer_use":{"app_use":"foreground"}}),
             Default::default(),
             vec![],
             ConfigStatus::Unstamped,

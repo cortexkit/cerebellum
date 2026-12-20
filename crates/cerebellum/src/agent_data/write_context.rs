@@ -58,6 +58,11 @@ impl WriteContext {
         }
     }
 
+    /// The deadline of the call carrying this request, if it has one.
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     pub(super) fn publish_read(&self, publish: impl FnOnce()) -> Outcome<()> {
         if let Some(terminal) = &self.terminal {
             if !terminal.publish_agent_data_read(publish) {

@@ -34,12 +34,9 @@ fn assert_vector(name: &str, bytes: &[u8]) {
 }
 
 fn applied_planes(mode: &str) -> Planes {
-    let startup = crate::settings::StartupSettings::from_view(&view(
-        Some(mode),
-        ConfigStatus::Active,
-        10_000,
-    ))
-    .unwrap();
+    let startup =
+        crate::settings::StartupSettings::from_view(&view(Some(mode), ConfigStatus::Active))
+            .unwrap();
     planes(startup.browser)
 }
 

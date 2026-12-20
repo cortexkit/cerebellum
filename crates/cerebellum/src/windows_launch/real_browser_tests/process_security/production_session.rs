@@ -108,7 +108,6 @@ async fn deliver_browser_settings(
 fn fixture_browser_view() -> ConfigView {
     // The effective view must include resolved defaults, not just the value
     // the user would put in their settings file.
-    // Allow extra startup time because this fixture checks process access.
     let mut view = ConfigView::new(
         SETTINGS_GENERATION,
         json!({"browser": {

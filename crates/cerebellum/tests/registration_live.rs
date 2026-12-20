@@ -21,6 +21,8 @@
 mod hang_guard;
 #[path = "support/managed_settings.rs"]
 mod managed_settings;
+#[path = "registration_live/status_timing.rs"]
+mod status_timing;
 mod support;
 use hang_guard::HANG_GUARD;
 
@@ -106,7 +108,7 @@ async fn route_call(
     epoch: u32,
     corr: u64,
     body: Value,
-) -> Frame {
+) -> (Frame, Instant) {
     let frame = Frame::build(
         FrameType::Request,
         cerebellum::control_flags(),
@@ -119,10 +121,11 @@ async fn route_call(
     write_frame(client, &frame)
         .await
         .expect("write route request");
+    let written = Instant::now();
     loop {
         let reply = next_frame(client).await;
         if (reply.header.channel, reply.header.corr) == (channel, corr) {
-            return reply;
+            return (reply, written);
         }
     }
 }
@@ -701,7 +704,11 @@ async fn serves_binds_health_and_outbound_routes(test: &str, registration_channe
     // on the nonce path. The display module fetches records itself, so
     // cerebellum never opens a route to it or sends it display.write.
     let (client, channel, epoch) = routes.first_mut().expect("a head route");
-    let (reply, elapsed) = browser_status(client, *channel, *epoch).await;
+    let (reply, timing) = browser_status(client, *channel, *epoch).await;
+    let elapsed = timing.status;
+    if reply.header.ty != FrameType::Response || elapsed >= ANSWER_BUDGET {
+        timing.report_failure(&homes, path).await;
+    }
     assert_eq!(
         reply.header.ty,
         FrameType::Response,
@@ -739,10 +746,17 @@ async fn serves_binds_health_and_outbound_routes(test: &str, registration_channe
         fixture.display.binds.lock().await.try_recv().is_err(),
         "cerebellum opened a route to the display module"
     );
+    // Sample after the existing quiet period so the post-flush display write can finish.
+    timing.report(&homes, path);
 }
 
-async fn browser_status(client: &mut TcpStream, channel: u16, epoch: u32) -> (Frame, Duration) {
-    let catalog = route_call(
+async fn browser_status(
+    client: &mut TcpStream,
+    channel: u16,
+    epoch: u32,
+) -> (Frame, status_timing::RoundTrip) {
+    let catalog_start = Instant::now();
+    let (catalog, _) = route_call(
         client,
         channel,
         epoch,
@@ -750,6 +764,7 @@ async fn browser_status(client: &mut TcpStream, channel: u16, epoch: u32) -> (Fr
         json!({"name":"tool.catalog", "arguments":{}}),
     )
     .await;
+    let catalog_elapsed = catalog_start.elapsed();
     let catalog: cortexkit_role_tool_provider::catalog::CatalogAnswer =
         serde_json::from_slice(&catalog.body).expect("tool.catalog answers a catalog");
     let browser = catalog
@@ -764,8 +779,9 @@ async fn browser_status(client: &mut TcpStream, channel: u16, epoch: u32) -> (Fr
     )
     .encode()
     .unwrap();
+    let started_ms = cerebellum::wall_clock_ms_for_test();
     let started = Instant::now();
-    let reply = route_call(
+    let (reply, written) = route_call(
         client,
         channel,
         epoch,
@@ -773,12 +789,23 @@ async fn browser_status(client: &mut TcpStream, channel: u16, epoch: u32) -> (Fr
         json!({
             "name": "browser_use",
             "arguments": {"action": "status"},
-            "call_key": "registration-live-status",
+            "call_key": status_timing::CALL_KEY,
             "schema_pin": pin,
         }),
     )
     .await;
-    (reply, started.elapsed())
+    let status = started.elapsed();
+    let replied_ms = cerebellum::wall_clock_ms_for_test();
+    (
+        reply,
+        status_timing::RoundTrip {
+            catalog: catalog_elapsed,
+            status,
+            through_write: written.duration_since(started),
+            started_ms,
+            replied_ms,
+        },
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -811,7 +838,8 @@ async fn managed_settings_view_applies_before_serving_tools() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_settings_capture_refusal_does_not_apply_legacy_settings() {
-    // The legacy parser accepts this threshold, but the managed schema caps it at a day.
+    // The parser ignores this former threshold setting, but the managed schema
+    // still declares it with its old cap of a day.
     check_managed_settings(
         "managed_settings_capture_refusal_does_not_apply_legacy_settings",
         86_400_001,
@@ -854,7 +882,12 @@ async fn check_managed_settings(test: &str, queue_age_stale_ms: u64, refusal: Op
         assert!(refusal.contains("not_ready"), "{refusal}");
         return;
     } else {
-        assert_eq!(threshold, &(queue_age_stale_ms / 1_000), "{health}");
+        // The former threshold setting loads but is ignored: the threshold is fixed.
+        assert_eq!(
+            threshold,
+            &(cerebellum_core::config::DEFAULT_QUEUE_AGE_STALE_MS / 1_000),
+            "{health}"
+        );
     }
     let (mut client, channel, epoch) = route.expect("startup must reach tool serving");
     let (reply, _) = browser_status(&mut client, channel, epoch).await;

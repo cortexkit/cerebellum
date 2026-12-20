@@ -7,21 +7,21 @@
 
 use super::*;
 
-const ARCHIVE_CUT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const RESTORE_CUT: &str = "cccccccccccccccccccccccccccccccc";
+pub(super) const ARCHIVE_CUT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub(super) const RESTORE_CUT: &str = "cccccccccccccccccccccccccccccccc";
 const ARCHIVE_ID: &str = "0123456789abcdef0123456789abcdef";
 
-fn cut(id: &str) -> Value {
+pub(super) fn cut(id: &str) -> Value {
     json!({"refs":[{"ref_kind":"agent","ref":AGENT}],"cutId":id})
 }
 
-fn archive_release() -> Value {
+pub(super) fn archive_release() -> Value {
     let mut release = cut(ARCHIVE_CUT);
     release["archive"] = json!(ARCHIVE_ID);
     release
 }
 
-fn restore_step() -> Value {
+pub(super) fn restore_step() -> Value {
     let mut step = cut(RESTORE_CUT);
     step["sourceCutId"] = json!(ARCHIVE_CUT);
     step
@@ -49,7 +49,7 @@ async fn archive(writer: &Planes, door: &FakeDoor, flags: &[Source]) -> Value {
     call(writer, "agent_data.export", cut(ARCHIVE_CUT)).await;
     assert_eq!(
         call(writer, "agent_data.release", archive_release()).await,
-        json!({"enforced":false})
+        json!({"enforced":true})
     );
     seal(door, RESTORE_CUT, &prepared);
     prepared
@@ -116,7 +116,7 @@ async fn archive_release_is_recorded_like_a_holder_release_and_survives_restart(
     assert_eq!(checkpoint["last"], json!({"agent-x":["person_browser"]}));
     assert_eq!(
         checkpoint["cuts"][ARCHIVE_CUT]["replies"]["agent_data.release"],
-        json!({"request":archive_release(),"reply":{"enforced":false}})
+        json!({"request":archive_release(),"reply":{"enforced":true}})
     );
 
     writer.agent_data = open(&door);
@@ -126,7 +126,7 @@ async fn archive_release_is_recorded_like_a_holder_release_and_survives_restart(
     );
     assert_eq!(
         call(&writer, "agent_data.release", archive_release()).await,
-        json!({"enforced":false})
+        json!({"enforced":true})
     );
     let mut other_archive = archive_release();
     other_archive["archive"] = json!("fedcba9876543210fedcba9876543210");
@@ -452,7 +452,7 @@ async fn published_archive_and_restore_samples_are_answered() {
     call(&writer, "agent_data.export", archive_cut).await;
     assert_eq!(
         call(&writer, "agent_data.release", archived["params"].clone()).await,
-        json!({"enforced":false})
+        json!({"enforced":true})
     );
     let other = sample(
         "requests",

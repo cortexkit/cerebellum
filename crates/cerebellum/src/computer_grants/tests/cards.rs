@@ -608,7 +608,10 @@ async fn safety_level_device_check_is_sent_on_app_and_takeover_cards_and_never_d
             .unwrap();
         let reply = refused.reply(None);
         assert_eq!(reply["outcome"], "consent_unavailable");
-        assert!(reply["remedy"].as_str().unwrap().contains("device check"));
+        assert!(reply["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("verify it's you"));
         assert!(service.calls().is_empty());
 
         service.enable_card_picks();

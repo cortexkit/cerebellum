@@ -15,6 +15,9 @@ use cortexkit_role_tool_provider::{
     check_capability_tag, errors, CATALOG_DIRECT, CATALOG_TOOLS, PROVIDES,
 };
 use serde_json::Map;
+use std::sync::LazyLock;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+use std::{collections::BTreeSet, sync::Mutex};
 use subc_protocol::call_mode::CallMode;
 
 pub(crate) mod argument_check;
@@ -29,6 +32,11 @@ const INITIAL_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
 // not changed, and the capability guides are catalog text outside any tool
 // definition, so a guide edit alone does not bump a tool.
 const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 4, 0);
+
+#[cfg(test)]
+thread_local! {
+    static DEFINITION_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(crate) fn view_replies() -> Vec<(String, Vec<u8>)> {
     views::published_replies()
@@ -54,80 +62,165 @@ pub(crate) fn browser_tools() -> Vec<subc_protocol::manifest::Tool> {
 }
 
 fn catalog_tools(planes: &Planes) -> Vec<CatalogTool> {
-    definitions_for_planes(planes, planes.browser_admitted())
-}
-
-fn definitions_for_planes(_planes: &Planes, browser_admitted: bool) -> Vec<CatalogTool> {
-    let browser_names = if browser_admitted {
-        browser_tools().into_iter().map(|tool| tool.name).collect()
-    } else {
-        Vec::new()
-    };
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    let computer_names = _planes
-        .computer_admitted
-        .iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    let computer_names = Vec::new();
-    definitions(&browser_names, &computer_names)
-}
-
-fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<CatalogTool> {
     [
-        (
-            flat_tools::computer_tool(computer_names),
-            capability_guides::COMPUTER_TAG,
-            budgets::COMPUTER_REPLY_MAX_MS,
-            INITIAL_TOOL_VERSION,
-        ),
-        (
-            flat_tools::browser_tool(browser_names),
-            capability_guides::BROWSER_TAG,
-            budgets::BROWSER_REPLY_MAX_MS,
-            BROWSER_TOOL_VERSION,
-        ),
-        (
-            Some(flat_tools::ability_tool()),
-            flat_tools::ABILITY_USE_CAPABILITY,
-            budgets::BROWSER_REPLY_MAX_MS,
-            INITIAL_TOOL_VERSION,
-        ),
+        computer_definition(planes),
+        browser_definition(planes.browser_admitted()),
+        Some(ability_definition()),
     ]
     .into_iter()
-    .filter_map(|(tool, tag, max_ms, version)| {
-        let tool = tool?;
-        let tags = if tag == flat_tools::ABILITY_USE_CAPABILITY {
-            vec![tag.to_string()]
-        } else {
-            vec![tag.to_string(), format!("cerebellum:{tag}")]
-        };
-        for tag in &tags {
-            check_capability_tag(tag).expect("provider capability tag is valid");
-        }
-        // The bound ends at terminal-frame delivery or connection failure,
-        // not at enqueueing the reply on the connection's output channel.
-        let mut definition = CatalogTool::new(
-            tool.name,
-            schema_digest(&tool.schema).expect("flat schema canonicalizes structurally"),
-            1,
-            tool.schema,
-        )
-        .with_version(version)
-        .with_capabilities(tags)
-        .with_reply(Reply::new(max_ms));
-        if tag == flat_tools::ABILITY_USE_CAPABILITY {
-            definition = definition.with_emits_events(false);
-        }
-        definition.modes = Some(vec![CallMode::Classic, CallMode::Codemode, CallMode::Flow]);
-        definition.result_format = Some(ResultFormat::ToolResultV1);
-        cortexkit_role_tool_provider::catalog::check_modes(&definition)
-            .expect("only known, unique call modes are declared");
-        definition.description = tool.description;
-        Some(definition)
-    })
+    .flatten()
+    .map(|tool| (*tool).clone())
     .collect()
+}
+
+fn browser_definition(admitted: bool) -> Option<Arc<CatalogTool>> {
+    static DEFINITION: LazyLock<Option<Arc<CatalogTool>>> = LazyLock::new(|| {
+        let names: Vec<_> = browser_tools().into_iter().map(|tool| tool.name).collect();
+        build_browser_definition(&names).map(Arc::new)
+    });
+    if admitted {
+        (*DEFINITION).clone()
+    } else {
+        None
+    }
+}
+
+fn ability_definition() -> Arc<CatalogTool> {
+    static DEFINITION: LazyLock<Arc<CatalogTool>> =
+        LazyLock::new(|| Arc::new(build_ability_definition()));
+    Arc::clone(&DEFINITION)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+struct ComputerDefinition {
+    admitted: Arc<BTreeSet<String>>,
+    tool: Option<Arc<CatalogTool>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn computer_definition(planes: &Planes) -> Option<Arc<CatalogTool>> {
+    static SLOT: Mutex<Option<ComputerDefinition>> = Mutex::new(None);
+    computer_definition_in(&SLOT, &planes.computer_admitted)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn computer_definition_in(
+    slot: &Mutex<Option<ComputerDefinition>>,
+    admitted: &Arc<BTreeSet<String>>,
+) -> Option<Arc<CatalogTool>> {
+    if let Some(entry) = slot.lock().unwrap().as_ref() {
+        if Arc::ptr_eq(&entry.admitted, admitted) || entry.admitted.as_ref() == admitted.as_ref() {
+            return entry.tool.clone();
+        }
+    }
+
+    // Keep an owned reference to the key so edits through Arc::make_mut cannot
+    // change the set behind a cached definition. Build without holding the lock.
+    let names: Vec<_> = admitted.iter().cloned().collect();
+    let tool = build_computer_definition(&names).map(Arc::new);
+    let previous = slot.lock().unwrap().replace(ComputerDefinition {
+        admitted: Arc::clone(admitted),
+        tool: tool.clone(),
+    });
+    drop(previous);
+    // A competing miss may replace the slot, but this call owns its definition.
+    tool
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn computer_definition(_: &Planes) -> Option<Arc<CatalogTool>> {
+    None
+}
+
+fn definition_for_call(
+    planes: &Planes,
+    name: &str,
+    browser_admitted: bool,
+) -> Option<Arc<CatalogTool>> {
+    match name {
+        flat_tools::BROWSER_USE => browser_definition(browser_admitted),
+        flat_tools::COMPUTER_USE => computer_definition(planes),
+        flat_tools::ABILITY_USE => Some(ability_definition()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn definitions(browser_names: &[String], computer_names: &[String]) -> Vec<CatalogTool> {
+    [
+        build_computer_definition(computer_names),
+        build_browser_definition(browser_names),
+        Some(build_ability_definition()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn build_computer_definition(names: &[String]) -> Option<CatalogTool> {
+    Some(build_definition(
+        flat_tools::computer_tool(names)?,
+        capability_guides::COMPUTER_TAG,
+        budgets::COMPUTER_REPLY_MAX_MS,
+        INITIAL_TOOL_VERSION,
+    ))
+}
+
+fn build_browser_definition(names: &[String]) -> Option<CatalogTool> {
+    Some(build_definition(
+        flat_tools::browser_tool(names)?,
+        capability_guides::BROWSER_TAG,
+        budgets::BROWSER_REPLY_MAX_MS,
+        BROWSER_TOOL_VERSION,
+    ))
+}
+
+fn build_ability_definition() -> CatalogTool {
+    build_definition(
+        flat_tools::ability_tool(),
+        flat_tools::ABILITY_USE_CAPABILITY,
+        budgets::BROWSER_REPLY_MAX_MS,
+        INITIAL_TOOL_VERSION,
+    )
+}
+
+fn build_definition(
+    tool: subc_protocol::manifest::Tool,
+    tag: &str,
+    max_ms: u64,
+    version: ToolVersion,
+) -> CatalogTool {
+    #[cfg(test)]
+    DEFINITION_BUILDS.with(|builds| builds.set(builds.get() + 1));
+    let tags = if tag == flat_tools::ABILITY_USE_CAPABILITY {
+        vec![tag.to_string()]
+    } else {
+        vec![tag.to_string(), format!("cerebellum:{tag}")]
+    };
+    for tag in &tags {
+        check_capability_tag(tag).expect("provider capability tag is valid");
+    }
+    // The bound ends at terminal-frame delivery or connection failure,
+    // not at enqueueing the reply on the connection's output channel.
+    let mut definition = CatalogTool::new(
+        tool.name,
+        schema_digest(&tool.schema).expect("flat schema canonicalizes structurally"),
+        1,
+        tool.schema,
+    )
+    .with_version(version)
+    .with_capabilities(tags)
+    .with_reply(Reply::new(max_ms));
+    if tag == flat_tools::ABILITY_USE_CAPABILITY {
+        definition = definition.with_emits_events(false);
+    }
+    definition.modes = Some(vec![CallMode::Classic, CallMode::Codemode, CallMode::Flow]);
+    definition.result_format = Some(ResultFormat::ToolResultV1);
+    cortexkit_role_tool_provider::catalog::check_modes(&definition)
+        .expect("only known, unique call modes are declared");
+    definition.description = tool.description;
+    definition
 }
 
 pub(crate) fn check_call_mode(
@@ -140,15 +233,16 @@ pub(crate) fn check_call_mode(
     }
     // Legacy capability names use the same mode policy as the flat tools that
     // dispatch them. Keeping one policy prevents bypassing it through an alias.
-    let tool = catalog_tools(planes)
-        .into_iter()
-        .find(|tool| tool.name == name)
-        .unwrap_or_else(|| {
-            let mut tool = CatalogTool::new(name, "", 1, json!({}));
-            tool.modes = Some(vec![CallMode::Classic, CallMode::Codemode, CallMode::Flow]);
-            tool
-        });
-    if !cortexkit_role_tool_provider::catalog::serves_call_mode(&tool, mode) {
+    let tool = definition_for_call(planes, name, planes.browser_admitted());
+    let mut fallback;
+    let definition = if let Some(tool) = tool.as_deref() {
+        tool
+    } else {
+        fallback = CatalogTool::new(name, "", 1, json!({}));
+        fallback.modes = Some(vec![CallMode::Classic, CallMode::Codemode, CallMode::Flow]);
+        &fallback
+    };
+    if !cortexkit_role_tool_provider::catalog::serves_call_mode(definition, mode) {
         return Err(ErrorBody::new(
             errors::CALL_MODE_UNSUPPORTED,
             "this tool does not serve the route's call mode",
@@ -347,9 +441,7 @@ pub(crate) fn check_tool_call(
     if pin.is_none() && !matches!(name, flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE) {
         return Ok(());
     }
-    let tool = definitions_for_planes(planes, planes.browser_dispatch_admitted())
-        .into_iter()
-        .find(|tool| tool.name == name);
+    let tool = definition_for_call(planes, name, planes.browser_dispatch_admitted());
     let Some(tool) = tool else {
         return Err(
             if matches!(name, flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE) {
@@ -1030,6 +1122,118 @@ mod admission_tests {
     }
 
     #[test]
+    fn pinned_browser_status_checks_reuse_definitions() {
+        let planes = planes(true);
+        if !planes.browser_admitted() {
+            // This build cannot issue the catalog pin used by the status call.
+            return;
+        }
+        let tools = catalog_tools(&planes);
+        let browser = tools
+            .iter()
+            .find(|tool| tool.name == flat_tools::BROWSER_USE)
+            .unwrap();
+        let pin = legacy_pin(browser).encode().unwrap();
+        let versioned = browser.schema_pin().encode().unwrap();
+        let arguments = json!({"action":"status"});
+        let legacy_request = call(&browser.name, Some(&pin), Some(&arguments));
+        let versioned_request = call(&browser.name, Some(&versioned), Some(&arguments));
+        let checks = |request: &Map<_, _>| {
+            // The keyed status call checks mode at ingress and in keyed dispatch,
+            // then checks the pin before opening the record and at admission.
+            check_call_mode(&browser.name, &CallMode::Classic, &planes).unwrap();
+            check_call_mode(&browser.name, &CallMode::Classic, &planes).unwrap();
+            check_tool_call(request, &planes).unwrap();
+            check_tool_call(request, &planes).unwrap();
+        };
+
+        const CALLS: usize = 256;
+        DEFINITION_BUILDS.set(0);
+        let start = std::time::Instant::now();
+        for _ in 0..CALLS {
+            checks(&legacy_request);
+        }
+        let elapsed = start.elapsed();
+        let builds = DEFINITION_BUILDS.get();
+        eprintln!("{CALLS} legacy-pinned browser status check sequences: {elapsed:?}, {builds} definition builds");
+        assert_eq!(builds, 0, "legacy-pinned checks rebuilt definitions");
+
+        for _ in 0..CALLS {
+            checks(&versioned_request);
+        }
+        assert_eq!(DEFINITION_BUILDS.get(), 0, "tp2 checks rebuilt definitions");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn computer_slot_reuses_equal_admitted_sets() {
+        let slot = Mutex::new(None);
+        let admitted = Arc::new(BTreeSet::from(["computer.wait".to_owned()]));
+        let equal = Arc::new(admitted.as_ref().clone());
+        let first = computer_definition_in(&slot, &admitted).unwrap();
+        assert!(!Arc::ptr_eq(&admitted, &equal));
+        for key in [&admitted, &equal] {
+            let again = computer_definition_in(&slot, key).unwrap();
+            assert!(Arc::ptr_eq(&first, &again));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn computer_catalog_and_pins_follow_same_size_edits_to_admission() {
+        let name = flat_tools::COMPUTER_USE;
+        let mut edited = planes(false);
+        edited.computer_admitted = Arc::new(BTreeSet::from(["computer.list_apps".to_owned()]));
+        let catalog_pin = |planes: &Planes, action: &str| {
+            let tools = catalog_tools(planes);
+            assert_eq!(tools.len(), 2);
+            assert_eq!(tools[0].name, name);
+            assert_eq!(tools[1].name, flat_tools::ABILITY_USE);
+            assert_eq!(
+                tools[0].input_schema["properties"]["action"]["enum"],
+                json!([action])
+            );
+            tools[0].schema_pin().encode().unwrap()
+        };
+
+        let original_pin = catalog_pin(&edited, "list_apps");
+        let old_request = call(
+            name,
+            Some(&original_pin),
+            Some(&json!({"action":"list_apps"})),
+        );
+        check_tool_call(&old_request, &edited).unwrap();
+
+        // Edit the already-used admission through the same Planes instance.
+        // The set keeps its cardinality but no longer admits the old action.
+        let admitted = Arc::make_mut(&mut edited.computer_admitted);
+        assert!(admitted.remove("computer.list_apps"));
+        assert!(admitted.insert("computer.wait".to_owned()));
+        let error = check_tool_call(&old_request, &edited).unwrap_err();
+        assert_argument_error(&error, "arguments.action", "unsupported_value");
+        let new_pin = catalog_pin(&edited, "wait");
+        assert_ne!(original_pin, new_pin);
+        let wait_request = call(
+            name,
+            Some(&new_pin),
+            Some(&json!({"action":"wait","timeout_ms":100})),
+        );
+        check_tool_call(&wait_request, &edited).unwrap();
+
+        let mut original = planes(false);
+        original.computer_admitted = Arc::new(BTreeSet::from(["computer.list_apps".to_owned()]));
+        assert_eq!(catalog_pin(&original, "list_apps"), original_pin);
+        check_tool_call(&old_request, &original).unwrap();
+        assert_eq!(catalog_pin(&edited, "wait"), new_pin);
+        check_tool_call(&wait_request, &edited).unwrap();
+
+        Arc::make_mut(&mut edited.computer_admitted).clear();
+        let error = check_tool_call(&wait_request, &edited).unwrap_err();
+        assert_error(&error, errors::TOOL_DISABLED, json!({"tool":name}));
+        assert!(catalog_tools(&edited).iter().all(|tool| tool.name != name));
+    }
+
+    #[test]
     fn pin_shape_and_name_precede_tool_availability_and_major() {
         let planes = planes(false);
         let invalid = json!({"action":SENTINEL});
@@ -1142,6 +1346,14 @@ mod admission_tests {
         let cold_disabled = check_tool_call(&bad_browser, &disabled).unwrap_err();
         assert_argument_error(&cold_enabled, "arguments.action", "unsupported_value");
         assert_error(&cold_disabled, errors::TOOL_DISABLED, json!({"tool":name}));
+        assert!(catalog_tools(&disabled)
+            .iter()
+            .all(|tool| tool.name != name));
+        assert_eq!(
+            catalog_tools(&enabled).iter().any(|tool| tool.name == name),
+            enabled.browser_admitted(),
+            "synthetic dispatch does not change catalog admission"
+        );
 
         let name = "computer_use";
         let compatible = VersionedSchemaPin::Tp2(ToolMajorPin::new(name, OTHER_DIGEST, 1));

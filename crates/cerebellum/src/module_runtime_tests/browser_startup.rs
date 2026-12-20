@@ -185,7 +185,6 @@ async fn check_early(case: Early) {
             get_reply(view(
                 automatic.then_some("automatic"),
                 ConfigStatus::Unstamped,
-                700,
             )),
         )
         .await;
@@ -303,6 +302,14 @@ async fn restart_from(candidate: ConfigView, reads: &Arc<AtomicUsize>) -> Planes
     planes
 }
 
+/// A delivered view whose idle timeout tells the applied delivery apart from
+/// a later staged edit, which uses a different one.
+fn view_with_idle(mode: Option<&str>, status: ConfigStatus, idle_minutes: u64) -> ConfigView {
+    let mut view = view(mode, status);
+    view.effective["browser"]["browser_idle_timeout_minutes"] = json!(idle_minutes);
+    view
+}
+
 async fn stage_browser_edit(planes: &Planes, mode: &str, result: &str) {
     let (writer, mut outgoing) = mpsc::channel(8);
     let session = Session::new(PROTOCOL_VERSION);
@@ -322,7 +329,7 @@ async fn stage_browser_edit(planes: &Planes, mode: &str, result: &str) {
         answer_settings(
             &session,
             &get,
-            get_reply(view(Some(mode), ConfigStatus::Pending, 20_000)),
+            get_reply(view_with_idle(Some(mode), ConfigStatus::Pending, 20)),
         );
         let report = next_settings_request(&mut outgoing, "config.applied").await;
         assert_eq!(body(&report)["attempt"], 42);
@@ -347,8 +354,8 @@ async fn detect_and_launch_keep_the_applied_browser_choice_until_restart() {
             planes
                 .browser_config
                 .as_ref()
-                .map(|config| config.launch_handshake_deadline_ms),
-            automatic.then_some(700)
+                .map(|config| config.browser_idle_timeout_ms),
+            automatic.then_some(420_000)
         );
         let reply = query_reply(&planes).await;
         assert_eq!(
@@ -369,18 +376,22 @@ async fn detect_and_launch_keep_the_applied_browser_choice_until_restart() {
         ConfigStatus::Active,
         ConfigStatus::Pending,
     ] {
-        let off = restart_from(view(None, delivery.clone(), 700), &reads).await;
+        let off = restart_from(view_with_idle(None, delivery.clone(), 7), &reads).await;
         stage_browser_edit(&off, "automatic", "ack").await;
         stage_browser_edit(&off, "Automatic", "nack").await;
         check(off, false).await;
 
-        let automatic = restart_from(view(Some("automatic"), delivery.clone(), 700), &reads).await;
+        let automatic = restart_from(
+            view_with_idle(Some("automatic"), delivery.clone(), 7),
+            &reads,
+        )
+        .await;
         let automatic = check(automatic, true).await;
         stage_browser_edit(&automatic, "off", "ack").await;
         stage_browser_edit(&automatic, "auto", "nack").await;
         check(automatic, true).await;
 
-        let off = restart_from(view(Some("off"), delivery, 700), &reads).await;
+        let off = restart_from(view_with_idle(Some("off"), delivery, 7), &reads).await;
         check(off, false).await;
     }
     assert_eq!(reads.load(SeqCst), if supported { 6 } else { 0 });

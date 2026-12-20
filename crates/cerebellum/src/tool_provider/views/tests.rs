@@ -364,7 +364,7 @@ fn retained_views_use_the_new_catalog_at_the_next_revision() {
                 panic!("retained pin has no view: {pin}");
             };
             assert!(view.check_pin(&pin).unwrap(), "{pin}");
-            assert_eq!(view.template_revision, 11, "{pin}");
+            assert_eq!(view.template_revision, 12, "{pin}");
             let served = serde_json::to_value(view).unwrap();
             for field in ["record_schema", "reads", "tool"] {
                 assert_eq!(served[field], entry[field], "{pin} {field}");
@@ -804,6 +804,7 @@ fn export_checker_inputs() {
             samples.push(json!({"input":{"action":"fill_login","secret":"must-not-render","username_ref":"user","password_ref":"pass","otp_ref":"otp"},"record":{"outcome":"success","durationMs":10}}));
             samples.push(json!({"input":{"action":"navigate","url":"https://user:password@example.com:8443/path?q=1#fragment"}}));
             samples.push(json!({"input":{"action":"navigate","url":"https://[::1]:8443/path"},"record":{"outcome":"success","durationMs":10,"site":"https://[::1]:8443"}}));
+            samples.push(json!({"input":{"action":"navigate","url":"https://example.com/start"},"record":{"outcome":"held","reason":"consent","durationMs":20,"site":"https://example.com"},"completion":{"outcome":"error","reason":"consent_declined"}}));
         } else {
             samples.push(json!({"input":{"action":"open_app","target":"com.apple.Notes"},"record":{"outcome":"success","durationMs":10}}));
             samples.push(json!({"input":{"action":"read_state","app":"com.apple.Notes"},"record":{"outcome":"success","durationMs":10}}));
@@ -813,6 +814,8 @@ fn export_checker_inputs() {
             samples.push(json!({"input":{"action":"read_state","target":"com.apple.TextEdit","bring_to_front":true},"record":{"outcome":"success","durationMs":20,"app":"com.apple.TextEdit"}}));
             samples.push(json!({"input":{"action":"write_text","element_id":"elem-1","text":"Text kept only on the page","write_mode":"replace_value"},"record":{"outcome":"error","reason":"state_changed_by_person","durationMs":20,"app":"com.apple.TextEdit"}}));
             samples.push(json!({"input":{"action":"press_element","element_id":"elem-1"},"record":{"outcome":"success","durationMs":20,"app":"com.apple.TextEdit"}}));
+            samples.push(json!({"input":{"action":"press_element","element_id":"elem-1"},"record":{"outcome":"held","reason":"consent","durationMs":20,"app":"com.apple.Notes"},"completion":{"outcome":"error","reason":"consent_declined"}}));
+            samples.push(json!({"input":{"action":"press_element","element_id":"elem-1"},"record":{"outcome":"held","reason":"consent","durationMs":20,"app":"program.exe"},"completion":{"outcome":"error","reason":"consent_declined"}}));
         }
         let check = json!({"input_schema":tool.input_schema,"view":view,"samples":samples});
         std::fs::write(

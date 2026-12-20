@@ -51,6 +51,15 @@ readonly ATTESTATIONS=(
   CEREBELLUM_ATTENDANCE_CONTRACT_REVISION
 )
 
+# release-build.sh prints this line last on standard output on every run that
+# succeeds. Under Windows on Arm, Git Bash's x64 MSYS runtime runs in emulation
+# and has been seen to end a release Bash early with status 0, no output and no
+# EXIT trap (actions/runner-images#14052), so status 0 alone does not show that
+# the script finished. release_build strips this line and refuses a status 0
+# run that never printed it.
+readonly RELEASE_SUCCESS_MARKER='release-build.sh: finished'
+readonly RELEASE_UNFINISHED_ERROR='error: release-build.sh exited 0 without its success marker, so it did not finish.'
+
 release_env_allows() {
   local attestation
   case "$1" in
@@ -89,8 +98,23 @@ release_env_program_files_x86() {
   return 1
 }
 
+# Copy the release script's standard output through, without the success
+# marker, and create the file named by $1 when the marker arrives. Creating a
+# file, rather than exiting 0, is the signal because this reader is itself a
+# Bash process that could end early with status 0.
+release_forward_output() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$line" = "$RELEASE_SUCCESS_MARKER" ]; then
+      : > "$1"
+    else
+      printf '%s\n' "$line"
+    fi
+  done
+}
+
 release_build() {
-  local script name program_files_x86
+  local script name program_files_x86 marker_dir marker_seen statuses
   local release_env=("PATH=$PATH" "HOME=$HOME")
   script="$(dirname "${BASH_SOURCE[0]}")/../release-build.sh"
   while IFS= read -r name; do
@@ -113,9 +137,25 @@ release_build() {
     fi
     # Git Bash can recreate MSYSTEM even after env -i. Drop that shell marker
     # only in this clean child. The release script still rejects it on direct entry.
-    command env -i "${release_env[@]}" bash --noprofile --norc -c \
-      "unset MSYSTEM || exit 1; source \"\$0\" \"\$@\"" "$script" "$@"
-    return
+    set -- -c "unset MSYSTEM || exit 1; source \"\$0\" \"\$@\"" "$script" "$@"
+  else
+    set -- "$script" "$@"
   fi
-  command env -i "${release_env[@]}" bash --noprofile --norc "$script" "$@"
+  marker_dir=$(mktemp -d) || return 1
+  # The trailing || keeps the caller's errexit and ERR trap out of the
+  # pipeline, so both statuses can be read before deciding.
+  {
+    command env -i "${release_env[@]}" bash --noprofile --norc "$@" |
+      release_forward_output "$marker_dir/finished"
+    statuses=("${PIPESTATUS[@]}")
+  } || :
+  if [ -e "$marker_dir/finished" ]; then marker_seen=yes; else marker_seen=no; fi
+  rm -rf -- "$marker_dir"
+  [ "${statuses[0]}" -eq 0 ] || return "${statuses[0]}"
+  if [ "$marker_seen" != yes ]; then
+    printf '%s\n' "$RELEASE_UNFINISHED_ERROR" >&2
+    return 1
+  fi
+  # A failure to copy the output through is a failure of the build step too.
+  return "${statuses[1]}"
 }
