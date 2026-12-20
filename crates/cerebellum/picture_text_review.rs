@@ -5,6 +5,45 @@ const PREFIX: &str = "macos-picture-text-review/v1@";
 pub(crate) const ANCHOR: &str =
     "# macOS picture-text review binding (leave unbound until reviewed).\n";
 
+/// Both keys must name the same unbound script. Build the only permitted
+/// intermediate script (readers only), then check each insertion using its
+/// own single-key comparator. Neither key can hide an edit to the other.
+pub(crate) fn paired_script_matches_review(
+    reviewed: &str,
+    current: &str,
+    readers: &str,
+    picture: &str,
+) -> Result<(), &'static str> {
+    use super::readers_review_binding as personal;
+
+    let sha = reviewed_sha(Some(picture), "macos")?.ok_or("missing picture review")?;
+    if readers != format!("macos-ability-readers-review/v1@{sha}") {
+        return Err("both macOS reviews must name the same revision");
+    }
+    let reader_anchor = format!("{}\n", personal::ANCHOR);
+    let mut intermediate = String::new();
+    let mut picture_seen = false;
+    for line in reviewed.split_inclusive('\n') {
+        intermediate.push_str(line);
+        if line == ANCHOR {
+            picture_seen = true;
+        }
+        if line == reader_anchor {
+            if picture_seen {
+                return Err("the readers anchor must come first");
+            }
+            intermediate.push_str(&format!(
+                "export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION={readers}\n"
+            ));
+        }
+    }
+    personal::release_script_matches_review(reviewed, &intermediate)?;
+    if current == intermediate || intermediate == reviewed {
+        return Err("a combined build requires both binding lines");
+    }
+    release_script_matches_review(&intermediate, current, sha)
+}
+
 /// Bind whole source and release trees so new build inputs do not need to be
 /// added to a file-by-file inventory. Build.rs compares release-build.sh apart
 /// from the other scripts because it is where the key is bound.

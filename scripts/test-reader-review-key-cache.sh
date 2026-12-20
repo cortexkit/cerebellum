@@ -265,6 +265,43 @@ git add engram-catalog.json
 git commit -qm 'Unreviewed backup catalog edit'
 expect_refused 'committed backup catalog edit' 'the key is stale' reader_build --release
 
+# Exercise the same pair of exports against both production build guards in
+# this disposable workspace. The fixture never builds the real tools.
+unset CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
+picture_anchor='# macOS picture-text review binding (leave unbound until reviewed).'
+awk '!/^export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=/' "$unbound" > "$release_script"
+cat >> crates/cerebellum/fixture.rs <<'EOF'
+#[cfg(all(target_os = "macos", not(macos_picture_text_reviewed)))]
+compile_error!("the paired fixture did not bind the picture review key");
+#[cfg(all(not(target_os = "macos"), macos_picture_text_reviewed))]
+compile_error!("the picture review key admitted another platform");
+EOF
+git add "$release_script" crates/cerebellum/fixture.rs
+git commit -qm 'Review the unbound pair'
+tip=$(git rev-parse HEAD)
+key="macos-ability-readers-review/v1@$tip"
+picture="macos-picture-text-review/v1@$tip"
+cp "$release_script" "$unbound"
+awk -v a="$anchor" -v b="$picture_anchor" -v r="$key" -v p="$picture" '
+  {print}
+  $0 == a { print "export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=" r }
+  $0 == b { print "export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=" p }
+' "$unbound" > "$release_script"
+git add "$release_script"
+git commit -qm 'Bind both fixture reviews'
+paired_build() {
+  CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION="$picture" reader_build --release
+}
+paired_build
+picture="macos-picture-text-review/v1@$(git rev-parse HEAD)"
+expect_refused 'two different active review revisions' 'both macOS reviews must name the same revision' paired_build
+picture="macos-picture-text-review/v1@$tip"
+paired_build
+printf '\n' >> "$release_script"
+expect_refused 'unreviewed edit beside both binding lines' 'the key is stale' paired_build
+git restore -- "$release_script"
+paired_build
+
 if [ "$failures" -ne 0 ]; then exit 1; fi
 echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs and the effective FDA probe cfg checked'
 finished=1

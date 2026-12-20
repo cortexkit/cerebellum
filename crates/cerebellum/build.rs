@@ -217,8 +217,8 @@ fn check_reviewed_paths(commit: &str, paths: &[&str], subject: &str) -> Result<(
 }
 
 /// Every copy of the release script (HEAD, index and working tree) must keep
-/// the reviewed file mode and match the reviewed text apart from the binding
-/// line allowed by the corresponding review.
+/// the reviewed file mode and match the reviewed text. A combined build must
+/// pass the same two-line comparison under each review's own path checks.
 fn check_reviewed_release_script(
     commit: &str,
     exception: &str,
@@ -275,8 +275,15 @@ fn check_reviewed_release_script(
         .filter(std::fs::Metadata::is_file)
         .and_then(|_| std::fs::read_to_string(&path).ok())
         .ok_or_else(|| stale("the working tree copy is not a readable regular file"))?;
+    let readers = std::env::var("CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION");
+    let picture = std::env::var(picture_text_review::KEY);
     for current in [head, index, working] {
-        matches_review(&reviewed, &current).map_err(stale)?;
+        if let (Ok(reader), Ok(picture)) = (&readers, &picture) {
+            picture_text_review::paired_script_matches_review(&reviewed, &current, reader, picture)
+                .map_err(stale)?;
+        } else {
+            matches_review(&reviewed, &current).map_err(stale)?;
+        }
     }
     Ok(())
 }

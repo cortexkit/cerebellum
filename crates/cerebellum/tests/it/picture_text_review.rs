@@ -1,3 +1,5 @@
+#[path = "../../readers_review_binding.rs"]
+mod readers_review_binding;
 #[path = "../../picture_text_review.rs"]
 mod review;
 
@@ -5,6 +7,58 @@ use review::{release_script_matches_review, reviewed_sha, ANCHOR, KEY, PROTECTED
 
 const SHA: &str = "012abcd";
 const REVISION: &str = "macos-picture-text-review/v1@012abcd";
+
+#[test]
+fn both_mac_reviews_require_the_same_tip_and_two_exact_insertions() {
+    let readers = "macos-ability-readers-review/v1@012abcd";
+    let anchor = format!("{}\n", readers_review_binding::ANCHOR);
+    let first = format!("export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION={readers}\n");
+    let second = format!("export {KEY}={REVISION}\n");
+    let base = format!("{anchor}# between\n{ANCHOR}run\n");
+    let script = format!("{anchor}{first}# between\n{ANCHOR}{second}run\n");
+    let check = |original: &str, candidate: &str| {
+        review::paired_script_matches_review(original, candidate, readers, REVISION)
+    };
+    assert_eq!(check(&base, &script), Ok(()));
+    let reader_only = script.replace(&second, "");
+    let picture_only = script.replace(&first, "");
+    assert_eq!(
+        readers_review_binding::release_script_matches_review(&base, &reader_only),
+        Ok(())
+    );
+    assert_eq!(
+        release_script_matches_review(&base, &picture_only, SHA),
+        Ok(())
+    );
+    for candidate in [
+        base.clone(),
+        reader_only,
+        picture_only,
+        script.replace(&first, &first.repeat(2)),
+        script.replace(&second, &second.repeat(2)),
+        script.replacen(SHA, "789abcd", 1),
+        script.replace(REVISION, "macos-picture-text-review/v1@789abcd"),
+        script.replace(&first, &second),
+        script.replace(&second, &first),
+        script.replace("# between", "# changed"),
+        format!("{script}\n"),
+    ] {
+        assert!(check(&base, &candidate).is_err(), "{candidate:?}");
+    }
+    assert!(check(
+        &format!("{ANCHOR}{anchor}"),
+        &format!("{ANCHOR}{second}{anchor}{first}")
+    )
+    .is_err());
+    for (r, p) in [
+        ("macos-ability-readers-review/v1@789abcd", REVISION),
+        ("macos-ability-readers-review/v2@012abcd", REVISION),
+        (readers, "macos-picture-text-review/v1@012abcG"),
+        (readers, readers),
+    ] {
+        assert!(review::paired_script_matches_review(&base, &script, r, p).is_err());
+    }
+}
 
 #[test]
 fn an_absent_key_or_non_mac_target_is_not_reviewed() {
