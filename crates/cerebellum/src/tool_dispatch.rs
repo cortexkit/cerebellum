@@ -1114,7 +1114,7 @@ pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, p
                     .map_or_else(Default::default, |collector| collector.release())
             };
             let settlement =
-                journal::call_records::Settlement::from_reply(out, evidence).with_release(release);
+                journal::call_records::Settlement::from_reply_with_release(out, evidence, release);
             // Register before queueing: a caller can withdraw as soon as this
             // frame is sent, even if the settlement exhausts its wait budget.
             let transition = planes.call_record_workers.track_settlement(&ticket);
@@ -2053,9 +2053,7 @@ pub(super) async fn handle_tool_request_inner(
                 .await
             }
         };
-        // A person's-browser screenshot leaves with a handle its bytes resolve
-        // by, so a program can pass it to a model call. A refusal carries no
-        // image, so minting leaves it as it is.
+        // Only a reusable picture with page proof gets a model-facing handle.
         let mut result = user_browser::serve(
             planes,
             &accepted_facts,

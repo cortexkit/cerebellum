@@ -384,12 +384,13 @@ impl CallRecords {
                     }
                 )
         }) {
-            let settlement = Settlement::from_reply(
+            let settlement = Settlement::from_reply_with_release(
                 &reply,
                 DispatchEvidence {
                     refused_before_dispatch: !dispatched && body["outcome"] == "not_started",
                     ..evidence
                 },
+                release.clone(),
             );
             let mut record = entry.record.clone();
             record.state = settlement.state;
@@ -401,16 +402,22 @@ impl CallRecords {
             let _ = self.write(&mut inner, &record, now);
             inner.entries.get_mut(&key).unwrap().record = record;
         }
-        reply.body = serde_json::to_vec(&body).expect("browser result serializes");
-        let size = reply.body.len();
+        // A continuation has no initial recipient for an initial-only reply.
+        // Keep the durable settlement, but do not offer the picture as an overlay.
+        let retained = release.retain_body().then(|| {
+            reply.body = serde_json::to_vec(&body).expect("browser result serializes");
+            reply
+        });
         let freed = inner.entries[&key].reply_bytes;
         inner.cached_bytes -= freed;
+        inner.cached.retain(|cached| cached != &key);
         let entry = inner.entries.get_mut(&key).unwrap();
         entry.reply = None;
         entry.reply_bytes = 0;
         entry.cached_at = None;
         entry.resumed_result = true;
-        if size <= CACHE_MAX_REPLY_BYTES {
+        if let Some(reply) = retained.filter(|reply| reply.body.len() <= CACHE_MAX_REPLY_BYTES) {
+            let size = reply.body.len();
             entry.reply = Some(CachedReply(Arc::new(RetainedReply {
                 frame: reply,
                 action: entry.replay_tool.as_ref().map(|tool| tool.action.clone()),
@@ -420,7 +427,6 @@ impl CallRecords {
             entry.reply_bytes = size;
             entry.cached_at = Some(Instant::now());
             inner.cached_bytes += size;
-            inner.cached.retain(|cached| cached != &key);
             inner.cached.push_back(key.clone());
         }
         while inner.cached.len() > CACHE_MAX_REPLIES || inner.cached_bytes > CACHE_MAX_BYTES {

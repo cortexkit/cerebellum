@@ -84,7 +84,7 @@ pub(super) async fn capture(
     let max_bytes = args["max_bytes"].as_u64().unwrap_or(262144) as usize;
     let mut attempted_step = 0;
     let mut inferred_scale = false;
-    let (image, captured_scale, width, height) = loop {
+    let (image, captured_scale, width, height, required_cover) = loop {
         let Some(&step) = SCREENSHOT_SCALE_STEPS.get(attempted_step) else {
             let mut reply = refusal("image_too_large");
             reply["remedy"] = json!("The screenshot exceeded the image limits even at the smallest scale (1/16 of the initial linear size). Raise max_bytes, ask for a smaller region, or request a text snapshot.");
@@ -142,14 +142,17 @@ pub(super) async fn capture(
         let (w, h) = (decoded.width_px(), decoded.height_px());
         let fits = fits_model(w, h);
         if fits {
-            let bitmap = if matches!(&mask, Mask::Rectangles(rects) if rects.is_empty()) {
-                bitmap.to_owned()
-            } else {
+            // Cover is a property of the capture decision, even if a rectangle
+            // falls outside the requested crop and leaves every pixel unchanged.
+            let required_cover = !matches!(&mask, Mask::Rectangles(rects) if rects.is_empty());
+            let bitmap = if required_cover {
                 let painted = paint_png(&decoded, frame, &mask).ok_or_else(geometry_unavailable)?;
                 base64::engine::general_purpose::STANDARD.encode(painted)
+            } else {
+                bitmap.to_owned()
             };
             if bitmap.len() <= max_bytes {
-                break (bitmap, scale, u64::from(w), u64::from(h));
+                break (bitmap, scale, u64::from(w), u64::from(h), required_cover);
             }
         }
         if !fits && !inferred_scale {
@@ -172,6 +175,9 @@ pub(super) async fn capture(
         return Err(geometry_unavailable());
     }
     check_frame_peers(context, &confirmed, once)?;
+    if required_cover {
+        crate::grant_enforcement::reply_release::covered_picture();
+    }
     let id = opaque("ui");
     let mut snapshot = baseline(context, tab, document);
     snapshot.image = Some(Image {

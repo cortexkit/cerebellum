@@ -2615,14 +2615,14 @@ async fn replay_and_withdraw_renew_marks_for_the_receiving_scope() {
             });
         planes.calls.settle(
             ticket,
-            Settlement::from_reply(
+            Settlement::from_reply_with_release(
                 &stored,
                 DispatchEvidence {
                     committed: true,
                     ..Default::default()
                 },
-            )
-            .with_release(grant_enforcement::reply_release::Release::Page(proof)),
+                grant_enforcement::reply_release::Release::Page(proof),
+            ),
             now,
         );
         let call = if withdraw {

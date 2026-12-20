@@ -459,6 +459,249 @@ async fn direct_screenshot_retry_and_withdraw_omit_the_entire_revoked_reply() {
     }
 }
 
+fn screenshot_data(reply: &Value, rendered: bool) -> &str {
+    if rendered {
+        assert!(structured(reply)["image"].get("data_b64").is_none());
+        reply["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["type"] == "image")
+            .and_then(|part| part["data"].as_str())
+    } else {
+        reply["image"]["data_b64"].as_str()
+    }
+    .expect("the first reply includes the picture")
+}
+
+fn screenshot_pixel(reply: &Value, rendered: bool, x: usize, y: usize) -> [u8; 3] {
+    super::super::frame_privacy::pixel(
+        &json!({"image":{"data_b64":screenshot_data(reply, rendered)}}),
+        x,
+        y,
+    )
+}
+
+async fn assert_picture_not_retained(fixture: &Fixture, channel: u16, call: &Value) {
+    use crate::journal::call_records::{principal_label, CallState, Lookup};
+
+    let before = requests(fixture);
+    let retry = request(fixture, channel, call.clone()).await;
+    assert_eq!(retry["code"], "call_result_not_retained", "{retry}");
+    assert!(!retry.to_string().contains("iVBOR"));
+    let key = call["call_key"].as_str().unwrap();
+    let withdrawn = request(
+        fixture,
+        channel,
+        json!({"name":"tool.withdraw","arguments":{"call_key":key}}),
+    )
+    .await;
+    assert_eq!(
+        withdrawn,
+        json!({"answer":"completed","outcome":"ok","result_retained":false})
+    );
+    let facts = fixture.planes.routes.get(channel, 1).unwrap();
+    let Lookup::Own(settled) = fixture
+        .planes
+        .calls
+        .lookup(&principal_label(facts.principal.as_ref()), key)
+    else {
+        panic!("the keyed capture lost its settlement");
+    };
+    assert_eq!(settled.state, CallState::Replied);
+    assert_eq!(settled.outcome.as_deref(), Some("ok"));
+    assert!(settled.reply.is_none(), "the body must not enter the cache");
+    assert_eq!(requests(fixture), before, "neither path may dispatch again");
+}
+
+#[tokio::test]
+async fn covered_screenshot_is_delivered_once_in_both_reader_formats() {
+    use super::super::{frame_privacy, image_frames};
+
+    for rendered in [false, true] {
+        let (fixture, store, _) = fixture();
+        seed(&store, ROOT, None);
+        let tab = fixture.claim(1).await;
+        let mut facts = fixture.planes.routes.get(1, 1).unwrap();
+        if rendered {
+            facts.consumer_capabilities =
+                vec![cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into()];
+            fixture.planes.routes.insert(1, 1, facts);
+        }
+        let view = |reply: &Value| {
+            if rendered {
+                structured(reply).clone()
+            } else {
+                reply.clone()
+            }
+        };
+        let picture = |key| {
+            json!({"name":"browser_use","call_key":key,"arguments":{
+                "browser":"user","action":"screenshot","tab":tab}})
+        };
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.top_level_only = true;
+            state.screenshot_metrics = Some(image_frames::screenshot_metrics(100, 100));
+            state.screenshot_images = [100, 100, 10, 100].map(frame_privacy::red_png).into();
+        }
+        let unrelated = picture("approved-before-cover");
+        let approved = request(&fixture, 1, unrelated.clone()).await;
+        let approved_view = view(&approved);
+        let approved_handle = approved_view["image_handle"].as_str().unwrap();
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.top_level_only = false;
+            state.child_url_override = Some(frame_privacy::CHILD_URL.into());
+        }
+        let covered_call = picture("covered");
+        let covered = request(&fixture, 1, covered_call.clone()).await;
+        let covered_view = view(&covered);
+        assert_eq!(covered_view["outcome"], "ok", "{covered}");
+        assert_eq!(screenshot_pixel(&covered, rendered, 10, 10), [255, 0, 0]);
+        assert_eq!(screenshot_pixel(&covered, rendered, 40, 35), [0, 0, 0]);
+        assert_picture_not_retained(&fixture, 1, &covered_call).await;
+        assert!(covered_view.get("image_handle").is_none(), "{covered}");
+
+        let mut crop_call = picture("covered-outside-crop");
+        crop_call["arguments"]["snapshot_id"] = covered_view["snapshot_id"].clone();
+        crop_call["arguments"]["region"] = json!({"x":0,"y":0,"width":10,"height":10});
+        let crop = request(&fixture, 1, crop_call.clone()).await;
+        let crop_view = view(&crop);
+        assert_eq!(crop_view["outcome"], "ok", "{crop}");
+        assert_eq!(crop_view["image_width_px"], 10);
+        assert_eq!(screenshot_pixel(&crop, rendered, 9, 9), [255, 0, 0]);
+        assert!(crop_view.get("image_handle").is_none(), "{crop}");
+        assert_picture_not_retained(&fixture, 1, &crop_call).await;
+        assert_eq!(fixture.planes.image_handles.held(), 1);
+
+        seed(&store, CHILD, None);
+        assert_picture_not_retained(&fixture, 1, &covered_call).await;
+        assert_picture_not_retained(&fixture, 1, &crop_call).await;
+        assert_eq!(request(&fixture, 1, unrelated).await, approved);
+        let scope = crate::computer_grants::tests::stamp("test-project").scope_ref;
+        assert!(fixture
+            .planes
+            .image_handles
+            .resolve_for_test(approved_handle, &[scope.as_str()], crate::wall_clock_ms())
+            .is_some());
+
+        let fresh_call = picture("approved-after-cover");
+        let fresh = request(&fixture, 1, fresh_call.clone()).await;
+        let fresh_view = view(&fresh);
+        assert_eq!(fresh_view["outcome"], "ok", "{fresh}");
+        assert_ne!(fresh_view["snapshot_id"], covered_view["snapshot_id"]);
+        assert_eq!(screenshot_pixel(&fresh, rendered, 40, 35), [255, 0, 0]);
+        let fresh_handle = fresh_view["image_handle"].as_str().unwrap();
+        assert_ne!(fresh_handle, approved_handle);
+        assert_eq!(request(&fixture, 1, fresh_call).await, fresh);
+        let captures = fixture
+            .state
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+            .filter(|command| command["method"] == "Page.captureScreenshot")
+            .count();
+        assert_eq!(captures, 4, "each fresh call captures exactly one image");
+    }
+}
+
+#[tokio::test]
+async fn covered_screenshot_from_resumed_consent_has_only_a_durable_late_result() {
+    let script = ScriptedCingulate::new()
+        .accept_execution_reports()
+        .advertise_answer_uptime();
+    let store = Arc::new(
+        AgentGrants::in_memory(Some("test-machine".into()))
+            .with_lease_clock(crate::agent_grants::TestWebsiteClock::new()),
+    );
+    let fixture = Fixture::with_agent_grants(Some(Arc::new(script.clone())), Some(store.clone()));
+    fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));
+    let tab = fixture.claim(1).await;
+    bind_run(&fixture, true).await;
+    let key = "late-covered-picture";
+    let id = "el_site_picture";
+    let args = json!({"browser":"user","action":"screenshot","tab":tab});
+    script
+        .then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":id})),
+        )
+        .then(
+            wire::CONSENT_DETACH,
+            Reply::Result(json!({"elicitation_id":id,"state":"pending","detached":true})),
+        );
+    let held = run(&fixture, args.clone(), key).await;
+    assert_eq!(held["held"]["detail"]["ask_id"], id, "{held}");
+    let answer = super::super::website_reader::answer_accepted(
+        &store,
+        id,
+        "allow_30m",
+        Some(store.now_ms()),
+    );
+    script
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({"records":[answer],"cursor":1})),
+        )
+        .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
+    let status = run(
+        &fixture,
+        json!({"browser":"user","action":"status"}),
+        "start-resume",
+    )
+    .await;
+    assert_eq!(structured(&status)["outcome"], "ok", "{status}");
+
+    let pull = || {
+        request(
+            &fixture,
+            RUN,
+            json!({"name":"late_results","arguments":{"since":null}}),
+        )
+    };
+    let late = tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let reply = pull().await;
+            if reply["entries"][0]["call_key"] == key {
+                return reply;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the resumed screenshot settled");
+    let entry = &late["entries"][0];
+    assert_eq!(entry["kind"], "result", "{late}");
+    assert_eq!(
+        structured(&entry["result"]),
+        &json!({"outcome":"outcome_unknown"}),
+        "the late result uses the existing content-free fallback"
+    );
+    assert!(!late.to_string().contains("iVBOR"));
+    assert!(!late.to_string().contains("image_handle"));
+    assert_eq!(fixture.planes.image_handles.held(), 0);
+    let call = json!({"name":"browser_use","call_key":key,"arguments":args});
+    assert_picture_not_retained(&fixture, RUN, &call).await;
+
+    let before = requests(&fixture);
+    seed(&store, CHILD, None);
+    assert_eq!(pull().await, late);
+    assert_picture_not_retained(&fixture, RUN, &call).await;
+    let mut legacy = fixture.planes.routes.get(RUN, 1).unwrap();
+    legacy.consumer_capabilities.clear();
+    fixture.planes.routes.insert(RUN, 1, legacy);
+    let legacy_late = pull().await;
+    assert_eq!(legacy_late["entries"][0]["event_id"], entry["event_id"]);
+    assert_eq!(
+        legacy_late["entries"][0]["result"],
+        json!({"outcome":"outcome_unknown"})
+    );
+    assert_eq!(requests(&fixture), before);
+}
+
 #[tokio::test]
 async fn live_website_row_cannot_release_a_page_while_revocations_are_unchecked() {
     let (fixture, store, _) = fixture();

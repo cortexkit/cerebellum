@@ -616,7 +616,7 @@ pub struct Settlement {
     /// a withdrawal can close it. Kept in memory only: a module restart closes
     /// every open consent question, so after one there is nothing to close.
     ask_id: Option<String>,
-    reply: CachedReply,
+    reply: Option<CachedReply>,
 }
 
 /// What the handler observed while the call ran, beside its reply.
@@ -647,27 +647,32 @@ pub struct DispatchEvidence {
 }
 
 impl Settlement {
-    pub(crate) fn with_release(
-        mut self,
-        release: crate::grant_enforcement::reply_release::Release,
-    ) -> Self {
-        Arc::make_mut(&mut self.reply.0).release = release;
-        self
-    }
-
     /// Read the facts to record from the call's terminal frame and what the
     /// handler observed.
     ///
     /// Only closed codes are taken, each checked to look like one, so a reply
     /// that put text where a code belongs records nothing for it.
     pub fn from_reply(frame: &Frame, evidence: DispatchEvidence) -> Self {
+        Self::from_reply_with_release(frame, evidence, Default::default())
+    }
+
+    pub(crate) fn from_reply_with_release(
+        frame: &Frame,
+        evidence: DispatchEvidence,
+        release: crate::grant_enforcement::reply_release::Release,
+    ) -> Self {
+        use crate::grant_enforcement::reply_release::Release;
+
+        let covered_picture = matches!(release, Release::CoveredPicture);
         let body: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
-        let reply = CachedReply(Arc::new(RetainedReply {
-            frame: frame.clone(),
-            action: None,
-            release: Default::default(),
-            outcome: None,
-        }));
+        let reply = release.retain_body().then(|| {
+            CachedReply(Arc::new(RetainedReply {
+                frame: frame.clone(),
+                action: None,
+                release,
+                outcome: None,
+            }))
+        });
         let is_error = frame.header.ty == FrameType::Error;
         let structured = body.get("structuredContent").unwrap_or(&body);
         let outcome = if is_error {
@@ -726,7 +731,7 @@ impl Settlement {
                     .map(str::to_owned)
             })
             .flatten();
-        Self {
+        let mut settlement = Self {
             state,
             refusal_reason,
             outcome,
@@ -734,7 +739,18 @@ impl Settlement {
             posts_returned: body.get("posts_returned").and_then(Value::as_u64),
             ask_id,
             reply,
+        };
+        // A successful covered read has completed even though it neither
+        // committed a mutation nor leaves a body that could attest to it later.
+        if covered_picture
+            && frame.header.ty == FrameType::Response
+            && !indeterminate
+            && settlement.outcome.as_deref() == Some("ok")
+        {
+            settlement.state = CallState::Replied;
+            settlement.refusal_reason = None;
         }
+        settlement
     }
 
     /// An admission that finished after its caller stopped waiting must never
@@ -1586,9 +1602,9 @@ impl CallRecords {
             settlement.state = entry.record.state;
             settlement.outcome = entry.record.outcome.clone();
             settlement.refusal_reason = entry.record.refusal_reason.clone();
-            settlement
-                .reply
-                .replace_with_handoff_result(&result, settlement.outcome.clone());
+            if let Some(reply) = settlement.reply.as_mut() {
+                reply.replace_with_handoff_result(&result, settlement.outcome.clone());
+            }
         } else if let Some((state, outcome)) = entry
             .record
             .handoff
@@ -1623,13 +1639,16 @@ impl CallRecords {
         }
         let record = entry.record.clone();
         let _ = self.write(inner, &record, now_ms);
-        let size = settlement.reply.0.frame.body.len();
+        let Some(mut reply) = settlement.reply else {
+            return;
+        };
+        let size = reply.0.frame.body.len();
         if size <= CACHE_MAX_REPLY_BYTES {
             if let Some(entry) = inner.entries.get_mut(&ticket.key) {
-                let reply = Arc::make_mut(&mut settlement.reply.0);
-                reply.action = entry.replay_tool.as_ref().map(|tool| tool.action.clone());
-                reply.outcome = entry.record.outcome.clone();
-                entry.reply = Some(settlement.reply);
+                let retained = Arc::make_mut(&mut reply.0);
+                retained.action = entry.replay_tool.as_ref().map(|tool| tool.action.clone());
+                retained.outcome = entry.record.outcome.clone();
+                entry.reply = Some(reply);
                 entry.reply_bytes = size;
                 entry.cached_at = Some(Instant::now());
                 inner.cached_bytes += size;

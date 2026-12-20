@@ -15,6 +15,9 @@ pub(crate) enum Release {
     ProviderMetadata,
     StaticRefusal,
     Page(PageProof),
+    /// A picture that required covering an unreadable embedded page may be
+    /// sent on its original call, but the provider must not save its body.
+    CoveredPicture,
 }
 
 #[derive(Clone)]
@@ -44,8 +47,12 @@ impl Release {
         match self {
             Self::ProviderMetadata | Self::StaticRefusal => true,
             Self::Page(proof) => proof.is_live(),
-            Self::Unproven => false,
+            Self::Unproven | Self::CoveredPicture => false,
         }
+    }
+
+    pub(crate) fn retain_body(&self) -> bool {
+        !matches!(self, Self::CoveredPicture)
     }
 }
 
@@ -107,6 +114,13 @@ pub(super) fn track(row: &GrantUse, classification: Option<&Arc<ClassificationUs
 
 pub(crate) fn untracked_permission() {
     with_state(|state| state.incomplete = true);
+}
+
+pub(crate) fn covered_picture() {
+    with_state(|state| {
+        state.selected.clear();
+        state.reply = Release::CoveredPicture;
+    });
 }
 
 pub(crate) fn mark_page() -> Option<PageProof> {

@@ -378,7 +378,7 @@ async fn mixed_site_grants_filter_child_snapshot_text_by_its_own_peer() {
     }
 }
 
-fn red_png(size: u32) -> String {
+pub(super) fn red_png(size: u32) -> String {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, size, size);
     encoder.set_color(png::ColorType::Rgb);
@@ -390,7 +390,7 @@ fn red_png(size: u32) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn pixel(reply: &Value, x: usize, y: usize) -> [u8; 3] {
+pub(super) fn pixel(reply: &Value, x: usize, y: usize) -> [u8; 3] {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(reply["image"]["data_b64"].as_str().unwrap())
         .unwrap();
