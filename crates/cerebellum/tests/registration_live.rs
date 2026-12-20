@@ -21,6 +21,8 @@
 mod hang_guard;
 #[path = "support/managed_settings.rs"]
 mod managed_settings;
+#[path = "registration_live/status_timing.rs"]
+mod status_timing;
 mod support;
 use hang_guard::HANG_GUARD;
 
@@ -106,7 +108,7 @@ async fn route_call(
     epoch: u32,
     corr: u64,
     body: Value,
-) -> Frame {
+) -> (Frame, Instant) {
     let frame = Frame::build(
         FrameType::Request,
         cerebellum::control_flags(),
@@ -119,10 +121,11 @@ async fn route_call(
     write_frame(client, &frame)
         .await
         .expect("write route request");
+    let written = Instant::now();
     loop {
         let reply = next_frame(client).await;
         if (reply.header.channel, reply.header.corr) == (channel, corr) {
-            return reply;
+            return (reply, written);
         }
     }
 }
@@ -701,7 +704,11 @@ async fn serves_binds_health_and_outbound_routes(test: &str, registration_channe
     // on the nonce path. The display module fetches records itself, so
     // cerebellum never opens a route to it or sends it display.write.
     let (client, channel, epoch) = routes.first_mut().expect("a head route");
-    let (reply, elapsed) = browser_status(client, *channel, *epoch).await;
+    let (reply, timing) = browser_status(client, *channel, *epoch).await;
+    let elapsed = timing.status;
+    if reply.header.ty != FrameType::Response || elapsed >= ANSWER_BUDGET {
+        timing.report(&homes, path);
+    }
     assert_eq!(
         reply.header.ty,
         FrameType::Response,
@@ -739,10 +746,17 @@ async fn serves_binds_health_and_outbound_routes(test: &str, registration_channe
         fixture.display.binds.lock().await.try_recv().is_err(),
         "cerebellum opened a route to the display module"
     );
+    // Sample after the existing quiet period so the post-flush display write can finish.
+    timing.report(&homes, path);
 }
 
-async fn browser_status(client: &mut TcpStream, channel: u16, epoch: u32) -> (Frame, Duration) {
-    let catalog = route_call(
+async fn browser_status(
+    client: &mut TcpStream,
+    channel: u16,
+    epoch: u32,
+) -> (Frame, status_timing::RoundTrip) {
+    let catalog_start = Instant::now();
+    let (catalog, _) = route_call(
         client,
         channel,
         epoch,
@@ -750,6 +764,7 @@ async fn browser_status(client: &mut TcpStream, channel: u16, epoch: u32) -> (Fr
         json!({"name":"tool.catalog", "arguments":{}}),
     )
     .await;
+    let catalog_elapsed = catalog_start.elapsed();
     let catalog: cortexkit_role_tool_provider::catalog::CatalogAnswer =
         serde_json::from_slice(&catalog.body).expect("tool.catalog answers a catalog");
     let browser = catalog
@@ -764,8 +779,9 @@ async fn browser_status(client: &mut TcpStream, channel: u16, epoch: u32) -> (Fr
     )
     .encode()
     .unwrap();
+    let started_ms = cerebellum::wall_clock_ms_for_test();
     let started = Instant::now();
-    let reply = route_call(
+    let (reply, written) = route_call(
         client,
         channel,
         epoch,
@@ -773,12 +789,23 @@ async fn browser_status(client: &mut TcpStream, channel: u16, epoch: u32) -> (Fr
         json!({
             "name": "browser_use",
             "arguments": {"action": "status"},
-            "call_key": "registration-live-status",
+            "call_key": status_timing::CALL_KEY,
             "schema_pin": pin,
         }),
     )
     .await;
-    (reply, started.elapsed())
+    let status = started.elapsed();
+    let replied_ms = cerebellum::wall_clock_ms_for_test();
+    (
+        reply,
+        status_timing::RoundTrip {
+            catalog: catalog_elapsed,
+            status,
+            through_write: written.duration_since(started),
+            started_ms,
+            replied_ms,
+        },
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
