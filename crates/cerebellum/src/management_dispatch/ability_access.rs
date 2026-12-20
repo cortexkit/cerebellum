@@ -550,15 +550,31 @@ async fn dispatch(
             Ok(offer) => offer,
             Err(error) => return Ok(pick_refusal(error)),
         };
-    // A saved grant that picked a scope with an earlier meaning grants nothing
-    // for it, so it does not cover. Say so explicitly: that section is picked
-    // again from nothing, with no default, and the other picks still offered stay.
-    let pick_again = grant
-        .row
-        .as_ref()
-        .map(|row| row.scopes_to_pick_again(&version.reach))
+    // A saved grant, whether it still covers or not, comes back with explicit
+    // picks for the scopes it already named that would otherwise start from a
+    // default such as "All chats", and for any scope it picked with an earlier
+    // meaning (which grants nothing). These sections list exactly the saved
+    // picks still offered, or nothing, and preselect no default: a default is
+    // only for a scope this agent was never granted.
+    let saved = grant.row.as_ref();
+    let explicit: Vec<_> = saved
+        .map(|saved| {
+            let mut tokens = saved.scopes_to_pick_again(&version.reach);
+            for token in saved.scopes_granted_before(&version.reach) {
+                let key = token.info().scope_key;
+                let defaulted = offer
+                    .card_picks
+                    .sections
+                    .iter()
+                    .any(|section| section.key == key && !section.default.is_empty());
+                if defaulted && !tokens.contains(&token) {
+                    tokens.push(token);
+                }
+            }
+            tokens
+        })
         .unwrap_or_default();
-    offer.without_defaults(&pick_again);
+    offer.without_defaults(&explicit);
     let manifest = package.manifest();
     let mut result = json!({
         "ability": version.ability,
@@ -568,13 +584,11 @@ async fn dispatch(
         "acts": version.acts,
         "sections": offer.choice_sections(),
     });
-    if let Some(row) = row {
-        result["picks"] = surviving_ids(&offer, row, &version);
-    } else if let Some(saved) = grant.row.as_ref().filter(|_| !pick_again.is_empty()) {
-        let mut picks = surviving_ids(&offer, saved, &version);
-        for token in &pick_again {
+    if let Some(row) = row.or(saved.filter(|_| !explicit.is_empty())) {
+        let mut picks = surviving_ids(&offer, row, &version);
+        for token in &explicit {
             let key = token.info().scope_key;
-            if offer.card_picks.sections.iter().any(|s| s.key == key) {
+            if picks.get(key).is_none() && offer.card_picks.sections.iter().any(|s| s.key == key) {
                 picks[key] = json!([]);
             }
         }

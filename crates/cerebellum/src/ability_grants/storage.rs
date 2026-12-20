@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -20,9 +21,10 @@ struct Document {
 }
 
 #[derive(Serialize)]
-struct DocumentRef {
+struct DocumentRef<'a> {
     format: u64,
-    rows: Vec<GrantRow>,
+    /// Borrowed unless the row's store names differ on disk; see `scope_keys`.
+    rows: Vec<Cow<'a, GrantRow>>,
 }
 
 pub(super) struct Filesystem {
@@ -103,17 +105,12 @@ impl Filesystem {
     }
 
     pub(super) fn encode(rows: &Rows, platform: Platform) -> Result<Vec<u8>, StoreError> {
-        let rows = rows
-            .values()
-            .map(|row| {
-                let mut row = row.clone();
-                scope_keys::save(&mut row, platform);
-                row
-            })
-            .collect();
         serde_json::to_vec_pretty(&DocumentRef {
             format: ABILITY_GRANTS_FORMAT.version,
-            rows,
+            rows: rows
+                .values()
+                .map(|row| scope_keys::saved_form(row, platform))
+                .collect(),
         })
         .map_err(|error| StoreError::Write(io::Error::other(error)))
     }

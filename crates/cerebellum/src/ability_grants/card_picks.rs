@@ -137,9 +137,17 @@ impl OfferedPicks {
         self.targets.get(section)?.get(id)
     }
 
-    /// Preselect nothing in the sections of `tokens`. Used when a saved grant
-    /// picked one of them with an earlier meaning: the person picks it again,
-    /// rather than starting from a default such as "All chats".
+    /// Whether any section preselects options.
+    pub(crate) fn has_defaults(&self) -> bool {
+        self.card_picks
+            .sections
+            .iter()
+            .any(|section| !section.default.is_empty())
+    }
+
+    /// Preselect nothing in the sections of `tokens`. Used for scopes a saved
+    /// grant already named: the person picks there, rather than starting from
+    /// a default such as "All chats".
     pub(crate) fn without_defaults(&mut self, tokens: &[Token]) {
         let mut changed = false;
         for section in &mut self.card_picks.sections {

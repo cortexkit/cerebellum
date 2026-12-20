@@ -257,3 +257,42 @@ fn ambiguous_or_unknown_private_names_refuse_the_whole_file_on_macos() {
     let store = AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
     assert_unavailable(&store.snapshot(AGENT, CALENDAR).unwrap_err());
 }
+
+#[test]
+fn saving_borrows_every_row_whose_names_do_not_change() {
+    use crate::ability_grants::scope_keys::saved_form;
+    use std::borrow::Cow;
+
+    for platform in ALL_PLATFORMS {
+        let rows = decode(EARLIER_MACOS, platform).unwrap();
+        for (pair, row) in &rows {
+            let renamed = platform == Platform::MacOs && pair.ability != CALENDAR;
+            assert_eq!(
+                matches!(saved_form(row, platform), Cow::Owned(_)),
+                renamed,
+                "{platform:?} {pair:?}"
+            );
+        }
+    }
+    // A current row is copied only where its saved name differs.
+    let fresh = mail_row(&["ACCOUNT-1"]);
+    assert!(matches!(
+        saved_form(&fresh, Platform::MacOs),
+        Cow::Owned(_)
+    ));
+    for platform in [Platform::Windows, Platform::Linux] {
+        assert!(matches!(saved_form(&fresh, platform), Cow::Borrowed(_)));
+    }
+}
+
+#[test]
+fn a_refused_file_names_no_store_from_its_contents() {
+    let mut document: Value = serde_json::from_slice(EARLIER_MACOS).unwrap();
+    document["rows"][1]["reach"]["stores"] = json!(["macos:private-marker"]);
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let Err(StoreError::Malformed(error)) = decode(&bytes, Platform::MacOs) else {
+        panic!("refused");
+    };
+    let text = format!("{error} {error:?}");
+    assert!(!text.contains("private-marker"), "{text}");
+}

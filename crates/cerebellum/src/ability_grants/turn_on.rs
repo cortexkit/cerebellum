@@ -13,7 +13,7 @@ use std::time::Duration;
 use cerebellum_ability::package::Package;
 use tokio::time::Instant;
 
-use super::{card_picks::OfferedPicks, scope_keys, AbilityGrants, Pair, Reach, Stamp, StoreError};
+use super::{card_picks::OfferedPicks, AbilityGrants, Pair, Reach, Stamp, StoreError};
 use crate::ability_catalog::reconcile::CatalogIdentity;
 use crate::cingulate_client::{
     card::{self, ABILITY_TURN_ON_EXPIRES_MS},
@@ -170,20 +170,21 @@ impl AbilityGrants {
             })
         };
         let _filing_lock = lock.lock().await;
-        // A saved grant that picked a scope with an earlier meaning grants
-        // nothing for it. The card then preselects nothing there, so the
-        // person picks it again instead of accepting a default.
-        let pick_again = if !scope_keys::may_need_picking_again(&version.reach) {
-            Vec::new()
-        } else {
+        // A default such as "All chats" is only for a scope this agent was
+        // never granted. When a saved grant (current, narrower or saved by an
+        // earlier build) already named the scope, the card preselects nothing
+        // there, so the person picks it rather than accepting a default.
+        let granted_before = if offered.has_defaults() {
             let mut state = self.lock().map_err(FilingError::Store)?;
             let stored = self.load_locked(&mut state).map_err(FilingError::Store)?;
             self.snapshot_locked(&state, &stored, &pair)
                 .row
-                .map(|row| row.scopes_to_pick_again(&version.reach))
+                .map(|row| row.scopes_granted_before(&version.reach))
                 .unwrap_or_default()
+        } else {
+            Vec::new()
         };
-        offered.without_defaults(&pick_again);
+        offered.without_defaults(&granted_before);
         // A drain must not see the desk's registry entry before the returned
         // id is bound to the offer that supplies its picks.
         let settlement_lock = session.settlement_lock();
