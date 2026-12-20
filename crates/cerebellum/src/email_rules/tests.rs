@@ -11,6 +11,8 @@ use super::matching::{Evaluation, Path, Refusal, SendScope};
 use super::*;
 use crate::grant_revokes::FirstDrain;
 
+mod recovery;
+
 const SELF_ID: &str = "0123456789abcdef0123456789abcdef";
 const ACCOUNT: &str = "mail-1";
 const SENDER: &str = "Personal@example.test";
@@ -496,6 +498,29 @@ async fn only_successful_changes_withdraw_open_reviews_and_approved_is_one_use()
     );
     store.remove_review(review).await;
     assert!(store.state.lock().await.reviews.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_allow_replacement_does_not_restore_the_old_or_activate_the_new_allow() {
+    let disk = Disk::new();
+    let store = disk.open();
+    let old = add(&store, &RecipientScope::Anyone {}, Effect::Allow).await;
+    let recipients = RecipientScope::parse("exact", Some("Reader@example.org")).unwrap();
+    fail_next_directory_sync(&disk.rules);
+    let result = store
+        .add(
+            Add {
+                replaces: Some(&old.rule_id),
+                ..edit(&computer(), &[account(ACCOUNT, &[SENDER])], &recipients)
+            },
+            || true,
+        )
+        .await;
+    assert!(result.is_err(), "acknowledged an unsynced Mail replacement");
+    assert!(store.list(None).await.unwrap().is_empty());
+    drop(store);
+    assert!(disk.open().list(None).await.unwrap().is_empty());
 }
 
 #[cfg(unix)]

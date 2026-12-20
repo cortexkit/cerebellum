@@ -141,6 +141,27 @@ pub(crate) enum Error {
     Stopped,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddError {
+    Normal(Error),
+    SaveUnconfirmed,
+}
+
+impl From<Error> for AddError {
+    fn from(error: Error) -> Self {
+        Self::Normal(error)
+    }
+}
+
+impl AddError {
+    fn ordinary(self) -> Error {
+        match self {
+            Self::Normal(error) => error,
+            Self::SaveUnconfirmed => Error::Unavailable,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ReviewedAccount {
     pub(crate) mail_account_id: String,
@@ -159,6 +180,9 @@ pub(crate) struct Add<'a> {
 #[derive(Default)]
 struct State {
     memory: Vec<Rule>,
+    // Keep the safe rows even if a failed cleanup already removed the pending
+    // file. No send may use the primary rules until recovery is durable.
+    recovery: Option<Vec<Rule>>,
     reviews: HashMap<String, matching::PendingReview>,
 }
 
@@ -196,8 +220,8 @@ impl Store {
     }
 
     pub(crate) async fn list(&self, agent: Option<&str>) -> Result<Vec<Rule>, Error> {
-        let state = self.state.lock().await;
-        let (mut rows, _) = self.storage.read(&state.memory)?;
+        let mut state = self.state.lock().await;
+        let (mut rows, _) = self.storage.load(&mut state, || true)?;
         if let Some(agent) = agent {
             rows.retain(|row| row.agent_id == agent);
         }
@@ -222,12 +246,18 @@ impl Store {
         add: Add<'_>,
         request_live: impl FnOnce() -> bool,
     ) -> Result<Vec<Rule>, Error> {
+        self.add_for_settings(add, request_live)
+            .await
+            .map_err(AddError::ordinary)
+    }
+
+    pub(crate) async fn add_for_settings(
+        &self,
+        add: Add<'_>,
+        request_live: impl FnOnce() -> bool,
+    ) -> Result<Vec<Rule>, AddError> {
         let mut state = self.state.lock().await;
-        let read = self.storage.read(&state.memory);
-        if !request_live() {
-            return Err(Error::Stopped);
-        }
-        let (mut rows, present) = read?;
+        let (mut rows, present) = self.storage.load(&mut state, request_live)?;
         // The caller read the replaced rule's effect before this lock (to
         // decide which confirmation to ask for). Checking here only that the
         // id is still present is enough, because a rule id's effect never
@@ -248,7 +278,7 @@ impl Store {
                     && valid_unique_addresses(&account.addresses, &mut addresses)
             })
         {
-            return Err(Error::Unavailable);
+            return Err(Error::Unavailable.into());
         }
 
         let created_at = crate::wall_clock_ms();
@@ -274,18 +304,36 @@ impl Store {
                     .chain(&created)
                     .any(|existing| existing.rule_id == row.rule_id)
             {
-                return Err(Error::Unavailable);
+                return Err(Error::Unavailable.into());
             }
             created.push(row);
         }
+        let safe = rows
+            .iter()
+            .enumerate()
+            .filter(|(index, row)| Some(*index) != replaced || row.effect == Effect::Block)
+            .map(|(_, row)| row)
+            .chain(created.iter().filter(|row| row.effect == Effect::Block))
+            .cloned()
+            .collect();
         let replaced = replaced.map(|index| rows.remove(index));
         rows.extend(created.iter().cloned());
-        // An addition or replacement takes effect at rename, even if the
-        // subsequent directory sync fails.
-        self.storage.write(&mut state.memory, rows, present)?;
-        for row in created.iter().chain(replaced.as_ref()) {
-            state.withdraw_reviews(row);
+        let saved = self.storage.write(&mut state, safe, rows, present);
+        for row in &created {
+            if saved.is_ok()
+                || (saved == Err(AddError::SaveUnconfirmed) && row.effect == Effect::Block)
+            {
+                state.withdraw_reviews(row);
+            }
         }
+        if let Some(row) = &replaced {
+            if saved.is_ok()
+                || (saved == Err(AddError::SaveUnconfirmed) && row.effect == Effect::Allow)
+            {
+                state.withdraw_reviews(row);
+            }
+        }
+        saved?;
         Ok(created)
     }
 
@@ -297,7 +345,7 @@ impl Store {
         check: DenialCheck,
     ) -> Result<Removal, Error> {
         let mut state = self.state.lock().await;
-        let (mut rows, present) = self.storage.read(&state.memory)?;
+        let (mut rows, present) = self.storage.load(&mut state, || true)?;
         let Some(index) = rows.iter().position(|row| row.rule_id == id) else {
             if present {
                 // A failed revoke may have left the rule visibly absent.
@@ -309,12 +357,18 @@ impl Store {
         if rows[index].effect == Effect::Block && check != DenialCheck::Device {
             return Ok(Removal::KeptDenial);
         }
+        let mut safe = rows.clone();
         let removed = rows.remove(index);
-        let published = self.storage.write(&mut state.memory, rows, present)?;
-        // Reviews must reflect the visible withdrawal even if the revoke
-        // cannot be confirmed yet.
-        state.withdraw_reviews(&removed);
-        published.directory_sync?;
+        if removed.effect == Effect::Allow {
+            safe.remove(index);
+        }
+        let saved = self.storage.write(&mut state, safe, rows, present);
+        if saved.is_ok()
+            || (saved == Err(AddError::SaveUnconfirmed) && removed.effect == Effect::Allow)
+        {
+            state.withdraw_reviews(&removed);
+        }
+        saved.map_err(AddError::ordinary)?;
         Ok(Removal::Removed)
     }
 

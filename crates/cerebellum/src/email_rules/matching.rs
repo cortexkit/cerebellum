@@ -171,7 +171,7 @@ impl Store {
                     .map_err(|_| Refusal::Expired)?;
                 let (rows, _) = self
                     .storage
-                    .read(&state.memory)
+                    .load(&mut state, || true)
                     .map_err(|_| Refusal::RulesUnavailable)?;
                 if Instant::now() >= cutoff {
                     return Err(Refusal::Expired);
@@ -244,12 +244,12 @@ impl Store {
         &self,
         cutoff: Instant,
     ) -> Result<CommitRules<'_>, Refusal> {
-        let state = tokio::time::timeout_at(cutoff, self.state.lock())
+        let mut state = tokio::time::timeout_at(cutoff, self.state.lock())
             .await
             .map_err(|_| Refusal::Expired)?;
         let rows = self
             .storage
-            .read(&state.memory)
+            .load(&mut state, || true)
             .map(|(rows, _)| rows)
             .map_err(|_| Refusal::RulesUnavailable);
         if Instant::now() >= cutoff {
@@ -271,11 +271,13 @@ impl Store {
         if Instant::now() >= cutoff {
             return Err(Refusal::Expired);
         }
+        if state.recovery.is_some() {
+            return Err(Refusal::RulesUnavailable);
+        }
         let memory = state.memory.clone();
         let owner = Arc::clone(owner);
-        let mut read = tokio::task::spawn_blocking(move || {
-            store(&owner).storage.read(&memory).map(|(rows, _)| rows)
-        });
+        let mut read =
+            tokio::task::spawn_blocking(move || store(&owner).storage.read_for_issue(&memory));
         let rows = match tokio::time::timeout_at(cutoff, &mut read).await {
             Ok(result) => result
                 .map_err(|_| Refusal::RulesUnavailable)?
