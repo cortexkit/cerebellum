@@ -3,6 +3,7 @@
 //! Decoding validates only the request. A decoded change says nothing about
 //! the caller's authority, the place, or the current state of an item.
 
+pub mod approval;
 mod input;
 pub mod target;
 
