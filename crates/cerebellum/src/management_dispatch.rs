@@ -3,6 +3,8 @@ use super::*;
 pub(crate) mod ability_access;
 pub(crate) mod browser_detect;
 pub(crate) mod operator_confirmation;
+#[cfg(test)]
+mod permission_status;
 
 /// Whether the management dispatcher has an explicit arm for this operation.
 pub fn dispatchable_management_operation(name: &str) -> bool {
