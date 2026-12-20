@@ -441,6 +441,15 @@ pub(super) async fn handle_control_request(
             if let Some(head) = head {
                 accepted_facts = accepted_facts.with_codemode_head(&head);
             }
+            // Only a fully admitted bind changes who the flow acts for. End
+            // the prior conversation before the new route can serve calls.
+            if let Some(planes) = planes.filter(|_| accepted_facts.flow_id.is_some()) {
+                let stamp = accepted_facts.scope.as_ref().expect("flow has a scope");
+                let previous = planes
+                    .scopes
+                    .note_flow_acting(stamp, &accepted_facts.identity.conversation_key);
+                scope_watch::end_conversations_at_bind(planes, &previous).await;
+            }
             route_bindings.insert(route_channel, epoch, accepted_facts);
             // Accept the bind — capability scope is checked at dispatch time.
             ModuleControlResponse::RouteBindAck {}
