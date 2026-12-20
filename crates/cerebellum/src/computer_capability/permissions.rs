@@ -334,6 +334,34 @@ fn missing_permission_remedy(service: PermissionService) -> String {
     format!("Verify that {facility} is available in the active Linux desktop session")
 }
 
+#[cfg(all(test, target_os = "macos"))]
+use cerebellum_computer::platform::native::{
+    probe_setup_permissions, SetupPermission, SetupPermissionStatus,
+};
+
+#[cfg(all(test, target_os = "macos"))]
+impl super::RunningComputerPlane {
+    /// Settings must never reuse the positive action cache. Look up only the
+    /// requested services and hold the work slot even if the caller goes away.
+    pub(crate) async fn setup_readings(
+        &self,
+        needs: Vec<SetupPermission>,
+    ) -> Result<std::collections::BTreeMap<SetupPermission, SetupPermissionStatus>, ()> {
+        let attribution = self
+            .permissions
+            .refresh
+            .as_ref()
+            .map(|r| r.attribution.responsible_process.clone());
+        let permit = self.serializer.permits.try_resolution().ok_or(())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            probe_setup_permissions(&needs, attribution.as_deref())
+        })
+        .await
+        .map_err(|_| ())
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn live_for_test() -> PermissionLivenessReport {
     PermissionLivenessReport::from_results(

@@ -10,6 +10,9 @@ use tokio::sync::mpsc;
 use super::ability_access;
 use crate::{AcceptedBindFacts, ModuleError, RouteSurface, TerminalArbiter};
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Row {
     Accessibility,
