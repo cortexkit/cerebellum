@@ -41,7 +41,7 @@ fn classic_fonso() -> AcceptedBindFacts {
     facts
 }
 
-fn worker() -> AcceptedBindFacts {
+pub(crate) fn worker() -> AcceptedBindFacts {
     let stamp = worker_stamp();
     let facts = bind_tool_scope(&stamp);
     assert!(stamp.attributes.agent_id.is_none());
@@ -49,7 +49,7 @@ fn worker() -> AcceptedBindFacts {
     facts
 }
 
-fn worker_head() -> Value {
+pub(crate) fn worker_head() -> Value {
     let mut head = live_head();
     head["scope"]["attributes"]["agent_id"] = json!(AGENT);
     head
@@ -95,6 +95,12 @@ async fn release(planes: &Planes) {
         call(planes, "agent_data.release", release).await,
         json!({"enforced":true})
     );
+}
+
+pub(crate) async fn release_fixture_agent(planes: &Planes) {
+    planes.agent_data.set_door(Arc::new(FakeDoor::default()));
+    prepare_export(planes).await;
+    release(planes).await;
 }
 
 fn assert_moved(reply: (FrameType, Value)) {
@@ -180,13 +186,23 @@ async fn release_waits_for_a_worker_already_in_its_consent_drain() {
         .expect("worker did not enter the consent drain")
         .unwrap();
 
+    let (entered, draining) = tokio::sync::oneshot::channel();
+    *planes.agent_data.released.before_drain_wait.lock().unwrap() = Some(entered);
     let mut releasing = Box::pin(release(&planes));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut releasing)
-            .await
-            .is_err(),
-        "release answered over the worker's running call"
-    );
+    tokio::time::timeout(HANG_GUARD, async {
+        tokio::select! {
+            biased;
+            () = &mut releasing => panic!("release answered over the worker's running call"),
+            result = draining => result.expect("release dropped the drain observer"),
+        }
+    })
+    .await
+    .expect("release did not reach its drain");
+    tokio::select! {
+        biased;
+        () = &mut releasing => panic!("release answered over the worker's running call"),
+        () = std::future::ready(()) => {},
+    }
     let head = bind_tool_scope(&head_stamp("release-probe", AGENT));
     assert!(planes.agent_data.admit_call(&head).is_err());
     assert_moved(invoke(&planes, 2, browser_status()).await);
