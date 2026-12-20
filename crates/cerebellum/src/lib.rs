@@ -4021,6 +4021,16 @@ async fn dispatch_resolved_route(
         frame.header.epoch,
         frame.header.corr,
     );
+    // A consent drain can write permissions. A moved agent must be refused
+    // before that work, and a call already admitted keeps its hold through dispatch.
+    let _released_hold = if facts.surface == RouteSurface::Tools {
+        match planes.agent_data.admit_call(facts) {
+            Ok(hold) => Some(hold),
+            Err(refusal) => return send_release_refusal(&frame, writer, refusal).await,
+        }
+    } else {
+        None
+    };
     let ability = facts.surface == RouteSurface::Tools && ability_use::is_request(&frame);
     if !ability && !browser_held::resuming() {
         if let Ok(live) = consent_drain::live_call(&frame, facts, planes) {
@@ -4071,7 +4081,9 @@ async fn dispatch_bound_route(
             Box::pin(ability_catalog::handle(&frame, writer, facts, planes)).await
         }
         // Boxed for the same stack-frame reason as the route worker's handler.
-        RouteSurface::Tools => Box::pin(handle_keyed_tool_request(frame, writer, planes)).await,
+        RouteSurface::Tools => {
+            Box::pin(handle_admitted_keyed_tool_request(frame, writer, planes)).await
+        }
         RouteSurface::Management => {
             Box::pin(handle_management_request(frame, writer, facts, planes)).await
         }

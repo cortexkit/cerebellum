@@ -13,6 +13,7 @@ mod carried_streams;
 mod fixture_replay;
 mod floor;
 mod released;
+mod released_admission;
 mod route_matrix;
 mod schema;
 mod serve;
