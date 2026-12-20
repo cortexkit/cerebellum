@@ -447,15 +447,13 @@ impl Participant {
                 )));
                 cut.refs = Some(refs.clone());
                 cut.payloads = payloads;
+                guard = self.arm_import(guard, &writes, &ref_ids(refs), id).await?;
                 json!({"items":items})
             }
             Op::Activate => {
-                previous_view = staging::activate(&mut document, &cut, id, marks)?;
-                // Arm only the current tombstones. They still refuse calls
-                // until a durable checkpoint proves this activation.
-                guard = self
-                    .arm_activation(guard, &writes, &ref_ids(refs), id, &document)
+                self.require_return_binding(&ref_ids(refs), id, &cut, &document)
                     .await?;
+                previous_view = staging::activate(&mut document, &cut, id, marks)?;
                 json!({})
             }
             Op::Abort => {
