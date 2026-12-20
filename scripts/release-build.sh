@@ -359,6 +359,12 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # (minted by SUBC after its source reviews;
 # audits/macos-ability-readers-review-key-eee514ae.md).
 
+# Private picture text on macOS is compiled out unless the reviewed source
+# matches. After review, insert one unquoted export directly below the anchor,
+# with 7 to 40 lowercase hex digits for the reviewed ancestor's Git SHA:
+#   export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=macos-picture-text-review/v1@<sha>
+# macOS picture-text review binding (leave unbound until reviewed).
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but
@@ -375,6 +381,12 @@ readonly REVIEWED_CARGO_COMMIT=3acc79c0c841844675bc53a605922dbfc441e750
 
 release_main() {
 cd -P "$(dirname "${BASH_SOURCE[0]}")/.."
+
+if [[ ${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION+x} == x &&
+      ! ${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION:-} =~ ^macos-picture-text-review/v1@[0123456789abcdef]{7,40}$ ]]; then
+  printf 'error: CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION must have the form macos-picture-text-review/v1@<7–40 lowercase hex digits>.\n' >&2
+  exit 1
+fi
 
 # Whether this build carries the macOS readers key, for the scripts that decide
 # whether the two reader helpers ship. A build without the key never launches

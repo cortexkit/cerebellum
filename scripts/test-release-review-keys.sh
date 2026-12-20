@@ -56,6 +56,7 @@ later_commit=$(git commit-tree 'HEAD^{tree}' -p "$build_commit" -m 'Unreviewed d
 key=CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION
 agent_key=CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
 takeover_key=CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
+picture_key=CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
 release_path="$PATH"
 if toolchain_rustc=$(rustup which rustc 2>/dev/null); then
   release_path="$(dirname "$toolchain_rustc"):$PATH"
@@ -107,6 +108,12 @@ accepts 'preflight-reached (<unset>)' \
   "$takeover_key=takeover-timed-approval-review/v1@$review_commit"
 refuses "$takeover_key (takeover-timed-approval-review/v1@$later_commit) does not name an ancestor" \
   "$takeover_key=takeover-timed-approval-review/v1@$later_commit"
+accepts 'preflight-reached (<unset>)' "$picture_key=macos-picture-text-review/v1@$review_commit"
+refuses "$picture_key (macos-picture-text-review/v1@$later_commit) does not name an ancestor" \
+  "$picture_key=macos-picture-text-review/v1@$later_commit"
+for invalid in '' "macos-picture-text-review/v2@$review_commit" macos-picture-text-review/v1@012abc; do
+  refuses "$picture_key must have the form" "$picture_key=$invalid"
+done
 
 touch untracked
 refuses 'release builds require a clean Git worktree'

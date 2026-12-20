@@ -413,7 +413,7 @@ impl CallRecords {
             entry.reply = Some(CachedReply {
                 frame: Arc::new(reply),
                 action: entry.replay_tool.as_ref().map(|tool| tool.action.clone()),
-                #[cfg(any(test, feature = "desk-probe"))]
+                #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
                 picture_text_original_len: None,
             });
             entry.reply_bytes = size;

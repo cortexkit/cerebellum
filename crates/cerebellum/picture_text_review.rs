@@ -1,0 +1,79 @@
+//! Inputs and release binding for the macOS picture-text review.
+
+pub(crate) const KEY: &str = "CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION";
+const PREFIX: &str = "macos-picture-text-review/v1@";
+pub(crate) const ANCHOR: &str =
+    "# macOS picture-text review binding (leave unbound until reviewed).\n";
+
+/// Bind whole source and release trees so new build inputs do not need to be
+/// added to a file-by-file inventory. Build.rs compares release-build.sh apart
+/// from the other scripts because it is where the key is bound.
+pub(crate) const PROTECTED_PATHS: &[&str] = &[
+    ":(top,icase,literal).cargo",
+    ".gitattributes",
+    ".github",
+    ".gitignore",
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates",
+    "engram-catalog.json",
+    "extension",
+    ":(top,icase,glob)rust-toolchain*",
+    "scripts",
+];
+
+/// An absent key leaves the reader unbound. Parse supplied values even on
+/// other targets to catch mistakes, but never attest those targets.
+pub(crate) fn reviewed_sha<'a>(
+    revision: Option<&'a str>,
+    target_os: &str,
+) -> Result<Option<&'a str>, &'static str> {
+    let Some(revision) = revision else {
+        return Ok(None);
+    };
+    let sha = revision
+        .strip_prefix(PREFIX)
+        .filter(|sha| {
+            (7..=40).contains(&sha.len())
+                && sha
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or("must have the form macos-picture-text-review/v1@<7–40 lowercase hex digits>")?;
+    Ok((target_os == "macos").then_some(sha))
+}
+
+/// The reviewed script must be unbound. A later copy can be identical or add
+/// exactly the export for the active revision immediately after its anchor.
+pub(crate) fn release_script_matches_review(
+    reviewed: &str,
+    current: &str,
+    sha: &str,
+) -> Result<(), &'static str> {
+    let mut anchors = reviewed
+        .match_indices(ANCHOR)
+        .filter(|(index, _)| *index == 0 || reviewed.as_bytes()[index - 1] == b'\n');
+    let (index, _) = anchors.next().ok_or("the reviewed anchor is missing")?;
+    if anchors.next().is_some() {
+        return Err("the reviewed anchor is not unique");
+    }
+    let export = format!("export {KEY}");
+    if reviewed
+        .lines()
+        .any(|line| line.trim_start().starts_with(&export))
+    {
+        return Err("the reviewed script must be unbound");
+    }
+    let (before, after) = reviewed.split_at(index + ANCHOR.len());
+    let binding = format!("{export}={PREFIX}{sha}\n");
+    if current == reviewed
+        || current
+            .strip_prefix(before)
+            .and_then(|tail| tail.strip_prefix(&binding))
+            == Some(after)
+    {
+        Ok(())
+    } else {
+        Err("only the exact export at the picture-text anchor may be added")
+    }
+}

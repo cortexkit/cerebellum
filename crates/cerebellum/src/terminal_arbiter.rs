@@ -536,7 +536,7 @@ impl RestoreCell {
     /// needed restoring. A `NotNeeded` decision after a real switch (for
     /// example, cleanup taking the obligation before the front) does not
     /// qualify.
-    #[cfg(any(test, feature = "desk-probe"))]
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     pub(crate) fn picture_restore_is_quiescent(&self) -> bool {
         use cerebellum_computer::dispatch::RestoreStatus;
         self.inner.try_lock().is_ok_and(|inner| {
@@ -1448,7 +1448,7 @@ pub(crate) struct TerminalState {
     /// `release` alone.
     restore: Option<Arc<RestoreCell>>,
     pub(crate) settlement: Option<PendingSettlement>,
-    #[cfg(any(test, feature = "desk-probe"))]
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     pub(crate) picture_text_receipt: Option<crate::tool_result::PictureTextReceiptCell>,
     /// Run once, under this state's lock, at the moment the terminal is
     /// chosen, then dropped. They hold this lock while they run, so each must
@@ -1580,7 +1580,7 @@ impl TerminalArbiter {
                 release: None,
                 restore: None,
                 settlement: None,
-                #[cfg(any(test, feature = "desk-probe"))]
+                #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
                 picture_text_receipt: None,
                 on_terminal: Vec::new(),
                 reply_watchers: Vec::new(),
@@ -2327,11 +2327,11 @@ pub(crate) async fn run_arbitrated_route(
             },
         }
     }
-    #[cfg(any(test, feature = "desk-probe"))]
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     let picture_text_receipt;
     let (chosen, silent, release, mut restore, pending) = {
         let mut state = terminal.state.lock().unwrap();
-        #[cfg(any(test, feature = "desk-probe"))]
+        #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
         {
             picture_text_receipt = state.picture_text_receipt.take();
         }
@@ -2515,7 +2515,7 @@ pub(crate) async fn run_arbitrated_route(
                 .picture_text_boundary_bytes_for_test
                 .set(chosen.body.len())
                 .unwrap();
-            #[cfg(any(test, feature = "desk-probe"))]
+            #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
             let chosen = crate::tool_result::finish_arbitrated_response_with_picture_text(
                 &planes,
                 &terminal.request,
@@ -2524,7 +2524,7 @@ pub(crate) async fn run_arbitrated_route(
                     .as_deref()
                     .and_then(std::sync::OnceLock::get),
             );
-            #[cfg(not(any(test, feature = "desk-probe")))]
+            #[cfg(not(any(test, feature = "desk-probe", macos_picture_text_reviewed)))]
             let chosen =
                 crate::tool_result::finish_arbitrated_response(&planes, &terminal.request, chosen);
             let _ = tokio::time::timeout_at(connection_end, async {

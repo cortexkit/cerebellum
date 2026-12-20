@@ -135,7 +135,7 @@ pub(crate) fn mint_reply(
     facts: &crate::AcceptedBindFacts,
     reply: &mut Value,
 ) {
-    #[cfg(any(test, feature = "desk-probe"))]
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     crate::tool_result::record_picture_mint(None);
     if reply.get("image").is_none() {
         return;
@@ -159,7 +159,7 @@ pub(crate) fn mint_reply(
         now_ms: crate::wall_clock_ms(),
     };
     if let Some(handle) = planes.image_handles.mint(reply, &capture) {
-        #[cfg(any(test, feature = "desk-probe"))]
+        #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
         if let Some(image_id) = reply["image"]["image_id"].as_str() {
             crate::tool_result::record_picture_mint(Some((image_id, &handle)));
         }
