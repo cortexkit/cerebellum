@@ -304,16 +304,108 @@ fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> Result<(), 
             Err(error) => return Err(ReplaceError::BeforeRename(error)),
         }
     };
+    #[cfg(test)]
+    let fault = replacement_faults::take(path);
+    #[cfg(test)]
+    let bytes = if fault == Some(replacement_faults::Fault::Write) {
+        &bytes[..bytes.len().min(1)]
+    } else {
+        bytes
+    };
     // On Windows File::sync_all calls FlushFileBuffers for this open temp.
-    let prepared = file.write_all(bytes).and_then(|()| file.sync_all());
+    let prepared = file.write_all(bytes).and_then(|()| {
+        #[cfg(test)]
+        if let Some(fault @ replacement_faults::Fault::Write) = fault {
+            return Err(replacement_faults::failure(&temporary, fault));
+        }
+        file.sync_all()
+    });
     drop(file);
-    let result = prepared
-        .map_err(ReplaceError::BeforeRename)
-        .and_then(|()| rename_prepared(&temporary, path));
+    let result = prepared.map_err(ReplaceError::BeforeRename).and_then(|()| {
+        #[cfg(test)]
+        if let Some(fault @ replacement_faults::Fault::Rename) = fault {
+            return Err(ReplaceError::BeforeRename(replacement_faults::failure(
+                &temporary, fault,
+            )));
+        }
+        rename_prepared(&temporary, path)
+    });
     if matches!(result, Err(ReplaceError::BeforeRename(_))) {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+#[cfg(test)]
+pub(crate) mod replacement_faults {
+    use std::{
+        cell::RefCell,
+        fmt, fs, io,
+        path::{Path, PathBuf},
+    };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum Fault {
+        Write,
+        Rename,
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct StagedFailure {
+        pub(crate) fault: Fault,
+        pub(crate) temporary: PathBuf,
+        pub(crate) bytes: Vec<u8>,
+    }
+
+    impl fmt::Display for StagedFailure {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "injected atomic replacement {:?} failure", self.fault)
+        }
+    }
+
+    impl std::error::Error for StagedFailure {}
+
+    thread_local! {
+        static FAULT: RefCell<Option<(PathBuf, Fault)>> = const { RefCell::new(None) };
+    }
+
+    /// Fail one replacement of this target during a synchronous call.
+    pub(crate) fn with_fault<T>(path: &Path, fault: Fault, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<(PathBuf, Fault)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FAULT.with(|current| current.replace(self.0.take()));
+            }
+        }
+        let _restore = Restore(FAULT.with(|current| current.replace(Some((path.into(), fault)))));
+        run()
+    }
+
+    pub(super) fn take(path: &Path) -> Option<Fault> {
+        FAULT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|(target, _)| target == path) {
+                slot.take().map(|(_, fault)| fault)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(super) fn failure(temporary: &Path, fault: Fault) -> io::Error {
+        // Read the actual temp before cleanup, not the bytes the writer meant to stage.
+        match fs::read(temporary) {
+            Ok(bytes) => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                StagedFailure {
+                    fault,
+                    temporary: temporary.into(),
+                    bytes,
+                },
+            ),
+            Err(error) => error,
+        }
+    }
 }
 
 #[cfg(not(windows))]

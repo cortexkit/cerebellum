@@ -122,17 +122,22 @@ impl Filesystem {
     }
 
     fn replace(&self, bytes: &[u8]) -> Result<(), ReplaceError> {
+        let path = self.path().map_err(ReplaceError::BeforeRename)?;
         #[cfg(test)]
-        if matches!(self.fault, Some(Fault::Write | Fault::Rename)) {
-            return Err(ReplaceError::BeforeRename(
-                io::ErrorKind::PermissionDenied.into(),
-            ));
+        {
+            use crate::private_content::replacement_faults::{self, Fault as ReplacementFault};
+            let fault = match self.fault {
+                Some(Fault::Write) => Some(ReplacementFault::Write),
+                Some(Fault::Rename) => Some(ReplacementFault::Rename),
+                _ => None,
+            };
+            if let Some(fault) = fault {
+                return replacement_faults::with_fault(path, fault, || {
+                    replace_atomically(path, bytes, sync_directory)
+                });
+            }
         }
-        replace_atomically(
-            self.path().map_err(ReplaceError::BeforeRename)?,
-            bytes,
-            sync_directory,
-        )
+        replace_atomically(path, bytes, sync_directory)
     }
 
     #[cfg(not(windows))]

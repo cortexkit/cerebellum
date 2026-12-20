@@ -245,59 +245,98 @@ fn permission_denial_corrupt_bytes_and_future_format_fail_closed() {
 }
 
 #[test]
-fn write_or_rename_failure_leaves_rows_bytes_generations_and_changes_alone() {
-    for fault in [Fault::Write, Fault::Rename] {
-        let home = DataHome::new();
-        let mut store = home.store(Some(MACHINE));
-        save(&store, row());
-        let mut other = row();
-        other.agent_id = "other".into();
-        save(&store, other.clone());
-        let before = snapshot(&store);
-        let contents = fs::read(home.path()).unwrap();
-        let mut updated = row();
-        updated.granted_at_ms = 9;
-        store.storage.fault = Some(fault);
+fn staged_failure_after_partial_write_leaves_the_store_unchanged() {
+    assert_staged_failure_keeps_store_unchanged(Fault::Write);
+}
 
-        for error in [
+#[test]
+fn staged_failure_after_sync_before_rename_leaves_the_store_unchanged() {
+    assert_staged_failure_keeps_store_unchanged(Fault::Rename);
+}
+
+fn assert_staged_failure_keeps_store_unchanged(fault: Fault) {
+    use crate::private_content::replacement_faults::{Fault as ReplacementFault, StagedFailure};
+
+    let home = DataHome::new();
+    let path = home.path();
+    let mut store = home.store(Some(MACHINE));
+    save(&store, row());
+    let mut other = row();
+    other.agent_id = "other".into();
+    save(&store, other.clone());
+    let before = snapshot(&store);
+    let contents = fs::read(&path).unwrap();
+    let mut updated = row();
+    updated.granted_at_ms = 9;
+    store.storage.fault = Some(fault);
+
+    let original: Value = serde_json::from_slice(&contents).unwrap();
+    let mut after_grant = original.clone();
+    after_grant["rows"][0]["granted_at_ms"] = json!(9);
+    let mut after_revoke = original.clone();
+    after_revoke["rows"].as_array_mut().unwrap().remove(0);
+    let mut after_removal = original;
+    after_removal["rows"] = json!([]);
+    for (error, expected) in [
+        (
             store.compare_and_write(updated, before.stamp).unwrap_err(),
-            store.revoke(AGENT, ABILITY).unwrap_err(),
-            remove_ability(&store).unwrap_err(),
-        ] {
-            assert!(
-                matches!(error, StoreError::Write(_)),
-                "{fault:?}: {error:?}"
-            );
-            assert_unavailable(&error);
-        }
-        let after = snapshot(&store);
+            after_grant,
+        ),
+        (store.revoke(AGENT, ABILITY).unwrap_err(), after_revoke),
+        (remove_ability(&store).unwrap_err(), after_removal),
+    ] {
+        assert_unavailable(&error);
+        let StoreError::Write(error) = error else {
+            panic!("expected a write error for {fault:?}, got {error:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let staged = error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<StagedFailure>())
+            .unwrap_or_else(|| panic!("{fault:?} must fail with evidence from the staged file"));
+        assert_ne!(staged.temporary, path);
+        assert_eq!(staged.temporary.parent(), path.parent());
         assert!(
-            after.row.is_none(),
-            "a row must not cover while removal is owed"
+            !staged.temporary.exists(),
+            "failed writes must remove their temp"
         );
-        assert_eq!(after.stamp.generation, before.stamp.generation);
-        assert_eq!(after.stamp.removal_epoch, before.stamp.removal_epoch + 1);
-        assert_eq!(
-            store.snapshot("other", ABILITY).unwrap().stamp.generation,
-            1
-        );
-        assert_eq!(fs::read(home.path()).unwrap(), contents);
-        assert_eq!(
-            fs::read_dir(home.path().parent().unwrap()).unwrap().count(),
-            1
-        );
-
-        drop(store);
-        let restarted = home.store(Some(MACHINE));
-        assert_eq!(
-            snapshot(&restarted),
-            Snapshot {
-                row: Some(row()),
-                stamp: Stamp::default()
+        match fault {
+            Fault::Write => {
+                assert_eq!(staged.fault, ReplacementFault::Write);
+                assert_eq!(staged.bytes, b"{");
             }
-        );
-        assert_eq!(restarted.rows_for_agent("other").unwrap(), vec![other]);
+            Fault::Rename => {
+                assert_eq!(staged.fault, ReplacementFault::Rename);
+                let prepared: Value = serde_json::from_slice(&staged.bytes).unwrap();
+                assert_eq!(prepared, expected);
+            }
+            Fault::Read => unreachable!(),
+        }
     }
+    let after = snapshot(&store);
+    assert!(
+        after.row.is_none(),
+        "a row must not cover while removal is owed"
+    );
+    assert_eq!(after.stamp.generation, before.stamp.generation);
+    assert_eq!(after.stamp.removal_epoch, before.stamp.removal_epoch + 1);
+    assert_eq!(
+        store.snapshot("other", ABILITY).unwrap().stamp.generation,
+        1
+    );
+    assert_eq!(fs::read(&path).unwrap(), contents);
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+
+    drop(store);
+    let restarted = home.store(Some(MACHINE));
+    assert_eq!(
+        snapshot(&restarted),
+        Snapshot {
+            row: Some(row()),
+            stamp: Stamp::default()
+        }
+    );
+    assert_eq!(restarted.rows_for_agent("other").unwrap(), vec![other]);
 }
 
 #[test]
