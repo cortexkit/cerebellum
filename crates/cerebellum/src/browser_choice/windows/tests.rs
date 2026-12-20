@@ -347,6 +347,11 @@ fn journal_intent(home: &Path, sequence: u64) -> AuthorizedLaunchIntent {
 #[tokio::test]
 async fn windows_automatic_checks_deadline_and_cancellation_before_creation() {
     let _serial = SERVICE_TESTS.lock().await;
+    let launch_ms = BrowserTiming::default()
+        .into_pathless_config()
+        .launch_handshake_deadline_ms;
+    assert_eq!(launch_ms, 20_000);
+    assert!(launch_ms <= crate::budgets::BROWSER_LAUNCH_MS);
     for (cancel_at_gate, expected) in [
         (true, json!({"outcome":"launch_cancelled"})),
         (
@@ -370,7 +375,7 @@ async fn windows_automatic_checks_deadline_and_cancellation_before_creation() {
                 let at_creation = at_creation.clone();
                 move || {
                     if !cancel_at_gate && at_creation.load(Ordering::SeqCst) {
-                        start + Duration::from_secs(10)
+                        start + Duration::from_millis(launch_ms)
                     } else {
                         start
                     }
