@@ -35,7 +35,7 @@ impl Participant {
         }
     }
 
-    fn begin_destructive_io(&self) -> impl Drop + use<> {
+    pub(in crate::agent_data) fn begin_destructive_io(&self) -> impl Drop + use<> {
         struct Finish(tokio::sync::watch::Sender<bool>);
         impl Drop for Finish {
             fn drop(&mut self) {
@@ -51,14 +51,16 @@ impl Participant {
         marks: &Arc<PrivateContent>,
         writes: &WriteContext,
         request: &Request,
-    ) -> Outcome<(Guard, Document)> {
+    ) -> Outcome<(Guard, Document, bool)> {
         let Some(path) = self.path.clone() else {
             let mut guard = self.lock_checkpoint(request.op()).await?;
             guard.generation += 1;
             let loaded = self.read_now(&guard.document);
             let view = loaded.as_ref().ok().map(Document::activated_view);
             writes.publish_read(|| marks.publish_activated(view))?;
-            return Ok((guard, loaded?));
+            let document = loaded?;
+            self.released.project(&document);
+            return Ok((guard, document, false));
         };
         loop {
             let guard = self.lock_checkpoint(request.op()).await?;
@@ -133,12 +135,15 @@ impl Participant {
                 Err(_) if replay => return Err(writes.unknown_outcome()),
                 Err(error) => return Err(error.into()),
             };
+            let _ = self.released.refresh(self.released_path().as_deref()).await;
+            self.released.project(&document);
             #[cfg(unix)]
             if pending {
                 // This read synced the same pending write. The detached
                 // confirmation only syncs the directory and cannot publish.
                 guard.confirming = None;
             }
+            let mut protected_replay = false;
             if let Some(key) = guard.pending.take().filter(|_| replay) {
                 let cut = request.cut_id().expect("final write has a cut");
                 let saved = document
@@ -149,9 +154,11 @@ impl Participant {
                     // The surviving image has no result for this request.
                     // Let the usual refusal or fresh-write path decide it.
                     writes.release_outcome();
+                } else {
+                    protected_replay = true;
                 }
             }
-            return Ok((guard, document));
+            return Ok((guard, document, protected_replay));
         }
     }
 
@@ -219,6 +226,7 @@ impl Participant {
         let home = self.data_home.clone();
         let worker_marks = Arc::clone(marks);
         let worker_writes = writes.clone();
+        let released = Arc::clone(&self.released);
         let io = path.as_ref().map(|_| self.begin_destructive_io());
         let saved = tokio::task::spawn_blocking(move || -> Outcome<Saved> {
             let _io = io;
@@ -243,6 +251,7 @@ impl Participant {
                     marks.publish_activated(Some(document.activated_view()));
                 }
                 guard.document = document.clone();
+                released.project(&document);
                 return Ok(Saved::Durable(guard, document));
             };
             prepare_file(&path, home.as_deref(), &guard, &document, writes)?;
@@ -308,6 +317,7 @@ impl Participant {
                         }
                     }
                     publish_final(&path, &document, marks, closed);
+                    released.project(&document);
                     guard.pending = None;
                 }
             }
@@ -394,6 +404,7 @@ impl Participant {
         };
         #[cfg(not(test))]
         publish_final(path, &document, marks, closed);
+        self.released.project(&document);
         guard.pending = None;
         guard.wrote_v3 |= document.is_version_3();
         Ok((guard, document))

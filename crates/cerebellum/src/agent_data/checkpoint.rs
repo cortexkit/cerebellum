@@ -225,10 +225,10 @@ impl Participant {
     pub(crate) fn publish_view_at_start(&self, marks: &PrivateContent) {
         match self.state.try_lock() {
             Ok(guard) => {
-                let view = self
-                    .read_now(&guard.document)
-                    .ok()
-                    .map(|doc| doc.activated_view());
+                let view = self.read_now(&guard.document).ok().map(|doc| {
+                    self.released.project(&doc);
+                    doc.activated_view()
+                });
                 marks.publish_activated(view);
             }
             Err(_) => marks.publish_activated(None),
@@ -279,8 +279,7 @@ impl Participant {
                     hook();
                 }
             }
-            let loaded = read_synced(&path, &participant.directory_synced)
-                .map(|document| document.activated_view());
+            let loaded = read_synced(&path, &participant.directory_synced);
             #[cfg(test)]
             {
                 let hook = participant.after_retry_read.lock().unwrap().take();
@@ -290,10 +289,11 @@ impl Participant {
             }
             // A timed-out read can finish after a move has published a newer
             // view. Never publish if a request took over since the read began.
-            if let Ok(view) = loaded {
+            if let Ok(document) = loaded {
                 if let Ok(guard) = participant.state.try_lock() {
                     if guard.generation == generation {
-                        marks.publish_activated(Some(view));
+                        marks.publish_activated(Some(document.activated_view()));
+                        participant.released.project(&document);
                     }
                 }
             }

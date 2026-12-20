@@ -7,11 +7,14 @@
 
 use super::*;
 use crate::private_content_marks_tests::{bind_tool_scope, head_stamp};
+use checkpoint::replacement::faults::{self, Point};
+use std::io;
 
 const BACK: &str = "dddddddddddddddddddddddddddddddd";
 const ARCHIVE_ID: &str = "0123456789abcdef0123456789abcdef";
 const HOLDER_BOX: &str = "0123456789abcdef0123456789abcdef";
 const OTHER: &str = "agent-y";
+const NEXT: &str = "ffffffffffffffffffffffffffffffff";
 const COMPUTER_MESSAGE: &str = "This Fonso now lives on another computer, so Browser and \
                                 Computer Use here doesn't run its calls.";
 const ARCHIVE_MESSAGE: &str =
@@ -92,6 +95,356 @@ fn released_file(scratch: &Scratch) -> PathBuf {
         .join(crate::agent_data::released::FILE_NAME)
 }
 
+fn stored(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn tombstone(cut: &str) -> Value {
+    json!({"cut":cut,"to":"computer"})
+}
+
+fn armed(cut: &str, incoming: &str) -> Value {
+    let mut entry = tombstone(cut);
+    entry["pending_activation"] = json!(incoming);
+    entry
+}
+
+async fn assert_moved(planes: &Planes, channel: u16) {
+    let (ty, reply) = tool_call(planes, channel).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "agent_moved", "{reply}");
+}
+
+async fn pending_return(scratch: &Scratch, door: &Arc<FakeDoor>) -> (Planes, Value) {
+    let planes = durable_planes(scratch, door);
+    bind(&planes, 2, AGENT);
+    prepare_and_export(&planes).await;
+    call(&planes, "agent_data.release", to_computer()).await;
+    let back = import(&planes, door, BACK, None).await;
+    (planes, back)
+}
+
+#[tokio::test]
+async fn activation_write_failure_keeps_a_released_agent_refused_after_restart() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let (planes, back) = pending_return(&scratch, &door).await;
+
+    let fault = faults::install(planes.agent_data.path.as_ref().unwrap(), |point| {
+        if point == Point::BeforeReplace {
+            Err(io::Error::other("activation checkpoint was not replaced"))
+        } else {
+            Ok(())
+        }
+    });
+    let (ty, reply) = wire(
+        &planes,
+        facts("entorhinal"),
+        json!({"method":"agent_data.activate","params":back}),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "unavailable");
+    assert_moved(&planes, 2).await;
+    drop(fault);
+    drop(planes);
+
+    let restarted = durable_planes(&scratch, &door);
+    let moving = bind(&restarted, 2, AGENT);
+    assert_moved(&restarted, 2).await;
+    assert_eq!(
+        call(&restarted, "agent_data.status", back.clone()).await,
+        json!({"step":"imported"})
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            call(&restarted, "agent_data.activate", back.clone()).await,
+            json!({})
+        );
+        assert!(admitted(&restarted, &moving));
+    }
+}
+
+#[tokio::test]
+async fn failure_before_final_authorization_refuses_tools_and_abort_clears_the_marker() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let (planes, back) = pending_return(&scratch, &door).await;
+    let path = planes.agent_data.path.as_ref().unwrap();
+    let before = std::fs::read(path).unwrap();
+    let record = released_file(&scratch);
+    let arm_fault = faults::install(&record, |point| {
+        if point == Point::BeforeReplace {
+            Err(io::Error::other("could not persist the activation marker"))
+        } else {
+            Ok(())
+        }
+    });
+    let body = json!({"method":"agent_data.activate","params":back});
+    let (ty, reply) = wire(&planes, facts("entorhinal"), body.clone()).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "unavailable");
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(stored(&record)["agents"][AGENT], tombstone(CUT));
+    assert_moved(&planes, 2).await;
+    drop(arm_fault);
+
+    let observed = record.clone();
+    let fault = faults::install(path, move |point| {
+        if point == Point::BeforeFinalAuthorization {
+            assert_eq!(stored(&observed)["agents"][AGENT], armed(CUT, BACK));
+            Err(io::Error::other("stopped before final authorization"))
+        } else {
+            Ok(())
+        }
+    });
+    let (ty, reply) = wire(&planes, facts("entorhinal"), body).await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "unavailable");
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_moved(&planes, 2).await;
+    drop(fault);
+
+    call(&planes, "agent_data.abort", back).await;
+    assert_eq!(stored(&record)["agents"][AGENT], tombstone(CUT));
+    assert_moved(&planes, 2).await;
+}
+
+#[tokio::test]
+async fn durable_activation_is_open_at_startup_even_when_compaction_failed_after_save() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let (planes, back) = pending_return(&scratch, &door).await;
+    let record = released_file(&scratch);
+    let observed = record.clone();
+    let fault = faults::install(&record, move |point| {
+        if point == Point::BeforeReplace && stored(&observed)["agents"][AGENT] == armed(CUT, BACK) {
+            Err(io::Error::other("compaction did not replace the record"))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(
+        call(&planes, "agent_data.activate", back.clone()).await,
+        json!({})
+    );
+    assert_eq!(stored(&record)["agents"][AGENT], armed(CUT, BACK));
+    assert!(admitted(&planes, &bind(&planes, 2, AGENT)));
+    drop(planes);
+    drop(fault);
+
+    let survivor = std::fs::read(&record).unwrap();
+    let restarted = durable_planes(&scratch, &door);
+    assert!(admitted(&restarted, &bind(&restarted, 2, AGENT)));
+    drop(restarted);
+
+    // A replay can also reconcile after a startup record read failed.
+    std::fs::write(&record, b"{not json").unwrap();
+    let restarted = durable_planes(&scratch, &door);
+    let moving = bind(&restarted, 2, AGENT);
+    assert_moved(&restarted, 2).await;
+    std::fs::write(&record, survivor).unwrap();
+    assert_eq!(
+        call(&restarted, "agent_data.activate", back).await,
+        json!({})
+    );
+    assert!(admitted(&restarted, &moving));
+    assert_eq!(stored(&record), json!({"v":1,"agents":{}}));
+}
+
+#[tokio::test]
+async fn only_the_released_agents_named_by_the_activation_get_armed() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let planes = durable_planes(&scratch, &door);
+    const LOCAL: &str = "agent-z";
+    let mut both = cut(CUT);
+    both["refs"] = json!([{"ref_kind":"agent","ref":AGENT},{"ref_kind":"agent","ref":OTHER}]);
+    for op in ["agent_data.prepare", "agent_data.export"] {
+        call(&planes, op, both.clone()).await;
+    }
+    let mut release = to_computer();
+    release["refs"] = both["refs"].clone();
+    call(&planes, "agent_data.release", release).await;
+
+    let mut back = cut(BACK);
+    back["refs"] = json!([{"ref_kind":"agent","ref":AGENT},{"ref_kind":"agent","ref":LOCAL}]);
+    door.sealed.lock().unwrap().insert(BACK.into(), json!([]));
+    call(&planes, "agent_data.import", back.clone()).await;
+
+    let record = released_file(&scratch);
+    let observed = record.clone();
+    let _fault = faults::install(planes.agent_data.path.as_ref().unwrap(), move |point| {
+        if point == Point::BeforeReplace {
+            assert_eq!(
+                stored(&observed)["agents"],
+                json!({
+                    (AGENT):armed(CUT, BACK),
+                    (OTHER):tombstone(CUT),
+                })
+            );
+        }
+        Ok(())
+    });
+    call(&planes, "agent_data.activate", back).await;
+    assert_eq!(stored(&record)["agents"], json!({(OTHER):tombstone(CUT)}));
+    assert!(admitted(&planes, &bind(&planes, 2, AGENT)));
+    assert!(admitted(&planes, &bind(&planes, 3, LOCAL)));
+    bind(&planes, 4, OTHER);
+    assert_moved(&planes, 4).await;
+
+    // A surviving marker is not proof for an agent absent from the saved refs.
+    std::fs::write(
+        &record,
+        json!({"v":1,"agents":{(OTHER):armed(CUT, BACK)}}).to_string(),
+    )
+    .unwrap();
+    let restarted = durable_planes(&scratch, &door);
+    bind(&restarted, 4, OTHER);
+    assert_moved(&restarted, 4).await;
+}
+
+#[tokio::test]
+async fn a_new_release_survives_old_activation_replay_and_a_changed_request_after_restart() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let (planes, back) = pending_return(&scratch, &door).await;
+    call(&planes, "agent_data.activate", back.clone()).await;
+    for op in ["agent_data.prepare", "agent_data.export"] {
+        call(&planes, op, cut(NEXT)).await;
+    }
+    let mut later = to_computer();
+    later["cutId"] = json!(NEXT);
+    call(&planes, "agent_data.release", later).await;
+    let record = released_file(&scratch);
+    assert_eq!(stored(&record)["agents"][AGENT], tombstone(NEXT));
+    assert_eq!(
+        call(&planes, "agent_data.activate", back.clone()).await,
+        json!({})
+    );
+    assert_moved(&planes, 2).await;
+    drop(planes);
+
+    let restarted = durable_planes(&scratch, &door);
+    bind(&restarted, 2, AGENT);
+    assert_eq!(
+        call(&restarted, "agent_data.activate", back.clone()).await,
+        json!({})
+    );
+    let mut changed = back;
+    changed["sourceCutId"] = json!(CUT);
+    let (ty, reply) = wire(
+        &restarted,
+        facts("entorhinal"),
+        json!({"method":"agent_data.activate","params":changed}),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "id_reused");
+    assert_moved(&restarted, 2).await;
+    assert_eq!(stored(&record)["agents"][AGENT], tombstone(NEXT));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_save_refuses_tools_until_status_can_sync_and_read_the_checkpoint() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let (planes, back) = pending_return(&scratch, &door).await;
+    let path = planes.agent_data.path.as_ref().unwrap();
+    let fault = faults::install(path, |point| match point {
+        Point::AfterRename | Point::Sync => Err(io::Error::other("checkpoint sync failed")),
+        _ => Ok(()),
+    });
+    let request = Request::decode("agent_data.activate", &back).unwrap();
+    assert!(matches!(
+        planes
+            .agent_data
+            .execute(&planes.private_content, request)
+            .await,
+        Err(Failure::Silent)
+    ));
+    assert_eq!(stored(path)["cuts"][BACK]["step"], "activated");
+    assert_eq!(
+        stored(&released_file(&scratch))["agents"][AGENT],
+        armed(CUT, BACK)
+    );
+    assert_moved(&planes, 2).await;
+    let (ty, reply) = wire(
+        &planes,
+        facts("entorhinal"),
+        json!({"method":"agent_data.status","params":back}),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "unavailable");
+    assert_moved(&planes, 2).await;
+    drop(fault);
+
+    assert_eq!(
+        call(&planes, "agent_data.status", back.clone()).await,
+        json!({"step":"activated"})
+    );
+    assert!(admitted(&planes, &bind(&planes, 2, AGENT)));
+    assert_eq!(call(&planes, "agent_data.activate", back).await, json!({}));
+    assert_eq!(stored(&released_file(&scratch)), json!({"v":1,"agents":{}}));
+}
+
+#[tokio::test]
+async fn dropped_activation_keeps_compaction_serialized_against_a_later_release() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let (planes, back) = pending_return(&scratch, &door).await;
+    for op in ["agent_data.prepare", "agent_data.export"] {
+        call(&planes, op, cut(NEXT)).await;
+    }
+    let record = released_file(&scratch);
+    let observed = record.clone();
+    let (entered, at_compaction) = tokio::sync::oneshot::channel();
+    let (finish, wait) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(Some((entered, wait)));
+    let fault = faults::install(&record, move |point| {
+        if point == Point::BeforeReplace && stored(&observed)["agents"][AGENT] == armed(CUT, BACK) {
+            let gate = gate.lock().unwrap().take();
+            if let Some((entered, wait)) = gate {
+                entered.send(()).unwrap();
+                wait.recv_timeout(crate::test_support::HANG_GUARD).unwrap();
+            }
+        }
+        Ok(())
+    });
+    let worker_planes = planes.clone();
+    let activate = back.clone();
+    let task =
+        tokio::spawn(async move { call(&worker_planes, "agent_data.activate", activate).await });
+    tokio::time::timeout(crate::test_support::HANG_GUARD, at_compaction)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+
+    let mut later = to_computer();
+    later["cutId"] = json!(NEXT);
+    let (ty, reply) = wire(
+        &planes,
+        facts("entorhinal"),
+        json!({"method":"agent_data.release","params":later}),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "unavailable");
+    assert_eq!(stored(&record)["agents"][AGENT], armed(CUT, BACK));
+    finish.send(()).unwrap();
+    // Status takes the lock after the detached worker and only probes liveness.
+    call(&planes, "agent_data.status", back.clone()).await;
+    drop(fault);
+
+    assert_eq!(call(&planes, "agent_data.activate", back).await, json!({}));
+    call(&planes, "agent_data.release", later).await;
+    assert_eq!(stored(&record)["agents"][AGENT], tombstone(NEXT));
+    assert_moved(&planes, 2).await;
+}
+
 #[tokio::test]
 async fn a_release_refuses_the_agents_later_tool_calls_for_either_target() {
     for (release, message) in [
@@ -163,6 +516,214 @@ async fn the_refusal_survives_a_restart() {
             json!({"enforced":true})
         );
     }
+}
+
+#[tokio::test]
+async fn release_interrupted_at_drain_keeps_the_block_but_not_the_receipt_after_restart() {
+    for (release, to, restore_from) in [
+        (to_computer(), "computer", None),
+        (to_archive(), "archive", Some(CUT)),
+    ] {
+        let scratch = Scratch::new();
+        let door = Arc::new(FakeDoor::default());
+        let planes = durable_planes(&scratch, &door);
+        let moving = bind(&planes, 2, AGENT);
+        prepare_and_export(&planes).await;
+        let running = planes.agent_data.admit_call(&moving).unwrap();
+        let (entered, draining) = tokio::sync::oneshot::channel();
+        *planes.agent_data.released.before_drain_wait.lock().unwrap() = Some(entered);
+        let releasing = planes.clone();
+        let params = release.clone();
+        let task =
+            tokio::spawn(async move { call(&releasing, "agent_data.release", params).await });
+        tokio::time::timeout(crate::test_support::HANG_GUARD, draining)
+            .await
+            .expect("release did not reach drain")
+            .expect("release dropped the drain observer");
+        let record = released_file(&scratch);
+        assert!(
+            record.exists(),
+            "{to} admission block must already be on disk at drain"
+        );
+        assert_eq!(
+            stored(&record),
+            json!({"v":1,"agents":{(AGENT):{"cut":CUT,"to":to}}})
+        );
+        assert!(
+            !task.is_finished(),
+            "release answered before the admitted call ended"
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(running);
+        drop(planes);
+
+        let restarted = durable_planes(&scratch, &door);
+        let moving = bind(&restarted, 2, AGENT);
+        assert_moved(&restarted, 2).await;
+        assert_eq!(
+            call(&restarted, "agent_data.status", cut(CUT)).await,
+            json!({"step":"exported"})
+        );
+        let checkpoint = restarted.agent_data.path.as_ref().unwrap();
+        assert!(stored(checkpoint)["cuts"][CUT]["replies"]
+            .get("agent_data.release")
+            .is_none());
+        let back = import(&restarted, &door, BACK, restore_from).await;
+        assert_unavailable(&restarted, "agent_data.activate", back.clone()).await;
+        assert_eq!(
+            call(&restarted, "agent_data.status", cut(BACK)).await,
+            json!({"step":"imported"})
+        );
+        assert_eq!(stored(&record)["agents"][AGENT], json!({"cut":CUT,"to":to}));
+        assert_eq!(
+            call(&restarted, "agent_data.release", release.clone()).await,
+            json!({"enforced":true})
+        );
+        assert_eq!(
+            call(&restarted, "agent_data.status", cut(CUT)).await,
+            json!({"step":"released"})
+        );
+        assert_eq!(
+            call(&restarted, "agent_data.release", release).await,
+            json!({"enforced":true})
+        );
+        assert_moved(&restarted, 2).await;
+        assert_eq!(
+            call(&restarted, "agent_data.activate", back).await,
+            json!({})
+        );
+        assert!(admitted(&restarted, &moving));
+    }
+}
+
+async fn assert_unavailable(planes: &Planes, method: &str, params: Value) {
+    let (ty, reply) = wire(
+        planes,
+        facts("entorhinal"),
+        json!({"method":method,"params":params}),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "unavailable", "{reply}");
+}
+
+fn with_agents(mut params: Value, agents: &[&str]) -> Value {
+    params["refs"] = json!(agents
+        .iter()
+        .map(|agent| json!({"ref_kind":"agent","ref":agent}))
+        .collect::<Vec<_>>());
+    params
+}
+
+#[tokio::test]
+async fn failed_release_block_is_live_only_and_does_not_spill_into_other_writes() {
+    const OLD: &str = "11111111111111111111111111111111";
+    const OTHER_BACK: &str = "22222222222222222222222222222222";
+    const ABORTED: &str = "33333333333333333333333333333333";
+    const UNRELATED: &str = "44444444444444444444444444444444";
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let planes = durable_planes(&scratch, &door);
+    let moving = bind(&planes, 2, AGENT);
+    let staying = bind(&planes, 3, OTHER);
+    let old = import(&planes, &door, OLD, None).await;
+    call(&planes, "agent_data.activate", old.clone()).await;
+    prepare_and_export(&planes).await;
+
+    // Leave real compaction work for OTHER so the abort must write the map.
+    let other = with_agents(cut(NEXT), &[OTHER]);
+    for op in ["agent_data.prepare", "agent_data.export"] {
+        call(&planes, op, other.clone()).await;
+    }
+    let mut other_release = with_agents(to_computer(), &[OTHER]);
+    other_release["cutId"] = json!(NEXT);
+    call(&planes, "agent_data.release", other_release).await;
+    door.sealed
+        .lock()
+        .unwrap()
+        .insert(OTHER_BACK.into(), json!([]));
+    let other_back = with_agents(cut(OTHER_BACK), &[OTHER]);
+    call(&planes, "agent_data.import", other_back.clone()).await;
+    let record = released_file(&scratch);
+    let observed = record.clone();
+    let compaction_fault = faults::install(&record, move |point| {
+        if point == Point::BeforeReplace
+            && stored(&observed)["agents"][OTHER] == armed(NEXT, OTHER_BACK)
+        {
+            Err(io::Error::other("OTHER's compaction failed"))
+        } else {
+            Ok(())
+        }
+    });
+    call(&planes, "agent_data.activate", other_back).await;
+    drop(compaction_fault);
+    assert_eq!(
+        stored(&record)["agents"],
+        json!({(OTHER):armed(NEXT, OTHER_BACK)})
+    );
+
+    let release_fault = faults::install(&record, |point| {
+        if point == Point::BeforeReplace {
+            Err(io::Error::other(
+                "the initial release block was not written",
+            ))
+        } else {
+            Ok(())
+        }
+    });
+    assert_unavailable(&planes, "agent_data.release", to_computer()).await;
+    assert_eq!(
+        stored(&record)["agents"],
+        json!({(OTHER):armed(NEXT, OTHER_BACK)})
+    );
+    assert_moved(&planes, 2).await;
+    drop(release_fault);
+    call(
+        &planes,
+        "agent_data.abort",
+        with_agents(cut(ABORTED), &[OTHER]),
+    )
+    .await;
+    assert_eq!(stored(&record), json!({"v":1,"agents":{}}));
+    assert_eq!(
+        call(&planes, "agent_data.status", cut(CUT)).await,
+        json!({"step":"exported"})
+    );
+    assert_eq!(call(&planes, "agent_data.activate", old).await, json!({}));
+    assert_moved(&planes, 2).await;
+
+    let mixed = with_agents(cut(BACK), &[AGENT, OTHER]);
+    door.sealed.lock().unwrap().insert(BACK.into(), json!([]));
+    call(&planes, "agent_data.import", mixed.clone()).await;
+    assert_unavailable(&planes, "agent_data.activate", mixed.clone()).await;
+    assert_eq!(
+        call(&planes, "agent_data.status", mixed.clone()).await,
+        json!({"step":"imported"})
+    );
+    assert_eq!(stored(&record), json!({"v":1,"agents":{}}));
+    let unrelated = with_agents(cut(UNRELATED), &[OTHER]);
+    door.sealed
+        .lock()
+        .unwrap()
+        .insert(UNRELATED.into(), json!([]));
+    call(&planes, "agent_data.import", unrelated.clone()).await;
+    assert_eq!(
+        call(&planes, "agent_data.activate", unrelated).await,
+        json!({})
+    );
+    assert!(admitted(&planes, &staying));
+    assert_moved(&planes, 2).await;
+
+    assert_eq!(
+        call(&planes, "agent_data.release", to_computer()).await,
+        json!({"enforced":true})
+    );
+    assert_eq!(stored(&record)["agents"], json!({(AGENT):tombstone(CUT)}));
+    assert_moved(&planes, 2).await;
+    assert_eq!(call(&planes, "agent_data.activate", mixed).await, json!({}));
+    assert!(admitted(&planes, &moving));
+    assert!(admitted(&planes, &staying));
 }
 
 #[tokio::test]
