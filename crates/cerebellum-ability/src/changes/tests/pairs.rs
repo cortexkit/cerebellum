@@ -19,7 +19,7 @@ macro_rules! pairs {
             assert_once(once(change, &request.decode(), &facts, $offerable));
         })*
 
-        const PAIRS: &[Request] = &[$(Request($ability, $action, $input)),*];
+        pub(super) const PAIRS: &[Request] = &[$(Request($ability, $action, $input)),*];
     };
 }
 

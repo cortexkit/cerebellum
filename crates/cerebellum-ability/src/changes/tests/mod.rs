@@ -1,7 +1,10 @@
 mod caps;
 mod decoder;
+mod final_check;
 mod fixtures;
+mod lookup;
 mod pairs;
+mod policy;
 mod postal;
 mod privacy;
 mod targets;

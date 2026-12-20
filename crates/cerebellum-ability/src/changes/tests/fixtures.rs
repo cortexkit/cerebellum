@@ -175,6 +175,21 @@ pub(super) fn creating(ability: Ability, id: &str) -> TargetFacts {
     base(ability, id, Subject::Create(destination))
 }
 
+pub(super) fn facts_for(change: &Change) -> TargetFacts {
+    match change.existing() {
+        Some(item) => existing_at(change.ability(), change.place(), &item.id, &item.revision),
+        None => creating(change.ability(), change.place()),
+    }
+}
+
+pub(super) fn standing_places(change: &Change) -> Vec<&str> {
+    if change.ability() == Ability::Contacts && change.place() != ACCOUNT {
+        vec![change.place(), ACCOUNT]
+    } else {
+        vec![change.place()]
+    }
+}
+
 pub(super) fn read_mut(facts: &mut TargetFacts) -> &mut AuthorizedRead {
     match &mut facts.subject {
         Subject::Existing {
@@ -234,7 +249,7 @@ pub(super) fn row(change: &Change, facts: &TargetFacts, ids: &[&str]) -> RuleRow
             change.ability(),
             change.operation(),
             change.place().into(),
-            GENERATION,
+            facts.current_generation.unwrap(),
             sharing,
         ),
         rule_version: VERSION,
@@ -314,6 +329,19 @@ pub(super) fn assert_once(outcome: Outcome) {
             }
         ),
         "{outcome:?}"
+    );
+}
+
+pub(super) fn assert_standing(outcome: Outcome, version: RuleVersion) {
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Commit {
+                provenance: Provenance::StandingRule { rule_version }
+            } if rule_version == version
+        ),
+        "expected standing rule version {}, got {outcome:?}",
+        version.0
     );
 }
 
