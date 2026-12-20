@@ -317,16 +317,17 @@ fn issue(
     work.read_back(sender)?;
     let target = work.message.as_mut().expect("constructed specimen");
     let mut issued = false;
-    let result = work
-        .budget
-        .event(Native::DELETE_TIMEOUT, |time| match effect {
-            Effect::Save => work
-                .adapter
-                .save(time, target, || issued = true)
-                .map(|()| true),
-            Effect::Send => work.adapter.send(time, target, || issued = true),
+    let result = work.budget.event(Native::DELETE_TIMEOUT, |time| {
+        let on_issue = || {
+            issued = true;
+            Ok(())
+        };
+        match effect {
+            Effect::Save => work.adapter.save(time, target, on_issue).map(|()| true),
+            Effect::Send => work.adapter.send(time, target, || Ok(on_issue)),
             Effect::ReadBack => unreachable!(),
-        });
+        }
+    });
     if !issued {
         return Err(Work::<Native>::message_error(
             &mut work.message,
