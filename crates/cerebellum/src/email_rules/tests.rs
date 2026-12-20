@@ -110,6 +110,10 @@ async fn empty_initialization_restart_last_revoke_and_lost_file_are_distinct() {
     let disk = Disk::new();
     let store = disk.open();
     assert!(store.list(None).await.unwrap().is_empty());
+    assert_eq!(
+        store.revoke_checked("unknown", DenialCheck::Absent).await,
+        Ok(Removal::NotFound)
+    );
     assert!(!disk.rules.exists());
     assert!(!disk.floor.exists());
     let to = ["Reader@example.org".into()];
@@ -498,6 +502,41 @@ async fn only_successful_changes_withdraw_open_reviews_and_approved_is_one_use()
     );
     store.remove_review(review).await;
     assert!(store.state.lock().await.reviews.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn visible_revoke_withdraws_affected_reviews_even_if_directory_sync_fails() {
+    let disk = Disk::new();
+    let store = disk.open();
+    let recipients = RecipientScope::parse("exact", Some("Other@example.org")).unwrap();
+    let rule = add(&store, &recipients, Effect::Allow).await;
+    let drain = FirstDrain::default();
+    let to = ["Reader@example.org".into()];
+    let query = scope(&to);
+    let Path::Review(affected) = evaluate(&store, query, &drain).await.path else {
+        panic!("the Allow does not cover this recipient");
+    };
+    let different_account = SendScope {
+        mail_account_id: "mail-2",
+        ..query
+    };
+    let Path::Review(unaffected) = evaluate(&store, different_account, &drain).await.path else {
+        panic!("the Allow does not cover this account");
+    };
+
+    fail_next_directory_sync(&disk.rules);
+    assert_eq!(
+        store
+            .revoke_checked(&rule.rule_id, DenialCheck::Absent)
+            .await,
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        store.approve(&affected, cutoff()).await,
+        Err(Refusal::Withdrawn)
+    );
+    assert_eq!(store.approve(&unaffected, cutoff()).await, Ok(()));
 }
 
 #[tokio::test]
