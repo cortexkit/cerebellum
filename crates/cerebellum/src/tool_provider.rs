@@ -252,6 +252,10 @@ pub(crate) fn check_call_mode(
     Ok(())
 }
 
+pub(crate) fn no_catalog_variants(field: &str) -> ErrorBody {
+    errors::invalid_request(field, "no variants or system text are served")
+}
+
 fn catalog(
     arguments: &Map<String, Value>,
     admitted_tools: impl FnOnce() -> Vec<CatalogTool>,
@@ -268,10 +272,7 @@ fn catalog(
     // silently offering a default configuration the caller did not request.
     for field in ["preset", "system_text"] {
         if arguments.contains_key(field) {
-            return Err(errors::invalid_request(
-                field,
-                "no variants or system text are served",
-            ));
+            return Err(no_catalog_variants(field));
         }
     }
     for (field, value) in arguments {

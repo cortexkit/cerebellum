@@ -15,6 +15,7 @@ use cerebellum_ability::{
 };
 use tokio::sync::mpsc;
 
+mod automations_discovery;
 mod native;
 mod packaged;
 mod runner;

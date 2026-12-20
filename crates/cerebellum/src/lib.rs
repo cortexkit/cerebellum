@@ -291,41 +291,7 @@ const DEFAULT_MODULE_ID: &str = "cerebellum";
 const HELLO_CORR: u64 = 1;
 const EGRESS_BUFFER: usize = budgets::EGRESS_BUFFER;
 
-fn route_limits(frame: &Frame, planes: &Planes) -> (u64, u64) {
-    let body = serde_json::from_slice::<Value>(&frame.body).unwrap_or(Value::Null);
-    if planes
-        .routes
-        .get(frame.header.channel, frame.header.epoch)
-        .is_some_and(|facts| facts.surface == RouteSurface::Management)
-    {
-        if let Some(limits) = budgets::MANAGEMENT_LIMITS
-            .iter()
-            .find(|limits| body["method"] == limits.method)
-        {
-            return (limits.envelope_ms, limits.reply_max_ms);
-        }
-    }
-    if body["name"] == flat_tools::BROWSER_USE && body["arguments"]["browser"] == "user" {
-        if let Some(budget) = budgets::user_browser_call(
-            body["arguments"]["action"].as_str().unwrap_or_default(),
-            &body["arguments"],
-        ) {
-            let envelope = budgets::CALL_RECORD_BEGIN_MS
-                + budgets::BROWSER_QUEUE_WAIT_LIMIT_MS
-                + budgets::user_consent_count(budget.action) * budgets::USER_CONSENT_MS
-                + budget.work_ms;
-            return (envelope, envelope + budgets::TERMINAL_SUFFIX_MS);
-        }
-    }
-    if body["name"] == flat_tools::COMPUTER_USE {
-        (
-            budgets::COMPUTER_ENVELOPE_MS,
-            budgets::COMPUTER_REPLY_MAX_MS,
-        )
-    } else {
-        (budgets::BROWSER_ENVELOPE_MS, budgets::BROWSER_REPLY_MAX_MS)
-    }
-}
+use wire::route_limits;
 
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -3385,6 +3351,9 @@ async fn handle_frame(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
 ) -> Result<bool, ModuleError> {
+    if wire::automations_discovery::handle_lifecycle(&frame, planes) {
+        return Ok(true);
+    }
     match frame.header.ty {
         FrameType::Ping if frame.header.channel == 0 => {
             let pong = Frame::build_with_version(
@@ -3761,6 +3730,9 @@ async fn handle_route_request(
         )
         .await;
     };
+    if wire::automations_discovery::applies(&facts) {
+        return Box::pin(wire::automations_discovery::serve(&frame, writer, planes)).await;
+    }
     if ability_catalog::handles(&frame, &facts) {
         return Box::pin(ability_catalog::handle(&frame, writer, &facts, planes)).await;
     }
