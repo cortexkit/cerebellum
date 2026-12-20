@@ -49,6 +49,7 @@ use cerebellum::snapshot_store::{
     SnapshotRef,
 };
 use cerebellum::{BrowserConfig, JournalPersistence, Planes};
+use cerebellum_core::clock::MonotonicClock;
 use cerebellum_core::health::HealthState;
 use serde_json::{json, Value};
 use subc_protocol::session::ModuleControlRequest;
@@ -936,7 +937,6 @@ const ALL_OPTIONS: [&str; 5] = [
 // checking exact deadlines so no fractional millisecond is charged to delivery.
 #[cfg(any(not(windows), windows_agent_browser_reviewed))]
 fn pause_at_millisecond(planes: &Planes) {
-    use cerebellum_core::clock::MonotonicClock;
     let clock = planes.lease_clock();
     clock.pause_for_test();
     let fraction = clock.suspend_inclusive_now().as_nanos() % 1_000_000;
@@ -947,11 +947,10 @@ fn pause_at_millisecond(planes: &Planes) {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn each_answered_option_mints_exactly_its_row() {
-    for (index, id) in ALL_OPTIONS
+    for id in ALL_OPTIONS
         .into_iter()
         .filter(|id| *id != "deny")
         .chain(["allow"])
-        .enumerate()
     {
         let mut fixture = Fixture::new();
         pause_at_millisecond(&fixture.planes);
@@ -960,12 +959,17 @@ async fn each_answered_option_mints_exactly_its_row() {
             .await;
         let mut offered = Vec::new();
         let mut raised_id = String::new();
+        let answer = if id == "allow" {
+            json!({"decision": id})
+        } else {
+            fixture.accepted_website_answer(id)
+        };
         let reply = fixture
             .call_answering(
                 &route,
                 "browser.navigate",
                 navigation(&format!("{PUBLIC}/"), 3),
-                json!({"decision": id, "elicitation_id": format!("el_mapping_{index}")}),
+                answer,
                 |question| {
                     offered.push(option_ids(question));
                     raised_id = question["id"].as_str().unwrap().to_string();
@@ -1024,6 +1028,17 @@ impl Fixture {
     fn clock_now(&self) -> u64 {
         use cerebellum::browser_standing_grants::WallClock;
         self.clock.now_ms()
+    }
+
+    // Frozen offers need the wall stamp for the receipt and use the lease
+    // clock for elapsed time. Both clocks stay fixed through acceptance.
+    fn accepted_website_answer(&self, decision: &str) -> Value {
+        let elapsed = self.planes.lease_clock().suspend_inclusive_now();
+        json!({
+            "decision": decision,
+            "answered_at_ms": self.clock_now(),
+            "answered_uptime_ms": elapsed.as_nanos() / 1_000_000,
+        })
     }
 }
 
@@ -1196,6 +1211,7 @@ async fn own_browser_decline_only_cards_refuse_before_explicit_or_in_call_consen
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn an_origin_row_authorizes_a_new_conversation_of_its_agent_and_no_other() {
     let mut fixture = Fixture::new();
+    pause_at_millisecond(&fixture.planes);
     let first = fixture
         .route(Session::primary("conversation-one", AGENT).asking())
         .await;
@@ -1204,7 +1220,7 @@ async fn an_origin_row_authorizes_a_new_conversation_of_its_agent_and_no_other()
             &first,
             "browser.navigate",
             navigation(&format!("{PUBLIC}/"), 3),
-            json!({"decision": "allow_origin_always", "elicitation_id": "el_origin"}),
+            fixture.accepted_website_answer("allow_origin_always"),
             |_| {},
         )
         .await;
@@ -1405,7 +1421,7 @@ async fn the_thirty_minute_all_sites_row_expires() {
             &asking,
             "browser.navigate",
             navigation(&format!("{PUBLIC}/"), 3),
-            json!({"decision": "allow_all_sites_30m", "elicitation_id": "el_short"}),
+            fixture.accepted_website_answer("allow_all_sites_30m"),
             |_| {},
         )
         .await;
@@ -1749,6 +1765,7 @@ async fn a_standing_row_survives_a_module_restart() {
     let clock = ManualWallClock::at(1_700_000_000_000);
     {
         let mut fixture = Fixture::with_store(store_over(scratch.storage(), &clock), clock.clone());
+        pause_at_millisecond(&fixture.planes);
         let route = fixture
             .route(Session::primary("before-restart", AGENT).asking())
             .await;
@@ -1757,7 +1774,7 @@ async fn a_standing_row_survives_a_module_restart() {
                 &route,
                 "browser.navigate",
                 navigation(&format!("{PUBLIC}/"), 3),
-                json!({"decision": "allow_origin_always", "elicitation_id": "el_restart"}),
+                fixture.accepted_website_answer("allow_origin_always"),
                 |_| {},
             )
             .await;
@@ -1843,6 +1860,7 @@ async fn an_unreadable_store_withholds_standing_grants_and_is_not_overwritten() 
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn domain_always_mints_and_authorizes_a_sibling_without_a_card() {
     let mut fixture = Fixture::new();
+    pause_at_millisecond(&fixture.planes);
     let route = fixture
         .route(Session::primary("c-domain", AGENT).asking())
         .await;
@@ -1851,7 +1869,7 @@ async fn domain_always_mints_and_authorizes_a_sibling_without_a_card() {
             &route,
             "browser.navigate",
             navigation("https://manager.eu.ovhcloud.com/", 3),
-            json!({"decision": "allow_origin_always", "elicitation_id":"el_domain"}),
+            fixture.accepted_website_answer("allow_origin_always"),
             |question| {
                 assert!(question
                     .to_string()
@@ -1877,9 +1895,9 @@ async fn domain_always_mints_and_authorizes_a_sibling_without_a_card() {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn suffix_localhost_and_ip_cards_remain_host_only() {
-    for (origin, host) in [
+    for (origin, scope_label) in [
         ("https://github.io", "github.io"),
-        ("http://localhost:8080", "localhost"),
+        ("http://localhost:8080", "http://localhost:8080"),
         ("https://93.184.216.34", "93.184.216.34"),
     ] {
         let mut fixture = Fixture::new();
@@ -1893,8 +1911,18 @@ async fn suffix_localhost_and_ip_cards_remain_host_only() {
                 navigation(&format!("{origin}/"), 3),
                 json!({"decision":"deny"}),
                 |question| {
+                    let always = question["params"]["options"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|option| option["id"] == "allow_origin_always")
+                        .unwrap();
+                    assert_eq!(
+                        always["label"],
+                        format!("Always allow on {scope_label}"),
+                        "{question}"
+                    );
                     let text = question.to_string();
-                    assert!(text.contains(&format!("Always allow on {host}")), "{text}");
                     assert!(!text.contains("and its subdomains"), "{text}");
                 },
             )
@@ -2507,6 +2535,7 @@ async fn baseline_sensitive_clicks_ask_but_observation_stays_free() {
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
 async fn baseline_private_frames_are_omitted_until_the_top_page_has_person_permission() {
     let mut fixture = Fixture::new();
+    pause_at_millisecond(&fixture.planes);
     let route = fixture
         .route(Session::primary("c-baseline-frames", AGENT).asking())
         .await;
@@ -2602,7 +2631,7 @@ async fn baseline_private_frames_are_omitted_until_the_top_page_has_person_permi
             &route,
             "browser_use",
             json!({"action":"open_grant","origins":[PUBLIC],"hazards":[]}),
-            json!({"decision":"allow_30m"}),
+            fixture.accepted_website_answer("allow_30m"),
             |question| cards.push(question.clone()),
         )
         .await;

@@ -56,6 +56,11 @@ async fn planes_with_a_grant() -> Planes {
         Some(config()),
         JournalPersistence::Isolated,
     );
+    seed_granted_origin(&planes);
+    planes
+}
+
+fn seed_granted_origin(planes: &Planes) {
     super::support::permissions::seed(
         planes.management.agent_grants(),
         "pj-session-admission",
@@ -65,8 +70,7 @@ async fn planes_with_a_grant() -> Planes {
         None,
         "session-admission-card",
     );
-    assert_eq!(super::support::permissions::count(&planes), 1);
-    planes
+    assert_eq!(super::support::permissions::count(planes), 1);
 }
 
 fn reserved(module_id: &str) -> Option<Principal> {
@@ -362,9 +366,24 @@ async fn runner_call_key_replay_is_limited_to_its_stamped_chat() {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))]
 async fn runner_scope_and_relay_share_consent_session_and_standing_grants() {
+    use cerebellum::agent_grants::AgentGrants;
+    use cerebellum::browser_standing_grants::{ManualWallClock, WallClock};
     use cerebellum::cingulate_client::{live_call::SessionKey, ScriptedAnswer};
+    use cerebellum_core::clock::MonotonicClock;
+
+    let wall = ManualWallClock::at(1_700_000_000_000);
+    let store =
+        AgentGrants::in_memory(Some("test-machine".into())).with_clock(Arc::new(wall.clone()));
+    let planes = super::support::permissions::planes_with_grants(
+        Arc::new(HealthState::new()),
+        Some(config()),
+        JournalPersistence::Isolated,
+        store,
+    );
+    seed_granted_origin(&planes);
+    planes.lease_clock().pause_for_test();
     let service = super::support::computer::cingulate::ScriptedCarrier::default();
-    let planes = service.install(planes_with_a_grant().await);
+    let planes = service.install(planes);
     let stamp = runner_head_stamp();
     assert_bind_acked(
         &bind_with_scope(
@@ -435,9 +454,14 @@ async fn runner_scope_and_relay_share_consent_session_and_standing_grants() {
             card.lifecycle.agent_id.as_deref(),
             Some("pj-session-admission")
         );
+        let accepted = planes.lease_clock().suspend_inclusive_now();
         assert!(service.answer_id(
             id,
-            ScriptedAnswer::Answered(json!({"decision":"allow_origin_always"}))
+            ScriptedAnswer::Answered(json!({
+                "decision": "allow_origin_always",
+                "answered_at_ms": wall.now_ms(),
+                "answered_uptime_ms": accepted.as_nanos() / 1_000_000,
+            }))
         ));
         let raised = call.await;
         assert_eq!(raised.len(), 1);

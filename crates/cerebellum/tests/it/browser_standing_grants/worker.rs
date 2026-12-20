@@ -52,7 +52,7 @@ async fn worker_website_card_grants_only_the_worker_scope() {
             &route,
             "browser.navigate",
             navigation(&format!("{PUBLIC}/"), 3),
-            json!({"decision":"allow_30m"}),
+            fixture.accepted_website_answer("allow_30m"),
             |card| offered.push(option_ids(card)),
         )
         .await;
