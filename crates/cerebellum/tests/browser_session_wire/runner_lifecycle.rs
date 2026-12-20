@@ -33,6 +33,12 @@ async fn bind(
         admission_facts: None,
         scope,
     };
+    let reply = bind_reply(planes, bind).await;
+    assert_eq!(reply.header.ty, FrameType::Response, "{}", body(&reply));
+    assert!(planes.routes.accepted_bind_for_test(channel, 3).is_some());
+}
+
+async fn bind_reply(planes: &Planes, bind: ModuleControlRequest) -> Frame {
     let request = Frame::build(
         FrameType::Request,
         cerebellum::control_flags(),
@@ -43,9 +49,7 @@ async fn bind(
     )
     .unwrap();
     let (writer, mut output) = mpsc::channel(8);
-    let reply = exchange(planes, &writer, &mut output, request).await;
-    assert_eq!(reply.header.ty, FrameType::Response, "{}", body(&reply));
-    assert!(planes.routes.accepted_bind_for_test(channel, 3).is_some());
+    exchange(planes, &writer, &mut output, request).await
 }
 
 fn tools() -> RouteTarget {
@@ -1290,6 +1294,184 @@ async fn flow_agent_change_in_one_epoch_closes_the_previous_agents_browser() {
     assert_eq!(
         launches[1].identity.logical_profile_key(),
         Some((OTHER_AGENT.into(), "default".into()))
+    );
+}
+
+#[tokio::test]
+async fn refused_flow_switch_with_pending_parent_preserves_previous_conversation() {
+    assert_refused_flow_switch_preserves_previous_conversation(
+        |stamp| {
+            stamp
+                .with_parent(Some(ScopeParent::new(
+                    reserved("prefrontal"),
+                    "parent-chat",
+                    4,
+                )))
+                .with_parent_state(Some(ParentState::Pending))
+        },
+        None,
+        "run_parent_not_linked",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn refused_flow_switch_with_malformed_admission_facts_preserves_previous_conversation() {
+    assert_refused_flow_switch_preserves_previous_conversation(
+        |stamp| stamp,
+        Some(json!({"effectiveCapabilityScope": false})),
+        "admission_fact_malformed",
+    )
+    .await;
+}
+
+async fn assert_refused_flow_switch_preserves_previous_conversation(
+    rejected_stamp: impl FnOnce(ScopeStamp) -> ScopeStamp,
+    admission_facts: Option<Value>,
+    code: &str,
+) {
+    use cerebellum::cingulate_client::{
+        card::CardKind,
+        desk::{FileRegistryStore, RaisedCard, RegistryStore},
+        live_call::SessionKey,
+        ScriptedCingulate,
+    };
+
+    const CARD: &str = "el_previous_flow";
+    const DENIED_APP: &str = "com.example.denied";
+    let scratch = cortexkit_test_support::ScratchDir::new("refused-flow-switch");
+    let (planes, launcher) = flow_planes();
+    let first = installed_flow_stamp("basal", false);
+    let mut second = first.clone();
+    second.attributes.agent_id = Some("ag_other".into());
+    let store = Arc::new(FileRegistryStore::new(scratch.path().join("raised.json")));
+    store
+        .save(&[RaisedCard {
+            elicitation_id: CARD.into(),
+            session: SessionKey {
+                owner: serde_json::to_string(&first.owner).unwrap(),
+                scope_ref: first.scope_ref.clone(),
+                scope_epoch: first.scope_epoch,
+            },
+            kind: CardKind::AppControl,
+            subject: DENIED_APP.into(),
+            grant_ids: vec!["allow".into()],
+            decline_id: "deny".into(),
+            next_steps: Default::default(),
+            applied: false,
+            lifecycle: Default::default(),
+        }])
+        .unwrap();
+    let planes = planes.with_cingulate(Arc::new(ScriptedCingulate::new()), store);
+    seed_standing_grant_for(&planes, basal_flow_scope::AGENT);
+    bind(
+        &planes,
+        FLOW,
+        "basal",
+        "same-opener-label",
+        Some(first),
+        CallMode::Flow,
+        tools(),
+    )
+    .await;
+    launch_on(&planes, FLOW).await;
+    let previous = planes
+        .routes
+        .accepted_bind_for_test(FLOW, 3)
+        .unwrap()
+        .identity
+        .conversation_key;
+    planes
+        .management
+        .install_conversation_browser_grant_for_test(ActionGrant::new(
+            "previous-agent-flow-grant",
+            1,
+            &previous,
+            Severity::new(OBSERVE, false, false),
+            ["https://granted.example"],
+        ))
+        .await;
+    let computer_grants = planes.management.computer_grants();
+    computer_grants.remember_conversation_app_deny_for_test(&previous, DENIED_APP);
+    assert!(planes.consent.raised(CARD).is_some());
+
+    let refused = bind_reply(
+        &planes,
+        ModuleControlRequest::RouteBind {
+            role_versions: None,
+            call_mode: Some(CallMode::Flow),
+            route_channel: FLOW + 1,
+            epoch: 3,
+            target: tools(),
+            identity: BindIdentity::new("test", "same-opener-label"),
+            principal: Some(reserved("basal")),
+            consumer_capabilities: None,
+            admission_facts,
+            scope: Some(rejected_stamp(second.clone())),
+        },
+    )
+    .await;
+    assert_eq!(refused.header.ty, FrameType::Error, "{}", body(&refused));
+    assert_eq!(body(&refused)["code"], code);
+    assert!(planes.routes.accepted_bind_for_test(FLOW + 1, 3).is_none());
+    let served = flow_navigate_on(&planes, FLOW, 4).await;
+    assert_eq!(
+        (
+            conversation_answers_held(&planes, &previous, DENIED_APP).await,
+            planes.consent.raised(CARD).is_some(),
+            served["outcome"].as_str(),
+        ),
+        ((true, true), true, Some("ok")),
+        "refused bind ended the previous agent's conversation: {served}"
+    );
+    assert_eq!(
+        *launcher.launches.lock().unwrap(),
+        1,
+        "refused bind forced the previous browser to relaunch"
+    );
+
+    bind(
+        &planes,
+        FLOW + 1,
+        "basal",
+        "same-opener-label",
+        Some(second.clone()),
+        CallMode::Flow,
+        tools(),
+    )
+    .await;
+    assert_eq!(
+        conversation_answers_held(&planes, &previous, DENIED_APP).await,
+        (false, false)
+    );
+    assert!(planes.consent.raised(CARD).is_none());
+    tokio::time::timeout(HANG_GUARD, async {
+        while planes.sessions.has_open_session(&previous) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the accepted switch did not close the previous agent's browser");
+
+    // A repeat bind for the new agent must not revoke the previous conversation
+    // again. Install a fresh answer to detect a duplicate teardown even after
+    // the browser has already been reaped.
+    computer_grants.remember_conversation_app_deny_for_test(&previous, DENIED_APP);
+    bind(
+        &planes,
+        FLOW + 2,
+        "basal",
+        "same-opener-label",
+        Some(second),
+        CallMode::Flow,
+        tools(),
+    )
+    .await;
+    assert!(computer_grants.remembers_conversation_app_deny_for_test(&previous, DENIED_APP));
+    let effects = launcher.effects.lock().unwrap();
+    assert_eq!(
+        effects.iter().filter(|&&effect| effect == "reap").count(),
+        1
     );
 }
 

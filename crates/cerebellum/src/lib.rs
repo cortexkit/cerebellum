@@ -1696,10 +1696,8 @@ fn watch_retained_consent_scopes(planes: &Planes, writer: &mpsc::Sender<Frame>) 
 /// - A lower epoch than one seen is an ended session: refused `scope_ended`,
 ///   the daemon's own code for an epoch that is not the live one, and never
 ///   bound.
-/// - An admitted flow bind acting for another agent than the flow's last bind
-///   at this epoch ends the previous agent's conversation the same way (see
-///   [`scope_watch::ScopeRevocation::note_flow_acting`]).
 ///
+/// Same-epoch flow switches wait for full admission in `handle_control_request`.
 /// Anything that is not a stamped bind passes untouched.
 async fn scope_epoch_admits_bind(
     frame: &Frame,
@@ -1798,13 +1796,6 @@ async fn scope_epoch_admits_bind(
             return Ok(false);
         }
     }
-    // A flow re-pointed to another agent, or no longer delegating, at the same
-    // epoch: the previous agent's browser and grants end with its routes.
-    let previous = conversation_key
-        .as_deref()
-        .filter(|_| flow_carrier)
-        .and_then(|key| planes.scopes.note_flow_acting(&stamp, key));
-    scope_watch::end_conversations_at_bind(planes, &previous).await;
     Ok(true)
 }
 
