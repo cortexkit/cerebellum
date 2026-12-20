@@ -62,6 +62,53 @@ fn both_mac_reviews_require_the_same_tip_and_two_exact_insertions() {
 }
 
 #[test]
+fn paired_bindings_preserve_the_anchor_order_and_every_other_byte() {
+    let reader = "macos-ability-readers-review/v1@012abcd";
+    let a = format!("{}\n", readers_review_binding::ANCHOR);
+    let b = ANCHOR;
+    let first = format!("export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION={reader}\n");
+    let second = format!("export {KEY}={REVISION}\n");
+    let base = format!("{a}# gap\n{b}");
+    let pair = format!("{a}{first}# gap\n{b}{second}");
+    let check = |original: &str, candidate: &str| {
+        review::paired_script_matches_review(original, candidate, reader, REVISION)
+    };
+    assert_eq!(check(&base, &pair), Ok(()));
+    for changed in [
+        format!("{a}{second}# gap\n{b}{first}"),
+        format!("{a}# gap\n{first}{b}{second}"),
+        format!("{a}{first}{second}# gap\n{b}"),
+        pair.replace('\n', "\r\n"),
+    ] {
+        assert!(check(&base, &changed).is_err(), "{changed:?}");
+    }
+    for anchor in [a.as_str(), b] {
+        for replacement in [String::new(), anchor.repeat(2), "# another anchor\n".into()] {
+            let changed = pair.replace(anchor, &replacement);
+            assert!(check(&base, &changed).is_err());
+            assert!(check(&base.replace(anchor, &replacement), &changed).is_err());
+        }
+    }
+    for binding in [&first, &second] {
+        for malformed in [
+            format!(" {binding}"),
+            binding.replace('\n', " \n"),
+            binding.replace('\n', "\r\n"),
+            binding.replace('\n', "; echo extra\n"),
+            binding.replace('\n', " # comment\n"),
+            binding.replace('\n', ""),
+            binding.replace(SHA, "012abcd0"),
+            binding.replace('=', "='"),
+        ] {
+            assert!(
+                check(&base, &pair.replace(binding, &malformed)).is_err(),
+                "{malformed:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn every_target_checks_supplied_keys_but_only_mac_can_activate() {
     for os in ["macos", "linux", "windows"] {
         assert_eq!(review_for_target(None, os), Ok(None));
