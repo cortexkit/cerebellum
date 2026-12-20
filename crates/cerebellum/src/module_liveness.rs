@@ -120,7 +120,8 @@ mod tests {
         let data_home = root.join("data");
         assert!(fs::symlink_metadata(&data_home).unwrap().is_dir());
         let _guard = acquire(&data_home).unwrap();
-        println!("{LOCK_READY}");
+        // Serial libtest leaves its test-name prefix on an unfinished line.
+        println!("\n{LOCK_READY}");
         io::stdout().flush().unwrap();
         assert_eq!(io::stdin().read(&mut [0]).unwrap(), 0, "expected EOF");
         // Leave the guard open so it is the process exit that releases the lock.
@@ -143,6 +144,7 @@ mod tests {
                 "--ignored",
                 "--nocapture",
             ])
+            .env("RUST_TEST_THREADS", "1")
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());

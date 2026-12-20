@@ -56,6 +56,7 @@ const MODULE_LOCK_SPAWN: &str = r#"
             "--ignored",
             "--nocapture",
         ])
+        .env("RUST_TEST_THREADS", "1")
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
@@ -782,6 +783,7 @@ fn module_lock_holder_approval_requires_the_private_copy_and_exact_selector() {
             "let image = caller_path; let mut command =",
         ),
         ("--ignored", "--include-ignored"),
+        (".env(\"RUST_TEST_THREADS\", \"1\")", ""),
         (
             "module_liveness::tests::module_startup_lock_holder",
             "caller_test",
