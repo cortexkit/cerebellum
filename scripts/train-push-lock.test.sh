@@ -58,4 +58,20 @@ else
   failures=$((failures + 1))
 fi
 
+# A linked checkout has a private index, but it lands on the same remote.
+# Run against the same live owner, with no remote configured in the fixture.
+linked="$scratch/linked"
+git -C "$repo" worktree add -q --detach "$linked" HEAD || exit 1
+mkdir -p "$linked/scripts" || exit 1
+cp "$root/scripts/train-push.sh" "$linked/scripts/" || exit 1
+( cd "$linked" && bash scripts/train-push.sh linked ) >"$out" 2>&1
+status=$?
+if [ "$status" = 2 ] && grep -q "is RUNNING as pid $live_owner" "$out"; then
+  echo 'ok a linked checkout sees the same train owner before network access'
+else
+  echo "FAIL linked checkout missed the live owner (exit $status)"
+  sed 's/^/    /' "$out"
+  failures=$((failures + 1))
+fi
+
 [ "$failures" = 0 ]
