@@ -7,6 +7,7 @@ mod coverage;
 pub(crate) mod invocation;
 mod removal;
 mod row;
+mod scope_keys;
 mod storage;
 pub mod turn_on;
 
@@ -231,6 +232,18 @@ impl AbilityGrants {
             process: Mutex::default(),
             filings: Mutex::default(),
         }
+    }
+
+    /// `at_data_home` for a file saved by `platform`, whichever system runs the test.
+    #[cfg(test)]
+    pub(crate) fn at_data_home_on(
+        data_home: &Path,
+        machine_uuid: Option<String>,
+        platform: cerebellum_ability::Platform,
+    ) -> Self {
+        let mut store = Self::at_data_home(data_home, machine_uuid);
+        store.storage.set_platform(platform);
+        store
     }
 
     /// Read the pair without resolving the package. Rows with cleanup still

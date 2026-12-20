@@ -1,12 +1,14 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cerebellum_ability::Platform;
 use cerebellum_core::format_floor::DurableFormat;
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Serialize};
 
-use super::{row, GrantRow, Rows, StoreError};
+use super::{row, scope_keys, GrantRow, Rows, StoreError};
 
 pub(crate) const ABILITY_GRANTS_FORMAT: DurableFormat = DurableFormat::new("ability-grants", 1);
 
@@ -21,11 +23,14 @@ struct Document {
 #[derive(Serialize)]
 struct DocumentRef<'a> {
     format: u64,
-    rows: Vec<&'a GrantRow>,
+    /// Borrowed unless the row's store names differ on disk; see `scope_keys`.
+    rows: Vec<Cow<'a, GrantRow>>,
 }
 
 pub(super) struct Filesystem {
     path: Option<PathBuf>,
+    /// The system whose saved store names this file uses; see `scope_keys`.
+    platform: Platform,
     #[cfg(test)]
     pub(super) fault: Option<Fault>,
     #[cfg(test)]
@@ -36,6 +41,7 @@ impl Filesystem {
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
             path: Some(path),
+            platform: crate::ability::platform(),
             #[cfg(test)]
             fault: None,
             #[cfg(test)]
@@ -46,6 +52,7 @@ impl Filesystem {
     pub(super) fn in_memory() -> Self {
         Self {
             path: None,
+            platform: crate::ability::platform(),
             #[cfg(test)]
             fault: None,
             #[cfg(test)]
@@ -61,10 +68,15 @@ impl Filesystem {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Rows::new()),
             Err(error) => return Err(StoreError::Read(error)),
         };
-        Self::decode(&bytes)
+        Self::decode(&bytes, self.platform)
     }
 
-    fn decode(bytes: &[u8]) -> Result<Rows, StoreError> {
+    #[cfg(test)]
+    pub(super) fn set_platform(&mut self, platform: Platform) {
+        self.platform = platform;
+    }
+
+    pub(super) fn decode(bytes: &[u8], platform: Platform) -> Result<Rows, StoreError> {
         let mut decoder = serde_json::Deserializer::from_slice(bytes);
         let document: Document = row::object(&mut decoder).map_err(StoreError::Malformed)?;
         decoder.end().map_err(StoreError::Malformed)?;
@@ -72,7 +84,9 @@ impl Filesystem {
             return Err(StoreError::UnsupportedFormat(document.format));
         }
         let mut rows = Rows::new();
-        for row in document.rows {
+        for mut row in document.rows {
+            scope_keys::load(&mut row, platform)
+                .map_err(|error| StoreError::Malformed(serde_json::Error::custom(error)))?;
             if rows.insert((&row).into(), row).is_some() {
                 return Err(StoreError::DuplicatePair);
             }
@@ -82,16 +96,23 @@ impl Filesystem {
 
     #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
     pub(super) fn validate_snapshot(bytes: &[u8]) -> Result<(), StoreError> {
-        Self::decode(bytes).map(drop)
+        Self::decode(bytes, crate::ability::platform()).map(drop)
     }
 
     pub(super) fn save(&self, rows: &Rows) -> Result<(), StoreError> {
-        let bytes = serde_json::to_vec_pretty(&DocumentRef {
-            format: ABILITY_GRANTS_FORMAT.version,
-            rows: rows.values().collect(),
-        })
-        .map_err(|error| StoreError::Write(io::Error::other(error)))?;
+        let bytes = Self::encode(rows, self.platform)?;
         self.replace(&bytes).map_err(StoreError::Write)
+    }
+
+    pub(super) fn encode(rows: &Rows, platform: Platform) -> Result<Vec<u8>, StoreError> {
+        serde_json::to_vec_pretty(&DocumentRef {
+            format: ABILITY_GRANTS_FORMAT.version,
+            rows: rows
+                .values()
+                .map(|row| scope_keys::saved_form(row, platform))
+                .collect(),
+        })
+        .map_err(|error| StoreError::Write(io::Error::other(error)))
     }
 
     fn read(&self) -> io::Result<Vec<u8>> {

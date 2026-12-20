@@ -21,12 +21,20 @@ fn vectors_dir() -> PathBuf {
 
 /// Write the frame body (plus a final newline for editors) when recording,
 /// otherwise require the recorded file to match it byte for byte and to be
-/// listed in `SHA256SUMS`.
+/// listed in `SHA256SUMS`. Setting `CEREBELLUM_RECORD_ABILITY_SAMPLES` to a
+/// directory writes the files under `mail/` there instead, for a checkout
+/// whose vectors folder cannot be written.
 fn write_or_compare(name: &str, body: &[u8]) {
     let relative = format!("management/mail/{name}.json");
     let path = vectors_dir().join(&relative);
     let mut bytes = body.to_vec();
     bytes.push(b'\n');
+    if let Some(dir) = std::env::var_os("CEREBELLUM_RECORD_ABILITY_SAMPLES") {
+        let path = PathBuf::from(dir).join(format!("mail/{name}.json"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        return;
+    }
     if std::env::var(WRITE_VECTORS).is_ok_and(|value| value == "1") {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, &bytes).unwrap();
@@ -51,23 +59,18 @@ fn write_or_compare(name: &str, body: &[u8]) {
 /// The built-in Mail ability on macOS, offering two accounts both named
 /// "Gmail". With `detail`, each carries its address as Mail's helper sends it.
 fn mail_fixture(detail: bool) -> Fixture {
-    let mut f = Fixture::new();
-    *f.choices.lock().unwrap() = [(ACCOUNT_A, "a@example.test"), (ACCOUNT_B, "b@example.test")]
-        .map(|(id, address)| ScopeChoice {
-            detail: detail.then(|| address.into()),
-            id: id.into(),
-            label: "Gmail".into(),
-            account: None,
-            kind: None,
-        })
-        .into();
-    Arc::get_mut(&mut f.planes.management).unwrap().abilities =
-        crate::ability::AbilityPlane::for_access_tests(
-            Platform::MacOs,
-            f.choices.clone(),
-            f.source_calls.clone(),
-        );
-    f
+    Fixture::on(
+        Platform::MacOs,
+        [(ACCOUNT_A, "a@example.test"), (ACCOUNT_B, "b@example.test")]
+            .map(|(id, address)| ScopeChoice {
+                detail: detail.then(|| address.into()),
+                id: id.into(),
+                label: "Gmail".into(),
+                account: None,
+                kind: None,
+            })
+            .into(),
+    )
 }
 
 fn frame(body: &[u8]) -> Frame {
@@ -188,4 +191,106 @@ async fn mail_account_picks_match_the_recorded_samples_with_and_without_detail()
         granted["result"]["picks"],
         json!({"mailbox": [detailed_options[1]["id"]]})
     );
+}
+
+/// A Mail grant saved by an earlier macOS build picked mailboxes. Its saved id
+/// here equals a current account id, yet it grants nothing and preselects
+/// nothing: the section must be picked again. An option id from an offer made
+/// before the change is not offered, and a fresh grant works as usual.
+#[tokio::test]
+async fn an_earlier_mail_grant_must_be_picked_again_and_matches_the_recorded_samples() {
+    let f = mail_fixture(true);
+    f.set_earlier_macos_grant(Token::Mail, &[ACCOUNT_A]);
+    let earlier = f.saved_row(MAIL);
+    let request = |method: &str| {
+        serde_json::to_vec(
+            &json!({"method": method, "params": {"ability": MAIL, "agent_id": AGENT}}),
+        )
+        .unwrap()
+    };
+    let reply = |body: Vec<u8>| serde_json::from_slice::<Value>(&body).unwrap();
+    let not_granted = json!({"result": {"state": "none"}});
+    assert_eq!(
+        reply(roundtrip(&f, &request(GET), false).await),
+        not_granted
+    );
+    let listed = reply(
+        roundtrip(
+            &f,
+            &serde_json::to_vec(&json!({"method": LIST, "params": {"agent_id": AGENT}})).unwrap(),
+            false,
+        )
+        .await,
+    );
+    let entry = listed["result"]["abilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["ability"] == MAIL)
+        .unwrap()
+        .clone();
+    assert_eq!(entry["state"], "none");
+
+    // A write for another ability leaves the earlier row as it was saved.
+    f.seed(true, &["live"]);
+    assert_eq!(f.saved_row(MAIL), earlier);
+
+    let choices = roundtrip(&f, &request(CHOICES), false).await;
+    write_or_compare("choices.earlier-grant.reply", &choices);
+    let choices = reply(choices);
+    assert_eq!(choices["result"]["picks"], json!({"mailbox": []}));
+    let options = options(&serde_json::to_vec(&choices).unwrap());
+    assert_eq!(options.len(), 2);
+
+    // A pick from an offer made before the change names no current option.
+    let stale = serde_json::to_vec(&json!({"method": GRANT, "params": {
+        "ability": MAIL,
+        "agent_id": AGENT,
+        "picks": {"mailbox": [earlier_option_id(Token::Mail, ACCOUNT_B)]},
+        "reach_digest": choices["result"]["reach_digest"],
+    }}))
+    .unwrap();
+    write_or_compare("grant.earlier-offer.request", &stale);
+    let refused = roundtrip(&f, &stale, false).await;
+    write_or_compare("grant.earlier-offer.reply", &refused);
+    assert_eq!(reply(refused), invalid("picks", "not_offered"));
+    assert_eq!(f.saved_row(MAIL), earlier);
+
+    // A fresh pick of the same account the earlier row names grants it.
+    let fresh = serde_json::to_vec(&json!({"method": GRANT, "params": {
+        "ability": MAIL,
+        "agent_id": AGENT,
+        "picks": {"mailbox": [options[0]["id"]]},
+        "reach_digest": choices["result"]["reach_digest"],
+    }}))
+    .unwrap();
+    assert_eq!(
+        reply(roundtrip(&f, &fresh, true).await),
+        json!({"result": {"state": "granted"}})
+    );
+    assert_eq!(
+        reply(roundtrip(&f, &request(GET), false).await),
+        json!({"result": {"state": "granted"}})
+    );
+    let regranted = reply(roundtrip(&f, &request(CHOICES), false).await);
+    assert_eq!(
+        regranted["result"]["picks"],
+        json!({"mailbox": [options[0]["id"]]})
+    );
+    let saved = f.saved_row(MAIL);
+    assert_eq!(
+        (&saved["reach"]["stores"], &saved["picks"]["stores"]),
+        (
+            &json!(["macos:mail.accounts/v1"]),
+            &json!({"macos:mail.accounts/v1": [ACCOUNT_A]})
+        )
+    );
+
+    // A reader that predates the private names finds no Mail grant it can use.
+    let earlier_reader =
+        AbilityGrants::at_data_home_on(f.home.path(), Some("machine".into()), Platform::Linux);
+    let row = earlier_reader.snapshot(AGENT, MAIL).unwrap().row.unwrap();
+    let version =
+        AbilityVersion::from_package(&parse_builtin(builtin_manifest(Token::Mail)).unwrap());
+    assert!(!row.covers(&version.reach, version.acts));
 }
