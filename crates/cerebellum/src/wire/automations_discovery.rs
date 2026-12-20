@@ -10,7 +10,9 @@ pub(crate) fn is_basal(principal: Option<&Principal>) -> bool {
 }
 
 pub(crate) fn applies(facts: &AcceptedBindFacts) -> bool {
-    facts.scope.is_none() && is_basal(facts.principal.as_ref())
+    facts.surface == RouteSurface::Tools
+        && facts.scope.is_none()
+        && is_basal(facts.principal.as_ref())
 }
 
 #[derive(Deserialize)]
