@@ -805,6 +805,7 @@ fn fields(plane: &str, args: &Value) -> Map<String, Value> {
             "launch"
                 | "open_tab"
                 | "claim_tab"
+                | "release_tab"
                 | "status"
                 | "close"
                 | "navigate"

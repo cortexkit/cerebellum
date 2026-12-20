@@ -1,8 +1,8 @@
 use serde_json::{json, Value};
 
 pub(super) fn restore_browser_definition_before_readback(tool: &mut Value) {
-    // The pinned HELLO predates action reports, image regions and the prose
-    // shortened to make room for them. Reverse just those definition edits.
+    // The frozen handshake manifest predates single-tab return, action
+    // reports, image regions and the shorter prose. Reverse just those edits.
     tool["description"] = json!(concat!(
         "browser:own (default) uses the agent's persistent Chrome; browser:user drives the person's signed-in Chrome through the CortexKit extension, only in tabs they hand to the Agent group. Own public reads/clicks need no permission; forms, signed-in typing, sign-in/payment pages ask; local/private sites need grants. User: per-site consent; open_tab opens a background tab; claim_tab claims a handed tab; launch refuses; close releases, never closes tabs. Page actions require tab.\n\n",
         "Navigate, then snapshot; in codemode, read state_text. Main-first outline; zoom ref expands its subtree. Refs last while their element exists on the same page. text_filter/role_filter print matches from captured content, not the output prefix. dom_full shows body markup. Read after navigation/user interaction/reconnect; user navigate may be unsettled.\n\n",
@@ -16,6 +16,18 @@ pub(super) fn restore_browser_definition_before_readback(tool: &mut Value) {
         "input_schema"
     };
     let properties = tool[schema]["properties"].as_object_mut().unwrap();
+    let actions = properties.get_mut("action").unwrap()["enum"]
+        .as_array_mut()
+        .unwrap();
+    let release = actions
+        .iter()
+        .position(|action| action == "release_tab")
+        .unwrap();
+    assert_eq!(actions.remove(release), "release_tab");
+    let tab = properties.get_mut("tab").unwrap();
+    let description = tab["description"].as_str().unwrap();
+    assert!(description.contains(", release_tab"));
+    tab["description"] = json!(description.replace(", release_tab", ""));
     assert!(properties.remove("region").is_some());
     properties
         .get_mut("snapshot_id")

@@ -307,6 +307,10 @@ mod tests {
                 2,
                 json!({"action":"open_tab", "browser":"user", "url":"https://example.test/"}),
             ),
+            (
+                3,
+                json!({"action":"release_tab", "browser":"user", "tab":"tab-1"}),
+            ),
         ] {
             let (kind, reply) = tool_with_expected_admission(
                 &planes,

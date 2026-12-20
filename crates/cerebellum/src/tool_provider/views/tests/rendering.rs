@@ -697,7 +697,7 @@ fn export_keeps_legacy_names_and_writes_separate_major_tagged_views() {
         .collect::<BTreeMap<_, _>>();
     std::fs::remove_dir_all(&output).unwrap();
 
-    assert_eq!(files.len(), 13, "each exported pin must have its own file");
+    assert_eq!(files.len(), 15, "each exported pin must have its own file");
     for (pin, view) in views {
         let parsed = VersionedSchemaPin::parse(pin).unwrap();
         let (digest, suffix) = match &parsed {

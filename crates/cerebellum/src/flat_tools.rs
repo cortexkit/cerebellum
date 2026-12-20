@@ -435,7 +435,7 @@ pub(crate) fn browser_action_schema(action: &str) -> Option<Map<String, Value>> 
     let capability = browser_capability(action)?;
     let schema = if matches!(action, "launch" | "status" | "open_tab") {
         json!({"type":"object","properties":{},"additionalProperties":false})
-    } else if action == "claim_tab" {
+    } else if matches!(action, "claim_tab" | "release_tab") {
         json!({"type":"object","properties":{"tab":{"type":"string","minLength":1}},"additionalProperties":false})
     } else if action == "close" {
         json!({"type":"object","properties":{"browser_session_id":{"type":"string","minLength":1}},"required":["browser_session_id"],"additionalProperties":false})
@@ -455,10 +455,11 @@ pub(crate) fn browser_action_schema(action: &str) -> Option<Map<String, Value>> 
 /// The flat `browser_use` actions that dispatch to a browser capability, in
 /// the order the tool lists them. Each is offered only when its capability is
 /// admitted.
-const BROWSER_CAPABILITY_ACTIONS: [&str; 13] = [
+const BROWSER_CAPABILITY_ACTIONS: [&str; 14] = [
     "launch",
     "open_tab",
     "claim_tab",
+    "release_tab",
     "status",
     "close",
     "navigate",
@@ -522,7 +523,7 @@ const BROWSER_MANAGEMENT_ACTIONS: [(&str, &str); 6] = [
 /// and `y_px`.
 pub(crate) fn browser_required_fields(action: &str) -> &'static [&'static str] {
     match action {
-        "claim_tab" => &["tab"],
+        "claim_tab" | "release_tab" => &["tab"],
         "close" => &["browser_session_id"],
         "navigate" => &["url", "intent", "severity"],
         "click" => &["ref", "snapshot_id", "intent", "severity"],
@@ -698,7 +699,7 @@ pub fn browser_capability(action: &str) -> Option<&'static str> {
     Some(match action {
         "launch" | "open_tab" | "claim_tab" => crate::browser_session::BROWSER_LAUNCH,
         "status" => crate::manifest::BROWSER_STATUS,
-        "close" => crate::browser_session::BROWSER_CLOSE,
+        "close" | "release_tab" => crate::browser_session::BROWSER_CLOSE,
         "navigate" => crate::browser::NAVIGATE,
         "snapshot" => crate::browser::SNAPSHOT,
         "screenshot" => crate::browser::SCREENSHOT,
@@ -820,6 +821,30 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
         let mut output = source.clone();
         output.remove("action");
         output.remove("browser");
+        if action == "release_tab" {
+            let schema = browser_action_schema(action).expect("release_tab schema");
+            for (field, value) in &output {
+                let expected = schema.get(field).ok_or_else(|| InvalidFlatRequest {
+                    field: field.clone(),
+                    reason: "unknown_field",
+                    remedy: None,
+                })?;
+                if !crate::tool_provider::argument_check::matches_schema(value, expected) {
+                    return Err(InvalidFlatRequest {
+                        field: field.clone(),
+                        reason: "wrong_type_or_range",
+                        remedy: None,
+                    });
+                }
+            }
+            if !output.contains_key("tab") {
+                return Err(InvalidFlatRequest {
+                    field: "tab".into(),
+                    reason: "missing_field",
+                    remedy: None,
+                });
+            }
+        }
         return Ok(FlatDispatch::UserBrowser {
             action: action.into(),
             capability,
@@ -832,6 +857,15 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
             reason: "unsupported_value",
             remedy: Some(
                 r#"open_tab and claim_tab act only on the person's Chrome (browser: "user"). In your own browser, use navigate: it opens the page and starts the browser if needed."#,
+            ),
+        });
+    }
+    if action == "release_tab" {
+        return Err(InvalidFlatRequest {
+            field: "action".into(),
+            reason: "unsupported_value",
+            remedy: Some(
+                r#"release_tab acts only on the person's Chrome (browser: "user"). Your own browser has no single-tab return; use close to end its session."#,
             ),
         });
     }
@@ -1108,11 +1142,28 @@ mod tests {
         .collect::<Vec<_>>();
         let all_browser = browser_tool(&browser_names).unwrap();
         assert_eq!(
-            all_browser.schema["properties"]["action"]["enum"]
-                .as_array()
-                .unwrap()
-                .len(),
-            18
+            all_browser.schema["properties"]["action"]["enum"],
+            json!([
+                "launch",
+                "open_tab",
+                "claim_tab",
+                "release_tab",
+                "status",
+                "close",
+                "navigate",
+                "snapshot",
+                "screenshot",
+                "scroll",
+                "click",
+                "press_key",
+                "click_point",
+                "open_grant",
+                "present",
+                "resume",
+                "import_login",
+                "capture_login",
+                "revoke_access"
+            ])
         );
         let partial_browser = browser_tool(&browser_names[1..]).unwrap();
         assert!(!partial_browser.schema["properties"]["action"]["enum"]
@@ -2123,6 +2174,7 @@ mod tests {
             ("launch", json!({})),
             ("open_tab", json!({"browser":"user"})),
             ("claim_tab", json!({"browser":"user","tab":"handed-tab"})),
+            ("release_tab", json!({"browser":"user","tab":"handed-tab"})),
             ("status", json!({})),
             ("close", json!({"browser_session_id": "session-1"})),
             (

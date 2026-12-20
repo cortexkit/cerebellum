@@ -1371,6 +1371,7 @@ pub(crate) struct TerminalState {
     pub(crate) possibly_dispatched: bool,
     own_browser_startup: OwnBrowserStartup,
     open_app_launch: Option<Arc<cerebellum_computer::app_state::LaunchLatch>>,
+    browser_release: Option<Arc<crate::user_browser_bridge::DispatchFence>>,
     #[cfg(any(windows, test))]
     windows_launch: windows_launch::WindowsLaunch,
     #[cfg(any(windows, test))]
@@ -1505,6 +1506,7 @@ impl TerminalArbiter {
                 possibly_dispatched: false,
                 own_browser_startup: OwnBrowserStartup::NotStarted,
                 open_app_launch: None,
+                browser_release: None,
                 #[cfg(any(windows, test))]
                 windows_launch: windows_launch::WindowsLaunch::OtherCall,
                 #[cfg(any(windows, test))]
@@ -1838,6 +1840,10 @@ impl TerminalArbiter {
         }
         state.agent_data_outcome = false;
         let open_app_possible = state.open_app_launch.as_ref().map(|launch| launch.stop());
+        let browser_release_possible = state
+            .browser_release
+            .as_ref()
+            .map(|handoff| handoff.abandon());
         let dispatched = self.gate.stop();
         let committed = self.witness.committed();
         self.witness_committed
@@ -1869,6 +1875,9 @@ impl TerminalArbiter {
         // The journal commitment precedes native work. The latch distinguishes
         // it from an admitted launch request or one-way foreground write.
         let possible = open_app_possible.unwrap_or(possible);
+        // A release audit commit precedes Attach; only the writer handoff can
+        // make the tab return possible. Stopping also seals a pending handoff.
+        let possible = browser_release_possible.unwrap_or(possible);
         #[cfg(ability_package_host_reviewed)]
         let possible = state
             .ability_blocks
@@ -1891,7 +1900,12 @@ impl TerminalArbiter {
                 // starts a mutation. The gate/witness is stronger evidence:
                 // never describe a possibly dispatched action as still queued
                 // or waiting for permission.
-                unknown_dispatch_reply(Some(cause), state.step, state.release.is_some())
+                let mut reply =
+                    unknown_dispatch_reply(Some(cause), state.step, state.release.is_some());
+                if browser_release_possible == Some(true) {
+                    reply["remedy"] = json!(crate::user_browser::RELEASE_TAB_STATUS_REMEDY);
+                }
+                reply
             } else if matches!(cause, TerminalCause::Deadline) {
                 json!({"outcome":"action_deadline_exceeded",
                     "detail":{"dispatched":false,"step":state.step.name()}})
@@ -1965,6 +1979,17 @@ impl TerminalArbiter {
             latch.stop();
         }
         latch
+    }
+
+    pub(crate) fn track_browser_release(
+        &self,
+        handoff: Arc<crate::user_browser_bridge::DispatchFence>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if state.decided() || self.gate.stopped() {
+            handoff.abandon();
+        }
+        state.browser_release = Some(handoff);
     }
 
     fn complete(&self, frame: Frame) -> bool {

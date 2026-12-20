@@ -489,6 +489,15 @@ budget!(
     ]
 );
 budget!(
+    BROWSER_RELEASE_TAB,
+    "release_tab",
+    [
+        ("preflight", PREFLIGHT_MS, 1),
+        ("bridge_turn", BRIDGE_TURN_MS, 2),
+        ("journal", STORE_MS, 2),
+    ]
+);
+budget!(
     BROWSER_CLOSE,
     "close",
     [
@@ -650,10 +659,11 @@ budget!(
         ("journal", STORE_MS, 1),
     ]
 );
-pub const BROWSER_ACTIONS: [ActionBudget; 12] = [
+pub const BROWSER_ACTIONS: [ActionBudget; 13] = [
     BROWSER_LAUNCH,
     BROWSER_OPEN_TAB,
     BROWSER_CLAIM_TAB,
+    BROWSER_RELEASE_TAB,
     BROWSER_STATUS,
     BROWSER_CLOSE,
     BROWSER_NAVIGATE,
@@ -742,9 +752,10 @@ budget!(
     [("store", STORE_MS, 2)]
 );
 budget!(USER_UNSUPPORTED, "unsupported", [("journal", STORE_MS, 1)]);
-pub const USER_BROWSER_ACTIONS: [ActionBudget; 15] = [
+pub const USER_BROWSER_ACTIONS: [ActionBudget; 16] = [
     USER_OPEN_TAB,
     USER_CLAIM_TAB,
+    BROWSER_RELEASE_TAB,
     USER_STATUS,
     USER_CLOSE,
     USER_PRESENT,
@@ -1444,6 +1455,10 @@ mod tests {
             (BROWSER_LAUNCH, PREFLIGHT_MS + BROWSER_LAUNCH_MS + STORE_MS),
             (BROWSER_OPEN_TAB, PREFLIGHT_MS + 60_000 + STORE_MS),
             (BROWSER_CLAIM_TAB, PREFLIGHT_MS + 60_000 + STORE_MS),
+            (
+                BROWSER_RELEASE_TAB,
+                PREFLIGHT_MS + 2 * 60_000 + 2 * STORE_MS,
+            ),
             (BROWSER_STATUS, GRANT_LOOKUP_MS),
             (
                 BROWSER_SCROLL,
@@ -1958,4 +1973,23 @@ mod tests {
         assert!(BROWSER_REPLY_MAX_MS < 30 * 60 * 1_000,
             "Prefrontal's caller deadline is about 31 minutes; browser reply.max_ms must stay below 30 minutes");
     }
+}
+#[test]
+fn release_tab_funds_the_probe_dispatch_and_two_journal_commits_without_consent() {
+    let args = serde_json::json!({"tab":"tab-1"});
+    for budget in [
+        browser("release_tab").unwrap(),
+        user_browser_call("release_tab", &args).unwrap(),
+    ] {
+        assert_eq!(budget.action, "release_tab");
+        assert_eq!(
+            budget
+                .phases
+                .iter()
+                .map(|phase| (phase.name, phase.count))
+                .collect::<Vec<_>>(),
+            [("preflight", 1), ("bridge_turn", 2), ("journal", 2)]
+        );
+    }
+    assert_eq!(user_consent_count("release_tab"), 0);
 }

@@ -1,5 +1,19 @@
 use super::*;
 
+#[cfg(test)]
+impl BrowserPlane {
+    pub(crate) async fn fail_next_user_journal_commit_for_test(&self) {
+        self.journal
+            .lock()
+            .await
+            .store
+            .as_mut()
+            .expect("isolated journal opened by a call")
+            .faults
+            .arm("commit_policy_event", 1);
+    }
+}
+
 /// Replies from the extension describe a tab in the person's Chrome, not a
 /// browser the agent launched. Validate their fields and outcomes separately
 /// so adding a user-browser reply does not change `browser:own` replies.

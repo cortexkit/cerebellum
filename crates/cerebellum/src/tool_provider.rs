@@ -31,7 +31,7 @@ const INITIAL_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
 // description-only change. Computer Use stays at 1.0.0: its description has
 // not changed, and the capability guides are catalog text outside any tool
 // definition, so a guide edit alone does not bump a tool.
-const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 4, 0);
+const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 5, 0);
 
 #[cfg(test)]
 thread_local! {

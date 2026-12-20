@@ -176,7 +176,7 @@ impl UserBrowser {
         self.state()
             .claims
             .values()
-            .any(|owner| *owner == session.alias)
+            .any(|owner| **owner == session.alias)
     }
 
     pub(super) fn stale_claim(
@@ -185,7 +185,7 @@ impl UserBrowser {
         claimant: Route,
         routes: &crate::RouteBindings,
     ) -> Option<Route> {
-        let owner = *self.state().claims.get(tab)?;
+        let owner = self.state().claim_owner(tab)?;
         if owner == claimant {
             return None;
         }
@@ -203,6 +203,21 @@ impl UserBrowser {
         let key = key.clone();
         sessions.owners.remove(&key);
         Some(owner)
+    }
+
+    /// A retained alias can remain live after its initial tools route closes.
+    /// Check liveness without retiring the session or taking over its claims.
+    pub(super) fn claim_route_is_live(&self, owner: Route, routes: &crate::RouteBindings) -> bool {
+        if routes.get(owner.channel, owner.epoch).is_some() {
+            return true;
+        }
+        let sessions = self.sessions.lock().unwrap();
+        sessions.owners.iter().any(|(key, session)| {
+            session.alias == owner
+                && (sessions.now().saturating_duration_since(session.last_call)
+                    < std::time::Duration::from_secs(30 * 60)
+                    || routes.has_user_browser_session(&key.owner, &key.scope_ref))
+        })
     }
 
     #[cfg(test)]
