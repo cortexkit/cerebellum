@@ -5,7 +5,7 @@
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/train-push-lock-test.XXXXXX")"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/train-push-lock-test.XXXXXX")" || exit 1
 live_owner=""
 cleanup() {
   [ -n "$live_owner" ] && kill "$live_owner" 2>/dev/null
@@ -15,8 +15,14 @@ trap cleanup EXIT
 failures=0
 
 repo="$scratch/repo"
-git init -q "$repo"
-git -C "$repo" commit -q --allow-empty -m init
+git init -q "$repo" || exit 1
+# A linked checkout needs a real HEAD even on a runner with no Git identity.
+(
+  unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$repo" \
+    -c user.useConfigOnly=true -c user.name='Train test' -c user.email=train@example.invalid \
+    commit -q --allow-empty -m init
+) || exit 1
 mkdir -p "$repo/scripts"
 cp "$root/scripts/train-push.sh" "$repo/scripts/train-push.sh"
 locks="$repo/.git/train-push-locks"
