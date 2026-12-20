@@ -12,6 +12,7 @@ use crate::cingulate_client::desk::{
 use crate::website_access::WebsiteAccessOffer::{self, Browse, Edit, Full};
 
 mod elapsed_only;
+mod image_permission;
 
 const MINUTE: u64 = 60_000;
 pub(super) const T: u64 = 120 * MINUTE;

@@ -4214,39 +4214,7 @@ fn should_say_no_handle(reply: &Value) -> bool {
         })
 }
 
-/// Mint through the production path for wire fixtures. Reuse the bind's stamp
-/// when it names the capture scope, so a fixture cannot lose the real epoch.
-pub fn mint_image_handle_for_test(
-    planes: &Planes,
-    facts: &AcceptedBindFacts,
-    scope_ref: &str,
-    reply: Value,
-) -> Value {
-    let fixture_facts;
-    let facts = if facts
-        .scope
-        .as_ref()
-        .is_some_and(|stamp| stamp.scope_ref == scope_ref)
-    {
-        facts
-    } else {
-        fixture_facts = facts.clone().with_scope(Some(
-            subc_protocol::scope::ScopeStamp::new(
-                subc_protocol::Principal::Reserved {
-                    module_id: "prefrontal".to_owned(),
-                },
-                scope_ref,
-                1,
-                subc_protocol::scope::ScopeKind::Head,
-            )
-            .with_owner_authorized(true),
-        ));
-        &fixture_facts
-    };
-    let mut reply = reply;
-    image_handles::mint_reply(planes, facts, &mut reply);
-    reply
-}
+pub use image_handles::mint_image_handle_for_test;
 
 async fn send_invalid_request_response(
     writer: &mpsc::Sender<Frame>,

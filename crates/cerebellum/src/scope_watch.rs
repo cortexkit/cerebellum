@@ -2055,7 +2055,12 @@ mod tests {
             assert!(planes.scopes.note_closed(&key, conversation));
             let pixels = cerebellum_core::serde_base64::encode(b"pixels");
             let mut reply = serde_json::json!({"image": {"mime": "image/png", "data_b64": pixels}});
-            crate::image_handles::mint_reply(&planes, &facts, &mut reply);
+            crate::image_handles::mint_reply(
+                &planes,
+                &facts,
+                crate::private_content::ReplyPlane::OwnBrowser,
+                &mut reply,
+            );
             assert!(reply["image_handle"].is_string());
             let retained = |planes: &crate::Planes, why: &str| {
                 assert_eq!(planes.image_handles.held(), 1, "{why} at epoch {epoch}");

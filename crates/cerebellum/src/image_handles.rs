@@ -13,7 +13,7 @@
 //! omits the field, and the resolve call then refuses with `image_unavailable`.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::broker_scopes::Requested;
+use crate::grant_enforcement::reply_release::{current_page_proof, PageProof};
+use crate::private_content::ReplyPlane;
 use crate::scope_watch::{ScopeKey, ScopeRevocation};
 
 /// How long a handle resolves after its capture. Resolving never extends it.
@@ -110,6 +112,7 @@ fn is_handle(value: &str) -> bool {
 
 /// A handle's bytes: decoded from the base64 the reply carried, wiped on drop.
 struct Entry {
+    website: Option<Arc<PageProof>>,
     bytes: Zeroizing<Vec<u8>>,
     mime: &'static str,
     sha256: String,
@@ -123,6 +126,7 @@ struct Entry {
 /// Where a capture was made: the scope that may resolve it, the conversation
 /// whose end drops it, and the wall-clock moment its 15 minutes start.
 pub(crate) struct Capture {
+    website: Option<Arc<PageProof>>,
     pub(crate) scope: ScopeKey,
     agent_id: Option<String>,
     pub(crate) borrowed_head: Option<ScopeKey>,
@@ -133,6 +137,7 @@ pub(crate) struct Capture {
 pub(crate) fn mint_reply(
     planes: &crate::Planes,
     facts: &crate::AcceptedBindFacts,
+    plane: ReplyPlane,
     reply: &mut Value,
 ) {
     if reply.get("image").is_none() {
@@ -149,7 +154,20 @@ pub(crate) fn mint_reply(
     } else {
         None
     };
+    // The dispatcher knows which browser captured the image. Never infer
+    // this from reply fields, or issue a Your Chrome handle without proof.
+    let website = match plane {
+        ReplyPlane::PersonBrowser => {
+            let Some(proof) = current_page_proof() else {
+                return;
+            };
+            Some(Arc::new(proof))
+        }
+        ReplyPlane::DesktopApp | ReplyPlane::OwnBrowser => None,
+        ReplyPlane::OwnBrowserReplay => return,
+    };
     let capture = Capture {
+        website,
         scope: ScopeKey::from_stamp(scope),
         agent_id: scope.attributes.agent_id.clone(),
         borrowed_head,
@@ -159,6 +177,39 @@ pub(crate) fn mint_reply(
     if let Some(handle) = planes.image_handles.mint(reply, &capture) {
         reply["image_handle"] = json!(handle);
     }
+}
+
+/// Mint through the production path for wire fixtures. Reuse the bind's stamp
+/// when it names the capture scope, so a fixture cannot lose the real epoch.
+pub fn mint_image_handle_for_test(
+    planes: &crate::Planes,
+    facts: &crate::AcceptedBindFacts,
+    scope_ref: &str,
+    mut reply: Value,
+) -> Value {
+    let fixture_facts;
+    let facts = if facts
+        .scope
+        .as_ref()
+        .is_some_and(|stamp| stamp.scope_ref == scope_ref)
+    {
+        facts
+    } else {
+        fixture_facts = facts.clone().with_scope(Some(
+            subc_protocol::scope::ScopeStamp::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".to_owned(),
+                },
+                scope_ref,
+                1,
+                subc_protocol::scope::ScopeKind::Head,
+            )
+            .with_owner_authorized(true),
+        ));
+        &fixture_facts
+    };
+    mint_reply(planes, facts, ReplyPlane::OwnBrowser, &mut reply);
+    reply
 }
 
 #[derive(Default)]
@@ -311,6 +362,7 @@ impl ImageHandles {
             .collect::<String>();
         let handle = new_handle();
         let entry = Entry {
+            website: capture.website.clone(),
             bytes: Zeroizing::new(decoded),
             mime: image.mime,
             sha256,
@@ -336,20 +388,34 @@ impl ImageHandles {
         scopes: &ScopeRevocation,
         deadline: Option<tokio::time::Instant>,
     ) -> Option<Resolved> {
-        let (source, head) = self.read_entry(handle, crate::wall_clock_ms(), |entry| {
-            let own = request.scope.is_exactly(&entry.scope);
-            let in_scope = match &entry.borrowed_head {
-                Some(held) => own && request.parent.as_ref().is_some_and(|p| p.is_exactly(held)),
-                None => {
-                    own || request
-                        .parent
-                        .as_ref()
-                        .is_some_and(|p| p.is_exactly(&entry.scope))
-                }
-            };
-            in_scope.then(|| (entry.scope.clone(), entry.borrowed_head.clone()))
-        })??;
+        let (source, head, website) =
+            self.read_entry(handle, crate::wall_clock_ms(), |entry| {
+                let own = request.scope.is_exactly(&entry.scope);
+                let in_scope = match &entry.borrowed_head {
+                    Some(held) => {
+                        own && request.parent.as_ref().is_some_and(|p| p.is_exactly(held))
+                    }
+                    None => {
+                        own || request
+                            .parent
+                            .as_ref()
+                            .is_some_and(|p| p.is_exactly(&entry.scope))
+                    }
+                };
+                in_scope.then(|| {
+                    (
+                        entry.scope.clone(),
+                        entry.borrowed_head.clone(),
+                        entry.website.clone(),
+                    )
+                })
+            })??;
         let verified = request.verify(scopes, deadline).await.ok()?;
+        // The permission can end during the supervisor round trip. Check it
+        // afterwards, outside both the session and image locks.
+        if website.as_ref().is_some_and(|proof| !proof.is_live()) {
+            return None;
+        }
         verified
             .read(|| {
                 self.read_entry(handle, crate::wall_clock_ms(), |entry| {
@@ -360,11 +426,17 @@ impl ImageHandles {
                         (None, None) => true,
                         _ => false,
                     };
+                    let same_permission = match (&entry.website, &website) {
+                        (Some(current), Some(checked)) => Arc::ptr_eq(current, checked),
+                        (None, None) => true,
+                        _ => false,
+                    };
                     // A global automation has no Fonso. It can fetch only its
                     // own capture, and only while it still has no Fonso. The
                     // verifier requires a shared nonempty ID for parent access.
                     (entry.scope.is_exactly(&source)
                         && same_head
+                        && same_permission
                         && entry.agent_id.as_deref() == verified.agent_id()
                         && verified.agent_id() != Some(""))
                     .then(|| resolved(entry))

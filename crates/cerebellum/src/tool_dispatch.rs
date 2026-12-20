@@ -1950,7 +1950,12 @@ pub(super) async fn handle_tool_request_inner(
             arguments,
         )
         .await;
-        image_handles::mint_reply(planes, &accepted_facts, &mut result);
+        image_handles::mint_reply(
+            planes,
+            &accepted_facts,
+            private_content::ReplyPlane::PersonBrowser,
+            &mut result,
+        );
         if should_say_no_handle(&result) {
             tool_result::image_handle_note(NO_HANDLE_NOTE.to_owned());
         }
@@ -1981,7 +1986,7 @@ pub(super) async fn handle_tool_request_inner(
             mut value,
             plane: Some(plane),
         } => {
-            image_handles::mint_reply(planes, &accepted_facts, &mut value);
+            image_handles::mint_reply(planes, &accepted_facts, plane, &mut value);
             if matches!(plane, private_content::ReplyPlane::OwnBrowser)
                 && should_say_no_handle(&value)
             {

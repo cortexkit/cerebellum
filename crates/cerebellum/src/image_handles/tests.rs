@@ -24,6 +24,7 @@ fn png(seed: u8, length: usize) -> (Value, Vec<u8>) {
 
 fn capture(scope: &str, now_ms: u64) -> Capture {
     Capture {
+        website: None,
         scope: ScopeKey {
             owner: subc_protocol::Principal::Reserved {
                 module_id: "prefrontal".into(),
@@ -323,7 +324,7 @@ fn a_capture_reply_carries_a_handle_its_bytes_resolve_by() {
         .with_owner_authorized(true),
     ));
     let (mut reply, bytes) = png(5, 32);
-    mint_reply(&planes, &facts, &mut reply);
+    mint_reply(&planes, &facts, super::ReplyPlane::OwnBrowser, &mut reply);
     let handle = reply["image_handle"].as_str().unwrap().to_owned();
     let answer = planes
         .image_handles
@@ -355,7 +356,7 @@ fn a_capture_on_an_unstamped_route_mints_no_handle() {
     );
     let mut reply = json!({"image": {"mime": "image/png", "data_b64": "AAECAw=="}});
     let before = reply.clone();
-    mint_reply(&planes, &facts, &mut reply);
+    mint_reply(&planes, &facts, super::ReplyPlane::OwnBrowser, &mut reply);
     assert_eq!(reply, before);
     assert_eq!(planes.image_handles.held(), 0);
 }
@@ -448,13 +449,25 @@ fn linked_capture() -> (
 }
 
 #[tokio::test]
+async fn a_person_browser_capture_without_site_proof_cannot_issue_a_handle() {
+    let (planes, run, _) = linked_capture();
+    let (mut reply, _) = png(5, 32);
+    mint_reply(&planes, &run, super::ReplyPlane::PersonBrowser, &mut reply);
+    assert!(reply.get("image_handle").is_none());
+    assert_eq!(planes.image_handles.held(), 0);
+    mint_reply(&planes, &run, super::ReplyPlane::OwnBrowser, &mut reply);
+    assert!(reply["image_handle"].is_string());
+    assert_eq!(planes.image_handles.held(), 1);
+}
+
+#[tokio::test]
 async fn capture_minted_after_ended_head_cannot_resolve_without_purge() {
     let (planes, run, head) = linked_capture();
     planes
         .scopes
         .record_capture_end(&ScopeKey::from_stamp(&head));
     let (mut reply, _) = png(5, 32);
-    mint_reply(&planes, &run, &mut reply);
+    mint_reply(&planes, &run, super::ReplyPlane::OwnBrowser, &mut reply);
     let handle = reply["image_handle"].as_str().unwrap();
     let (writer, mut outgoing) = tokio::sync::mpsc::channel(8);
     assert!(planes.scopes.control.connect(&writer));

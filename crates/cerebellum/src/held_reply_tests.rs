@@ -1857,7 +1857,12 @@ async fn a_run_watchers_end_fences_an_in_flight_resolve_of_a_newer_run() {
     let facts = planes.routes.get(10, 3).unwrap();
     let mut reply = json!({"image": {"mime": "image/png",
         "data_b64": cerebellum_core::serde_base64::encode(b"newer-run-pixels")}});
-    image_handles::mint_reply(&planes, &facts, &mut reply);
+    image_handles::mint_reply(
+        &planes,
+        &facts,
+        private_content::ReplyPlane::OwnBrowser,
+        &mut reply,
+    );
     let handle = reply["image_handle"].as_str().unwrap().to_owned();
 
     let (tx, mut rx) = mpsc::channel(16);
