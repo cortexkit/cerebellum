@@ -63,14 +63,22 @@ Chrome 137 and later ignores the `--load-extension` command-line switch, so don'
 
 ### Approve a site or an app
 
-Approval cards appear in the CortexKit apps. A site card says how far the Fonso may go on that site: reading pages, clicking ordinary links and buttons, filling in forms and other changes that can be undone, or making lasting changes. The choices are:
+Approval cards appear in the CortexKit apps. A site card names the access level. The levels are the same in both browsers, but approvals for the Fonso's browser and your Chrome are separate.
 
-- **Allow on** the site **for 30 minutes**
-- **Always allow on** the site
-- **Allow on all sites for 30 minutes** or **Always allow on all sites**, marked as risky. These are offered only for public sites and only when the action makes no lasting change and involves no sign-in or payment form. Sign-in and payment pages still ask.
-- **Don't allow**, which is also what happens if the card expires unanswered
+- **Browse:** Read pages, follow links and click ordinary buttons.
+- **Edit:** Also type and change form fields.
+- **Full site access:** Also make lasting changes, such as saving, sending and posting. This includes submitting sign-in and payment forms and forms the browser couldn't check for sensitive fields. The Fonso still can't type directly into password or payment fields.
 
-Cards for your own Chrome offer only the per-site choices.
+A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds.
+
+With **Ask by level**, the card asks for the level the action needs. If a later action needs more access, the Fonso asks again. With **Full site access**, the card offers all three levels on the named sites, even for a read that needs approval. Check the sites and level under each choice:
+
+- **Up to 30 minutes** covers only the exact sites named on the card. The clock starts when Approvals accepts your answer on the requesting computer. Time asleep counts. Using the permission or changing the clock doesn't extend it. Restarting Browser and Computer Use ends temporary access, but restarting Chrome alone doesn't.
+- **Always** survives both restarts. The card says whether it covers only the exact site or the domain and its subdomains. Domain access applies only over HTTPS on port 443.
+- **Eligible public sites**, under **Danger zone** when offered, covers Browse or Edit, never Full site access.
+- **Don't allow** refuses the request. An unanswered card also expires without granting access.
+
+If the computer's clock moves back and Approvals can't establish which answer came last, Browser and Computer Use leaves the existing permission unchanged. You can still withdraw it in Permissions.
 
 An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Use** the app **for 30 minutes** or **Allow this call once**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so.
 
@@ -156,8 +164,8 @@ Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration fold
 
 ### What it asks you to approve
 
-- **Each site**, by how far the Fonso may go there: reading pages, clicking ordinary links and buttons, filling in forms and other changes that can be undone, or making lasting changes. The Fonso's own browser and your Chrome are approved separately.
-- **Sign-in and payment forms**, which always need an approval that names them. An approval for all sites never covers them.
+- **Each site**, at the Browse, Edit or Full site access level shown on the card. The Fonso's own browser and your Chrome are approved separately.
+- **Submitting sign-in, payment or unchecked forms**, which requires Full site access for that site. An approval for all sites never covers those submissions.
 - **Sites that aren't on the public internet**, such as addresses on your local network, which always need an approval for that exact site.
 - **Each app**, for reading and acting inside it.
 - **Each mouse takeover**: moving, clicking, dragging and scrolling your real pointer.
@@ -250,6 +258,10 @@ An action starts posting when the dispatch worker begins its input sequence, aft
 ### `/user_browser/website_approval`
 
 **Website approval in your Chrome tabs.** With `each_site` (the default), the card asks per site. With `all_sites`, it offers permission for all eligible public sites in Chrome tabs you hand over. The same exclusions apply as for the Fonso's own browser. Applies to the next call.
+
+### `/approvals/website_access`
+
+**Website access per approval.** **Ask by level** (`by_level`, the default) offers Browse, Edit or Full site access as needed. **Full site access** (`full_site`) offers one approval for all three levels on named sites. Changing this setting doesn't grant access or change open cards or existing approvals. See [settings](../settings.md#approvalswebsite_access) for preset behavior.
 
 ### `/approvals/device_check`
 

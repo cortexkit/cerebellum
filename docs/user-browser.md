@@ -25,16 +25,21 @@ In **your Chrome**, the Fonso uses your sign-in. Approving a site here does
 not approve it in the Fonso's own browser, or vice versa. You can decline or
 choose one of the permissions on the card:
 
-- **30 minutes** for a named site covers only the same protocol, host and
-  port. It does not extend to other subdomains.
-- **Always** for a public HTTPS site on the standard port covers its domain
+- **Up to 30 minutes** covers only the same protocol, host and port. It ends
+  early if Browser and Computer Use restarts. Closing Chrome alone doesn't end it.
+- **Always** for an eligible HTTPS site on port 443 covers its domain
   and subdomains. For example, approving `https://shop.example.com` also
-  covers `https://example.com` and `https://help.example.com`. Other sites
-  use the same site boundaries as the 30-minute option. Cards for workers
-  do not offer Always.
-- **All public sites** is offered only if enabled under **Your Chrome tabs**
-  and the request qualifies. It does not cover local addresses, lasting
-  changes, sign-in or payment forms, or forms the browser cannot fully check.
+  covers `https://example.com` and `https://help.example.com`. An unusual
+  port or a final dot limits the choice to the exact site. Workers aren't
+  offered Always.
+- **Eligible public sites** appears under **Danger zone** only if enabled
+  under **Your Chrome tabs** and the request qualifies. It covers Browse or
+  Edit, never Full site access.
+
+Browse covers reading and ordinary clicks. Edit adds typing and changing
+form fields. Actions the browser recognizes as saving, sending, posting or
+submitting forms require Full site access. A site can save changes on a click
+or keystroke. These limits apply to the Fonso's actions, not to how the site responds.
 
 ## Navigation and pictures
 

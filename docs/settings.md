@@ -6,6 +6,21 @@ Each heading is a setting's key path. The Settings page shows one sentence per s
 
 Choose whether your Fonso, your AI partner in Alfonso, works in apps in the background or brings them to the front. Bringing apps to the front needs your confirmation.
 
+## `/approvals/website_access`
+
+**Website access per approval** sets what a new approval for a named site offers. It applies to both browsers, but approving a site in one browser doesn't approve it in the other.
+
+- **Ask by level** (`by_level`, the default) offers Browse, Edit or Full site access as needed. Browse covers reading and ordinary clicks. Edit adds typing and changes to form fields.
+- **Full site access** (`full_site`) offers all three levels in one approval, even for a request to read a page. It includes lasting changes and submitting forms, including sign-in and payment forms.
+
+A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds. Using a saved login still needs separate approval.
+
+Open and Balanced select Full site access. Careful and Locked select Ask by level. If an update finds no choice for this setting, it uses Ask by level until you change it or apply a preset. Changing this setting grants nothing by itself and doesn't change open cards or existing approvals.
+
+The two `website_approval` settings control the public-sites option, not the level. `/browser/website_approval` controls which choice appears first. `/user_browser/website_approval` controls whether the option appears in your Chrome. It covers only eligible public sites and grants at most Edit, never Full site access.
+
+**Upgrade and rollback.** Before issuing new cards, install a version that can read them and enforce Browse in both browsers. Keep that version as the oldest rollback option. Earlier versions can treat Browse in your Chrome as permission to fill in forms.
+
 ## `/browser/mode`
 
 Choose **Automatic** to find and verify Google Chrome Stable when a Fonso needs its own browser, or **Off** to turn that browser off. Changes take effect after Browser and Computer Use restarts. The default is Off: an existing installation without an explicit mode switches to Off on its first restart after upgrade. New installations are set to Automatic by setup. This setting does not affect the Chrome tabs you hand to Fonsos.
