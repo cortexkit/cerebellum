@@ -5,6 +5,7 @@ use super::{
 use crate::app_state::source::{
     ElementFacts, ElementHandle, ElementValue, RawElement, ReadBounds, ReadLimitsHit,
 };
+use crate::platform::windows::session_lock_state;
 use cerebellum_windows::{
     desk_note, desk_step, root_window_number, window_owner, RetainedProcessHandle, ScopedUia,
     UiaElementRef,
@@ -252,7 +253,7 @@ impl<'a> UiWindow<'a> {
         Err(ReadError::Bound)
     }
 
-    fn before_mutation(&self, found: &UiaElementRef, key: &ElementKey) -> ReadResult<()> {
+    fn confirm_mutation_target(&self, found: &UiaElementRef, key: &ElementKey) -> ReadResult<()> {
         self.contained(found)?;
         if self.fingerprint(found)? != key.fingerprint {
             return Err(ReadError::Gone);
@@ -261,22 +262,21 @@ impl<'a> UiWindow<'a> {
             return Err(ReadError::Unsupported);
         }
         current(self.process, self.generation)?;
-        self.confirm()?;
-        // Read last, right before the action is sent: the person may have
-        // locked the screen since the call was admitted, and UI Automation
-        // still reaches a locked session's apps.
-        if crate::platform::windows::session_lock_state() == Some(true) {
-            return Err(ReadError::Locked);
-        }
-        Ok(())
+        self.confirm()
     }
 
     pub fn press(&self, element: &UiaElementRef, key: &ElementKey) -> ReadResult<()> {
         let pattern =
             PressPattern::first(self.uia.patterns(element)?).ok_or(ReadError::Unsupported)?;
-        pattern.run(self.uia, self.window.content(), &key.runtime_id, |found| {
-            self.before_mutation(found, key)
-        })
+        pattern.run(
+            self.uia,
+            self.window.content(),
+            &key.runtime_id,
+            before_mutation(
+                |found| self.confirm_mutation_target(found, key),
+                session_lock_state,
+            ),
+        )
     }
 
     pub fn set_value(&self, key: &ElementKey, text: &str) -> ReadResult<()> {
@@ -284,13 +284,10 @@ impl<'a> UiWindow<'a> {
             self.window.content(),
             &key.runtime_id,
             text,
-            |found, read_only| {
-                self.before_mutation(found, key)?;
-                if read_only {
-                    return Err(ReadError::Unsupported);
-                }
-                Ok(())
-            },
+            before_set_value(
+                |found| self.confirm_mutation_target(found, key),
+                session_lock_state,
+            ),
         )
     }
 
@@ -557,6 +554,39 @@ impl<'a> UiWindow<'a> {
             }
         }
         Ok(hit.or_else(|| at_point.then_some(element)))
+    }
+}
+
+fn before_mutation<T>(
+    confirm: impl FnOnce(&T) -> ReadResult<()>,
+    read_lock: impl FnOnce() -> Option<bool>,
+) -> impl FnOnce(&T) -> ReadResult<()> {
+    move |found| {
+        confirm(found)?;
+        // Read last, right before the action is sent: the person may have
+        // locked the screen since the call was admitted, and UI Automation
+        // still reaches a locked session's apps.
+        match read_lock() {
+            Some(false) => Ok(()),
+            Some(true) => Err(ReadError::Locked),
+            // If we can no longer verify a console session, use the same
+            // refusal as the earlier default-desktop check.
+            None => Err(ReadError::NotInspectable),
+        }
+    }
+}
+
+fn before_set_value<T>(
+    confirm: impl FnOnce(&T) -> ReadResult<()>,
+    read_lock: impl FnOnce() -> Option<bool>,
+) -> impl FnOnce(&T, bool) -> ReadResult<()> {
+    let before = before_mutation(confirm, read_lock);
+    move |found, read_only| {
+        before(found)?;
+        if read_only {
+            return Err(ReadError::Unsupported);
+        }
+        Ok(())
     }
 }
 
