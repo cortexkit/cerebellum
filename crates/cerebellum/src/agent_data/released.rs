@@ -58,9 +58,10 @@ struct Tombstone {
     /// The cut whose `release` left this tombstone.
     cut: String,
     to: Destination,
-    /// The incoming cut that bound to this release at import.
+    /// Only a fresh import can bind to this release. An activation-time
+    /// marker cannot establish which release was current at import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_activation: Option<String>,
+    bound_import: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -267,7 +268,14 @@ fn write_file(path: &Path, agents: &Tombstones) -> Result<(), ReplaceError> {
         checkpoint::replacement::faults::Point::BeforeReplace,
     )
     .map_err(ReplaceError::BeforeRename)?;
-    private_content::replace_atomically(path, &bytes, private_content::sync_directory)
+    private_content::replace_atomically(path, &bytes, |directory| {
+        #[cfg(test)]
+        checkpoint::replacement::faults::run(
+            path,
+            checkpoint::replacement::faults::Point::AfterRename,
+        )?;
+        private_content::sync_directory(directory)
+    })
 }
 
 #[cfg(not(windows))]
@@ -413,17 +421,27 @@ impl Released {
             .uncertain_release
             .take()
             .expect("only an uncertain release needs confirmation");
+        // The surviving file may predate compaction of a completed return.
+        // Keep the checkpoint's projection and confirm only the blocks that
+        // this outgoing write tried to install.
+        let Inner {
+            known: Known::Read(effective),
+            provisional,
+            dirty,
+            ..
+        } = &mut *inner
+        else {
+            unreachable!("an outgoing release starts from a known map");
+        };
         for agent in pending.agents {
-            if tombstones.get(&agent).is_some_and(|entry| {
-                entry.cut == pending.cut
-                    && entry.to == pending.to
-                    && entry.pending_activation.is_none()
+            if let Some(entry) = tombstones.get(&agent).filter(|entry| {
+                entry.cut == pending.cut && entry.to == pending.to && entry.bound_import.is_none()
             }) {
-                inner.provisional.remove(&agent);
+                provisional.remove(&agent);
+                effective.insert(agent, entry.clone());
             }
         }
-        inner.known = Known::Read(tombstones);
-        inner.dirty = false;
+        *dirty = *effective != tombstones;
         Ok(())
     }
 
@@ -453,7 +471,7 @@ impl Released {
                 Tombstone {
                     cut: cut.to_owned(),
                     to,
-                    pending_activation: None,
+                    bound_import: None,
                 },
             );
         }
@@ -556,7 +574,7 @@ impl Released {
                 continue;
             }
             if let Some(tombstone) = tombstones.get_mut(agent) {
-                tombstone.pending_activation = Some(cut.to_owned());
+                tombstone.bound_import = Some(cut.to_owned());
                 armed = true;
             }
         }
@@ -588,7 +606,7 @@ impl Released {
             let Some(tombstone) = tombstones.get(agent) else {
                 continue;
             };
-            if tombstone.pending_activation.as_deref() != Some(id)
+            if tombstone.bound_import.as_deref() != Some(id)
                 || !matches!(cut.stage, Some(checkpoint::Stage::Proof(_)))
             {
                 return Err(unavailable(
@@ -606,8 +624,8 @@ impl Released {
     }
 
     /// Record the incoming cut before its checkpoint write, without admitting
-    /// any more calls. Even a failed write can leave this file on disk, so
-    /// keep the marker in memory for the next durable read to reconcile.
+    /// any more calls. Only a failure after replacement can leave a new
+    /// marker to reconcile. Earlier failures must preserve the prior binding.
     fn arm(
         &self,
         path: Option<&Path>,
@@ -615,7 +633,11 @@ impl Released {
         writes: &WriteContext,
     ) -> Outcome<()> {
         writes.authorize(AgentDataWrite::Intermediate)?;
-        let written = persist_map(path, &tombstones);
+        let written = match replace_map(path, &tombstones) {
+            Err(ReplaceError::BeforeRename(error)) => return Err(write_failure(error).into()),
+            Err(ReplaceError::AfterRename(error)) => Err(write_failure(error)),
+            Ok(()) => Ok(()),
+        };
         let mut inner = self.inner.lock().unwrap();
         inner.known = Known::Read(tombstones);
         inner.dirty = written.is_err();
@@ -638,7 +660,7 @@ impl Released {
                     Some((
                         agent.clone(),
                         entry.cut.clone(),
-                        entry.pending_activation.clone()?,
+                        entry.bound_import.clone()?,
                     ))
                 })
                 .collect()
@@ -683,7 +705,7 @@ impl Released {
             if active {
                 tombstones.remove(agent);
             } else if let Some(tombstone) = tombstones.get_mut(agent) {
-                tombstone.pending_activation = None;
+                tombstone.bound_import = None;
             }
         }
         inner.dirty = true;

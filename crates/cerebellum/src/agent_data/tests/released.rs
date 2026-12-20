@@ -121,7 +121,7 @@ fn tombstone(cut: &str) -> Value {
 
 fn armed(cut: &str, incoming: &str) -> Value {
     let mut entry = tombstone(cut);
-    entry["pending_activation"] = json!(incoming);
+    entry["bound_import"] = json!(incoming);
     entry
 }
 
@@ -758,7 +758,7 @@ async fn release_interrupted_at_drain_keeps_the_block_but_not_the_receipt_after_
         );
         assert_eq!(
             stored(&record)["agents"][AGENT],
-            json!({"cut":CUT,"to":to,"pending_activation":BACK})
+            json!({"cut":CUT,"to":to,"bound_import":BACK})
         );
         assert_eq!(
             call(&restarted, "agent_data.release", release.clone()).await,
@@ -995,7 +995,7 @@ async fn a_restore_from_the_archive_lifts_the_refusal() {
     assert_eq!(imported["items"].as_array().unwrap().len(), 1);
     assert_eq!(
         stored(&released_file(&scratch))["agents"][AGENT],
-        json!({"cut":CUT,"to":"archive","pending_activation":BACK})
+        json!({"cut":CUT,"to":"archive","bound_import":BACK})
     );
     drop(planes);
 
@@ -1056,6 +1056,27 @@ async fn a_call_running_when_release_starts_finishes_before_release_answers() {
         .unwrap();
     assert_eq!(reply, json!({"enforced":true}));
     assert!(!admitted(&planes, &facts));
+}
+
+#[tokio::test]
+async fn an_activation_time_marker_cannot_prove_a_binding_at_import() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let (planes, back) = pending_return(&scratch, &door).await;
+    drop(planes);
+
+    // Keep the real parked import and release receipt. A marker written at
+    // activation cannot prove which release was current when the import ran.
+    let record = released_file(&scratch);
+    let earlier = json!({"v":1,"agents":{(AGENT):{
+        "cut":CUT,"to":"computer","pending_activation":BACK
+    }}});
+    std::fs::write(&record, serde_json::to_vec(&earlier).unwrap()).unwrap();
+    let restarted = durable_planes(&scratch, &door);
+    bind(&restarted, 2, AGENT);
+    assert_unavailable(&restarted, "agent_data.activate", back).await;
+    assert_moved(&restarted, 2).await;
+    assert_eq!(stored(&record), earlier);
 }
 
 #[tokio::test]

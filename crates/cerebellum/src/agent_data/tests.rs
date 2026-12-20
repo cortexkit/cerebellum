@@ -14,6 +14,7 @@ mod fixture_replay;
 mod floor;
 mod released;
 pub(crate) mod released_admission;
+mod released_withdrawal;
 mod route_matrix;
 mod schema;
 mod serve;
