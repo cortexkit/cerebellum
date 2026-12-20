@@ -86,6 +86,7 @@ enum MailError {
     AutomationDenied,
     ObjectGone,
     Failed,
+    IssueRefused(&'static str),
 }
 
 impl MailError {
@@ -96,6 +97,7 @@ impl MailError {
             Self::Expired => "expired",
             Self::AutomationDenied => "automation_permission_required",
             Self::BuildFailed | Self::ObjectGone | Self::Failed => "mail_failed",
+            Self::IssueRefused(code) => code,
         })
     }
 
@@ -281,13 +283,13 @@ trait Adapter: Send + 'static {
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,
-        issue: impl FnOnce(),
+        issue: impl FnOnce() -> Result<(), MailError>,
     ) -> Result<(), MailError>;
-    fn send(
+    fn send<I: FnOnce() -> Result<(), MailError>>(
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,
-        issue: impl FnOnce(),
+        prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<bool, MailError>;
     fn id(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError>;
     fn delete(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError>;
@@ -471,12 +473,22 @@ impl<A: Adapter> Work<A> {
         if let Err(refusal) = self.read_back(sender) {
             return self.cleanup(refusal);
         }
+        let issue = match tokio::runtime::Handle::current()
+            .block_on(mark.prepare_issue(self.cutoff_for_cleanup()))
+        {
+            Ok(issue) => issue,
+            Err(refusal) => return self.cleanup(refusal),
+        };
         let mut issued = false;
         let target = self.message.as_mut().expect("constructed message");
         let result = self.budget.event(A::DELETE_TIMEOUT, |time| {
+            let deadline = time.deadline;
             self.adapter.save(time, target, || {
+                issue
+                    .issue(deadline)
+                    .map_err(|why| MailError::IssueRefused(why.code))?;
                 issued = true;
-                mark.issue();
+                Ok(())
             })
         });
         if !issued {

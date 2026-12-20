@@ -43,6 +43,7 @@ pub enum MailError {
     Reply(i32),
     BadReply,
     ObjectGone,
+    IssueRefused,
 }
 
 /// Event time available to an adapter operation. The caller supplies its
@@ -194,14 +195,16 @@ impl MailProcess {
         field: Code,
     ) -> Result<Desc, MailError> {
         let event = (|| wire::read(self.pid, wire::property(container()?, field)?))();
-        let reply = self.exchange(window, READ_TIMEOUT, false, event, || {})?;
+        let reply = self.exchange(window, READ_TIMEOUT, false, event, || Ok(|| Ok(())))?;
         direct(&reply)
     }
 
     /// Issue a hidden Make, but only with its full timeout still available before
     /// the caller's cleanup window. A lost or invalid Make reply yields no handle.
     pub fn make(&self, window: &mut EventWindow) -> Result<OutgoingMessage, MailError> {
-        let reply = self.exchange(window, MAKE_TIMEOUT, true, wire::make(self.pid), || {})?;
+        let reply = self.exchange(window, MAKE_TIMEOUT, true, wire::make(self.pid), || {
+            Ok(|| Ok(()))
+        })?;
         let id = wire::made_message(&reply).ok_or(MailError::BadReply)?;
         Ok(OutgoingMessage {
             process: *self,
@@ -249,7 +252,7 @@ impl MailProcess {
             window,
             SET_TIMEOUT,
             |id| wire::set_text(self.pid, id, field, value),
-            || {},
+            || Ok(|| Ok(())),
         )
         .map(drop)
     }
@@ -265,7 +268,7 @@ impl MailProcess {
             window,
             SET_TIMEOUT,
             |id| wire::add_to(self.pid, id, address),
-            || {},
+            || Ok(|| Ok(())),
         )
         .map(drop)
     }
@@ -280,7 +283,7 @@ impl MailProcess {
             window,
             SET_TIMEOUT,
             |id| wire::clear_signature(self.pid, id),
-            || {},
+            || Ok(|| Ok(())),
         )
         .map(drop)
     }
@@ -301,7 +304,7 @@ impl MailProcess {
                 let recipients = wire::all(wire::message(id)?, wire::TO)?;
                 wire::read(self.pid, wire::property(recipients, wire::ADDRESS)?)
             },
-            || {},
+            || Ok(|| Ok(())),
         )?;
         let to = wire::text_list(&direct(&to_reply)?).ok_or(MailError::BadReply)?;
         let cc_count = self.element_count(message, window, wire::CC)?;
@@ -331,7 +334,7 @@ impl MailProcess {
             window,
             READ_TIMEOUT,
             |id| wire::read_text(self.pid, wire::property(wire::message(id)?, field)?),
-            || {},
+            || Ok(|| Ok(())),
         )?;
         direct(&reply)?.as_text().ok_or(MailError::BadReply)
     }
@@ -347,7 +350,7 @@ impl MailProcess {
             window,
             READ_TIMEOUT,
             |id| wire::count(self.pid, wire::message(id)?, class),
-            || {},
+            || Ok(|| Ok(())),
         )?;
         direct(&reply)?
             .as_i32()
@@ -355,38 +358,40 @@ impl MailProcess {
             .ok_or(MailError::BadReply)
     }
 
-    /// `on_issue` must be a nonblocking, infallible notification. It runs only
-    /// at the last possible point, after identity, construction and time checks.
+    /// `on_issue` runs after identity, construction, and time checks. It must
+    /// not block. An error prevents the event from reaching Apple Event Manager.
     pub fn save(
         &self,
         message: &mut OutgoingMessage,
         window: &mut EventWindow,
-        on_issue: impl FnOnce(),
+        on_issue: impl FnOnce() -> Result<(), MailError>,
     ) -> Result<(), MailError> {
         self.message_exchange(
             message,
             window,
             SAVE_TIMEOUT,
             |id| wire::command(self.pid, id, wire::SAVE),
-            on_issue,
+            || Ok(on_issue),
         )
         .map(drop)
     }
 
     /// `Ok(true)` is Mail's explicit acceptance for sending, not delivery.
-    /// `on_issue` has the same contract as for `save`.
-    pub fn send(
+    /// `prepare` runs after identity, construction and time checks. It may
+    /// take a brief readiness guard for the nonblocking issue decision it
+    /// returns. Neither step may retain authority across the event send.
+    pub fn send<I: FnOnce() -> Result<(), MailError>>(
         &self,
         message: &mut OutgoingMessage,
         window: &mut EventWindow,
-        on_issue: impl FnOnce(),
+        prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<bool, MailError> {
         let reply = self.message_exchange(
             message,
             window,
             SEND_TIMEOUT,
             |id| wire::command(self.pid, id, wire::SEND),
-            on_issue,
+            prepare,
         )?;
         Ok(wire::send_confirmed(&reply))
     }
@@ -401,7 +406,7 @@ impl MailProcess {
             window,
             READ_TIMEOUT,
             |id| wire::read(self.pid, wire::property(wire::message(id)?, wire::ID)?),
-            || {},
+            || Ok(|| Ok(())),
         )?;
         direct(&reply)?.as_i32().ok_or(MailError::BadReply)
     }
@@ -416,19 +421,19 @@ impl MailProcess {
             window,
             DELETE_TIMEOUT,
             |id| wire::command(self.pid, id, wire::DELETE),
-            || {},
+            || Ok(|| Ok(())),
         )?;
         message.gone = true;
         Ok(())
     }
 
-    fn message_exchange(
+    fn message_exchange<I: FnOnce() -> Result<(), MailError>>(
         &self,
         message: &mut OutgoingMessage,
         window: &mut EventWindow,
         timeout: Duration,
         build: impl FnOnce(i32) -> Result<Desc, i32>,
-        on_issue: impl FnOnce(),
+        prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<Desc, MailError> {
         if message.process != *self {
             return Err(MailError::IdentityChanged);
@@ -436,20 +441,20 @@ impl MailProcess {
         if message.gone {
             return Err(MailError::ObjectGone);
         }
-        let result = self.exchange(window, timeout, false, build(message.id), on_issue);
+        let result = self.exchange(window, timeout, false, build(message.id), prepare);
         if matches!(result, Err(MailError::ObjectGone)) {
             message.gone = true;
         }
         result
     }
 
-    fn exchange(
+    fn exchange<I: FnOnce() -> Result<(), MailError>>(
         &self,
         window: &mut EventWindow,
         timeout: Duration,
         needs_full_timeout: bool,
         event: Result<Desc, i32>,
-        on_issue: impl FnOnce(),
+        prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<Desc, MailError> {
         let event = event.map_err(|_| MailError::BuildFailed)?;
         if window.available().is_zero() {
@@ -464,15 +469,9 @@ impl MailProcess {
             return Err(MailError::Expired);
         }
         let ticks = Ticks::within(available.min(timeout)).ok_or(MailError::Expired)?;
-        let reply = event.send(ticks, on_issue);
+        let reply = event.send(ticks, prepare()?);
         window.spent += started.elapsed();
-        let reply = reply.map_err(|status| {
-            if status == -1728 {
-                MailError::ObjectGone
-            } else {
-                MailError::Transport(status)
-            }
-        })?;
+        let reply = reply?;
         wire::reply_status(&reply)?;
         Ok(reply)
     }

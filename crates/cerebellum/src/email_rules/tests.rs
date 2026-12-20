@@ -476,23 +476,17 @@ async fn only_successful_changes_withdraw_open_reviews_and_approved_is_one_use()
     assert!(store.revoke(&allow.rule_id).await.unwrap());
     assert_eq!(
         store
-            .with_commit_rules(cutoff(), |rules| rules.authorize(
-                query,
-                &approved,
-                Some(&computer()),
-                &drain
-            ))
+            .with_commit_rules(cutoff(), |rules| rules
+                .authorize(query, &approved, Some(&computer()), &drain)
+                .map(drop))
             .await,
         Ok(Ok(()))
     );
     assert_eq!(
         store
-            .with_commit_rules(cutoff(), |rules| rules.authorize(
-                query,
-                &approved,
-                Some(&computer()),
-                &drain
-            ))
+            .with_commit_rules(cutoff(), |rules| rules
+                .authorize(query, &approved, Some(&computer()), &drain)
+                .map(drop))
             .await,
         Ok(Err(Refusal::Withdrawn))
     );
@@ -535,7 +529,8 @@ async fn commit_uses_live_blocks_and_only_original_allow_ids() {
         assert_eq!(
             store
                 .with_commit_rules(cutoff(), |rules| rules
-                    .authorize(query, &covered, device, &drain))
+                    .authorize(query, &covered, device, &drain)
+                    .map(drop))
                 .await,
             Ok(Err(expected))
         );
@@ -565,7 +560,9 @@ async fn commit(
 ) -> Result<(), Refusal> {
     store
         .with_commit_rules(cutoff(), |rules| {
-            rules.authorize(query, evaluation, Some(&computer()), drain)
+            rules
+                .authorize(query, evaluation, Some(&computer()), drain)
+                .map(drop)
         })
         .await?
 }

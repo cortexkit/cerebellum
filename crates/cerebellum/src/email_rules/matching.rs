@@ -1,4 +1,4 @@
-use std::future::Future;
+use std::{future::Future, sync::Arc};
 
 use cerebellum_ability::app_command::address_eq;
 use tokio::{sync::watch, time::Instant};
@@ -257,11 +257,63 @@ impl Store {
         }
         Ok(CommitRules { state, rows })
     }
+
+    /// Keep the rule lock on the caller while a bounded worker reads the
+    /// rows. A late read has no guard, message, or authority to issue.
+    pub(crate) async fn lock_issue_rules<O: Send + Sync + 'static>(
+        owner: &Arc<O>,
+        store: fn(&O) -> &Self,
+        cutoff: Instant,
+    ) -> Result<CommitRules<'_>, Refusal> {
+        let state = tokio::time::timeout_at(cutoff, store(owner).state.lock())
+            .await
+            .map_err(|_| Refusal::Expired)?;
+        if Instant::now() >= cutoff {
+            return Err(Refusal::Expired);
+        }
+        let memory = state.memory.clone();
+        let owner = Arc::clone(owner);
+        let mut read = tokio::task::spawn_blocking(move || {
+            store(&owner).storage.read(&memory).map(|(rows, _)| rows)
+        });
+        let rows = match tokio::time::timeout_at(cutoff, &mut read).await {
+            Ok(result) => result
+                .map_err(|_| Refusal::RulesUnavailable)?
+                .map_err(|_| Refusal::RulesUnavailable),
+            Err(_) => {
+                read.abort();
+                return Err(Refusal::Expired);
+            }
+        };
+        if Instant::now() >= cutoff {
+            return Err(Refusal::Expired);
+        }
+        Ok(CommitRules { state, rows })
+    }
 }
 
 pub(crate) struct CommitRules<'a> {
     state: tokio::sync::MutexGuard<'a, State>,
     rows: Result<Vec<Rule>, Refusal>,
+}
+
+pub(crate) struct MarkedRules {
+    computer: ComputerId,
+    path: MarkedPath,
+}
+
+enum MarkedPath {
+    Covered(Vec<String>),
+    Consumed {
+        id: String,
+        state: watch::Sender<ReviewState>,
+    },
+}
+
+impl MarkedRules {
+    pub(crate) fn covered(&self) -> bool {
+        matches!(&self.path, MarkedPath::Covered(_))
+    }
 }
 
 impl CommitRules<'_> {
@@ -271,30 +323,20 @@ impl CommitRules<'_> {
         evaluation: &Evaluation,
         current_self: Option<&ComputerId>,
         drain: &FirstDrain,
-    ) -> Result<(), Refusal> {
-        let computer = current_self.ok_or(Refusal::DeviceUnavailable)?;
-        if *computer != evaluation.computer {
-            return Err(Refusal::Withdrawn);
-        }
-        let allows = matching_allows(self.rows.as_ref().map_err(|error| *error)?, scope, computer)?;
-        match &evaluation.path {
+    ) -> Result<MarkedRules, Refusal> {
+        let computer = &evaluation.computer;
+        let allows = self.live_allows(scope, computer, current_self)?;
+        let path = match &evaluation.path {
             Path::Blocked => Err(Refusal::Blocked),
             Path::Covered(before)
                 if drain.ready() && allows.iter().any(|id| before.contains(id)) =>
             {
-                Ok(())
+                Ok(MarkedPath::Covered(before.clone()))
             }
             Path::Covered(_) => Err(Refusal::Withdrawn),
             Path::Review(review) => {
-                let pending = self
-                    .state
-                    .reviews
-                    .get(review.id())
-                    .ok_or(Refusal::Withdrawn)?;
-                if pending.agent_id != scope.agent_id
-                    || pending.computer != *computer
-                    || pending.mail_account_id != scope.mail_account_id
-                {
+                let pending = self.pending_review(scope, computer, review.id())?;
+                if !pending.state.subscribe().same_channel(&review.state) {
                     return Err(Refusal::Withdrawn);
                 }
                 if pending.state.send_if_modified(|state| {
@@ -304,11 +346,71 @@ impl CommitRules<'_> {
                     *state = ReviewState::Consumed;
                     true
                 }) {
+                    Ok(MarkedPath::Consumed {
+                        id: review.id().to_owned(),
+                        state: pending.state.clone(),
+                    })
+                } else {
+                    Err(Refusal::Withdrawn)
+                }
+            }
+        }?;
+        Ok(MarkedRules {
+            computer: computer.clone(),
+            path,
+        })
+    }
+
+    pub(crate) fn authorize_issue(
+        &self,
+        scope: SendScope<'_>,
+        marked: &MarkedRules,
+        current_self: Option<&ComputerId>,
+    ) -> Result<(), Refusal> {
+        let allows = self.live_allows(scope, &marked.computer, current_self)?;
+        match &marked.path {
+            MarkedPath::Covered(before) if allows.iter().any(|id| before.contains(id)) => Ok(()),
+            MarkedPath::Covered(_) => Err(Refusal::Withdrawn),
+            MarkedPath::Consumed { id, state } => {
+                let pending = self.pending_review(scope, &marked.computer, id)?;
+                if pending.state.same_channel(state)
+                    && *pending.state.borrow() == ReviewState::Consumed
+                {
                     Ok(())
                 } else {
                     Err(Refusal::Withdrawn)
                 }
             }
         }
+    }
+
+    fn live_allows(
+        &self,
+        scope: SendScope<'_>,
+        expected: &ComputerId,
+        current_self: Option<&ComputerId>,
+    ) -> Result<Vec<String>, Refusal> {
+        let computer = current_self.ok_or(Refusal::DeviceUnavailable)?;
+        if computer != expected {
+            return Err(Refusal::Withdrawn);
+        }
+        matching_allows(self.rows.as_ref().map_err(|error| *error)?, scope, computer)
+    }
+
+    fn pending_review(
+        &self,
+        scope: SendScope<'_>,
+        computer: &ComputerId,
+        id: &str,
+    ) -> Result<&PendingReview, Refusal> {
+        self.state
+            .reviews
+            .get(id)
+            .filter(|pending| {
+                pending.agent_id == scope.agent_id
+                    && pending.computer == *computer
+                    && pending.mail_account_id == scope.mail_account_id
+            })
+            .ok_or(Refusal::Withdrawn)
     }
 }

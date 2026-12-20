@@ -13,8 +13,8 @@ use crate::{
     cingulate_client::{desk::ConsentDesk, live_call::LiveCall},
     email_rules::{
         computer_self_on,
-        matching::{Evaluation, Path, Refusal as RuleRefusal, Review, SendScope},
-        ComputerId,
+        matching::{Evaluation, MarkedRules, Path, Refusal as RuleRefusal, Review, SendScope},
+        ComputerId, Store,
     },
     management::ManagementPlane,
 };
@@ -301,7 +301,7 @@ async fn construct_and_send<A: Adapter>(
                 .map_err(|_| Refusal::new("expired"))?;
             context.commit.check_call(context, cutoff).await?;
             let drain = &services.management.agent_grants().revoke_drain;
-            rules.authorize(
+            let marked_rules = rules.authorize(
                 services.scope(&sender, &work.draft),
                 evaluation,
                 current_self.as_ref(),
@@ -316,15 +316,24 @@ async fn construct_and_send<A: Adapter>(
                 Ok(())
             }).await;
             drop(rules);
-            mark
+            Ok((mark?, marked_rules))
         } => marked,
     };
     let authorized = match mark {
-        Ok(mark) => mark.recheck_grants(context, cutoff).await,
+        Ok((mark, rules)) => mark
+            .recheck_grants(context, cutoff)
+            .await
+            .map(|mark| (mark, rules)),
         Err(refusal) => Err(refusal),
     };
+    let send_context = Arc::clone(context);
     match spawn_blocking(move || match authorized {
-        Ok(mark) => work.send(&sender, mark),
+        Ok((mark, rules)) => work.send(
+            &sender,
+            mark,
+            &rules,
+            send_context.send.as_ref().expect("send services"),
+        ),
         Err(refusal) => work.cleanup(refusal),
     })
     .await
@@ -336,16 +345,65 @@ async fn construct_and_send<A: Adapter>(
 }
 
 impl<A: Adapter> Work<A> {
-    fn send(mut self, sender: &Sender, mark: AuthorizedCommit) -> Outcome {
+    fn send(
+        mut self,
+        sender: &Sender,
+        mark: AuthorizedCommit,
+        marked_rules: &MarkedRules,
+        services: &Services,
+    ) -> Outcome {
         if let Err(refusal) = self.read_back(sender) {
             return self.cleanup(refusal);
         }
+        let cutoff = self.cutoff_for_cleanup();
+        let authority = tokio::runtime::Handle::current().block_on(async {
+            let rules = Store::lock_issue_rules(
+                &services.management,
+                |management| &management.email_rules,
+                cutoff,
+            )
+            .await
+            .map_err(rule_refusal)?;
+            let current_self = tokio::time::timeout_at(cutoff, services.computer())
+                .await
+                .map_err(|_| Refusal::new("expired"))?;
+            rules
+                .authorize_issue(
+                    services.scope(sender, &self.draft),
+                    marked_rules,
+                    current_self.as_ref(),
+                )
+                .map_err(rule_refusal)?;
+            Ok::<_, Refusal>((rules, mark.prepare_issue(cutoff).await?))
+        });
+        let (rules, issue) = match authority {
+            Ok(authorized) => authorized,
+            Err(refusal) => return self.cleanup(refusal),
+        };
+        let drain = &services.management.agent_grants().revoke_drain;
         let mut issued = false;
         let target = self.message.as_mut().expect("constructed message");
         let result = self.budget.event(A::DELETE_TIMEOUT, |time| {
-            self.adapter.send(time, target, || {
-                issued = true;
-                mark.issue();
+            let deadline = time.deadline;
+            let issued = &mut issued;
+            self.adapter.send(time, target, move || {
+                let ready = if marked_rules.covered() {
+                    Some(
+                        drain
+                            .hold_ready_for_mail()
+                            .ok_or(MailError::IssueRefused("withdrawn"))?,
+                    )
+                } else {
+                    None
+                };
+                Ok(move || {
+                    let result = issue.issue(deadline);
+                    drop(ready);
+                    drop(rules);
+                    result.map_err(|why| MailError::IssueRefused(why.code))?;
+                    *issued = true;
+                    Ok(())
+                })
             })
         });
         if !issued {

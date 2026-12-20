@@ -151,6 +151,27 @@ impl InvocationGuard {
         Ok(())
     }
 
+    /// Run a nonblocking issue step against a grant already checked by
+    /// `check_grant`. Mutations under the process lock advance the stamp, so
+    /// an unchanged stamp still identifies the row and reach we checked.
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    pub(crate) fn with_checked_grant<T>(
+        &self,
+        issue: impl FnOnce() -> T,
+    ) -> Result<T, GuardRefusal> {
+        let state = self
+            .store
+            .process
+            .try_lock()
+            .map_err(|_| GuardRefusal::StoreUnavailable)?;
+        if state.stamp(&self.pair) != self.stamp
+            || state.removal_owed.contains_key(&self.pair.ability)
+        {
+            return Err(GuardRefusal::GrantChanged);
+        }
+        Ok(issue())
+    }
+
     pub(crate) fn check_origin(&self, origin: Option<&str>) -> Result<(), CommitRefused> {
         self.check().map_err(CommitRefused::Guard)?;
         self.reach

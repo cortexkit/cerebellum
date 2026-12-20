@@ -364,8 +364,13 @@ async fn cancelled_unanswered_filing_releases_review_and_guard_before_withdrawal
 
 #[tokio::test]
 async fn after_approval_rule_changes_preserve_the_decision_but_live_blocks_prevent_send() {
-    for (effect, outcome) in [(Effect::Allow, "sent"), (Effect::Block, "blocked_by_rule")] {
-        let (fake, rereading, release) = pause_at(ReReadAccounts);
+    for (stage, effect, outcome) in [
+        (ReReadAccounts, Effect::Allow, "sent"),
+        (ReReadAccounts, Effect::Block, "blocked_by_rule"),
+        (FinalReadBack, Effect::Allow, "sent"),
+        (FinalReadBack, Effect::Block, "blocked_by_rule"),
+    ] {
+        let (fake, rereading, release) = pause_at(stage);
         let f = rig_for(&fake, true);
         let (waiting, approval) = scripted_file(&f);
         let (_writer, mut outgoing) = start(&f, SEND).await;
@@ -377,8 +382,8 @@ async fn after_approval_rule_changes_preserve_the_decision_but_live_blocks_preve
         tokio::time::timeout(HANG_GUARD, rereading.notified())
             .await
             .unwrap();
-        // The last account read is outside the lock and the review is already
-        // approved, so adding a rule cannot withdraw that decision.
+        // Mail reads don't hold the rules lock. An Allow added after approval
+        // doesn't replace the one-shot decision, and a live Block still wins.
         tokio::time::timeout(HANG_GUARD, add(&f, effect))
             .await
             .unwrap();
@@ -396,7 +401,7 @@ async fn after_approval_rule_changes_preserve_the_decision_but_live_blocks_preve
         assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
         assert_eq!(f.service.methods(), [REQUEST, AWAIT]);
         writes(&fake, usize::from(issued), usize::from(!issued));
-        evidence(&fake, issued, issued);
+        evidence(&fake, issued || stage == FinalReadBack, issued);
         assert_audit(&f, outcome, card["requester_ref"].as_str()).await;
     }
 }

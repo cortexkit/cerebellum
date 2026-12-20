@@ -75,6 +75,8 @@ pub(crate) struct Fake {
     pub(crate) hook: Option<Hook>,
     #[cfg(test)]
     pub(crate) checks: TestChecks,
+    #[cfg(test)]
+    pub(crate) after_issue: Option<Hook>,
 }
 
 impl Fake {
@@ -391,7 +393,7 @@ impl Adapter for Driver {
         &mut self,
         time: &mut Window,
         target: &mut Message,
-        issue: impl FnOnce(),
+        issue: impl FnOnce() -> Result<(), MailError>,
     ) -> Result<(), MailError> {
         if time.deadline <= Instant::now() || time.budget.is_zero() {
             return Err(MailError::Expired);
@@ -400,12 +402,16 @@ impl Adapter for Driver {
         if matches!(change, Some(Change::Identity | Change::Build)) {
             return failure(change);
         }
-        issue();
+        issue()?;
         self.fake
             .events
             .lock()
             .unwrap()
             .push((Save, Some(target.id)));
+        #[cfg(test)]
+        if let Some(hook) = &self.fake.after_issue {
+            hook(Save);
+        }
         failure(change)
     }
 
@@ -413,11 +419,11 @@ impl Adapter for Driver {
         failure(self.event(Id, time, Some(target.id))?)
     }
 
-    fn send(
+    fn send<I: FnOnce() -> Result<(), MailError>>(
         &mut self,
         time: &mut Window,
         target: &mut Message,
-        issue: impl FnOnce(),
+        prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<bool, MailError> {
         if time.deadline <= Instant::now() || time.budget.is_zero() {
             return Err(MailError::Expired);
@@ -426,12 +432,16 @@ impl Adapter for Driver {
         if matches!(change, Some(Change::Identity | Change::Build)) {
             return failure(change).map(|()| false);
         }
-        issue();
+        prepare()?()?;
         self.fake
             .events
             .lock()
             .unwrap()
             .push((Send, Some(target.id)));
+        #[cfg(test)]
+        if let Some(hook) = &self.fake.after_issue {
+            hook(Send);
+        }
         failure(change)?;
         Ok(!matches!(change, Some(Change::Unconfirmed)))
     }

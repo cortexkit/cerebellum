@@ -239,7 +239,7 @@ async fn compares_all_fields_at_both_read_backs_and_deletes_on_mismatch() {
 }
 
 #[tokio::test]
-async fn grant_loss_before_mark_during_cas_window_and_after_authority_recheck() {
+async fn grant_loss_through_final_read_back_prevents_save() {
     for at in ["before_mark", "between_check_and_mark", "after_recheck"] {
         let mut f = rig();
         let store = Arc::clone(f.planes.management.ability_grants.as_ref().unwrap());
@@ -262,40 +262,20 @@ async fn grant_loss_before_mark_during_cas_window_and_after_authority_recheck() 
         with_adapter(&mut f, fake.driver());
         seed(&f);
         let reply = draft(&f, DRAFT).await;
-        assert_eq!(
-            match at {
-                "after_recheck" => reply["result"]["status"].as_str(),
-                _ => reply["outcome"].as_str(),
-            },
-            Some(if at == "after_recheck" {
-                "created"
-            } else {
-                "withdrawn"
-            }),
-            "{at}: {reply}"
-        );
-        let issued = at == "after_recheck";
+        assert_eq!(reply["outcome"], "withdrawn", "{at}: {reply}");
         let marked = at != "before_mark";
         assert_eq!(
             snapshot(&f, "draft").state,
-            if issued {
-                CallState::Replied
-            } else if marked {
+            if marked {
                 CallState::Unknown
             } else {
                 CallState::Refused
             }
         );
-        assert_evidence(&fake, marked, issued);
-        assert_eq!(
-            fake.steps().iter().filter(|&&s| s == Save).count(),
-            usize::from(issued)
-        );
-        assert_eq!(
-            fake.steps().iter().filter(|&&s| s == Delete).count(),
-            usize::from(!issued)
-        );
-        assert_audit(&f, if issued { "created" } else { "withdrawn" }, false).await;
+        assert_evidence(&fake, marked, false);
+        assert!(!fake.steps().iter().any(|s| matches!(s, Save | Id | Send)));
+        assert_eq!(fake.events().last(), Some(&(Delete, Some(0))));
+        assert_audit(&f, "withdrawn", false).await;
     }
 }
 
