@@ -17,30 +17,58 @@ mod readers_review_paths;
 #[path = "../release-cargo-config.rs"]
 mod release_cargo_config;
 
+const READERS_REVIEW_KEY: &str = "CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION";
+
+struct MacReviewRevisions {
+    readers: Option<String>,
+    picture: Option<String>,
+}
+
 fn main() {
+    refuse_release_desk_probe();
     release_cargo_config::refuse_repository_cargo_config();
     bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
-    bind_macos_ability_readers_review();
-    bind_macos_picture_text_review();
+    let mac_reviews = MacReviewRevisions {
+        readers: review_env(READERS_REVIEW_KEY),
+        picture: review_env(picture_text_review::KEY),
+    };
+    bind_macos_ability_readers_review(&mac_reviews);
+    bind_macos_picture_text_review(&mac_reviews);
 
     build_provenance::bind();
 }
 
-fn bind_macos_picture_text_review() {
-    use picture_text_review::{review_for_target, Review, KEY};
+fn refuse_release_desk_probe() {
+    let release = std::env::var("PROFILE").as_deref() == Ok("release");
+    // Rust flags can set the same cfg without selecting a Cargo feature.
+    let desk_probe = std::env::var_os("CARGO_FEATURE_DESK_PROBE").is_some()
+        || std::env::var("CARGO_CFG_FEATURE")
+            .is_ok_and(|features| features.split(',').any(|feature| feature == "desk-probe"));
+    assert!(
+        !release || !desk_probe,
+        "desk-probe must not be used in a cerebellum release build"
+    );
+}
 
-    println!("cargo:rerun-if-env-changed={KEY}");
-    println!("cargo:rustc-check-cfg=cfg(macos_picture_text_reviewed)");
-    let revision = match std::env::var(KEY) {
+fn review_env(key: &str) -> Option<String> {
+    println!("cargo:rerun-if-env-changed={key}");
+    match std::env::var(key) {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => panic!("{KEY} must be UTF-8"),
-    };
+        Err(std::env::VarError::NotUnicode(_)) => panic!("{key} must be UTF-8"),
+    }
+}
+
+fn bind_macos_picture_text_review(revisions: &MacReviewRevisions) {
+    use picture_text_review::{review_for_target, Review, KEY};
+
+    println!("cargo:rustc-check-cfg=cfg(macos_picture_text_reviewed)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo supplies the target OS");
-    let Some(Review { sha, activate }) = review_for_target(revision.as_deref(), &target_os)
-        .unwrap_or_else(|message| panic!("{KEY}: {message}"))
+    let Some(Review { sha, activate }) =
+        review_for_target(revisions.picture.as_deref(), &target_os)
+            .unwrap_or_else(|message| panic!("{KEY}: {message}"))
     else {
         return;
     };
@@ -57,9 +85,14 @@ fn bind_macos_picture_text_review() {
             picture_text_review::PROTECTED_PATHS,
             "picture-text",
         )?;
-        check_reviewed_release_script(&commit, "picture-text binding line", |reviewed, current| {
-            picture_text_review::release_script_matches_review(reviewed, current, sha)
-        })
+        check_reviewed_release_script(
+            &commit,
+            "picture-text binding line",
+            revisions,
+            |reviewed, current| {
+                picture_text_review::release_script_matches_review(reviewed, current, sha)
+            },
+        )
     })();
     if let Err(message) = checked {
         panic!("{KEY} ({sha}): {message}");
@@ -89,16 +122,13 @@ fn check_picture_review_index() -> Result<(), String> {
     }
 }
 
-fn bind_macos_ability_readers_review() {
-    const KEY: &str = "CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION";
-    println!("cargo:rerun-if-env-changed={KEY}");
+fn bind_macos_ability_readers_review(revisions: &MacReviewRevisions) {
     println!("cargo:rustc-check-cfg=cfg(macos_ability_readers_reviewed)");
-    let revision = std::env::var(KEY).unwrap_or_default();
-    let revision = revision.trim();
+    let revision = revisions.readers.as_deref().unwrap_or_default().trim();
     let release = std::env::var("PROFILE").as_deref() == Ok("release");
     assert!(
         !revision.starts_with("desk-check-only/") || !release,
-        "{KEY}: desk-check-only/ values must not be used in a release build"
+        "{READERS_REVIEW_KEY}: desk-check-only/ values must not be used in a release build"
     );
     if !revision.is_empty() && !revision.starts_with("desk-check-only/") {
         // Cargo runs in crates/cerebellum, while the review paths below are
@@ -124,8 +154,8 @@ fn bind_macos_ability_readers_review() {
                 }
             }
         }
-        if let Err(message) = check_reviewed_readers_commit(revision) {
-            panic!("{KEY} ({revision}): {message}");
+        if let Err(message) = check_reviewed_readers_commit(revision, revisions) {
+            panic!("{READERS_REVIEW_KEY} ({revision}): {message}");
         }
     }
     if !revision.is_empty() {
@@ -139,7 +169,10 @@ fn bind_macos_ability_readers_review() {
 /// binding line in release-build.sh (see `check_reviewed_release_script`).
 /// release-build.sh checks the ancestry too; checking here as well means a
 /// build that skips the script cannot carry a stale key either.
-fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
+fn check_reviewed_readers_commit(
+    revision: &str,
+    revisions: &MacReviewRevisions,
+) -> Result<(), String> {
     let sha = revision
         .rsplit_once('@')
         .filter(|(name, sha)| {
@@ -167,6 +200,7 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
     check_reviewed_release_script(
         &commit,
         "readers binding line",
+        revisions,
         readers_review_binding::release_script_matches_review,
     )
 }
@@ -224,6 +258,7 @@ fn check_reviewed_paths(commit: &str, paths: &[&str], subject: &str) -> Result<(
 fn check_reviewed_release_script(
     commit: &str,
     exception: &str,
+    revisions: &MacReviewRevisions,
     matches_review: impl Fn(&str, &str) -> Result<(), &'static str>,
 ) -> Result<(), String> {
     let script = readers_review_binding::RELEASE_SCRIPT;
@@ -277,10 +312,8 @@ fn check_reviewed_release_script(
         .filter(std::fs::Metadata::is_file)
         .and_then(|_| std::fs::read_to_string(&path).ok())
         .ok_or_else(|| stale("the working tree copy is not a readable regular file"))?;
-    let readers = std::env::var("CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION");
-    let picture = std::env::var(picture_text_review::KEY);
     for current in [head, index, working] {
-        if let (Ok(reader), Ok(picture)) = (&readers, &picture) {
+        if let (Some(reader), Some(picture)) = (&revisions.readers, &revisions.picture) {
             picture_text_review::paired_script_matches_review(&reviewed, &current, reader, picture)
                 .map_err(stale)?;
         } else {

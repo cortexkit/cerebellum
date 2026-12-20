@@ -39,7 +39,7 @@ fi
 source "$(dirname "${BASH_SOURCE[0]}")/release/clean-env.sh"
 while IFS= read -r name; do
   case "$name" in PWD | SHLVL | _) continue ;; esac
-  if ! release_env_allows "$name"; then
+  if release_env_is_source_owned "$name" || ! release_env_allows "$name"; then
     printf 'error: unexpected release environment variable: %s\n' "$name" >&2
     exit 1
   fi
