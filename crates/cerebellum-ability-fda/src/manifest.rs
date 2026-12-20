@@ -434,23 +434,32 @@ pub(crate) fn account_name(
     username: Option<&str>,
     parent_description: Option<&str>,
 ) -> Option<(String, String)> {
-    fn present(text: Option<&str>) -> Option<&str> {
-        text.map(str::trim).filter(|text| !text.is_empty())
+    fn display_field(text: &str) -> Option<&str> {
+        // Check before trimming so a leading or trailing line break does not
+        // become acceptable. Bidi controls could reorder the name or address.
+        if text.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+        }) {
+            return None;
+        }
+        let text = text.trim();
+        (text.len() <= CHOICE_LABEL_BYTES && serialized_string_bytes(text) <= CHOICE_LABEL_BYTES)
+            .then_some(text)
     }
-    let name = present(description).or_else(|| present(parent_description))?;
-    let address = present(username)?;
-    let (user, host) = address.split_once('@')?;
-    let displayable = |text: &str| {
-        text.len() <= CHOICE_LABEL_BYTES
-            && serialized_string_bytes(text) <= CHOICE_LABEL_BYTES
-            && !text.chars().any(char::is_control)
+    let name = display_field(description.unwrap_or_default())?;
+    let name = if name.is_empty() {
+        display_field(parent_description?)?
+    } else {
+        name
     };
-    (!user.is_empty()
+    let address = display_field(username?)?;
+    let (user, host) = address.split_once('@')?;
+    (!name.is_empty()
+        && !user.is_empty()
         && !host.is_empty()
         && !host.contains('@')
-        && !address.chars().any(char::is_whitespace)
-        && displayable(name)
-        && displayable(address))
+        && !address.chars().any(char::is_whitespace))
     .then(|| (name.to_owned(), address.to_owned()))
 }
 

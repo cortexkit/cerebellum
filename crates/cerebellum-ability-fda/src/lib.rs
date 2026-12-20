@@ -25,7 +25,7 @@ use cerebellum_ability::{
         TextState,
     },
     mailboxes,
-    page::{build_page, covering_page_value, resume_after, ScopeChoice},
+    page::{build_page, covering_page_value, resume_after, ScopeChoice, CHOICE_LABEL_BYTES},
     typedstream::{decode_attributed_body, DecodedText},
     validate_args, validate_scope, BoundScope, Token, ValidatedArgs,
 };
@@ -362,7 +362,9 @@ impl Store for FdaStore {
                     Ok(people::choices(&cards, participants(reader)?))
                 })
             }
-            Token::Mail => self.mail_choices(deadline).map(|offer| offer.choices),
+            Token::Mail => self
+                .mail_choices(deadline)
+                .and_then(|offer| offer.names_read.then_some(offer.choices).ok_or(FAILED)),
             _ => Err(FAILED),
         }
     }
@@ -488,14 +490,48 @@ fn bound_mailbox(scope: &BoundScope, url: &str) -> bool {
 
 type AccountNames = BTreeMap<String, (String, String)>;
 
-/// Mail's account choices and which case produced them. Only the desk check
-/// reads the two counts, so they are unused in other builds.
-#[cfg_attr(not(feature = "desk-probe"), allow(dead_code))]
+fn mail_scope_choices(names: &AccountNames) -> Vec<ScopeChoice> {
+    let mut name_counts = BTreeMap::new();
+    for (name, _) in names.values() {
+        *name_counts.entry(name.as_str()).or_insert(0) += 1;
+    }
+    let mut by_label = BTreeMap::new();
+    for (id, (name, address)) in names {
+        // Some clients show only the label. Put the full address in that
+        // label when the account name alone cannot identify the account.
+        let (label, detail) = if name_counts[name.as_str()] > 1 {
+            (format!("{name} · {address}"), None)
+        } else {
+            (name.clone(), Some(address.clone()))
+        };
+        if caps::serialized_string_bytes(&label) > CHOICE_LABEL_BYTES {
+            continue;
+        }
+        // A qualified label can also collide with another account's name.
+        // Suppress every account under a repeated final label.
+        by_label
+            .entry(label.clone())
+            .and_modify(|choice| *choice = None)
+            .or_insert_with(|| {
+                Some(ScopeChoice {
+                    detail,
+                    id: id.clone(),
+                    label,
+                    account: None,
+                    kind: None,
+                })
+            });
+    }
+    by_label.into_values().flatten().collect()
+}
+
+/// Mail's account choices and whether the inventory could be read.
 struct MailOffer {
     choices: Vec<ScopeChoice>,
     /// Accounts4 was read, so its rows decided which accounts exist.
     names_read: bool,
     /// Accounts with readable folders in the index that could not be offered.
+    #[cfg(feature = "desk-probe")]
     hidden: usize,
 }
 
@@ -503,35 +539,18 @@ impl FdaStore {
     fn mail_choices(&mut self, deadline: Instant) -> Result<MailOffer> {
         let urls = self.read(Token::Mail, deadline, |_, reader| mailboxes(reader, None))?;
         // These raw groupings are used only for the desk diagnostic count.
-        let total = if cfg!(feature = "desk-probe") {
-            urls.iter()
-                .filter_map(|url| mailboxes::readable_account(url))
-                .collect::<BTreeSet<_>>()
-                .len()
-        } else {
-            0
-        };
-        let names = self.verified_account_names(&mail_accounts(&urls), deadline);
-        let names_read = names.is_some();
-        let names = names.unwrap_or_default();
-        let mut labels = BTreeMap::new();
-        for (label, _) in names.values() {
-            *labels.entry(label.as_str()).or_insert(0) += 1;
-        }
-        let choices: Vec<_> = names
+        #[cfg(feature = "desk-probe")]
+        let total = urls
             .iter()
-            .filter(|(_, (label, _))| labels[label.as_str()] == 1)
-            .map(|(id, (label, address))| ScopeChoice {
-                detail: Some(address.clone()),
-                id: id.clone(),
-                label: label.clone(),
-                account: None,
-                kind: None,
-            })
-            .collect();
+            .filter_map(|url| mailboxes::readable_account(url))
+            .collect::<BTreeSet<_>>()
+            .len();
+        let names = self.verified_account_names(&mail_accounts(&urls), deadline);
+        let choices = names.as_ref().map(mail_scope_choices).unwrap_or_default();
         Ok(MailOffer {
+            #[cfg(feature = "desk-probe")]
             hidden: total.saturating_sub(choices.len()),
-            names_read,
+            names_read: names.is_some(),
             choices,
         })
     }
@@ -2137,7 +2156,7 @@ mod tests {
                 "{op}"
             );
         }
-        assert_eq!(mail_choices(&mut helper), no_mail_choices());
+        assert_eq!(mail_choices(&mut helper), failure());
         helper.close();
     }
 
@@ -2146,12 +2165,14 @@ mod tests {
     }
 
     #[test]
-    fn missing_accounts4_offers_no_mail_accounts_and_refuses_a_current_uuid() {
+    fn mail_choices_distinguish_verified_empty_from_unavailable_accounts4() {
         let fx = Fixture::new();
         named_accounts_fixture(&fx);
-        fs::remove_file(fx.home.join(ACCOUNTS4)).unwrap();
+        let inventory = fx.home.join(ACCOUNTS4);
+        let saved_inventory = inventory.with_extension("saved");
+        fs::rename(&inventory, &saved_inventory).unwrap();
         let mut helper = fx.start();
-        assert_eq!(mail_choices(&mut helper), no_mail_choices());
+        assert_eq!(mail_choices(&mut helper), failure());
         assert_eq!(
             helper.call(
                 Token::Mail,
@@ -2162,6 +2183,12 @@ mod tests {
             stale()
         );
         desk_account_names(&mut helper, json!({"source":"unavailable","hidden":6}));
+        let accounts = Connection::open(&saved_inventory).unwrap();
+        accounts.execute("DELETE FROM ZACCOUNT", []).unwrap();
+        drop(accounts);
+        fs::rename(&saved_inventory, inventory).unwrap();
+        assert_eq!(mail_choices(&mut helper), no_mail_choices());
+        desk_account_names(&mut helper, json!({"source":"accounts4","hidden":6}));
         helper.close();
     }
 
@@ -2302,7 +2329,7 @@ mod tests {
         accounts
             .execute_batch("ALTER TABLE ZACCOUNT DROP COLUMN ZPARENTACCOUNT")
             .unwrap();
-        assert_eq!(mail_choices(&mut helper), no_mail_choices());
+        assert_eq!(mail_choices(&mut helper), failure());
         desk_account_names(&mut helper, json!({"source":"unavailable","hidden":6}));
         assert_eq!(
             helper.call(Token::Mail, "messages.get", json!({"id":"1"}), scope),
@@ -2397,18 +2424,11 @@ mod tests {
     }
 
     #[test]
-    fn mail_choices_need_usable_identity_fields_and_unambiguous_labels() {
+    fn mail_choices_need_usable_identity_fields() {
         let fx = Fixture::new();
         named_accounts_fixture(&fx);
         let accounts = Connection::open(fx.home.join(ACCOUNTS4)).unwrap();
-        accounts
-            .execute(
-                "UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = ' Google ' WHERE ZIDENTIFIER = ?1",
-                [WORK],
-            )
-            .unwrap();
         let mut helper = fx.start();
-        assert_eq!(mail_choices(&mut helper), no_mail_choices());
         accounts.execute("UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = 'Work', ZUSERNAME = '' WHERE ZIDENTIFIER = ?1", [WORK]).unwrap();
         accounts.execute("UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = NULL WHERE ZIDENTIFIER = 'google-parent'", []).unwrap();
         assert_eq!(mail_choices(&mut helper), no_mail_choices());
@@ -2421,6 +2441,105 @@ mod tests {
             ),
             stale()
         );
+        helper.close();
+    }
+
+    #[test]
+    fn mail_choices_qualify_duplicate_names_with_addresses_and_suppress_label_collisions() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let accounts = Connection::open(fx.home.join(ACCOUNTS4)).unwrap();
+        accounts
+            .execute(
+                "UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = ' Gmail ' WHERE ZIDENTIFIER IN (?1, ?2)",
+                [WORK, GMAIL],
+            )
+            .unwrap();
+        let mut helper = fx.start();
+        assert_eq!(
+            mail_choices(&mut helper),
+            json!({"type":"result","value":{"choices":[
+                {"id":WORK,"label":"Gmail · work@example.test"},
+                {"id":GMAIL,"label":"Gmail · me@gmail.test"}
+            ]}})
+        );
+
+        accounts
+            .execute(
+                "UPDATE ZACCOUNT SET ZUSERNAME = 'work@example.test' WHERE ZIDENTIFIER = ?1",
+                [GMAIL],
+            )
+            .unwrap();
+        assert_eq!(mail_choices(&mut helper), no_mail_choices());
+
+        accounts
+            .execute(
+                "UPDATE ZACCOUNT SET ZUSERNAME = 'me@gmail.test' WHERE ZIDENTIFIER = ?1",
+                [GMAIL],
+            )
+            .unwrap();
+        accounts.execute("INSERT INTO ZACCOUNT VALUES (6, ?1, 'Gmail · work@example.test', 'different@example.test', NULL)", [REMOVED]).unwrap();
+        assert_eq!(
+            mail_choices(&mut helper),
+            json!({"type":"result","value":{"choices":[
+                {"id":GMAIL,"label":"Gmail · me@gmail.test"}
+            ]}})
+        );
+        helper.close();
+    }
+
+    #[test]
+    fn mail_choices_never_truncate_a_combined_label() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let accounts = Connection::open(fx.home.join(ACCOUNTS4)).unwrap();
+        // Quotes take two bytes each in the reply. Adding the separator and
+        // Work address goes over the cap, but adding the Gmail address fits.
+        let name = "\"".repeat((cerebellum_ability::page::CHOICE_LABEL_BYTES - 20) / 2);
+        accounts
+            .execute(
+                "UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = ?1 WHERE ZIDENTIFIER IN (?2, ?3)",
+                [name.as_str(), WORK, GMAIL],
+            )
+            .unwrap();
+        let mut helper = fx.start();
+        assert_eq!(
+            mail_choices(&mut helper),
+            json!({"type":"result","value":{"choices":[
+                {"id":GMAIL,"label":format!("{name} · me@gmail.test")}
+            ]}})
+        );
+        helper.close();
+    }
+
+    #[test]
+    fn mail_accounts_reject_bidi_formatting_and_line_separators_in_both_fields() {
+        let fx = Fixture::new();
+        named_accounts_fixture(&fx);
+        let accounts = Connection::open(fx.home.join(ACCOUNTS4)).unwrap();
+        let mut helper = fx.start();
+        for marker in [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202e}', '\u{2067}', '\u{2028}', '\u{2029}',
+            '\n',
+        ] {
+            // A separator at either edge must not be hidden by trimming.
+            for (name, address) in [
+                (format!("{marker}Work"), "work@example.test".to_owned()),
+                ("Work".to_owned(), format!("work@example.test{marker}")),
+            ] {
+                accounts.execute(
+                    "UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = ?1, ZUSERNAME = ?2 WHERE ZIDENTIFIER = ?3",
+                    [name.as_str(), address.as_str(), WORK],
+                ).unwrap();
+                assert_eq!(
+                    mail_choices(&mut helper),
+                    json!({"type":"result","value":{"choices":[
+                        {"id":GMAIL,"label":"Google","detail":"me@gmail.test"}
+                    ]}}),
+                    "{marker:?} {name:?} {address:?}"
+                );
+            }
+        }
         helper.close();
     }
 
