@@ -1,0 +1,284 @@
+//! Read-only permission evidence for the local Desktop checklist.
+
+use std::{collections::HashMap, fmt, future::Future};
+
+use serde::{de, Deserialize, Serialize};
+use serde_json::{json, Value};
+use subc_protocol::{Frame, FrameType};
+use tokio::sync::mpsc;
+
+use super::ability_access;
+use crate::{AcceptedBindFacts, ModuleError, RouteSurface, TerminalArbiter};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Row {
+    Accessibility,
+    ScreenRecording,
+    InputMonitoring,
+    Calendars,
+    Reminders,
+    Contacts,
+    MailFullDiskAccess,
+    MessagesFullDiskAccess,
+}
+
+impl Row {
+    const ALL: [Self; 8] = [
+        Self::Accessibility,
+        Self::ScreenRecording,
+        Self::InputMonitoring,
+        Self::Calendars,
+        Self::Reminders,
+        Self::Contacts,
+        Self::MailFullDiskAccess,
+        Self::MessagesFullDiskAccess,
+    ];
+
+    fn pair(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Accessibility => ("computer-use", "accessibility"),
+            Self::ScreenRecording => ("computer-use", "screen-recording"),
+            Self::InputMonitoring => ("computer-use", "input-monitoring"),
+            Self::Calendars => ("calendar", "calendars"),
+            Self::Reminders => ("reminders", "reminders"),
+            Self::Contacts => ("contacts", "contacts"),
+            Self::MailFullDiskAccess => ("mail", "full-disk-access"),
+            Self::MessagesFullDiskAccess => ("messages", "full-disk-access"),
+        }
+    }
+
+    fn full_disk_access(self) -> bool {
+        matches!(
+            self,
+            Self::MailFullDiskAccess | Self::MessagesFullDiskAccess
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum State {
+    Granted,
+    Denied,
+    NotRequested,
+    Unavailable,
+    Unknown,
+}
+
+pub(super) struct Reading {
+    pub(super) row: Row,
+    pub(super) state: State,
+    pub(super) relaunch_required: Option<bool>,
+}
+
+// Derived structs also accept positional sequences unless deserialization
+// is restricted to maps. Keep the original map so repeated keys are visible.
+#[derive(Deserialize)]
+#[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
+struct Object<T>(#[serde(deserialize_with = "object")] T);
+
+fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: de::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    method: String,
+    params: Object<Params>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Params {
+    #[serde(deserialize_with = "bounded_rows")]
+    rows: Vec<Object<Pair>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pair {
+    feature: String,
+    permission: String,
+}
+
+fn bounded_rows<'de, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Object<Pair>>, D::Error> {
+    struct Rows;
+
+    impl<'de> de::Visitor<'de> for Rows {
+        type Value = Vec<Object<Pair>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an array of one to eight permission pairs")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut rows = Vec::new();
+            while rows.len() < Row::ALL.len() {
+                match seq.next_element()? {
+                    Some(row) => rows.push(row),
+                    None if !rows.is_empty() => return Ok(rows),
+                    None => return Err(de::Error::invalid_length(0, &self)),
+                }
+            }
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::invalid_length(rows.len() + 1, &self));
+            }
+            Ok(rows)
+        }
+    }
+
+    deserializer.deserialize_seq(Rows)
+}
+
+fn requested_rows(body: &[u8], supported_features: &[&str]) -> Result<Vec<Row>, ()> {
+    let body = std::str::from_utf8(body).map_err(|_| ())?;
+    let Object(request) = serde_json::from_str::<Object<Request>>(body).map_err(|_| ())?;
+    if request.method != "permission.status" {
+        return Err(());
+    }
+    let Object(Params { rows: pairs }) = request.params;
+    let mut rows = Vec::with_capacity(pairs.len());
+    for Object(pair) in pairs {
+        let row = Row::ALL
+            .into_iter()
+            .find(|row| row.pair() == (pair.feature.as_str(), pair.permission.as_str()))
+            .ok_or(())?;
+        if !supported_features.contains(&row.pair().0) || rows.contains(&row) {
+            return Err(());
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+#[derive(Serialize)]
+struct StatusRow {
+    feature: &'static str,
+    permission: &'static str,
+    state: State,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relaunch_required: Option<bool>,
+}
+
+async fn collect_status<F>(rows: Vec<Row>, probe: impl FnOnce(Vec<Row>) -> F) -> Result<Value, ()>
+where
+    F: Future<Output = Result<Vec<Reading>, ()>>,
+{
+    // Full Disk Access has no safe status probe; even a backend answer for
+    // one of its rows is unsolicited and invalidates the batch.
+    let queried: Vec<_> = rows
+        .iter()
+        .copied()
+        .filter(|row| !row.full_disk_access())
+        .collect();
+    let mut by_row = HashMap::new();
+    if !queried.is_empty() {
+        let readings = probe(queried.clone()).await?;
+        if readings.len() != queried.len() {
+            return Err(());
+        }
+        for reading in readings {
+            if !queried.contains(&reading.row) || by_row.insert(reading.row, reading).is_some() {
+                return Err(());
+            }
+        }
+    }
+
+    let statuses = rows
+        .into_iter()
+        .map(|row| {
+            let (feature, permission) = row.pair();
+            let (state, relaunch_required) = if row.full_disk_access() {
+                (State::Unknown, None)
+            } else {
+                let reading = by_row.remove(&row).ok_or(())?;
+                (reading.state, reading.relaunch_required)
+            };
+            Ok(StatusRow {
+                feature,
+                permission,
+                state,
+                relaunch_required,
+            })
+        })
+        .collect::<Result<Vec<_>, ()>>()?;
+    Ok(json!({"result": {"rows": statuses}}))
+}
+
+/// Serve a management request using the daemon's accepted bind facts.
+/// The backend supplies only attributed, read-only evidence for the rows it receives.
+pub(super) async fn handle<F>(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    facts: &AcceptedBindFacts,
+    supported_features: &[&str],
+    probe: impl FnOnce(Vec<Row>) -> F,
+) -> Result<(), ModuleError>
+where
+    F: Future<Output = Result<Vec<Reading>, ()>>,
+{
+    if frame.header.ty != FrameType::Request || frame.header.channel == 0 {
+        return Ok(());
+    }
+
+    let terminal = TerminalArbiter::current();
+    let stopped = || terminal.as_ref().is_some_and(|call| call.gate.stopped());
+    if stopped() {
+        return Ok(());
+    }
+    let respond = async {
+        let reply = if facts.surface != RouteSurface::Management
+            || facts.scope.is_some()
+            || facts.paired_device.is_some()
+            || !ability_access::desktop_operator(facts)
+        {
+            ability_access::refusal("operator_authority_required")
+        } else {
+            match requested_rows(&frame.body, supported_features) {
+                Err(()) => ability_access::refusal("invalid_request"),
+                Ok(rows) => collect_status(rows, probe)
+                    .await
+                    .unwrap_or_else(|()| ability_access::refusal("backend_unavailable")),
+            }
+        };
+        if stopped() {
+            return Ok(());
+        }
+        let h = &frame.header;
+        crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
+    };
+
+    if let Some(terminal) = &terminal {
+        tokio::select! {
+            biased;
+            _ = terminal.watch_reply() => Ok(()),
+            result = respond => result,
+        }
+    } else {
+        respond.await
+    }
+}
+
+#[cfg(test)]
+mod tests;
