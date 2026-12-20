@@ -205,7 +205,11 @@ fi
 # only. One operator, one box here; a second machine driving the same remote is
 # invisible to it, which is why leftover refs are still listed below.
 # (Lifted from BROCA's train-push, d588cb6c.)
-train_lock_dir="$(git rev-parse --git-dir 2>/dev/null)/train-push-locks"
+# Linked worktrees share the remote refs and the trigger proof, but not the
+# index or the in-progress merge and rebase markers checked below.
+common_dir="$(git rev-parse --path-format=absolute --git-common-dir)" ||
+  refuse "cannot locate the repository's shared Git directory"
+train_lock_dir="$common_dir/train-push-locks"
 mkdir -p "$train_lock_dir" 2>/dev/null || true
 train_lock_held="$train_lock_dir/held"
 
@@ -550,7 +554,7 @@ fi
 # has never been exercised is a claim, so once per repository push a throwaway
 # commit to a probe branch and wait for a run to START on it. If the two
 # disagree, it is always the platform that is right.
-probe_marker="$git_dir/train-push-proven"
+probe_marker="$common_dir/train-push-proven"
 
 run_trigger_probe() {
   local probe_ref="train/trigger-probe"
