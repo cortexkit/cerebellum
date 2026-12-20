@@ -327,9 +327,10 @@ export CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION="takeover-timed-approv
 # back to SUBC.
 export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-review/v1@d2f93228"
 
-# Apple Mail on macOS can create drafts without a prompt. Sending needs a full
-# temporary preview and approval unless a saved rule covers the message. A
-# matching block takes precedence; removing it requires a device check.
+# Apple Mail drafts need no per-draft approval card. Sending needs a full
+# temporary preview and approval unless a saved Allow rule covers the message.
+# A matching Block takes precedence; removing it requires a device check.
+# Both commands still require macOS Automation permission.
 # Minted by SUBC after its reviews, with Ufuk's approval of the send card
 # wording and of the device check for removing a "Don't allow" rule. The
 # review notes are in .cortexkit/internal-docs/audits/ (cerebellum-app-commands-*.md

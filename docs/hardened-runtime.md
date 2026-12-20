@@ -1,7 +1,7 @@
 # Hardened runtime
 
-On macOS, `ck-cerebellum` is signed with hardened runtime (`codesign --options runtime`)
-and no entitlements. Without it, or with `com.apple.security.get-task-allow`,
+On macOS, `ck-cerebellum` is signed with hardened runtime (`codesign --options runtime`).
+Without it, or with `com.apple.security.get-task-allow`,
 any other program running as the same user can attach a debugger to the
 module and read its memory, including the launch secret it holds. `lldb -p`
 attached without a prompt to an unhardened module and was refused on a
@@ -9,11 +9,11 @@ hardened copy.
 
 - `scripts/stage.sh` signs with `--options runtime`, then refuses to stage
   unless the signed file passes `scripts/check-placed-hardening.sh`.
-- Placement is a plain copy made by the daemon owner. The placement gate runs
-  `scripts/check-placed-hardening.sh <placed path>` on the placed file and
-  refuses the placement if it exits non-zero. The script only reads the
-  signature. It checks every architecture slice for the `runtime` flag and
-  for the absence of `get-task-allow`, and names each problem it finds. It
+- Copy the staged binaries without signing them again. From the same checkout,
+  run the exact `scripts/check-placed-hardening.sh` commands printed by
+  `scripts/stage.sh`, substituting each file's destination directory. Stop if
+  any check fails. The checker verifies the `runtime` flag and the exact
+  expected entitlements on every architecture slice. It
   also refuses an embedded Info.plist on the module: macOS showed the
   Automation prompt to the hardened module without a usage text, and a
   bundle identifier could re-file the person's path-keyed Accessibility,
@@ -21,12 +21,20 @@ hardened copy.
 - `scripts/check-placed-hardening.test.sh` proves both outcomes on ad hoc
   signed scratch binaries, and `scripts/rust-test-gate.sh` runs it on macOS.
 
-## Why no entitlement is needed
+## What the module signature permits
+
+Without Apple Mail commands, the module has no entitlements. With those
+commands enabled, it has exactly one: `com.apple.security.automation.apple-events`.
+This permits the module to ask macOS for Automation access. It does not grant
+access or restrict it to Mail. The code verifies the running Apple Mail process
+and directs the supported commands only to that process. The bare checker
+expects no entitlements, so it rejects a Mail-enabled module. Use the command
+printed by staging for that build.
 
 Hardened runtime restricts what the process itself may do: load libraries
 not signed by Apple or its own team, use JIT or unsigned executable memory,
-honour `DYLD_*` variables, or be debugged. Nothing the module does needs an
-exemption from those restrictions:
+honour `DYLD_*` variables, or be debugged. Browser launch and desktop control
+need no exemptions from those restrictions:
 
 - The computer-control side (reading app state, clicking, typing) passed
   every live check in the `crates/cerebellum/examples/v13_desk_arms.rs`
