@@ -15,8 +15,10 @@ use crate::{write_frame, ModuleError, EGRESS_BUFFER};
 
 mod attachment;
 mod flush_receipt;
+mod stored;
 use attachment::{Attachments, TerminalDelivery};
 pub(crate) use flush_receipt::{flush_receipt, FlushAck, FlushReceipt};
+pub(crate) use stored::{LatePage, StoredReply};
 
 pub(crate) type RequestId = (u16, u32, u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,7 +38,14 @@ pub(crate) struct ConnectionDeadlines {
     next: AtomicU64,
     display: OnceLock<Arc<crate::tool_display::Records>>,
     attachments: Attachments,
+    #[cfg(test)]
+    pub(crate) stored_test_barrier: std::sync::Mutex<Option<StoredTestBarrier>>,
 }
+
+#[cfg(test)]
+pub(crate) type StoredTestBarrier = Arc<
+    dyn Fn(bool) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
 
 pub(crate) struct PendingDelivery {
     end: tokio::time::Instant,
@@ -132,6 +141,8 @@ impl ConnectionDeadlines {
         id: Option<DeliveryId>,
         ack: Option<FlushAck>,
     ) -> Result<(), ModuleError> {
+        #[cfg(test)]
+        self.stored_test_barrier(false).await;
         let Some(id) = id else {
             drop(ack);
             return crate::send(writer, frame).await;
@@ -140,6 +151,14 @@ impl ConnectionDeadlines {
         self.attachments
             .send(writer, frame, TerminalDelivery { id, ack })
             .await
+    }
+
+    #[cfg(test)]
+    async fn stored_test_barrier(&self, rebuilding: bool) {
+        let hook = self.stored_test_barrier.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(rebuilding).await;
+        }
     }
 
     pub(crate) fn delivered(&self, requests: &[DeliveryId]) {

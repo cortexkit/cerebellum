@@ -1960,15 +1960,17 @@ async fn handle_image_resolve(
     // Error frame would violate that contract.
     debug_assert!(resolved
         .as_ref()
-        .is_none_or(|resolved| resolved.body.len() <= image_handles::MAX_RESOLVE_BODY_BYTES));
-    let Some(resolved) = resolved else {
-        let refusal = json!({
+        .is_none_or(|(resolved, _)| resolved.body.len() <= image_handles::MAX_RESOLVE_BODY_BYTES));
+    let unavailable = || {
+        json!({
             "outcome": image_handles::UNAVAILABLE,
             "context": null,
             "session": null,
             "detail": {"field": "handle"},
-        });
-        return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
+        })
+    };
+    let Some((resolved, website)) = resolved else {
+        return send_tool_response(writer, ver, channel, epoch, corr, unavailable()).await;
     };
     let flags = Flags::new(resolved.binary, subc_protocol::Priority::Interactive, false);
     let frame = Frame::build_with_version(
@@ -1981,5 +1983,11 @@ async fn handle_image_resolve(
         resolved.body,
     )
     .map_err(|e| ModuleError::Message(e.to_string()))?;
+    if let Some(proof) = website {
+        let fallback = tool_response_frame(ver, channel, epoch, corr, unavailable())?;
+        return crate::egress::StoredReply::single(frame, (*proof).clone(), fallback)
+            .send(writer, planes)
+            .await;
+    }
     send(writer, frame).await
 }

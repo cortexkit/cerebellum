@@ -3657,6 +3657,7 @@ async fn handle_frame(
             let terminal = Arc::new(TerminalArbiter::new(frame.clone()).with_delivery(delivery));
             *cancellation.handle.0.terminal.lock().unwrap() = Some(Arc::downgrade(&terminal));
             let (proxy, outgoing) = mpsc::channel(16);
+            terminal.bind_stored_proxy(&proxy);
             let worker_planes = planes.clone();
             let browser_park_limit = BROWSER_CONSENT_PARK_LIMIT
                 .try_with(|limit| *limit)

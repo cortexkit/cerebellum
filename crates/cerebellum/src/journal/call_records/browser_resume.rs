@@ -456,13 +456,16 @@ impl CallRecords {
         .flatten()
     }
 
-    pub(super) fn overlay_browser_result(late: &mut LateEntry, reply: CachedReply) {
+    pub(super) fn overlay_browser_result(late: &mut LateEntry, reply: CachedReply) -> bool {
         if let Some(result) = reply.result().filter(|_| reply.permits_disclosure()) {
             if result["outcome"] == "not_started" {
                 late.kind = "not_started".into();
                 late.reason = result["reason"].as_str().map(str::to_owned);
             }
             late.result = Some(result);
+            true
+        } else {
+            false
         }
     }
 

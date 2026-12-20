@@ -387,7 +387,7 @@ impl ImageHandles {
         request: &Requested,
         scopes: &ScopeRevocation,
         deadline: Option<tokio::time::Instant>,
-    ) -> Option<Resolved> {
+    ) -> Option<(Resolved, Option<Arc<PageProof>>)> {
         let (source, head, website) =
             self.read_entry(handle, crate::wall_clock_ms(), |entry| {
                 let own = request.scope.is_exactly(&entry.scope);
@@ -444,6 +444,7 @@ impl ImageHandles {
                 .flatten()
             })
             .flatten()
+            .map(|resolved| (resolved, website))
     }
 
     /// Inspect retained fixture bytes without claiming live daemon authority.

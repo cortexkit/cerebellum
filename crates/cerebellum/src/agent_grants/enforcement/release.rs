@@ -56,23 +56,37 @@ impl WebsiteReleaseUse {
         let Some(store) = first.store.upgrade() else {
             return false;
         };
+        Self::with_live_check(&store, |live| live(uses))
+    }
+
+    /// Keep publication and startup-drain changes ordered with the caller's
+    /// immediate enqueue. The callback may only check proofs and enqueue into
+    /// reserved capacity, never await or call back into the grant store.
+    pub(crate) fn with_live_check<T>(
+        store: &AgentGrants,
+        check: impl FnOnce(&dyn Fn(&[Self]) -> bool) -> T,
+    ) -> T {
         let mut state = lock(&store.state);
-        // No exception for an answer the dispatcher was allowed to use while
-        // the first revoke drain was in progress.
-        if !store.revoke_drain.ready() {
-            return false;
-        }
-        state.websites.refresh(&store);
-        let now = store.now_ms();
-        let Ok(stored) = &state.stored else {
-            return false;
-        };
-        uses.iter().all(|used| {
-            used.store.ptr_eq(&first.store)
-                && used.row.holder == first.row.holder
-                && store.usable_row(&used.row, now)
-                && stored.grants.contains(&used.row)
-                && used.issued.matches(&state.websites, &used.row)
-        }) && store.revoke_drain.ready()
+        store.revoke_drain.while_checking_ready(|ready| {
+            if !ready {
+                return check(&|_| false);
+            }
+            state.websites.refresh(store);
+            let now = store.now_ms();
+            let Ok(stored) = &state.stored else {
+                return check(&|_| false);
+            };
+            check(&|uses| {
+                uses.first().is_some_and(|first| {
+                    uses.iter().all(|used| {
+                        std::ptr::eq(used.store.as_ptr(), store)
+                            && used.row.holder == first.row.holder
+                            && store.usable_row(&used.row, now)
+                            && stored.grants.contains(&used.row)
+                            && used.issued.matches(&state.websites, &used.row)
+                    })
+                })
+            })
+        })
     }
 }
