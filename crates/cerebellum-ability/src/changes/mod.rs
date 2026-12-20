@@ -7,6 +7,9 @@ pub mod approval;
 mod input;
 pub mod target;
 
+#[cfg(test)]
+mod tests;
+
 pub use input::decode;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
