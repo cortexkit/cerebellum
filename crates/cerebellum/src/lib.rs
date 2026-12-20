@@ -4040,15 +4040,27 @@ async fn dispatch_resolved_route(
     };
     let ability = facts.surface == RouteSurface::Tools && ability_use::is_request(&frame);
     if !skip_sweep && !ability && !browser_held::resuming() {
-        if let Ok(live) = consent_drain::live_call(&frame, facts, planes) {
-            // A failed drain is retried on a later call; it must not replace this
-            // call's ordinary reply with a consent refusal.
-            let _ = planes
-                .consent_drain
-                .run_recording(&planes.consent, &live, Some(&planes.calls))
-                .await;
+        let live = consent_drain::live_call(&frame, facts, planes);
+        // A live management session needs a release hold for the sweep, not
+        // for its management operation. Workers use the already resolved parent.
+        let management_hold = if facts.surface == RouteSurface::Management
+            && live.as_ref().is_ok_and(|live| live.agent_id().is_some())
+        {
+            planes.agent_data.admit_call(facts).ok()
+        } else {
+            None
+        };
+        if facts.surface == RouteSurface::Tools || management_hold.is_some() {
+            if let Ok(live) = live {
+                // A failed drain is retried on a later call; it must not replace
+                // this call's ordinary reply with a consent refusal.
+                let _ = planes
+                    .consent_drain
+                    .run_recording(&planes.consent, &live, Some(&planes.calls))
+                    .await;
+            }
+            Box::pin(browser_held::run_ready(planes)).await;
         }
-        Box::pin(browser_held::run_ready(planes)).await;
     }
 
     let dispatch = dispatch_bound_route(frame, writer, planes, facts);
