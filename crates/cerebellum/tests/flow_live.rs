@@ -40,7 +40,9 @@ const OWNER: &str = "prefrontal";
 const AGENT: &str = "flow-live-agent";
 const STARTUP: Duration = HANG_GUARD;
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const APPLIED_QUEUE_AGE_THRESHOLD_SECS: u64 = 37;
+// The queue-age threshold is fixed, so applied settings report the default;
+// health readiness is told apart by its status, not by the threshold.
+const APPLIED_QUEUE_AGE_THRESHOLD_SECS: u64 = DEFAULT_QUEUE_AGE_STALE_MS / 1_000;
 const SETTINGS_PENDING: &str = "settings_view_missing; check `ck config status`.";
 
 async fn connect(connection: &subc_transport::ConnectionInfo) -> TcpStream {
@@ -393,7 +395,7 @@ impl Fixture {
                 "launch_handshake_deadline_ms":1000, "termination_grace_period_ms":200,
                 "browser_idle_timeout_ms":60000, "browser_exit_observation_deadline_ms":1000,
                 "navigation_settle_deadline_ms":1000
-            }, "health": {"queue_age_stale_ms": APPLIED_QUEUE_AGE_THRESHOLD_SECS * 1_000}}))
+            }}))
             .unwrap(),
         )
         .unwrap();
@@ -989,7 +991,7 @@ mod startup_readiness {
             ("expected a health probe response", ready_catalog()),
             (
                 "unexpected health",
-                health(HealthStatus::Ok, None, DEFAULT_THRESHOLD_SECS),
+                health(HealthStatus::Ok, None, DEFAULT_THRESHOLD_SECS + 1),
             ),
         ] {
             let mut probe_reply = Some(frame);

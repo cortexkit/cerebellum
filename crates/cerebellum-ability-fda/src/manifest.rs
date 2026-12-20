@@ -185,6 +185,11 @@ pub(crate) const MAILBOX_BY_URL: &str =
 pub(crate) const CHAT_GUID_EXISTS: &str =
     "SELECT guid FROM main.chat WHERE guid = ?1 COLLATE BINARY LIMIT 2";
 
+/// The largest `attributedBody` a Messages page reads. The reader's SQLite
+/// length limit is 256 KiB per value and per sort record; this leaves room in
+/// the record for the message's other columns.
+pub(crate) const MAX_BODY_BYTES: i64 = 192 * 1024;
+
 /// One page of a chat's messages, ordered and cut in SQL so a long chat is
 /// never loaded whole. Every expression mirrors `build_page`, which still runs
 /// on the rows returned:
@@ -195,10 +200,32 @@ pub(crate) const CHAT_GUID_EXISTS: &str =
 /// - ?3 is 1 when a cursor resumes the list, with its last key in ?4 (time,
 ///   NULL when absent) and ?5 (id); only rows strictly after that key follow.
 /// - ?6 is one more than the page limit, so the page knows a next one exists.
+/// - ?7 is `MAX_BODY_BYTES`, the largest `attributedBody` the page reads.
+///
+/// The reader's SQLite refuses any value, and any sort record, longer than
+/// its length limit, and that refusal fails the whole statement. So one large
+/// message must not be read whole:
+/// - `body` is NULL when the message has `text` (the reader then ignores the
+///   body), when it is not a blob, or when it is longer than ?7. `typeof` and
+///   `length` of a blob read only the record header, never the value.
+/// - `body_unread` is 1 when the reader needs the body but `body` left it out
+///   because it is not a blob or is too long; the message is undecodable.
+/// - `text` itself is still selected whole: SQLite has no function the reader
+///   allows that measures a text value without loading it, so a `text` value
+///   longer than the limit still refuses the page.
 pub const MESSAGES_PAGE_IN_CHAT: &str =
-    "SELECT guid, date, is_from_me, handle, text, body, chat FROM (
+    "SELECT guid, date, is_from_me, handle, text, body, chat, body_unread FROM (
     SELECT m.guid AS guid, m.date AS date, m.is_from_me AS is_from_me, h.id AS handle,
-        m.text AS text, m.attributedBody AS body, c.guid AS chat,
+        m.text AS text, c.guid AS chat,
+        CASE WHEN typeof(m.text) <> 'null' THEN NULL
+            WHEN typeof(m.attributedBody) <> 'blob' THEN NULL
+            WHEN length(m.attributedBody) > ?7 THEN NULL
+            ELSE m.attributedBody END AS body,
+        CASE WHEN typeof(m.text) <> 'null' THEN 0
+            WHEN typeof(m.attributedBody) = 'null' THEN 0
+            WHEN typeof(m.attributedBody) <> 'blob' THEN 1
+            WHEN length(m.attributedBody) > ?7 THEN 1
+            ELSE 0 END AS body_unread,
         CASE WHEN m.date IS NULL OR m.date = 0 THEN NULL
             ELSE m.date / 1000000 - (m.date % 1000000 < 0) + 978307200000 END AS sort_ms
     FROM main.chat c

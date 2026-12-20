@@ -121,13 +121,14 @@ pub(crate) struct BrowserTiming {
 
 impl Default for BrowserTiming {
     fn default() -> Self {
-        // Use the same deadlines as the managed browser settings.
+        // Use the same limits as the browser settings parser.
         Self {
-            launch_handshake_deadline_ms: 10_000,
-            termination_grace_period_ms: 5_000,
-            browser_idle_timeout_ms: 600_000,
-            browser_exit_observation_deadline_ms: 5_000,
-            navigation_settle_deadline_ms: 10_000,
+            launch_handshake_deadline_ms: crate::browser_config::LAUNCH_HANDSHAKE_DEADLINE_MS,
+            termination_grace_period_ms: crate::browser_config::TERMINATION_GRACE_PERIOD_MS,
+            browser_idle_timeout_ms: crate::browser_config::DEFAULT_IDLE_TIMEOUT_MINUTES * 60_000,
+            browser_exit_observation_deadline_ms:
+                crate::browser_config::BROWSER_EXIT_OBSERVATION_DEADLINE_MS,
+            navigation_settle_deadline_ms: crate::browser_config::NAVIGATION_SETTLE_DEADLINE_MS,
         }
     }
 }
@@ -678,27 +679,32 @@ mod tests {
             Some(BrowserSurface::Available(config.clone()))
         );
         assert_eq!(automatic.launch_service.is_some(), supported);
-        for (key, value) in [
-            (
-                "launch_handshake_deadline_ms",
-                config.launch_handshake_deadline_ms,
-            ),
-            (
-                "termination_grace_period_ms",
-                config.termination_grace_period_ms,
-            ),
-            ("browser_idle_timeout_ms", config.browser_idle_timeout_ms),
-            (
-                "browser_exit_observation_deadline_ms",
-                config.browser_exit_observation_deadline_ms,
-            ),
-            (
-                "navigation_settle_deadline_ms",
-                config.navigation_settle_deadline_ms,
-            ),
-        ] {
-            assert_eq!(view.effective["browser"][key], value, "{key}");
-        }
+        // The fixed limits reach the engine; the idle timeout is the delivered
+        // setting.
+        let fixed = BrowserTiming::default().into_pathless_config();
+        assert_eq!(
+            config.launch_handshake_deadline_ms,
+            fixed.launch_handshake_deadline_ms
+        );
+        assert_eq!(
+            config.termination_grace_period_ms,
+            fixed.termination_grace_period_ms
+        );
+        assert_eq!(
+            config.browser_exit_observation_deadline_ms,
+            fixed.browser_exit_observation_deadline_ms
+        );
+        assert_eq!(
+            config.navigation_settle_deadline_ms,
+            fixed.navigation_settle_deadline_ms
+        );
+        assert_eq!(
+            view.effective["browser"]["browser_idle_timeout_minutes"]
+                .as_u64()
+                .unwrap()
+                * 60_000,
+            config.browser_idle_timeout_ms
+        );
         let automatic_hello = hello(&automatic, BrowserSurface::NotConfigured).await;
         assert_served(&automatic, &automatic_hello, supported, user_supported).await;
         assert_eq!(automatic_hello, disabled_hello);

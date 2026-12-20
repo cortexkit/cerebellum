@@ -3,7 +3,7 @@
 
 use std::{ffi::OsString, io::Write, sync::Arc};
 
-use cerebellum_ability::{Platform, Token};
+use cerebellum_ability::{mime, Platform, Token};
 use cerebellum_core::identity::{ProfileDisposition, RouteIdentity, RouteSurface, SessionKind};
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
@@ -16,7 +16,9 @@ use crate::{
         turn_on::AbilityVersion,
         AbilityGrants, GrantRow, InvocationGuard, Picks, Reach,
     },
-    ability_helper::{Completion, Failure, Manager, PermissionStatus, Reply, Request, TokenStatus},
+    ability_helper::{
+        Completion, ErrorCode, Failure, Manager, PermissionStatus, Reply, Request, TokenStatus,
+    },
     ability_source::{UnitKind, SOURCE_LIMIT},
     browser::BrowserPlane,
     terminal_arbiter::TerminalArbiter,
@@ -29,6 +31,8 @@ const USAGE: &str = "usage: macos_abilities_desk_check status | cleanup-check | 
 const HALF_WINDOW_MS: i64 = 46 * 24 * 60 * 60 * 1_000;
 const MAX_GETS: usize = 5;
 const MAIL_COUNT_OP: &str = "desk.mailbox_counts";
+const MAIL_BODY_OP: &str = "desk.mail_body_steps";
+const CONVERSATION_TEXT_OP: &str = "desk.conversation_text_counts";
 type Verdict<T = ()> = Result<T, &'static str>;
 
 #[derive(Clone, Copy)]
@@ -89,6 +93,544 @@ struct ReadCounts {
     matched: usize,
     bodies: usize,
     texts: usize,
+    /// Mail only: each opened message's id and reported body state. The id
+    /// goes back to the helper and is never printed.
+    opened: Vec<(Value, Value)>,
+}
+
+// The names the desk output may print. A diagnostic value outside its list
+// is counted as `unknown`, so the output never repeats a helper's text.
+const BODY_STATES: &[&str] = &["ok", "html", "no_text", "not_downloaded", "undecodable"];
+const BODY_STEPS: &[&str] = &[
+    "ok",
+    "html",
+    "no_text",
+    "plain_undecodable",
+    "html_undecodable",
+    "bad_location",
+    "mailbox_dir_missing",
+    "mailbox_dir_failed",
+    "entries_failed",
+    "no_store_dir",
+    "too_many_stores",
+    "file_absent",
+    "open_failed",
+    "multiple_full",
+    "multiple_partial",
+    "read_failed",
+    "too_large",
+    "frame_failed",
+    "mime_malformed",
+    "mime_too_deep",
+    "mime_too_many_parts",
+];
+/// Why a body part could not be decoded (`mime::TextFailureStep` names).
+const DECODE_STEPS: &[&str] = &[
+    "transfer_unknown",
+    "transfer_decode",
+    "charset_unknown",
+    "charset_mismatch_utf8",
+    "charset_mismatch",
+];
+const ALTERNATE_ROUTES: &[&str] = &["unreversed", "flat", "no_store", "none"];
+const FRAME_SHAPES: &[&str] = &[
+    "digits_lf",
+    "digits_crlf",
+    "digits_padded",
+    "leading_space",
+    "no_digits",
+    "no_line_end",
+    "length_overflow",
+    "zero_length",
+    "length_exceeds_file",
+    "other",
+    "unreadable",
+];
+const NO_TEXT_REASONS: [&str; 12] = [
+    "text",
+    "body_text",
+    "blank_shadows_body",
+    "body_undecodable",
+    "text_unreadable",
+    "associated",
+    "retracted",
+    "event",
+    "attachment_only",
+    "body_empty",
+    "text_blank",
+    "both_empty",
+];
+/// Why the reader found an `attributedBody` undecodable: the decoder's
+/// refusal steps (`typedstream::Undecodable` names), then `not_blob`.
+const UNDECODABLE_STEPS: &[&str] = &[
+    "too_large",
+    "header",
+    "truncated",
+    "integer_tag_float",
+    "integer_tag_object",
+    "integer_tag_reserved",
+    "bad_reference",
+    "negative_length",
+    "limit",
+    "bad_encoding",
+    "array_type",
+    "struct_type",
+    "union_type",
+    "pointer_type",
+    "other_type",
+    "trailing_bytes",
+    "root_not_object",
+    "root_class",
+    "string_not_object",
+    "string_class",
+    "string_layout",
+    "invalid_utf8",
+    "not_blob",
+];
+/// What a decoded `attributedBody` held when it held no visible text.
+const DECODED_EMPTY: [&str; 3] = ["zero_length", "whitespace_only", "replacement_only"];
+/// For messages counted as `body_empty`: how many have each of these
+/// chat.db columns set (`attachment_rows`: rows in the attachment table),
+/// then how many have none of them.
+const EMPTY_BODY_KINDS: [&str; 11] = [
+    "subject",
+    "balloon_bundle_id",
+    "payload_data",
+    "message_summary_info",
+    "date_edited",
+    "expressive_send_style_id",
+    "is_audio_message",
+    "associated_message_guid",
+    "is_empty",
+    "attachment_rows",
+    "none",
+];
+
+enum Diagnosis {
+    Body(BodyTally),
+    Why(WhyCounts),
+}
+
+/// Counts of values from a fixed name list, plus values outside it.
+struct Named {
+    names: &'static [&'static str],
+    counts: Vec<u64>,
+    unknown: u64,
+    /// Print every name, not only the ones counted.
+    all: bool,
+}
+
+impl Named {
+    fn new(names: &'static [&'static str], all: bool) -> Self {
+        Self {
+            names,
+            counts: vec![0; names.len()],
+            unknown: 0,
+            all,
+        }
+    }
+
+    fn add(&mut self, value: Option<&str>) {
+        match self.names.iter().position(|name| Some(*name) == value) {
+            Some(index) => self.counts[index] += 1,
+            None => self.unknown += 1,
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for (count, more) in self.counts.iter_mut().zip(&other.counts) {
+            *count += more;
+        }
+        self.unknown += other.unknown;
+    }
+}
+
+impl std::fmt::Display for Named {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut any = false;
+        for (name, count) in self.names.iter().zip(&self.counts) {
+            if self.all || *count > 0 {
+                write!(f, "{}{name}={count}", if any { " " } else { "" })?;
+                any = true;
+            }
+        }
+        if self.unknown > 0 {
+            write!(f, "{}unknown={}", if any { " " } else { "" }, self.unknown)?;
+            any = true;
+        }
+        if !any {
+            f.write_str("-")?;
+        }
+        Ok(())
+    }
+}
+
+/// Mail bodies: the state each get reported and the step the desk helper
+/// names for it.
+struct BodyTally {
+    states: Named,
+    steps: Named,
+    alternate: Named,
+    frame: Named,
+    /// Why a body part could not be decoded: the decoder's step, the
+    /// declared charset and the transfer encoding, as its fixed names.
+    decode: Named,
+    charset: Named,
+    transfer: Named,
+    account_dir_missing: u64,
+    mailbox_dir_elsewhere: u64,
+    state_mismatch: u64,
+    unavailable: u64,
+    versions: u64,
+    highest_version: u64,
+}
+
+impl Default for BodyTally {
+    fn default() -> Self {
+        Self {
+            states: Named::new(BODY_STATES, true),
+            steps: Named::new(BODY_STEPS, false),
+            alternate: Named::new(ALTERNATE_ROUTES, false),
+            frame: Named::new(FRAME_SHAPES, false),
+            decode: Named::new(DECODE_STEPS, false),
+            charset: Named::new(mime::CHARSET_NAMES, false),
+            transfer: Named::new(mime::TRANSFER_NAMES, false),
+            account_dir_missing: 0,
+            mailbox_dir_elsewhere: 0,
+            state_mismatch: 0,
+            unavailable: 0,
+            versions: 0,
+            highest_version: 0,
+        }
+    }
+}
+
+impl BodyTally {
+    fn add(&mut self, state: &Value, reply: Option<&Value>) {
+        self.states.add(state.as_str());
+        let Some(reply) = reply.and_then(Value::as_object) else {
+            self.unavailable += 1;
+            return;
+        };
+        let text = |key: &str| reply.get(key).and_then(Value::as_str);
+        let number = |key: &str| reply.get(key).and_then(Value::as_u64);
+        self.steps.add(text("step"));
+        // Probes that did not apply to this body report "not_checked".
+        if let Some(route) = text("alternate").filter(|route| *route != "not_checked") {
+            self.alternate.add(Some(route));
+        }
+        if let Some(shape) = text("frame").filter(|shape| *shape != "not_checked") {
+            self.frame.add(Some(shape));
+        }
+        for (key, named) in [
+            ("decode_step", &mut self.decode),
+            ("charset", &mut self.charset),
+            ("transfer", &mut self.transfer),
+        ] {
+            if let Some(name) = text(key).filter(|name| *name != "not_checked") {
+                named.add(Some(name));
+            }
+        }
+        self.account_dir_missing += u64::from(number("account_dir") == Some(0));
+        self.mailbox_dir_elsewhere +=
+            u64::from(number("mailbox_dir_elsewhere").is_some_and(|count| count > 0));
+        self.state_mismatch += u64::from(text("state") != state.as_str());
+        self.versions = self.versions.max(number("versions").unwrap_or(0));
+        self.highest_version = self
+            .highest_version
+            .max(number("highest_version").unwrap_or(0));
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.states.merge(&other.states);
+        self.steps.merge(&other.steps);
+        self.alternate.merge(&other.alternate);
+        self.frame.merge(&other.frame);
+        self.decode.merge(&other.decode);
+        self.charset.merge(&other.charset);
+        self.transfer.merge(&other.transfer);
+        self.account_dir_missing += other.account_dir_missing;
+        self.mailbox_dir_elsewhere += other.mailbox_dir_elsewhere;
+        self.state_mismatch += other.state_mismatch;
+        self.unavailable += other.unavailable;
+        self.versions = self.versions.max(other.versions);
+        self.highest_version = self.highest_version.max(other.highest_version);
+    }
+}
+
+impl std::fmt::Display for BodyTally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "states {} steps {} alternate {} frame {} decode {} charset {} transfer {} \
+             account_dir_missing={} mailbox_dir_elsewhere={} state_mismatch={} unavailable={} \
+             versions={} highest_version={}",
+            self.states,
+            self.steps,
+            self.alternate,
+            self.frame,
+            self.decode,
+            self.charset,
+            self.transfer,
+            self.account_dir_missing,
+            self.mailbox_dir_elsewhere,
+            self.state_mismatch,
+            self.unavailable,
+            self.versions,
+            self.highest_version,
+        )
+    }
+}
+
+/// Why one conversation's examined messages had no text, or the fixed name
+/// of the reason the desk helper gave no complete answer.
+struct WhyCounts(Result<WhyValues, &'static str>);
+
+/// The names a `why: unavailable` line may give. First the SQLite refusals
+/// the desk helper names when the store refused its read (the same list as
+/// the helper's), then why the call itself failed: the host's wait for the
+/// helper, the error code the helper answered with, or a reply without
+/// every count. Any other name prints as `other`.
+const UNAVAILABLE_REASONS: &[&str] = &[
+    "busy",
+    "busy_recovery",
+    "locked",
+    "deadline",
+    "wal_size",
+    "wal_index",
+    "io_read",
+    "io_other",
+    "cantopen",
+    "protocol",
+    "too_big",
+    "read_only",
+    "sqlite_other",
+    "not_sqlite",
+    "helper_unverified",
+    "helper_revision_mismatch",
+    "helper_timed_out",
+    "helper_failed",
+    "helper_stopped",
+    "ability_scope_stale",
+    "ability_item_not_found",
+    "ability_source_timeout",
+    "ability_source_failed",
+    "unexpected_reply",
+    "incomplete_reply",
+    "other",
+];
+
+fn unavailable_reason(name: &str) -> &'static str {
+    UNAVAILABLE_REASONS
+        .iter()
+        .find(|known| **known == name)
+        .copied()
+        .unwrap_or("other")
+}
+
+struct WhyValues {
+    joined: u64,
+    orphans: u64,
+    recoverable: Option<u64>,
+    absent_columns: u64,
+    reasons: [u64; NO_TEXT_REASONS.len()],
+    /// Counts in `UNDECODABLE_STEPS` order.
+    undecodable: Vec<u64>,
+    decoded: [u64; DECODED_EMPTY.len()],
+    /// Counts in `EMPTY_BODY_KINDS` order.
+    empty_bodies: [u64; EMPTY_BODY_KINDS.len()],
+    /// How many of the columns behind `EMPTY_BODY_KINDS` the chat.db lacks.
+    empty_absent: u64,
+}
+
+impl WhyCounts {
+    /// The counts from a desk call, or why there are none.
+    fn from_call(reply: Verdict<Value>) -> Self {
+        match reply {
+            Ok(value) => Self::from_reply(Some(&value)),
+            Err(reason) => Self(Err(unavailable_reason(reason))),
+        }
+    }
+
+    fn from_reply(reply: Option<&Value>) -> Self {
+        // A helper whose read SQLite refused answers with only the
+        // refusal's name.
+        if let Some(name) = reply
+            .and_then(Value::as_object)
+            .filter(|reply| reply.len() == 1)
+            .and_then(|reply| reply.get("unavailable"))
+        {
+            return Self(Err(name.as_str().map_or("other", unavailable_reason)));
+        }
+        let values = reply.and_then(Value::as_object).and_then(|reply| {
+            let number = |key: &str| reply.get(key).and_then(Value::as_u64);
+            let recoverable = match reply.get("recoverable")? {
+                Value::Null => None,
+                value => Some(value.as_u64()?),
+            };
+            let mut reasons = [0; NO_TEXT_REASONS.len()];
+            for (count, name) in reasons.iter_mut().zip(NO_TEXT_REASONS) {
+                *count = number(name)?;
+            }
+            let undecodable = UNDECODABLE_STEPS
+                .iter()
+                .map(|name| number(&format!("undecodable_{name}")))
+                .collect::<Option<_>>()?;
+            let mut decoded = [0; DECODED_EMPTY.len()];
+            for (count, name) in decoded.iter_mut().zip(DECODED_EMPTY) {
+                *count = number(&format!("decoded_{name}"))?;
+            }
+            let mut empty_bodies = [0; EMPTY_BODY_KINDS.len()];
+            for (count, name) in empty_bodies.iter_mut().zip(EMPTY_BODY_KINDS) {
+                *count = number(&format!("empty_{name}"))?;
+            }
+            Some(WhyValues {
+                joined: number("joined")?,
+                orphans: number("orphans")?,
+                recoverable,
+                absent_columns: number("absent_columns")?,
+                reasons,
+                undecodable,
+                decoded,
+                empty_bodies,
+                empty_absent: number("empty_absent_columns")?,
+            })
+        });
+        Self(values.ok_or("incomplete_reply"))
+    }
+}
+
+fn write_reasons(f: &mut std::fmt::Formatter<'_>, reasons: &[u64]) -> std::fmt::Result {
+    for (name, count) in NO_TEXT_REASONS.iter().zip(reasons) {
+        write!(f, " {name}={count}")?;
+    }
+    Ok(())
+}
+
+/// The undecodable steps that were counted (`-` when none), then every
+/// empty-decode count.
+fn write_decoding(
+    f: &mut std::fmt::Formatter<'_>,
+    undecodable: &[u64],
+    decoded: &[u64],
+) -> std::fmt::Result {
+    let steps = Named {
+        names: UNDECODABLE_STEPS,
+        counts: undecodable.to_vec(),
+        unknown: 0,
+        all: false,
+    };
+    write!(f, " undecodable {steps} decoded")?;
+    for (name, count) in DECODED_EMPTY.iter().zip(decoded) {
+        write!(f, " {name}={count}")?;
+    }
+    Ok(())
+}
+
+/// What carries the messages counted as `body_empty`: every count, then how
+/// many of the columns behind them the chat.db lacks.
+fn write_empty_bodies(
+    f: &mut std::fmt::Formatter<'_>,
+    empty: &[u64],
+    absent: u64,
+) -> std::fmt::Result {
+    f.write_str(" empty")?;
+    for (name, count) in EMPTY_BODY_KINDS.iter().zip(empty) {
+        write!(f, " {name}={count}")?;
+    }
+    write!(f, " absent_columns={absent}")
+}
+
+impl std::fmt::Display for WhyCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let values = match &self.0 {
+            Ok(values) => values,
+            Err(reason) => return write!(f, "unavailable reason={reason}"),
+        };
+        write!(
+            f,
+            "joined={} orphans={} recoverable=",
+            values.joined, values.orphans
+        )?;
+        match values.recoverable {
+            Some(count) => write!(f, "{count}")?,
+            None => f.write_str("na")?,
+        }
+        write!(f, " absent_columns={}", values.absent_columns)?;
+        write_reasons(f, &values.reasons)?;
+        write_decoding(f, &values.undecodable, &values.decoded)?;
+        write_empty_bodies(f, &values.empty_bodies, values.empty_absent)
+    }
+}
+
+/// The sum over every conversation diagnosed in one read.
+#[derive(Default)]
+struct WhyTotals {
+    containers: u64,
+    unavailable: u64,
+    no_rows: u64,
+    /// Conversations whose listed page was empty, which pass as `empty`.
+    empty: u64,
+    with_orphans: u64,
+    with_recoverable: u64,
+    recoverable_unknown: u64,
+    absent_columns: u64,
+    reasons: [u64; NO_TEXT_REASONS.len()],
+    undecodable: [u64; UNDECODABLE_STEPS.len()],
+    decoded: [u64; DECODED_EMPTY.len()],
+    empty_bodies: [u64; EMPTY_BODY_KINDS.len()],
+    empty_absent: u64,
+}
+
+impl WhyTotals {
+    fn add(&mut self, why: &WhyCounts) {
+        self.containers += 1;
+        let Ok(values) = &why.0 else {
+            self.unavailable += 1;
+            return;
+        };
+        self.no_rows += u64::from(values.joined == 0);
+        self.with_orphans += u64::from(values.orphans > 0);
+        match values.recoverable {
+            Some(count) => self.with_recoverable += u64::from(count > 0),
+            None => self.recoverable_unknown += 1,
+        }
+        self.absent_columns = self.absent_columns.max(values.absent_columns);
+        for (total, count) in self.reasons.iter_mut().zip(values.reasons) {
+            *total += count;
+        }
+        for (total, count) in self.undecodable.iter_mut().zip(&values.undecodable) {
+            *total += count;
+        }
+        for (total, count) in self.decoded.iter_mut().zip(values.decoded) {
+            *total += count;
+        }
+        for (total, count) in self.empty_bodies.iter_mut().zip(values.empty_bodies) {
+            *total += count;
+        }
+        self.empty_absent = self.empty_absent.max(values.empty_absent);
+    }
+}
+
+impl std::fmt::Display for WhyTotals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "containers={} unavailable={} no_rows={} empty={} with_orphans={} \
+             with_recoverable={} recoverable_unknown={} absent_columns={}",
+            self.containers,
+            self.unavailable,
+            self.no_rows,
+            self.empty,
+            self.with_orphans,
+            self.with_recoverable,
+            self.recoverable_unknown,
+            self.absent_columns,
+        )?;
+        write_reasons(f, &self.reasons)?;
+        write_decoding(f, &self.undecodable, &self.decoded)?;
+        write_empty_bodies(f, &self.empty_bodies, self.empty_absent)
+    }
 }
 
 impl Driver {
@@ -266,10 +808,13 @@ impl Driver {
             .await?;
         line(out, format_args!("containers: {}", choices.len()))?;
         let mut all_passed = true;
+        let mut body_totals = BodyTally::default();
+        let mut why_totals = WhyTotals::default();
         for (index, choice) in choices.into_iter().enumerate() {
             let mut counts = ReadCounts::default();
             let mut index_count = 0;
             let mut index_count_ok = false;
+            let mut diagnosis = None;
             let passed = match self.bind(token, &choice.id) {
                 Ok(guard) => {
                     let result = self
@@ -281,6 +826,7 @@ impl Driver {
                             index_count_ok = true;
                         }
                     }
+                    diagnosis = self.diagnose(token, &guard, &counts).await;
                     result.is_ok() && (token != Token::Mail || index_count_ok)
                 }
                 Err(_) => false,
@@ -292,9 +838,17 @@ impl Driver {
                 matched,
                 bodies,
                 texts,
+                ..
             } = counts;
             let more = u8::from(more);
-            let verdict = if passed { "pass" } else { "fail" };
+            // A conversation with no messages to list is correctly empty.
+            let empty = passed && token == Token::Messages && listed == 0;
+            why_totals.empty += u64::from(empty);
+            let verdict = match (empty, passed) {
+                (true, _) => "empty",
+                (false, true) => "pass",
+                (false, false) => "fail",
+            };
             match token {
                 Token::Mail => {
                     let index_count_ok = u8::from(index_count_ok);
@@ -303,12 +857,58 @@ impl Driver {
                 Token::Messages => line(out, format_args!("container {index}: listed={listed} more={more} text={texts} {verdict}"))?,
                 _ => line(out, format_args!("container {index}: listed={listed} more={more} matched={matched} {verdict}"))?,
             }
+            match diagnosis {
+                Some(Diagnosis::Body(tally)) => {
+                    line(out, format_args!("container {index} body: {tally}"))?;
+                    body_totals.merge(&tally);
+                }
+                Some(Diagnosis::Why(why)) => {
+                    line(out, format_args!("container {index} why: {why}"))?;
+                    why_totals.add(&why);
+                }
+                None => {}
+            }
             all_passed &= passed;
+        }
+        match token {
+            Token::Mail => line(out, format_args!("body totals: {body_totals}"))?,
+            Token::Messages => line(out, format_args!("why totals: {why_totals}"))?,
+            _ => {}
         }
         if all_passed {
             Ok(())
         } else {
             Err("container check failed")
+        }
+    }
+
+    /// Counts-only diagnostics from the desk helper: for Mail, the step at
+    /// which each opened body stopped; for a conversation whose listed page
+    /// had no text, why each examined message had none.
+    async fn diagnose(
+        &self,
+        token: Token,
+        guard: &InvocationGuard,
+        counts: &ReadCounts,
+    ) -> Option<Diagnosis> {
+        match token {
+            Token::Mail if !counts.opened.is_empty() => {
+                let mut tally = BodyTally::default();
+                for (id, state) in &counts.opened {
+                    let reply = self
+                        .desk_call(guard, token, MAIL_BODY_OP, json!({"id": id}))
+                        .await;
+                    tally.add(state, reply.ok().as_ref());
+                }
+                Some(Diagnosis::Body(tally))
+            }
+            Token::Messages if counts.texts == 0 => {
+                let reply = self
+                    .desk_call(guard, token, CONVERSATION_TEXT_OP, json!({}))
+                    .await;
+                Some(Diagnosis::Why(WhyCounts::from_call(reply)))
+            }
+            _ => None,
         }
     }
 
@@ -344,8 +944,16 @@ impl Driver {
             for listed in items.iter().take(MAX_GETS) {
                 match self.get(token, get, listed, guard).await {
                     Ok(item) => {
-                        counts.bodies +=
-                            usize::from(token == Token::Mail && item["body_state"] == "ok");
+                        // Plain text and text converted from HTML both count.
+                        counts.bodies += usize::from(
+                            token == Token::Mail
+                                && (item["body_state"] == "ok" || item["body_state"] == "html"),
+                        );
+                        if token == Token::Mail {
+                            counts
+                                .opened
+                                .push((listed["id"].clone(), item["body_state"].clone()));
+                        }
                         if matches_listed(token, listed, &item) {
                             counts.matched += 1;
                         } else {
@@ -367,7 +975,12 @@ impl Driver {
                         .is_some_and(|text| !text.trim().is_empty())
                 })
                 .count();
-            if counts.texts == 0 {
+            // An empty page passes and is reported as `empty`. A listed page
+            // with no text passes only when the reader marks every message
+            // as having none (`absent`, such as a link preview or an app
+            // message); blank text marked `ok`, or undecodable text, fails.
+            let all_absent = items.iter().all(|item| item["text_state"] == "absent");
+            if counts.listed > 0 && counts.texts == 0 && !all_absent {
                 return Err("no message text");
             }
         }
@@ -377,39 +990,65 @@ impl Driver {
     async fn mail_index_count(&self, guard: &InvocationGuard) -> Verdict<u64> {
         // The signed desk helper handles the count itself; the driver never
         // opens the Envelope Index. The regular list/get calls stay unchanged.
-        guard.check().map_err(|error| error.code())?;
-        let [id] = guard
-            .reach()
-            .store_ids(Token::Mail.as_str())
-            .map_err(|error| error.code())?
-        else {
-            return Err("invalid mail index scope");
-        };
-        let helpers = self.ability.helpers.as_ref().ok_or("helper_unverified")?;
-        let manager = helpers.for_unit(UnitKind::Fda);
-        let response = manager
-            .request(
-                Request::Call {
-                    token: Token::Mail,
-                    op: MAIL_COUNT_OP.into(),
-                    args: json!({}),
-                    scope: json!({"mailbox":[id]}),
-                },
-                Instant::now() + SOURCE_LIMIT,
-                &gate(),
-            )
+        let value = self
+            .desk_call(guard, Token::Mail, MAIL_COUNT_OP, json!({}))
             .await
             .map_err(|_| "mail index count failed")?;
-        let Completion::Reply(Reply::Result { value }) = response else {
-            return Err("mail index count failed");
-        };
-        guard.check().map_err(|error| error.code())?;
         let count = value
             .as_object()
             .filter(|obj| obj.len() == 1)
             .and_then(|obj| obj.get("count"))
             .and_then(Value::as_u64);
         count.ok_or("invalid mail index count")
+    }
+
+    /// Send one desk-only operation, scoped to the guard's single container,
+    /// straight to the desk helper. Only desk helper builds answer these.
+    async fn desk_call(
+        &self,
+        guard: &InvocationGuard,
+        token: Token,
+        op: &str,
+        args: Value,
+    ) -> Verdict<Value> {
+        guard.check().map_err(|error| error.code())?;
+        let [id] = guard
+            .reach()
+            .store_ids(token.as_str())
+            .map_err(|error| error.code())?
+        else {
+            return Err("invalid desk scope");
+        };
+        let helpers = self.ability.helpers.as_ref().ok_or("helper_unverified")?;
+        let manager = helpers.for_unit(UnitKind::Fda);
+        let mut scope = serde_json::Map::new();
+        scope.insert(token.info().scope_key.into(), json!([id]));
+        let response = manager
+            .request(
+                Request::Call {
+                    token,
+                    op: op.into(),
+                    args,
+                    scope: Value::Object(scope),
+                },
+                Instant::now() + SOURCE_LIMIT,
+                &gate(),
+            )
+            .await
+            .map_err(|failure| match failure {
+                Failure::Unverified => "helper_unverified",
+                Failure::RevisionMismatch => "helper_revision_mismatch",
+                Failure::TimedOut => "helper_timed_out",
+                Failure::Failed => "helper_failed",
+                Failure::Stopped => "helper_stopped",
+            })?;
+        let value = match response {
+            Completion::Reply(Reply::Result { value }) => value,
+            Completion::Reply(Reply::Error { code }) => return Err(error_code_name(&code)),
+            _ => return Err("unexpected_reply"),
+        };
+        guard.check().map_err(|error| error.code())?;
+        Ok(value)
     }
 
     async fn get(
@@ -495,6 +1134,16 @@ async fn raw_status(manager: &Manager, tokens: &[Token]) -> Verdict<Vec<TokenSta
 
 fn line(out: &mut impl Write, args: std::fmt::Arguments<'_>) -> Verdict {
     writeln!(out, "{args}").map_err(|_| "output failed")
+}
+
+fn error_code_name(code: &ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::AbilityScopeStale => "ability_scope_stale",
+        ErrorCode::AbilityItemNotFound => "ability_item_not_found",
+        ErrorCode::AbilitySourceTimeout => "ability_source_timeout",
+        ErrorCode::AbilitySourceFailed => "ability_source_failed",
+        ErrorCode::HelperUnverified => "helper_unverified",
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1040,31 +1689,124 @@ mod tests {
     #[tokio::test]
     async fn messages_checks_listed_text_without_a_get() {
         let token = Token::Messages;
-        for (items, expect, output) in [
+        let no_totals = format!(
+            "why totals: containers=0 unavailable=0 no_rows=0 empty=0 with_orphans=0 \
+             with_recoverable=0 recoverable_unknown=0 absent_columns=0{}",
+            reasons(&[])
+        );
+        let why = reasons(&[]);
+        let diagnosed_line = |empty: u8| {
+            format!(
+                "container 1 why: joined=0 orphans=0 recoverable=na absent_columns=0{why}\n\
+                 why totals: containers=1 unavailable=0 no_rows=1 empty={empty} with_orphans=0 \
+                 with_recoverable=0 recoverable_unknown=1 absent_columns=0{why}"
+            )
+        };
+        let empty = diagnosed_line(1);
+        // A link preview or app message: the reader says it has no text.
+        let absent = json!(Message {
+            id: "absent-id".into(),
+            conversation: BOUND.into(),
+            text_state: TextState::Absent,
+            text: None,
+            ..Message::default()
+        });
+        let mut blank = message();
+        blank["text"] = json!(" ");
+        for (items, expect, output, diagnosed) in [
             (
                 vec![message()],
                 Ok(()),
-                "container 1: listed=1 more=0 text=1 pass",
+                format!("container 1: listed=1 more=0 text=1 pass\n{no_totals}"),
+                false,
             ),
+            // No messages to list: the conversation is empty, and passes.
             (
                 vec![],
+                Ok(()),
+                format!("container 1: listed=0 more=0 text=0 empty\n{empty}"),
+                true,
+            ),
+            // Every listed message is marked as having no text, so the page
+            // passes without text.
+            (
+                vec![absent.clone(), absent.clone()],
+                Ok(()),
+                format!(
+                    "container 1: listed=2 more=0 text=0 pass\n{}",
+                    diagnosed_line(0)
+                ),
+                true,
+            ),
+            // Blank text the reader marks `ok` is still a failure.
+            (
+                vec![absent, blank],
                 Err("container check failed"),
-                "container 1: listed=0 more=0 text=0 fail",
+                format!(
+                    "container 1: listed=2 more=0 text=0 fail\n{}",
+                    diagnosed_line(0)
+                ),
+                true,
             ),
         ] {
-            let (driver, fake) = token_driver(token, read_replies(token, items));
+            let mut replies = read_replies(token, items);
+            if diagnosed {
+                replies.push(response(why_reply(&[])));
+            }
+            let (driver, fake) = token_driver(token, replies);
             assert_eq!(
                 arm(&driver, &["read", "messages"]).await,
                 (expect, format!("containers: 1\n{output}\n"))
             );
-            assert_trace(
-                &fake,
-                &read_trace(
+            let mut expected = read_trace(
+                token,
+                "conversation",
+                "messages.list",
+                json!({"conversation":BOUND, "limit":100}),
+            );
+            if diagnosed {
+                expected.push(request_call(
                     token,
+                    CONVERSATION_TEXT_OP,
+                    json!({}),
                     "conversation",
-                    "messages.list",
-                    json!({"conversation":BOUND, "limit":100}),
-                ),
+                ));
+            }
+            assert_trace(&fake, &expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undiagnosed_conversation_names_why_in_a_fixed_word() {
+        let token = Token::Messages;
+        let mut blank = message();
+        blank["text"] = json!(" ");
+        let totals = format!(
+            "why totals: containers=1 unavailable=1 no_rows=0 empty=0 with_orphans=0 \
+             with_recoverable=0 recoverable_unknown=0 absent_columns=0{}",
+            reasons(&[])
+        );
+        for (reply, reason) in [
+            (
+                Reply::Error {
+                    code: ErrorCode::AbilitySourceTimeout,
+                },
+                "ability_source_timeout",
+            ),
+            (response(json!({"unavailable":"too_big"})), "too_big"),
+        ] {
+            let mut replies = read_replies(token, vec![blank.clone()]);
+            replies.push(reply);
+            let (driver, _) = token_driver(token, replies);
+            assert_eq!(
+                arm(&driver, &["read", "messages"]).await,
+                (
+                    Err("container check failed"),
+                    format!(
+                        "containers: 1\ncontainer 1: listed=1 more=0 text=0 fail\n\
+                         container 1 why: unavailable reason={reason}\n{totals}\n"
+                    )
+                )
             );
         }
     }
@@ -1101,6 +1843,10 @@ mod tests {
             "second",
             Some(format!("{PRIVATE_TEXT}{}", "x".repeat(256 * 1024))),
         );
+        let body = "states ok=1 html=0 no_text=0 not_downloaded=1 undecodable=0 \
+                    steps ok=1 file_absent=1 alternate none=1 frame - decode - charset - \
+                    transfer - account_dir_missing=0 mailbox_dir_elsewhere=0 state_mismatch=0 \
+                    unavailable=0 versions=1 highest_version=10";
         for (mismatch, expect, output) in [
             (false, Ok(()), "matched=2 bodies=1 index=3 index_ok=1 pass"),
             (
@@ -1119,13 +1865,18 @@ mod tests {
                 granted(token),
                 response(json!({"item":fetched})),
                 response(json!({"count":3})),
+                response(body_reply("not_downloaded", "file_absent", "none")),
+                response(body_reply("ok", "ok", "not_checked")),
             ]);
             let (driver, fake) = token_driver(token, replies);
             assert_eq!(
                 arm(&driver, &["read", "mail"]).await,
                 (
                     expect,
-                    format!("containers: 1\ncontainer 1: listed=2 more=0 {output}\n")
+                    format!(
+                        "containers: 1\ncontainer 1: listed=2 more=0 {output}\n\
+                         container 1 body: {body}\nbody totals: {body}\n"
+                    )
                 )
             );
             let mut expected = read_trace(
@@ -1141,7 +1892,199 @@ mod tests {
                 ]);
             }
             expected.push(request_call(token, MAIL_COUNT_OP, json!({}), "mailbox"));
+            for id in ["first", "second"] {
+                expected.push(request_call(
+                    token,
+                    MAIL_BODY_OP,
+                    json!({"id":id}),
+                    "mailbox",
+                ));
+            }
             assert_trace(&fake, &expected);
+        }
+    }
+
+    fn body_reply(state: &str, step: &str, alternate: &str) -> Value {
+        json!({"state":state, "step":step, "account_dir":1, "stores":1, "other_entries":0,
+            "alternate":alternate, "frame":"not_checked", "versions":1,
+            "highest_version":10, "mailbox_dir_elsewhere":0, "decode_step":"not_checked",
+            "charset":"not_checked", "transfer":"not_checked"})
+    }
+
+    #[test]
+    fn body_lines_count_html_bodies_and_name_why_a_part_was_undecodable() {
+        let mut tally = BodyTally::default();
+        tally.add(
+            &json!("html"),
+            Some(&body_reply("html", "html", "not_checked")),
+        );
+        tally.add(
+            &json!("no_text"),
+            Some(&body_reply("no_text", "no_text", "not_checked")),
+        );
+        for (step, decode, charset, transfer) in [
+            ("plain_undecodable", "charset_unknown", "utf_7", "absent"),
+            (
+                "plain_undecodable",
+                "charset_mismatch_utf8",
+                "absent",
+                "8bit",
+            ),
+            (
+                "html_undecodable",
+                "charset_unknown",
+                "utf_7",
+                "quoted_printable",
+            ),
+        ] {
+            let mut reply = body_reply("undecodable", step, "not_checked");
+            reply["decode_step"] = json!(decode);
+            reply["charset"] = json!(charset);
+            reply["transfer"] = json!(transfer);
+            tally.add(&json!("undecodable"), Some(&reply));
+        }
+        assert_eq!(
+            tally.to_string(),
+            "states ok=0 html=1 no_text=1 not_downloaded=0 undecodable=3 \
+             steps html=1 no_text=1 plain_undecodable=2 html_undecodable=1 alternate - \
+             frame - decode charset_unknown=2 charset_mismatch_utf8=1 \
+             charset absent=1 utf_7=2 transfer 8bit=1 quoted_printable=1 absent=1 \
+             account_dir_missing=0 mailbox_dir_elsewhere=0 state_mismatch=0 unavailable=0 \
+             versions=1 highest_version=10"
+        );
+        let names: Vec<_> = mime::TextFailureStep::ALL
+            .iter()
+            .map(|step| step.name())
+            .collect();
+        assert_eq!(names, DECODE_STEPS);
+    }
+
+    fn why_reply(counts: &[(&str, u64)]) -> Value {
+        let mut reply = json!({"joined":0, "orphans":0, "recoverable":null, "absent_columns":0});
+        for name in NO_TEXT_REASONS {
+            reply[name] = json!(0);
+        }
+        for name in UNDECODABLE_STEPS {
+            reply[format!("undecodable_{name}")] = json!(0);
+        }
+        for name in DECODED_EMPTY {
+            reply[format!("decoded_{name}")] = json!(0);
+        }
+        for name in EMPTY_BODY_KINDS {
+            reply[format!("empty_{name}")] = json!(0);
+        }
+        reply["empty_absent_columns"] = json!(0);
+        for (name, count) in counts {
+            reply[*name] = json!(count);
+        }
+        reply
+    }
+
+    /// The printed reason and decoding counts, each zero unless given.
+    fn reasons(counts: &[(&str, u64)]) -> String {
+        let count = |name: &str| {
+            counts
+                .iter()
+                .find(|(given, _)| *given == name)
+                .map_or(0, |(_, count)| *count)
+        };
+        let mut printed: String = NO_TEXT_REASONS
+            .iter()
+            .map(|name| format!(" {name}={}", count(name)))
+            .collect();
+        let steps: Vec<_> = UNDECODABLE_STEPS
+            .iter()
+            .filter_map(|name| {
+                let n = count(&format!("undecodable_{name}"));
+                (n > 0).then(|| format!("{name}={n}"))
+            })
+            .collect();
+        printed.push_str(&format!(
+            " undecodable {} decoded",
+            if steps.is_empty() {
+                "-".to_owned()
+            } else {
+                steps.join(" ")
+            }
+        ));
+        for name in DECODED_EMPTY {
+            printed.push_str(&format!(" {name}={}", count(&format!("decoded_{name}"))));
+        }
+        printed.push_str(" empty");
+        for name in EMPTY_BODY_KINDS {
+            printed.push_str(&format!(" {name}={}", count(&format!("empty_{name}"))));
+        }
+        printed.push_str(&format!(
+            " absent_columns={}",
+            count("empty_absent_columns")
+        ));
+        printed
+    }
+
+    #[test]
+    fn undecodable_steps_are_the_decoders_names_then_not_blob() {
+        let mut names: Vec<_> = cerebellum_ability::typedstream::Undecodable::ALL
+            .iter()
+            .map(|step| step.name())
+            .collect();
+        names.push("not_blob");
+        assert_eq!(names, UNDECODABLE_STEPS);
+    }
+
+    #[test]
+    fn why_lines_print_counted_decoder_steps_and_every_empty_decode_count() {
+        let counts = [
+            ("joined", 4),
+            ("body_undecodable", 3),
+            ("body_empty", 1),
+            ("undecodable_array_type", 2),
+            ("undecodable_not_blob", 1),
+            ("decoded_whitespace_only", 1),
+            ("empty_balloon_bundle_id", 1),
+            ("empty_none", 1),
+            ("empty_absent_columns", 3),
+        ];
+        let why = WhyCounts::from_reply(Some(&why_reply(&counts)));
+        let printed = why.to_string();
+        assert!(
+            printed.ends_with(
+                " undecodable array_type=2 not_blob=1 decoded zero_length=0 \
+                 whitespace_only=1 replacement_only=0 empty subject=0 balloon_bundle_id=1 \
+                 payload_data=0 message_summary_info=0 date_edited=0 \
+                 expressive_send_style_id=0 is_audio_message=0 associated_message_guid=0 \
+                 is_empty=0 attachment_rows=0 none=1 absent_columns=3"
+            ),
+            "{printed}"
+        );
+        assert_eq!(
+            printed,
+            format!(
+                "joined=4 orphans=0 recoverable=na absent_columns=0{}",
+                reasons(&counts)
+            )
+        );
+        let mut totals = WhyTotals::default();
+        totals.add(&why);
+        totals.add(&why);
+        assert!(
+            totals.to_string().ends_with(
+                " undecodable array_type=4 not_blob=2 decoded zero_length=0 \
+                     whitespace_only=2 replacement_only=0 empty subject=0 balloon_bundle_id=2 \
+                     payload_data=0 message_summary_info=0 date_edited=0 \
+                     expressive_send_style_id=0 is_audio_message=0 associated_message_guid=0 \
+                     is_empty=0 attachment_rows=0 none=2 absent_columns=3"
+            ),
+            "{totals}"
+        );
+        // A reply missing any decoding or empty-body count is incomplete.
+        for missing in ["undecodable_header", "empty_none", "empty_absent_columns"] {
+            let mut partial = why_reply(&counts);
+            partial.as_object_mut().unwrap().remove(missing);
+            assert_eq!(
+                WhyCounts::from_reply(Some(&partial)).to_string(),
+                "unavailable reason=incomplete_reply",
+                "{missing}"
+            );
         }
     }
 
@@ -1151,7 +2094,7 @@ mod tests {
         let next = "picked-id-1";
         let mut no_text = message();
         no_text["text"] = Value::Null;
-        no_text["text_state"] = json!("absent");
+        no_text["text_state"] = json!("undecodable");
         let mut with_text = message();
         with_text["conversation"] = json!(next);
         let replies = vec![
@@ -1159,13 +2102,24 @@ mod tests {
             choice_reply(token, &[CONTAINER, CONTAINER]),
             granted(token),
             response(json!({"items":[no_text]})),
+            response(why_reply(&[("joined", 1), ("body_undecodable", 1)])),
             granted(token),
             response(json!({"items":[with_text]})),
         ];
         let (driver, fake) = token_driver(token, replies);
+        let why = reasons(&[("body_undecodable", 1)]);
         assert_eq!(
             arm(&driver, &["read", "messages"]).await,
-            (Err("container check failed"), "containers: 2\ncontainer 1: listed=1 more=0 text=0 fail\ncontainer 2: listed=1 more=0 text=1 pass\n".into())
+            (
+                Err("container check failed"),
+                format!(
+                    "containers: 2\ncontainer 1: listed=1 more=0 text=0 fail\n\
+                     container 1 why: joined=1 orphans=0 recoverable=na absent_columns=0{why}\n\
+                     container 2: listed=1 more=0 text=1 pass\n\
+                     why totals: containers=1 unavailable=0 no_rows=0 empty=0 with_orphans=0 \
+                     with_recoverable=0 recoverable_unknown=1 absent_columns=0{why}\n"
+                )
+            )
         );
         let mut expected = read_trace(
             token,
@@ -1174,6 +2128,7 @@ mod tests {
             json!({"conversation":BOUND, "limit":100}),
         );
         expected.extend([
+            request_call(token, CONVERSATION_TEXT_OP, json!({}), "conversation"),
             request_status(unit(token), &[token]),
             (
                 unit(token),
@@ -1190,5 +2145,65 @@ mod tests {
         );
         let argv = ["read", "messages", CONTAINER].map(OsString::from);
         assert!(matches!(Arm::parse(&argv), Err(USAGE)));
+    }
+
+    /// A desk helper that answers with anything other than its fixed names
+    /// and integers is counted as unknown or unavailable, never echoed.
+    #[test]
+    fn diagnostics_print_only_their_own_names_and_numbers() {
+        let mut tally = BodyTally::default();
+        tally.add(
+            &json!(PRIVATE_TEXT),
+            Some(&json!({"state":PRIVATE_TEXT, "step":PRIVATE_TEXT,
+                "alternate":PRIVATE_TEXT, "frame":PRIVATE_TEXT, "decode_step":PRIVATE_TEXT,
+                "charset":PRIVATE_TEXT, "transfer":PRIVATE_TEXT, "versions":2})),
+        );
+        tally.add(&json!("ok"), None);
+        tally.add(&json!("undecodable"), Some(&json!(PRIVATE_TEXT)));
+        let printed = tally.to_string();
+        assert_eq!(
+            printed,
+            "states ok=1 html=0 no_text=0 not_downloaded=0 undecodable=1 unknown=1 \
+             steps unknown=1 alternate unknown=1 frame unknown=1 decode unknown=1 \
+             charset unknown=1 transfer unknown=1 account_dir_missing=0 \
+             mailbox_dir_elsewhere=0 state_mismatch=0 unavailable=2 versions=2 \
+             highest_version=0"
+        );
+        assert!(!printed.contains(PRIVATE_TEXT));
+
+        for (reply, reason) in [
+            (None, "incomplete_reply"),
+            (Some(json!(PRIVATE_TEXT)), "incomplete_reply"),
+            (Some(json!({"joined":PRIVATE_TEXT})), "incomplete_reply"),
+            (
+                Some({
+                    let mut reply = why_reply(&[]);
+                    reply["recoverable"] = json!(PRIVATE_TEXT);
+                    reply
+                }),
+                "incomplete_reply",
+            ),
+            (Some(json!({"unavailable":PRIVATE_TEXT})), "other"),
+            (Some(json!({"unavailable":7})), "other"),
+            (Some(json!({"unavailable":"too_big"})), "too_big"),
+        ] {
+            let why = WhyCounts::from_reply(reply.as_ref());
+            assert_eq!(why.to_string(), format!("unavailable reason={reason}"));
+            let mut totals = WhyTotals::default();
+            totals.add(&why);
+            assert!(totals
+                .to_string()
+                .starts_with("containers=1 unavailable=1 "));
+        }
+        for (call, reason) in [
+            (Err(PRIVATE_TEXT), "other"),
+            (Err("helper_timed_out"), "helper_timed_out"),
+            (Ok(json!({"unavailable":"busy"})), "busy"),
+        ] {
+            assert_eq!(
+                WhyCounts::from_call(call).to_string(),
+                format!("unavailable reason={reason}")
+            );
+        }
     }
 }

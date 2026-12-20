@@ -5,7 +5,7 @@
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/train-push-lock-test.XXXXXX")"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/train-push-lock-test.XXXXXX")" || exit 1
 live_owner=""
 cleanup() {
   [ -n "$live_owner" ] && kill "$live_owner" 2>/dev/null
@@ -15,8 +15,14 @@ trap cleanup EXIT
 failures=0
 
 repo="$scratch/repo"
-git init -q "$repo"
-git -C "$repo" commit -q --allow-empty -m init
+git init -q "$repo" || exit 1
+# A linked checkout needs a real HEAD even on a runner with no Git identity.
+(
+  unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$repo" \
+    -c user.useConfigOnly=true -c user.name='Train test' -c user.email=train@example.invalid \
+    commit -q --allow-empty -m init
+) || exit 1
 mkdir -p "$repo/scripts"
 cp "$root/scripts/train-push.sh" "$repo/scripts/train-push.sh"
 locks="$repo/.git/train-push-locks"
@@ -54,6 +60,22 @@ if [ "$status" = 2 ] && grep -q "is RUNNING as pid $live_owner" "$out" && [ "$ow
   echo "ok a recovering train leaves a winner's fresh lock alone and refuses"
 else
   echo "FAIL recovery took the winner's lock (exit $status, owner now '${owner_after:-none}')"
+  sed 's/^/    /' "$out"
+  failures=$((failures + 1))
+fi
+
+# A linked checkout has a private index, but it lands on the same remote.
+# Run against the same live owner, with no remote configured in the fixture.
+linked="$scratch/linked"
+git -C "$repo" worktree add -q --detach "$linked" HEAD || exit 1
+mkdir -p "$linked/scripts" || exit 1
+cp "$root/scripts/train-push.sh" "$linked/scripts/" || exit 1
+( cd "$linked" && bash scripts/train-push.sh linked ) >"$out" 2>&1
+status=$?
+if [ "$status" = 2 ] && grep -q "is RUNNING as pid $live_owner" "$out"; then
+  echo 'ok a linked checkout sees the same train owner before network access'
+else
+  echo "FAIL linked checkout missed the live owner (exit $status)"
   sed 's/^/    /' "$out"
   failures=$((failures + 1))
 fi

@@ -129,7 +129,7 @@ fn installed_chrome() -> PathBuf {
 fn explicit_config() -> BrowserConfig {
     let mut config = Planes::short_test_browser_config();
     config.executable_path = Some(installed_chrome());
-    config.launch_handshake_deadline_ms = 20_000;
+    config.launch_handshake_deadline_ms = crate::browser_config::LAUNCH_HANDSHAKE_DEADLINE_MS;
     config.termination_grace_period_ms = 1_000;
     config.browser_exit_observation_deadline_ms = 5_000;
     config.navigation_settle_deadline_ms = 10_000;
@@ -775,8 +775,7 @@ fn reviewed_discovery_config(home: &Path) -> BrowserConfig {
     };
     let config_file = home.join("cerebellum.jsonc");
     let operator = json!({"browser": {
-        "mode": "automatic",
-        "launch_handshake_deadline_ms": 20_000
+        "mode": "automatic"
     }});
     fs::write(&config_file, operator.to_string()).unwrap();
     let declaration = crate::settings::config_declaration(&config_file).unwrap();

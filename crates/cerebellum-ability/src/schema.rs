@@ -188,7 +188,9 @@ pub fn item_schema(kind: ItemKind) -> Value {
             "to" | "cc" => array(address(), caps::ADDRESS_ENTRIES),
             "text_state" => enumeration(&["ok", "absent", "undecodable"]),
             "body" => nullable(text(caps::BODY_BYTES)),
-            "body_state" => enumeration(&["ok", "no_plain_text", "not_downloaded", "undecodable"]),
+            "body_state" => {
+                enumeration(&["ok", "html", "no_text", "not_downloaded", "undecodable"])
+            }
             "truncated" => {
                 let mut schema = array(
                     enumeration(shortenable_members(kind)),

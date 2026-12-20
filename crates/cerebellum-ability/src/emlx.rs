@@ -22,14 +22,21 @@ pub fn frame(input: &[u8]) -> Result<Frame<'_>, ParseError> {
     if input.len() > MAX_EMLX_BYTES {
         return Err(ParseError::InputTooLarge);
     }
+    // The length line is decimal digits, then optional ASCII space padding
+    // (Mail can pad the count so it can rewrite it in place), then an
+    // optional CR, then LF. Nothing may come before the digits.
     let newline = input
         .iter()
-        .take(22)
+        .take(32)
         .position(|b| *b == b'\n')
         .ok_or(ParseError::InvalidFrame)?;
-    let count = input[..newline]
+    let line = input[..newline]
         .strip_suffix(b"\r")
         .unwrap_or(&input[..newline]);
+    let count = line
+        .iter()
+        .rposition(|b| *b != b' ')
+        .map_or(&line[..0], |last| &line[..=last]);
     if count.is_empty() || !count.iter().all(u8::is_ascii_digit) {
         return Err(ParseError::InvalidFrame);
     }
@@ -107,6 +114,99 @@ mod tests {
         );
         assert_eq!(decoded.body.as_deref(), Some("café 😀"));
         assert_eq!(decoded.body_state, BodyState::Ok);
+    }
+
+    #[test]
+    fn an_html_only_emlx_returns_text_converted_from_its_html() {
+        // Many senders include no text/plain part; Mail's preview shows the
+        // text of the HTML part, and so does the reader, marked as `html`.
+        let message = concat!(
+            "Subject: HTML only fixture\r\n",
+            "Content-Type: multipart/related; boundary=r\r\n\r\n",
+            "--r\r\nContent-Type: text/html; charset=iso-8859-1\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "<html><head><style>td {}</style></head><body><table><tr><td>Gr=FC=DFe</td>",
+            "<td>&lt;fixture&gt;</td></tr></table></body></html>\r\n",
+            "--r\r\nContent-Type: image/png; name=logo.png\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--r--\r\n"
+        );
+        let input = format!("{}\n{message}<plist/>", message.len());
+        let decoded = parse(input.as_bytes()).unwrap();
+        assert_eq!(decoded.body.as_deref(), Some("Grüße <fixture>"));
+        assert_eq!(decoded.body_state, BodyState::Html);
+    }
+
+    #[test]
+    fn a_partial_message_with_its_attachment_left_out_parses_its_plain_text() {
+        // Mail's `.partial.emlx` keeps an attachment part's headers, with the
+        // size left on the server, and drops the part's content.
+        let message = concat!(
+            "Subject: Partial fixture\r\n",
+            "Content-Type: multipart/mixed; boundary=\"Apple-Mail=_b\"\r\n\r\n",
+            "--Apple-Mail=_b\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\nkept text\r\n",
+            "--Apple-Mail=_b\r\n",
+            "Content-Disposition: attachment; filename=photo.jpg\r\n",
+            "Content-Type: image/jpeg; name=photo.jpg\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "X-Apple-Content-Length: 2048\r\n\r\n\r\n",
+            "--Apple-Mail=_b--\r\n"
+        );
+        let input = format!("{}\n{message}<plist/>", message.len());
+        let decoded = parse(input.as_bytes()).unwrap();
+        assert_eq!(decoded.body.as_deref(), Some("kept text"));
+        assert_eq!(decoded.body_state, BodyState::Ok);
+        assert_eq!(
+            decoded
+                .parts
+                .iter()
+                .map(|p| (p.mime_type.as_str(), p.excluded))
+                .collect::<Vec<_>>(),
+            vec![
+                ("multipart/mixed", false),
+                ("text/plain", false),
+                ("image/jpeg", true)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_length_line_padded_with_trailing_spaces_frames_the_message() {
+        let message = "Subject: x\n\nbody";
+        for line in ["16  \n", "16          \n", "16 \r\n"] {
+            let input = format!("{line}{message}<plist/>");
+            let framed = frame(input.as_bytes()).unwrap();
+            assert_eq!(framed.message, message.as_bytes(), "{line:?}");
+            assert_eq!(framed.metadata, b"<plist/>", "{line:?}");
+            assert_eq!(
+                parse(input.as_bytes()).unwrap().body.as_deref(),
+                Some("body")
+            );
+        }
+        // Everything else on the line is still refused: leading spaces, signs,
+        // tabs, other characters, a CR before the padding, spaces alone, a
+        // count that overflows, and a count beyond the file.
+        for line in [
+            " 16\n",
+            "  16  \n",
+            "+16 \n",
+            "-16 \n",
+            "16\t\n",
+            "16 \t\n",
+            "1 6\n",
+            "16 x\n",
+            "16\r \n",
+            "   \n",
+            "18446744073709551616 \n",
+            "17  \n",
+        ] {
+            let input = format!("{line}{message}");
+            assert_eq!(
+                frame(input.as_bytes()),
+                Err(ParseError::InvalidFrame),
+                "{line:?}"
+            );
+        }
     }
 
     #[test]

@@ -62,11 +62,11 @@ pub(crate) fn desktop() -> AcceptedBindFacts {
     facts
 }
 
-pub(crate) fn view(mode: Option<&str>, status: ConfigStatus, launch_ms: u64) -> ConfigView {
+pub(crate) fn view(mode: Option<&str>, status: ConfigStatus) -> ConfigView {
     let declaration =
         crate::settings::config_declaration(std::path::Path::new("/fixture/cerebellum.jsonc"))
             .unwrap();
-    let mut values = json!({"browser": {"launch_handshake_deadline_ms": launch_ms}});
+    let mut values = json!({"browser": {}});
     let malformed = mode.filter(|mode| !matches!(*mode, "off" | "automatic"));
     if let Some(mode) = mode {
         values["browser"]["mode"] = json!(if malformed.is_none() { mode } else { "off" });
@@ -170,7 +170,7 @@ async fn off_and_explicit_take_precedence_over_a_missing_detector() {
     let _serial = TEST_LOCK.lock().await;
     for mode in [None, Some("off")] {
         let startup =
-            crate::settings::StartupSettings::from_view(&view(mode, ConfigStatus::Unstamped, 700))
+            crate::settings::StartupSettings::from_view(&view(mode, ConfigStatus::Unstamped))
                 .unwrap();
         let mut planes = planes(startup.browser);
         assert!(planes.launch_service.is_none());
@@ -206,7 +206,6 @@ async fn only_attested_unscoped_desktop_may_detect_before_session_resolution() {
     let startup = crate::settings::StartupSettings::from_view(&view(
         Some("automatic"),
         ConfigStatus::Unstamped,
-        700,
     ))
     .unwrap();
     let mut planes = planes(startup.browser);

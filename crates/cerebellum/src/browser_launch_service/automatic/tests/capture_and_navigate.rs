@@ -19,11 +19,22 @@ fn capture_env(fixture: &test_support::Fixture) -> CaptureEnv {
 }
 
 fn capture_plane(hooks: Hooks, fixture: &test_support::Fixture) -> Planes {
-    let plane = plane_with_hooks(ConstructionHooks {
-        automatic: Some(hooks),
-        capture_env: Some(capture_env(fixture)),
-        ..ConstructionHooks::default()
-    });
+    capture_plane_with_timing(hooks, fixture, BrowserTiming::default())
+}
+
+fn capture_plane_with_timing(
+    hooks: Hooks,
+    fixture: &test_support::Fixture,
+    timing: BrowserTiming,
+) -> Planes {
+    let plane = plane_with_hooks(
+        ConstructionHooks {
+            automatic: Some(hooks),
+            capture_env: Some(capture_env(fixture)),
+            ..ConstructionHooks::default()
+        },
+        timing,
+    );
     plane
         .capture
         .set_vault(Arc::new(test_support::SharedFakeVault(
@@ -361,7 +372,6 @@ async fn off_detect_launch_navigation_and_approved_capture_do_not_resolve() {
     let settings = StartupSettings::from_view(&detection::view(
         Some("off"),
         subc_protocol::config::ConfigStatus::Active,
-        700,
     ))
     .unwrap();
     let effects = Arc::new(Effects::default());
@@ -507,13 +517,14 @@ async fn check_capture_backup_expiry(before_query: bool) {
     hooks.backup_query = Some(query.clone());
     if before_query {
         let time = clock(&mut hooks);
-        hooks.before_backup_query = Some(Arc::new(move || time.store(10_000, SeqCst)));
+        hooks.before_backup_query =
+            Some(Arc::new(move || time.store(SHORT_LAUNCH_BUDGET_MS, SeqCst)));
     } else {
         let start = Instant::now();
         let observed = query.clone();
         hooks.now = Some(Arc::new(move || {
             if observed.asked.lock().unwrap().is_some() {
-                start + Duration::from_secs(10)
+                start + Duration::from_millis(SHORT_LAUNCH_BUDGET_MS)
             } else {
                 start
             }
@@ -521,7 +532,7 @@ async fn check_capture_backup_expiry(before_query: bool) {
     }
     let storage = hooks.journal.clone().unwrap();
     let fixture = test_support::fixture();
-    let plane = capture_plane(hooks, &fixture);
+    let plane = capture_plane_with_timing(hooks, &fixture, short_launch_timing());
     let capture = run_approved_for_launch_test(&plane.capture, &accepted(), || false).await;
     assert_eq!(capture.reply, refusal("identity_unverifiable"));
     assert_eq!(capture.journal.outcome, "refused:capture_launch_failed");

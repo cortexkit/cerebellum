@@ -28,8 +28,12 @@ can be null. A summary has no body.
 ### `tools.mail.messages_get` (action `messages.get`)
 Input: `id` (required, a message id from `messages.list`).
 Output: `item`, with the `messages.list` members plus `body` (plain text or
-null) and `body_state` (`ok`, `no_plain_text`, `not_downloaded` or
-`undecodable`; it says why `body` is null).
+null) and `body_state`, which says where `body` came from or why it is null:
+`ok` (the message's plain-text part), `html` (text converted from the
+message's HTML part; formatting, images and links are dropped), `no_text`
+(the message has no plain-text or HTML part), `not_downloaded` or
+`undecodable`. Text converted from an HTML-only message can include text
+the sender hid with styling.
 
 `truncated` lists the members that were shortened to fit size limits
 (`from`, `to`, `cc`, `subject`, and `body` for `messages.get`).

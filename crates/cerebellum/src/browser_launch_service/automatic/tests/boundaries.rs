@@ -539,14 +539,16 @@ async fn expiry_when_the_first_image_verifier_returns_reaps_without_release() {
     let expires = now.clone();
     let mut hooks = fixture.hooks(
         Cleanup::Normal,
-        Some(Arc::new(move || expires.store(10_000, SeqCst))),
+        Some(Arc::new(move || {
+            expires.store(SHORT_LAUNCH_BUDGET_MS, SeqCst)
+        })),
     );
     let start = Instant::now();
     hooks.now = Some(Arc::new(move || {
         start + Duration::from_millis(now.load(SeqCst))
     }));
     let storage = hooks.journal.clone().unwrap();
-    let plane = plane(hooks);
+    let plane = plane_with_timing(hooks, short_launch_timing());
     assert_eq!(
         launch(&plane).await,
         json!({"outcome": "identity_unverifiable", "reason_code": UNVERIFIED})

@@ -8,10 +8,13 @@ use std::time::Duration;
 use subc_protocol::{FrameType, Principal, RouteTarget};
 
 mod archive;
+mod archive_recorder;
 mod carried_streams;
 mod fixture_replay;
 mod floor;
 mod released;
+pub(crate) mod released_admission;
+mod released_withdrawal;
 mod route_matrix;
 mod schema;
 mod serve;
@@ -48,22 +51,14 @@ pub(crate) fn without_agent_data(current: &Value) -> Value {
     previous
 }
 
-pub(super) struct Scratch(pub(super) PathBuf);
+pub(super) struct Scratch(pub(super) cortexkit_test_support::ScratchDir);
 impl Scratch {
     pub(super) fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/scratch/agent-data-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        cerebellum_core::private_fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // The build cache can be a Windows junction. Keep test data outside
+        // it and apply the same private-directory checks as a real move.
+        let home = cortexkit_test_support::ScratchDir::new("agent-data");
+        cerebellum_core::private_fs::create_dir_all(home.path()).unwrap();
+        Self(home)
     }
 }
 

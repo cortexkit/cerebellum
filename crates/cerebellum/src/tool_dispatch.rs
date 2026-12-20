@@ -233,16 +233,49 @@ async fn journal_capture_outcome(
     outcome.reply
 }
 
-/// A tool-route request, with its optional `call_key` handled before the call
-/// itself is.
-///
-/// A call carrying a key is recorded under `(route principal, call_key)`
-/// before it can do anything. Only the original caller and tool may replay
-/// its reply, and only if the route still admits the call. A call without a
-/// key runs exactly as it always has. `tool.withdraw` is a tool-provider
-/// operation on the same route, so it takes the tool envelope, never the
-/// management one.
+/// Direct callers skip processing approval answers and resuming waiting calls.
+/// They still need to keep a move from releasing this Fonso during dispatch.
 pub(super) async fn handle_keyed_tool_request(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+    planes: &Planes,
+) -> Result<(), ModuleError> {
+    let bind = planes.routes.get(frame.header.channel, frame.header.epoch);
+    let _released_hold = match bind
+        .as_ref()
+        .map(|facts| planes.agent_data.admit_call(facts))
+    {
+        Some(Err(refusal)) => return send_release_refusal(&frame, writer, refusal).await,
+        Some(Ok(hold)) => Some(hold),
+        None => None,
+    };
+    Box::pin(handle_admitted_keyed_tool_request(frame, writer, planes)).await
+}
+
+pub(super) async fn send_release_refusal(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    refusal: agent_data::released::Refusal,
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        frame.header.ver,
+        frame.header.channel,
+        frame.header.epoch,
+        frame.header.corr,
+        refusal.code(),
+        refusal.message(),
+    )
+    .await
+}
+
+/// Handle the optional key of a tool call after release admission.
+///
+/// A call carrying a key is recorded under `(route principal, call_key)` before
+/// it can do anything. Only the original caller and tool may replay its reply,
+/// and only if the route still admits the call. `tool.withdraw` is a provider
+/// operation on the same route and takes a tool envelope, not a management one.
+pub(super) async fn handle_admitted_keyed_tool_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
@@ -250,29 +283,6 @@ pub(super) async fn handle_keyed_tool_request(
     let object = serde_json::from_slice::<Value>(&frame.body).ok();
     let name = object.as_ref().and_then(|value| value["name"].as_str());
     let bind = planes.routes.get(frame.header.channel, frame.header.epoch);
-    // A Fonso released from this computer by an agent move runs no calls
-    // here: anything it read now would record private-content flags for data
-    // that lives elsewhere. The hold keeps an admitted call counted until it
-    // returns, so a release waits for it instead of answering over it.
-    let _released_hold = match bind
-        .as_ref()
-        .map(|facts| planes.agent_data.admit_call(facts))
-    {
-        Some(Err(refusal)) => {
-            return send_route_error(
-                writer,
-                frame.header.ver,
-                frame.header.channel,
-                frame.header.epoch,
-                frame.header.corr,
-                refusal.code(),
-                refusal.message(),
-            )
-            .await;
-        }
-        Some(Ok(hold)) => Some(hold),
-        None => None,
-    };
     if let (Some(name), Some(facts)) = (name, bind.as_ref()) {
         if let Err(error) = tool_provider::check_call_mode(name, &facts.call_mode, planes) {
             return tool_provider::send_error(

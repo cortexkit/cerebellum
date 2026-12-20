@@ -3,7 +3,7 @@
 use encoding_rs::Encoding;
 use mailparse::{DispositionType, MailAddr, MailHeaderMap};
 
-use crate::{caps, items::Address, items::BodyState};
+use crate::{caps, html_text, items::Address, items::BodyState};
 
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MIME_DEPTH: usize = 32;
@@ -42,7 +42,153 @@ pub struct Message {
     pub body: Option<String>,
     pub body_state: BodyState,
     pub truncated: Vec<String>,
+    /// Why the selected body part could not be decoded, when `body_state` is
+    /// `Undecodable`. It holds fixed names only, never message content.
+    pub body_failure: Option<TextFailure>,
 }
+
+/// The body part whose decoding failed: the first text/plain part, or the
+/// first text/html part of a message with no text/plain part.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextPart {
+    Plain,
+    Html,
+}
+
+/// The decoding step at which a body part was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextFailureStep {
+    /// The Content-Transfer-Encoding is not 7bit, 8bit, binary, base64 or
+    /// quoted-printable.
+    TransferUnknown,
+    /// The base64 or quoted-printable content could not be decoded.
+    TransferDecode,
+    /// The charset label names no encoding this reader knows.
+    CharsetUnknown,
+    /// The bytes are not valid in the declared charset, but are valid UTF-8.
+    CharsetMismatchUtf8,
+    /// The bytes are valid neither in the declared charset nor as UTF-8.
+    CharsetMismatch,
+}
+
+impl TextFailureStep {
+    pub const ALL: [Self; 5] = [
+        Self::TransferUnknown,
+        Self::TransferDecode,
+        Self::CharsetUnknown,
+        Self::CharsetMismatchUtf8,
+        Self::CharsetMismatch,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TransferUnknown => "transfer_unknown",
+            Self::TransferDecode => "transfer_decode",
+            Self::CharsetUnknown => "charset_unknown",
+            Self::CharsetMismatchUtf8 => "charset_mismatch_utf8",
+            Self::CharsetMismatch => "charset_mismatch",
+        }
+    }
+}
+
+/// Why one body part could not be decoded, as fixed names: `charset` is one
+/// of `CHARSET_NAMES` and `transfer` one of `TRANSFER_NAMES`, so a label
+/// from the message itself is never repeated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextFailure {
+    pub part: TextPart,
+    pub step: TextFailureStep,
+    pub charset: &'static str,
+    pub transfer: &'static str,
+}
+
+/// The names `TextFailure::transfer` takes. `absent` means the part has no
+/// Content-Transfer-Encoding header, which reads as 7bit.
+pub const TRANSFER_NAMES: &[&str] = &[
+    "7bit",
+    "8bit",
+    "binary",
+    "base64",
+    "quoted_printable",
+    "absent",
+    "other",
+];
+
+/// Charset labels mail uses that name no encoding this reader decodes, with
+/// the name a failure reports for them.
+const UNSUPPORTED_CHARSETS: [(&[&str], &str); 6] = [
+    (
+        &[
+            "utf-7",
+            "utf7",
+            "unicode-1-1-utf-7",
+            "csunicode11utf7",
+            "x-unicode20utf7",
+        ],
+        "utf_7",
+    ),
+    (&["utf-32", "utf-32le", "utf-32be", "ucs-4"], "utf_32"),
+    (&["ucs-2", "iso-10646-ucs-2"], "ucs_2"),
+    (&["ibm437", "cp437", "437"], "ibm437"),
+    (&["ibm850", "cp850", "850"], "ibm850"),
+    (&["unknown-8bit", "x-unknown", "unknown"], "unknown_8bit"),
+];
+
+/// The names `TextFailure::charset` takes: `us_ascii` for a declared ASCII
+/// charset, `absent` when the part declares none (which reads as ASCII),
+/// each encoding this reader decodes (encoding_rs's canonical names, in
+/// lowercase with `_` for `-`), each known undecodable charset, then `other`.
+pub const CHARSET_NAMES: &[&str] = &[
+    "us_ascii",
+    "absent",
+    "utf_8",
+    "ibm866",
+    "iso_8859_2",
+    "iso_8859_3",
+    "iso_8859_4",
+    "iso_8859_5",
+    "iso_8859_6",
+    "iso_8859_7",
+    "iso_8859_8",
+    "iso_8859_8_i",
+    "iso_8859_10",
+    "iso_8859_13",
+    "iso_8859_14",
+    "iso_8859_15",
+    "iso_8859_16",
+    "koi8_r",
+    "koi8_u",
+    "macintosh",
+    "windows_874",
+    "windows_1250",
+    "windows_1251",
+    "windows_1252",
+    "windows_1253",
+    "windows_1254",
+    "windows_1255",
+    "windows_1256",
+    "windows_1257",
+    "windows_1258",
+    "x_mac_cyrillic",
+    "gbk",
+    "gb18030",
+    "big5",
+    "euc_jp",
+    "iso_2022_jp",
+    "shift_jis",
+    "euc_kr",
+    "replacement",
+    "utf_16be",
+    "utf_16le",
+    "x_user_defined",
+    "utf_7",
+    "utf_32",
+    "ucs_2",
+    "ibm437",
+    "ibm850",
+    "unknown_8bit",
+    "other",
+];
 
 /// Parse a complete RFC 5322 message, not an emlx length line or metadata plist.
 /// Structural failures refuse the message. A bad first eligible plain-text body
@@ -59,11 +205,15 @@ pub fn parse(input: &[u8]) -> Result<Message, ParseError> {
         cc: Vec::new(),
         subject: None,
         body: None,
-        body_state: BodyState::NoPlainText,
+        body_state: BodyState::NoText,
         truncated: Vec::new(),
+        body_failure: None,
     };
     let mut pending = vec![(input, None, false, 0, false)];
     let mut selected = false;
+    // The first eligible text/html part, read only when the message turns
+    // out to have no text/plain part.
+    let mut html = None;
     while let Some((raw, parent, inherited_exclusion, depth, digest_child)) = pending.pop() {
         if depth > MAX_MIME_DEPTH {
             return Err(ParseError::NestingTooDeep);
@@ -134,12 +284,29 @@ pub fn parse(input: &[u8]) -> Result<Message, ParseError> {
             }
         } else if !excluded && !selected && ctype.mimetype == "text/plain" {
             selected = true;
-            match decode_text(raw, &ctype.charset, &headers) {
-                Some(text) => {
+            match decode_text(raw, &ctype.charset, &headers, TextPart::Plain) {
+                Ok(text) => {
                     result.body = Some(text);
                     result.body_state = BodyState::Ok;
                 }
-                None => result.body_state = BodyState::Undecodable,
+                Err(failure) => {
+                    result.body_state = BodyState::Undecodable;
+                    result.body_failure = Some(failure);
+                }
+            }
+        } else if !excluded && html.is_none() && ctype.mimetype == "text/html" {
+            html = Some((raw, ctype.charset.clone(), headers));
+        }
+    }
+    if let (false, Some((raw, charset, headers))) = (selected, html) {
+        match decode_text(raw, &charset, &headers, TextPart::Html) {
+            Ok(text) => {
+                result.body = Some(html_text::to_text(&text));
+                result.body_state = BodyState::Html;
+            }
+            Err(failure) => {
+                result.body_state = BodyState::Undecodable;
+                result.body_failure = Some(failure);
             }
         }
     }
@@ -167,26 +334,94 @@ fn addresses(headers: &[mailparse::MailHeader<'_>], field: &str) -> Vec<Address>
     result
 }
 
-fn decode_text(raw: &[u8], charset: &str, headers: &[mailparse::MailHeader<'_>]) -> Option<String> {
-    let transfer = headers
-        .get_first_value("Content-Transfer-Encoding")
-        .unwrap_or_else(|| "7bit".into());
-    if !["7bit", "8bit", "binary", "base64", "quoted-printable"]
-        .contains(&transfer.trim().to_ascii_lowercase().as_str())
-    {
-        return None;
+fn decode_text(
+    raw: &[u8],
+    charset: &str,
+    headers: &[mailparse::MailHeader<'_>],
+    part: TextPart,
+) -> Result<String, TextFailure> {
+    let header = headers.get_first_value("Content-Transfer-Encoding");
+    let transfer = header
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase());
+    let declared = headers
+        .get_first_value("Content-Type")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("charset"));
+    let fail = |step| TextFailure {
+        part,
+        step,
+        charset: charset_name(charset, declared),
+        transfer: match transfer.as_deref() {
+            None => "absent",
+            Some("7bit") => "7bit",
+            Some("8bit") => "8bit",
+            Some("binary") => "binary",
+            Some("base64") => "base64",
+            Some("quoted-printable") => "quoted_printable",
+            Some(_) => "other",
+        },
+    };
+    if !matches!(
+        transfer.as_deref(),
+        None | Some("7bit" | "8bit" | "binary" | "base64" | "quoted-printable")
+    ) {
+        return Err(fail(TextFailureStep::TransferUnknown));
     }
     // This is a leaf with an already-parsed non-multipart Content-Type.
-    let bytes = mailparse::parse_mail(raw).ok()?.get_body_raw().ok()?;
+    let bytes = mailparse::parse_mail(raw)
+        .ok()
+        .and_then(|leaf| leaf.get_body_raw().ok())
+        .ok_or_else(|| fail(TextFailureStep::TransferDecode))?;
+    let mismatch = |bytes: &[u8]| {
+        fail(if std::str::from_utf8(bytes).is_ok() {
+            TextFailureStep::CharsetMismatchUtf8
+        } else {
+            TextFailureStep::CharsetMismatch
+        })
+    };
     if charset.eq_ignore_ascii_case("us-ascii") || charset.eq_ignore_ascii_case("ascii") {
-        return bytes
-            .is_ascii()
-            .then(|| String::from_utf8(bytes).ok())
-            .flatten();
+        // Many senders label 8-bit text as US-ASCII, and a part without a
+        // charset defaults to it. Mail and browsers still show such text, so
+        // read it as UTF-8 when the bytes are valid UTF-8 and otherwise as
+        // windows-1252, the encoding the WHATWG Encoding Standard maps the
+        // `us-ascii` label to. Every byte sequence is valid windows-1252.
+        return Ok(match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => encoding_rs::WINDOWS_1252
+                .decode_without_bom_handling(error.as_bytes())
+                .0
+                .into_owned(),
+        });
     }
-    Encoding::for_label(charset.as_bytes())?
+    let encoding = Encoding::for_label(charset.as_bytes())
+        .ok_or_else(|| fail(TextFailureStep::CharsetUnknown))?;
+    encoding
         .decode_without_bom_handling_and_without_replacement(&bytes)
         .map(|text| text.into_owned())
+        .ok_or_else(|| mismatch(&bytes))
+}
+
+/// The fixed name a failure reports for a charset label. `declared` is false
+/// when the part names no charset, so the ASCII default applies.
+fn charset_name(label: &str, declared: bool) -> &'static str {
+    let label = label.trim().to_ascii_lowercase();
+    if label == "us-ascii" || label == "ascii" {
+        return if declared { "us_ascii" } else { "absent" };
+    }
+    if let Some(encoding) = Encoding::for_label(label.as_bytes()) {
+        // An encoding's canonical name, such as `ISO-8859-2`, in the form
+        // `CHARSET_NAMES` lists it.
+        let name = encoding.name().to_ascii_lowercase().replace('-', "_");
+        return CHARSET_NAMES
+            .iter()
+            .find(|known| **known == name)
+            .copied()
+            .unwrap_or("other");
+    }
+    UNSUPPORTED_CHARSETS
+        .iter()
+        .find(|(labels, _)| labels.contains(&label.as_str()))
+        .map_or("other", |(_, name)| name)
 }
 
 /// Split without recursion, accepting only delimiter lines (never substrings
@@ -281,7 +516,9 @@ mod tests {
     }
 
     #[test]
-    fn html_and_every_attachment_ancestor_never_supply_body_text() {
+    fn every_attachment_ancestor_never_supplies_body_text() {
+        // An HTML part supplies the body only when the message has no
+        // text/plain part; text inside an attachment never does.
         let html = "Content-Type: text/html\r\n\r\n<p>HTML</p>";
         let attachments = [
             "Content-Type: text/plain\r\nContent-Disposition: ATTACHMENT\r\n\r\nSECRET",
@@ -293,15 +530,17 @@ mod tests {
             "Content-Type: message/rfc822\r\nContent-Disposition: attachment\r\n\r\nSubject: Attached\r\nContent-Type: text/plain\r\n\r\nSECRET",
             "Content-Type: message/rfc822\r\n\r\nContent-Type: text/plain\r\n\r\nSECRET",
             "Content-Type: multipart/digest; boundary=d\r\n\r\n--d\r\n\r\nSubject: Attached\r\n\r\nSECRET\r\n--d--",
+            "Content-Type: text/html\r\nContent-Disposition: attachment\r\n\r\n<p>SECRET</p>",
+            "Content-Type: text/html; name=\"page.html\"\r\n\r\n<p>SECRET</p>",
+            "Content-Type: message/rfc822\r\n\r\nContent-Type: text/html\r\n\r\n<p>SECRET</p>",
         ];
-        assert_eq!(
-            parse(html.as_bytes()).unwrap().body_state,
-            BodyState::NoPlainText
-        );
         for attachment in attachments {
-            let decoded = parse(multipart(&[html, attachment]).as_bytes()).unwrap();
-            assert_eq!(decoded.body_state, BodyState::NoPlainText, "{attachment}");
-            assert_eq!(decoded.body, None, "{attachment}");
+            let decoded = parse(multipart(&[attachment, html]).as_bytes()).unwrap();
+            assert_eq!(decoded.body_state, BodyState::Html, "{attachment}");
+            assert_eq!(decoded.body.as_deref(), Some("HTML"), "{attachment}");
+            let alone = parse(multipart(&[attachment]).as_bytes()).unwrap();
+            assert_eq!(alone.body_state, BodyState::NoText, "{attachment}");
+            assert_eq!(alone.body, None, "{attachment}");
             let plain = "Content-Type: text/plain\r\n\r\nvisible";
             assert_eq!(
                 parse(multipart(&[attachment, plain]).as_bytes())
@@ -311,6 +550,182 @@ mod tests {
                 Some("visible")
             );
         }
+    }
+
+    #[test]
+    fn a_message_without_plain_text_returns_text_converted_from_its_html() {
+        let html = concat!(
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "<html><head><title>Hidden title</title><style>p {color: red}</style></head>",
+            "<body><!-- hidden comment --><script>hidden()</script>",
+            "<p>Caf=C3=A9 &amp; <b>friends</b>&nbsp;&mdash; see",
+            " <a href=3D\"https://example.test/x\">the   link</a></p>",
+            "<img src=3D\"https://example.test/pixel.png\" alt=3D\"hidden\">",
+            "<div>Line one<br>Line two</div></body></html>"
+        );
+        let expected = "Café & friends \u{2014} see the link\n\nLine one\nLine two";
+        let parsed = parse(html.as_bytes()).unwrap();
+        assert_eq!(parsed.body.as_deref(), Some(expected));
+        assert_eq!(parsed.body_state, BodyState::Html);
+        assert_eq!(parsed.body_failure, None);
+        // An HTML alternative that comes first still loses to plain text.
+        let alternative = format!(
+            "Content-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\n{html}\r\n\
+             --a\r\nContent-Type: text/plain\r\n\r\nplain\r\n--a--"
+        );
+        let parsed = parse(alternative.as_bytes()).unwrap();
+        assert_eq!(parsed.body.as_deref(), Some("plain"));
+        assert_eq!(parsed.body_state, BodyState::Ok);
+        // Only the first HTML part is read, and a bad one is not replaced.
+        let two = multipart(&[
+            "Content-Type: text/html; charset=x-unknown-fixture\r\n\r\n<p>bad</p>",
+            "Content-Type: text/html\r\n\r\n<p>not a fallback</p>",
+        ]);
+        let parsed = parse(two.as_bytes()).unwrap();
+        assert_eq!(parsed.body, None);
+        assert_eq!(parsed.body_state, BodyState::Undecodable);
+        assert_eq!(
+            parsed.body_failure,
+            Some(TextFailure {
+                part: TextPart::Html,
+                step: TextFailureStep::CharsetUnknown,
+                charset: "other",
+                transfer: "absent",
+            })
+        );
+        // Images and other non-text parts are not body text.
+        let image = multipart(&["Content-Type: image/png\r\n\r\nnot text"]);
+        let parsed = parse(image.as_bytes()).unwrap();
+        assert_eq!((parsed.body, parsed.body_state), (None, BodyState::NoText));
+    }
+
+    #[test]
+    fn an_undecodable_body_names_its_step_charset_and_transfer_only() {
+        let failure = |raw: &[u8]| {
+            let parsed = parse(raw).unwrap();
+            assert_eq!(parsed.body_state, BodyState::Undecodable);
+            let failure = parsed.body_failure.unwrap();
+            assert_eq!(failure.part, TextPart::Plain);
+            assert!(CHARSET_NAMES.contains(&failure.charset), "{failure:?}");
+            assert!(TRANSFER_NAMES.contains(&failure.transfer), "{failure:?}");
+            (failure.step, failure.charset, failure.transfer)
+        };
+        use TextFailureStep::*;
+        for (raw, expected) in [
+            (
+                b"Content-Transfer-Encoding: x-uuencode\n\nx".as_slice(),
+                (TransferUnknown, "absent", "other"),
+            ),
+            (
+                b"Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: BASE64\n\n!!!!",
+                (TransferDecode, "utf_8", "base64"),
+            ),
+            (
+                b"Content-Type: text/plain; charset=utf-7\n\n+ZeVnLIqe-",
+                (CharsetUnknown, "utf_7", "absent"),
+            ),
+            (
+                b"Content-Type: text/plain; charset=private-label-text\n\nx",
+                (CharsetUnknown, "other", "absent"),
+            ),
+            // UTF-8 bytes in a part that declares a 7-bit charset other than
+            // US-ASCII. A US-ASCII part is read leniently instead; see
+            // `us_ascii_parts_read_utf8_or_windows_1252`.
+            (
+                "Content-Type: text/plain; charset=iso-2022-jp\n\ncafé".as_bytes(),
+                (CharsetMismatchUtf8, "iso_2022_jp", "absent"),
+            ),
+            (
+                "Content-Type: text/plain; charset=ISO-2022-JP\nContent-Transfer-Encoding: 8bit\n\ncafé".as_bytes(),
+                (CharsetMismatchUtf8, "iso_2022_jp", "8bit"),
+            ),
+            (
+                b"Content-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: quoted-printable\n\ncaf=E9",
+                (CharsetMismatch, "utf_8", "quoted_printable"),
+            ),
+            (
+                b"Content-Type: text/plain; charset=\"UTF-8\"\nContent-Transfer-Encoding: 7bit\n\n\xff",
+                (CharsetMismatch, "utf_8", "7bit"),
+            ),
+            (
+                b"Content-Type: text/plain; charset=Shift_JIS\nContent-Transfer-Encoding: binary\n\n\x81",
+                (CharsetMismatch, "shift_jis", "binary"),
+            ),
+        ] {
+            assert_eq!(failure(raw), expected);
+        }
+        for (label, name) in [
+            ("ISO-8859-2", "iso_8859_2"),
+            ("latin1", "windows_1252"),
+            ("x-mac-cyrillic", "x_mac_cyrillic"),
+            ("iso-2022-kr", "replacement"),
+            ("UTF-16", "utf_16le"),
+            ("ascii", "absent"),
+            ("cp437", "ibm437"),
+            ("ucs-4", "utf_32"),
+        ] {
+            assert_eq!(charset_name(label, false), name, "{label}");
+        }
+        assert_eq!(
+            TextFailureStep::ALL.map(TextFailureStep::name),
+            [
+                "transfer_unknown",
+                "transfer_decode",
+                "charset_unknown",
+                "charset_mismatch_utf8",
+                "charset_mismatch"
+            ]
+        );
+    }
+
+    #[test]
+    fn us_ascii_parts_read_utf8_or_windows_1252() {
+        let read = |raw: &[u8]| {
+            let parsed = parse(raw).unwrap();
+            assert_eq!(parsed.body_failure, None, "{raw:?}");
+            (parsed.body_state, parsed.body)
+        };
+        let ok = |text: &str| (BodyState::Ok, Some(text.to_owned()));
+        // Valid UTF-8 under a US-ASCII label, declared or by default, is
+        // read as UTF-8.
+        assert_eq!(
+            read("Content-Type: text/plain; charset=us-ascii\nContent-Transfer-Encoding: 7bit\n\ncafé €".as_bytes()),
+            ok("café €")
+        );
+        assert_eq!(
+            read("Content-Type: text/plain; charset=\"ASCII\"\n\nnaïve".as_bytes()),
+            ok("naïve")
+        );
+        assert_eq!(
+            read("Content-Transfer-Encoding: 8bit\n\ncafé".as_bytes()),
+            ok("café")
+        );
+        // Bytes that are not valid UTF-8 are read as windows-1252, where
+        // 0x80 is the euro sign (Latin-1 has a control character there).
+        assert_eq!(
+            read(b"Content-Type: text/plain; charset=us-ascii\nContent-Transfer-Encoding: 7bit\n\ncaf\xe9 \x80"),
+            ok("café €")
+        );
+        assert_eq!(
+            read(
+                b"Content-Type: text/plain\nContent-Transfer-Encoding: quoted-printable\n\ncaf=E9"
+            ),
+            ok("café")
+        );
+        // An HTML part goes through the same rule.
+        assert_eq!(
+            read(b"Content-Type: text/html; charset=us-ascii\n\n<p>caf\xe9</p>"),
+            (BodyState::Html, Some("café".to_owned()))
+        );
+        // Other declared charsets stay strict.
+        let strict = parse(b"Content-Type: text/plain; charset=utf-8\n\ncaf\xe9").unwrap();
+        assert_eq!(strict.body, None);
+        assert_eq!(strict.body_state, BodyState::Undecodable);
+        assert_eq!(
+            strict.body_failure.map(|failure| failure.step),
+            Some(TextFailureStep::CharsetMismatch)
+        );
     }
 
     #[test]
@@ -383,7 +798,7 @@ mod tests {
         for bad in [
             b"Content-Type: text/plain; charset=unknown-charset\n\nx".as_slice(),
             b"Content-Type: text/plain; charset=utf-8\n\n\xff",
-            b"Content-Type: text/plain; charset=us-ascii\n\n\xff",
+            b"Content-Type: text/plain; charset=shift_jis\n\n\x81",
             b"Content-Transfer-Encoding: x-unknown\n\nx",
             b"Content-Transfer-Encoding: base64\n\n!!!!",
         ] {

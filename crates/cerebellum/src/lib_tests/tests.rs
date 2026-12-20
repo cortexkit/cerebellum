@@ -4146,6 +4146,44 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         ("ability.call", "Read personal data within an installed flow's bound ability scope. Admitted flow routes only."),
     ];
     let historical = |mut manifest: Value| {
+        // The pinned digests predate retiring the health and browser
+        // time-limit settings, which reworded two self-signal cadence sources
+        // that named them. Put back exactly those two strings.
+        fn restore_cadence_sources(value: &mut Value, restored: &mut usize) {
+            match value {
+                Value::String(text) => {
+                    for (current, previous) in [
+                        (
+                            "half of the fixed stuck-action threshold",
+                            "half of health.dispatch_heartbeat_stale_ms",
+                        ),
+                        (
+                            "minimum of the browser.browser_idle_timeout_minutes setting, \
+                             the fixed browser exit check time, and 50ms",
+                            "minimum of browser.browser_idle_timeout_ms, \
+                             browser.browser_exit_observation_deadline_ms, and 50ms",
+                        ),
+                    ] {
+                        if text == current {
+                            *text = previous.to_owned();
+                            *restored += 1;
+                        }
+                    }
+                }
+                Value::Array(items) => items
+                    .iter_mut()
+                    .for_each(|item| restore_cadence_sources(item, restored)),
+                Value::Object(fields) => fields
+                    .values_mut()
+                    .for_each(|field| restore_cadence_sources(field, restored)),
+                _ => {}
+            }
+        }
+        let mut restored = 0;
+        restore_cadence_sources(&mut manifest, &mut restored);
+        // The heartbeat signal is always declared; the idle sweep only when a
+        // browser is configured.
+        assert!((1..=2).contains(&restored), "{restored}");
         // The fleet display name rides every current HELLO; the pinned
         // digests below predate it. Remove exactly that addition so they
         // still pin every other field.

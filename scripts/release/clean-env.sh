@@ -56,8 +56,8 @@ readonly ATTESTATIONS=(
 # succeeds. Under Windows on Arm, Git Bash's x64 MSYS runtime runs in emulation
 # and has been seen to end a release Bash early with status 0, no output and no
 # EXIT trap (actions/runner-images#14052), so status 0 alone does not show that
-# the script finished. release_build strips this line and refuses a status 0
-# run that never printed it.
+# the script finished. release_build strips this line and requires it exactly
+# once, with its newline, at the end of the output.
 readonly RELEASE_SUCCESS_MARKER='release-build.sh: finished'
 readonly RELEASE_UNFINISHED_ERROR='error: release-build.sh exited 0 without its success marker, so it did not finish.'
 
@@ -100,18 +100,33 @@ release_env_program_files_x86() {
 }
 
 # Copy the release script's standard output through, without the success
-# marker, and create the file named by $1 when the marker arrives. Creating a
-# file, rather than exiting 0, is the signal because this reader is itself a
-# Bash process that could end early with status 0.
+# marker. Create the file named by $1 only after validating the marker at EOF
+# and forwarding all other lines successfully. This reader is itself a Bash
+# process that could end early with status 0, so its status alone is not proof.
 release_forward_output() {
-  local line
-  while IFS= read -r line || [ -n "$line" ]; do
-    if [ "$line" = "$RELEASE_SUCCESS_MARKER" ]; then
-      : > "$1"
+  local line complete markers=0 final_marker=no write_status=0
+  while :; do
+    if IFS= read -r line; then
+      complete=yes
+    elif [ -n "$line" ]; then
+      complete=no
     else
-      printf '%s\n' "$line"
+      break
+    fi
+    if [ "$line" = "$RELEASE_SUCCESS_MARKER" ]; then
+      markers=$((markers + 1))
+      final_marker=$complete
+    else
+      final_marker=no
+      # Keep reading: closing the pipe early could change the child's status.
+      printf '%s\n' "$line" || write_status=1
     fi
   done
+  [ "$write_status" -eq 0 ] || return "$write_status"
+  if [ "$markers" -eq 1 ] && [ "$final_marker" = yes ]; then
+    : > "$1" || return 1
+  fi
+  return 0
 }
 
 release_build() {
@@ -153,10 +168,10 @@ release_build() {
   if [ -e "$marker_dir/finished" ]; then marker_seen=yes; else marker_seen=no; fi
   rm -rf -- "$marker_dir"
   [ "${statuses[0]}" -eq 0 ] || return "${statuses[0]}"
+  [ "${statuses[1]}" -eq 0 ] || return "${statuses[1]}"
   if [ "$marker_seen" != yes ]; then
     printf '%s\n' "$RELEASE_UNFINISHED_ERROR" >&2
     return 1
   fi
-  # A failure to copy the output through is a failure of the build step too.
-  return "${statuses[1]}"
+  return 0
 }

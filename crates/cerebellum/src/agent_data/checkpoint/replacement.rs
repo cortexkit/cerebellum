@@ -263,7 +263,12 @@ mod tests {
         let parent = cerebellum_core::format_floor::module_directory(&home.0);
         let agent_data = parent.join("agent-data");
         cerebellum_core::private_fs::create_dir_all(&agent_data).unwrap();
-        let dirs = [home.0.clone(), home.0.join("cortexkit"), parent, agent_data];
+        let dirs = [
+            home.0.to_path_buf(),
+            home.0.join("cortexkit"),
+            parent,
+            agent_data,
+        ];
         let kinds = [
             io::ErrorKind::PermissionDenied,
             io::ErrorKind::Interrupted,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::browser_choice::{BrowserChoice, ConstructionHooks, PlaneInputs};
+use crate::browser_choice::{BrowserChoice, BrowserTiming, ConstructionHooks, PlaneInputs};
 use crate::browser_launch::{ExecutableIdentityClaim, ExecutableIdentityRecord};
 use crate::browser_session::{BROWSER_CLOSE, BROWSER_LAUNCH};
 use crate::tool_dispatch::handle_browser_control;
@@ -19,6 +19,7 @@ mod capture_and_navigate;
 use crate::browser_choice::resolution::TEST_LOCK as TESTS;
 
 const UNVERIFIED: &str = "executable_probe_failed";
+const SHORT_LAUNCH_BUDGET_MS: u64 = 10_000;
 
 #[derive(Default)]
 struct Effects {
@@ -200,20 +201,33 @@ impl VerifiedChild for FixtureBarred<'_> {
             .map_err(|_| PlatformLaunchError::ProcessControl)?;
         self.fixture.effects.releases.fetch_add(1, SeqCst);
         if let Some(time) = &self.fixture.expire_on_release {
-            time.store(10_000, SeqCst);
+            time.store(SHORT_LAUNCH_BUDGET_MS, SeqCst);
         }
         Ok(process)
     }
 }
 
 fn plane(hooks: Hooks) -> Planes {
-    plane_with_hooks(ConstructionHooks {
-        automatic: Some(hooks),
-        ..ConstructionHooks::default()
-    })
+    plane_with_timing(hooks, BrowserTiming::default())
 }
 
-fn plane_with_hooks(hooks: ConstructionHooks) -> Planes {
+fn short_launch_timing() -> BrowserTiming {
+    let mut config = BrowserTiming::default().into_pathless_config();
+    config.launch_handshake_deadline_ms = SHORT_LAUNCH_BUDGET_MS;
+    BrowserTiming::from_config(&config)
+}
+
+fn plane_with_timing(hooks: Hooks, timing: BrowserTiming) -> Planes {
+    plane_with_hooks(
+        ConstructionHooks {
+            automatic: Some(hooks),
+            ..ConstructionHooks::default()
+        },
+        timing,
+    )
+}
+
+fn plane_with_hooks(hooks: ConstructionHooks, timing: BrowserTiming) -> Planes {
     Planes::with_browser_state_impl(
         Arc::new(HealthState::new()),
         JournalPersistence::Isolated,
@@ -221,7 +235,7 @@ fn plane_with_hooks(hooks: ConstructionHooks) -> Planes {
         None,
         PlaneInputs {
             real_module: true,
-            timing: crate::browser_choice::BrowserTiming::default(),
+            timing,
             choice: BrowserChoice::Automatic {
                 product: BrowserProduct::ChromeStable,
             },
@@ -475,7 +489,7 @@ async fn stalled_resolution_times_out_without_blocking_a_following_attempt() {
         }
     });
     let time = clock(&mut hooks);
-    let plane = Arc::new(plane(hooks));
+    let plane = Arc::new(plane_with_timing(hooks, short_launch_timing()));
     let caller = tokio::spawn({
         let plane = plane.clone();
         async move { launch(&plane).await }
@@ -485,7 +499,7 @@ async fn stalled_resolution_times_out_without_blocking_a_following_attempt() {
         .await
         .unwrap()
         .unwrap();
-    time.store(10_000, SeqCst);
+    time.store(SHORT_LAUNCH_BUDGET_MS, SeqCst);
     assert_eq!(
         tokio::time::timeout(outside_bound, caller)
             .await
@@ -559,9 +573,9 @@ async fn zero_budget_after_intent_rolls_back_without_creating_a_child() {
             !intent.dispatched,
             "the final check happens after durable intent but before spawning"
         );
-        time.store(10_000, SeqCst);
+        time.store(SHORT_LAUNCH_BUDGET_MS, SeqCst);
     }));
-    let plane = plane(hooks);
+    let plane = plane_with_timing(hooks, short_launch_timing());
 
     assert_eq!(
         launch(&plane).await,
@@ -819,7 +833,7 @@ async fn handshake_does_not_restart_the_budget_after_release() {
     hooks.now = Some(Arc::new(move || {
         instant + Duration::from_millis(read_time.load(SeqCst))
     }));
-    let plane = plane(hooks);
+    let plane = plane_with_timing(hooks, short_launch_timing());
 
     let reply = launch(&plane).await;
     assert_eq!(

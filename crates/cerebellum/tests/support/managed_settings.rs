@@ -7,6 +7,7 @@ use std::{
 
 const PHASE_LOG_ENV: &str = "CEREBELLUM_MANAGED_SETTINGS_FIXTURE_PHASE_LOG";
 const PHASE_LOG_LIMIT: u64 = 1024;
+pub(super) const DIAGNOSTIC_PREFIX: &str = "fixture diagnostic: ";
 
 /// Relaunch with fenced process directories: the embedded daemon resolves its
 /// user config path and trust anchor from its own environment.
@@ -69,6 +70,13 @@ pub async fn fenced_home(test: &str, hang_guard: Duration) -> Option<PathBuf> {
             )
         })
         .expect("run the fenced settings test");
+    let phases = std::fs::read_to_string(&phase_log).expect("read child phases");
+    for diagnostic in phases
+        .lines()
+        .filter(|line| line.starts_with(DIAGNOSTIC_PREFIX))
+    {
+        eprintln!("{diagnostic}");
+    }
     assert!(
         output.status.success(),
         "{}\n{}",
@@ -76,7 +84,6 @@ pub async fn fenced_home(test: &str, hang_guard: Duration) -> Option<PathBuf> {
         String::from_utf8_lossy(&output.stderr)
     );
     // A misspelled --exact filter also exits successfully, with zero tests.
-    let phases = std::fs::read_to_string(&phase_log).expect("read child phases");
     assert_eq!(
         phases.lines().next(),
         Some("entered exact child test"),
@@ -85,14 +92,14 @@ pub async fn fenced_home(test: &str, hang_guard: Duration) -> Option<PathBuf> {
     None
 }
 
-/// Record each fixed test checkpoint once, without changing how the parent
-/// waits for the child's output. When no fenced child is running, do nothing.
-pub fn record_phase(phase: &'static str) {
+/// Record a test checkpoint or a diagnostic with no request contents. When no
+/// fenced child is running, do nothing.
+pub fn record_phase(phase: &str) {
     let Some(path) = std::env::var_os(PHASE_LOG_ENV) else {
         return;
     };
     // Appending leaves earlier checkpoints readable if the parent kills the
-    // child mid-write. Log fixed labels, not daemon output or request contents.
+    // child mid-write. Never copy daemon output or request contents here.
     let Ok(mut file) = OpenOptions::new().append(true).open(path) else {
         return;
     };

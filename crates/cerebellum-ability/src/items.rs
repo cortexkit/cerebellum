@@ -36,11 +36,23 @@ pub enum TextState {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BodyState {
+    /// `body` is the message's first text/plain part.
     Ok,
-    NoPlainText,
+    /// The message has no text/plain part, so `body` is plain text converted
+    /// from its first text/html part, without formatting, images or links.
+    Html,
+    /// The message has neither a text/plain nor a text/html body part.
+    NoText,
     #[default]
     NotDownloaded,
     Undecodable,
+}
+
+impl BodyState {
+    /// Whether a message in this state carries body text.
+    pub fn has_text(self) -> bool {
+        matches!(self, Self::Ok | Self::Html)
+    }
 }
 
 // A nullable field must still be present on the wire. Serde's usual Option
@@ -312,7 +324,7 @@ impl Item {
                 ],
             ),
             Self::MailMessage(v) => {
-                if v.body_state != BodyState::Ok {
+                if !v.body_state.has_text() {
                     v.body = None;
                 }
                 mark(
@@ -581,7 +593,8 @@ mod tests {
         }
         for state in [
             BodyState::Ok,
-            BodyState::NoPlainText,
+            BodyState::Html,
+            BodyState::NoText,
             BodyState::NotDownloaded,
             BodyState::Undecodable,
         ] {
@@ -595,7 +608,7 @@ mod tests {
             item.normalize().unwrap();
             assert_eq!(
                 serde_json::to_value(item).unwrap()["body"],
-                if state == BodyState::Ok {
+                if state.has_text() {
                     json!("body")
                 } else {
                     Value::Null

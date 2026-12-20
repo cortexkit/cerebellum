@@ -13,6 +13,58 @@ const WINDOWS_PROCESS_SECURITY_TEST: &str =
     "cerebellum/src/windows_launch/real_browser_tests/process_security.rs";
 const LINUX_DESKTOP_LAUNCH_TEST: &str = "cerebellum/src/computer_capability/linux_launch_tests.rs";
 const LINUX_X11_PICTURE_TEST: &str = "cerebellum/src/computer_capability/linux_picture_tests.rs";
+const MODULE_LOCK_TEST: &str = "cerebellum/src/module_liveness.rs";
+const MODULE_LOCK_FIXTURE: &str = r#"
+    const FIXTURE_PREFIX: &str = "cerebellum-module-liveness-";
+    const HOLDER_EXE: &str = if cfg!(windows) {
+        "ckdev-module-lock-holder.exe"
+    } else {
+        "ckdev-module-lock-holder"
+    };
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let mut nonce = [0; 16];
+            getrandom::getrandom(&mut nonce).unwrap();
+            #[cfg(windows)]
+            let temporary = std::env::temp_dir();
+            #[cfg(not(windows))]
+            let temporary = PathBuf::from("/tmp");
+            let path = temporary.join(format!(
+                "{FIXTURE_PREFIX}{:032x}",
+                u128::from_ne_bytes(nonce)
+            ));
+            cerebellum_core::private_fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+"#;
+const MODULE_LOCK_IMAGE: &str = r#"
+    let fixture = Fixture::new();
+    let data_home = fixture.0.join("data");
+    cerebellum_core::private_fs::create_dir(&data_home).unwrap();
+    let image = fixture.0.join(HOLDER_EXE);
+    fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+    let mut command =
+"#;
+const MODULE_LOCK_SPAWN: &str = r#"
+    Command::new(image);
+    command
+        .args([
+            "--exact",
+            "module_liveness::tests::module_startup_lock_holder",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("RUST_TEST_THREADS", "1")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    #[cfg(windows)]
+    let mut child = cerebellum_windows::spawn::spawn_tokio_command(&mut command).unwrap();
+    #[cfg(not(windows))]
+    let mut child = command.spawn().unwrap();
+"#;
 const MACOS_PEER_TEST: &str = "cerebellum-macos/src/peer_attestation.rs";
 const MACOS_BARRED_SHELL_TEST: &str =
     "cerebellum/src/browser_launch_service/automatic/tests/boundaries.rs";
@@ -414,6 +466,16 @@ fn token_positions<'a>(words: &'a [Token], snippet: &str) -> impl Iterator<Item 
         })
 }
 
+fn module_lock_holder_spawn(words: &[Token], command: usize) -> bool {
+    // The test can only copy its own executable into a newly created private
+    // directory and launch the ignored lock holder, never an arbitrary path.
+    token_positions(&words[..command], MODULE_LOCK_FIXTURE).count() == 1
+        && token_positions(&words[..command], MODULE_LOCK_IMAGE)
+            .last()
+            .is_some_and(|start| start + tokens(MODULE_LOCK_IMAGE).len() == command)
+        && token_positions(&words[command..], MODULE_LOCK_SPAWN).next() == Some(0)
+}
+
 fn macos_peer_fixture_spawn(words: &[Token], command: usize) -> bool {
     let has = |snippet| token_positions(words, snippet).next().is_some();
     // The code-signing flag test can only sign a private copy of its own image
@@ -645,6 +707,8 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         let name = if at(4) == Some("&") { at(5) } else { at(4) };
         let relocated_fixture =
             name.is_some_and(|name| fixture_binding(path, &tokens[..index], name));
+        let module_lock_holder =
+            path == MODULE_LOCK_TEST && module_lock_holder_spawn(&tokens, index);
         let bridge_fixture =
             path == BRIDGE_PROCESS_TEST && linux_bridge_fixture_spawn(&tokens, index);
         let windows_fixture = path == WINDOWS_LAUNCH_TEST
@@ -683,6 +747,7 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         if !fixed_cli
             && !self_reexec
             && !relocated_fixture
+            && !module_lock_holder
             && !bridge_fixture
             && !windows_fixture
             && !desktop_fixture
@@ -699,6 +764,38 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         }
     }
     found
+}
+
+#[test]
+fn module_lock_holder_approval_requires_the_private_copy_and_exact_selector() {
+    let source = format!("{MODULE_LOCK_FIXTURE}\n{MODULE_LOCK_IMAGE} {MODULE_LOCK_SPAWN}");
+    assert!(violations(MODULE_LOCK_TEST, &source).is_empty());
+    assert_eq!(violations("other.rs", &source).len(), 1);
+    for (from, to) in [
+        ("std::env::current_exe().unwrap()", "caller_path"),
+        ("fixture.0.join(HOLDER_EXE)", "caller_path"),
+        (
+            "cerebellum_core::private_fs::create_dir(&path)",
+            "fs::create_dir(&path)",
+        ),
+        (
+            "let mut command =",
+            "let image = caller_path; let mut command =",
+        ),
+        ("--ignored", "--include-ignored"),
+        (".env(\"RUST_TEST_THREADS\", \"1\")", ""),
+        (
+            "module_liveness::tests::module_startup_lock_holder",
+            "caller_test",
+        ),
+    ] {
+        assert!(source.contains(from), "missing test input: {from}");
+        assert_eq!(
+            violations(MODULE_LOCK_TEST, &source.replace(from, to)).len(),
+            1,
+            "replacement: {from} -> {to}"
+        );
+    }
 }
 
 #[test]

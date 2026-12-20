@@ -658,7 +658,10 @@ test("the person's Tab between Space keydown and keyup changes the epoch", async
 const mark = (s, id, expectations, timestamp) => s.send("mark", { mark: id, documentId: "document-one", expectations, timestamp });
 const earlier = () => (Date.now() - 30000) / 1000;
 
-test("a lost close expires after one second and a new mark replaces the old one", () => {
+test("a lost close expires after one second and a new mark replaces the old one", t => {
+  // The fixture adds host time to advance(). A pause between calls would
+  // otherwise spend the last 10 ms before the pre-expiry event arrives.
+  t.mock.method(Date, "now", () => 1_800_000_000_000);
   const s = sentinel();
   const timestamp = earlier();
   const event = (type, stamp) => s.event({ type, isTrusted: true, ...point, timeStamp: s.eventTimestamp(stamp) });
