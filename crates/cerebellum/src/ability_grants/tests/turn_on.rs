@@ -903,7 +903,7 @@ async fn an_exclusive_option_must_be_the_only_pick_in_its_section() {
 }
 
 #[tokio::test]
-async fn a_card_preselects_all_chats_only_without_an_earlier_saved_messages_grant() {
+async fn a_card_preselects_all_chats_only_without_a_saved_messages_grant() {
     let package = parse_builtin(builtin_manifest(Token::Messages)).unwrap();
     let version = AbilityVersion::from_package(&package);
     let person = |id: &str, label: &str| ScopeChoice {
@@ -924,27 +924,46 @@ async fn a_card_preselects_all_chats_only_without_an_earlier_saved_messages_gran
     let all = offered.card_picks.sections[0].default.clone();
     assert_eq!(all, offered.card_picks.sections[0].exclusive);
     assert_eq!(all.len(), 1);
-    for earlier in [false, true] {
+    let row = |picks: Option<&str>| GrantRow {
+        agent_id: AGENT.into(),
+        ability: version.ability.clone(),
+        reach: Reach {
+            stores: if picks.is_some() {
+                version.reach.stores.clone()
+            } else {
+                vec![]
+            },
+            ..version.reach.clone()
+        },
+        reach_digest: version.reach_digest.clone(),
+        acts_allowed: version.acts,
+        picks: Picks {
+            apps: vec![],
+            sites: vec![],
+            stores: picks
+                .map(|id| (Token::Messages.as_str().into(), vec![id.into()]))
+                .into_iter()
+                .collect(),
+        },
+        granted_at_ms: 1,
+        machine_uuid: Some(MACHINE.into()),
+    };
+    for case in ["none", "earlier", "current", "new scope"] {
         let home = DataHome::new();
-        if earlier {
+        if case == "earlier" {
             // An earlier macOS build saved chat ids; this one is literally `all`.
-            let row = GrantRow {
-                agent_id: AGENT.into(),
-                ability: version.ability.clone(),
-                reach: version.reach.clone(),
-                reach_digest: version.reach_digest.clone(),
-                acts_allowed: version.acts,
-                picks: Picks {
-                    apps: vec![],
-                    sites: vec![],
-                    stores: [(Token::Messages.as_str().into(), vec!["all".into()])].into(),
-                },
-                granted_at_ms: 1,
-                machine_uuid: Some(MACHINE.into()),
-            };
-            home.seed(&serde_json::to_vec(&json!({"format": 1, "rows": [row]})).unwrap());
+            home.seed(
+                &serde_json::to_vec(&json!({"format": 1, "rows": [row(Some("all"))]})).unwrap(),
+            );
         }
         let store = AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
+        match case {
+            // A current grant whose person is no longer listed.
+            "current" => drop(save(&store, row(Some("p:gone")))),
+            // A saved grant that never reached Messages.
+            "new scope" => drop(save(&store, row(None))),
+            _ => {}
+        }
         let service = cingulate();
         let desk = ConsentDesk::new(Arc::new(service.clone()));
         let live = live("first");
@@ -952,16 +971,22 @@ async fn a_card_preselects_all_chats_only_without_an_earlier_saved_messages_gran
         service.then(wire::CONSENT_REQUEST, raised(ASK));
         let filed = file(&store, &mut session, &package, offered.clone()).await;
         let section = &filed.offered.card_picks.sections[0];
-        if earlier {
-            assert!(section.default.is_empty(), "nothing preselected");
+        if matches!(case, "earlier" | "current") {
+            assert!(section.default.is_empty(), "{case}: nothing preselected");
             assert_eq!(section.exclusive, all);
             assert_eq!(section.options, offered.card_picks.sections[0].options);
             assert_ne!(filed.offered.picks_digest, offered.picks_digest);
-            // The earlier row itself is kept and still grants nothing.
+            // The saved row itself is kept.
             let saved = snapshot_of(&store, &version.ability);
-            assert!(!saved.covers(&version.reach, version.acts));
+            assert_eq!(
+                saved.covers(&version.reach, version.acts),
+                case == "current"
+            );
         } else {
-            assert_eq!(*filed.offered, offered, "a fresh card preselects All chats");
+            assert_eq!(
+                *filed.offered, offered,
+                "{case}: the card preselects All chats"
+            );
         }
     }
 }

@@ -70,7 +70,10 @@ when present.
 
 - Section `default` (array of option IDs): preselect these only when the
   grant has no `picks` member for this section's key. An empty list in
-  `picks` means nothing is preselected.
+  `picks` means nothing is preselected. A section has a `default` only when
+  the agent has no saved grant that named its scope; once one did, `picks`
+  carries this section explicitly, with exactly the saved picks still
+  offered, or an empty list when none are.
 - Section `exclusive` (array of option IDs): an option that must be the only
   pick in its own section; picks in other sections don't count. A grant or a
   turn-on card answer that names one together with any other option of that
@@ -120,7 +123,9 @@ literally named `all`): `picks` holds an explicit empty `conversation` list and
 the section has no `default`, so "All chats" is preselected only when no grant
 is saved. `grant.earlier-offer` picks "All chats" with its id from before the
 change, byte for byte the earlier `grant.all` request, and is refused as
-`not_offered`.
+`not_offered`. `choices.saved-gone` is the reply for a current grant whose
+saved people are no longer listed: `picks` holds an explicit empty
+`conversation` list, and "All chats" is offered but not preselected.
 
 The parameter and pick refusals have request and reply files with the same
 stem. `missing_ability` gives `ability_unknown` when there was no grant and

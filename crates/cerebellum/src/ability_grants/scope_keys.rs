@@ -18,6 +18,8 @@
 //! uses the public tokens. Other platforms and every other scope, Mail's
 //! mailbox picks included, are read and written unchanged.
 
+use std::borrow::Cow;
+
 use cerebellum_ability::{Platform, Token};
 
 use super::{GrantRow, Reach};
@@ -61,82 +63,93 @@ fn names(row: &GrantRow) -> impl Iterator<Item = &String> {
     row.reach.stores.iter().chain(row.picks.stores.keys())
 }
 
-fn rename(row: &mut GrantRow, mut name: impl FnMut(&str) -> Option<&'static str>) {
+/// The saved name for an in-memory one, if it differs.
+fn saved_name(scopes: &[ChangedScope], name: &str) -> Option<&'static str> {
+    scopes.iter().find_map(|scope| {
+        if name == scope.token.as_str() {
+            Some(scope.saved)
+        } else if name == scope.earlier {
+            Some(scope.token.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+/// The in-memory name for a saved one, if it differs.
+fn loaded_name(scopes: &[ChangedScope], name: &str) -> Option<&'static str> {
+    scopes.iter().find_map(|scope| {
+        if name == scope.token.as_str() {
+            Some(scope.earlier)
+        } else if name == scope.saved {
+            Some(scope.token.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+/// Rename in place. The picks map is rebuilt only when one of its keys changes.
+fn rename(row: &mut GrantRow, name: impl Fn(&str) -> Option<&'static str>) {
     for store in &mut row.reach.stores {
         if let Some(renamed) = name(store) {
             *store = renamed.into();
         }
     }
-    row.picks.stores = std::mem::take(&mut row.picks.stores)
-        .into_iter()
-        .map(|(store, ids)| (name(&store).map_or(store, str::to_owned), ids))
-        .collect();
+    if row.picks.stores.keys().any(|store| name(store).is_some()) {
+        row.picks.stores = std::mem::take(&mut row.picks.stores)
+            .into_iter()
+            .map(|(store, ids)| (name(&store).map_or(store, str::to_owned), ids))
+            .collect();
+    }
 }
 
 /// Turn a row as saved into its in-memory form. A name that is neither a
 /// known private name nor plain, or a scope saved under both its earlier and
-/// its current name, cannot be read safely, so the whole file is refused.
-pub(super) fn load(row: &mut GrantRow, platform: Platform) -> Result<(), String> {
+/// its current name, cannot be read safely, so the whole file is refused. The
+/// error never repeats the name: the file's contents stay out of diagnostics.
+pub(super) fn load(row: &mut GrantRow, platform: Platform) -> Result<(), &'static str> {
     let scopes = changed(platform);
     if scopes.is_empty() {
         return Ok(());
     }
-    if let Some(name) = names(row).find(|name| {
+    if names(row).any(|name| {
         (name.starts_with(PRIVATE_PREFIX) && !scopes.iter().any(|scope| scope.saved == *name))
             || scopes.iter().any(|scope| scope.earlier == *name)
     }) {
-        return Err(format!("unknown private store name {name:?}"));
+        return Err("a store is saved under an unknown private name");
     }
-    for scope in scopes {
-        if names(row).any(|name| name == scope.token.as_str())
+    if scopes.iter().any(|scope| {
+        names(row).any(|name| name == scope.token.as_str())
             && names(row).any(|name| name == scope.saved)
-        {
-            return Err(format!(
-                "{} is saved under both its earlier and its current name",
-                scope.token.as_str()
-            ));
-        }
+    }) {
+        return Err("a store is saved under both its earlier and its current name");
     }
-    rename(row, |name| {
-        scopes.iter().find_map(|scope| {
-            if name == scope.token.as_str() {
-                Some(scope.earlier)
-            } else if name == scope.saved {
-                Some(scope.token.as_str())
-            } else {
-                None
-            }
-        })
-    });
+    if names(row).any(|name| loaded_name(scopes, name).is_some()) {
+        rename(row, |name| loaded_name(scopes, name));
+    }
     Ok(())
 }
 
-/// Turn an in-memory row into its saved form: a current grant goes under its
-/// private name, and a row an earlier build saved gets its original names back.
-pub(super) fn save(row: &mut GrantRow, platform: Platform) {
+/// The saved form of an in-memory row: a current grant goes under its private
+/// name, and a row an earlier build saved gets its original names back. A
+/// row with neither is borrowed as it is.
+pub(super) fn saved_form(row: &GrantRow, platform: Platform) -> Cow<'_, GrantRow> {
     let scopes = changed(platform);
-    rename(row, |name| {
-        scopes.iter().find_map(|scope| {
-            if name == scope.token.as_str() {
-                Some(scope.saved)
-            } else if name == scope.earlier {
-                Some(scope.token.as_str())
-            } else {
-                None
-            }
-        })
-    });
+    if !names(row).any(|name| saved_name(scopes, name).is_some()) {
+        return Cow::Borrowed(row);
+    }
+    let mut row = row.clone();
+    rename(&mut row, |name| saved_name(scopes, name));
+    Cow::Owned(row)
 }
 
-/// Whether `current` names a scope whose picks changed meaning, so that a
-/// saved row might need some of it picked again.
-pub(super) fn may_need_picking_again(current: &Reach) -> bool {
-    MACOS_CHANGED.iter().any(|scope| {
-        current
-            .stores
-            .iter()
-            .any(|store| store == scope.token.as_str())
-    })
+/// The name a row an earlier macOS build saved carries for `token` in memory.
+pub(super) fn earlier_name(token: Token) -> Option<&'static str> {
+    MACOS_CHANGED
+        .iter()
+        .find(|scope| scope.token == token)
+        .map(|scope| scope.earlier)
 }
 
 impl GrantRow {

@@ -348,9 +348,198 @@ async fn an_earlier_messages_grant_must_be_picked_again_and_matches_the_recorded
         regranted["result"]["picks"],
         json!({"conversation": [options[0]["id"]]})
     );
+    // The saved pick carries the selection; with a grant saved, no default.
+    assert!(regranted["result"]["sections"][0].get("default").is_none());
+    assert!(outgoing.try_recv().is_err());
+}
+
+async fn send_choices(f: &Fixture, writer: &mpsc::Sender<Frame>) {
+    crate::handle_frame(
+        frame(&vector("messages/choices.request")),
+        writer,
+        &f.planes,
+    )
+    .await
+    .unwrap();
+}
+
+/// Save a current Messages grant of `ids`, reaching `stores`.
+fn save_messages(f: &Fixture, ability: &str, stores: Vec<String>, ids: &[&str]) {
+    let version =
+        AbilityVersion::from_package(&parse_builtin(builtin_manifest(Token::Messages)).unwrap());
+    let row = GrantRow {
+        agent_id: AGENT.into(),
+        ability: ability.into(),
+        reach: crate::ability_grants::Reach {
+            apps: vec![],
+            sites: vec![],
+            stores,
+        },
+        reach_digest: version.reach_digest,
+        acts_allowed: version.acts,
+        picks: Picks {
+            apps: vec![],
+            sites: vec![],
+            stores: [(
+                Token::Messages.as_str().into(),
+                ids.iter().map(|id| (*id).into()).collect(),
+            )]
+            .into(),
+        },
+        granted_at_ms: 1,
+        machine_uuid: None,
+    };
+    let stamp = f.store().snapshot(AGENT, ability).unwrap().stamp;
+    f.store().compare_and_write(row, stamp).unwrap().unwrap();
+}
+
+/// A saved grant never starts from the "All chats" default, whether it is
+/// current, covers or not, or names people who are no longer listed. Its
+/// section lists exactly the saved picks still offered, or is explicitly empty.
+#[tokio::test]
+async fn a_saved_messages_grant_never_defaults_to_all_chats_and_keeps_what_survives() {
+    let record = Recorder(std::env::var_os(RECORD).map(PathBuf::from));
+    let f = Fixture::on(Platform::MacOs, people());
+    let (writer, mut outgoing) = mpsc::channel(8);
+    let messages = vec![Token::Messages.as_str().to_owned()];
+    let ada = "p:00000000-0000-4000-8000-000000000000:ABPerson";
+    let bea = "p:00000001-0000-4000-8000-000000000000:ABPerson";
+
+    // One saved person is still listed and one never was: exactly the
+    // listed one comes back, and nothing is preselected.
+    save_messages(&f, MESSAGES, messages.clone(), &[ada, "p:gone"]);
+    send_choices(&f, &writer).await;
+    let reply: Value = serde_json::from_slice(&response(&mut outgoing).await).unwrap();
+    let section = &reply["result"]["sections"][0];
+    let id_of = |label: &str| {
+        section["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["label"] == label)
+            .unwrap()["id"]
+            .clone()
+    };
+    assert!(section.get("default").is_none());
     assert_eq!(
-        regranted["result"]["sections"][0]["default"],
-        json!([options[0]["id"]])
+        reply["result"]["picks"],
+        json!({"conversation": [id_of("Ada Abbott")]})
     );
+
+    // Every saved person disappears: the section is explicitly empty, with
+    // "All chats" still offered but not preselected.
+    save_messages(&f, MESSAGES, messages.clone(), &[ada, bea]);
+    f.choices
+        .lock()
+        .unwrap()
+        .retain(|choice| choice.id != ada && choice.id != bea);
+    send_choices(&f, &writer).await;
+    let body = response(&mut outgoing).await;
+    record.file("choices.saved-gone.reply", &body);
+    let reply: Value = serde_json::from_slice(&body).unwrap();
+    let section = &reply["result"]["sections"][0];
+    assert_eq!(section["options"][0]["label"], "All chats");
+    assert_eq!(section["exclusive"], json!([section["options"][0]["id"]]));
+    assert!(section.get("default").is_none());
+    assert_eq!(reply["result"]["picks"], json!({"conversation": []}));
+    let get = serde_json::to_vec(
+        &json!({"method": GET, "params": {"agent_id": AGENT, "ability": MESSAGES}}),
+    )
+    .unwrap();
+    crate::handle_frame(frame(&get), &writer, &f.planes)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response(&mut outgoing).await).unwrap(),
+        json!({"result": {"state": "granted"}})
+    );
+
+    // A grant that does not cover (here it never reached Messages) but saved
+    // a pick for it: no default, and the pick is not carried over, since the
+    // row never reached the scope.
+    save_messages(&f, MESSAGES, vec![], &[ada]);
+    *f.choices.lock().unwrap() = people();
+    send_choices(&f, &writer).await;
+    let reply: Value = serde_json::from_slice(&response(&mut outgoing).await).unwrap();
+    assert!(reply["result"]["sections"][0].get("default").is_none());
+    assert_eq!(reply["result"]["picks"], json!({"conversation": []}));
+
+    // A grant that reached neither the scope nor picked in it leaves the
+    // default for this new scope, and no picks member.
+    let mut row = f.store().snapshot(AGENT, MESSAGES).unwrap();
+    let mut fresh = row.row.take().unwrap();
+    fresh.picks.stores.clear();
+    fresh.reach.stores.clear();
+    fresh.machine_uuid = None;
+    f.store()
+        .compare_and_write(fresh, row.stamp)
+        .unwrap()
+        .unwrap();
+    send_choices(&f, &writer).await;
+    let reply: Value = serde_json::from_slice(&response(&mut outgoing).await).unwrap();
+    let section = &reply["result"]["sections"][0];
+    assert_eq!(section["default"], json!([section["options"][0]["id"]]));
+    assert!(reply["result"].get("picks").is_none());
+    assert!(outgoing.try_recv().is_err());
+}
+
+/// A package reaching an app and Messages, with a saved grant that reached
+/// Messages but not the app: the grant no longer covers, yet its surviving
+/// people come back exactly, the app section is not picked, and "All chats"
+/// is not preselected.
+#[tokio::test]
+async fn a_non_covering_messages_grant_keeps_its_surviving_people_without_a_default() {
+    const CHATS: &str = "@example/ability-chats";
+    let mut f = Fixture::on(Platform::MacOs, people());
+    let mut manifest: Value = serde_json::from_slice(builtin_manifest(Token::Messages)).unwrap();
+    manifest["name"] = json!(CHATS);
+    manifest["reach"]["apps"] =
+        json!([{"title": "Chats", "macos": {"bundle_id": "com.example.chats"}}]);
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .ability_access_fixture
+        .resolve = Some(Box::new(move |name| {
+        (name == CHATS).then(|| parse_builtin(&serde_json::to_vec(&manifest).unwrap()).unwrap())
+    }));
+    let ada = "p:00000000-0000-4000-8000-000000000000:ABPerson";
+    save_messages(
+        &f,
+        CHATS,
+        vec![Token::Messages.as_str().into()],
+        &[ada, "p:gone"],
+    );
+
+    let (writer, mut outgoing) = mpsc::channel(8);
+    for (method, expected) in [
+        (GET, Some(json!({"result": {"state": "none"}}))),
+        (CHOICES, None),
+    ] {
+        let request = serde_json::to_vec(
+            &json!({"method": method, "params": {"agent_id": AGENT, "ability": CHATS}}),
+        )
+        .unwrap();
+        crate::handle_frame(frame(&request), &writer, &f.planes)
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&response(&mut outgoing).await).unwrap();
+        if let Some(expected) = expected {
+            assert_eq!(reply, expected);
+            continue;
+        }
+        let sections = reply["result"]["sections"].as_array().unwrap();
+        assert_eq!(
+            sections.iter().map(|s| &s["key"]).collect::<Vec<_>>(),
+            ["apps", "conversation"]
+        );
+        let conversation = &sections[1];
+        assert!(conversation.get("default").is_none());
+        let ada_id = &conversation["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["label"] == "Ada Abbott")
+            .unwrap()["id"];
+        assert_eq!(reply["result"]["picks"], json!({"conversation": [ada_id]}));
+    }
     assert!(outgoing.try_recv().is_err());
 }
