@@ -339,6 +339,95 @@ def evaluate(call, session, expression, *, timeout=5):
     return evaluation["result"]["value"]
 
 
+@contextlib.contextmanager
+def tab_return_site():
+    from navigation_site import serve
+
+    class Site(BaseHTTPRequestHandler):
+        def do_GET(self):
+            heading = {
+                "/seed": "Tab return group seed",
+                "/return": "Handed tab to return",
+                "/keep": "Handed tab to keep",
+                "/outside": "Unrelated tab outside the group",
+            }.get(self.path)
+            if heading is None:
+                self.send_error(404)
+                return
+            body = f"<!doctype html><title>{heading}</title><h1>{heading}</h1>".encode("ascii")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with serve(Site) as port:
+        yield f"http://127.0.0.1:{port}"
+
+
+def assert_tab_return(before, after, returned_id):
+    # Chrome may shift strip indices when ungrouping. Only the returned tab's
+    # group membership should change among the stable properties we sampled.
+    expected = {**before, returned_id: {**before[returned_id], "groupId": -1}}
+    assert after == expected, f"tab {returned_id} was not the only tab returned: expected {expected}; observed {after}"
+
+
+def drive_tab_return(call, root, base, exited):
+    wait_for("signed listener to seed the Agent group", (root / "tab-return-seeded").exists, exited, 15)
+    target = fixture_target(call, "service_worker", f"chrome-extension://{EXTENSION_ID}/service-worker.mjs")
+    worker = attach_target(call, target)
+
+    def run(expression):
+        return evaluate(call, worker, expression)
+
+    def seed():
+        return run(f"chrome.tabs.query({{}}).then(tabs => tabs.find(tab => "
+                   f"tab.url === {json.dumps(base + '/seed')} && tab.status === 'complete') ?? null)")
+
+    def snapshot():
+        rows = run("chrome.tabs.query({}).then(tabs => tabs.map(({id, windowId, groupId, url, pinned, active}) => "
+                   "({id, windowId, groupId, url, pinned, active})))")
+        return {row["id"]: row for row in rows}
+
+    try:
+        wait_for("loaded Agent group seed", seed, exited, 8)
+        agent_seed = seed()
+        group = agent_seed["groupId"]
+        assert group >= 0, agent_seed
+        urls = [f"{base}/{path}" for path in ("return", "keep", "outside")]
+        ids = run(f"""(async () => {{
+          const ids = [];
+          for (const url of {json.dumps(urls)}) {{
+            const tab = await chrome.tabs.create({{url, windowId: {agent_seed['windowId']}, active: false}});
+            ids.push(tab.id);
+          }}
+          return ids;
+        }})()""")
+        returned, sibling, outside = ids
+
+        def loaded():
+            tabs = run(f"Promise.all({json.dumps(ids)}.map(id => chrome.tabs.get(id)))")
+            return all(tab.get("url") == url and tab["status"] == "complete" for tab, url in zip(tabs, urls))
+
+        wait_for("loaded tab return pages", loaded, exited, 8)
+        ungrouped = snapshot()
+        assert all(ungrouped[tab]["groupId"] == -1 for tab in ids), ungrouped
+        # Model a person dragging these two tabs into the recorded Agent group.
+        # Use Chrome's grouping API, not the extension's custody bookkeeping.
+        joined = run(f"chrome.tabs.group({{groupId: {group}, tabIds: [{returned}, {sibling}]}})")
+        assert joined == group, joined
+        before = snapshot()
+        assert all(before[tab]["groupId"] == group for tab in (agent_seed["id"], returned, sibling)), before
+        assert before[outside]["groupId"] == -1, before
+        (root / "tab-return-handed").touch()
+
+        wait_for("signed release_tab, status and sibling read", (root / "tab-return-check").exists, exited, 30)
+        assert_tab_return(before, snapshot(), returned)
+    finally:
+        call("Target.detachFromTarget", {"sessionId": worker})
+    (root / "tab-return-verified").touch()
+
+
 def report_open_tab_error(call):
     try:
         target = fixture_target(call, "service_worker", f"chrome-extension://{EXTENSION_ID}/service-worker.mjs")
@@ -840,7 +929,7 @@ def own_style_control(call, url, exited):
         call("Target.closeTarget", {"targetId": target})
 
 
-def exercise(browser, method, root, env, profile, extension, listener, navigation, peer_url):
+def exercise(browser, method, root, env, profile, extension, listener, navigation, peer_url, *, tab_return_url=None):
     download_url = None if WINDOWS else peer_url
     # Serve ck-peer.example.net and 127.0.0.1 from the same disposable local fixture.
     args = [str(browser), f"--user-data-dir={profile}", "--site-per-process",
@@ -887,6 +976,24 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
         # The shipped service worker opens its port when it starts, so Chrome
         # launches the host without any further calls to the debugger.
         refusal = root / "parent-refusal.json"
+
+        def check_refusal():
+            if refusal.exists() and refusal.stat().st_size:
+                raise RuntimeError("native host refused its real browser parent; see parent-refusal.json")
+
+        if tab_return_url is not None:
+            def listener_finished():
+                check_refusal()
+                return listener.poll() is not None
+
+            drive_tab_return(call, root, tab_return_url, lambda: listener_finished() or exited())
+            wait_for("signed tab return listener to finish", listener_finished, exited, 15)
+            assert listener.returncode == 0, f"signed tab return listener exited with {listener.returncode}"
+            if WINDOWS:
+                assert_windows_stdio(root / "windows-stdio.json", pid)
+            print("Real Chrome returned only the requested handed tab.", flush=True)
+            return
+
         trace = None
         if download_url:
             trace = DownloadInputTrace(call, root, download_url, pid)
@@ -894,8 +1001,7 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
         call("Target.createTarget", {"url": f"{base}/person-before-popup", "background": True})
 
         def finished():
-            if refusal.exists() and refusal.stat().st_size:
-                raise RuntimeError("native host refused its real browser parent; see parent-refusal.json")
+            check_refusal()
             poll_popup_paint(call, root, base)
             if trace:
                 trace.poll()
@@ -953,7 +1059,7 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
             assert_windows_stdio(root / "windows-stdio.json", pid)
 
 
-def fixture(browser, method, signer, host_image, listener_image, extension, root):
+def fixture(browser, method, signer, host_image, listener_image, extension, root, *, tab_return_only=False):
     from navigation_site import navigation_site
 
     check_extension_key(extension)
@@ -1031,13 +1137,20 @@ fixture.bridge.refuse = (entry, error) => {
     browser_env[DIAGNOSTICS] = str(root)
     listener_env = dict(env, CK_BRIDGE_TEST_CHECKPOINT=str(root / "server-step"))
     manifest = manifest_dir / f"{HOST_NAME}.json"
-    with registration(host, env, manifest), \
-            (root / "listener.log").open("wb") as log, \
-            navigation_site(root) as navigation, \
-            download_site(root) as peer_url:
-        listener_env["CK_BRIDGE_CI_NAVIGATION_URL"], listener_env["CK_BRIDGE_CI_NAVIGATION_DENIED"] = navigation
-        if not WINDOWS:
-            listener_env["CK_BRIDGE_CI_DOWNLOAD_URL"] = peer_url
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(registration(host, env, manifest))
+        log = stack.enter_context((root / "listener.log").open("wb"))
+        navigation = peer_url = tab_return_url = None
+        if tab_return_only:
+            tab_return_url = stack.enter_context(tab_return_site())
+            listener_env["CK_BRIDGE_CI_TAB_RETURN_URL"] = tab_return_url
+        else:
+            listener_env.pop("CK_BRIDGE_CI_TAB_RETURN_URL", None)
+            navigation = stack.enter_context(navigation_site(root))
+            peer_url = stack.enter_context(download_site(root))
+            listener_env["CK_BRIDGE_CI_NAVIGATION_URL"], listener_env["CK_BRIDGE_CI_NAVIGATION_DENIED"] = navigation
+            if not WINDOWS:
+                listener_env["CK_BRIDGE_CI_DOWNLOAD_URL"] = peer_url
         if not WINDOWS and method == "cdp":
             # Chrome looks up the native host under the selected data directory.
             profile_manifest = profile / "NativeMessagingHosts" / manifest.name
@@ -1051,7 +1164,8 @@ fixture.bridge.refuse = (entry, error) => {
             try:
                 wait_for("signed listener to bind", (root / "listener-ready").exists,
                          lambda: child.poll() is not None, 15)
-                exercise(browser, method, root, browser_env, profile, extension, child, navigation, peer_url)
+                exercise(browser, method, root, browser_env, profile, extension, child, navigation, peer_url,
+                         tab_return_url=tab_return_url)
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -1159,14 +1273,17 @@ def main(args):
     if not WINDOWS:
         assert os.geteuid() != 0 and os.environ.get("DISPLAY"), "use an unprivileged user under Xvfb"
     base = os.environ["RUNNER_TEMP"] if WINDOWS else "/tmp"
-    root = Path(tempfile.mkdtemp(prefix="ck-real-", dir=base))
-    try:
-        fixture(browser, method, signer, host, listener, extension, root)
-    except Exception:
-        print_evidence(root)
-        raise
-    finally:
-        remove_scratch(root)
+    # Navigation guards and input observations must not share a profile,
+    # extension worker, or listener with the single-tab return scenario.
+    for tab_return_only in (False, True):
+        root = Path(tempfile.mkdtemp(prefix="ck-return-" if tab_return_only else "ck-real-", dir=base))
+        try:
+            fixture(browser, method, signer, host, listener, extension, root, tab_return_only=tab_return_only)
+        except Exception:
+            print_evidence(root)
+            raise
+        finally:
+            remove_scratch(root)
 
 
 def remove_scratch(root):
