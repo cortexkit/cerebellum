@@ -1,14 +1,15 @@
 //! Async helper serving keeps exclusive use of the helper's request queue
 //! through prompt teardown and the journal commit, without parking a pool thread.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 #[cfg(target_os = "macos")]
 use std::{io, path::Path};
 
 use cerebellum_ability::{
-    cursor::CursorContext,
+    cursor::{CursorContext, MailChoicesCursor},
     ids::validate_id,
+    mailboxes::MacMailPick,
     page::{self, CHOICE_LABEL_BYTES, MAX_PAGE_BYTES},
     schema::MAX_LIMIT,
     Token,
@@ -392,6 +393,8 @@ async fn collect_choices(
     let mut helper_cursor = None;
     let mut choices: Vec<ScopeChoice> = Vec::new();
     let mut held_bytes = 0;
+    let mut mail_revision = None;
+    let mut mail_accounts = BTreeSet::new();
     for _ in 0..MAX_HELPER_CHOICE_PAGES {
         let result = helper
             .request(
@@ -419,12 +422,6 @@ async fn collect_choices(
         {
             return Err(Refusal::SourceFailed);
         }
-        if let Some(next) = &next {
-            let last = page.last().ok_or(Refusal::SourceFailed)?;
-            context
-                .validate_choice_position(next, &last.id)
-                .map_err(|_| Refusal::SourceFailed)?;
-        }
         held_bytes += page
             .iter()
             .map(|choice| {
@@ -437,7 +434,41 @@ async fn collect_choices(
         if held_bytes > MAX_HELPER_CHOICE_BYTES {
             return Err(Refusal::SourceFailed);
         }
+        let next = if token == Token::Mail {
+            let raw = next.ok_or(Refusal::SourceFailed)?;
+            let cursor = MailChoicesCursor::decode(key, &raw).map_err(|_| Refusal::SourceFailed)?;
+            if cursor.last_id() != page.last().map(|choice| choice.id.as_str())
+                || (page.is_empty() && !choices.is_empty())
+                || page.windows(2).any(|pair| pair[0].id >= pair[1].id)
+                || *mail_revision.get_or_insert(cursor.revision()) != cursor.revision()
+            {
+                return Err(Refusal::SourceFailed);
+            }
+            for choice in &page {
+                let pick = MacMailPick::parse(&choice.id).ok_or(Refusal::SourceFailed)?;
+                if !mail_accounts.insert(pick.account_uuid().to_ascii_lowercase()) {
+                    return Err(Refusal::SourceFailed);
+                }
+            }
+            (!cursor.is_terminal()).then_some(raw)
+        } else {
+            if let Some(next) = &next {
+                let last = page.last().ok_or(Refusal::SourceFailed)?;
+                context
+                    .validate_choice_position(next, &last.id)
+                    .map_err(|_| Refusal::SourceFailed)?;
+            }
+            next
+        };
         choices.extend(page);
+        // A terminal cursor must describe the entire offer the host received,
+        // not just agree with the revision carried by previous pages.
+        if next.is_none()
+            && mail_revision
+                .is_some_and(|revision| revision != MailChoicesCursor::revision_for(key, &choices))
+        {
+            return Err(Refusal::SourceFailed);
+        }
         if tokio::time::Instant::now() >= deadline {
             return Err(Refusal::SourceTimeout);
         }

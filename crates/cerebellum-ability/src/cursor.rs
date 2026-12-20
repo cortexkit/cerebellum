@@ -3,7 +3,9 @@
 use crate::{
     ids::validate_id,
     items::{Item, ItemKind},
+    mailboxes::MacMailPick,
     order::{compare_keys, sort_key, SortKey},
+    page::ScopeChoice,
     validate_args, BoundScope, Token, ValidatedArgs, ValidationError,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -17,6 +19,103 @@ use std::{
 
 // A maximally escaped 2048-byte id plus the digest and JSON envelope fits here.
 const MAX_CURSOR_BYTES: usize = 32 * 1024;
+
+/// Private Apple Mail helper cursor. Every page includes one, including the
+/// final page, so the host can distinguish completion from a missing cursor.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailChoicesCursor {
+    version: u8,
+    key: String,
+    revision: [u8; 32],
+    last_id: Option<String>,
+    terminal: bool,
+}
+
+impl MailChoicesCursor {
+    // Keep this version distinct from ordinary choice cursors so an older host
+    // refuses the reply rather than publishing an incomplete offer.
+    const VERSION: u8 = 2;
+
+    /// Hash the sorted, validated helper choices before label disambiguation.
+    /// The public ScopeChoice encoding omits the raw account, which must also
+    /// be bound because it can affect the final labels.
+    pub fn revision_for(key: &str, choices: &[ScopeChoice]) -> [u8; 32] {
+        let fields: Vec<_> = choices
+            .iter()
+            .map(|choice| {
+                (
+                    choice.id.as_str(),
+                    choice.label.as_str(),
+                    choice.detail.as_deref(),
+                    choice.kind,
+                    choice.account.as_deref(),
+                )
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&("apple-mail-helper-choices-v1", Token::Mail, key, fields))
+            .expect("serializable Mail choices");
+        Sha256::digest(bytes).into()
+    }
+
+    pub fn encode(
+        key: &str,
+        revision: [u8; 32],
+        last_id: Option<&str>,
+        terminal: bool,
+    ) -> Result<String, ValidationError> {
+        let cursor = Self {
+            version: Self::VERSION,
+            key: key.into(),
+            revision,
+            last_id: last_id.map(str::to_owned),
+            terminal,
+        };
+        cursor.validate(key)?;
+        Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).expect("serializable Mail cursor")))
+    }
+
+    pub fn decode(key: &str, cursor: &str) -> Result<Self, ValidationError> {
+        if cursor.len() > MAX_CURSOR_BYTES {
+            return Err(Self::invalid());
+        }
+        let bytes = URL_SAFE_NO_PAD
+            .decode(cursor)
+            .map_err(|_| Self::invalid())?;
+        let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| Self::invalid())?;
+        cursor.validate(key)?;
+        Ok(cursor)
+    }
+
+    fn validate(&self, key: &str) -> Result<(), ValidationError> {
+        if self.version != Self::VERSION
+            || key != Token::Mail.info().scope_key
+            || self.key != key
+            || self
+                .last_id()
+                .map_or(!self.terminal, |id| MacMailPick::parse(id).is_none())
+        {
+            return Err(Self::invalid());
+        }
+        Ok(())
+    }
+
+    fn invalid() -> ValidationError {
+        ValidationError::new("cursor", "invalid or mismatched Mail choices cursor")
+    }
+
+    pub fn revision(&self) -> [u8; 32] {
+        self.revision
+    }
+
+    pub fn last_id(&self) -> Option<&str> {
+        self.last_id.as_deref()
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.terminal
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1996,9 +1996,9 @@ mod tests {
         );
         assert_eq!(
             helper.request(json!({"method":"choices","token":Token::Mail,"key":"mailbox"})),
-            json!({"type":"result","value":{"choices":[
+            mail_choices_reply(json!([
                 {"id":work_pick(),"label":"Work","detail":"work@example.test"}
-            ]}})
+            ]))
         );
         assert_eq!(
             helper.request(
@@ -2095,6 +2095,32 @@ mod tests {
         helper.request(json!({"method":"choices","token":Token::Mail,"key":"mailbox"}))
     }
 
+    fn mail_choices_reply(choices: Value) -> Value {
+        use cerebellum_ability::cursor::MailChoicesCursor;
+
+        let expected: Vec<_> = choices
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|choice| ScopeChoice {
+                id: choice["id"].as_str().unwrap().into(),
+                label: choice["label"].as_str().unwrap().into(),
+                detail: choice["detail"].as_str().map(str::to_owned),
+                account: choice["account"].as_str().map(str::to_owned),
+                kind: None,
+            })
+            .collect();
+        let key = Token::Mail.info().scope_key;
+        let cursor = MailChoicesCursor::encode(
+            key,
+            MailChoicesCursor::revision_for(key, &expected),
+            expected.last().map(|choice| choice.id.as_str()),
+            true,
+        )
+        .unwrap();
+        json!({"type":"result","value":{"choices":choices,"next_cursor":cursor}})
+    }
+
     /// The desk-only report of which case decided the Mail choices; a plain
     /// failure in builds without the desk probe.
     fn desk_account_names(helper: &mut Session, expected: Value) {
@@ -2124,10 +2150,10 @@ mod tests {
         // names (which can come from the parent) and addresses.
         assert_eq!(
             mail_choices(&mut helper),
-            json!({"type":"result","value":{"choices":[
+            mail_choices_reply(json!([
                 {"id":work_pick(),"label":"Work","detail":"work@example.test"},
                 {"id":gmail_pick(),"label":"Google","detail":"me@gmail.test"}
-            ]}})
+            ]))
         );
         desk_account_names(&mut helper, json!({"source":"accounts4","hidden":4}));
         // Nothing reaches a hidden account's mail without a pick naming it.
@@ -2215,7 +2241,7 @@ mod tests {
     }
 
     fn no_mail_choices() -> Value {
-        json!({"type":"result","value":{"choices":[]}})
+        mail_choices_reply(json!([]))
     }
 
     #[test]
@@ -2514,7 +2540,9 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 mail_choices(&mut helper),
-                json!({"type":"result","value":{"choices":[{"id":gmail_pick(),"label":"Google","detail":"me@gmail.test"}]}})
+                mail_choices_reply(
+                    json!([{"id":gmail_pick(),"label":"Google","detail":"me@gmail.test"}])
+                )
             );
             assert_eq!(
                 helper.call(
@@ -2670,10 +2698,10 @@ mod tests {
         let gmail = pick(GMAIL, "Gmail", "me@gmail.test");
         assert_eq!(
             mail_choices(&mut helper),
-            json!({"type":"result","value":{"choices":[
+            mail_choices_reply(json!([
                 {"id":work,"label":"Gmail · work@example.test"},
                 {"id":gmail,"label":"Gmail · me@gmail.test"}
-            ]}})
+            ]))
         );
         let work_scope = json!({"mailbox":[work]});
         let args = json!({"id":"1"});
@@ -2711,9 +2739,9 @@ mod tests {
         accounts.execute("INSERT INTO ZACCOUNT VALUES (6, ?1, 'Gmail · work@example.test', 'different@example.test', NULL)", [REMOVED]).unwrap();
         assert_eq!(
             mail_choices(&mut helper),
-            json!({"type":"result","value":{"choices":[
+            mail_choices_reply(json!([
                 {"id":gmail,"label":"Gmail · me@gmail.test"}
-            ]}})
+            ]))
         );
         assert_eq!(
             helper.call(Token::Mail, "messages.get", args, work_scope),
@@ -2762,9 +2790,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             mail_choices(&mut helper),
-            json!({"type":"result","value":{"choices":[
+            mail_choices_reply(json!([
                 {"id":pick(GMAIL,&name,"me@gmail.test"),"label":format!("{name} · me@gmail.test")}
-            ]}})
+            ]))
         );
         assert_eq!(
             helper.call(Token::Mail, "mailboxes.list", json!({}), scope),
@@ -2794,9 +2822,9 @@ mod tests {
                 ).unwrap();
                 assert_eq!(
                     mail_choices(&mut helper),
-                    json!({"type":"result","value":{"choices":[
+                    mail_choices_reply(json!([
                         {"id":gmail_pick(),"label":"Google","detail":"me@gmail.test"}
-                    ]}}),
+                    ])),
                     "{marker:?} {name:?} {address:?}"
                 );
             }

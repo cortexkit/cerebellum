@@ -1008,13 +1008,30 @@ mod tests {
     }
 
     fn choice_reply(token: Token, labels: &[&str]) -> Reply {
+        if token == Token::Mail {
+            use cerebellum_ability::{cursor::MailChoicesCursor, page::ScopeChoice};
+
+            let [label] = labels else {
+                panic!("expected one Mail fixture account")
+            };
+            let key = token.info().scope_key;
+            let choices = [ScopeChoice {
+                id: desk_mail_pick(),
+                label: (*label).into(),
+                detail: None,
+                kind: None,
+                account: None,
+            }];
+            let revision = MailChoicesCursor::revision_for(key, &choices);
+            let cursor =
+                MailChoicesCursor::encode(key, revision, Some(&choices[0].id), true).unwrap();
+            return response(json!({"choices": choices, "next_cursor": cursor}));
+        }
         let choices: Vec<_> = labels
             .iter()
             .enumerate()
             .map(|(index, label)| {
-                let id = if token == Token::Mail && index == 0 {
-                    desk_mail_pick()
-                } else if index == 0 {
+                let id = if index == 0 {
                     BOUND.into()
                 } else {
                     format!("picked-id-{index}")

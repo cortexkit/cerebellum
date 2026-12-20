@@ -5,6 +5,7 @@ use crate::cingulate_client::{
     live_call::{CallHold, LiveCall},
     ScriptedCingulate,
 };
+use cerebellum_ability::{cursor::MailChoicesCursor, mailboxes::MacMailPick};
 use subc_protocol::{
     scope::{ScopeAttributes, ScopeKind, ScopeStamp},
     Principal,
@@ -237,9 +238,14 @@ async fn reads_every_helper_page_and_disambiguates_across_page_boundaries() {
 
 #[tokio::test]
 async fn desktop_fda_pick_needs_setup_until_permission_is_granted() {
+    let account = mail_choice("00000000-0000-0000-0000-000000000001", "Work");
     let (planes, fake) = fixture_helper(Config {
         status: PermissionStatus::PermissionMissing,
-        result: json!({"choices":[{"id":"inbox","label":"Inbox"}]}),
+        result: mail_page(
+            std::slice::from_ref(&account),
+            std::slice::from_ref(&account),
+            true,
+        ),
         ..Config::default()
     });
     let facts = facts("prefrontal");
@@ -265,9 +271,138 @@ async fn desktop_fda_pick_needs_setup_until_permission_is_granted() {
     fake.config.lock().unwrap().status = PermissionStatus::Granted;
     let choices = pick().await.unwrap();
     assert_eq!(choices.len(), 1);
-    assert_eq!(choices[0].id, "inbox");
-    assert_eq!(choices[0].label, "Inbox");
+    assert_eq!(choices[0].id, account.id);
+    assert_eq!(choices[0].label, account.label);
     assert_eq!(methods(&fake), ["status", "setup", "status", "choices"]);
+}
+
+fn mail_choice(uuid: &str, name: &str) -> ScopeChoice {
+    let address = "account@example.invalid";
+    ScopeChoice {
+        id: MacMailPick::encode(uuid, name, address).unwrap(),
+        label: name.into(),
+        detail: Some(address.into()),
+        kind: None,
+        account: Some("Fixture".into()),
+    }
+}
+
+fn mail_page(page: &[ScopeChoice], offer: &[ScopeChoice], terminal: bool) -> Value {
+    let key = Token::Mail.info().scope_key;
+    let revision = MailChoicesCursor::revision_for(key, offer);
+    let cursor = MailChoicesCursor::encode(
+        key,
+        revision,
+        page.last().map(|choice| choice.id.as_str()),
+        terminal,
+    )
+    .unwrap();
+    let choices: Vec<_> = page
+        .iter()
+        .map(|choice| {
+            let mut wire = serde_json::to_value(choice).unwrap();
+            if let Some(account) = &choice.account {
+                wire["account"] = json!(account);
+            }
+            wire
+        })
+        .collect();
+    json!({"choices": choices, "next_cursor": cursor})
+}
+
+async fn offer_mail(replies: Vec<Value>) -> (Result<Vec<ScopeChoice>, PickError>, Arc<Fake>) {
+    let (planes, fake) = fixture_helper(Config {
+        choice_replies: replies.into_iter().map(Some).collect(),
+        ..Config::default()
+    });
+    let result = planes
+        .management
+        .abilities
+        .offer_choices(
+            &planes.browser,
+            &facts("prefrontal"),
+            Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
+            Token::Mail,
+            PickRequest::Grant,
+        )
+        .await;
+    (result, fake)
+}
+
+fn assert_mail_source_refusal(result: Result<Vec<ScopeChoice>, PickError>) {
+    assert_eq!(
+        result.unwrap_err(),
+        PickError::StoreUnavailable {
+            token: Token::Mail.as_str().into(),
+            reason: "ability_source_failed",
+        }
+    );
+}
+
+#[tokio::test]
+async fn mail_choices_refuse_the_same_account_uuid_across_pages_ignoring_case() {
+    let first = mail_choice("00000000-0000-0000-0000-00000000000A", "Old");
+    let same = mail_choice("00000000-0000-0000-0000-00000000000a", "New");
+    assert!(first.id < same.id);
+    let offer = [first, same];
+    let (result, fake) = offer_mail(vec![
+        mail_page(&offer[..1], &offer, false),
+        mail_page(&offer[1..], &offer, true),
+    ])
+    .await;
+    assert_mail_source_refusal(result);
+    assert_eq!(methods(&fake), ["status", "choices", "choices"]);
+}
+
+#[tokio::test]
+async fn mail_choices_require_exact_cursor_positions_and_a_complete_offer_revision() {
+    let offer = [
+        mail_choice("00000000-0000-0000-0000-000000000001", "First"),
+        mail_choice("00000000-0000-0000-0000-000000000002", "Second"),
+    ];
+    let first = mail_page(&offer[..1], &offer, false);
+    let last = mail_page(&offer[1..], &offer, true);
+    let (result, fake) = offer_mail(vec![first.clone(), last.clone()]).await;
+    assert_eq!(
+        result
+            .unwrap()
+            .iter()
+            .map(|choice| &choice.id)
+            .collect::<Vec<_>>(),
+        [&offer[0].id, &offer[1].id]
+    );
+    assert_eq!(
+        fake.frames.lock().unwrap()[2]["cursor"],
+        first["next_cursor"]
+    );
+
+    let (result, _) = offer_mail(vec![mail_page(&[], &[], true)]).await;
+    assert!(result.unwrap().is_empty());
+
+    let mut missing = last.clone();
+    missing.as_object_mut().unwrap().remove("next_cursor");
+    let mut malformed = last.clone();
+    malformed["next_cursor"] = json!("!");
+    let mut wrong_last = last.clone();
+    wrong_last["next_cursor"] = mail_page(&offer[..1], &offer, true)["next_cursor"].clone();
+    let mut changed_fields = last;
+    changed_fields["choices"][0]["account"] = json!("Changed");
+    let changed_revision = mail_page(&offer[1..], &offer[1..], true);
+    for bad_end in [
+        missing.clone(),
+        malformed,
+        wrong_last,
+        changed_fields,
+        changed_revision,
+        mail_page(&[], &[], true),
+    ] {
+        let (result, _) = offer_mail(vec![first.clone(), bad_end]).await;
+        assert_mail_source_refusal(result);
+    }
+    for bad_single in [missing, mail_page(&offer[..1], &offer, true)] {
+        let (result, _) = offer_mail(vec![bad_single]).await;
+        assert_mail_source_refusal(result);
+    }
 }
 
 #[tokio::test]
