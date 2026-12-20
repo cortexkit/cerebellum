@@ -1,9 +1,78 @@
 //! A worker may receive temporary rows, but a permanent choice is never offered.
 
-use crate::agent_grants::GrantHolder;
+use crate::agent_grants::{AgentGrants, GrantHolder};
 use crate::authorization::{HazardClass, Severity};
 use crate::management::{offered_browser_grant_choices, BrowserGrantChoice};
 use std::collections::BTreeSet;
+
+/// Strip grant details from every reply while the store is fenced. Only replies
+/// with structural grant or consent markers get the shared recovery remedy.
+/// Returns whether the recovery remedy was applied.
+pub(crate) fn apply_pending_grant_recovery_remedy(
+    reply: &mut serde_json::Value,
+    store: &AgentGrants,
+) -> bool {
+    finalize_fenced_reply(reply, store, GrantReply::Detect) != GrantRecovery::NotApplied
+}
+
+/// A producer may know that a reply advises requesting a grant even when its
+/// wire shape does not make that explicit.
+pub(crate) fn finalize_known_grant_reply(reply: &mut serde_json::Value, store: &AgentGrants) {
+    finalize_fenced_reply(reply, store, GrantReply::Known);
+}
+
+pub(crate) enum GrantReply {
+    Detect,
+    Known,
+    /// An operation asks for consent to something other than a grant. Its
+    /// consent status alone must not replace the operation's remedy.
+    OtherConsent,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum GrantRecovery {
+    NotApplied,
+    AlreadyApplied,
+    Updated,
+}
+
+pub(crate) fn finalize_fenced_reply(
+    reply: &mut serde_json::Value,
+    store: &AgentGrants,
+    kind: GrantReply,
+) -> GrantRecovery {
+    let Some(remedy) = store.pending_recovery_remedy() else {
+        return GrantRecovery::NotApplied;
+    };
+    let mut had_grant_detail = false;
+    if let Some(detail) = reply
+        .get_mut("detail")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for field in ["grant_request", "grant", "grant_label"] {
+            had_grant_detail |= detail.remove(field).is_some();
+        }
+    }
+    let reason = reply["reason"].as_str().unwrap_or_default();
+    let grant_reply = matches!(kind, GrantReply::Known)
+        || had_grant_detail
+        || (matches!(kind, GrantReply::Detect)
+            && (reply["outcome"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("consent_")
+                || reason.starts_with("consent_")))
+        || reason.starts_with("grant_")
+        || reason == "no_grant_holder";
+    if !grant_reply {
+        GrantRecovery::NotApplied
+    } else if had_grant_detail || reply["remedy"].as_str() != Some(remedy) {
+        reply["remedy"] = serde_json::json!(remedy);
+        GrantRecovery::Updated
+    } else {
+        GrantRecovery::AlreadyApplied
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GrantCardRefusal {
@@ -19,7 +88,20 @@ impl GrantCardRefusal {
         }
     }
 
-    pub(crate) fn remedy(&self) -> &'static str {
+    pub(crate) fn pending_recovery_remedy(
+        &self,
+        store: Option<&AgentGrants>,
+    ) -> Option<&'static str> {
+        match self {
+            Self::NoGrantHolder => None,
+            Self::GrantStoreUnavailable => store.and_then(AgentGrants::pending_recovery_remedy),
+        }
+    }
+
+    pub(crate) fn remedy(&self, store: Option<&AgentGrants>) -> &'static str {
+        if let Some(remedy) = self.pending_recovery_remedy(store) {
+            return remedy;
+        }
         match self {
             Self::NoGrantHolder => {
                 "call from an admitted agent head or worker that can hold the permission"
@@ -30,11 +112,18 @@ impl GrantCardRefusal {
         }
     }
 
-    pub(crate) fn apply_to_reply(&self, reply: &mut serde_json::Value) {
+    pub(crate) fn apply_to_reply(
+        &self,
+        reply: &mut serde_json::Value,
+        store: Option<&AgentGrants>,
+    ) {
         reply["outcome"] = serde_json::json!("consent_unavailable");
         reply.as_object_mut().unwrap().remove("ask_id");
         reply["detail"]["reason"] = serde_json::json!(self.reason());
-        reply["remedy"] = serde_json::json!(self.remedy());
+        reply["remedy"] = serde_json::json!(self.remedy(store));
+        if let Some(store) = store {
+            apply_pending_grant_recovery_remedy(reply, store);
+        }
     }
 }
 

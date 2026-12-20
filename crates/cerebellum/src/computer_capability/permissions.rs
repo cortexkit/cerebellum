@@ -205,7 +205,7 @@ fn refuse_missing(
         }
         let (permission, _label) = match service {
             PermissionService::Accessibility | PermissionService::PostEvent => {
-                ("accessibility", "Accessibility")
+                ("accessibility", running_accessibility_pane_name())
             }
             PermissionService::ScreenRecording => ("screen_recording", "Screen Recording"),
             PermissionService::InputMonitoring | PermissionService::RawHidObservation => {
@@ -228,9 +228,82 @@ fn refuse_missing(
     })
 }
 
+/// The name of the System Settings > Privacy & Security pane that grants the
+/// accessibility permission, for the given macOS major version. macOS 27
+/// renamed the pane that macOS 26 and earlier call "Accessibility". When the
+/// version could not be read, both names are given rather than a guess.
+pub(super) fn accessibility_pane_name(macos_major: Option<u32>) -> &'static str {
+    match macos_major {
+        Some(major) if major >= 27 => "Device Control and Data Access",
+        Some(_) => "Accessibility",
+        None => "Device Control and Data Access (called Accessibility before macOS 27)",
+    }
+}
+
+/// The running macOS major version, read once; `None` on other platforms or
+/// when the version could not be read.
+fn running_macos_major() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        static MACOS_MAJOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        *MACOS_MAJOR.get_or_init(|| cerebellum_macos::macos_major_version().ok())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// The accessibility pane name to show in refusals on this host. On macOS it
+/// follows the running version. Other platforms keep the wording they have
+/// always shown.
+pub(super) fn running_accessibility_pane_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        accessibility_pane_name(running_macos_major())
+    } else {
+        "Accessibility"
+    }
+}
+
+/// The remedy when the application-state reader reports that this module may
+/// not read other applications' accessibility trees, for the operating system
+/// named as in `std::env::consts::OS`. Taking the OS as a value lets every
+/// platform's wording be tested on any host.
+pub(super) fn accessibility_regrant_remedy(os: &str, macos_major: Option<u32>) -> String {
+    match (os, macos_major) {
+        ("macos", Some(_)) => format!(
+            "On macOS, this module may not read other applications' accessibility trees; the \
+             {} permission must be granted to it again",
+            accessibility_pane_name(macos_major)
+        ),
+        ("macos", None) => format!(
+            "On macOS, this module may not read other applications' accessibility trees; grant \
+             it access again in {}",
+            accessibility_pane_name(None)
+        ),
+        ("windows", _) => WINDOWS_PERMISSION_REMEDY.to_string(),
+        // The Linux AT-SPI reader never reports a refused permission (it reports
+        // an unreadable or vanished application instead), so Linux and any other
+        // platform get a sentence that names no operating system facility.
+        _ => "this module may not read other applications' accessibility trees; restore that \
+              access in the desktop session, then read again"
+            .to_string(),
+    }
+}
+
+/// `accessibility_regrant_remedy` for the running host.
+pub(super) fn running_accessibility_regrant_remedy() -> String {
+    accessibility_regrant_remedy(std::env::consts::OS, running_macos_major())
+}
+
+/// What to do on Windows when a permission or an accessibility read is refused.
+const WINDOWS_PERMISSION_REMEDY: &str = "On Windows, run cerebellum and the target app without \
+     administrator privileges in the same interactive desktop session, then restart cerebellum; \
+     if the permission is still unavailable, report it";
+
 #[cfg(target_os = "windows")]
 fn missing_permission_remedy(_service: PermissionService, _label: &str) -> String {
-    "On Windows, run cerebellum and the target app without administrator privileges in the same interactive desktop session, then restart cerebellum; if the permission is still unavailable, report it".to_string()
+    WINDOWS_PERMISSION_REMEDY.to_string()
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]

@@ -95,9 +95,9 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             json!(["timed", "each_action"]),
             json!("each_action"),
             json!({
-                "open": {"value": "timed", "line": "One approval lets an agent use your mouse in an app for 30 minutes"},
-                "balanced": {"value": "timed", "line": "One approval lets an agent use your mouse in an app for 30 minutes"},
-                "careful": {"value": "timed", "line": "One approval lets an agent use your mouse in an app for 30 minutes"},
+                "open": {"value": "timed", "line": "One approval allows use of your mouse in an app for 30 minutes"},
+                "balanced": {"value": "timed", "line": "One approval allows use of your mouse in an app for 30 minutes"},
+                "careful": {"value": "timed", "line": "One approval allows use of your mouse in an app for 30 minutes"},
                 "locked": {"value": "each_action", "line": "Each use of your mouse asks you"},
             }),
         ),

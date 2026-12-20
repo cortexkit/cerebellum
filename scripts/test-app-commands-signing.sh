@@ -114,10 +114,11 @@ expect "stage.sh signs the module with the identifier ck-cerebellum" 0 "" \
   grep -q '^DEPLOYED_NAME="ck-cerebellum"$' "$STAGE"
 
 # release-build.sh answers the question the signers ask from the key it binds.
+source "$SCRIPT_DIR/release/clean-env.sh"
 bound_line="$(grep -c '^export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=' "$REPO/scripts/release-build.sh" || true)"
 want=no
 [ "$bound_line" = 0 ] || want=yes
-expect_lines "release-build.sh --app-commands-bound follows the key it binds" "$want" \
+expect_lines "release-build.sh --app-commands-bound follows the key it binds" "$want"$'\n'"$RELEASE_SUCCESS_MARKER" \
   env -i PATH="$PATH" HOME="$HOME" bash --noprofile --norc "$REPO/scripts/release-build.sh" --app-commands-bound
 
 # --- The signature proofs, on macOS. ---

@@ -118,6 +118,17 @@ pub struct Event {
     detail: String,
 }
 
+impl Event {
+    pub fn step(&self) -> &'static str {
+        self.step
+    }
+
+    /// The failure detail or note; a successful step reads "ok".
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
 impl fmt::Display for Event {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

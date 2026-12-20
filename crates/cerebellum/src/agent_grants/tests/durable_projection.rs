@@ -163,7 +163,9 @@ fn answer_timed(
 ) -> Result<BrowserAnswerWrite, AgentGrantStoreError> {
     let now = store.now_ms();
     let time = store.observe_website_time();
-    let deadline = time.deadline(&time, now).unwrap();
+    let deadline = time
+        .deadline(&time, time.arrival_ns(), now, time.accepted_ms())
+        .unwrap();
     row.expires_at_ms = Some(deadline.wall_ms);
     store.apply_browser_answer(vec![(row, admission)], Some(now), now, Some(&deadline))
 }
@@ -374,7 +376,8 @@ fn a_timed_answer_replacing_always_empties_the_file_and_stale_answers_cannot_ret
 
     let before_restart = {
         let time = store.observe_website_time();
-        time.deadline(&time, T + 1).unwrap()
+        time.deadline(&time, time.arrival_ns(), T + 1, time.accepted_ms())
+            .unwrap()
     };
     drop(store);
     let legacy = failed_legacy();
@@ -561,7 +564,8 @@ fn interleaved_rows_keep_their_order_even_on_a_failed_write() {
     let original = state.clone();
     for refuse in [true, false] {
         fixture.storage.fail.store(refuse, Ordering::Relaxed);
-        let result = store.save_without_temporary_websites(&mut state);
+        let result =
+            store.save_without_temporary_websites(&mut state, GrantWriteDirection::Widening);
         assert_eq!(state, original);
         assert_eq!(result.is_err(), refuse);
         if refuse {

@@ -11,10 +11,10 @@ use serde_json::{json, Value};
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 use subc_protocol::Principal;
 
-use super::card::{consent_request, phone_visible, CardKind, CardRequest};
+use super::card::{fixtures::FixtureCard, phone_visible, CardKind, CardRequest, GrantCardRequest};
 use super::desk::{
-    pending_reply, Apply, ConsentDesk, DrainReport, Ending, FileRegistryStore, InCall, LetGo,
-    NoCard, RaisedCard, RegistryStore, CINGULATE_RAISED_FORMAT,
+    pending_reply, Apply, ConsentDesk, DeskSession, DrainReport, Ending, FileRegistryStore, InCall,
+    LetGo, NoCard, RaisedCard, RegistryStore, CINGULATE_RAISED_FORMAT,
 };
 use super::double::{
     vector, vector_reply, vector_result, Reply, ScriptedCingulate, DETACH_PENDING, DETACH_SETTLED,
@@ -327,8 +327,8 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
 /// How long the user-browser site card waits, as `user_browser` enforces it.
 const USER_BROWSER_SITE_DEADLINE: Duration = crate::user_browser::CONSENT_DEADLINE;
 
-fn request_for(kind: CardKind, body: &Value, deadline: Duration) -> CardRequest {
-    consent_request(kind, body, deadline, Some(GOLDEN_CALL_KEY), None)
+fn request_for(kind: CardKind, body: &Value, deadline: Duration) -> FixtureCard {
+    FixtureCard::from_body(kind, body, deadline, Some(GOLDEN_CALL_KEY), None)
         .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"))
 }
 
@@ -466,6 +466,7 @@ fn single_use_is_negotiated_only_for_login_cards_across_all_kinds() {
                     card_presence: false,
                     transient_preview_once: false,
                     deny_revoke_check: false,
+                    answer_uptime: false,
                 },
             ] {
                 let card = request_for(kind, &body, deadline).for_features(features);
@@ -585,10 +586,10 @@ fn generic_body_rejects_at_console_even_when_null() {
         .into_iter()
         .find(|(kind, ..)| *kind == CardKind::Takeover)
         .unwrap();
-    assert!(consent_request(CardKind::Takeover, &body, deadline, None, None).is_ok());
+    assert!(GrantCardRequest::takeover(&body, deadline, None, None).is_ok());
     for value in [Value::Null, Value::from("mac-1")] {
         body["params"]["at_console"] = value;
-        assert!(consent_request(CardKind::Takeover, &body, deadline, None, None).is_err());
+        assert!(GrantCardRequest::takeover(&body, deadline, None, None).is_err());
     }
 }
 
@@ -598,7 +599,7 @@ fn generic_body_rejects_at_console_even_when_null() {
 fn an_unfit_call_key_is_left_off_the_card() {
     let (kind, _, body, deadline) = todays_cards().remove(0);
     let request =
-        consent_request(kind, &body, deadline, Some("bad\nkey"), Some("dedup-1")).unwrap();
+        FixtureCard::from_body(kind, &body, deadline, Some("bad\nkey"), Some("dedup-1")).unwrap();
     assert!(request.params.get("requester_ref").is_none());
     assert_eq!(request.params["dedup_key"], "dedup-1");
 }
@@ -637,10 +638,13 @@ fn live_call(scope_ref: &str) -> (LiveCall, Arc<TestHold>) {
 }
 
 /// The card Cingulate served its vectors for (an app card offering
-/// `allow_once` and `deny`), as a request of `kind`.
-fn vector_card(kind: CardKind) -> CardRequest {
+/// `allow_once` and `deny`), as a request of `kind`. This skips the
+/// per-family payload checks on purpose: one vendored app-shaped body stands
+/// in for every kind here, and the vendored vectors carry ids no cerebellum
+/// producer emits. Those checks are tested in `family_checks`.
+fn vector_card(kind: CardKind) -> FixtureCard {
     let body = json!({"params": vector("cerebellum-ref-request.json")["params"]});
-    consent_request(
+    FixtureCard::from_wire_vector(
         kind,
         &body,
         Duration::from_secs(60),
@@ -648,6 +652,62 @@ fn vector_card(kind: CardKind) -> CardRequest {
         None,
     )
     .unwrap()
+}
+
+impl DeskSession<'_> {
+    pub(super) async fn raise_fixture(
+        &mut self,
+        card: FixtureCard,
+        subject: &str,
+    ) -> Result<String, Ending> {
+        match card {
+            FixtureCard::Grant(card) => {
+                let store =
+                    crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()));
+                self.raise_grant(card, subject, &store, false).await
+            }
+            FixtureCard::Ordinary(card) => self.raise(card, subject).await,
+        }
+    }
+}
+
+#[test]
+fn ordinary_builders_refuse_a_grant_familys_payload() {
+    let (_, _, website, deadline) = todays_cards()
+        .into_iter()
+        .find(|(kind, ..)| *kind == CardKind::WebsiteAccessInCall)
+        .unwrap();
+    assert!(
+        CardRequest::login_import(&website, deadline, None, None).is_err(),
+        "an ordinary login builder accepted a unified-grant website offer"
+    );
+}
+
+#[test]
+fn grant_builders_refuse_an_ordinary_familys_payload() {
+    let (_, _, login, deadline) = todays_cards()
+        .into_iter()
+        .find(|(kind, ..)| *kind == CardKind::LoginImport)
+        .unwrap();
+    assert!(
+        GrantCardRequest::website_access_in_call(&login, deadline, None, None).is_err(),
+        "a unified-grant website builder accepted an ordinary login offer"
+    );
+}
+
+// Wrong-family sends are compile-fail tests on GrantCardRequest. Check that
+// each legacy builder supplies the correct type and local kind as well.
+#[test]
+fn legacy_builders_fix_their_card_kind_and_family() {
+    for (kind, _, body, deadline) in todays_cards() {
+        let card = request_for(kind, &body, deadline);
+        assert_eq!(card.kind, kind);
+        assert_eq!(
+            matches!(card, FixtureCard::Grant(_)),
+            kind.requires_agent_grant_store(),
+            "{kind:?}"
+        );
+    }
 }
 
 fn answered() -> Value {
@@ -677,7 +737,7 @@ async fn a_raised_card_is_the_vector_request_and_is_remembered() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::AppControl), "com.apple.TextEdit")
+        .raise_fixture(vector_card(CardKind::AppControl), "com.apple.TextEdit")
         .await
         .unwrap();
     assert_eq!(id, "el_1");
@@ -711,7 +771,7 @@ async fn an_app_card_join_replaces_the_registry_entry_across_sessions() {
     let mut joiner = desk.session(&second).await.unwrap();
 
     let id = origin
-        .raise(vector_card(CardKind::AppControl), "com.apple.TextEdit")
+        .raise_fixture(vector_card(CardKind::AppControl), "com.apple.TextEdit")
         .await
         .unwrap();
     origin.get(&id).await.unwrap();
@@ -720,7 +780,7 @@ async fn an_app_card_join_replaces_the_registry_entry_across_sessions() {
     assert!(original.lifecycle.answered);
 
     let joined = joiner
-        .raise(vector_card(CardKind::AppControl), "com.apple.TextEdit")
+        .raise_fixture(vector_card(CardKind::AppControl), "com.apple.TextEdit")
         .await
         .unwrap();
     assert_eq!(joined, id);
@@ -740,7 +800,7 @@ async fn every_card_kind_is_raised_with_cingulate() {
         let request = request_for(kind, &body, deadline);
         let expected = request.params.clone();
         let mut session = desk.session(&live).await.unwrap();
-        session.raise(request, name).await.unwrap();
+        session.raise_fixture(request, name).await.unwrap();
         assert_eq!(
             cingulate.calls(),
             vec![(wire::CONSENT_REQUEST.to_string(), expected)],
@@ -764,7 +824,7 @@ async fn an_answer_inside_the_park_is_answered_in_the_call() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::AppControl), "app")
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
         .await
         .unwrap();
     let ending = session
@@ -808,7 +868,7 @@ async fn an_unanswered_park_detaches_and_is_pending_with_a_wake() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::AppControl), "app")
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
         .await
         .unwrap();
     let ending = session
@@ -837,7 +897,9 @@ async fn single_use_login_answers_stay_attached_and_timeouts_detach_before_pendi
         cards_with_standing(true)
             .into_iter()
             .find(|(kind, _, _, _)| *kind == CardKind::LoginCapture)
-            .map(|(kind, name, body, deadline)| (request_for(kind, &body, deadline), name))
+            .map(|(kind, name, body, deadline)| {
+                (request_for(kind, &body, deadline).ordinary(), name)
+            })
             .unwrap()
     };
     let features = Some(super::features::CingulateFeatures {
@@ -849,6 +911,7 @@ async fn single_use_login_answers_stay_attached_and_timeouts_detach_before_pendi
         card_presence: false,
         transient_preview_once: false,
         deny_revoke_check: false,
+        answer_uptime: false,
     });
 
     let cingulate = ScriptedCingulate::new();
@@ -939,7 +1002,7 @@ async fn a_card_settled_at_detach_is_answered_in_the_call() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::AppControl), "app")
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
         .await
         .unwrap();
     let ending = session
@@ -973,7 +1036,7 @@ async fn an_undetached_card_is_withdrawn_and_undeliverable() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::AppControl), "app")
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
         .await
         .unwrap();
     let ending = session
@@ -1005,7 +1068,7 @@ async fn another_detach_refusal_is_a_typed_ending() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::AppControl), "app")
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
         .await
         .unwrap();
     let ending = session
@@ -1048,7 +1111,7 @@ async fn a_cancelled_call_withdraws_its_card() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::AppControl), "app")
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
         .await
         .unwrap();
     let ending = session
@@ -1077,7 +1140,7 @@ async fn a_cancelled_call_of_a_bound_conversation_detaches_its_card() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::AppControl), "app")
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
         .await
         .unwrap();
     let ending = session
@@ -1113,7 +1176,7 @@ async fn a_closed_route_withdraws_its_card() {
     let (live, hold) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::AppControl), "app")
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
         .await
         .unwrap();
     let closer = {
@@ -1173,7 +1236,7 @@ async fn a_detached_card_settled_later_is_picked_up_on_the_next_call() {
         let (first, _) = live_call("sc_head_alf");
         let mut session = desk.session(&first).await.unwrap();
         let id = session
-            .raise(vector_card(CardKind::AppControl), "app")
+            .raise_fixture(vector_card(CardKind::AppControl), "app")
             .await
             .unwrap();
         let ending = session
@@ -1217,7 +1280,7 @@ async fn an_answer_to_a_card_cerebellum_did_not_raise_mints_nothing() {
         let (other, _) = live_call("sc_other");
         let mut session = desk.session(&other).await.unwrap();
         session
-            .raise(vector_card(CardKind::AppControl), "app")
+            .raise_fixture(vector_card(CardKind::AppControl), "app")
             .await
             .unwrap();
     }
@@ -1265,7 +1328,10 @@ async fn a_late_login_approval_is_used_once_and_reported() {
     {
         let mut session = desk.session(&first).await.unwrap();
         let id = session
-            .raise(vector_card(CardKind::LoginImport), "import:https://x.com")
+            .raise(
+                vector_card(CardKind::LoginImport).ordinary(),
+                "import:https://x.com",
+            )
             .await
             .unwrap();
         session
@@ -1339,7 +1405,7 @@ async fn a_crash_between_apply_and_ack_reapplies_once_without_duplicating() {
         let (live, _) = live_call("sc_head_alf");
         let mut session = desk.session(&live).await.unwrap();
         session
-            .raise(vector_card(CardKind::AppControl), "app")
+            .raise_fixture(vector_card(CardKind::AppControl), "app")
             .await
             .unwrap();
     }
@@ -1569,7 +1635,7 @@ async fn a_refused_raise_is_a_typed_ending() {
         let (live, _) = live_call("sc_head_alf");
         let mut session = desk.session(&live).await.unwrap();
         let raised = session
-            .raise(vector_card(CardKind::AppControl), "app")
+            .raise_fixture(vector_card(CardKind::AppControl), "app")
             .await;
         assert_eq!(raised, Err(ending), "{code}");
         assert_eq!(desk.raised("el_1"), None, "{code}");
@@ -1730,7 +1796,7 @@ async fn a_held_card_answered_in_the_wait_is_the_answer() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::UserBrowserSite), "site")
+        .raise_fixture(vector_card(CardKind::UserBrowserSite), "site")
         .await
         .unwrap();
     let ending = session
@@ -1762,7 +1828,7 @@ async fn a_held_card_that_expires_is_forgotten_and_never_detached() {
     {
         let mut session = desk.session(&live).await.unwrap();
         let id = session
-            .raise(vector_card(CardKind::UserBrowserSite), "site")
+            .raise_fixture(vector_card(CardKind::UserBrowserSite), "site")
             .await
             .unwrap();
         let ending = session
@@ -1804,7 +1870,7 @@ async fn a_held_card_detaches_on_timeout_and_withdraws_on_cancellation() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::UserBrowserSite), "site")
+        .raise_fixture(vector_card(CardKind::UserBrowserSite), "site")
         .await
         .unwrap();
     let ending = session
@@ -1822,7 +1888,7 @@ async fn a_held_card_detaches_on_timeout_and_withdraws_on_cancellation() {
     let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise(vector_card(CardKind::UserBrowserSite), "site")
+        .raise_fixture(vector_card(CardKind::UserBrowserSite), "site")
         .await
         .unwrap();
     let ending = session
@@ -1855,7 +1921,12 @@ async fn a_card_asked_ahead_is_detached_at_once_and_never_awaited() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let id = session
-        .raise_detached(vector_card(CardKind::WebsiteAccessInAdvance), "site")
+        .raise_grant(
+            vector_card(CardKind::WebsiteAccessInAdvance).grant(),
+            "site",
+            &crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into())),
+            true,
+        )
         .await
         .unwrap();
     assert_eq!(id, "el_1");
@@ -1881,7 +1952,10 @@ async fn a_card_asked_ahead_that_cannot_be_detached_is_withdrawn() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     let raised = session
-        .raise_detached(vector_card(CardKind::ProfileReidentification), "rebind")
+        .raise_detached(
+            vector_card(CardKind::ProfileReidentification).ordinary(),
+            "rebind",
+        )
         .await;
     assert_eq!(raised, Err(Ending::DeliveryFailed));
     assert_eq!(
@@ -1902,7 +1976,10 @@ async fn a_card_asked_ahead_that_cannot_be_detached_is_withdrawn() {
     let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
     let mut session = desk.session(&live).await.unwrap();
     let raised = session
-        .raise_detached(vector_card(CardKind::StuckProfileClearance), "clear")
+        .raise_detached(
+            vector_card(CardKind::StuckProfileClearance).ordinary(),
+            "clear",
+        )
         .await;
     assert_eq!(raised, Err(Ending::NotPutToAnyone));
     assert_eq!(cingulate.methods(), vec![wire::CONSENT_REQUEST]);
@@ -1933,7 +2010,7 @@ async fn a_withdrawal_refused_as_gone_forgets_the_card() {
         let (live, _) = live_call("sc_head_alf");
         let mut session = desk.session(&live).await.unwrap();
         let id = session
-            .raise(vector_card(CardKind::AppControl), "app")
+            .raise_fixture(vector_card(CardKind::AppControl), "app")
             .await
             .unwrap();
         let withdrawal = session.withdraw(&id).await;
@@ -1966,7 +2043,7 @@ async fn a_settlement_with_no_record_is_acked_without_effect() {
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
     session
-        .raise(vector_card(CardKind::LoginImport), "login")
+        .raise(vector_card(CardKind::LoginImport).ordinary(), "login")
         .await
         .unwrap();
     let report = session
@@ -2040,7 +2117,7 @@ async fn the_registry_file_is_versioned_and_survives_a_restart() {
         let (live, _) = live_call("sc_head_alf");
         let mut session = desk.session(&live).await.unwrap();
         session
-            .raise(vector_card(CardKind::LoginCapture), "login")
+            .raise(vector_card(CardKind::LoginCapture).ordinary(), "login")
             .await
             .unwrap();
     }
@@ -2193,13 +2270,13 @@ async fn unapplied_lists_one_sessions_open_cards() {
     desk.session(&alf)
         .await
         .unwrap()
-        .raise(vector_card(CardKind::AppControl), "app")
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
         .await
         .unwrap();
     desk.session(&other)
         .await
         .unwrap()
-        .raise(vector_card(CardKind::AppControl), "app")
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
         .await
         .unwrap();
     let ids = |live: &LiveCall| -> Vec<String> {
@@ -2232,7 +2309,7 @@ async fn rename_cleanup_consent_cards_follow_alias_and_epoch_boundary() {
         desk.session(&live)
             .await
             .unwrap()
-            .raise(vector_card(CardKind::AppControl), "app")
+            .raise_fixture(vector_card(CardKind::AppControl), "app")
             .await
             .unwrap();
         let owner = serde_json::to_string(&subc_protocol::Principal::Reserved {
@@ -2365,6 +2442,8 @@ fn every_kind_has_one_subject_and_kinds_never_collide() {
 }
 
 mod agent_permission_cards;
+mod answer_uptime_samples;
+mod family_checks;
 mod features;
 mod no_expiry;
 mod secret_use;

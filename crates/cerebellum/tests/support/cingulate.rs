@@ -45,6 +45,7 @@ impl Default for ScriptedCarrier {
 
 #[derive(Default)]
 struct ScriptState {
+    clock: Option<Arc<cerebellum_core::clock::SystemClock>>,
     queued: std::collections::VecDeque<ScriptedAnswer>,
     waiting: std::collections::VecDeque<(String, tokio::sync::oneshot::Sender<Value>)>,
     records: std::collections::BTreeMap<String, Value>,
@@ -117,14 +118,17 @@ impl ScriptedCarrier {
         let Some((id, sender)) = state.waiting.pop_front() else {
             return false;
         };
-        let record = fixture_record(&id, outcome);
+        let record = fixture_record(&id, outcome, state.clock.as_deref());
         state.records.insert(id, record.clone());
         let _ = sender.send(record);
         true
     }
 
     pub fn answer_unraised(&self, id: &str, decision: &str) {
-        self.state.lock().unwrap().records.insert(id.into(), fixture_record(id, ScriptedAnswer::Answered(json!({"decision":decision}))));
+        let mut state = self.state.lock().unwrap();
+        let outcome = ScriptedAnswer::Answered(json!({"decision":decision}));
+        let record = fixture_record(id, outcome, state.clock.as_deref());
+        state.records.insert(id.into(), record);
     }
 
     pub fn answer_id(&self, id: &str, outcome: ScriptedAnswer) -> bool {
@@ -132,7 +136,7 @@ impl ScriptedCarrier {
         if !state.records.contains_key(id) {
             return false;
         }
-        let record = fixture_record(id, outcome);
+        let record = fixture_record(id, outcome, state.clock.as_deref());
         state.records.insert(id.into(), record.clone());
         if let Some(index) = state.waiting.iter().position(|(waiting, _)| waiting == id) {
             let (_, sender) = state.waiting.remove(index).unwrap();
@@ -155,7 +159,11 @@ impl ScriptedCarrier {
             }
         };
         let path = root.join("registry.json");
-        self.state.lock().unwrap().namespace = root.file_name().unwrap().to_string_lossy().into_owned();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.namespace = root.file_name().unwrap().to_string_lossy().into_owned();
+            state.clock = Some(Arc::clone(planes.lease_clock()));
+        }
         fixtures().lock().unwrap().insert(
             Arc::as_ptr(&planes.management) as usize,
             Arc::downgrade(&self.state),
@@ -325,7 +333,8 @@ impl cerebellum::cingulate_client::route::CingulateOpener for FixtureOpener {
     }
 }
 
-fn fixture_record(id: &str, outcome: ScriptedAnswer) -> Value {
+fn fixture_record(id: &str, outcome: ScriptedAnswer, clock: Option<&cerebellum_core::clock::SystemClock>) -> Value {
+    use cerebellum_core::clock::MonotonicClock;
     match outcome {
         ScriptedAnswer::Answered(body) => {
             if let Some(answer) = body.get("secret_use_answer") {
@@ -334,6 +343,13 @@ fn fixture_record(id: &str, outcome: ScriptedAnswer) -> Value {
                 let mut record = json!({"elicitation_id":id,"state":"answered","answered_choice_id":body["decision"]});
                 if let Some(answered_at_ms) = body.get("answered_at_ms") {
                     record["answered_at_ms"] = answered_at_ms.clone();
+                }
+                // Stamp acceptance once. Neither awaiting an answer nor replaying
+                // the saved record starts a new permission window.
+                if let Some(stamp) = body.get("answered_uptime_ms") {
+                    record["answered_uptime_ms"] = stamp.clone();
+                } else if let Some(clock) = clock {
+                    record["answered_uptime_ms"] = json!(clock.suspend_inclusive_now().as_nanos() / 1_000_000);
                 }
                 record
             }
@@ -355,6 +371,7 @@ impl cerebellum::cingulate_client::route::CingulateRoute for FixtureRoute {
             card_presence: false,
             transient_preview_once: false,
             deny_revoke_check: false,
+            answer_uptime: true,
         })
     }
     fn call<'a>(
@@ -386,7 +403,7 @@ impl cerebellum::cingulate_client::route::CingulateRoute for FixtureRoute {
                     state.questions.push(json!({"id":id,"params":params}));
                     let record = state.queued.pop_front().map_or_else(
                         || json!({"elicitation_id":id,"state":"pending"}),
-                        |answer| fixture_record(&id, answer),
+                        |answer| fixture_record(&id, answer, state.clock.as_deref()),
                     );
                     state.records.insert(id.clone(), record);
                     Ok(json!({"elicitation_id":id}))

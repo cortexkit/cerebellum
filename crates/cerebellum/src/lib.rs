@@ -1700,6 +1700,9 @@ fn watch_retained_consent_scopes(planes: &Planes, writer: &mpsc::Sender<Frame>) 
 /// - A lower epoch than one seen is an ended session: refused `scope_ended`,
 ///   the daemon's own code for an epoch that is not the live one, and never
 ///   bound.
+/// - An admitted flow bind acting for another agent than the flow's last bind
+///   at this epoch ends the previous agent's conversation the same way (see
+///   [`scope_watch::ScopeRevocation::note_flow_acting`]).
 ///
 /// Anything that is not a stamped bind passes untouched.
 async fn scope_epoch_admits_bind(
@@ -1717,6 +1720,7 @@ async fn scope_epoch_admits_bind(
     else {
         return Ok(true);
     };
+    let flow_carrier = cerebellum_core::identity::flow_carrier_admitted(&stamp, &principal);
     let conversation_key = if RouteSurface::from_target(&target) == RouteSurface::Tools
         && principal
             .as_ref()
@@ -1726,7 +1730,7 @@ async fn scope_epoch_admits_bind(
             return Ok(true); // Let route.bind refuse it without tracking an epoch.
         }
         Some(cerebellum_core::identity::runner_conversation_key(&stamp))
-    } else if cerebellum_core::identity::flow_carrier_admitted(&stamp, &principal) {
+    } else if flow_carrier {
         cerebellum_core::identity::flow_conversation_key(&stamp)
     } else if cerebellum_core::principal::admits_session_calls(&principal) {
         Some(identity.session)
@@ -1761,7 +1765,7 @@ async fn scope_epoch_admits_bind(
         return Ok(true);
     }
     match planes.scopes.note_bind(&stamp, conversation_key.as_deref()) {
-        scope_watch::BindEpoch::Current => Ok(true),
+        scope_watch::BindEpoch::Current => {}
         scope_watch::BindEpoch::Advanced {
             ended_conversations,
         } => {
@@ -1778,25 +1782,7 @@ async fn scope_epoch_admits_bind(
             // Every lower epoch's session has ended, whether or not a route of
             // it is still bound: forget the cards they raised, here only.
             consent_drain::forget_sessions_before(planes, &stamp);
-            for conversation_key in &ended_conversations {
-                planes
-                    .management
-                    .end_browser_conversation(conversation_key)
-                    .await;
-                planes.management.end_conversation(conversation_key);
-                planes.image_handles.end_conversation(conversation_key);
-                forget_conversation_cards(planes, conversation_key);
-                if let Some(config) = planes.browser_config.as_ref() {
-                    if let Some(finish) = planes.sessions.begin_teardown_route(
-                        conversation_key,
-                        browser_session::BrowserSessionTerminalOutcome::ScopeRevoked,
-                        config,
-                    ) {
-                        tokio::task::spawn_blocking(finish);
-                    }
-                }
-            }
-            Ok(true)
+            scope_watch::end_conversations_at_bind(planes, &ended_conversations).await;
         }
         scope_watch::BindEpoch::Stale { current } => {
             let refusal = build_error_frame(
@@ -1813,9 +1799,17 @@ async fn scope_epoch_admits_bind(
             )
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, refusal).await?;
-            Ok(false)
+            return Ok(false);
         }
     }
+    // A flow re-pointed to another agent, or no longer delegating, at the same
+    // epoch: the previous agent's browser and grants end with its routes.
+    let previous = conversation_key
+        .as_deref()
+        .filter(|_| flow_carrier)
+        .and_then(|key| planes.scopes.note_flow_acting(&stamp, key));
+    scope_watch::end_conversations_at_bind(planes, &previous).await;
+    Ok(true)
 }
 
 /// Forget the consent cards an ended conversation's sessions have open, here
@@ -2123,6 +2117,7 @@ struct ShutdownTeardownState {
     user_browser: user_browser_bridge::UserBrowserBridge,
     sessions: browser_session::BrowserSessions,
     browser: Option<BrowserConfig>,
+    agent_grants: Arc<agent_grants::AgentGrants>,
     // Its in-use marker is removed last, once nothing more can be delivered.
     private_content: Arc<private_content::PrivateContent>,
     idle_enforcer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -2142,22 +2137,20 @@ impl Drop for MarkTeardownFinished {
 
 impl ShutdownTeardown {
     fn new(
-        sessions: browser_session::BrowserSessions,
+        planes: &Planes,
         browser: Option<BrowserConfig>,
         idle_enforcer: Option<tokio::task::JoinHandle<()>>,
         cursor: Option<computer_capability::cursor::Coordinator>,
-        user_browser: user_browser_bridge::UserBrowserBridge,
-        private_content: Arc<private_content::PrivateContent>,
-        browser_resumes: Arc<browser_held::Tasks>,
     ) -> Self {
         let (finished, _) = tokio::sync::watch::channel(false);
         Self(Arc::new(ShutdownTeardownState {
-            browser_resumes,
+            browser_resumes: Arc::clone(&planes.browser_resumes),
             cursor,
-            user_browser,
-            sessions,
+            user_browser: planes.user_browser.clone(),
+            sessions: planes.sessions.clone(),
             browser,
-            private_content,
+            agent_grants: Arc::clone(planes.management.agent_grants()),
+            private_content: Arc::clone(&planes.private_content),
             idle_enforcer: std::sync::Mutex::new(idle_enforcer),
             started: std::sync::atomic::AtomicBool::new(false),
             finished,
@@ -2201,6 +2194,9 @@ impl ShutdownTeardown {
                 });
                 let resumes = finished.0.browser_resumes.stop_and_join(resume_deadline);
                 let _ = tokio::join!(browser, resumes);
+                let grants = Arc::clone(&finished.0.agent_grants);
+                let _ =
+                    tokio::task::spawn_blocking(move || grants.retry_cleanup_on_shutdown()).await;
                 // Serving has stopped, so no further reply can be delivered:
                 // a clean ending may now tell the next start that every mark
                 // reached disk. A crash never gets here and leaves the marker.
@@ -2369,13 +2365,10 @@ fn prepare_module(
         })
     });
     let teardown = ShutdownTeardown::new(
-        planes.sessions.clone(),
+        &planes,
         browser_config.clone(),
         idle_enforcer,
         planes_cursor(&planes),
-        planes.user_browser.clone(),
-        Arc::clone(&planes.private_content),
-        Arc::clone(&planes.browser_resumes),
     );
     module_runtime::Prepared {
         planes,
@@ -2496,13 +2489,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let teardown = ShutdownTeardown::new(
-        planes.sessions.clone(),
+        &planes,
         browser_config.cloned(),
         idle_enforcer,
         planes_cursor(&planes),
-        planes.user_browser.clone(),
-        Arc::clone(&planes.private_content),
-        Arc::clone(&planes.browser_resumes),
     );
     serve_then_tear_down(read_half, write_half, config, planes, &teardown).await
 }

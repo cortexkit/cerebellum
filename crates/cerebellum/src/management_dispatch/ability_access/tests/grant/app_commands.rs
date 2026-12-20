@@ -223,11 +223,7 @@ async fn app_command_choices_and_confirmed_grant_reach_only_the_guarded_handler(
 
     let (writer, mut outgoing) = mpsc::channel(8);
     start(&f, &writer, 8, valid).await;
-    let check = confirmation(
-        &mut outgoing,
-        "Turn on Apple Mail commands for this Alfonso",
-    )
-    .await;
+    let check = confirmation(&mut outgoing, "Turn on Apple Mail commands for this Fonso").await;
     allow(&f, check);
     assert_eq!(
         reply(&mut outgoing, 8).await,

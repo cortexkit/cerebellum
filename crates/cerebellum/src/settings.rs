@@ -112,8 +112,8 @@ fn schema_declaration() -> Value {
     use ApplyKind::{Live, ModuleRestart};
     let mut app_use = field(
         "string",
-        "How the agent uses apps",
-        "Whether the agent works in apps in the background or brings them to the front.",
+        "How apps are used",
+        "Whether work in apps stays in the background or brings them to the front.",
         json!("background"),
         Live,
     );
@@ -121,7 +121,7 @@ fn schema_declaration() -> Value {
     let each_app = ("each_app", "Each new app asks you");
     let computer_use = json!({
         // The agent cursor overlay is drawn only on macOS.
-        "agent_cursor": platforms(field("boolean", "Show the agent's cursor", "Show the agent's cursor and preview while it works in an app.", json!(true), ModuleRestart), &["macos"]),
+        "agent_cursor": platforms(field("boolean", "Show the Fonso's cursor", "Show the Fonso's cursor and preview while it works in an app.", json!(true), ModuleRestart), &["macos"]),
         "app_use": app_use,
         "app_approval": bounded_approval(
             "App approval",
@@ -136,7 +136,7 @@ fn schema_declaration() -> Value {
         let mut properties = computer_use;
         let timed = (
             "timed",
-            "One approval lets an agent use your mouse in an app for 30 minutes",
+            "One approval allows use of your mouse in an app for 30 minutes",
         );
         properties["takeover_approval"] = bounded_approval(
             "Takeover approval",
@@ -232,7 +232,7 @@ fn schema_declaration() -> Value {
                 "expected_identity": hidden(level(expected_identity, "advanced")),
                 "launch_handshake_deadline_ms": level(integer("Browser start time limit", "Milliseconds the browser may take to start, including the system's first check of its signature.", 10_000, 1, MAX_LAUNCH_DEADLINE_MS), "expert"),
                 "termination_grace_period_ms": level(integer("Browser close time limit", "How long the browser gets to close by itself, in milliseconds.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
-                "browser_idle_timeout_ms": level(integer("Close an unused browser after", "Milliseconds without agent activity before the agent browser closes.", 600_000, 1, MAX_STALE_OR_IDLE_MS), "advanced"),
+                "browser_idle_timeout_ms": level(integer("Close an unused browser after", "Milliseconds without browser actions before the Fonso browser closes.", 600_000, 1, MAX_STALE_OR_IDLE_MS), "advanced"),
                 "browser_exit_observation_deadline_ms": level(integer("Browser exit check time limit", "Milliseconds to confirm the browser has exited after it is told to close, apart from the close time limit.", 5_000, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
                 "navigation_settle_deadline_ms": level(integer("Page load time limit", "How long a page may take to finish loading, in milliseconds.", 10_000, crate::browser::QUIET_MS + 1, MAX_ACTION_DEADLINE_MS), "expert")
             })), "simple"),

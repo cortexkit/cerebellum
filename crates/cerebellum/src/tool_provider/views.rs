@@ -1,16 +1,19 @@
 //! Display views for the apps' tool rows, served by `tool.views`.
 //!
-//! A view is keyed by a schema pin: `tp1:<tool>:<schema digest>:<semantics>`,
-//! which names one version of one tool's definition. Old transcripts keep the
+//! A view is keyed by a tp1 or tp2 schema pin, which names one identity for a
+//! tool's definition. Old transcripts keep the
 //! pin their call was made with, so once a pin's view is published it must keep
 //! being served, with the same record schema, reads and tool definition, even
-//! after the tool's definition changes. `published-v1.json` is that permanent
-//! list, and it stores each pin's tool definition as data: the display server
+//! after the tool's definition changes. The published tables store each pin's
+//! tool definition as data: the display server
 //! recomputes the pin from it, so a pin that has left the current catalog still
 //! renders.
 
 use super::*;
-use cortexkit_role_tool_provider::views::{ViewEntry, ViewManifest, ViewsReply, ViewsRequest};
+use cortexkit_role_tool_provider::views::{
+    ViewEntry, ViewManifest, ViewTool, ViewsReply, ViewsRequest,
+};
+use std::sync::LazyLock;
 
 const PUBLISHED: &str = include_str!("../../resources/tool-views/published-v1.json");
 const POINTER_FRONTING_PUBLISHED: &str =
@@ -22,6 +25,41 @@ const BROWSER_FILTERED_WAIT_PUBLISHED: &str =
 const BROWSER_KEYS_PUBLISHED: &str = include_str!("../../resources/tool-views/published-v5.json");
 const BROWSER_REGIONS_PUBLISHED: &str =
     include_str!("../../resources/tool-views/published-v6.json");
+const LINUX_DESKTOP_PUBLISHED: &str = include_str!("../../resources/tool-views/published-v7.json");
+
+// Freeze the source identities for the first versioned views. Tests match these
+// schemas against the flat builders; later catalog changes must not unpublish them.
+const VERSIONED_VIEW_SOURCES: [&str; 5] = [
+    "tp1:browser_use:5b46497176a6e025850b51f527aa4d833d1b38cff32f9df6743b6ca7bb6a9a65:1",
+    "tp1:computer_use:9ee42a746247a28d0b25686acd76b0687e8b6c7f439d0776fd5d6fd9cc67b9a2:1",
+    "tp1:computer_use:3e33782bc32be6f74ca93bf1e6f7283076e388ad22fa9a1df475ef9086ee8370:1",
+    "tp1:computer_use:60bc251692df735e657a97e196b3e10d0ae73d003b4da6a5765d2843a0d4de11:1",
+    "tp1:computer_use:cc555e755e3d90bb6374d365b15cdf8709814c0d294a1b6dd523bb85cc266ab4:1",
+];
+
+// Grandfather only the identities shipped before the catalog began declaring
+// versions. Adding a display view must not make its pin valid for calls.
+// Browser history: original (1.0.0), filtered wait (1.1.0), keys (1.2.0),
+// and regions (1.3.0). The regions schema rejects an empty snapshot_id because
+// an empty ID never identified a usable snapshot. The three computer schemas
+// are concurrent action-set variants at 1.0.0, not successive minor versions.
+const SHIPPED_LEGACY_PINS: [&str; 7] = [
+    "tp1:browser_use:1a91daf0ea738488ff8e10dbc4844f04ab333a5fbcf535823aca083c70aaabfc:1",
+    "tp1:browser_use:87247b7d017d8d89804236fe6077abf3b065475fe7b650e5243a7b7b01e0587c:1",
+    "tp1:browser_use:e1b534c70f50f0f50b03ab190ee62389011feac9a04dba6d54f965ac4228b786:1",
+    "tp1:browser_use:5b46497176a6e025850b51f527aa4d833d1b38cff32f9df6743b6ca7bb6a9a65:1",
+    "tp1:computer_use:9ee42a746247a28d0b25686acd76b0687e8b6c7f439d0776fd5d6fd9cc67b9a2:1",
+    "tp1:computer_use:3e33782bc32be6f74ca93bf1e6f7283076e388ad22fa9a1df475ef9086ee8370:1",
+    "tp1:computer_use:60bc251692df735e657a97e196b3e10d0ae73d003b4da6a5765d2843a0d4de11:1",
+];
+
+pub(super) fn shipped_legacy_pins() -> &'static [SchemaPin] {
+    static PINS: LazyLock<[SchemaPin; SHIPPED_LEGACY_PINS.len()]> = LazyLock::new(|| {
+        SHIPPED_LEGACY_PINS.map(|pin| SchemaPin::parse(pin).expect("valid shipped identity"))
+    });
+    PINS.as_slice()
+}
+
 const BROWSER_ROW: &str = include_str!("../../resources/tool-views/browser-row.ui");
 const BROWSER_PAGE: &str = include_str!("../../resources/tool-views/browser-page.ui");
 const COMPUTER_ROW: &str = include_str!("../../resources/tool-views/computer-row.ui");
@@ -35,7 +73,7 @@ const TOOL_CATALOG_DIGEST: &str =
 
 /// Raised whenever a template changes. A pin's record schema and reads never
 /// change; the display server replaces a kept view only at a higher revision.
-const TEMPLATE_REVISION: u64 = 10;
+const TEMPLATE_REVISION: u64 = 11;
 
 fn template(profile: &str, source: &str) -> Value {
     json!({
@@ -83,7 +121,7 @@ fn view(pin: &str, entry: &Value) -> ViewManifest {
         .with_tool(tool)
 }
 
-fn published() -> BTreeMap<String, ViewManifest> {
+fn build_published() -> BTreeMap<String, ViewManifest> {
     let mut entries: BTreeMap<String, Value> =
         serde_json::from_str(PUBLISHED).expect("published views");
     for table in [
@@ -92,9 +130,10 @@ fn published() -> BTreeMap<String, ViewManifest> {
         BROWSER_FILTERED_WAIT_PUBLISHED,
         BROWSER_KEYS_PUBLISHED,
         BROWSER_REGIONS_PUBLISHED,
+        LINUX_DESKTOP_PUBLISHED,
     ] {
         let addition: BTreeMap<String, Value> =
-            serde_json::from_str(table).expect("pointer-fronting published views");
+            serde_json::from_str(table).expect("published tool views");
         for (pin, entry) in addition {
             assert!(
                 entries.insert(pin, entry).is_none(),
@@ -102,23 +141,47 @@ fn published() -> BTreeMap<String, ViewManifest> {
             );
         }
     }
-    entries
+    let mut views: BTreeMap<_, _> = entries
         .into_iter()
         .map(|(pin, entry)| {
             let view = view(&pin, &entry);
             (pin, view)
         })
-        .collect()
+        .collect();
+    for source in VERSIONED_VIEW_SOURCES {
+        let kept = views
+            .get(source)
+            .expect("versioned view has a frozen source");
+        let tool = kept.tool.as_ref().expect("frozen view has a tool");
+        assert!(kept.check_pin(source).expect("valid frozen identity"));
+        let tool =
+            ViewTool::new_versioned(&tool.name, tool.input_schema.clone(), INITIAL_TOOL_VERSION);
+        let pin = tool.schema_pin().expect("valid versioned view identity");
+        let versioned = kept.clone().with_tool(tool);
+        assert!(
+            views.insert(pin, versioned).is_none(),
+            "a published pin must never be replaced"
+        );
+    }
+    views
+}
+
+fn published() -> &'static BTreeMap<String, ViewManifest> {
+    static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::new(build_published);
+    &VIEWS
 }
 
 /// Keep the bucket payload on the same builder and JSON encoding as tool.views.
 pub(super) fn published_replies() -> Vec<(String, Vec<u8>)> {
     published()
-        .into_keys()
+        .keys()
         .map(|pin| {
-            let reply = answer(json!({"pins": [&pin]}).as_object().expect("request object"))
+            let reply = answer(json!({"pins": [pin]}).as_object().expect("request object"))
                 .expect("published pin request");
-            (pin, serde_json::to_vec(&reply).expect("views serialize"))
+            (
+                pin.clone(),
+                serde_json::to_vec(&reply).expect("views serialize"),
+            )
         })
         .collect()
 }
@@ -145,6 +208,9 @@ pub(super) fn answer(arguments: &Map<String, Value>) -> Result<Value, ErrorBody>
             })
             .collect(),
     );
+    reply
+        .validate_writer_for(&request)
+        .expect("published views match their requested pins");
     Ok(serde_json::to_value(reply).expect("views serialize"))
 }
 

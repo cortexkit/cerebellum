@@ -1,4 +1,5 @@
-//! Read-only registry inspection and confirmed offline rebind application.
+//! Read-only registry inspection for `ck doctor`, and the locked rebind step
+//! that applies an allowed profile-folder approval card on macOS and Linux.
 
 use super::*;
 
@@ -20,18 +21,6 @@ impl ProfileRegistry {
         self.write_document(document)
             .map_err(rebind_registry_error)?;
         Ok(report)
-    }
-
-    /// Apply the confirmed rebind while holding one registry slot across
-    /// the transition, its durable provenance record, and the registry update.
-    #[cfg(not(windows))]
-    pub(crate) fn rebind_managed_root_confirmed(
-        &self,
-        provenance: &RebindProvenance,
-        confirm: impl FnOnce(&RebindReport) -> bool,
-    ) -> Result<RebindReport, RebindRefusal> {
-        let _lock = self.acquire_rebind_slot_lock()?;
-        self.rebind_managed_root_locked(provenance, None, confirm)
     }
 
     /// Preview the exact rebind transition from an already bounded registry read.

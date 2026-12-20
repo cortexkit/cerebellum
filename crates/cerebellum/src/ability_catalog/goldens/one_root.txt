@@ -3,4 +3,4 @@ Not audited by CortexKit.
 It can read.
 Apps: Alpha, Zulu.
 Sites: https://localhost, https://example.com:8443, https://192.0.2.1.
-Each Alfonso can use it only after you turn it on in that Alfonso's settings.
+Each Fonso can use it only after you turn it on in that Fonso's settings.

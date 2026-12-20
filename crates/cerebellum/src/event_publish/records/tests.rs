@@ -31,6 +31,35 @@ fn read(records: &mut Records, id: &str, gauges: &Gauges) -> Option<Vec<u8>> {
     records.read(id, records.now(), gauges)
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_module_parent_sync_prevents_first_display_record() {
+    use cerebellum_core::private_fs::{create_dir, durable_directory_test::with_failed_sync};
+
+    let scratch = ScratchDir::new("display-parent-sync");
+    let cortexkit = scratch.path().join("cortexkit");
+    create_dir(&cortexkit).unwrap();
+    let module = cortexkit.join("cerebellum");
+    let directory = module.join("display-records");
+    let gauges = Gauges::default();
+    let mut records = Records::open(directory.clone(), &gauges);
+    let (id, bytes) = write("first");
+    let now = records.now();
+    let error = with_failed_sync(&cortexkit, || {
+        records.insert(id.clone(), bytes.clone(), now, &gauges)
+    })
+    .expect_err("a display record must not be stored if cortexkit cannot sync");
+    assert_eq!(error.to_string(), "injected directory sync failure");
+    assert!(!module.exists(), "a retry must not reuse the unsynced root");
+    assert!(read(&mut records, &id, &gauges).is_none());
+
+    assert!(records
+        .insert(id.clone(), bytes.clone(), now, &gauges)
+        .unwrap());
+    let mut restarted = Records::open(directory, &gauges);
+    assert_eq!(read(&mut restarted, &id, &gauges), Some(bytes));
+}
+
 #[tokio::test(start_paused = true)]
 async fn confirmed_display_record_expires_ten_minutes_after_confirmation_across_restart() {
     let scratch = ScratchDir::new("display-confirmed-retention");

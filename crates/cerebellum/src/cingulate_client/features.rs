@@ -19,10 +19,20 @@ pub struct CingulateFeatures {
     /// Approvals sends a direct `permissions.revoke` of a "Don't allow" row
     /// only after the person passed its device check.
     pub deny_revoke_check: bool,
+    /// Answers report the local, suspend-inclusive uptime at first acceptance.
+    pub answer_uptime: bool,
 }
 
 pub(crate) fn negotiated(reported: Option<CingulateFeatures>) -> CingulateFeatures {
     reported.unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(crate) fn test_answer_uptime() -> Option<CingulateFeatures> {
+    Some(CingulateFeatures {
+        answer_uptime: true,
+        ..Default::default()
+    })
 }
 
 pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
@@ -104,6 +114,15 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
                         .any(|capability| capability == "deny-revoke-check/v1")
                 })
         }),
+        answer_uptime: modules.iter().any(|module| {
+            module.module_id == "cingulate"
+                && module.capabilities.as_ref().is_some_and(|capabilities| {
+                    capabilities
+                        .provides
+                        .iter()
+                        .any(|capability| capability == "answer-uptime/v1")
+                })
+        }),
     })
 }
 
@@ -140,7 +159,7 @@ pub(crate) async fn discover(stream: &mut tokio::net::TcpStream) -> Option<Cingu
     .flatten()
 }
 
-impl super::card::CardRequest {
+impl super::card::CardDetails {
     pub(crate) fn for_features(mut self, features: CingulateFeatures) -> Self {
         if self.kind == super::card::CardKind::SecretUse {
             // Leave dedicated filings unchanged: generic expiry, single-use,

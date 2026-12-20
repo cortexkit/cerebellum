@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent_grants::{AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
 use crate::browser_standing_grants::ManualWallClock;
+use crate::cingulate_client::route::{BoxFuture, CallError, CingulateRoute};
 
 fn rows(fixture: &Fixture) -> Vec<crate::agent_grants::AgentGrant> {
     let store = fixture.planes.management.agent_grants();
@@ -212,7 +213,11 @@ async fn default_isolated_planes_record_user_browser_answers_in_unified_store() 
     );
     assert_eq!(row.browser_target, Some(BrowserTarget::UserBrowser));
     assert_eq!(row.machine_uuid, "isolated-plane");
-    assert_eq!(row.expires_at_ms, Some(row.granted_at_ms + 1_800_000));
+    // These planes read the real wall and boot clocks, whose readings are not
+    // whole milliseconds apart. The exact 30-minute expiry of an ordinary
+    // answer is pinned on synthetic clocks by
+    // `an_in_call_site_answer_on_coherent_clocks_expires_exactly_thirty_minutes_later`.
+    assert!(row.expires_at_ms.is_some());
     assert_eq!(row.card_ref.as_deref(), Some("el_site_1"));
     assert_eq!(row.max_level, 3);
     assert!(row.hazards.is_empty());
@@ -220,6 +225,40 @@ async fn default_isolated_planes_record_user_browser_answers_in_unified_store() 
 
 const PROBE_CHANNEL: u16 = 9;
 const PROBE_AGENT: &str = "pj-user-browser-probe";
+
+/// The same in-call answer and settlement as
+/// `default_isolated_planes_record_user_browser_answers_in_unified_store`,
+/// on synthetic clocks that advance together: the millisecond the answer
+/// takes passes on both, so its row ends exactly 30 minutes after it.
+#[tokio::test]
+async fn an_in_call_site_answer_on_coherent_clocks_expires_exactly_thirty_minutes_later() {
+    let clock = Arc::new(ManualWallClock::at(999));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
+    let store = Arc::new(
+        AgentGrants::in_memory(Some("test-machine".into()))
+            .with_clock(clock.clone())
+            .with_lease_clock(uptime.clone()),
+    );
+    let fixture = Fixture::with_stores(None, Some(store), false);
+    *fixture.site.clock.lock().unwrap() = Some(clock);
+    *fixture.site.elapsed.lock().unwrap() = Some(uptime.clone());
+    bind_probe_head(&fixture).await;
+    let (reply, cards) = fixture
+        .call(
+            PROBE_CHANNEL,
+            ask(1, json!([]), "http://127.0.0.1:53967"),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert_eq!(cards.len(), 1);
+    let answer = fixture.site.answers.lock().unwrap()[0].clone();
+    assert_eq!(answer["answered_at_ms"], 1000);
+    assert_eq!(answer["answered_uptime_ms"], uptime.now_ms());
+    let [row] = rows(&fixture).try_into().unwrap();
+    assert_eq!(row.granted_at_ms, 1000);
+    assert_eq!(row.expires_at_ms, Some(1000 + 1_800_000));
+}
 
 // Use channel-zero admission with the probe's primary head facts and authorized
 // supervisor stamp, rather than installing already-accepted facts in the route.
@@ -404,15 +443,364 @@ async fn user_site_card_requires_a_holder_and_a_recordable_unified_store() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clock() {
+async fn user_site_answer_write_failure_reports_pending_recovery_only_while_fenced() {
+    use crate::agent_grants::{
+        clear_grant_write_faults, fail_grant_write_at, FaultPoint, FilesystemAgentGrantStorage,
+        LegacyGrantStores, AGENT_GRANT_STORE_FILE, PENDING_GRANT_RECOVERY_REMEDY,
+    };
+    use website_reader::{ORIGIN, T};
+
+    for fenced in [false, true] {
+        clear_grant_write_faults();
+        let scratch = cortexkit_test_support::ScratchDir::new("user-site-answer-recovery");
+        let path = scratch.path().join(AGENT_GRANT_STORE_FILE);
+        let store = Arc::new(
+            AgentGrants::open(
+                Arc::new(
+                    FilesystemAgentGrantStorage::new(&path)
+                        .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+                ),
+                &LegacyGrantStores::beside(&path),
+                Some("test-machine".into()),
+            )
+            .with_clock(Arc::new(ManualWallClock::at(T)))
+            .with_test_website_clock(),
+        );
+        let fixture = Fixture::with_agent_grants(None, Some(store.clone()));
+        if fenced {
+            fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
+        } else {
+            fail_grant_write_at(&[FaultPoint::Grant]);
+        }
+        let (reply, cards) = fixture
+            .call(1, ask(2, json!([]), ORIGIN), "allow_30m")
+            .await;
+        clear_grant_write_faults();
+        assert_eq!(cards.len(), 1, "the store was writable at offer time");
+        assert_eq!(reply["reason"], "grant_storage_unavailable", "{reply}");
+        assert_eq!(reply["input_dispatched"], false);
+        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+        if fenced {
+            assert_eq!(reply["remedy"], PENDING_GRANT_RECOVERY_REMEDY, "{reply}");
+        } else {
+            assert!(
+                reply.get("remedy").is_none(),
+                "an unfenced failure keeps its old reply: {reply}"
+            );
+            assert!(rows(&fixture).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn site_grant_answer_lost_uses_recovery_only_while_fenced() {
+    check_site_grant_answer_remedy(
+        AnswerRefusal::Lost,
+        "answer_lost",
+        "The answer was lost; ask again.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn site_grant_answer_unrecognized_uses_recovery_only_while_fenced() {
+    check_site_grant_answer_remedy(
+        AnswerRefusal::Unrecognized,
+        "unrecognized_answer",
+        "The answer could not be read; retry this call to ask again.",
+    )
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnswerRefusal {
+    Lost,
+    Unrecognized,
+}
+
+async fn check_site_grant_answer_remedy(ending: AnswerRefusal, reason: &str, old_remedy: &str) {
+    use crate::agent_grants::{
+        LegacyGrantStores, AGENT_GRANT_STORE_FILE, PENDING_GRANT_RECOVERY_REMEDY,
+    };
+    use website_reader::ORIGIN;
+
+    for fenced in [false, true] {
+        let scratch = cortexkit_test_support::ScratchDir::new("user-site-answer-refusal");
+        let path = scratch.path().join(AGENT_GRANT_STORE_FILE);
+        let storage = Arc::new(
+            crate::agent_grants::FilesystemAgentGrantStorage::new(&path)
+                .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+        );
+        let store = Arc::new(
+            AgentGrants::open(
+                storage.clone(),
+                &LegacyGrantStores::beside(&path),
+                Some("test-machine".into()),
+            )
+            .with_test_website_clock(),
+        );
+        let mut saved = Vec::new();
+        if ending == AnswerRefusal::Lost {
+            let ids = ["allow_30m", "allow_origin_always"];
+            let mut tombstone = website_reader::saved_card(
+                "el_lost",
+                ORIGIN,
+                crate::website_access::WebsiteAccessOffer::Browse,
+                &ids,
+            );
+            tombstone.subject = crate::permission_cards::website_subject::chrome_demand(
+                ORIGIN,
+                Severity::new(1, false, false),
+                &BTreeSet::new(),
+                &ids.map(str::to_owned),
+                false,
+            )
+            .unwrap();
+            tombstone.applied = true;
+            tombstone.lifecycle.answer_lost = true;
+            saved.push(tombstone);
+        }
+        let service = SiteAnswerRefusalService {
+            storage,
+            ending,
+            fenced,
+        };
+        let fixture =
+            Fixture::with_saved_cards(Some(Arc::new(service)), Some(store.clone()), true, &saved);
+        assert!(store.can_record());
+        let reply = fixture.call(1, ask(1, json!([]), ORIGIN), "").await.0;
+        assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+        let expected = json!({
+            "browser":"user", "outcome":"refused", "reason":reason,
+            "input_dispatched":false,
+            "remedy":if fenced { PENDING_GRANT_RECOVERY_REMEDY } else { old_remedy },
+        });
+        assert_eq!(reply, expected, "fenced={fenced}");
+    }
+}
+
+#[derive(Clone)]
+struct SiteAnswerRefusalService {
+    storage: Arc<crate::agent_grants::FilesystemAgentGrantStorage>,
+    ending: AnswerRefusal,
+    fenced: bool,
+}
+
+impl SiteAnswerRefusalService {
+    fn fence_at(&self, ending: AnswerRefusal) {
+        use crate::agent_grants::AgentGrantStorage;
+
+        // The card must have grant choices before the store becomes fenced.
+        if self.fenced && self.ending == ending {
+            std::fs::write(
+                self.storage.path().with_extension("json.pending"),
+                b"corrupt marker",
+            )
+            .unwrap();
+            assert!(self.storage.load().is_err());
+        }
+    }
+}
+
+impl CingulateOpener for SiteAnswerRefusalService {
+    fn open<'a>(
+        &'a self,
+        _live: &'a crate::cingulate_client::live_call::LiveCall,
+    ) -> BoxFuture<'a, Result<Box<dyn CingulateRoute>, CallError>> {
+        Box::pin(async move {
+            self.fence_at(AnswerRefusal::Lost);
+            Ok(Box::new(self.clone()) as Box<dyn CingulateRoute>)
+        })
+    }
+}
+
+impl CingulateRoute for SiteAnswerRefusalService {
+    fn call<'a>(
+        &'a mut self,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value, CallError>> {
+        Box::pin(async move {
+            assert!(
+                self.ending == AnswerRefusal::Unrecognized,
+                "unexpected {method} for a tombstone"
+            );
+            match method {
+                wire::CONSENT_REQUEST => Ok(json!({"elicitation_id":"el_site"})),
+                wire::CONSENT_AWAIT => {
+                    self.fence_at(AnswerRefusal::Unrecognized);
+                    Ok(
+                        json!({"elicitation_id":params["elicitation_id"],"state":"answered",
+                        "answered_choice_id":"not-an-offered-choice"}),
+                    )
+                }
+                _ => panic!("the site card made an unexpected call: {method}"),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn user_browser_fence_on_open_prevents_consent_request() {
+    use crate::cingulate_client::Reply;
+
+    let service = ScriptedCingulate::new().advertise_answer_uptime();
+    service.then(wire::CONSENT_REQUEST, Reply::Transport);
+    let (_scratch, store) = crate::agent_grants::fenced_fixture::store_fenced_on_open(&service);
+    let fixture = Fixture::with_agent_grants(Some(Arc::new(service.clone())), Some(store));
+
+    let (reply, _) = fixture
+        .call(1, ask(1, json!([]), "https://example.com"), "")
+        .await;
+    assert_eq!(service.opens(), 1);
+    assert!(
+        service.methods().is_empty(),
+        "sent consent calls: {:?}",
+        service.methods()
+    );
+    assert_eq!(reply["reason"], "consent_unavailable", "{reply}");
+    assert_eq!(
+        reply["remedy"],
+        crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY,
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn user_site_consent_refusal_reports_pending_recovery() {
+    use crate::agent_grants::{
+        FilesystemAgentGrantStorage, LegacyGrantStores, AGENT_GRANT_STORE_FILE,
+        PENDING_GRANT_RECOVERY_REMEDY,
+    };
+
+    let scratch = cortexkit_test_support::ScratchDir::new("user-site-recovery");
+    let path = scratch.path().join(AGENT_GRANT_STORE_FILE);
+    std::fs::write(path.with_extension("json.pending"), b"corrupt marker").unwrap();
+    let store = AgentGrants::open(
+        Arc::new(
+            FilesystemAgentGrantStorage::new(&path)
+                .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated()),
+        ),
+        &LegacyGrantStores::beside(&path),
+        Some("test-machine".into()),
+    );
+    let fixture = Fixture::with_agent_grants(None, Some(Arc::new(store)));
+    bind_probe_head(&fixture).await;
+    let (reply, cards) = fixture
+        .call(
+            PROBE_CHANNEL,
+            ask(1, json!([]), "https://example.com"),
+            "deny",
+        )
+        .await;
+    assert_eq!(reply["reason"], "grant_store_unavailable", "{reply}");
+    assert_eq!(reply["remedy"], PENDING_GRANT_RECOVERY_REMEDY, "{reply}");
+    assert!(cards.is_empty());
+}
+
+#[tokio::test]
+async fn fenced_user_browser_flow_and_resume_report_recovery_only_while_fenced() {
+    use crate::agent_grants::{
+        FilesystemAgentGrantStorage, LegacyGrantStores, AGENT_GRANT_STORE_FILE,
+        PENDING_GRANT_RECOVERY_REMEDY,
+    };
+
+    for mode in ["flow", "resume"] {
+        for fenced in [false, true] {
+            let scratch = cortexkit_test_support::ScratchDir::new("user-site-early-recovery");
+            let store =
+                if fenced {
+                    let path = scratch.path().join(AGENT_GRANT_STORE_FILE);
+                    std::fs::write(path.with_extension("json.pending"), b"corrupt marker").unwrap();
+                    AgentGrants::open(
+                        Arc::new(FilesystemAgentGrantStorage::new(&path).with_format_floor(
+                            cerebellum_core::format_floor::FormatFloor::isolated(),
+                        )),
+                        &LegacyGrantStores::beside(&path),
+                        Some("test-machine".into()),
+                    )
+                } else {
+                    AgentGrants::in_memory(Some("test-machine".into()))
+                };
+            let store = Arc::new(store);
+            assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
+            let fixture = Fixture::with_agent_grants(None, Some(Arc::clone(&store)));
+            let args = ask(1, json!([]), "https://example.com");
+            let before_cards = fixture.site.cards.lock().unwrap().len();
+
+            let reply = if mode == "flow" {
+                let mut facts = fixture.planes.routes.get(1, 1).unwrap();
+                facts.flow_id = Some("flow".into());
+                facts.acts_as_agent = true;
+                fixture.planes.routes.insert(1, 1, facts);
+                fixture.call(1, args, "deny").await.0
+            } else {
+                let mut args = args;
+                let fields = args.as_object_mut().unwrap();
+                fields.remove("browser");
+                fields.remove("action");
+                let facts = fixture.planes.routes.get(1, 1).unwrap();
+                let registration = fixture.planes.cancellations.register((1, 1, 90));
+                let (writer, _replies) = tokio::sync::mpsc::channel(1);
+                let reply = crate::browser_held::with_context(
+                    Some(crate::browser_held::resume_context_for_test()),
+                    crate::user_browser::serve(
+                        fixture.planes.as_ref(),
+                        &facts,
+                        &writer,
+                        (1, 1, 90),
+                        Route {
+                            channel: 1,
+                            epoch: 1,
+                        },
+                        "open_grant",
+                        &args,
+                    ),
+                )
+                .await;
+                drop(registration);
+                reply
+            };
+            assert_eq!(reply["reason"], "consent_unavailable", "{mode}: {reply}");
+            assert_eq!(reply["input_dispatched"], false, "{mode}: {reply}");
+            assert_eq!(
+                fixture.site.cards.lock().unwrap().len(),
+                before_cards,
+                "{mode}: an early return raised a card"
+            );
+            if fenced {
+                assert_eq!(
+                    reply["remedy"], PENDING_GRANT_RECOVERY_REMEDY,
+                    "{mode}: {reply}"
+                );
+            } else {
+                assert!(
+                    reply.get("remedy").is_none(),
+                    "{mode}: unfenced reply changed: {reply}"
+                );
+                let mut reply = reply;
+                let before = serde_json::to_vec(&reply).unwrap();
+                assert!(!crate::browser::apply_pending_grant_recovery_remedy(
+                    &mut reply, &store
+                ));
+                assert_eq!(serde_json::to_vec(&reply).unwrap(), before, "{mode}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_elapsed_clock() {
     // A non-default port keeps Always origin-scoped too: this tests a lifetime
     // replacement of the same subject, which must keep its revocable row id.
     let clock = Arc::new(ManualWallClock::at(999));
+    let uptime = crate::agent_grants::TestWebsiteClock::new();
     let store = Arc::new(
         AgentGrants::in_memory(Some("test-machine".into()))
             .with_clock(clock.clone())
-            .with_test_website_clock(),
+            .with_lease_clock(uptime.clone()),
     );
     let fixture = Fixture::with_agent_grants(None, Some(store));
     *fixture.site.clock.lock().unwrap() = Some(clock.clone());
@@ -444,7 +832,8 @@ async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clo
     assert_eq!(upgraded[0].expires_at_ms, None);
     assert_eq!(upgraded[0].max_level, 4);
     // Shorten the upgraded site's lifetime in place; permanent authority must
-    // not remain usable after the replacement's expiry.
+    // not remain usable after the replacement's expiry. The wall clock
+    // reaching the row's label does not end it; the elapsed clock does.
     let mut replacement = upgraded[0].clone();
     replacement.expires_at_ms = Some(1_801_000);
     fixture
@@ -453,7 +842,17 @@ async fn user_site_upgrade_keeps_id_and_temporary_answer_expires_on_the_wall_clo
         .agent_grants()
         .seed_grant(replacement, 1000)
         .unwrap();
-    clock.advance_ms(1_800_000);
+    let seeded_at = {
+        use crate::browser_standing_grants::WallClock as _;
+        clock.now_ms()
+    };
+    clock.advance_ms(1_801_000 - seeded_at);
+    let (reply, cards) = fixture
+        .call(1, ask(1, json!([]), "https://example.com:8443"), "deny")
+        .await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert!(cards.is_empty());
+    uptime.advance_ms(1_801_000 - seeded_at);
     let (reply, cards) = fixture
         .call(1, ask(1, json!([]), "https://example.com:8443"), "deny")
         .await;
@@ -538,12 +937,15 @@ async fn a_late_thirty_minute_answer_keeps_its_original_deadline() {
     let now = 10_000_000 * MINUTE;
     for (answered_ago, expires) in [(20, Some(now + 10 * MINUTE)), (31, None)] {
         let clock = Arc::new(ManualWallClock::at(now));
+        let uptime = crate::agent_grants::TestWebsiteClock::new();
         let store = Arc::new(
             AgentGrants::in_memory(Some("test-machine".into()))
                 .with_clock(clock)
-                .with_test_website_clock(),
+                .with_lease_clock(uptime.clone()),
         );
-        let script = ScriptedCingulate::new().accept_execution_reports();
+        let script = ScriptedCingulate::new()
+            .accept_execution_reports()
+            .advertise_answer_uptime();
         let fixture = Fixture::with_agent_grants(Some(Arc::new(Arc::clone(&script))), Some(store));
         let tab = fixture.claim(1).await;
         script
@@ -565,12 +967,22 @@ async fn a_late_thirty_minute_answer_keeps_its_original_deadline() {
             .finish(fixture.start_arbitrated(snapshot_args(&tab)))
             .await;
         assert_eq!(reply["outcome"], "consent_pending", "{reply}");
+        // Accepted on this computer just after the card was raised; the
+        // answer is delivered `answered_ago` elapsed minutes later. Only the
+        // elapsed clock measures the 30 minutes.
+        let accepted = fixture
+            .planes
+            .management
+            .agent_grants()
+            .accepted_uptime_ms();
+        uptime.advance_ms(answered_ago * MINUTE);
         script
             .then(
                 wire::CONSENT_ANSWERS,
                 Reply::Result(json!({"records":[{"elicitation_id":"el_late_site",
                     "state":"answered","answered_choice_id":"allow_30m",
-                    "answered_at_ms": now - answered_ago * MINUTE}],"cursor":1})),
+                    "answered_at_ms": now - answered_ago * MINUTE,
+                    "answered_uptime_ms": accepted}],"cursor":1})),
             )
             .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
         let status = fixture
@@ -645,8 +1057,11 @@ async fn apply_detached_site_answer(
     // The observer may be replaced while consent is detached. The retry's new
     // read, not a pre-card observation, must authorize the following input.
     fixture.state.lock().unwrap().observer_continuity += 1;
-    let answered_at = fixture.planes.management.agent_grants().now_ms();
-    let answer = super::website_reader::answer("el_late_site", choice, Some(answered_at));
+    let store = fixture.planes.management.agent_grants();
+    let answered_at = store.now_ms();
+    let answer =
+        super::website_reader::answer_accepted(store, "el_late_site", choice, Some(answered_at));
+    script.advertise_answer_uptime();
     script
         .then(
             wire::CONSENT_ANSWERS,
@@ -889,6 +1304,7 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         card_presence: false,
         transient_preview_once: false,
         deny_revoke_check: false,
+        answer_uptime: false,
     }));
     fixture
         .call(3, json!({"browser":"user","action":"status"}), "")
@@ -1285,7 +1701,7 @@ async fn ordinary_form_fill_needs_no_card_after_always_read_answer() {
     assert!(cards.is_empty());
     assert_eq!(
         fixture.state.lock().unwrap().inputs,
-        ["DOM.focus", "Input.insertText"]
+        ["DOM.focus", "Input.dispatchKeyEvent(char)"]
     );
 }
 
@@ -1471,7 +1887,7 @@ fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
 #[tokio::test]
 async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
     use super::website_reader::{
-        answer, detach_offers, recovered, saved_card, store_at, ORIGIN, T,
+        answer_accepted, detach_offers, recovered, saved_card, store_at, ORIGIN, T,
     };
     use crate::agent_grants::AgentGrant;
     use crate::website_access::WebsiteAccessOffer;
@@ -1480,7 +1896,7 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
     const SITE_ALWAYS: &str = "allow_origin_always";
     const PUBLIC_TEMP: &str = "allow_all_sites_30m";
     const PUBLIC_ALWAYS: &str = "allow_all_sites_always";
-    let expiry = Some(T + 30 * 60 * 1000);
+    let expiry = Some(T + 1 + 30 * 60 * 1000);
     let exact = || Some((GrantSubject::Origin(ORIGIN.into()), expiry));
     let public = Some((GrantSubject::AllSites, expiry));
     for (worker, offered, choice, expected) in [
@@ -1537,7 +1953,12 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
         if !timed_positive {
             assert_eq!(recovered, card);
         }
-        let record = Record::parse(answer("el_card", choice, Some(T))).unwrap();
+        let record = Record::parse(answer_accepted(&store, "el_card", choice, Some(T)))
+            .unwrap()
+            .received_at(
+                store.arrival_uptime_ns(),
+                crate::cingulate_client::features::test_answer_uptime(),
+            );
         let lock = fixture.planes.consent.settlement_lock(&card.session);
         let _settlement = lock.lock().await;
         let settled = fixture
@@ -1561,7 +1982,7 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
                     subject,
                     browser_target: Some(BrowserTarget::UserBrowser),
                     machine_uuid: "test-machine".into(),
-                    granted_at_ms: T,
+                    granted_at_ms: if timed_positive { T + 1 } else { T },
                     expires_at_ms,
                     card_ref: Some("el_card".into()),
                     max_level: 3,

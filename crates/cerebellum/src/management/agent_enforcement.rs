@@ -217,6 +217,7 @@ type ReceiptSlot = Mutex<Option<Receipt>>;
 
 struct ObservedSite {
     row: Option<AgentGrant>,
+    order_stamp: Option<u64>,
     receipt: Option<Receipt>,
     latest: Arc<ReceiptSlot>,
 }
@@ -326,10 +327,14 @@ impl ManagementPlane {
                         slot
                     });
                 let receipt = latest.lock().unwrap().clone();
+                let row = exact_row(store, holder, &site).map_err(|_| Ending::DeliveryFailed)?;
                 observed.insert(
                     site.clone(),
                     ObservedSite {
-                        row: exact_row(store, holder, &site).map_err(|_| Ending::DeliveryFailed)?,
+                        order_stamp: row
+                            .as_ref()
+                            .and_then(|row| store.browser_answer_order_stamp(row)),
+                        row,
                         receipt,
                         latest,
                     },
@@ -430,6 +435,19 @@ impl ManagementPlane {
         let now = settled.wall_ms;
         let raw_time = record.raw.get("answered_at_ms");
         let answered_at = raw_time.and_then(serde_json::Value::as_u64);
+        // A temporary grant whose acceptance reading is verified for this
+        // request runs on the elapsed clock alone, so its wall stamp may look
+        // later than this computer's wall clock (set back since the answer).
+        // Every other answer still needs a stamp no later than now.
+        let elapsed_verified = !always
+            && observed
+                .before_request
+                .verified_answer_end_ns(
+                    &settled,
+                    record.received_uptime_ns,
+                    record.answered_uptime_ms(),
+                )
+                .is_some();
         if current.applied
             || current.lifecycle.ended
             || current.lifecycle.answer_lost
@@ -445,7 +463,7 @@ impl ManagementPlane {
             || record.state != CardState::Answered
             || record.answered_choice_id.as_deref() != Some(choice.option_id())
             || (raw_time.is_some() && answered_at.is_none())
-            || answered_at.is_some_and(|at| at > now)
+            || answered_at.is_some_and(|at| at > now && !elapsed_verified)
             || (current.lifecycle.answered
                 && (current.lifecycle.answer_choice.as_deref() != Some(choice.option_id())
                     || current
@@ -458,28 +476,42 @@ impl ManagementPlane {
         let Some(terms) = pending.terms(&current.subject, &current.grant_ids, choice) else {
             return BrowserGrantSettlement::UnrecognizedAnswer;
         };
+        // A legacy agent-browser Always offer is safe without a frozen site
+        // list: only the process that raised the offer has its registration.
+        // After a restart there is no registration, so the answer cannot grant.
         let (terms, start) = match (terms, answered_at) {
             (WebsiteAnswerTerms::Frozen(terms) | WebsiteAnswerTerms::Legacy(terms), Some(at)) => {
                 (terms, at)
             }
-            (WebsiteAnswerTerms::Legacy(terms), None) if observed.before_request.wall_ms <= now => {
+            (WebsiteAnswerTerms::Legacy(terms), None)
+                if observed.before_request.wall_ms <= now || elapsed_verified =>
+            {
                 (terms, observed.before_request.wall_ms)
             }
             _ => return BrowserGrantSettlement::NotGranted,
         };
-        let expiry = if always {
-            None
-        } else {
-            start.checked_add(THIRTY_MINUTES_MS)
-        };
-        if !always && expiry.is_none() {
+        if !always && start.checked_add(THIRTY_MINUTES_MS).is_none() {
             return BrowserGrantSettlement::NotGranted;
         }
         let deadline = if always {
             None
         } else {
-            observed.before_request.deadline(&settled, start)
+            observed.before_request.deadline(
+                &settled,
+                record.received_uptime_ns,
+                start,
+                record.answered_uptime_ms(),
+            )
         };
+        // The rows show the elapsed deadline as a wall time at settlement.
+        // Only the elapsed deadline decides whether they are live.
+        let expiry = deadline.as_ref().map(|deadline| deadline.wall_ms());
+        let granted_at_ms = deadline
+            .as_ref()
+            .map_or(start, |deadline| deadline.granted_at_ms);
+        if store.resume_pending_write().is_err() {
+            return storage_failure;
+        }
         let mut selected = Vec::new();
         for site in sites(pending, choice) {
             let Some(prior) = observed.sites.get(&site) else {
@@ -530,7 +562,7 @@ impl ManagementPlane {
                 subject: site.subject(),
                 browser_target: Some(BrowserTarget::AgentProfile),
                 machine_uuid: observed.machine.clone(),
-                granted_at_ms: start,
+                granted_at_ms,
                 expires_at_ms: expiry,
                 card_ref: Some(card_ref.into()),
                 max_level: terms.severity.tier,
@@ -540,8 +572,10 @@ impl ManagementPlane {
             batch.push((row, admission));
         }
         let publish_now = store.now_ms();
-        let expired =
-            !always && (deadline.is_none() || expiry.is_some_and(|end| end <= publish_now));
+        // A timed answer without a live elapsed deadline grants nothing. The
+        // wall clock can't expire one that has: the store checks its elapsed
+        // deadline before and after the save.
+        let expired = !always && deadline.is_none();
         let installed: Vec<AgentGrant> = batch.iter().map(|(row, _)| row.clone()).collect();
         let result = if expired {
             Ok(BrowserAnswerWrite::NotApplied)
@@ -563,8 +597,8 @@ impl ManagementPlane {
         {
             // A known but expired answer or a failed save grants nothing, but
             // neither can be ignored to let a competing card replay a write.
-            // A batch that expired during its save was written, so it orders
-            // later answers exactly as a granted one does.
+            // A batch that expired during its save was written, so pending
+            // offers must still account for the change.
             for (_, prior, _, _) in selected {
                 *prior.latest.lock().unwrap() = Some(Receipt {
                     card: card_ref.into(),
@@ -619,9 +653,26 @@ fn admission<'a>(
     let Some(answered_at) = answered_at else {
         return Unproven;
     };
+    // A backward wall-clock adjustment between asking and approving can
+    // refuse a legitimate Allow. Fail closed if we cannot order the answer.
     let observed_unchanged = prior.row.as_ref() == row
         && prior.receipt.as_ref() == latest
         && before_request < answered_at;
+    let Some(row) = row else {
+        // The offer must have seen both the absence and this consumed receipt.
+        // Receipt identity proves that order even if the wall clock moved back.
+        return if observed_unchanged && latest.is_some() {
+            Insert
+        } else {
+            Unproven
+        };
+    };
+    let observed_expired = observed_unchanged && prior.order_stamp.is_none();
+    // A request raised after this exact row expired does not inherit its wall
+    // stamp or its matching receipt's. Competing and already pending cards
+    // still have to prove their order against the receipt they found.
+    let latest = latest
+        .filter(|receipt| !(observed_expired && row.card_ref.as_ref() == Some(&receipt.card)));
     let feed_precedes = latest.is_some_and(|receipt| {
         receipt.answered_at.is_some_and(|at| {
             crate::cingulate_client::desk::agent_answer_precedes(
@@ -632,28 +683,21 @@ fn admission<'a>(
     });
     if latest.is_some_and(|receipt| match receipt.answered_at {
         Some(at) => at >= answered_at || !(observed_unchanged || feed_precedes),
-        None => !(observed_unchanged && row.is_some()),
+        None => !observed_unchanged,
     }) {
         return Unproven;
     }
-    let Some(row) = row else {
-        // Even ordered feed rows cannot show the row had already been revoked
-        // when this request went out. Only an observed absence can show that.
-        return if observed_unchanged && latest.is_some() {
-            Insert
-        } else {
-            Unproven
-        };
-    };
     let bound = if observed_unchanged {
-        before_request.max(row.granted_at_ms)
+        before_request.max(prior.order_stamp.unwrap_or(0))
     } else if let Some(receipt) =
         latest.filter(|receipt| feed_precedes && row.card_ref.as_ref() == Some(&receipt.card))
     {
-        receipt
-            .answered_at
-            .unwrap_or(u64::MAX)
-            .max(row.granted_at_ms)
+        let at = receipt.answered_at.unwrap_or(u64::MAX);
+        if row.expires_at_ms.is_some() {
+            at
+        } else {
+            at.max(row.granted_at_ms)
+        }
     } else {
         return Unproven;
     };

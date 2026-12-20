@@ -38,7 +38,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Let the agent use 10.0.0.5 in its own browser?",
+  "prompt": "Allow use of 10.0.0.5 in the Fonso browser?",
   "scope": {
     "origins": [
       "http://10.0.0.5"

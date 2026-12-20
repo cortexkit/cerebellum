@@ -19,6 +19,7 @@ use subc_protocol::{Flags, Frame, FrameType, Priority};
 
 mod actions;
 mod launch;
+mod packaged;
 mod picture;
 mod takeover;
 

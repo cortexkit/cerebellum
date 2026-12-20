@@ -24,6 +24,7 @@ fn features(enabled: bool) -> CingulateFeatures {
         card_presence: false,
         transient_preview_once: false,
         deny_revoke_check: false,
+        answer_uptime: false,
     }
 }
 fn saved_card(kind: CardKind) -> RaisedCard {
@@ -92,7 +93,7 @@ async fn mutation_expiry_is_omitted_only_for_advertised_peers_on_every_generic_c
             desk.session(&live)
                 .await
                 .unwrap()
-                .raise(request_for(kind, &body, deadline), name)
+                .raise_fixture(request_for(kind, &body, deadline), name)
                 .await
                 .unwrap();
             let params = &peer.calls()[0].1;
@@ -112,15 +113,8 @@ async fn mutation_expiry_is_omitted_only_for_advertised_peers_on_every_generic_c
 #[tokio::test]
 async fn no_deadline_request_and_reason_pin_the_published_wire_bytes() {
     let request = corpus("no-deadline-request.json");
-    let mut params = request["params"].clone();
-    params["expires_in_ms"] = json!(1_800_000);
-    let card = CardRequest {
-        kind: CardKind::AppControl,
-        params,
-        grant_ids: vec!["allow_once".into()],
-        decline_id: "deny".into(),
-        next_steps: Default::default(),
-    };
+    let card =
+        GrantCardRequest::app_control(&request, Duration::from_secs(1_800), None, None).unwrap();
     let peer = ScriptedCingulate::new();
     peer.report_features(Some(features(true)));
     peer.then(
@@ -134,7 +128,10 @@ async fn no_deadline_request_and_reason_pin_the_published_wire_bytes() {
     let desk = ConsentDesk::new(Arc::new(peer.clone()));
     let (live, _) = live_call("sc_head_alf");
     let mut session = desk.session(&live).await.unwrap();
-    let id = session.raise(card, "app").await.unwrap();
+    let id = session
+        .raise_fixture(FixtureCard::Grant(card), "app")
+        .await
+        .unwrap();
     assert_eq!(
         wire::envelope(wire::CONSENT_REQUEST, peer.calls()[0].1.clone()),
         raw("no-deadline-request.json")
@@ -603,7 +600,10 @@ async fn every_legacy_generic_120_second_give_up_detaches_including_a_hung_await
                 let desk = ConsentDesk::new(Arc::new(peer.clone()));
                 let (live, _) = live_call("sc_head_alf");
                 let mut session = desk.session(&live).await.unwrap();
-                let id = session.raise(vector_card(kind), "subject").await.unwrap();
+                let id = session
+                    .raise_fixture(vector_card(kind), "subject")
+                    .await
+                    .unwrap();
                 let start = tokio::time::Instant::now();
                 let result = if kind == CardKind::UserBrowserSite {
                     session

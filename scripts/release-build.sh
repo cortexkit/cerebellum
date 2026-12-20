@@ -22,6 +22,8 @@ set -Eeuo pipefail
 # failing line and command.
 trap 'printf "release-build: line %s: exit %s: %s\n" "$LINENO" "$?" "$BASH_COMMAND" >&2' ERR
 # Call release_build from clean-env.sh to start this Bash with a clean environment.
+# Every successful run prints RELEASE_SUCCESS_MARKER (from clean-env.sh) last on
+# standard output; release_build refuses a status 0 run without it.
 # These checks can refuse inherited functions and variables, but cannot undo shell startup.
 # An inherited function can shadow a shell builtin, so use external tools.
 # Stock macOS awk cannot split on NUL. Replace original newlines as well so
@@ -335,6 +337,14 @@ export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-rev
 # Mail command paths goes back to SUBC.
 export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="macos-app-commands-review/v1@326266ff7"
 
+# The Fonso's own browser on Windows: launch, custody, profiles, the Automatic
+# browser mode and the final image check before resume. Minted by SUBC
+# (.cortexkit/internal-docs/audits/windows-agent-browser-review-key-0bf97107.md),
+# with Ufuk's acceptance of the same-user tampering limit. The build commit
+# must have 0bf971070 as an ancestor, and any later change to those paths goes
+# back to SUBC.
+export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-review/v1@0bf971070"
+
 # The macOS built-in readers (Calendar, Reminders, Contacts, Mail, Messages):
 # the two signed helpers, their launch and caller checks, and the read-only
 # Mail and Messages store reader, which must never block the apps' own writes.
@@ -382,6 +392,7 @@ cd -P "$(dirname "${BASH_SOURCE[0]}")/.."
 # Disk Access to a helper nothing uses, and the grant would stay reachable.
 if [[ $# == 1 && $1 == --readers-bound ]]; then
   if [[ -n ${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION:-} ]]; then echo yes; else echo no; fi
+  printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi
 # Whether this build carries the Mail commands, for the scripts that sign
@@ -389,6 +400,7 @@ fi
 # entitlement (scripts/release/signing-inputs.sh).
 if [[ $# == 1 && $1 == --app-commands-bound ]]; then
   if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-} ]]; then echo yes; else echo no; fi
+  printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi
 readers_bound=no
@@ -558,6 +570,7 @@ if [[ -n $linux_review || -n $windows_review || -n ${CEREBELLUM_BRIDGE_PEER_PUBL
   cargo run --locked --target-dir "$cargo_target_dir" -q -p cerebellum-bridge-protocol --bin peer-trailer -- preflight
 fi
 if $preflight_only; then
+  printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   finished=1
   exit 0
 fi
@@ -588,6 +601,7 @@ if [[ -n $format_receipt ]]; then
     exit 2
   fi
   printf '%s\n' "$report" | scripts/lib/format-floor-gate.sh "$format_receipt"
+  printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   finished=1
   exit 0
 fi
@@ -641,6 +655,7 @@ cargo run --release --locked --target-dir "$cargo_target_dir" -q -p cerebellum -
 # Only hand the named products of this successful invocation to the caller.
 install -m 755 -- "${images[@]}" "$output_dir/"
 printf '==> release binaries: %s\n' "$output_dir"
+printf '%s\n' "$RELEASE_SUCCESS_MARKER"
 finished=1
 }
 

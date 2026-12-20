@@ -2,8 +2,9 @@ use super::{operator_apps, target_resolution::names_in_part};
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
 use cerebellum_computer::platform::{
     windows::identity::{
-        exact_process_identity, identity_inventory, live_identity, resolve_principal, shell_image,
-        IdentityError, IdentityInventory, LiveIdentity, Principal, RunningIdentity, IDENTITY_BOUND,
+        exact_process_identity, identity_inventory, live_identity, package_requirement,
+        packaged::PackageRefusal, resolve_principal, shell_image, IdentityError, IdentityInventory,
+        LiveIdentity, Principal, RunningIdentity, IDENTITY_BOUND,
     },
     ProcessGrant, TargetResolution,
 };
@@ -41,6 +42,33 @@ pub(crate) fn unreadable() -> Value {
     })
 }
 
+/// A running packaged app that failed the package check: nothing was read,
+/// asked or done, and the reason says which check failed.
+pub(crate) fn package_refused(refusal: PackageRefusal) -> Value {
+    json!({
+        "outcome": "consent_unavailable",
+        "detail": { "reason": refusal.reason() },
+        "remedy": refusal.remedy(),
+    })
+}
+
+/// The refusal of a refused package that `target` names, by its claimed
+/// package id or by one of its window titles or image name.
+fn refused_package(target: &str, inventory: &IdentityInventory) -> Option<Value> {
+    let principal = target.parse::<Principal>().ok();
+    inventory
+        .refused
+        .iter()
+        .find(|refused| match &principal {
+            Some(principal) => refused.claimed.as_ref() == Some(principal),
+            None => refused
+                .names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(target) || names_in_part(name, target)),
+        })
+        .map(|refused| package_refused(refused.refusal))
+}
+
 fn matching_names(app: &RunningIdentity, target: &str) -> bool {
     app.identity
         .display_name
@@ -71,6 +99,11 @@ pub(super) fn resolve_in_inventory(
             return Err(operator_apps::refusal());
         }
         let resolution = resolve_principal(&principal, inventory);
+        if matches!(resolution, TargetResolution::NotRunning) {
+            if let Some(refusal) = refused_package(target, inventory) {
+                return Err(refusal);
+            }
+        }
         return if matches!(resolution, TargetResolution::Unreadable(_)) {
             Err(unreadable())
         } else {
@@ -95,6 +128,11 @@ pub(super) fn resolve_in_inventory(
     }
     if matches.iter().any(|app| blocked(&app.identity)) {
         return Err(operator_apps::refusal());
+    }
+    if matches.is_empty() {
+        if let Some(refusal) = refused_package(target, inventory) {
+            return Err(refusal);
+        }
     }
     let mut unread = inventory
         .unreadable
@@ -203,6 +241,20 @@ pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
     if identity.session_writable {
         return Some(identity.display_name);
     }
+    if let Some(package) = &identity.package {
+        // The approval question names the app and who published it; the
+        // approval binds the package family, its application id and that
+        // publisher.
+        let publisher = if package.publisher_display_name.trim().is_empty() {
+            &package.publisher
+        } else {
+            &package.publisher_display_name
+        };
+        return Some(format!(
+            "{} (published by {publisher})",
+            identity.display_name
+        ));
+    }
     Some(match identity.principal {
         Principal::Signed {
             cn,
@@ -256,6 +308,20 @@ impl AppCode for RunningCode {
 }
 
 fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppIdentityUnreadable> {
+    if let Some(package) = &identity.package {
+        let requirement =
+            package_requirement(&identity.principal, &package.publisher).ok_or_else(|| {
+                AppIdentityUnreadable::Failed {
+                    detail: "the verified package has no publisher to bind".into(),
+                }
+            })?;
+        return Ok(AppIdentity {
+            team_id: None,
+            designated_requirement: requirement,
+            ad_hoc: identity.session_writable,
+            apple_anchored: false,
+        });
+    }
     let mut requirement = identity.principal.to_string();
     let unsigned = matches!(identity.principal, Principal::Unsigned { .. });
     if unsigned {
@@ -299,6 +365,7 @@ mod tests {
                 display_name: display.into(),
                 generation: 100 + u64::from(pid),
                 session_writable: false,
+                package: None,
             },
         }
     }
@@ -424,6 +491,159 @@ mod tests {
             resolve_in_inventory("Other App", &inventory).unwrap_err()["detail"]["reason"],
             "app_identity_unreadable"
         );
+    }
+
+    fn packaged(pid: u32, publisher: &str) -> RunningIdentity {
+        let mut app = fixture(pid, 1, "CalculatorApp.exe", "Windows Calculator");
+        app.identity.principal = Principal::Packaged {
+            family: "Microsoft.WindowsCalculator_8wekyb3d8bbwe".into(),
+            application: "App".into(),
+        };
+        app.identity.original_filename = None;
+        app.identity.package = Some(
+            cerebellum_computer::platform::windows::identity::PackagePublisher {
+                publisher: publisher.into(),
+                publisher_display_name: "Microsoft Corporation".into(),
+                signature_kind: 3,
+            },
+        );
+        app
+    }
+
+    #[test]
+    fn windows_refused_package_gets_its_reason_and_no_grant_is_offered() {
+        use cerebellum_computer::platform::windows::identity::RefusedPackage;
+        for refusal in [
+            PackageRefusal::NotStoreSigned,
+            PackageRefusal::ExternalLocation,
+            PackageRefusal::FilesWritable,
+            PackageRefusal::StatusBad,
+            PackageRefusal::FilesUnreadable,
+        ] {
+            let inventory = IdentityInventory {
+                apps: vec![fixture(1, 1, "other.exe", "Other")],
+                refused: vec![RefusedPackage {
+                    pid: 7,
+                    names: vec!["Calculator".into(), "CalculatorApp.exe".into()],
+                    claimed: Some(packaged(7, "CN=x").identity.principal),
+                    refusal,
+                }],
+                ..Default::default()
+            };
+            for target in [
+                "Calculator",
+                "calculatorapp.exe",
+                "win-package:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            ] {
+                // An Err reply is returned before any target resolves, so no
+                // approval is asked and no action can be dispatched.
+                let reply = resolve_in_inventory(target, &inventory).unwrap_err();
+                assert_eq!(reply["outcome"], "consent_unavailable", "{target}");
+                assert_eq!(reply["detail"]["reason"], refusal.reason(), "{target}");
+                assert_eq!(reply["remedy"], refusal.remedy(), "{target}");
+            }
+            // An unrelated running app still resolves.
+            assert!(matches!(
+                resolve_in_inventory("Other", &inventory),
+                Ok(TargetResolution::Resolved(grant)) if grant.pid == 1
+            ));
+        }
+    }
+
+    #[test]
+    fn windows_verified_protected_surfaces_are_blocked_and_settings_resolves() {
+        let package = |pid, family: &str, display: &str| {
+            let mut app = packaged(pid, "CN=Microsoft Windows");
+            app.identity.principal = Principal::Packaged {
+                family: family.into(),
+                application: "App".into(),
+            };
+            app.identity.display_name = display.into();
+            app
+        };
+        for (family, display) in [
+            ("Microsoft.LockApp_cw5n1h2txyewy", "Lock screen"),
+            (
+                "Microsoft.AAD.BrokerPlugin_cw5n1h2txyewy",
+                "Work or school account",
+            ),
+            (
+                "Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy",
+                "Setup",
+            ),
+            (
+                "Microsoft.CredDialogHost_cw5n1h2txyewy",
+                "Credential dialog",
+            ),
+            (
+                "Microsoft.AccountsControl_cw5n1h2txyewy",
+                "Email and accounts",
+            ),
+            (
+                "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy",
+                "Windows Security",
+            ),
+        ] {
+            let inventory = IdentityInventory {
+                apps: vec![package(20, family, display)],
+                ..Default::default()
+            };
+            let canonical = inventory.apps[0].identity.principal.to_string();
+            for target in [display, canonical.as_str()] {
+                assert_eq!(
+                    resolve_in_inventory(target, &inventory).unwrap_err()["reason"],
+                    "operator_app_blocked",
+                    "{target}"
+                );
+            }
+            assert!(blocked(&inventory.apps[0].identity));
+        }
+        let inventory = IdentityInventory {
+            apps: vec![package(
+                21,
+                "windows.immersivecontrolpanel_cw5n1h2txyewy",
+                "Settings",
+            )],
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_in_inventory("Settings", &inventory),
+            Ok(TargetResolution::Resolved(grant)) if grant.pid == 21
+        ));
+    }
+
+    #[test]
+    fn windows_verified_package_resolves_and_binds_family_application_and_publisher() {
+        let app = packaged(9, "CN=Microsoft Corporation");
+        let inventory = IdentityInventory {
+            apps: vec![app],
+            ..Default::default()
+        };
+        let grant = match resolve_in_inventory("Calculator", &inventory) {
+            Ok(TargetResolution::Resolved(grant)) => grant,
+            other => panic!("a verified package must resolve: {other:?}"),
+        };
+        assert_eq!(
+            grant.bundle_identity,
+            "win-package:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+        );
+        let identity = &inventory.apps[0].identity;
+        let requirement = app_identity(identity).unwrap();
+        assert!(requirement.names_a_lasting_signer());
+        assert!(requirement
+            .designated_requirement
+            .ends_with("\npublisher=CN=Microsoft Corporation"));
+        // The same family and application from another publisher does not
+        // satisfy an approval stored for the first.
+        let other = packaged(10, "CN=Someone Else").identity;
+        assert_ne!(
+            app_identity(&other).unwrap().designated_requirement,
+            requirement.designated_requirement
+        );
+        // A classic signed program stays without a lasting signer.
+        assert!(!app_identity(&fixture(11, 1, "one.exe", "One").identity)
+            .unwrap()
+            .names_a_lasting_signer());
     }
 
     #[test]

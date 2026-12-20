@@ -1,6 +1,7 @@
 # CortexKit Agent Tabs (development extension)
 
-An unpacked, plain-ES-module Manifest V3 extension for the **user** browser target.
+An unpacked, plain-ES-module Manifest V3 extension for the **user** browser target,
+where a Fonso, your AI partner in Alfonso, works in your own Chrome.
 It keeps automation in its recorded blue **Agent** tab group and attaches Chrome's
 debugger only for each CDP plan (an ordered, bounded batch of Chrome DevTools
 Protocol commands for one claimed tab). There is no bundler, package install, telemetry,
@@ -33,9 +34,9 @@ discards the record, because ids restart then; tabs must be handed over again.
 The extension does not list/read/drive outside tab contents.
 It remembers only active tab/window **ids** for the popup exception below. It
 refuses hand-over across windows rather than moving the person's active tab;
-move a tab into the Agent group's window first. Agent-created tabs open with
+move a tab into the Agent group's window first. Tabs a Fonso creates open with
 `active:false` and are not eligible until grouped. Close/Goodbye never closes any
-tab: handed tabs return to the person, agent-created tabs stay for them to close.
+tab: handed tabs return to the person, tabs the Fonso created stay for them to close.
 
 The native port sustains the worker on supported Chrome. A lost port schedules
 reconnect with a Chrome alarm; a restarted worker also connects anew. Old commands
@@ -51,7 +52,7 @@ For a known new-tab link, cerebellum's user-browser adapter should issue `open_t
 by `tabs.group` keeps it background-only. `tabs.create` has no `groupId` property.
 
 A script-created `window.open`/native popup **may briefly activate** before Chrome
-notifies the extension. For a popup that an agent's input on an Agent-group opener
+notifies the extension. For a popup that a Fonso's input on an Agent-group opener
 caused, the extension groups that popup, gives it the opener's claim, restores the
 remembered tab/window ids if they still exist, and marks the opener's CDP reply
 `popup_activated_briefly:true`. A tab the person opens from a group member gets none
@@ -61,8 +62,8 @@ to the otherwise strict no-focus-change rule, **not** a guarantee of zero transi
 activation. Popups from non-Agent openers are never touched. Recovery cannot restore
 a remembered tab/window that the person closed, and Chrome's event timing still
 needs an operator-approved real-Chrome probe observing activation throughout both
-explicit-open and script-popup fixtures. No after-the-fact repair is used for ordinary
-agent actions.
+explicit-open and script-popup fixtures. No after-the-fact repair is used for a
+Fonso's ordinary actions.
 
 ## Adapter boundaries and current limits
 

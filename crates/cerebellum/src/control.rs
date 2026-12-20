@@ -285,16 +285,24 @@ pub(super) async fn handle_control_request(
             } else {
                 false
             };
-            if surface == RouteSurface::Tools
-                && scope
-                    .as_ref()
-                    .is_some_and(cerebellum_core::identity::flow_parent_not_admitted)
+            // A flow under a pending, ended or inconsistent parent link binds on
+            // no surface. Management serves session reads and narrowing
+            // operations, so admitting it there would act under the same
+            // unavailable parent that the tool surface refuses. The code matches
+            // the refusal a call on such a route gets at dispatch.
+            if scope
+                .as_ref()
+                .is_some_and(cerebellum_core::identity::flow_parent_not_admitted)
             {
-                return send_principal_denied(
+                let refusal = crate::codemode::ParentRefusal::NotLinked;
+                return send_route_error(
                     writer,
                     frame.header.ver,
+                    0,
+                    0,
                     frame.header.corr,
-                    &principal,
+                    refusal.code(),
+                    refusal.message(),
                 )
                 .await;
             }
@@ -662,6 +670,8 @@ async fn send_principal_denied(
 /// The bus connection tracker can degrade health. When the agent-cursor helper
 /// has a PID, health checks its OS process-start time without querying the helper.
 pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleControlResponse {
+    let (grant_store_health, grant_store_detail) =
+        computer_grants::durable_grant_store_health_report();
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(serde_json::Value::Object(metrics)),
         ..
@@ -792,7 +802,7 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         );
         metrics.insert(
             "computerGrantStore".to_string(),
-            serde_json::Value::from(computer_grants::durable_grant_store_health()),
+            serde_json::Value::from(grant_store_health),
         );
         metrics.insert(
             "openAppLaunchHistory".to_string(),
@@ -871,6 +881,9 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             "frontingRestoreExpiredAtWriteInternal".to_string(),
             json!(crate::terminal_arbiter::restore_preparation::expired_internal()),
         );
+    }
+    if let Some(detail) = grant_store_detail {
+        degrade_health(&mut report, detail);
     }
     event_publish::gauges().annotate_health(&mut report);
     report

@@ -485,6 +485,9 @@ struct Watched {
 struct EpochSeen {
     epoch: u64,
     conversations: BTreeSet<String>,
+    /// For each flow ID bound at this epoch, the conversation of the agent its
+    /// latest admitted bind acted for (see [`ScopeRevocation::note_flow_acting`]).
+    flow_acting: HashMap<String, String>,
     #[cfg(takeover_timed_approval_reviewed)]
     timed_ended_through: Option<u64>,
 }
@@ -638,6 +641,37 @@ pub(crate) fn has_live_timed_takeover(planes: &crate::Planes, key: &ScopeKey) ->
         .has_live_timed_takeover_scope(key, planes.lease_clock.as_ref())
 }
 
+/// End what each conversation in `conversations` was allowed, from inside a
+/// bind that has just learned its session is over, before the bind is
+/// answered: its browser grants and open browser questions, its "this
+/// conversation" app and takeover grants, its images and its consent cards.
+/// Its browser is marked `scope_revoked` here, so no call is admitted on it,
+/// and the bounded teardown finishes on the blocking pool without holding up
+/// the bind's reply.
+pub(crate) async fn end_conversations_at_bind<'a>(
+    planes: &crate::Planes,
+    conversations: impl IntoIterator<Item = &'a String>,
+) {
+    for conversation_key in conversations {
+        planes
+            .management
+            .end_browser_conversation(conversation_key)
+            .await;
+        planes.management.end_conversation(conversation_key);
+        planes.image_handles.end_conversation(conversation_key);
+        crate::forget_conversation_cards(planes, conversation_key);
+        if let Some(config) = planes.browser_config.as_ref() {
+            if let Some(finish) = planes.sessions.begin_teardown_route(
+                conversation_key,
+                crate::browser_session::BrowserSessionTerminalOutcome::ScopeRevoked,
+                config,
+            ) {
+                tokio::task::spawn_blocking(finish);
+            }
+        }
+    }
+}
+
 impl Default for ScopeRevocation {
     fn default() -> Self {
         Self {
@@ -695,6 +729,7 @@ impl ScopeRevocation {
         }
         let verdict = if stamp.scope_epoch > seen.epoch {
             let mut ended_conversations = std::mem::take(&mut seen.conversations);
+            seen.flow_acting.clear();
             seen.epoch = stamp.scope_epoch;
             let mut watched = self.watched();
             let superseded: Vec<ScopeKey> = watched
@@ -722,6 +757,31 @@ impl ScopeRevocation {
             seen.conversations.insert(conversation_key.to_string());
         }
         verdict
+    }
+
+    /// Note that an admitted flow carrier bound `stamp` acting under
+    /// `conversation_key`, and return the conversation the same flow acted
+    /// under at this epoch until now, when that was a different one.
+    ///
+    /// The daemon may point a live flow at another agent, or stop it
+    /// delegating, without advancing the epoch. It drains the flow's routes,
+    /// but a route GOODBYE carries no reason, so this module learns of the
+    /// change only when the next route of the flow binds under the new stamp.
+    /// The browser launched for the previous agent still holds that agent's
+    /// profile and logins, and no route of the flow acts for that agent any
+    /// more, so the caller ends that conversation then. The previous
+    /// conversation stays in this epoch's history: if a stale route of it
+    /// opens something again, the scope's end still finds it.
+    pub fn note_flow_acting(&self, stamp: &ScopeStamp, conversation_key: &str) -> Option<String> {
+        let flow_id = stamp.attributes.flow_id.as_ref()?;
+        let owner = ScopeKey::from_stamp(stamp).projection().0;
+        let mut epochs = self.epochs.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = epochs
+            .get_mut(&(owner, stamp.scope_ref.clone()))
+            .filter(|seen| seen.epoch == stamp.scope_epoch)?;
+        seen.flow_acting
+            .insert(flow_id.clone(), conversation_key.to_owned())
+            .filter(|previous| previous != conversation_key)
     }
 
     /// Whether a newer epoch of `stamp`'s `(owner, ref)` has been seen, which
@@ -867,6 +927,7 @@ impl ScopeRevocation {
             .filter(|seen| seen.epoch == epoch)
         {
             seen.conversations.clear();
+            seen.flow_acting.clear();
         }
     }
 

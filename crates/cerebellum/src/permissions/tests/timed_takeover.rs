@@ -65,7 +65,7 @@ async fn permissions_page_lists_and_withdraws_timed_takeover_without_a_stored_ro
 }
 
 #[tokio::test]
-async fn durable_revoke_checks_timed_takeover_wall_time() {
+async fn timestamped_revoke_removes_a_timed_takeover_with_a_later_wall_stamp() {
     let (planes, _, _, _) = fixture(vec![]);
     let grants = planes.management.computer_grants();
     let service = CardService::new();
@@ -87,23 +87,24 @@ async fn durable_revoke_checks_timed_takeover_wall_time() {
     let id = listed[0]["id"].as_str().unwrap();
     assert_eq!(listed[0]["granted_at_ms"], NOW);
     assert_eq!(
-        revoke(&planes, id, Some(NOW - 1)).await.unwrap().0,
-        RevokeOutcome::KeptRegranted
-    );
-    assert_eq!(timed_takeover_rows(&planes, None), listed);
-    assert_eq!(
-        revoke(&planes, id, Some(NOW)).await.unwrap().0,
+        revoke(&planes, id, Some(NOW - 1), DenialCheck::Absent)
+            .await
+            .unwrap()
+            .0,
         RevokeOutcome::Revoked
     );
     assert!(timed_takeover_rows(&planes, None).is_empty());
     assert_eq!(
-        revoke(&planes, id, Some(NOW)).await.unwrap().0,
+        revoke(&planes, id, Some(NOW), DenialCheck::Absent)
+            .await
+            .unwrap()
+            .0,
         RevokeOutcome::NotFound
     );
 }
 
 #[tokio::test]
-async fn revoking_one_timed_row_preserves_the_later_regrant_of_another() {
+async fn exact_timed_takeover_revoke_leaves_other_ids_alone() {
     for durable in [true, false] {
         let (planes, store, wall, _) = fixture(vec![]);
         let grants = planes.management.computer_grants();
@@ -141,11 +142,10 @@ async fn revoking_one_timed_row_preserves_the_later_regrant_of_another() {
         );
         if durable {
             assert_eq!(
-                revoke(&planes, &other_id, Some(NOW + 1)).await.unwrap().0,
-                RevokeOutcome::KeptRegranted
-            );
-            assert_eq!(
-                revoke(&planes, &old_id, Some(NOW + 1)).await.unwrap().0,
+                revoke(&planes, &old_id, Some(NOW + 1), DenialCheck::Absent)
+                    .await
+                    .unwrap()
+                    .0,
                 RevokeOutcome::Revoked
             );
         } else {
@@ -156,6 +156,16 @@ async fn revoking_one_timed_row_preserves_the_later_regrant_of_another() {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, other_id);
         assert_eq!(remaining[0].granted_at_ms, NOW + 2);
+        if durable {
+            assert_eq!(
+                revoke(&planes, &other_id, Some(NOW + 1), DenialCheck::Absent)
+                    .await
+                    .unwrap()
+                    .0,
+                RevokeOutcome::Revoked
+            );
+            assert!(rows().is_empty());
+        }
     }
 }
 
@@ -231,6 +241,55 @@ async fn withdrawing_timed_takeover_does_not_withdraw_another_apps_card() {
         withdraw_then_answer
     );
     assert!(result.unwrap().timed());
+}
+
+#[tokio::test]
+async fn exact_timed_takeover_revoke_cancels_the_first_pending_card() {
+    let (planes, _, _, _) = fixture(vec![]);
+    let grants = planes.management.computer_grants();
+    let service = CardService::new();
+    let consent = context(TestCarrier::new(&service));
+    let target = planes
+        .management
+        .resolve_process("com.apple.TextEdit")
+        .unwrap();
+    grants.set_takeover_timed(true);
+    let cancel = crate::CancelHandle::pending();
+    let withdraw_then_answer = async {
+        let card = service.card(1, 1).await;
+        let body: Value = serde_json::from_slice(&card.body).unwrap();
+        let raised = consent
+            .carrier
+            .as_ref()
+            .unwrap()
+            .desk()
+            .raised(body["id"].as_str().unwrap())
+            .unwrap();
+        let subject: Value = serde_json::from_str(&raised.subject).unwrap();
+        assert_eq!(subject[0], "timed_takeover");
+        let id = subject[1].as_str().unwrap();
+        assert!(timed_takeover_rows(&planes, None).is_empty());
+        let reply = operator_revoke_response(&planes, id).await;
+        assert!(service.answer(
+            card.header.corr,
+            ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
+        ));
+        reply
+    };
+    let (result, reply) = tokio::join!(
+        grants.require_takeover_dispatch_for_process(
+            TakeoverAction::Move,
+            &target,
+            "TextEdit".into(),
+            &consent,
+            &cancel,
+            planes.lease_clock.as_ref(),
+        ),
+        withdraw_then_answer
+    );
+    assert_eq!(reply, json!({"outcome":"revoked"}));
+    assert!(matches!(result, Err(ConsentRefusal::GrantedNotExecuted)));
+    assert!(timed_takeover_rows(&planes, None).is_empty());
 }
 
 #[tokio::test]
@@ -317,11 +376,14 @@ async fn whole_computer_and_timed_takeover(timed_granted_at_ms: u64) -> (Planes,
 }
 
 #[tokio::test]
-async fn durable_whole_computer_revoke_withdraws_timed_rows_granted_by_request_time() {
+async fn timestamped_whole_computer_revoke_also_withdraws_timed_rows_at_or_before_its_stamp() {
     for granted in [NOW, NOW + 1] {
         let (planes, whole) = whole_computer_and_timed_takeover(granted).await;
         assert_eq!(
-            revoke(&planes, &whole, Some(NOW + 1)).await.unwrap().0,
+            revoke(&planes, &whole, Some(NOW + 1), DenialCheck::Absent)
+                .await
+                .unwrap()
+                .0,
             RevokeOutcome::Revoked
         );
         assert!(timed_takeover_rows(&planes, None).is_empty());
@@ -329,14 +391,16 @@ async fn durable_whole_computer_revoke_withdraws_timed_rows_granted_by_request_t
 }
 
 #[tokio::test]
-async fn durable_whole_computer_revoke_keeps_timed_rows_granted_after_request_time() {
+async fn timestamped_whole_computer_revoke_withdraws_timed_rows_with_later_wall_stamps() {
     let (planes, whole) = whole_computer_and_timed_takeover(NOW + 2).await;
-    let timed = timed_takeover_rows(&planes, None);
     assert_eq!(
-        revoke(&planes, &whole, Some(NOW + 1)).await.unwrap().0,
+        revoke(&planes, &whole, Some(NOW + 1), DenialCheck::Absent)
+            .await
+            .unwrap()
+            .0,
         RevokeOutcome::Revoked
     );
-    assert_eq!(timed_takeover_rows(&planes, None), timed);
+    assert!(timed_takeover_rows(&planes, None).is_empty());
 }
 
 #[tokio::test]

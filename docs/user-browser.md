@@ -1,25 +1,28 @@
 # Using your own Chrome
 
-`browser_use` defaults to the agent's own browser. Use `browser: "user"` to
-work in your signed-in Google Chrome.
+When a Fonso, your AI partner in Alfonso, calls `browser_use`, it works in its
+own browser by default. Use `browser: "user"` to work in your signed-in Google
+Chrome.
 
 You need a Browser and Computer Use build that supports **Your Chrome**, its
 matching extension and a [registered native host](module/cerebellum.md#install-the-chrome-extension).
-On Windows the build must also support the agent's own browser. You do not
-need to start the agent's browser to hand over a tab.
+On Windows the build must also support the Fonso's own browser. You do not
+need to start the Fonso's own browser to hand over a tab.
 
 The extension controls only tabs in its coloured **Agent** group and tabs you
-hand over through its UI. An agent opens a background tab with `open_tab`, or
+hand over through its UI. A Fonso opens a background tab with `open_tab`, or
 claims a handed-over tab with `claim_tab`. Page actions must name the returned
-opaque `tab` handle. Tabs outside the group are not visible to the agent.
-An agent and its programs share the tab claim. Ending a program does not
-release the agent's claim. To take a tab back, move it out of the **Agent**
+short `tab` handle, such as `t-bak3f9q2`. Tabs outside the group are not visible to the Fonso.
+Handles change when you reload the extension or restart Chrome; the Fonso then
+finds the tab again in its tab list and claims it again.
+A Fonso and its programs share the tab claim. Ending a program does not
+release the Fonso's claim. To take a tab back, move it out of the **Agent**
 group. Releasing a claim does not close the tab or quit Chrome.
 
 ## Permission and freshness
 
-In **your Chrome**, the agent uses your sign-in. Approving a site here does
-not approve it in the agent's own browser, or vice versa. You can decline or
+In **your Chrome**, the Fonso uses your sign-in. Approving a site here does
+not approve it in the Fonso's own browser, or vice versa. You can decline or
 choose one of the permissions on the card:
 
 - **30 minutes** for a named site covers only the same protocol, host and
@@ -38,18 +41,18 @@ choose one of the permissions on the card:
 During input or navigation and until the page and its
 network traffic quiet down or the wait times out, the guard blocks page, frame,
 and popup navigations to unapproved sites, including redirects. Popup rules match
-the request initiator's host against the agent-controlled page, its frames and
+the request initiator's host against the page the Fonso controls, its frames and
 the granted hosts (including subdomains), not against a specific opener. The
 rules allow exact granted origins, HTTPS destinations covered by a domain
 grant, and destinations covered by an all-public-sites grant where one exists.
-If the guard still blocks an approved site, the agent can ask you to open the
+If the guard still blocks an approved site, the Fonso can ask you to open the
 page and hand over the tab instead of requesting the same grant. For example,
 Chrome's rule size limit makes the public-sites rules conservatively block DNS
 labels of 32 or more characters, unless a domain or exact origin grant covers
 the destination. Already-open tabs are excluded unless they are in the Agent
 group or were opened by the handed tab or one of its popups. During that brief
 window, a new tab you open from any of those hosts can be affected too. The popup rules stay
-armed after the debugger detaches, for about five seconds from the agent's
+armed after the debugger detaches, for about five seconds from the Fonso's
 last input. That covers delayed popups while Chrome still recognizes the input.
 Some blocks are not reported in the action reply: an error during debugger
 teardown can arrive after the reply was decided, and an error between actions
@@ -72,7 +75,7 @@ after the document loads; it cannot protect the request itself.
 
 If Chrome prompts after you update the extension, open **`chrome://extensions`**
 and accept the permission once. Chrome needs it to block unapproved requests
-from popups during an agent's action.
+from popups during a Fonso's action.
 An embedded frame needs its own site's permission for reading or input. Reads
 name an unapproved embedded site in place of its content. Pictures blank those
 frames, including animated content in an unselected tab. If the element
@@ -93,32 +96,33 @@ payment fields still refuse typing in every frame.
 
 Chrome shows a debugging bar during an action. The debugger detaches between
 actions. If you interact with or activate a controlled tab, an old snapshot can
-no longer authorize input: the agent must read again. A worker reconnect also
+no longer authorize input: the Fonso must read again. A worker reconnect also
 invalidates old snapshots; commands are never replayed.
 
 ## Sign-in and confirmation
 
 When a handed tab's page displays a credential prompt, reads and action replies
 can include `needs_person: {kind, site}`. `kind` is `sign_in`, or `confirm` when
-the site shows evidence of an existing sign-in. The agent should tell you and
+the site shows evidence of an existing sign-in. The Fonso should tell you and
 bring the tab to you with `{"browser":"user","action":"present","tab":"…"}`. It
 should not fill the form in or navigate away. Chrome is only brought to the front
-for this handoff when the agent calls `present` explicitly.
+for this handoff when the Fonso calls `present` explicitly.
 
-While you have the tab, the agent can read it but its page actions refuse with
+While you have the tab, the Fonso can read it but its page actions refuse with
 `human_in_control`. The handoff ends when a read or action sees the prompt is
-gone, after 10 minutes, or when the agent calls
+gone, after 10 minutes, or when the Fonso calls
 `{"browser":"user","action":"resume","tab":"…"}`. Both actions take `tab`, not `origin`.
 
-The agent can't see passkey, Touch ID, security-key, or other Chrome or system
+The Fonso can't see passkey, Touch ID, security-key, or other Chrome or system
 dialogs in reads or screenshots. If a sign-in click appears to change nothing,
-the agent may be told that one of those dialogs is waiting; it should message
+the Fonso may be told that one of those dialogs is waiting; it should message
 you, bring the tab forward with `present`, and wait.
 
 ## Snapshot completeness
 
-Navigation confirms the committed document, not page or network settlement, and
-reports `settled: false`. Snapshots make the same limitation explicit: a stable
+Navigation confirms the committed document, not page or network settlement.
+Unless the Fonso asks for `wait: "settle"`, navigation and snapshot replies
+leave `settled` out. Snapshots make the same limitation explicit: a stable
 document and interaction epoch do not prove that Chrome has finished loading the
 accessibility tree. An empty AX response, or missing declared children when only
 the document root was observed, refuses with `snapshot_not_ready` and `read again`.

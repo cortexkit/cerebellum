@@ -84,7 +84,9 @@ impl Doctor {
         let _ = config_home;
         Self {
             #[cfg(windows)]
-            config_path: config_home.join("cortexkit/cerebellum.jsonc"),
+            // One name per join: a `/` inside one name survives on a plain
+            // `C:\...` config home, and the Windows no-follow reader refuses it.
+            config_path: config_home.join("cortexkit").join("cerebellum.jsonc"),
             data_home: data_home.to_owned(),
         }
     }
@@ -99,7 +101,7 @@ impl Doctor {
     }
 
     fn preflight(&self, finding: &Finding) -> Result<(), PreflightError> {
-        if let Some(result) = checks::preflight(self, finding) {
+        if let Some(result) = checks::preflight(finding) {
             return result;
         }
         let _ = finding;

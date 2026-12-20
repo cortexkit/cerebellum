@@ -142,7 +142,36 @@ fn namespace_access_facts(
     leaf: &File,
     executable: bool,
 ) -> NamespaceAccessFacts {
-    let dacl_grants_write = inspect_namespace_with(token, ancestors, leaf, executable);
+    namespace_access_facts_by_mask(token, ancestors, leaf, |index| {
+        namespace_directory_mask(index, ancestors.len(), executable)
+    })
+}
+
+/// The executable reading, with one more ancestor (a package's install
+/// directory) also checked for added files and folders.
+pub(crate) fn namespace_access_facts_with_load_directory(
+    token: &OwnedHandle,
+    ancestors: &[File],
+    leaf: &File,
+    extra_load_directory: usize,
+) -> NamespaceAccessFacts {
+    namespace_access_facts_by_mask(token, ancestors, leaf, |index| {
+        let mask = namespace_directory_mask(index, ancestors.len(), true);
+        if index == extra_load_directory {
+            mask | LOAD_DIRECTORY_ADDITIONS
+        } else {
+            mask
+        }
+    })
+}
+
+fn namespace_access_facts_by_mask(
+    token: &OwnedHandle,
+    ancestors: &[File],
+    leaf: &File,
+    mask: impl Fn(usize) -> u32,
+) -> NamespaceAccessFacts {
+    let dacl_grants_write = inspect_namespace_by_mask(token, ancestors, leaf, mask);
     let evaluated_ownership_privilege = if dacl_grants_write == Some(false) {
         crate::desk_step!(
             "namespace.token_ownership_privilege",
@@ -171,27 +200,35 @@ fn namespace_privilege_floor(
     }
 }
 
+#[cfg(test)]
 fn inspect_namespace_with(
     token: &OwnedHandle,
     ancestors: &[File],
     leaf: &File,
     executable: bool,
 ) -> Option<bool> {
+    inspect_namespace_by_mask(token, ancestors, leaf, |index| {
+        namespace_directory_mask(index, ancestors.len(), executable)
+    })
+}
+
+fn inspect_namespace_by_mask(
+    token: &OwnedHandle,
+    ancestors: &[File],
+    leaf: &File,
+    mask: impl Fn(usize) -> u32,
+) -> Option<bool> {
     let mut probe = Probe { incomplete: false };
     for (index, directory) in ancestors.iter().enumerate() {
         let access = crate::desk_step!(
             "namespace.ancestor_access_check",
-            namespace_access_check(
-                token,
-                directory,
-                namespace_directory_mask(index, ancestors.len(), executable),
-            )
+            namespace_access_check(token, directory, mask(index))
         );
         #[cfg(all(feature = "desk-probe", debug_assertions))]
         if access.is_err() {
             crate::desk_note!(
                 "namespace.ancestor_access_check",
-                "unreadable ancestor index={index} ancestor_count={} executable={executable}",
+                "unreadable ancestor index={index} ancestor_count={}",
                 ancestors.len()
             );
         }

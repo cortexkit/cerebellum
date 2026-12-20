@@ -40,9 +40,11 @@ required-features = ["desk-probe"]
 subc-os = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 windows = { version = "=0.62.2", features = [
+    "ApplicationModel",
     "Foundation",
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
+    "Management_Deployment",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi_Common",
@@ -86,6 +88,7 @@ windows-sys = { version = "=0.61.2", features = [
 ] }
 
 # The scoped UI Automation tests look up their own module handle to register a
-# disposable window class. Only tests need this binding.
+# disposable window class, and the child-window reading test registers hidden
+# frame and content window classes. Only tests need these bindings.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_System_LibraryLoader"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }

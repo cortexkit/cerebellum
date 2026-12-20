@@ -788,7 +788,7 @@ fn the_question_names_the_site_account_and_login_store() {
     assert!(question.get("id").is_none(), "{question}");
     assert_eq!(
         question["params"]["prompt"],
-        "Save your ollama.com login for the agent?"
+        "Save your ollama.com login in the Credential Vault?"
     );
     assert_eq!(question["params"]["urgency"], "high");
     assert_eq!(
@@ -814,7 +814,7 @@ fn the_question_names_the_site_account_and_login_store() {
 fn capture_card_bytes_only_add_the_backup_limit_on_key_bound_windows() {
     let mut expected = json!({"params": {
         "kind": "consent", "title": "Save a login",
-        "prompt": "Save your ollama.com login for the agent?",
+        "prompt": "Save your ollama.com login in the Credential Vault?",
         "target": {"kind": "site", "label": "ollama.com"},
         "facts": [
             {"label": "Account", "value": "work"},

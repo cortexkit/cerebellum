@@ -758,7 +758,7 @@ mod tests {
 mod every_card_kind {
     use super::*;
     use crate::authorization::{HazardClass, Severity};
-    use crate::cingulate_client::card::{consent_request, CardKind, CardRequest};
+    use crate::cingulate_client::card::{fixtures::FixtureCard, CardDetails, CardKind};
     use crate::computer_grants::{AppIdentity, GrantNeed, NoIdentityReader};
     use std::sync::Arc;
 
@@ -770,14 +770,14 @@ mod every_card_kind {
     /// raised by a tool call whose key is [`GOLDEN_CALL_KEY`]. Also checks
     /// that generic calls without a key omit `requester_ref`, while dedicated
     /// SecretUse filings never carry one even when the call has a key.
-    fn as_sent(kind: CardKind, body: Value, deadline: Duration) -> CardRequest {
-        let unkeyed = consent_request(kind, &body, deadline, None, None)
+    fn as_sent(kind: CardKind, body: Value, deadline: Duration) -> CardDetails {
+        let unkeyed = FixtureCard::from_body(kind, &body, deadline, None, None)
             .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"));
         assert!(
             unkeyed.params.get("requester_ref").is_none(),
             "{kind:?}: a keyless card gained a key"
         );
-        let keyed = consent_request(kind, &body, deadline, Some(GOLDEN_CALL_KEY), None)
+        let keyed = FixtureCard::from_body(kind, &body, deadline, Some(GOLDEN_CALL_KEY), None)
             .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"));
         if kind == CardKind::SecretUse {
             assert!(keyed.params.get("requester_ref").is_none());
@@ -790,7 +790,7 @@ mod every_card_kind {
             stripped, unkeyed.params,
             "{kind:?}: the call key changed the rest of the card"
         );
-        keyed
+        keyed.into_details()
     }
 
     /// The pinned Cingulate card for one kind, as the bytes on disk.
@@ -1160,7 +1160,7 @@ mod every_card_kind {
 
     /// Late login approval authorizes a matching retry, with or without the
     /// negotiated single-use wire flag. It never launches login work by itself.
-    fn assert_login_card_life(kind: &str, card: &CardRequest) {
+    fn assert_login_card_life(kind: &str, card: &CardDetails) {
         for single_use in [false, true] {
             let negotiated =
                 card.clone()
@@ -1173,6 +1173,7 @@ mod every_card_kind {
                         card_presence: false,
                         transient_preview_once: false,
                         deny_revoke_check: false,
+                        answer_uptime: false,
                     });
             let params = &negotiated.params;
             assert_eq!(params["expires_in_ms"], 1_800_000, "{kind}: expires_in_ms");

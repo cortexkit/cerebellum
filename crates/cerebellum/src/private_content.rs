@@ -288,7 +288,8 @@ pub(crate) fn replace_atomically(
 }
 
 fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
-    cerebellum_core::private_fs::create_dir_all(directory).map_err(ReplaceError::BeforeRename)?;
+    cerebellum_core::private_fs::create_dir_all_durable(directory)
+        .map_err(ReplaceError::BeforeRename)?;
     let (temporary, mut file) = loop {
         let temporary = path.with_extension(format!(
             "{}.{}.tmp",

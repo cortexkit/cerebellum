@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use cerebellum_core::identity::AcceptedBindFacts;
 use cerebellum_windows::spawn::LaunchEnvironment;
+#[cfg(test)]
+use cerebellum_windows::{spawn::DevToolsProcess, FileIdentity};
 use serde_json::{json, Value};
 
 use crate::browser_choice::{
@@ -85,12 +87,16 @@ pub(crate) struct ChosenLaunchService {
 }
 
 #[cfg(test)]
+type MapFinalImageId = dyn Fn(&DevToolsProcess, FileIdentity) -> FileIdentity + Send + Sync;
+
+#[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct AutomaticHooks {
     pub(crate) now: Option<Arc<dyn Fn() -> std::time::Instant + Send + Sync>>,
     pub(crate) before_discovery: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) before_creation: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) before_resume: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) map_final_image_id: Option<Arc<MapFinalImageId>>,
 }
 
 pub(crate) struct AutomaticAttempt<'a> {

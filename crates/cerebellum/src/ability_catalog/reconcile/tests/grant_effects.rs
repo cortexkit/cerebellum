@@ -256,7 +256,7 @@ async fn replay_after_interruption(point: commit::ReplayStop) {
     let mut route = next(2, &[entry], vec![bytes]);
     let read = GenerationRead::parse(route.generation.clone()).unwrap();
     let target = read.ready().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = untimed_deadline();
     let (verified, holds) = install
         .verify_target(&mut route, target, 2, &DeferredRemovals::new(), deadline)
         .await
@@ -619,7 +619,7 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
         assert_eq!(reply(&frame)["outcome"], "ability_off");
         assert_eq!(
             reply(&frame)["remedy"],
-            "Turn on this ability for this Alfonso on the Alfonso's settings page."
+            "Turn on this ability in this Fonso's settings."
         );
     }
 }

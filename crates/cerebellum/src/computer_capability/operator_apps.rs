@@ -186,7 +186,25 @@ const OPERATOR_APPS: &[OperatorApp] = &[
 /// Windows names an executable where a target on macOS names a bundle
 /// identity.
 fn identity_class(identity: &str) -> Option<Class> {
+    if windows_protected_surface(identity) {
+        return Some(Class::Always);
+    }
     matching_operator_app(identity, OPERATOR_APPS).map(|app| app.class)
+}
+
+/// Whether `identity` names a Windows shell, sign-in, lock or protection
+/// surface: a package principal or program from the Windows protected list, or
+/// an executable name or path with one of the shell image names. Checked on
+/// every platform, like the entries above; elsewhere these names name nothing.
+fn windows_protected_surface(identity: &str) -> bool {
+    use cerebellum_computer::platform::windows_principal::{
+        protected_surface, shell_image, Principal,
+    };
+    let identity = identity.trim();
+    match identity.parse::<Principal>() {
+        Ok(principal) => protected_surface(&principal),
+        Err(_) => shell_image(identity.rsplit(['/', '\\']).next().unwrap_or(identity)),
+    }
 }
 
 fn matching_operator_app<'a>(identity: &str, apps: &'a [OperatorApp]) -> Option<&'a OperatorApp> {
@@ -518,8 +536,8 @@ pub(super) fn admits_development_build(
 }
 
 const OPERATOR_APP_REMEDY: &str =
-    "The agent may not use this app, because it confirms the person's own \
-    actions; nothing was read or done in it, and nobody was asked. No agent may \
+    "The Fonso may not use this app, because it confirms the person's own \
+    actions; nothing was read or done in it, and nobody was asked. No Fonso may \
     use it, so ask the person to act in the app themselves.";
 
 /// The refusal every action answers for an operator app.

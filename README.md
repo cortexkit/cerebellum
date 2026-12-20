@@ -5,25 +5,25 @@
 > Breaking changes will happen between versions, including changes to its settings,
 > stored data and interfaces. Pin an exact version if you depend on it.
 
-Browser and desktop control for CortexKit agents.
+Browser and desktop control for Fonsos, your AI partners in Alfonso.
 
-Cerebellum lets an agent use a web browser and desktop applications on your
+Cerebellum lets a Fonso use a web browser and desktop applications on your
 computer, under approvals you give. It runs as a module of the CortexKit daemon
 (`ck-subc`), talks only over the daemon's wire, and holds no credentials of its
-own. Agents see two tools: `browser_use` and `computer_use`.
+own. A Fonso sees two tools: `browser_use` and `computer_use`.
 
 ## What it does
 
-**The agent's own browser.** Cerebellum starts your installed Chrome-family
-browser with a profile of its own for each agent, and drives it over the
+**The Fonso's own browser.** Cerebellum starts your installed Chrome-family
+browser with a profile of its own for each Fonso, and drives it over the
 DevTools protocol through an inherited pipe, never a debugging port. A login you
-set up once in an agent's profile stays there. Actions: open and close the
+set up once in a Fonso's profile stays there. Actions: open and close the
 browser, open and claim tabs, navigate, read the page as an outline, take
 screenshots, scroll, click, type, fill a saved login from your vault, and hand
 a sign-in page to you and take it back.
 
 **Your own Chrome.** With the CortexKit Chrome extension installed, you can
-hand a tab to an agent by moving it into the extension's Agent group. The agent
+hand a tab to a Fonso by moving it into the extension's Agent group. The Fonso
 works only in tabs you hand over.
 
 **Desktop applications.** Cerebellum reads an application's accessibility tree
@@ -39,14 +39,17 @@ and stop the moment you touch the mouse or keyboard.
 
 ## Approvals
 
-Nothing runs on its own authority. Every browser site and every desktop
-application needs your approval first, and you give it on an approval card in
-the CortexKit apps. Approvals are scoped to a site or an application and a
-level of action, and can be time-limited. Sign-in and payment forms, local
-network addresses, and actions that make lasting changes always need a specific
-approval. Cerebellum refuses to type into password and payment fields, and
-refuses key combinations that would end your session. You can revoke any
-approval from the apps.
+In its own browser, a Fonso can read public pages, click ordinary buttons
+and follow links without asking. It can also type on a public site when
+signed out. In your Chrome, even reading a shared tab needs site access.
+
+You control site and app access in Alfonso. An approval can cover one site
+or app, or a wider group, and can be temporary. Sign-in and payment forms,
+sites on `localhost` or a private network, and actions the browser recognizes
+as lasting changes need specific approval. A site can save changes even on
+an ordinary click or edit.
+Cerebellum refuses to type into password and payment fields and blocks key
+combinations that would end your session. You can revoke approvals in Alfonso.
 
 Every action is written to an audit journal before it runs, so an interrupted
 action leaves a record. The journal never stores typed text, page text or
@@ -54,7 +57,7 @@ screen text.
 
 ## Platforms
 
-| | Agent's browser | Your Chrome | Desktop applications |
+| | Fonso's own browser | Your Chrome | Desktop applications |
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
 | Linux | Yes | Not yet | Partly (see below) |
@@ -63,12 +66,19 @@ screen text.
 On macOS, desktop control needs Accessibility, Screen Recording and Input
 Monitoring permission for `ck-cerebellum`, granted in System Settings.
 
+On Windows, once desktop apps are available, an agent can read, press and fill
+in packaged apps such as Settings or Calculator after you open them yourself.
+It can't open them for you. Only apps signed by the Microsoft Store or by
+Windows whose files your other programs can't change are allowed; developer-mode
+and sideloaded apps are refused, and so are apps whose files Windows won't let
+Browser and Computer Use check.
+
 In builds that enable the macOS Mail and Messages readers, those readers
 require system SQLite 3.37 or newer. Older versions do not provide the table
 information needed to verify the stores' schema, so the readers report the
 stores as unsupported rather than reading them.
 
-On Linux, an agent can list and open apps, read an app's contents, press
+On Linux, a Fonso can list and open apps, read an app's contents, press
 buttons and other controls, write into fields, and wait for a change. On X11 it
 can also take pictures of an app's windows, type and send keys, and, with your
 approval, move, click, drag and scroll the real mouse. On Wayland it
@@ -77,16 +87,16 @@ position on the screen, and pictures of the whole screen, are not available.
 
 ### What other programs on your computer can do
 
-Other user accounts on the same computer can't reach the agent's browser, your
+Other user accounts on the same computer can't reach a Fonso's own browser, your
 handed-over Chrome tabs, or desktop control, on any system.
 
 Programs running under **your own** account are different:
 
-- **macOS** keeps them out of the agent's browser and of cerebellum itself.
-- **Windows and Linux** can't. A program running as you can read the agent's
-  browser sign-ins, pose as cerebellum's Chrome extension, and interfere with
-  what an agent is doing on screen. Cerebellum makes this harder, but no program
-  running inside your account can fully stop another one.
+- **macOS** keeps them out of the Fonso's own browser and of cerebellum itself.
+- **Windows and Linux** can't. A program running as you can read the sign-ins
+  in a Fonso's own browser, pose as cerebellum's Chrome extension, and
+  interfere with what a Fonso is doing on screen. Cerebellum makes this harder,
+  but no program running inside your account can fully stop another one.
 
 On Windows, a program running as you can also open some of Chrome's and
 cerebellum's own background threads, the ones Windows and its libraries start,
@@ -117,7 +127,7 @@ come from X11 itself:
   has changed, it doesn't send the release at all. In these cases a button can
   stay held, and cerebellum reports the result as unknown.
 
-After an unknown result, the agent is told to read the screen again before it
+After an unknown result, the Fonso is told to read the screen again before it
 retries.
 
 ### Typing on Linux (X11)
@@ -136,12 +146,12 @@ still miss that check. These limits remain:
   machines this window lasted well under a millisecond.
 - **Another program's hidden keyboard grab.** A program running as you can set
   up a keyboard grab that a key you press yourself switches on. If that happens
-  in the moment between cerebellum's last check and the agent's key, usually
+  in the moment between cerebellum's last check and the Fonso's key, usually
   under 2 milliseconds (at most about 46 ms on test machines), that program can
   take the key.
 - **Programs listening to keys.** X11 lets any program on your desktop ask to
   receive the keys sent to another app's window. Such a program can receive or
-  take the agent's keystrokes, and cerebellum can't detect it. This is the same
+  take the Fonso's keystrokes, and cerebellum can't detect it. This is the same
   reach any X11 program already has over the keys you type yourself.
 - **Switching your window back after a late switch.** If the window manager
   brings the app forward after cerebellum has given up waiting, cerebellum
@@ -158,16 +168,16 @@ still miss that check. These limits remain:
   other window, and cerebellum can't always confirm that every key is up. Keys
   it knows it never pressed are not released.
 
-This matters because an agent's own shell commands run as you. On Windows and
-Linux, treat anything an agent can run as able to reach the agent's browser
-sign-ins. The real boundary is running agents in a sandbox, which CortexKit is
-building.
+This matters because a Fonso's own shell commands run as you. On Windows and
+Linux, treat anything a Fonso can run as able to reach the sign-ins in its own
+browser. The real boundary is running those commands in a sandbox, which
+CortexKit is building.
 
 ## Installing
 
 Cerebellum is installed with the CortexKit daemon by `ck setup`. It needs a
 Chrome-family browser installed, and the CortexKit apps to answer approval
-cards. To let agents use your own Chrome, also install the CortexKit Chrome
+cards. To let Fonsos use your own Chrome, also install the CortexKit Chrome
 extension.
 
 ## Building

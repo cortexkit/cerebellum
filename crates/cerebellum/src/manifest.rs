@@ -553,6 +553,7 @@ fn build_with_browser_config_and_provenance(
                 crate::private_content::CAPABILITY.to_string(),
                 cortexkit_role_agent_data::PROVIDES.to_string(),
                 crate::ability_catalog::CAPABILITY.to_string(),
+                crate::ability_catalog::REPLACES_CAPABILITY.to_string(),
                 SCOPE_ADMISSION_CAPABILITY.to_string(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
@@ -1107,13 +1108,15 @@ mod tests {
             let manifest =
                 serde_json::to_value(build_with_browser_config("cerebellum", configured)).unwrap();
             let capabilities = manifest["capabilities"]["provides"].as_array().unwrap();
-            assert_eq!(
-                capabilities
-                    .iter()
-                    .filter(|tag| *tag == "ck-catalog-consumer-ability/v1")
-                    .count(),
-                1
-            );
+            for capability in [
+                "ck-catalog-consumer-ability/v1",
+                "ck-catalog-consumer-check-replaces/v1",
+            ] {
+                assert_eq!(
+                    capabilities.iter().filter(|tag| *tag == capability).count(),
+                    1
+                );
+            }
             let roles = manifest["provides"].as_array().unwrap();
             let catalog: Vec<_> = roles
                 .iter()

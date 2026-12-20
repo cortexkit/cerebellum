@@ -4,14 +4,13 @@ import { deferred } from "./fake-chrome.mjs";
 
 const route = { channel: 2, epoch: 1 };
 const read = { method: "Page.getLayoutMetrics", params: {} };
-const press = { method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 10, y: 20, button: "left" } };
-const release = { method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: 10, y: 20, button: "left" } };
-import { setup } from "./harness.mjs";
+import { press, release, setup } from "./harness.mjs";
 import { BrowserEvents } from "../events.mjs";
 
 const inputs = chrome => chrome.calls.filter(call => call[0] === "cdp" && call[2].startsWith("Input."));
+const unstamped = ({ timestamp: _timestamp, ...params }) => params;
 
-test("CDP press and release inside the action window leave the interaction epoch unchanged", async () => {
+test("the declared CDP press and release leave the interaction epoch unchanged", async () => {
   const f = await setup();
   new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
   const epoch = (await f.fresh()).interaction_epoch;
@@ -25,7 +24,7 @@ test("CDP press and release inside the action window leave the interaction epoch
     }
     if (args[1] === "Input.dispatchMouseEvent") {
       const types = args[2].type === "mousePressed" ? ["pointerdown", "mousedown"] : ["pointerup", "mouseup", "click"];
-      for (const type of types) f.chrome.input(2, { type, clientX: 10, clientY: 20, button: 0 });
+      for (const type of types) f.chrome.inputFromCommand(2, args[2], { type, clientX: 10, clientY: 20, button: 0 });
     }
     return result;
   };
@@ -34,7 +33,7 @@ test("CDP press and release inside the action window leave the interaction epoch
   const result = await f.run(plan);
   assert.equal(result.interaction_epoch, epoch);
   assert.equal(await f.epochs.sample(2), epoch);
-  assert.deepEqual(inputs(f.chrome).map(call => call[3]), [press.params, release.params]);
+  assert.deepEqual(inputs(f.chrome).map(call => unstamped(call[3])), [press.params, release.params]);
 });
 
 test("clicks before attach and at detach count even when their observations arrive later", async () => {
@@ -46,20 +45,19 @@ test("clicks before attach and at detach count even when their observations arri
   f.chrome.input(2, { type: "click" });
   now = 20;
   const state = await f.agent.prepare(route, f.cdp([read]), 50);
-  now = 21; // Inside, not on the rounded start tick (tested in observer-clock).
   f.chrome.input(2, { type: "click" });
   now = 25;
   f.chrome.input(2, { type: "click" });
   now = 30;
   await f.agent.finish(state);
-  // No grace period: a click at the closed window's endpoint belongs to the
-  // person. Sampling now also sees the unsampled pre-attach and attached clicks.
+  // An attachment alone never discounts input. Sampling sees every click,
+  // including the two recorded while the debugger was attached.
   f.chrome.input(2, { type: "click" });
-  assert.equal(await f.epochs.sample(2), epoch + 2);
+  assert.equal(await f.epochs.sample(2), epoch + 4);
   now = 31;
   f.chrome.input(2, { type: "keydown" });
   f.chrome.input(2, { type: "wheel" });
-  assert.equal(await f.epochs.sample(2), epoch + 4);
+  assert.equal(await f.epochs.sample(2), epoch + 6);
 });
 
 test("membership refusal before a press dispatches no input or cleanup release", async () => {
@@ -99,7 +97,7 @@ test("a release Chrome rejects stays owed and cleanup sends only that release", 
     return send(...args);
   };
   await f.run(f.input(epoch));
-  assert.deepEqual(inputs(f.chrome).map(call => call[3]), [press.params, release.params]);
+  assert.deepEqual(inputs(f.chrome).map(call => unstamped(call[3])), [press.params, release.params]);
   assert.equal(releases, 2);
 });
 
@@ -123,7 +121,7 @@ test("a key-down refused before its key-up is released before detach and nothing
   );
   const sent = f.chrome.calls.slice(start).filter(call => call[0] === "detach" || call[0] === "cdp" && call[2].startsWith("Input."));
   assert.deepEqual(sent.map(call => call[0] === "detach" ? "detach" : call[3].type ?? call[2]), ["keyDown", "keyUp", "detach"]);
-  assert.deepEqual(sent[1][3], keyUp.params);
+  assert.deepEqual(unstamped(sent[1][3]), keyUp.params);
 });
 
 test("group membership is rechecked before attachment", async () => {
@@ -178,7 +176,7 @@ test("group withdrawal after a press sends only its matching cleanup release", a
     return result;
   };
   await assert.rejects(f.run(f.input(epoch)));
-  assert.deepEqual(inputs(f.chrome).map(call => call[3]), [press.params, release.params]);
+  assert.deepEqual(inputs(f.chrome).map(call => unstamped(call[3])), [press.params, release.params]);
   assert.ok(f.chrome.calls.some(call => call[0] === "detach"));
   assert.equal(f.agent.baselines.has(2), false);
 });
@@ -222,15 +220,24 @@ test("epoch refusal after a press sends only its matching cleanup release", asyn
   await assert.rejects(f.agent.execute(state), { reason: "interaction_epoch_changed" });
   assert.equal(state.input, true);
   await f.agent.finish(state);
-  assert.deepEqual(inputs(f.chrome).map(call => call[3]), [press.params, release.params]);
+  assert.deepEqual(inputs(f.chrome).map(call => unstamped(call[3])), [press.params, release.params]);
 });
 
-test("trusted input within the attachment does not interrupt a typing plan", async () => {
+test("declared text input on the focused element does not interrupt a typing plan", async () => {
   const f = await setup();
   const epoch = (await f.fresh()).interaction_epoch;
   const send = f.chrome.debugger.sendCommand;
-  f.chrome.debugger.sendCommand = async (...args) => { const result = await send(...args); f.chrome.input(2, { type: "input" }); return result; };
-  const type = { method: "Input.insertText", params: { text: "x" } };
+  const target = {};
+  f.chrome.sentinels.get("2:0").focus(target);
+  f.chrome.debugger.sendCommand = async (...args) => {
+    const result = await send(...args);
+    if (args[1] === "Input.dispatchKeyEvent" && args[2].type === "char") {
+      f.chrome.inputFromCommand(2, args[2], { type: "keypress", target });
+      for (const type of ["beforeinput", "input"]) f.chrome.input(2, { type, target, inputType: "insertText" });
+    }
+    return result;
+  };
+  const type = { method: "Input.dispatchKeyEvent", params: { type: "char", text: "x" } };
   const result = await f.run({ ...f.cdp([type, type]), interaction_epoch: epoch });
   assert.equal(result.interaction_epoch, epoch);
   assert.equal(inputs(f.chrome).length, 2);
@@ -369,7 +376,7 @@ test("a cancelled in-flight press has only a matching cleanup release", async ()
   await assert.rejects(running, { reason: "cancelled" });
   await f.agent.finish(state);
   assert.equal(state.input, true);
-  assert.deepEqual(inputs(f.chrome).map(call => call[3]), [release.params]);
+  assert.deepEqual(inputs(f.chrome).map(call => unstamped(call[3])), [release.params]);
   assert.equal(f.chrome.calls.filter(call => call[0] === "detach").length, 2);
 });
 
@@ -385,7 +392,7 @@ test("close leaves every tab alive and returns handed tabs", async () => {
 });
 
 
-test("trusted input during an attached snapshot does not invalidate its baseline", async () => {
+test("trusted input during an attached snapshot invalidates the read and cannot rebase input", async () => {
   const f = await setup();
   const original = await f.fresh();
   const send = f.chrome.debugger.sendCommand;
@@ -394,8 +401,10 @@ test("trusted input during an attached snapshot does not invalidate its baseline
     f.chrome.input(2, { type: "click" });
     return result;
   };
-  assert.equal((await f.fresh()).interaction_epoch, original.interaction_epoch);
+  await assert.rejects(f.fresh(), { reason: "interaction_epoch_changed" });
   assert.equal(f.agent.baselines.get(2).epoch, original.interaction_epoch);
+  await assert.rejects(f.run(f.input(original.interaction_epoch)), { reason: "interaction_epoch_changed" });
+  assert.equal(inputs(f.chrome).length, 0);
 });
 
 test("agent document changes lose continuity without pretending to be human input", async () => {

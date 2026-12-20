@@ -22,20 +22,13 @@ pub(crate) const UNBLOCK: &str = "permissions.unblock";
 pub(crate) enum RevokeOutcome {
     NotFound,
     Revoked,
+    // Kept in the wire vocabulary for compatibility. Wall stamps do not
+    // prove a regrant happened after a revoke, so we no longer emit it.
+    #[allow(dead_code)]
     KeptRegranted,
     /// A "Don't allow" rule was kept because the revoke carried no device
     /// check. The person can remove it again from Permissions.
     CheckRequired,
-}
-
-impl RevokeOutcome {
-    pub(crate) fn for_live_row(granted_at_ms: u64, requested_at_ms: Option<u64>) -> Self {
-        if requested_at_ms.is_some_and(|requested| granted_at_ms > requested) {
-            Self::KeptRegranted
-        } else {
-            Self::Revoked
-        }
-    }
 }
 
 pub(crate) fn is_operation(method: &str) -> bool {
@@ -204,7 +197,7 @@ pub(crate) async fn handle(
                 epoch,
                 corr,
                 "permissions_unavailable",
-                &error.message(),
+                &error.message(planes.management.agent_grants()),
             )
             .await
         }
@@ -218,9 +211,12 @@ pub(crate) enum StoreError {
 }
 
 impl StoreError {
-    fn message(&self) -> String {
+    fn message(&self, store: &crate::agent_grants::AgentGrants) -> String {
         match self {
-            Self::Agent(error) => format!("the agent grant store is unavailable: {error}"),
+            Self::Agent(error) => format!(
+                "the agent grant store is unavailable: {}",
+                store.store_error_detail(error)
+            ),
             Self::EmailRules => "the email rule store is unavailable".into(),
         }
     }
@@ -229,7 +225,7 @@ impl StoreError {
 async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError> {
     let store = planes.management.agent_grants();
     let rows = store
-        .live_rows(agent, store.now_ms())
+        .shown_rows(agent, store.now_ms())
         .map_err(StoreError::Agent)?;
     let rules = planes
         .management
@@ -326,28 +322,23 @@ pub(crate) async fn revoke(
     {
         use cerebellum_core::clock::MonotonicClock;
         let grants = planes.management.computer_grants();
-        let timed = grants.revoke_timed_takeover(
-            id,
-            planes.lease_clock.suspend_inclusive_now(),
-            requested_at_ms,
-        );
+        let timed = grants.revoke_timed_takeover(id, planes.lease_clock.suspend_inclusive_now());
         if timed != RevokeOutcome::NotFound {
             return Ok((timed, false));
         }
     }
-    let (outcome, stopping, _whole_computer_agent) = store
-        .revoke_with_stopping(id, now, requested_at_ms)
-        .map_err(StoreError::Agent)?;
-    #[cfg(takeover_timed_approval_reviewed)]
-    if let Some(agent) = _whole_computer_agent {
-        // Withdrawing whole-computer permission also withdraws older timed
-        // approvals. The reply still describes only the requested row.
-        planes
-            .management
-            .computer_grants()
-            .revoke_timed_takeover_for_agent(&agent, requested_at_ms);
-    }
-    Ok((outcome, stopping))
+    store
+        .revoke_with_stopping(id, now, requested_at_ms, |_agent| {
+            // Withdrawing whole-computer permission also withdraws all timed
+            // approvals for that agent, even when the durable revoke had to be
+            // recovered and is still reported as failed.
+            #[cfg(takeover_timed_approval_reviewed)]
+            planes
+                .management
+                .computer_grants()
+                .revoke_timed_takeover_for_agent(_agent);
+        })
+        .map_err(StoreError::Agent)
 }
 
 #[cfg(takeover_timed_approval_reviewed)]
@@ -453,7 +444,7 @@ fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value
     let browser = if row.browser_target == Some(BrowserTarget::UserBrowser) {
         "the person's Chrome"
     } else {
-        "the agent browser"
+        "the Fonso browser"
     };
     let (scope, subject, label) = match &row.subject {
         GrantSubject::App(bundle) => {
@@ -535,3 +526,5 @@ fn browser_scope_label(row: &AgentGrant, mut label: String) -> String {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::operator_revoke_response;

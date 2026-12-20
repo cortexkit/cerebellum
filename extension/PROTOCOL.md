@@ -65,6 +65,10 @@ If the refresh fails or its live check is invalidated, the extension tries to
 apply the same rules without exempting already-open tabs outside the Agent group
 and popup tree. It sends the release even if Chrome cannot confirm that update
 and does not reuse that scope for more input.
+The extension tries to mark an owed cleanup release with the observer. If the
+observer is missing, unacknowledged, or the tab has left the group, the matching
+release still goes to the original debugger target. Events without a valid mark
+count as the person's; the stopped plan never resumes.
 A late attach is detached, not replayed. If detachment cannot be
 established (including an unresolved attach), the port is closed rather than
 acknowledging a false `detached:true`. `goodbye` has `{type:"goodbye",route}` and
@@ -110,7 +114,8 @@ isolated world so it reads the browser's selection, not page-supplied properties
 Native option selection requires revision 8; other operations still accept revision 4. A missing or
 unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
-asking the person to reload the extension in `chrome://extensions`. Raise both
+asking the person to reload the extension in `chrome://extensions`. Guarded plans
+require revision 35 at Attach, before Dispatch. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes; a test compares them. The manifest
 `version` is not this revision: Chrome keeps running whichever unpacked copy it
@@ -125,7 +130,20 @@ The result tables below omit `extension_revision`.
 | `close` | none | `{connection_epoch}` |
 | `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean}` |
 
-`tab` is an opaque string, never a Chrome tab id. Status lists only this route's
+`tab` is a short handle, never a Chrome tab id: `t-`, two characters naming the
+extension load and six random characters, all lowercase base32 (`a`-`z`,
+`2`-`7`), such as `t-bak3f9q2`. Handles are not secrets, but they never name
+two tabs. The extension counts its loads in `storage.local`: a reload, update,
+re-enable or browser start begins a new load, a service-worker restart does
+not. Handles from different loads therefore differ until the count wraps after
+1,024 loads. Within a load, the extension keeps every handle it minted, current
+or retired, and each tab's current handle in `storage.session`, so a restarted
+worker keeps every tab's handle and never mints a retired one; a draw that
+repeats one is drawn again. A handle is handed out only after it is stored. If
+the extension cannot store its load count or a new handle, it mints none and
+refuses with `extension_error`; an agent-opened tab whose handle cannot be
+rotated on close leaves custody instead. Lookup is by exact match only.
+Revision 34 and earlier minted UUIDs. Status lists only this route's
 claims and unclaimed handed tabs, not another route's claims or unclaimed
 agent-opened tabs. Closing drops/rotates old handles. Agent-opened tabs remain in
 the group; handed tabs are ungrouped. No close path closes Chrome or a tab.
@@ -297,12 +315,15 @@ that frame and returns `{result:{value:<boolean>}}` without sending any input.
 Only a focused document whose active element in the node's root is that exact
 node can confirm focus. The caller cannot supply a world, object ID or function.
 
-Guarded input requires `extension_revision:29` on `attached`.
-A guarded `Input.insertText` or key-down includes the intended node as
+Guarded plans require `extension_revision:32` on `attached`. Older or missing
+revisions are refused as `extension_outdated` and newer revisions as
+`extension_newer`, in both cases before `Dispatch` with `input_dispatched:false`.
+A guarded `char`, `Input.insertText`, or key-down includes the intended node as
 `params.focusBackendNodeId` in its verified frame scope. A key-down
 must be followed by its matching key-up in that scope. The extension strips the
 focus parameter before calling Chrome. After the other asynchronous input
-checks, it takes a fresh isolated-world focus sample in the same plan. A false
+checks, including acknowledgement of the mark, it takes a fresh isolated-world
+focus sample in the same plan. A false
 sample refuses with `type_focus_not_ready` before sending text or either key
 event, including the End pair used to set a number or email field's caret.
 A preparatory `Extension.hasFocus` sample cannot substitute for this check.
@@ -523,46 +544,171 @@ command, before returning content, and before every reply chunk. Withdrawal
 cancels active work and invalidates its handle.
 
 An isolated-world sentinel is injected only into group members. It reads no page
-text, URLs or field values, and persists between debugger attachments. Trusted
-click, key, wheel, input and touch events increment the interaction epoch outside
-the tab's action windows. Inside a window, `isTrusted` and event fingerprints
-cannot distinguish the person's input from trusted CDP input.
+text, URLs or field values, and persists between debugger attachments. Both CDP
+and physical events can be trusted. Since revision 31 an event is attributed only
+from an explicit CDP stamp or as a directly derived event of an attributed stamp.
+Attachment, field matching alone and notification order do not establish origin.
 
-An attachment can have more than one action window. The first opens when the
-debugger attaches. The extension closes it before checking a frame's first
-paint for mouse or key input, then opens a new one immediately before dispatch.
-It also closes the current window for a focus probe, the focus preparation
-paint wait, a pending download observation or a navigation settle wait.
-Detaching closes any window still open. There is no grace period. Even a click
-identical to the last agent click counts outside the window. Missing history
-stops input.
+Before each mouse, key or insertion command, the worker sends the target frame's
+sentinel a unique `mark` and awaits acknowledgement. If it cannot get a valid
+acknowledgement within 250 ms, it refuses `observer_unavailable` and sends no
+input for that command. If the plan has not already sent input, the refusal has
+`input_dispatched:false`. The owed cleanup release above is the sole exception.
+As soon as the command returns, the worker sends `close` for that particular
+mark. A new mark replaces an older one, and a sentinel expires unused expectations
+after one second even if the close is lost.
 
-Each frame and the extension worker have separate clocks. Every direct sample
-places the frame's reading between the worker's request and reply. The worker
-intersects these bounds for that observer, allowing for timer rounding. It
-discounts an event only if it can place it inside one action window, including
-the start but not the end. A new document, a back-forward cache restore or
-contradictory samples invalidate the previous baseline.
+For each mouse or key command, the worker overwrites the CDP `timestamp` with
+a backdated stamp, in Unix seconds. The candidate backdate is the smaller of
+30 seconds and the last accepted sample's document age minus 200 ms. The worker
+may move the candidate forward to keep stamps for the same frame at least 5 ms
+apart, but never sends with a backdate under one second. A frame younger than
+1.2 seconds waits and is sampled again within the action deadline; if there is
+not enough time it refuses as `observer_unavailable` before sending that command.
+The acknowledgement must confirm the document and an age no smaller than the
+sampled age. When the mark arrives, the sentinel converts the stamp to the
+document's timeline by subtracting the live offset `Date.now() -
+performance.now()`, and requires a nonzero `timeStamp` within 2 ms. Chrome 152
+and later convert the CDP stamp at dispatch with the browser's live wall and
+monotonic clocks, so the agent's event lands at the stamp minus that live
+offset. Chrome 151 and earlier used an offset fixed once per browser process;
+there the agent's events miss after a sleep until Chrome restarts, which stops
+the plan.
 
-When rounding obscures an edge, message order can prove it. As it opens a
-window for mouse or key input, the worker sends the target frame's observer
-a unique mark without waiting for a reply. Only events after the sequence the
-observer recorded on receipt of that mark can use it to prove the start. A
-late mark cannot account for earlier events. A notification received by the
-worker before that same window closes proves its events preceded the close,
-even if checking tab membership finishes later. Neither message changes the
-clock bounds. Any event still ambiguous counts as the person's input.
+`Date.now()` is floored to whole milliseconds, so the sentinel reads the offset
+where `Date.now()` ticks over to the next millisecond. Each turn reads
+`performance.now()` and then `Date.now()`; when `Date.now()` has advanced by
+exactly one, it reads `performance.now()` again and takes that difference. The
+tick happened between the `performance.now()` read before the last unchanged
+`Date.now()` read and the read just after the changed one. The sentinel accepts
+the tick only when those two reads are at most 0.2 ms apart, so a thread
+preempted between them cannot move the offset by the preemption. The error is
+then at most 0.2 ms plus Chrome's clamping of `performance.now()`. Any other
+change of `Date.now()` is a wall clock step, not a tick. With no clean tick
+within 3 ms of `performance.now()`, the acknowledgement refuses the stamp and
+the worker refuses `observer_unavailable` before sending that command.
 
-After a press, a refusal can still require a matching release. That release can
-trigger the page's click handler. A refusal with `input_dispatched: true` does
-not mean the click had no effect. Read the page before considering another click.
+Revision 33 subtracted `performance.timeOrigin`, which Chrome fixes when the
+document is created: after a sleep, a wall clock step or hours of clock
+slewing, every stamped event in an older document missed. Revision 32
+subtracted the floored `Date.now() - performance.now()`, up to 1 ms off.
+Windows Chrome re-reads the system clock in each process only every 60
+seconds, so after a wall clock step the agent's events can miss for up to a
+minute.
 
-Focus/blur, tab activation and window focus never count as interaction.
-Cursor movement alone
-(`pointermove`/`mousemove`) is not interaction and is neither observed nor attributed.
-The browser adapter types text with `Input.insertText` and uses
-`Input.dispatchKeyEvent` only for non-text keys. Non-agent main-frame navigation
-still invalidates freshness; agent Page navigation is excluded. A child frame's
+A `timeStamp` of zero is never a match: Chrome clamps events before the
+document's time origin to zero, which is not
+evidence. The chosen backdate and sampled frame age may appear in probe diagnostics
+only, not in product replies.
+
+| CDP input | Observed kinds with a stamp |
+| --- | --- |
+| Mouse movement | None |
+| Mouse press/release | `pointerdown` and `mousedown`, or `pointerup` and `mouseup`, at the declared point and button |
+| Left mouse release, click count one or two | Also `click` |
+| Wheel | `wheel` at the declared point |
+| Key-down or key-up | `keydown` or `keyup` with the declared physical `code` |
+| `char`, or the text half of `keyDown` | `keypress` |
+
+Each kind in a command's mark consumes its expectation at most once; a newer
+mark does not reuse the stamp. Pointer coordinates are compared in
+frame-local CSS pixels with one pixel of rounding tolerance. Browser zoom and
+the device pixel ratio are not additional multipliers: CDP input and DOM client
+coordinates are both in CSS pixels. A child in the same rendering session needs
+its frame origin subtracted; a cross-origin child in its own session starts with
+local coordinates. If ancestor geometry or the visual viewport prevents an exact
+conversion, the worker declares no pointer expectations, so its own events may
+stop the plan. Touch, cursor movement, and focus/blur aren't attributed; trusted
+`touchstart` and `touchend` count as input, but cursor movement, focus/blur, tab
+activation and window focus are not observed as input.
+
+Typing sends one Unicode scalar per `char`, preserving the scalar sequence even
+when a grapheme takes several events. A tab or line break instead uses a stamped
+`rawKeyDown` with the neutral `Unidentified` key, no text or code, and exactly
+one editor command (`insertTab` or `insertLineBreak`), followed by its stamped
+`keyUp`. CRLF and lone CR each become one line break. Chrome can submit a
+single-line form even for a neutral `insertLineBreak`. From revision 32, the
+isolated-world focus check that verifies the bound target also checks its kind:
+a line break sends neither key to a focused `input`. The pair returns two empty
+command results and does not by itself set `input_dispatched`. Focused textareas
+and contenteditable targets keep the pair. Other U+0000–U+001F controls are refused
+before input. `Input.insertText` carries no stamp and its events count as the person's.
+
+`dblclick` derives from a matched stamped `click` on the same target. Editing
+events, native control edits and keyboard `click` must follow a matched stamped
+keyboard event, with no intervening observed event between the anchor and its
+derived events. They must arrive before the MessageChannel task clears the
+anchor, match the declared kind once, and match the element focused when the
+anchor was observed (or the exact default submit button for implicit Enter).
+A keyboard click must have `detail == 0` and uses these derived-event rules
+whether it carries the CDP stamp or a current timestamp. An edit must have the declared
+`inputType`. The anchor must not be `defaultPrevented`, nor may the matched
+`beforeinput` for a text `input` have been prevented. The sentinel reads these
+flags on the original events when the derived event arrives.
+
+Chrome's `insertTab` command emits `input` without `beforeinput`. Its single
+`input` must immediately follow the unprevented stamped neutral `keydown`
+in the same task and on the bound focused target, with `inputType` `insertText`
+and `data` exactly U+0009. The sentinel compares the tab in memory and never
+stores event data. `insertLineBreak` still requires a matched, unprevented
+`beforeinput` of type `insertLineBreak` before its `input`.
+
+A `keypress` anchors text editing. Backspace and Delete can emit editing events
+after `keydown`; Enter can edit or activate the focused button or link, or the
+form's exact default submit button. An implicit submission can have a line-break
+`beforeinput` on the focused field immediately before that click, without an
+`input`. The Enter click ends that derived-event chain. A plain value `input`
+is expected only for an unmodified, guarded
+ArrowDown on a bound, enabled horizontal LTR native range without a datalist,
+with a default or unit step, integer bounds, and an integer value above its
+minimum. The isolated focus sample proves the decrement and checks again after
+the mark acknowledgement. Every other plain value edit from a navigation key
+stops the plan, even if Chrome produced it. These checks do not guarantee that
+the agent's ArrowDown changes the value. Page script still runs after the final
+check, so it can turn the key into a no-op, for example by moving the value to
+the minimum or disabling the range. The declared slot for a plain
+value `input` then stays open until the next observed event clears the
+`keydown` anchor. This is the same limit as the page capture listener residual
+described below, after the back-forward cache paragraph.
+Space can emit a `click` on a focused button, checkbox or radio, and `input` on a
+focused checkbox or radio. Only a `keyup` matching the command's stamp can
+anchor these activation events; focus is bound at that key-up, not carried over
+from key-down. Tab, Escape and other non-text keys declare no defaults.
+
+The sentinel matches and consumes at event time. Expected fields stay in
+extension memory for the mark's lifetime, and the bound elements and event
+objects stay only until the anchor is cleared. History and
+notifications contain only sequence, observation time, kind and, for a
+consumed expectation, its opaque mark ID. In the probe build only, the worker
+sets `diagnostics: true` on its marks, and while the latest mark carries it
+an unattributed event also carries a closed miss
+code: `no_mark` (no mark was open), `undeclared` (no open expectation of its
+kind), `fields` (code, key, button or point differed), `stamp` (outside the
+stamp window), `derived` (the anchor, target or derived-event rule failed) or
+`no_anchor` (the anchor was already cleared). While a mark with a stamp is
+open, a missed event also carries `offsetTenthsMs`, its `timeStamp` minus the
+stamp in tenths of a millisecond, clamped to one minute. Outside the probe,
+history never times the person's events against the agent's marks. The worker
+writes the miss fields only to the probe build's `input_unattributed`
+diagnostic, for an event counted during a plan, and never to a reply. The worker credits only a
+mark it dispatched in the current action for that frame, sentinel identity and
+continuity. Missing history refuses input rather than hiding it. Cause codes
+stay `input.<event>.<main|subframe>`.
+
+A back-forward cache restore gives the sentinel a new observation identity and
+closes any pending mark even if Chrome reuses the document ID. A fresh read is
+required before more input.
+
+The stamp residual is a trusted physical event timestamped at the exact
+backdate (within two milliseconds) but delivered only when the command is
+marked. The acknowledgement shows the renderer was responsive at mark time.
+An earlier page capture listener can still stop a trusted event from reaching
+the sentinel's window listener: isolated worlds share DOM event delivery.
+Detection is not an atomic stop. CDP can race input, and an owed release can
+finish a click even after the plan has stopped.
+
+Non-agent main-frame navigation still invalidates freshness; agent Page
+navigation is excluded. A child frame's
 navigation does not count: page script, input inside a frame (already counted
 by that frame's sentinel, since every live frame must answer a sample) or the
 back button walking a frame's history start it, and its new document changes

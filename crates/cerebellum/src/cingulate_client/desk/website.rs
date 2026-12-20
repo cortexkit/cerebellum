@@ -329,6 +329,7 @@ impl Receipt {
 
 struct Observed {
     row: Option<AgentGrant>,
+    expired: bool,
     receipt: Option<Receipt>,
 }
 
@@ -484,11 +485,12 @@ fn admission<'a>(
     observation: Option<&Observation>,
 ) -> BrowserAnswerAdmission<'a> {
     use BrowserAnswerAdmission::{Insert, Replace, Unproven};
-    let before = observation.and_then(|observation| {
+    let unchanged = observation.and_then(|observation| {
         let prior = observation.identities.get(identity)?;
         (prior.row.as_ref() == row && prior.receipt.as_ref() == receipt)
-            .then_some(observation.before_request.wall_ms)
+            .then_some((observation.before_request.wall_ms, prior.expired))
     });
+    let before = unchanged.map(|(at, _)| at);
     if row.is_some_and(|row| row.card_ref.as_deref() == Some(&current.elicitation_id))
         || receipt.is_some_and(|receipt| receipt.id == current.elicitation_id)
     {
@@ -509,6 +511,24 @@ fn admission<'a>(
     let Some(answered_at) = answered_at else {
         return Unproven;
     };
+    let Some(row) = row else {
+        // A feed proves which answer was earlier, not when a row was revoked.
+        // The offer must have seen the absence and the same consumed receipt.
+        // A backward wall-clock adjustment between asking and approving can
+        // deny a legitimate Allow. Fail closed if we cannot order the answer.
+        return if before.is_some_and(|before| before < answered_at) {
+            Insert
+        } else {
+            Unproven
+        };
+    };
+    // A request that observed this exact row already expired need not order
+    // itself by that row's answer stamp. Other receipts, including any that
+    // changed since the request, still need the same ordering proof.
+    let receipt = receipt.filter(|receipt| {
+        !(unchanged.is_some_and(|(_, expired)| expired)
+            && row.card_ref.as_ref() == Some(&receipt.id))
+    });
     let receipt_before = receipt.and_then(|receipt| {
         let at = receipt.answered_at.filter(|at| *at < answered_at)?;
         if before.is_some()
@@ -521,29 +541,11 @@ fn admission<'a>(
     });
     if receipt.is_some() && receipt_before.is_none()
         // An exact row observed before a request is an upper bound even for a
-        // legacy receipt with no recorded answer time. It proves nothing for
-        // a row that was already absent at that observation.
-        && !(before.is_some() && row.is_some() && receipt.is_some_and(|receipt| receipt.answered_at.is_none()))
+        // legacy receipt with no recorded answer time.
+        && !(before.is_some() && receipt.is_some_and(|receipt| receipt.answered_at.is_none()))
     {
         return Unproven;
     }
-    if row.is_none()
-        && observation
-            .and_then(|observation| observation.identities.get(identity))
-            .is_some_and(|prior| prior.row.is_some())
-    {
-        return Unproven;
-    }
-    let Some(row) = row else {
-        // A feed proves which answer was earlier, not when a row was revoked.
-        // With a consumed receipt and no row, only a new request that already
-        // observed that absence can insert.
-        return if receipt_before.is_some() && before.is_some_and(|before| before < answered_at) {
-            Insert
-        } else {
-            Unproven
-        };
-    };
     let feed_before = || {
         row.card_ref
             .as_deref()
@@ -687,8 +689,18 @@ impl ConsentDesk {
         let receipts = Receipts::index(&registry);
         for identity in alternatives(subject, grant_ids, intent) {
             let row = exact_row(store, &identity)?;
+            let expired = row
+                .as_ref()
+                .is_some_and(|row| store.browser_answer_order_stamp(row).is_none());
             let receipt = receipts.latest(&identity).and_then(Receipt::of);
-            identities.insert(identity, Observed { row, receipt });
+            identities.insert(
+                identity,
+                Observed {
+                    row,
+                    expired,
+                    receipt,
+                },
+            );
         }
         let sequence = website.next;
         website.next = sequence.checked_add(1).ok_or("too many site requests")?;
@@ -762,7 +774,22 @@ impl ConsentDesk {
             return Ok(false);
         }
         let observation = website.registered.get(&current.elicitation_id);
-        if answered_at.is_some_and(|at| at > now)
+        // A temporary grant whose acceptance reading is verified for this
+        // request runs on the elapsed clock alone, so its wall stamp may look
+        // later than this computer's wall clock (set back since the answer).
+        // Every other answer still needs a stamp no later than now.
+        let elapsed_verified = !selection.always
+            && observation.is_some_and(|observed| {
+                observed
+                    .before_request
+                    .verified_answer_end_ns(
+                        &settled,
+                        record.received_uptime_ns,
+                        record.answered_uptime_ms(),
+                    )
+                    .is_some()
+            });
+        if answered_at.is_some_and(|at| at > now && !elapsed_verified)
             || (answered_at.is_none()
                 && (selection.frozen || record.raw.get("answered_at_ms").is_some()))
             || (current.lifecycle.answered
@@ -800,23 +827,34 @@ impl ConsentDesk {
             Some(at) => at,
             None if selection.always => now,
             None => match observation.map(|observed| observed.before_request.wall_ms) {
-                Some(at) if at <= now => at,
+                Some(at) if at <= now || elapsed_verified => at,
                 _ => return Ok(false),
             },
         };
-        let expiry = if selection.always {
-            None
-        } else {
-            start.checked_add(THIRTY_MINUTES_MS)
-        };
-        if !selection.always && expiry.is_none() {
+        if !selection.always && start.checked_add(THIRTY_MINUTES_MS).is_none() {
             return Ok(false);
         }
         let deadline = if selection.always {
             None
         } else {
-            observation.and_then(|observed| observed.before_request.deadline(&settled, start))
+            observation.and_then(|observed| {
+                observed.before_request.deadline(
+                    &settled,
+                    record.received_uptime_ns,
+                    start,
+                    record.answered_uptime_ms(),
+                )
+            })
         };
+        // The row shows the elapsed deadline as a wall time at settlement.
+        // Only the elapsed deadline decides whether it is live.
+        let expiry = deadline.as_ref().map(|deadline| deadline.wall_ms());
+        let granted_at_ms = deadline
+            .as_ref()
+            .map_or(start, |deadline| deadline.granted_at_ms);
+        store
+            .resume_pending_write()
+            .map_err(|error| error.to_string())?;
         let previous = exact_row(store, &selection.identity)?;
         let mut registry = lock(&self.registry);
         if registry.get(&current.elicitation_id) != Some(&current) {
@@ -868,7 +906,7 @@ impl ConsentDesk {
                 .machine_uuid()
                 .ok_or("machine identity is unavailable")?
                 .into(),
-            granted_at_ms: start,
+            granted_at_ms,
             expires_at_ms: expiry,
             card_ref: Some(current.elicitation_id.clone()),
             max_level: selection.terms.severity.tier,
@@ -903,8 +941,10 @@ impl ConsentDesk {
         }
         let observed = website.registered.remove(&current.elicitation_id);
         let now = store.now_ms();
-        if !selection.always && (deadline.is_none() || expiry.is_some_and(|expiry| expiry <= now)) {
+        if !selection.always && deadline.is_none() {
             // The answer is consumed but its timed permission already ended.
+            // The wall clock can't end it: the store checks the elapsed
+            // deadline before and after its save.
             if self.note_website_effect(&current, WebsiteEffect::NotApplied) {
                 let _ = self.save_with_website(&website);
             }
@@ -926,8 +966,8 @@ impl ConsentDesk {
         };
         // Record what the write did, still inside this ordering lock. A store
         // that already holds this card's rows says nothing new, so it leaves
-        // the effect unknown. A failed save keeps the effect in memory for the
-        // next save and changes nothing about the grant.
+        // the effect unknown. A failed save adds no authority, but a
+        // withdrawal can still take effect.
         let effect = match &result {
             Ok(BrowserAnswerWrite::Applied(_)) => WebsiteEffect::applied(&installed),
             Ok(BrowserAnswerWrite::NotApplied | BrowserAnswerWrite::ExpiredDuringSave) | Err(_) => {

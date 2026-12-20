@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(windows))]
 use std::time::Duration;
 
+#[cfg(any(windows, test))]
+mod packaged;
 #[cfg(windows)]
 mod windows;
 
@@ -123,6 +125,24 @@ where
         let resolved = tokio::task::spawn_blocking(move || resolve_installed(&target, &inventory, &*source))
             .await
             .unwrap_or_else(|_| Err(json!({"outcome":"launch_failed", "remedy":"Application inventory could not be checked; retry list_apps before opening the app"})));
+        // Only a complete inventory's miss asks whether the target is a
+        // registered package; that read never launches or touches one.
+        #[cfg(windows)]
+        let resolved = match resolved {
+            Err(miss) if listed.complete && miss["outcome"] == "no_installed_app_named" => {
+                let source = self.app_state_source.clone();
+                let target = request.target.clone();
+                let kept = miss.clone();
+                Err(tokio::task::spawn_blocking(move || {
+                    packaged::after_installed_miss(&target, miss, || {
+                        source.registered_package_names(packaged::LOOKUP_BOUND)
+                    })
+                })
+                .await
+                .unwrap_or(kept))
+            }
+            other => other,
+        };
         let mut reply = self
             .serve_installed_open_app(&request, &listed, resolved, context)
             .await;
@@ -1174,6 +1194,32 @@ fn no_installed_app(wanted: &str) -> Value {
 }
 
 pub(super) fn resolve_installed(
+    target: &str,
+    listed: &InstalledApps,
+    source: &dyn AppStateSource,
+) -> Result<ResolvedInstalled, Value> {
+    with_package_entries(resolve_listed(target, listed, source), target, listed)
+}
+
+/// A package entry the source supplied is never opened. When no other entry
+/// matched, a target naming it learns why.
+fn with_package_entries(
+    resolved: Result<ResolvedInstalled, Value>,
+    _target: &str,
+    _listed: &InstalledApps,
+) -> Result<ResolvedInstalled, Value> {
+    #[cfg(windows)]
+    if let Err(miss) = &resolved {
+        if _listed.complete && miss["outcome"] == "no_installed_app_named" {
+            if let Some(refusal) = packaged::packaged_entry(_target, &_listed.apps) {
+                return Err(refusal);
+            }
+        }
+    }
+    resolved
+}
+
+fn resolve_listed(
     target: &str,
     listed: &InstalledApps,
     source: &dyn AppStateSource,

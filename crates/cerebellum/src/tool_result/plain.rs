@@ -316,11 +316,11 @@ fn cause_meaning(code: &str) -> Option<String> {
     };
     Some(match code.split('.').collect::<Vec<_>>().as_slice() {
         ["input", event, kind] => format!(
-            "a trusted {event} event in {}, outside the agent's own input",
+            "a trusted {event} event in {}, outside the Fonso's own input",
             frame(kind)?
         ),
         ["navigation", kind] => {
-            format!("a navigation of {} the agent did not start", frame(kind)?)
+            format!("a navigation of {} the Fonso did not start", frame(kind)?)
         }
         ["unrecognized"] => "the extension sent a code outside the known vocabulary".into(),
         ["unknown"] => "the extension did not say what moved the interaction epoch".into(),
@@ -624,7 +624,7 @@ pub(super) fn facts(
         lines.push("Input was dispatched to the person's browser.".into());
     }
     if text(object, "browser") == Some("user") {
-        // The tab handle and interaction epoch identify a tab the agent can use and whether its page has changed.
+        // The tab handle identifies a tab the agent can use.
         if let Some(connected) = object.get("connected").and_then(Value::as_bool) {
             lines.push(if connected {
                 "The Chrome extension is connected.".into()
@@ -639,12 +639,7 @@ pub(super) fn facts(
                     };
                     let claimed = text_of(tab, "claim") == Some("claimed_by_this_route");
                     let claim = if claimed { "claimed" } else { "not claimed" };
-                    match tab.get("interaction_epoch").and_then(Value::as_u64) {
-                        Some(epoch) => lines.push(format!(
-                            "Available tab {handle} is {claim} (interaction epoch {epoch})."
-                        )),
-                        None => lines.push(format!("Available tab {handle} is {claim}.")),
-                    }
+                    lines.push(format!("Available tab {handle} is {claim}."));
                 }
             } else {
                 lines.push("No tabs are available. Ask the person to move a tab into the Agent group or hand one over with the toolbar button.".into());

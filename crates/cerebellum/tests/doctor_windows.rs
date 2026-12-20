@@ -35,7 +35,7 @@ const UNKNOWN: ExpectedFinding = (
 );
 const PENDING: ExpectedFinding = (
     "browser.teardown_pending",
-    "A Chrome window started for your agents may still be open. Close it, or restart Browser and Computer Use.",
+    "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use.",
 );
 
 struct Home(PathBuf);

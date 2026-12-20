@@ -37,6 +37,15 @@
 // Revision 27 can also confirm same-document focus traversal after Tab or Shift+Tab.
 // Revision 28 bounds input times separately for each frame's clock.
 // Revision 29 also uses message order to distinguish events on rounded clock ticks.
+// Revision 30 requires an acknowledged, per-command input mark for attribution.
+// Revision 31 requires a matching Chrome event stamp or a derived event of its anchor.
+// Revision 32 omits typed line breaks on a verified single-line input.
+// Revision 33 converts input stamps with the document's time origin and
+// reports why an event missed its mark in probe diagnostics.
+// Revision 34 converts input stamps with the live wall-to-monotonic offset,
+// measured at a Date.now() millisecond edge when the mark arrives.
+// Revision 35 mints short tab handles (`t-` and six base32 characters)
+// instead of UUIDs.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 29;
+export const EXTENSION_REVISION = 35;

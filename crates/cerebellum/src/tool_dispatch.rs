@@ -254,6 +254,29 @@ pub(super) async fn handle_keyed_tool_request(
     let object = serde_json::from_slice::<Value>(&frame.body).ok();
     let name = object.as_ref().and_then(|value| value["name"].as_str());
     let bind = planes.routes.get(frame.header.channel, frame.header.epoch);
+    // A Fonso released from this computer by an agent move runs no calls
+    // here: anything it read now would record private-content flags for data
+    // that lives elsewhere. The hold keeps an admitted call counted until it
+    // returns, so a release waits for it instead of answering over it.
+    let _released_hold = match bind
+        .as_ref()
+        .map(|facts| planes.agent_data.admit_call(facts))
+    {
+        Some(Err(refusal)) => {
+            return send_route_error(
+                writer,
+                frame.header.ver,
+                frame.header.channel,
+                frame.header.epoch,
+                frame.header.corr,
+                refusal.code(),
+                refusal.message(),
+            )
+            .await;
+        }
+        Some(Ok(hold)) => Some(hold),
+        None => None,
+    };
     if let (Some(name), Some(facts)) = (name, bind.as_ref()) {
         if let Err(error) = tool_provider::check_call_mode(name, &facts.call_mode, planes) {
             return tool_provider::send_error(
@@ -576,7 +599,13 @@ async fn dispatch_keyed_tool_request(
             return Ok(());
         }
         if let Some(refusal) = action_route_refusal(action, &facts) {
-            return refusal.send(writer, (ver, channel, epoch, corr)).await;
+            return refusal
+                .send(
+                    writer,
+                    (ver, channel, epoch, corr),
+                    planes.management.agent_grants(),
+                )
+                .await;
         }
     } else if !matches!(
         &begun,
@@ -623,7 +652,15 @@ async fn dispatch_keyed_tool_request(
                 let result =
                     match crate::ability_use::check_replay(planes, agent, &body, stamp).await {
                         Ok(Some(refusal)) => refusal,
-                        Ok(None) => body.get("structuredContent").cloned().unwrap_or(body),
+                        Ok(None) => {
+                            let mut result = body.get("structuredContent").cloned().unwrap_or(body);
+                            crate::permission_cards::finalize_fenced_reply(
+                                &mut result,
+                                planes.management.agent_grants(),
+                                crate::permission_cards::GrantReply::OtherConsent,
+                            );
+                            result
+                        }
                         Err(error) => {
                             return crate::tool_provider::send_error(
                                 error,
@@ -650,64 +687,63 @@ async fn dispatch_keyed_tool_request(
             .await;
         }
         Begin::Replay(reply) => {
-            // A reconnect can change its declared result reader without changing
-            // the recorded action. Adapt only the encoding, never execute again.
-            if flat_tool {
-                if let Some(result) = reply.result() {
-                    if result.get("held").is_some() {
-                        let legacy = result.get("structuredContent").cloned().unwrap_or(result);
-                        return call_context::CALL_KEY
-                            .scope(
-                                call_key.clone(),
-                                private_content::send_reply(
-                                    planes,
-                                    &facts,
-                                    private_content::replay_plane(&legacy),
-                                    writer,
-                                    (ver, channel, epoch, corr),
-                                    legacy,
-                                ),
+            use crate::permission_cards::{finalize_fenced_reply, GrantRecovery, GrantReply};
+
+            if let Some(mut result) = reply.result() {
+                let was_held = flat_tool && result.get("held").is_some();
+                let is_content =
+                    result.get("content").is_some() && result.get("structuredContent").is_some();
+                let wants_content = tool_result::RESULT_BIND
+                    .try_with(|binding| {
+                        binding.as_ref().is_some_and(|(_, bind)| {
+                            cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
+                                bind.consumer_capabilities(),
                             )
-                            .await;
-                    }
-                    let is_content = result.get("content").is_some()
-                        && result.get("structuredContent").is_some();
-                    let wants_content = tool_result::RESULT_BIND
-                        .try_with(|binding| {
-                            binding.as_ref().is_some_and(|(_, bind)| {
-                                cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
-                                    bind.consumer_capabilities(),
-                                )
-                            })
                         })
-                        .unwrap_or(false);
-                    if is_content != wants_content {
-                        let legacy = result.get("structuredContent").cloned().unwrap_or(result);
-                        return private_content::send_reply(
-                            planes,
-                            &facts,
-                            private_content::replay_plane(&legacy),
-                            writer,
-                            (ver, channel, epoch, corr),
-                            legacy,
-                        )
-                        .await;
+                    })
+                    .unwrap_or(false);
+                let kind = match reply.action.as_ref() {
+                    Some(call_records::ReplayAction::Management(method)) => {
+                        management_dispatch::grant_reply_kind(method)
                     }
-                }
-            }
-            let response = reply.readdressed(ver, channel, epoch, corr);
-            if response.header.ty == FrameType::Response {
-                if let Ok(delivered) = serde_json::from_slice::<Value>(&response.body) {
-                    private_content::mark_delivered(
+                    _ => GrantReply::Detect,
+                };
+                let structured = if is_content {
+                    &mut result["structuredContent"]
+                } else {
+                    &mut result
+                };
+                let updated =
+                    finalize_fenced_reply(structured, planes.management.agent_grants(), kind)
+                        == GrantRecovery::Updated;
+
+                // If the grant store needs recovery or the caller changes
+                // readers, regenerate the rendered text from the reply being
+                // served. Leave the recorded reply unchanged.
+                if updated || was_held || (flat_tool && is_content != wants_content) {
+                    let legacy = std::mem::take(structured);
+                    let send_reply = private_content::send_reply(
                         planes,
                         &facts,
-                        private_content::replay_plane(&delivered),
-                        &delivered,
-                    )
-                    .await;
+                        private_content::replay_plane(&legacy),
+                        writer,
+                        (ver, channel, epoch, corr),
+                        legacy,
+                    );
+                    if was_held {
+                        return call_context::CALL_KEY.scope(call_key, send_reply).await;
+                    }
+                    return send_reply.await;
                 }
+                private_content::mark_delivered(
+                    planes,
+                    &facts,
+                    private_content::replay_plane(&result),
+                    &result,
+                )
+                .await;
             }
-            return send(writer, response).await;
+            return send(writer, reply.readdressed(ver, channel, epoch, corr)).await;
         }
         Begin::InFlight => {
             return send_route_error(
@@ -1497,7 +1533,11 @@ async fn refuse_tool_admission(
             return Ok(false);
         }
         ActionRouteRefusal::Capability
-            .send(writer, (ver, channel, epoch, corr))
+            .send(
+                writer,
+                (ver, channel, epoch, corr),
+                planes.management.agent_grants(),
+            )
             .await?;
     }
     Ok(true)
@@ -1538,7 +1578,7 @@ fn replay_action(
 }
 
 enum ActionRouteRefusal {
-    Reply(Value),
+    Reply(Value, crate::permission_cards::GrantReply),
     Capability,
     Provider(ErrorBody),
 }
@@ -1548,9 +1588,11 @@ impl ActionRouteRefusal {
         self,
         writer: &mpsc::Sender<Frame>,
         (ver, channel, epoch, corr): (u8, u16, u32, u64),
+        store: &agent_grants::AgentGrants,
     ) -> Result<(), ModuleError> {
         match self {
-            Self::Reply(reply) => {
+            Self::Reply(mut reply, kind) => {
+                crate::permission_cards::finalize_fenced_reply(&mut reply, store, kind);
                 send_tool_response(writer, ver, channel, epoch, corr, reply).await
             }
             Self::Provider(error) => {
@@ -1576,19 +1618,22 @@ fn action_route_refusal(
     action: &journal::call_records::ReplayAction,
     facts: &AcceptedBindFacts,
 ) -> Option<ActionRouteRefusal> {
+    use crate::permission_cards::GrantReply;
     use journal::call_records::ReplayAction;
     match action {
         ReplayAction::NoDispatch => None,
         ReplayAction::Plane(name) => plane_action_route_refusal(facts, name)
             .or_else(|| browser_control_route_refusal(facts, name))
-            .map(ActionRouteRefusal::Reply),
+            .map(|reply| ActionRouteRefusal::Reply(reply, GrantReply::Detect)),
         ReplayAction::UserBrowser { action, capability } => {
             user_browser_call_mode_refusal(facts, &json!(action))
                 .map(ActionRouteRefusal::Provider)
                 .or_else(|| user_browser_route_refusal(facts, capability.as_deref()))
         }
         ReplayAction::Management(method) => {
-            management_dispatch::action_route_refusal(facts, method).map(ActionRouteRefusal::Reply)
+            management_dispatch::action_route_refusal(facts, method).map(|reply| {
+                ActionRouteRefusal::Reply(reply, management_dispatch::grant_reply_kind(method))
+            })
         }
     }
 }
@@ -1655,8 +1700,9 @@ fn user_browser_route_refusal(
     facts: &AcceptedBindFacts,
     capability: Option<&str>,
 ) -> Option<ActionRouteRefusal> {
+    use crate::permission_cards::GrantReply;
     if let Some(refusal) = unattended_flow_refusal(facts) {
-        return Some(ActionRouteRefusal::Reply(refusal));
+        return Some(ActionRouteRefusal::Reply(refusal, GrantReply::Detect));
     }
     let capability = capability?;
     // The selector cannot widen route admission. open_tab and claim_tab
@@ -1666,7 +1712,7 @@ fn user_browser_route_refusal(
     }
     browser_control_route_refusal(facts, capability).map(|mut refusal| {
         refusal["browser"] = json!("user");
-        ActionRouteRefusal::Reply(refusal)
+        ActionRouteRefusal::Reply(refusal, GrantReply::Detect)
     })
 }
 
@@ -1940,7 +1986,13 @@ pub(super) async fn handle_tool_request_inner(
     }) = translated.as_ref()
     {
         if let Some(refusal) = user_browser_route_refusal(&accepted_facts, capability.as_deref()) {
-            return refusal.send(writer, (ver, channel, epoch, corr)).await;
+            return refusal
+                .send(
+                    writer,
+                    (ver, channel, epoch, corr),
+                    planes.management.agent_grants(),
+                )
+                .await;
         }
         call.commit_point_follows();
         // Claims, snapshots, refs and the extension's own route bookkeeping
@@ -2076,12 +2128,40 @@ pub(super) async fn serve_browser_with_consent(
     arguments: &Value,
     park_limit: Duration,
 ) -> Result<Value, cerebellum_computer::platform::vocabulary::CapabilityResultValidationError> {
+    let mut reply = serve_browser_with_consent_inner(
+        planes,
+        facts,
+        conversation_key,
+        request,
+        capability,
+        arguments,
+        park_limit,
+    )
+    .await?;
+    if let Some(store) = planes.management.unified_agent_grants() {
+        browser::apply_pending_grant_recovery_remedy(&mut reply, store);
+    }
+    Ok(reply)
+}
+
+async fn serve_browser_with_consent_inner(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    conversation_key: &str,
+    request: (u16, u32, u64),
+    capability: browser::BrowserCapability,
+    arguments: &Value,
+    park_limit: Duration,
+) -> Result<Value, cerebellum_computer::platform::vocabulary::CapabilityResultValidationError> {
     let attempt = || {
         authorization::with_flow(
             facts.flow_id.is_some(),
             authorization::with_standing_caller(
                 standing_caller(facts),
-                Box::pin(planes.browser.serve(&facts.identity, capability, arguments)),
+                browser::with_grant_reply_store(
+                    planes.management.unified_agent_grants().cloned(),
+                    Box::pin(planes.browser.serve(&facts.identity, capability, arguments)),
+                ),
             ),
         )
     };
@@ -2195,7 +2275,10 @@ pub(super) async fn serve_browser_with_consent(
         permission_scope::minting_holder(facts),
         approvals.browser_all_sites,
     ) {
-        error.apply_to_reply(&mut reply);
+        error.apply_to_reply(
+            &mut reply,
+            planes.management.unified_agent_grants().map(Arc::as_ref),
+        );
         return planes.browser.finish_reply(capability.name(), reply);
     }
     use cingulate_client::desk::{Ending, InCall, LetGo};
@@ -2237,7 +2320,7 @@ pub(super) async fn serve_browser_with_consent(
         &planes.consent,
         &live,
         &mut session,
-        cingulate_client::card::CardKind::WebsiteAccessInCall,
+        browser_consent::WebsiteTiming::InCall,
         &question,
         detached,
         approvals.device_check,
@@ -2346,9 +2429,12 @@ pub(super) async fn serve_browser_with_consent(
                 InCall::Pending { .. } => unreachable!(),
             };
             reply["detail"]["decision"] = json!(decision);
-            if let Some(remedy) = in_call_grant_remedy(decision) {
-                reply["remedy"] = json!(remedy);
-            }
+            apply_in_call_grant_remedy(
+                &mut reply,
+                decision,
+                &settled,
+                planes.management.agent_grants(),
+            );
             planes.browser.finish_reply(capability.name(), reply)
         }
     }
@@ -2380,6 +2466,23 @@ pub(super) fn standing_offer_agent(facts: &AcceptedBindFacts) -> Option<&str> {
 /// ignored would send the caller to wait for an answer that cannot come.
 pub(super) fn in_call_grant_decision(ending: &cingulate_client::desk::Ending) -> &'static str {
     browser_consent::word(ending, management::BROWSER_GRANT_DECLINE)
+}
+
+/// Apply the reply advice for a finished in-call grant question. A fenced
+/// store takes priority over every ending; otherwise the decision selects its
+/// corresponding advice.
+pub(crate) fn apply_in_call_grant_remedy(
+    reply: &mut Value,
+    decision: &str,
+    _settled: &management::BrowserGrantSettlement,
+    store: &crate::agent_grants::AgentGrants,
+) {
+    if browser::apply_pending_grant_recovery_remedy(reply, store) {
+        return;
+    }
+    if let Some(remedy) = in_call_grant_remedy(decision) {
+        reply["remedy"] = json!(remedy);
+    }
 }
 
 /// What the caller should do after each [`in_call_grant_decision`]. It replaces
@@ -2612,26 +2715,33 @@ pub(super) fn agent_run_consent_refusal() -> Value {
 }
 
 /// A scope stamp carrying `flow_id` marks a flow (see `AcceptedBindFacts::flow_id`).
-/// The carrier must have been admitted at bind, and a tool call may not start
-/// on a stamp with a pending, ended or inconsistent parent link.
+/// The carrier must have been admitted at bind, and no call, tool or
+/// management, may start on a stamp with a pending, ended or inconsistent
+/// parent link.
 pub(super) fn session_flow_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
     let stamp = facts.scope.as_ref()?;
-    let (reason, remedy) = if stamp.attributes.flow_id.is_some() && facts.flow_id.is_none() {
-        (
-            "flow_carrier_not_admitted",
-            "open the flow route through authorized reserved:basal",
-        )
-    } else if facts.surface == RouteSurface::Tools
-        && cerebellum_core::identity::flow_parent_not_admitted(stamp)
-    {
-        let refusal = crate::codemode::ParentRefusal::NotLinked;
-        (refusal.code(), refusal.message())
-    } else {
+    if stamp.attributes.flow_id.is_some() && facts.flow_id.is_none() {
+        return Some(json!({
+            "outcome": "consent_unavailable",
+            "detail": {"reason": "flow_carrier_not_admitted"},
+            "remedy": "open the flow route through authorized reserved:basal",
+        }));
+    }
+    flow_parent_refusal(facts)
+}
+
+/// The refusal for a route whose flow stamp has a pending, ended or
+/// inconsistent parent link, whoever holds the route. Bind refuses such a
+/// stamp on every surface; this is the same check again at dispatch.
+pub(super) fn flow_parent_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
+    let stamp = facts.scope.as_ref()?;
+    if !cerebellum_core::identity::flow_parent_not_admitted(stamp) {
         return None;
-    };
+    }
+    let refusal = crate::codemode::ParentRefusal::NotLinked;
     Some(json!({
         "outcome": "consent_unavailable",
-        "detail": {"reason": reason},
-        "remedy": remedy,
+        "detail": {"reason": refusal.code()},
+        "remedy": refusal.message(),
     }))
 }

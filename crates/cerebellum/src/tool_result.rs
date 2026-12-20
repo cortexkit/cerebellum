@@ -248,6 +248,9 @@ fn project(reply: Value) -> ToolResult {
         }));
     }
     let mut structured = object.clone();
+    if object.get("browser").and_then(Value::as_str) == Some("user") {
+        lean_person_browser_reply(&mut structured);
+    }
     if image.is_some() {
         // Send one copy of the bytes in the image part; programs use image_handle.
         if let Some(image) = structured.get_mut("image").and_then(Value::as_object_mut) {
@@ -262,6 +265,35 @@ fn project(reply: Value) -> ToolResult {
         result.content.push(ContentPart::image(image));
     }
     result
+}
+
+/// Leave out of a person's-browser reply's structured content the fields no
+/// agent acts on. The reply itself keeps them: cerebellum checks the epochs
+/// itself, and the text above prints the settlement note once per claimed
+/// tab. `browser` stays, because a replayed reply's privacy plane is read
+/// from it (see `private_content::replay_plane`).
+fn lean_person_browser_reply(fields: &mut Map<String, Value>) {
+    // No action takes either epoch as input.
+    fields.remove("connection_epoch");
+    fields.remove("interaction_epoch");
+    if let Some(tabs) = fields.get_mut("tabs").and_then(Value::as_array_mut) {
+        for tab in tabs.iter_mut().filter_map(Value::as_object_mut) {
+            tab.remove("interaction_epoch");
+        }
+    }
+    // Without `wait: "settle"` the person's browser never observes settlement,
+    // which the capability guide says once. A settle wait that ran reports
+    // its result with `SETTLEMENT_UNCONFIRMED` or `settled: true`, and stays.
+    if fields.get("settled") == Some(&Value::Bool(false))
+        && fields.get("settlement_reason").and_then(Value::as_str)
+            != Some(crate::browser::state_text::action_report::SETTLEMENT_UNCONFIRMED)
+    {
+        fields.remove("settled");
+        fields.remove("settlement_reason");
+    }
+    if let Some(read) = fields.get_mut("read_page").and_then(Value::as_object_mut) {
+        lean_person_browser_reply(read);
+    }
 }
 
 fn strip_inline_image(result: &mut ToolResult, reason: &str) -> Option<String> {
@@ -1018,16 +1050,15 @@ mod tests {
         }));
         let connected_text = texts(&connected).join("\n");
         assert!(connected_text.contains("The Chrome extension is connected."));
-        assert!(connected_text.contains("Available tab tab-1 is claimed (interaction epoch 7)."));
-        assert!(
-            connected_text.contains("Available tab tab-2 is not claimed (interaction epoch 2).")
-        );
+        assert!(connected_text.contains("Available tab tab-1 is claimed."));
+        assert!(connected_text.contains("Available tab tab-2 is not claimed."));
+        assert!(!connected_text.contains("epoch"), "{connected_text}");
         assert!(!connected_text.contains("Done."));
         assert!(model_view_problems_for_action(&connected, "status").is_empty());
         assert_eq!(connected["structuredContent"]["connected"], true);
         assert_eq!(
-            connected["structuredContent"]["tabs"][0]["interaction_epoch"],
-            7
+            connected["structuredContent"]["tabs"][0],
+            json!({"tab":"tab-1","claim":"claimed_by_this_route"})
         );
 
         let no_tabs = decoded(json!({
@@ -1083,7 +1114,7 @@ mod tests {
                     DISPATCHED_REMEDY,
                     "Input was dispatched to the person's browser.",
                     "Reason: state changed by person.",
-                    "Signal: input.keydown.main (a trusted keydown event in the main frame, outside the agent's own input).",
+                    "Signal: input.keydown.main (a trusted keydown event in the main frame, outside the Fonso's own input).",
                 ],
             ),
             (
@@ -1095,7 +1126,7 @@ mod tests {
                     "Refused.",
                     "Read again.",
                     "Reason: state changed by person.",
-                    "Signal: input.pointerdown.subframe (a trusted pointerdown event in a child frame, outside the agent's own input).",
+                    "Signal: input.pointerdown.subframe (a trusted pointerdown event in a child frame, outside the Fonso's own input).",
                 ],
             ),
             (
@@ -1107,7 +1138,7 @@ mod tests {
                     "Refused.",
                     "Read again.",
                     "Reason: state changed by person.",
-                    "Signal: navigation.main (a navigation of the main frame the agent did not start).",
+                    "Signal: navigation.main (a navigation of the main frame the Fonso did not start).",
                 ],
             ),
             (
@@ -1176,7 +1207,7 @@ mod tests {
             [[
                 "The page read was not taken: state changed by person.",
                 "Read again.",
-                "Signal: input.wheel.main (a trusted wheel event in the main frame, outside the agent's own input).",
+                "Signal: input.wheel.main (a trusted wheel event in the main frame, outside the Fonso's own input).",
                 "tab: tab-1",
             ]
             .join("\n")]
@@ -1204,7 +1235,8 @@ mod tests {
 
     /// A person's-browser read that asked to leave the settlement note out
     /// loses only those two text lines; a call that did not ask, or a reply
-    /// outside any call, keeps them, and the structured reply never changes.
+    /// outside any call, keeps them, and the structured reply is the same
+    /// either way.
     #[tokio::test]
     async fn an_omitted_settlement_note_leaves_only_the_text_line_out() {
         const NOTE: &str = "Page settlement was not confirmed.";
@@ -1234,7 +1266,7 @@ mod tests {
         assert!(!omitted_text.contains(NOTE), "{omitted_text}");
         assert!(!omitted_text.contains("not observed"), "{omitted_text}");
         assert!(omitted_text.contains("snap-3"), "{omitted_text}");
-        assert_eq!(omitted["structuredContent"], reply);
+        assert!(omitted["structuredContent"].get("settled").is_none());
         assert_eq!(omitted["structuredContent"], outside["structuredContent"]);
 
         // The own browser observes settlement, so its note always prints.
@@ -1247,6 +1279,56 @@ mod tests {
             })
             .await;
         assert!(texts(&own_result).join("\n").contains(NOTE));
+    }
+
+    /// The structured content of a person's-browser reply leaves out the
+    /// epochs and the fixed note that settlement was not observed, at the top
+    /// level, in status tabs and in a navigation's page read. The text and the
+    /// fields an agent acts on stay, as does a settle wait's own result.
+    #[test]
+    fn a_person_browser_reply_leaves_out_fields_no_agent_acts_on() {
+        let never = "Page settlement is not observed on the person's browser.";
+        let navigated = decoded(json!({
+            "browser":"user","outcome":"ok","tab":"t-k3f9q2","input_dispatched":false,
+            "connection_epoch":733_212_822_431_867_u64,"interaction_epoch":0,
+            "settled":false,"settlement_reason":"settlement isn't observed on the person's browser",
+            "read_page":{"browser":"user","outcome":"ok","tab":"t-k3f9q2","snapshot_id":"snap-3",
+                "state_text":"Example · example.test · snapshot snap-3","connection_epoch":5,
+                "interaction_epoch":2,"settled":false,"settlement_reason":never}
+        }));
+        assert_eq!(
+            navigated["structuredContent"],
+            json!({"browser":"user","outcome":"ok","tab":"t-k3f9q2","input_dispatched":false,
+                "read_page":{"browser":"user","outcome":"ok","tab":"t-k3f9q2","snapshot_id":"snap-3",
+                    "state_text":"Example · example.test · snapshot snap-3"}})
+        );
+        assert!(texts(&navigated).join("\n").contains("snap-3"));
+
+        let status = decoded(json!({
+            "browser":"user","outcome":"ok","connected":true,"connection_epoch":9,
+            "extension_revision":35,
+            "tabs":[{"tab":"t-aaaaaa","claim":"unclaimed_handed","interaction_epoch":0}]
+        }));
+        assert_eq!(
+            status["structuredContent"],
+            json!({"browser":"user","outcome":"ok","connected":true,"extension_revision":35,
+                "tabs":[{"tab":"t-aaaaaa","claim":"unclaimed_handed"}]})
+        );
+
+        // A settle wait observed its outcome: both results stay.
+        let unconfirmed = json!({"browser":"user","outcome":"ok","tab":"t-aaaaaa",
+            "settled":false,"settlement_reason":crate::browser::state_text::action_report::SETTLEMENT_UNCONFIRMED});
+        assert_eq!(
+            decoded(unconfirmed.clone())["structuredContent"],
+            unconfirmed
+        );
+        let settled = json!({"browser":"user","outcome":"ok","tab":"t-aaaaaa","settled":true});
+        assert_eq!(decoded(settled.clone())["structuredContent"], settled);
+
+        // Only person's-browser replies are trimmed.
+        let own =
+            json!({"outcome":"ok","interaction_epoch":3,"settled":false,"settlement_reason":never});
+        assert_eq!(decoded(own.clone())["structuredContent"], own);
     }
 
     #[tokio::test]
@@ -1546,7 +1628,7 @@ mod tests {
             (
                 refusal(
                     "authorization_denied",
-                    "this agent cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this agent for this site",
+                    "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site",
                     json!({"reason_code": "login_unavailable"}),
                 ),
                 vec!["Reason: login unavailable."],
