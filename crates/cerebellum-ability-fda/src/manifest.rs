@@ -202,14 +202,14 @@ fn has_unique_rowids(reader: &SqliteReader, table: &'static str) -> SqliteResult
     Ok(!separate_key)
 }
 
-/// One row per chat and membership row: the chat's guid, title, identifier,
-/// service, the member's handle id, the last-message date, and whether a
+/// One row per chat and membership row: the chat's row id, guid, title,
+/// the member's handle id, the last-message date, and whether a
 /// membership row is present (a chat without members still has one row,
 /// with no membership row).
 macro_rules! chats {
     ($last_date:expr, $join:expr, $where:expr) => {
         concat!(
-            "SELECT c.guid, c.display_name, c.chat_identifier, c.service_name, h.id, ",
+            "SELECT c.ROWID, c.guid, c.display_name, h.id, ",
             $last_date,
             ", ch.chat_id IS NOT NULL FROM main.chat c
               LEFT JOIN main.chat_handle_join ch ON ch.chat_id = c.ROWID
@@ -244,12 +244,11 @@ pub(crate) const CHAT_LIST: &str = concat!(
     ),
     " LIMIT ?1"
 );
-pub(crate) const CHAT_BY_GUID: &str = chats!(
-    "(SELECT max(m.date) FROM main.chat_message_join cm
-        JOIN main.message m ON m.ROWID = cm.message_id
-        WHERE cm.chat_id = c.ROWID AND m.date <> 0)",
-    "",
-    "WHERE c.guid = ?1 COLLATE BINARY"
+/// Resolve a public guid (?1) and its members; a message page needs no last
+/// date. Like the chat list, read one more row (?2) than the reader accepts.
+pub(crate) const CHAT_BY_GUID: &str = concat!(
+    chats!("NULL", "", "WHERE c.guid = ?1 COLLATE BINARY"),
+    " LIMIT ?2"
 );
 /// Each chat participant once, with the latest dated message among the chats
 /// they are in. ?1 is one more than the most rows the reader accepts.
@@ -280,6 +279,7 @@ pub(crate) const ACCOUNT_BY_IDENTIFIER: &str = "SELECT a.ZACCOUNTDESCRIPTION, a.
 /// - `sort_ms` is `chat_date_ms`: floor division of the nanoseconds, zero and
 ///   NULL absent. Rows order by it descending with absent last, then by guid
 ///   bytes, the order `sort_items` uses for messages.
+/// - ?1 is the row id of the uniquely resolved chat.
 /// - ?2 is `since_ms` (NULL when absent): only rows with a date at or after it.
 /// - ?3 is 1 when a cursor resumes the list, with its last key in ?4 (time,
 ///   NULL when absent) and ?5 (id); only rows strictly after that key follow.
@@ -297,7 +297,7 @@ const MESSAGES_PAGE_IN_CHAT: &str = "SELECT guid, date, is_from_me, handle, text
     JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
     JOIN main.message m ON m.ROWID = cm.message_id
     LEFT JOIN main.handle h ON h.ROWID = m.handle_id
-    WHERE c.guid = ?1 COLLATE BINARY VISIBLE)
+    WHERE c.ROWID = ?1 VISIBLE)
   WHERE (?2 IS NULL OR (sort_ms IS NOT NULL AND sort_ms >= ?2))
     AND (?3 = 0
       OR (?4 IS NOT NULL AND (sort_ms < ?4 OR sort_ms IS NULL
@@ -331,24 +331,24 @@ pub(crate) fn messages_page_in_chat(visible: &str) -> String {
     MESSAGES_PAGE_IN_CHAT.replace(VISIBLE, visible)
 }
 
-/// The latest dated message of one chat (?1, its guid) among those a
+/// The latest dated message of one chat (?1, its row id) among those a
 /// condition from `visible_condition` shows.
 pub(crate) fn chat_last_visible_date(visible: &str) -> String {
     "SELECT max(m.date) FROM main.chat c
     JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
     JOIN main.message m ON m.ROWID = cm.message_id
-    WHERE c.guid = ?1 COLLATE BINARY AND m.date <> 0 VISIBLE"
+    WHERE c.ROWID = ?1 AND m.date <> 0 VISIBLE"
         .replace(VISIBLE, visible)
 }
 
-/// Each sender handle row of a chat's (?1, its guid) messages other than the
+/// Each sender handle row of a chat's (?1, its row id) messages other than the
 /// person's own, with the handle's id; this includes people who have since
 /// left the chat. ?2 is one more than the most rows the reader accepts.
 pub(crate) const CHAT_SENDERS: &str = "SELECT DISTINCT m.handle_id, h.id FROM main.chat c
     JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
     JOIN main.message m ON m.ROWID = cm.message_id
     LEFT JOIN main.handle h ON h.ROWID = m.handle_id
-    WHERE c.guid = ?1 COLLATE BINARY AND m.is_from_me IS NOT 1
+    WHERE c.ROWID = ?1 AND m.is_from_me IS NOT 1
     LIMIT ?2";
 
 // Rows the index flags as deleted are awaiting expunge, not mail the person
