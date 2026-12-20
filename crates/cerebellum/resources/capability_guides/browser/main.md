@@ -22,7 +22,7 @@ Refs last while their element exists on the same page and the snapshot is retain
 ### Other actions
 
 - `scroll` takes a `ref` to bring into view, or a `direction` and `amount` in CSS pixels (default 600), not both.
-- `type` takes `ref` and `text`; pass the matching `snapshot_id`. `clear_first: true` replaces what's there. It never submits.
+- `type` takes `ref` and `text`; pass the matching `snapshot_id`. `clear_first: true` replaces what's there. It does not press Submit; sites can react to typing.
 - `press_key` takes `ref`, `snapshot_id` and `key`: `enter`, `escape`, `tab`, `shift_tab`, the arrows, `home`, `end`, `page_up`, `page_down`, `backspace`, `delete`. `enter` in a form field is judged like clicking that form's submit button.
 - `screenshot` returns a PNG up to 1568 px and 1.15 MP. For detail, pass its `snapshot_id` and `region: {x, y, width, height}` in its pixels. For `click_point`, pass `point: {x, y}`, `snapshot_id`, `image_width_px` and `image_height_px` from the exact image you see, including a region image. Prefer refs.
 - Clicking an `option` of a native dropdown selects it; the reply carries the new `value` and `selectedIndex`.
@@ -76,7 +76,7 @@ Pass canonical origins and `hazards` (`[]` if none). For your browser, pass up t
 
 You rarely need to ask ahead: a call usually asks and waits for the exact grant its refusal would name (see below). Use `open_grant` before a program runs or if a call refused because it couldn't ask.
 
-A grant for one origin never covers another. A page you land on after a redirect or a click is a new origin: the click reply's `landing_origin_granted` is false when reading there would refuse. Input inside a frame from another site needs that frame's own site grant.
+Check the landing site after a redirect or click. `landing_origin_granted: false` means the current approval does not cover reading it. Input inside a frame from another site needs that frame's own site grant.
 
 The person's Chrome stops ungranted page, frame and popup loads and redirects during input and ~5 s after. New tabs from handed or granted hosts may be affected. Not covered: opaque popups, prerenders, fetch, XHR, beacons, images. A public name can reach a private address before reads/input refuse. Ask for the missing grant or have the person hand over an approved page. Input may have taken effect.
 
@@ -135,7 +135,7 @@ The filtered read finds the price lines; the zoom opens the table that holds the
 
 The tab stays open. Other claims remain available to you.
 
-**Submit a form that needs a grant.** You snapshot a public shop's contact form. Typing into it needs no grant there. Sending it is a form submit, tier 4:
+**Submit a form that needs a grant.** In your own browser, you're signed out on a public shop's site. Snapshot its contact form. Typing into an ordinary field there needs no grant. Sending the form is tier 4:
 
 ```json
 {"action": "type", "ref": "e7", "snapshot_id": "s-3", "text": "Order 1182 arrived damaged."}
