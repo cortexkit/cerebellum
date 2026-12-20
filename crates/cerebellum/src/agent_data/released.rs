@@ -18,14 +18,16 @@
 //! call that arrives after the tombstone is refused. So no flag for a
 //! released agent is written after `release` has answered.
 
-use super::{unavailable, ErrorBody};
-use crate::AcceptedBindFacts;
+use super::{
+    checkpoint, unavailable, ErrorBody, Op, Outcome, Participant, Request, Step, WriteContext,
+};
+use crate::{terminal_arbiter::AgentDataWrite, AcceptedBindFacts};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 /// The file beside the move checkpoint (`cuts.json`) that lists released agents.
@@ -53,6 +55,9 @@ struct Tombstone {
     /// The cut whose `release` left this tombstone.
     cut: String,
     to: Destination,
+    /// The incoming cut allowed to supersede this particular release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_activation: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +80,8 @@ enum Known {
 
 struct Inner {
     known: Known,
+    /// The effective map differs from the last synced file.
+    dirty: bool,
     /// Admitted tool calls still running, per agent.
     running: BTreeMap<String, usize>,
 }
@@ -123,6 +130,7 @@ impl Default for Released {
         Self {
             inner: Mutex::new(Inner {
                 known: Known::Unread,
+                dirty: false,
                 running: BTreeMap::new(),
             }),
             finished: tokio::sync::watch::Sender::new(()),
@@ -214,6 +222,17 @@ fn write_file(path: &Path, agents: &Tombstones) -> io::Result<()> {
         agents: agents.clone(),
     })
     .map_err(io::Error::other)?;
+    if bytes.len() as u64 > SIZE_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tombstone file too large",
+        ));
+    }
+    #[cfg(test)]
+    checkpoint::replacement::faults::run(
+        path,
+        checkpoint::replacement::faults::Point::BeforeReplace,
+    )?;
     crate::private_content::write_atomically(path, &bytes)
 }
 
@@ -273,11 +292,11 @@ impl Released {
         })
     }
 
-    /// The current tombstones, read from the file if they are not known.
-    /// Callers hold the checkpoint lock, so no other writer changes the file.
-    async fn current(&self, path: Option<&Path>) -> Result<Tombstones, ErrorBody> {
-        if let Known::Read(tombstones) = &self.inner.lock().unwrap().known {
-            return Ok(tombstones.clone());
+    /// Retry an unreadable record without touching disk on the usual path.
+    /// The caller holds the checkpoint lock across the read and publication.
+    pub(super) async fn refresh(&self, path: Option<&Path>) -> Result<(), ErrorBody> {
+        if matches!(self.inner.lock().unwrap().known, Known::Read(_)) {
+            return Ok(());
         }
         let read = match path {
             None => Ok(BTreeMap::new()),
@@ -291,8 +310,8 @@ impl Released {
         let mut inner = self.inner.lock().unwrap();
         match read {
             Ok(tombstones) => {
-                inner.known = Known::Read(tombstones.clone());
-                Ok(tombstones)
+                inner.known = Known::Read(tombstones);
+                Ok(())
             }
             Err(error) => {
                 inner.known = Known::Unreadable;
@@ -301,6 +320,15 @@ impl Released {
                 )))
             }
         }
+    }
+
+    async fn current(&self, path: Option<&Path>) -> Result<Tombstones, ErrorBody> {
+        self.refresh(path).await?;
+        let inner = self.inner.lock().unwrap();
+        let Known::Read(tombstones) = &inner.known else {
+            unreachable!("refreshed above under the checkpoint lock");
+        };
+        Ok(tombstones.clone())
     }
 
     /// Publish tombstones for `agents`, so their new tool calls are refused.
@@ -320,10 +348,13 @@ impl Released {
                 Tombstone {
                     cut: cut.to_owned(),
                     to,
+                    pending_activation: None,
                 },
             );
         }
-        self.inner.lock().unwrap().known = Known::Read(tombstones);
+        let mut inner = self.inner.lock().unwrap();
+        inner.known = Known::Read(tombstones);
+        inner.dirty = true;
         Ok(())
     }
 
@@ -347,44 +378,220 @@ impl Released {
         }
     }
 
-    /// Write the published tombstones to the file and sync it.
-    pub(super) async fn persist(&self, path: Option<&Path>) -> Result<(), ErrorBody> {
-        let Some(path) = path else {
-            return Ok(());
-        };
-        let tombstones = self.current(Some(path)).await?;
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || write_file(&path, &tombstones))
-            .await
-            .map_err(unavailable)?
-            .map_err(|error| unavailable(format!("released-agent record not written: {error}")))
+    fn needs_persist(&self) -> bool {
+        self.inner.lock().unwrap().dirty
     }
 
-    /// Remove the tombstones of `agents`, which live on this computer again.
-    /// The file is synced before memory changes, so a failed write leaves
-    /// the refusal in force.
-    pub(super) async fn lift(
+    /// Sync the effective map. The blocking caller owns the checkpoint lock
+    /// through both the file replacement and publication.
+    fn persist(&self, path: Option<&Path>) -> Result<(), ErrorBody> {
+        let tombstones = {
+            let inner = self.inner.lock().unwrap();
+            if !inner.dirty {
+                return Ok(());
+            }
+            let Known::Read(tombstones) = &inner.known else {
+                unreachable!("only a known map can be dirty");
+            };
+            tombstones.clone()
+        };
+        persist_map(path, &tombstones)?;
+        self.inner.lock().unwrap().dirty = false;
+        Ok(())
+    }
+
+    /// Prepare a marker only for incoming agents that are still refused.
+    async fn activation_candidate(
         &self,
         path: Option<&Path>,
         agents: &[String],
-    ) -> Result<(), ErrorBody> {
+        cut: &str,
+    ) -> Result<Option<Tombstones>, ErrorBody> {
         let mut tombstones = self.current(path).await?;
-        let before = tombstones.len();
-        tombstones.retain(|agent, _| !agents.contains(agent));
-        if tombstones.len() == before {
+        let mut armed = false;
+        for agent in agents {
+            if let Some(tombstone) = tombstones.get_mut(agent) {
+                tombstone.pending_activation = Some(cut.to_owned());
+                armed = true;
+            }
+        }
+        Ok(armed.then_some(tombstones))
+    }
+
+    /// Record the incoming cut before its checkpoint write, without admitting
+    /// any more calls. Even a failed write can leave this file on disk, so
+    /// keep the marker in memory for the next durable read to reconcile.
+    fn arm(
+        &self,
+        path: Option<&Path>,
+        tombstones: Tombstones,
+        writes: &WriteContext,
+    ) -> Outcome<()> {
+        writes.authorize(AgentDataWrite::Intermediate)?;
+        let written = persist_map(path, &tombstones);
+        let mut inner = self.inner.lock().unwrap();
+        inner.known = Known::Read(tombstones);
+        inner.dirty = written.is_err();
+        written.map_err(Into::into)
+    }
+
+    /// Resolve markers only against a validated, synced checkpoint under the
+    /// checkpoint lock. A cut with no proof can be armed again on a fresh
+    /// attempt, but cannot lift the refusal. No cleanup I/O is needed to admit
+    /// calls after proof; a later tombstone write can compact the map.
+    pub(super) fn project(&self, document: &checkpoint::Document) {
+        let pending: Vec<_> = {
+            let inner = self.inner.lock().unwrap();
+            let Known::Read(tombstones) = &inner.known else {
+                return;
+            };
+            tombstones
+                .iter()
+                .filter_map(|(agent, entry)| {
+                    Some((agent.clone(), entry.pending_activation.clone()?))
+                })
+                .collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let mut proofs = BTreeMap::new();
+        let resolved = pending
+            .iter()
+            .map(|(agent, id)| {
+                let agents = proofs
+                    .entry(id.as_str())
+                    .or_insert_with(|| activated_agents(document, id));
+                (agent, agents.contains(agent))
+            })
+            .collect::<Vec<_>>();
+        let mut inner = self.inner.lock().unwrap();
+        let Known::Read(tombstones) = &mut inner.known else {
+            unreachable!("checkpoint lock excludes other tombstone writers");
+        };
+        for (agent, active) in resolved {
+            if active {
+                tombstones.remove(agent);
+            } else if let Some(tombstone) = tombstones.get_mut(agent) {
+                tombstone.pending_activation = None;
+            }
+        }
+        inner.dirty = true;
+    }
+}
+
+impl Participant {
+    pub(super) async fn arm_activation(
+        &self,
+        guard: checkpoint::Guard,
+        writes: &WriteContext,
+        agents: &[String],
+        cut: &str,
+    ) -> Outcome<checkpoint::Guard> {
+        let Some(tombstones) = self
+            .released
+            .activation_candidate(self.released_path().as_deref(), agents, cut)
+            .await?
+        else {
+            return Ok(guard);
+        };
+        let worker_writes = writes.clone();
+        let worker = self.update_released(guard, move |released, path| {
+            released.arm(path, tombstones, &worker_writes)
+        });
+        writes
+            .until_stopped(async { worker.await.map_err(|error| writes.worker_failed(error))? })
+            .await
+    }
+
+    pub(super) async fn persist_release(
+        &self,
+        guard: checkpoint::Guard,
+        writes: &WriteContext,
+    ) -> Outcome<checkpoint::Guard> {
+        let worker_writes = writes.clone();
+        let worker = self.update_released(guard, move |released, path| {
+            worker_writes.authorize(AgentDataWrite::Intermediate)?;
+            Ok(released.persist(path)?)
+        });
+        writes
+            .until_stopped(async { worker.await.map_err(|error| writes.worker_failed(error))? })
+            .await
+    }
+
+    /// Once the checkpoint proves the outcome, cleanup is only compaction.
+    /// A failed or detached compaction cannot change the confirmed reply.
+    pub(super) async fn compact_released(
+        &self,
+        guard: checkpoint::Guard,
+        writes: &WriteContext,
+        protected_reply: bool,
+    ) -> Outcome<()> {
+        if !self.released.needs_persist() {
             return Ok(());
         }
-        if let Some(path) = path {
-            let path = path.to_owned();
-            let written = tombstones.clone();
-            tokio::task::spawn_blocking(move || write_file(&path, &written))
-                .await
-                .map_err(unavailable)?
-                .map_err(|error| {
-                    unavailable(format!("released-agent record not written: {error}"))
-                })?;
+        // A saved reply may not yet be protected from a deadline. Do
+        // not let cleanup turn a committed success into a timeout error.
+        if !protected_reply {
+            writes.authorize(AgentDataWrite::OutcomeBearing)?;
         }
-        self.inner.lock().unwrap().known = Known::Read(tombstones);
-        Ok(())
+        let worker = self.update_released(guard, |released, path| Ok(released.persist(path)?));
+        writes
+            .until_stopped(async {
+                let _ = worker.await;
+                Ok(())
+            })
+            .await
     }
+
+    fn update_released(
+        &self,
+        guard: checkpoint::Guard,
+        update: impl FnOnce(&Released, Option<&Path>) -> Outcome<()> + Send + 'static,
+    ) -> tokio::task::JoinHandle<Outcome<checkpoint::Guard>> {
+        let path = self.released_path();
+        let released = Arc::clone(&self.released);
+        let io = path.as_ref().map(|_| self.begin_destructive_io());
+        tokio::task::spawn_blocking(move || {
+            let _io = io;
+            update(&released, path.as_deref())?;
+            Ok(guard)
+        })
+    }
+}
+
+fn persist_map(path: Option<&Path>, tombstones: &Tombstones) -> Result<(), ErrorBody> {
+    if let Some(path) = path {
+        write_file(path, tombstones)
+            .map_err(|error| unavailable(format!("released-agent record not written: {error}")))?;
+    }
+    Ok(())
+}
+
+fn activated_agents(document: &checkpoint::Document, id: &str) -> BTreeSet<String> {
+    let Some(saved) = document
+        .cuts
+        .get(id)
+        .filter(|cut| cut.step == Step::Activated)
+        .and_then(|cut| cut.replies.get(Op::Activate.method()))
+    else {
+        return BTreeSet::new();
+    };
+    let Ok(request) = Request::decode(Op::Activate.method(), &saved.request) else {
+        return BTreeSet::new();
+    };
+    let Some(refs) = request.refs() else {
+        return BTreeSet::new();
+    };
+    if request.cut_id().map(|cut| cut.as_str()) != Some(id)
+        || request.with_sorted_refs().params() != saved.request
+        || !saved
+            .reply
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        || super::check_ref_kinds(Op::Activate, refs).is_err()
+    {
+        return BTreeSet::new();
+    }
+    refs.as_slice().iter().map(|r| r.r#ref.clone()).collect()
 }

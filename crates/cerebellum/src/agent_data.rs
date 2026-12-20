@@ -68,7 +68,7 @@ pub(crate) struct Participant {
     directory_synced: Arc<std::sync::atomic::AtomicBool>,
     view_retry: Mutex<checkpoint::ViewRetry>,
     /// Agents released from this computer, whose tool calls are refused.
-    released: released::Released,
+    released: Arc<released::Released>,
     #[cfg(test)]
     before_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -141,7 +141,7 @@ impl Participant {
             waiting: Mutex::new(waiting::Source::Isolated),
             directory_synced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             view_retry: Mutex::default(),
-            released: released::Released::default(),
+            released: Arc::default(),
             #[cfg(test)]
             before_retry_read: Mutex::new(None),
             #[cfg(test)]
@@ -220,7 +220,7 @@ impl Participant {
     async fn execute(&self, marks: &Arc<PrivateContent>, request: Request) -> Outcome<Value> {
         let writes = WriteContext::capture();
         let op = request.op();
-        let (mut guard, mut document) = writes
+        let (mut guard, mut document, protected_replay) = writes
             .until_stopped(self.load(marks, &writes, &request))
             .await?;
         if op == Op::Describe {
@@ -280,6 +280,10 @@ impl Participant {
         let canonical = request.with_sorted_refs().params();
         let saved = current.and_then(|c| c.replies.get(op.method()));
         if let Some(saved) = saved.filter(|saved| saved.request == canonical) {
+            if matches!(op, Op::Activate | Op::Abort) {
+                self.compact_released(guard, &writes, protected_replay)
+                    .await?;
+            }
             return Ok(saved.reply.clone());
         }
         checkpoint::require_no_confirmation(&guard)?;
@@ -447,13 +451,10 @@ impl Participant {
             }
             Op::Activate => {
                 previous_view = staging::activate(&mut document, &cut, id, marks)?;
-                // The agents live here again (a move back or a restore), so
-                // their tool calls are admitted again. The tombstones are
-                // removed durably before this activation is saved: a saved
-                // activation never leaves its agents refused, and a repeated
-                // activate that returns the saved reply has nothing to lift.
-                self.released
-                    .lift(self.released_path().as_deref(), &ref_ids(refs))
+                // Arm only the current tombstones. They still refuse calls
+                // until a durable checkpoint proves this activation.
+                guard = self
+                    .arm_activation(guard, &writes, &ref_ids(refs), id)
                     .await?;
                 json!({})
             }
@@ -501,7 +502,7 @@ impl Participant {
                         }
                     })
                     .await?;
-                self.released.persist(path.as_deref()).await?;
+                guard = self.persist_release(guard, &writes).await?;
                 json!({"enforced":true})
             }
             _ => unreachable!("reads returned above"),
@@ -514,7 +515,10 @@ impl Participant {
             key: checkpoint::WriteKey { op, canonical },
             previous_view,
         };
-        self.save(document, guard, marks, &writes, save).await?;
+        let (guard, _) = self.save(document, guard, marks, &writes, save).await?;
+        if matches!(op, Op::Activate | Op::Abort) {
+            self.compact_released(guard, &writes, true).await?;
+        }
         Ok(reply)
     }
 }
