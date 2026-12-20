@@ -1386,23 +1386,7 @@ pub(crate) async fn handle(
 mod marker_tests {
     use super::*;
 
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn scratch() -> Scratch {
-        let scratch = Scratch(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/scratch/private-content-marker-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        )));
-        cerebellum_core::private_fs::create_dir_all(&scratch.0).unwrap();
-        scratch
-    }
+    use format_tests::Scratch;
 
     fn marked(store: &PrivateContent, now: u64) -> bool {
         store.answer(&["unmarked"], now)["private_content"] == true
@@ -1416,7 +1400,7 @@ mod marker_tests {
     /// still proves an unclean stop.
     #[test]
     fn a_marker_left_by_a_process_older_than_a_day_still_answers_marked() {
-        let scratch = scratch();
+        let scratch = Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         drop(PrivateContent::open_at(path.clone(), 1_000));
         // No shutdown: the process died two days after it started.
@@ -1431,7 +1415,7 @@ mod marker_tests {
     /// one day. A later crash extends the window from its discovery.
     #[test]
     fn a_clean_shutdown_keeps_only_its_window_and_a_later_crash_extends_it() {
-        let scratch = scratch();
+        let scratch = Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         let marker = path.with_file_name(MARKER_NAME);
         drop(PrivateContent::open_at(path.clone(), 1_000));
@@ -1462,7 +1446,7 @@ mod marker_tests {
 
     #[test]
     fn a_second_clean_handoff_can_extend_the_window_from_the_previous_start() {
-        let scratch = scratch();
+        let scratch = Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         drop(PrivateContent::open_at(path.clone(), 1_000));
         let found = 2_000;
@@ -1493,7 +1477,7 @@ mod marker_tests {
             started_ms: u64,
             fail_closed_until_ms: u64,
         }
-        let scratch = scratch();
+        let scratch = Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         let marker = path.with_file_name(MARKER_NAME);
         drop(PrivateContent::open_at(path.clone(), 1_000));
@@ -1515,14 +1499,6 @@ mod growth_tests {
     use super::*;
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// Worker refs currently have the same permanent retention as heads. Keep
     /// this characterization until an authoritative scope-end signal can
     /// retire them without making historical privacy queries answer public.
@@ -1530,12 +1506,7 @@ mod growth_tests {
     async fn audit_worker_head_growth_reaches_the_cap_and_then_fails_closed() {
         const EIGHT_MIB: u64 = 8 * 1024 * 1024;
         assert_eq!(MAX_BYTES, EIGHT_MIB);
-        let scratch = Scratch(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/scratch/private-content-growth-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        )));
-        cerebellum_core::private_fs::create_dir_all(&scratch.0).unwrap();
+        let scratch = format_tests::Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         fs::write(
             &path,

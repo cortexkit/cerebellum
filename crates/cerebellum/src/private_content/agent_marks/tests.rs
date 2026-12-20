@@ -158,23 +158,7 @@ fn conflicting_scope_attribution_never_erases_an_agents_provenance() {
     );
 }
 
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/scratch/marks-move-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        cerebellum_core::private_fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::private_content::format_tests::Scratch;
 
 #[tokio::test]
 async fn format_floor_stays_two_until_the_first_agent_attributed_write() {
