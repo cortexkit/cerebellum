@@ -41,6 +41,12 @@ run_test_support_checks() {
   CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci run_teed "$log" \
     "$root/scripts/lib/gate-cargo-test.sh" \
     --locked -p cerebellum --features test-support --test mail_privacy -- "$@" || return $?
+  # With the Mail fixtures enabled the standalone signing test must still build
+  # without importing the library's private Mail modules into its own crate.
+  if [ "$(uname -s)" = Darwin ]; then
+    CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci cargo clippy --locked \
+      -p cerebellum --features test-support --test ability_helper_signing -- -D warnings || return 1
+  fi
   local list_file
   list_file="$(mktemp "${TMPDIR:-/tmp}/test-support-filters.XXXXXX")" || return 1
   if ! python3 "$root/scripts/lib/test-support-filters.py" >"$list_file"; then

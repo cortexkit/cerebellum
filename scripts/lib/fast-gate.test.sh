@@ -182,6 +182,8 @@ standalone_source_plans() {
   expect_source_suites crates/cerebellum/src/ability_helper/macos_tests/shared_fixture.rs \
     ability_helper_signing conformance it || return 1
   expect_source_suites crates/cerebellum/tests/ability_helper_signing.rs ability_helper_signing it || return 1
+  expect_source_suites crates/cerebellum/src/test_support/hang_guard.rs \
+    ability_helper_signing conformance it mail_privacy || return 1
   expect_source_suites crates/cerebellum-macos/src/code_signing.rs ability_helper_signing || return 1
   expect_source_suites crates/cerebellum-macos/src/launch.rs ability_helper_signing it || return 1
   expect_source_suites crates/cerebellum-macos/src/network_sandbox.rs ability_helper_signing || return 1
