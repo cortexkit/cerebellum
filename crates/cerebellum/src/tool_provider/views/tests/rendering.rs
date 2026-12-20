@@ -329,7 +329,7 @@ fn assert_one_sentence(tool: &str, sample: &Value, sentence: &str, absent: &[&st
             continue;
         }
         rendered_views += 1;
-        let page = render(&manifest, Profile::ToolPage, sample);
+        let page = render(manifest, Profile::ToolPage, sample);
         assert_eq!(
             page,
             vec![json!({"name":"TextContent","props":{"text":sentence},"children":[]})],
@@ -337,7 +337,7 @@ fn assert_one_sentence(tool: &str, sample: &Value, sentence: &str, absent: &[&st
         );
         let text = Value::Array(page).to_string();
         assert_eq!(text.matches("You declined").count(), 1, "{pin}: {text}");
-        let row = render(&manifest, Profile::ToolRow, sample);
+        let row = render(manifest, Profile::ToolRow, sample);
         let header = &row[0]["children"][0];
         assert_eq!(header["name"], "ToolHeader", "{pin}: {row:?}");
         assert_eq!(header["props"]["failed"], true, "{pin}: {row:?}");
@@ -576,7 +576,7 @@ fn other_outcomes_keep_the_full_card() {
             }
             for sample in &samples {
                 assert!(!declined(sample), "{sample}");
-                let page = render(&manifest, Profile::ToolPage, sample);
+                let page = render(manifest, Profile::ToolPage, sample);
                 let text = Value::Array(page.clone()).to_string();
                 assert_eq!(page[0]["name"], "CardHeader", "{pin}: {text}");
                 assert!(facts(&page).contains_key("Did"), "{pin}: {text}");
@@ -584,7 +584,7 @@ fn other_outcomes_keep_the_full_card() {
                 assert!(!text.contains("You declined"), "{pin}: {text}");
             }
             let unrecorded = json!({"input":input,"output":"The tool replied."});
-            let page = render(&manifest, Profile::ToolPage, &unrecorded);
+            let page = render(manifest, Profile::ToolPage, &unrecorded);
             assert_eq!(page.len(), 2, "{pin}: {page:?}");
             assert_eq!(page[0]["name"], "CardHeader", "{pin}");
             assert_eq!(page[1]["name"], "ToolText", "{pin}");
