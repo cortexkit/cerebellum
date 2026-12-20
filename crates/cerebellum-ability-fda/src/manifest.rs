@@ -8,9 +8,8 @@
 use std::path::PathBuf;
 
 use cerebellum_ability::{
-    ids::apple_nanoseconds_to_unix_ms,
-    mailboxes::{self, MailboxUrl},
-    Token,
+    caps::serialized_string_bytes, ids::apple_nanoseconds_to_unix_ms, mailboxes,
+    page::CHOICE_LABEL_BYTES, Token,
 };
 use cerebellum_macos::ability_store::{SqliteReader, SqliteResult};
 
@@ -53,8 +52,8 @@ const MAIL: &[Table] = &[
 // The mail page query also selects these rows by ROWID, without declaring it.
 const RECIPIENTS: Table = table!(recipients: message, address, type, position);
 
-/// `~/Library/Accounts/Accounts4.sqlite`, read only to name Mail's accounts.
-/// A mailbox URL's authority is the account's `ZIDENTIFIER`.
+/// `~/Library/Accounts/Accounts4.sqlite`, used to verify and name Mail's
+/// IMAP accounts. An IMAP mailbox's authority is the account's `ZIDENTIFIER`.
 /// `ZACCOUNTDESCRIPTION` is the name Mail shows, `ZUSERNAME` the address, and
 /// `ZPARENTACCOUNT` the `Z_PK` of the account whose name a nameless Mail
 /// account (such as an iCloud or Google mail child account) is shown under.
@@ -265,13 +264,14 @@ pub(crate) const MAILBOX_CHOICES: &str = "SELECT url FROM main.mailboxes";
 pub(crate) const MAILBOX_BY_URL: &str =
     "SELECT url FROM main.mailboxes WHERE url = ?1 COLLATE BINARY";
 
-/// One Mail account's name, address and parent account name, by the account
-/// id in a mailbox URL. Up to two rows, so a repeated identifier is seen as
-/// ambiguous. The parent name counts only when exactly one row has that key.
-pub(crate) const ACCOUNT_BY_IDENTIFIER: &str = "SELECT a.ZACCOUNTDESCRIPTION, a.ZUSERNAME,
+/// Up to two matches, including case variants of the same UUID, to detect
+/// ambiguity. Only an exact identifier match can verify the account. The
+/// parent name counts only when exactly one row has that key.
+pub(crate) const ACCOUNT_BY_IDENTIFIER: &str =
+    "SELECT a.ZIDENTIFIER, a.ZACCOUNTDESCRIPTION, a.ZUSERNAME,
         (SELECT CASE WHEN count(*) = 1 THEN max(p.ZACCOUNTDESCRIPTION) END
             FROM main.ZACCOUNT p WHERE p.Z_PK = a.ZPARENTACCOUNT)
-    FROM main.ZACCOUNT a WHERE a.ZIDENTIFIER = ?1 COLLATE BINARY LIMIT 2";
+    FROM main.ZACCOUNT a WHERE a.ZIDENTIFIER = ?1 COLLATE NOCASE LIMIT 2";
 
 /// One page of a chat's messages, ordered and cut in SQL so a long chat is
 /// never loaded whole. Every expression mirrors `build_page`, which still runs
@@ -426,68 +426,44 @@ pub(crate) fn mailbox_title(url: &str) -> Option<String> {
     mailboxes::percent_decode(mailboxes::parse(url)?.path)
 }
 
-/// An account's row in Accounts4, read by `ACCOUNT_BY_IDENTIFIER`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AccountRow {
-    pub description: Option<String>,
-    pub username: Option<String>,
-    pub parent_description: Option<String>,
-}
-
-/// The label and detail a Mail account is offered under. The label is the
-/// name Mail shows (the account's description, else its parent account's),
-/// and the detail is the account's address. Without a name the label comes
-/// from the URL: its user name or host for an old `user@host` URL, else the
-/// kind of account, never the account's internal identifier. Local
-/// mailboxes are "On My Mac", as Mail calls them.
-pub(crate) fn account_label(
-    url: &MailboxUrl<'_>,
-    row: Option<&AccountRow>,
-) -> (String, Option<String>) {
-    fn present(text: &Option<String>) -> Option<&str> {
-        text.as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
+/// A choice must show both the account name and its address without
+/// truncation. A nameless Mail child account can use its verified parent's
+/// description, but the address must come from the child itself.
+pub(crate) fn account_name(
+    description: Option<&str>,
+    username: Option<&str>,
+    parent_description: Option<&str>,
+) -> Option<(String, String)> {
+    fn display_field(text: &str) -> Option<&str> {
+        // Check before trimming so a leading or trailing line break does not
+        // become acceptable. Bidi controls could reorder the name or address.
+        if text.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+        }) {
+            return None;
+        }
+        let text = text.trim();
+        (text.len() <= CHOICE_LABEL_BYTES && serialized_string_bytes(text) <= CHOICE_LABEL_BYTES)
+            .then_some(text)
     }
-    let row = row.cloned().unwrap_or_default();
-    let label = present(&row.description)
-        .or(present(&row.parent_description))
-        .map(str::to_owned)
-        .unwrap_or_else(|| fallback_account_label(url));
-    let detail = present(&row.username)
-        .filter(|username| *username != label)
-        .map(str::to_owned);
-    (label, detail)
-}
-
-fn fallback_account_label(url: &MailboxUrl<'_>) -> String {
-    // RFC 5092: an IMAP URL's user part may carry ";AUTH=" and a password
-    // after ":"; neither belongs in a label.
-    let (user, host) = match url.authority.rsplit_once('@') {
-        Some((user, host)) => (user.split([';', ':']).next(), host),
-        None => (None, url.authority),
+    let name = display_field(description.unwrap_or_default())?;
+    let name = if name.is_empty() {
+        display_field(parent_description?)?
+    } else {
+        name
     };
-    let host = host.split(':').next().unwrap_or_default();
-    let named = user
-        .and_then(mailboxes::percent_decode)
-        .filter(|user| !user.trim().is_empty())
-        .or_else(|| {
-            mailboxes::percent_decode(host).filter(|host| host.contains('.') && !is_uuid(host))
-        });
-    if let Some(name) = named {
-        return name.trim().to_owned();
-    }
-    match url.scheme.to_ascii_lowercase().as_str() {
-        "local" => "On My Mac",
-        "imap" => "IMAP account",
-        "pop" => "POP account",
-        "ews" => "Exchange account",
-        _ => "Mail account",
-    }
-    .to_owned()
+    let address = display_field(username?)?;
+    let (user, host) = address.split_once('@')?;
+    (!name.is_empty()
+        && !user.is_empty()
+        && !host.is_empty()
+        && !host.contains('@')
+        && !address.chars().any(char::is_whitespace))
+    .then(|| (name.to_owned(), address.to_owned()))
 }
 
-fn is_uuid(text: &str) -> bool {
+pub(crate) fn is_uuid(text: &str) -> bool {
     text.len() == 36
         && text.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
