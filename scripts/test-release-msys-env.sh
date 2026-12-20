@@ -4,6 +4,8 @@ set -Eeuo pipefail
 # message, so name the failing line, status and command on the way out.
 trap 'printf "test-release-msys-env: line %s: exit %s: %s\n" "$LINENO" "$?" "$BASH_COMMAND" >&2' ERR
 
+# Do not pass an inherited progress path on to any subprocess.
+unset preflight_progress_file
 here=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d)
 source "$here/lib/fail-closed-exit.sh"
@@ -30,6 +32,13 @@ silent_runtime_death() {
 release_attempt() {
   local attempt
   for attempt in 1 2 3; do
+    if [[ $# == 2 && $1 == release_build && $2 == --preflight ]]; then
+      # Progress from an earlier arm or retry must not be attributed to this child.
+      preflight_progress_ready=no
+      if : 2>/dev/null > "$scratch/preflight-progress"; then
+        preflight_progress_ready=yes
+      fi
+    fi
     attempt_status=0
     attempt_output=$("$@" 2>&1) || attempt_status=$?
     if (( attempt == 3 )) || ! silent_runtime_death "$attempt_status" "$attempt_output"; then
@@ -41,6 +50,33 @@ release_attempt() {
 
 direct_entry_refused() {
   [[ $attempt_status == 1 && $attempt_output == *'unexpected release environment variable: MSYSTEM'* ]]
+}
+
+# Read progress outside the child so it is available even when no trap runs.
+preflight_passed() {
+  local arm=$1 event step entered=not-observed started=none completed=none
+  printf '%s\n' "$attempt_output"
+  [[ $attempt_status != 0 ]] || return 0
+  printf 'release_build --preflight failed with status %s\n' "$attempt_status" >&2
+  if [[ $preflight_progress_ready == yes ]] && {
+    while IFS=' ' read -r event step; do
+      case "$step" in
+        entry) [[ $event != child ]] || entered=observed ;;
+        cd | source-launcher | check-arguments | check-runtime-env | check-overrides | \
+          rustc-version | compile-scanner | run-scanner | check-native-overrides | smoke-status | success-marker)
+          case "$event" in
+            start) started=$step ;;
+            done) completed=$step ;;
+          esac ;;
+      esac
+    done
+  } 2>/dev/null < "$scratch/preflight-progress"; then
+    printf 'release preflight: arm=%s child-entry=%s last-started=%s last-completed=%s\n' \
+      "$arm" "$entered" "$started" "$completed" >&2
+  else
+    printf 'release preflight: arm=%s progress=unavailable\n' "$arm" >&2
+  fi
+  exit 1
 }
 
 # Check the repeat rule against stand-ins for the release script. Each stand-in
@@ -56,6 +92,7 @@ self_test() (
   accepts_msystem() { first_call || :; echo no; }
   launcher_dies_once() { first_call && { echo "$RELEASE_UNFINISHED_ERROR" >&2; return 1; }; echo no; }
   launcher_dies_after_output() { first_call || :; echo no; echo "$RELEASE_UNFINISHED_ERROR" >&2; return 1; }
+  exits_four() { first_call || :; return 4; }
   failures=0
   # expect NAME CALLS STATUS OUTPUT COMMAND...
   expect() {
@@ -84,6 +121,16 @@ self_test() (
   source "$here/release/clean-env.sh"
   expect 'a launcher refusal for a missing marker is repeated' 2 0 no launcher_dies_once
   expect 'a death after output is not repeated' 1 1 "no"$'\n'"$RELEASE_UNFINISHED_ERROR" launcher_dies_after_output
+  # A variable visible to release_attempt must not select a progress path.
+  local preflight_progress_file="$scratch/caller-progress-sentinel"
+  printf abc > "$preflight_progress_file" || exit 1
+  expect 'a blank status 4 is not repeated' 1 4 '' exits_four
+  if [[ $(< "$preflight_progress_file") == abc ]]; then
+    printf 'self-test ok: an unrelated progress path is untouched\n'
+  else
+    printf 'self-test FAILED: an unrelated progress path changed\n' >&2
+    failures=$((failures + 1))
+  fi
   if (( failures > 0 )); then
     printf 'self-test: %s checks failed\n' "$failures" >&2
     exit 1
@@ -130,8 +177,104 @@ EOF
   fi
 )
 
+write_preflight_stand_in() {
+  cat > "$scratch/scripts/release-build.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+# Keep the probes out of the launcher's output and clean environment. A write
+# that fails must not change the stand-in's status or print a scratch path.
+progress_file="${BASH_SOURCE[0]%/*}/../preflight-progress"
+probe() { printf '%s %s\n' "$1" "$2" 2>/dev/null >> "$progress_file" || :; }
+probe child entry
+probe start cd
+cd "$(dirname "$0")/.."
+progress_file=preflight-progress
+probe done cd
+probe start source-launcher
+source scripts/release/clean-env.sh
+probe done source-launcher
+probe start check-arguments
+[[ $# == 1 && $1 == --preflight ]]
+probe done check-arguments
+probe start check-runtime-env
+[[ -n ${SystemRoot:-${SYSTEMROOT:-}} && -n ${USERPROFILE:-} ]]
+probe done check-runtime-env
+probe start check-overrides
+for name in MSYSTEM BASH_ENV CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER RUSTFLAGS CL _CL_ LINK _LINK_; do
+  if [[ -v $name ]]; then
+    printf 'unexpected release environment variable: %s\n' "$name" >&2
+    exit 1
+  fi
+done
+probe done check-overrides
+probe start rustc-version
+rustc --version
+probe done rustc-version
+probe start compile-scanner
+rustc --edition=2021 scripts/release/check-cargo-config.rs -o "$PWD/config-scanner"
+probe done compile-scanner
+probe start run-scanner
+"$PWD/config-scanner"
+probe done run-scanner
+probe start check-native-overrides
+for name in VCINSTALLDIR VSTEL_MSBuildProjectFullPath VSINSTALLDIR VCToolsInstallDir VCToolsVersion \
+  VSCMD_VER VSCMD_ARG_TGT_ARCH VSCMD_ARG_HOST_ARCH VSCMD_ARG_VCVARS_SPECTRE VisualStudioVersion DevEnvDir WindowsSdkDir WindowsSdkVersion \
+  WindowsSDKLibVersion UniversalCRTSdkDir UCRTVersion LIB LIBPATH INCLUDE; do
+  if [[ -v $name ]]; then
+    printf 'unexpected native toolchain override: %s\n' "$name" >&2
+    exit 1
+  fi
+done
+probe done check-native-overrides
+probe start smoke-status
+echo 'MSYS release launcher: runtime variables retained, compiler, linker and shell startup overrides absent, scanner executed'
+probe done smoke-status
+probe start success-marker
+printf '%s\n' "$RELEASE_SUCCESS_MARKER"
+EOF
+}
+
+preflight_diagnostics_test() (
+  mkdir -p "$scratch/scripts/release" "$scratch/bin" &&
+    cp "$here/release/clean-env.sh" "$scratch/scripts/release/" &&
+    write_preflight_stand_in || exit 1
+  source "$scratch/scripts/release/clean-env.sh" || exit 1
+  # Use the launcher's Windows argument and environment handling on Linux.
+  OSTYPE=msys
+  export PATH="$scratch/bin:$PATH"
+  cat > "$scratch/bin/rustc" <<'EOF' || exit 1
+#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = --version ] || exit 99
+exit 4
+EOF
+  chmod +x "$scratch/bin/rustc" || exit 1
+
+  expect_status4() {
+    local arm=$1 want=$2 output status=0
+    output=$(
+      exec 2>&1
+      SystemRoot=private-system-root USERPROFILE=private-user-profile release_attempt release_build --preflight
+      preflight_passed "$arm"
+    ) || status=$?
+    if [[ $status == 1 && $output == $'\nrelease_build --preflight failed with status 4\n'"$want" ]]; then
+      printf 'preflight diagnostics test ok: %s\n' "$arm"
+    else
+      printf 'preflight diagnostics test FAILED: %s: status %s, output %q\n' "$arm" "$status" "$output" >&2
+      return 1
+    fi
+  }
+
+  expect_status4 shell-overrides \
+    'release preflight: arm=shell-overrides child-entry=observed last-started=rustc-version last-completed=check-overrides' || exit 1
+  # Exit before the stand-in can write a probe. Reuse the progress file to
+  # check that the caller does not report the first arm's checkpoints again.
+  printf '#!/bin/sh\nexit 4\n' > "$scratch/bin/bash" && chmod +x "$scratch/bin/bash" || exit 1
+  expect_status4 developer-prompt \
+    'release preflight: arm=developer-prompt child-entry=not-observed last-started=none last-completed=none'
+)
+
 if [[ ${1:-} == --self-test ]]; then
-  if self_test && launcher_test; then
+  if self_test && launcher_test && preflight_diagnostics_test; then
     finished=1
     exit 0
   fi
@@ -161,42 +304,12 @@ cp "$here/release/clean-env.sh" "$scratch/scripts/release/"
 mkdir "$scratch/crates"
 cp "$here/../crates/release-cargo-config.rs" "$scratch/crates/"
 cp "$here/release/check-cargo-config.rs" "$scratch/scripts/release/"
-cat > "$scratch/scripts/release-build.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-cd "$(dirname "$0")/.."
-source scripts/release/clean-env.sh
-[[ $# == 1 && $1 == --preflight ]]
-[[ -n ${SystemRoot:-${SYSTEMROOT:-}} && -n ${USERPROFILE:-} ]]
-for name in MSYSTEM BASH_ENV CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER RUSTFLAGS CL _CL_ LINK _LINK_; do
-  if [[ -v $name ]]; then
-    printf 'unexpected release environment variable: %s\n' "$name" >&2
-    exit 1
-  fi
-done
-rustc --version
-rustc --edition=2021 scripts/release/check-cargo-config.rs -o "$PWD/config-scanner"
-"$PWD/config-scanner"
-for name in VCINSTALLDIR VSTEL_MSBuildProjectFullPath VSINSTALLDIR VCToolsInstallDir VCToolsVersion \
-  VSCMD_VER VSCMD_ARG_TGT_ARCH VSCMD_ARG_HOST_ARCH VSCMD_ARG_VCVARS_SPECTRE VisualStudioVersion DevEnvDir WindowsSdkDir WindowsSdkVersion \
-  WindowsSDKLibVersion UniversalCRTSdkDir UCRTVersion LIB LIBPATH INCLUDE; do
-  if [[ -v $name ]]; then
-    printf 'unexpected native toolchain override: %s\n' "$name" >&2
-    exit 1
-  fi
-done
-echo 'MSYS release launcher: runtime variables retained, compiler, linker and shell startup overrides absent, scanner executed'
-printf '%s\n' "$RELEASE_SUCCESS_MARKER"
-EOF
+write_preflight_stand_in
 printf 'exit 99\n' > "$scratch/bash-startup"
 source "$scratch/scripts/release/clean-env.sh"
-preflight_passed() {
-  printf '%s\n' "$attempt_output"
-  [[ $attempt_status == 0 ]] || { printf 'release_build --preflight failed with status %s\n' "$attempt_status" >&2; exit 1; }
-}
 BASH_ENV="$scratch/bash-startup" CARGO_BUILD_RUSTFLAGS=untrusted RUSTC_WRAPPER=untrusted RUSTFLAGS=untrusted \
   CL=untrusted _CL_=untrusted LINK=untrusted _LINK_=untrusted release_attempt release_build --preflight
-preflight_passed
+preflight_passed shell-overrides
 
 # With a matching developer-prompt architecture, rustc can take the first
 # link.exe on PATH instead of resolving Microsoft's linker by installation.
@@ -215,7 +328,7 @@ esac
     WindowsSdkDir=untrusted WindowsSdkVersion=untrusted WindowsSDKLibVersion=untrusted \
     UniversalCRTSdkDir=untrusted UCRTVersion=untrusted LIB=untrusted LIBPATH=untrusted INCLUDE=untrusted \
     release_attempt release_build --preflight
-  preflight_passed
+  preflight_passed developer-prompt
 )
 echo 'MSYS developer prompt: scanner linked with Git Bash coreutils link.exe first on PATH'
 finished=1
