@@ -58,9 +58,10 @@ struct Tombstone {
     /// The cut whose `release` left this tombstone.
     cut: String,
     to: Destination,
-    /// The incoming cut that bound to this release at import.
+    /// Only a fresh import can bind to this release. An activation-time
+    /// marker cannot establish which release was current at import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_activation: Option<String>,
+    bound_import: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -415,9 +416,7 @@ impl Released {
             .expect("only an uncertain release needs confirmation");
         for agent in pending.agents {
             if tombstones.get(&agent).is_some_and(|entry| {
-                entry.cut == pending.cut
-                    && entry.to == pending.to
-                    && entry.pending_activation.is_none()
+                entry.cut == pending.cut && entry.to == pending.to && entry.bound_import.is_none()
             }) {
                 inner.provisional.remove(&agent);
             }
@@ -453,7 +452,7 @@ impl Released {
                 Tombstone {
                     cut: cut.to_owned(),
                     to,
-                    pending_activation: None,
+                    bound_import: None,
                 },
             );
         }
@@ -556,7 +555,7 @@ impl Released {
                 continue;
             }
             if let Some(tombstone) = tombstones.get_mut(agent) {
-                tombstone.pending_activation = Some(cut.to_owned());
+                tombstone.bound_import = Some(cut.to_owned());
                 armed = true;
             }
         }
@@ -588,7 +587,7 @@ impl Released {
             let Some(tombstone) = tombstones.get(agent) else {
                 continue;
             };
-            if tombstone.pending_activation.as_deref() != Some(id)
+            if tombstone.bound_import.as_deref() != Some(id)
                 || !matches!(cut.stage, Some(checkpoint::Stage::Proof(_)))
             {
                 return Err(unavailable(
@@ -638,7 +637,7 @@ impl Released {
                     Some((
                         agent.clone(),
                         entry.cut.clone(),
-                        entry.pending_activation.clone()?,
+                        entry.bound_import.clone()?,
                     ))
                 })
                 .collect()
@@ -683,7 +682,7 @@ impl Released {
             if active {
                 tombstones.remove(agent);
             } else if let Some(tombstone) = tombstones.get_mut(agent) {
-                tombstone.pending_activation = None;
+                tombstone.bound_import = None;
             }
         }
         inner.dirty = true;
