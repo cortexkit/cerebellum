@@ -20,6 +20,8 @@ mod tests;
 pub(crate) use computer::computer_self_on;
 pub(crate) use computer::{computer_self, ComputerReader};
 pub(crate) use scope::{ComputerId, RecipientScope, ScopeError};
+#[cfg(all(test, unix))]
+pub(crate) use storage::fail_next_directory_sync;
 use storage::Storage;
 
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("email-rules", 1);
@@ -278,6 +280,8 @@ impl Store {
         }
         let replaced = replaced.map(|index| rows.remove(index));
         rows.extend(created.iter().cloned());
+        // An addition or replacement takes effect at rename, even if the
+        // subsequent directory sync fails.
         self.storage.write(&mut state.memory, rows, present)?;
         for row in created.iter().chain(replaced.as_ref()) {
             state.withdraw_reviews(row);
@@ -295,14 +299,22 @@ impl Store {
         let mut state = self.state.lock().await;
         let (mut rows, present) = self.storage.read(&state.memory)?;
         let Some(index) = rows.iter().position(|row| row.rule_id == id) else {
+            if present {
+                // A failed revoke may have left the rule visibly absent.
+                // Only a directory sync lets us confirm that absence.
+                self.storage.sync_present_store()?;
+            }
             return Ok(Removal::NotFound);
         };
         if rows[index].effect == Effect::Block && check != DenialCheck::Device {
             return Ok(Removal::KeptDenial);
         }
         let removed = rows.remove(index);
-        self.storage.write(&mut state.memory, rows, present)?;
+        let published = self.storage.write(&mut state.memory, rows, present)?;
+        // Reviews must reflect the visible withdrawal even if the revoke
+        // cannot be confirmed yet.
         state.withdraw_reviews(&removed);
+        published.directory_sync?;
         Ok(Removal::Removed)
     }
 

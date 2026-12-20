@@ -14,6 +14,11 @@ pub(super) enum Storage {
     Unavailable,
 }
 
+/// The new rows are visible, but their directory entry may not be durable.
+pub(super) struct Published {
+    pub(super) directory_sync: Result<(), Error>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -70,11 +75,13 @@ impl Storage {
         memory: &mut Vec<Rule>,
         rules: Vec<Rule>,
         present: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Published, Error> {
         let (path, floor) = match self {
             Self::Memory => {
                 *memory = rules;
-                return Ok(());
+                return Ok(Published {
+                    directory_sync: Ok(()),
+                });
             }
             Self::Unavailable => return Err(Error::Unavailable),
             Self::Filesystem { path, floor } => (path, floor),
@@ -82,14 +89,22 @@ impl Storage {
         if !present {
             // Until the empty store is durable, a missing file still means
             // fresh state. After the floor is raised it means data was lost.
-            publish(path, Vec::new(), true)?;
+            publish(path, Vec::new())?.directory_sync?;
         }
         floor.raise(FORMAT).map_err(|_| Error::Unavailable)?;
-        publish(path, rules, false)
+        publish(path, rules)
+    }
+
+    pub(super) fn sync_present_store(&self) -> Result<(), Error> {
+        match self {
+            Self::Filesystem { path, .. } if cfg!(unix) => sync_parent(path),
+            Self::Memory | Self::Filesystem { .. } => Ok(()),
+            Self::Unavailable => Err(Error::Unavailable),
+        }
     }
 }
 
-fn publish(path: &Path, rules: Vec<Rule>, initializing: bool) -> Result<(), Error> {
+fn publish(path: &Path, rules: Vec<Rule>) -> Result<Published, Error> {
     let bytes = serde_json::to_vec_pretty(&Document {
         version: FORMAT.version,
         rules,
@@ -104,20 +119,41 @@ fn publish(path: &Path, rules: Vec<Rule>, initializing: bool) -> Result<(), Erro
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        // A failed write must not expose any of the new rows. Publishing the
-        // staged bytes by rename is the point at which the write takes effect.
+        // The rename makes the new rows visible. Syncing the directory makes
+        // the rename durable, separately from syncing the staged file above.
         fs::rename(&temp, path)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temp);
         return Err(Error::Unavailable);
     }
-    // On Unix, initialization must sync the directory entry before raising
-    // the floor. After a successful row rename, reporting a sync failure as
-    // a refused write would misrepresent rows that are already visible.
+    Ok(Published {
+        directory_sync: sync_parent(path),
+    })
+}
+
+fn sync_parent(path: &Path) -> Result<(), Error> {
+    #[cfg(all(test, unix))]
+    if FAIL_NEXT_DIRECTORY_SYNC.with(|target| {
+        let mut target = target.borrow_mut();
+        target.as_deref() == Some(path) && target.take().is_some()
+    }) {
+        return Err(Error::Unavailable);
+    }
+    let directory = path.parent().ok_or(Error::Unavailable)?;
     let synced = File::open(directory).and_then(|dir| dir.sync_all());
-    if cfg!(unix) && initializing {
+    if cfg!(unix) {
         synced.map_err(|_| Error::Unavailable)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_NEXT_DIRECTORY_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_directory_sync(path: &Path) {
+    FAIL_NEXT_DIRECTORY_SYNC.with(|target| target.replace(Some(path.to_owned())));
 }

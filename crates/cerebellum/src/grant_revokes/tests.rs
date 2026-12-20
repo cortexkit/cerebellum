@@ -286,17 +286,22 @@ const UNCHECKED_EVENT: &[u8] =
 // carried no device check (case `guard-confirms-check-required`).
 const CHECK_REQUIRED_CONFIRMATION: &[u8] = br#"{"applied_at_ms":1060000,"grant_id":"plxr_deny","outcome":"check_required","revoke_id":"rvk_older"}"#;
 
-async fn planes_with_email_rule(
-    effect: crate::email_rules::Effect,
-    store: crate::email_rules::Store,
-) -> (Planes, crate::email_rules::Rule) {
-    use crate::email_rules::{Add, ComputerId, RecipientScope, ReviewedAccount};
+fn planes_with_email_store(store: crate::email_rules::Store) -> Planes {
     let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
     let mut management = crate::management::ManagementPlane::new(Arc::new(
         crate::management::PlatformResolver::new(),
     ));
     management.email_rules = store;
     planes.management = Arc::new(management);
+    planes
+}
+
+async fn planes_with_email_rule(
+    effect: crate::email_rules::Effect,
+    store: crate::email_rules::Store,
+) -> (Planes, crate::email_rules::Rule) {
+    use crate::email_rules::{Add, ComputerId, RecipientScope, ReviewedAccount};
+    let planes = planes_with_email_store(store);
     let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
     let rule = planes
         .management
@@ -449,6 +454,105 @@ async fn an_allow_rule_revoke_applies_with_or_without_the_device_check() {
             "check {check:?}"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mail_allow_withdrawal_waits_for_directory_sync_before_confirming_or_acking() {
+    use crate::email_rules::matching::{Path, Refusal, SendScope};
+    use crate::email_rules::{fail_next_directory_sync, Effect, Store};
+
+    let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-mail-revoke-sync");
+    let path = scratch.join("journal").join("email-rules.json");
+    let (planes, rule) =
+        planes_with_email_rule(Effect::Allow, Store::isolated_disk(path.clone())).await;
+    let rules = &planes.management.email_rules;
+    let drain = FirstDrain::default();
+    let to = ["Reader@example.org".into()];
+    let scope = SendScope {
+        agent_id: &rule.agent_id,
+        mail_account_id: &rule.account.mail_account_id,
+        sender: &rule.account.address,
+        recipients: &to,
+    };
+    let deadline = || Instant::now() + BUS_DEADLINE;
+    let covered = rules
+        .evaluate(
+            scope,
+            || std::future::ready(Some(rule.computer.clone())),
+            &drain,
+            deadline(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        &covered.path,
+        Path::Covered(ids) if ids.as_slice() == std::slice::from_ref(&rule.rule_id)
+    ));
+
+    let delivery = revoke_event(UNCHECKED_EVENT, &rule.rule_id, None);
+    let mut bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(delivery.clone());
+    let gauges = Gauges::default();
+    let assert_unconfirmed = |bus: &FakeBus| {
+        let state = bus.0.lock().unwrap();
+        assert!(state.calls.is_empty());
+        assert!(state.confirms.is_empty());
+        assert_eq!(state.body.as_ref(), Some(&delivery));
+    };
+    fail_next_directory_sync(&path);
+    assert_eq!(
+        read_one(&mut bus, &planes, &gauges).await,
+        Err(()),
+        "confirmed a visible Mail withdrawal before syncing its directory"
+    );
+    assert_unconfirmed(&bus);
+    assert!(rules.list(None).await.unwrap().is_empty());
+    assert_eq!(
+        rules
+            .with_commit_rules(deadline(), |rules| {
+                rules.authorize(scope, &covered, Some(&rule.computer), &drain)
+            })
+            .await,
+        Ok(Err(Refusal::Withdrawn))
+    );
+    drop(planes);
+
+    let reopened = planes_with_email_store(Store::isolated_disk(path.clone()));
+    let rules = &reopened.management.email_rules;
+    assert!(rules.list(None).await.unwrap().is_empty());
+    for _ in 0..2 {
+        fail_next_directory_sync(&path);
+        assert_eq!(
+            read_one(&mut bus, &reopened, &gauges).await,
+            Err(()),
+            "confirmed NotFound before syncing the reopened store's directory"
+        );
+        assert_unconfirmed(&bus);
+    }
+    read_one(&mut bus, &reopened, &gauges).await.unwrap();
+    {
+        let state = bus.0.lock().unwrap();
+        assert_eq!(state.calls, ["publish", "published", "ack"]);
+        assert!(state.body.is_none());
+        assert_eq!(state.confirms.len(), 1);
+        assert_eq!(state.confirms[0]["grant_id"], rule.rule_id);
+        assert_eq!(state.confirms[0]["outcome"], "not_found");
+    }
+    assert!(rules.list(None).await.unwrap().is_empty());
+    let evaluation = rules
+        .evaluate(
+            scope,
+            || std::future::ready(Some(rule.computer.clone())),
+            &drain,
+            deadline(),
+        )
+        .await
+        .unwrap();
+    let Path::Review(review) = evaluation.path else {
+        panic!("a new Mail send must ask after the standing Allow was withdrawn");
+    };
+    rules.remove_review(&review).await;
 }
 
 #[tokio::test(start_paused = true)]
