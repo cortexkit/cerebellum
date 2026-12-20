@@ -159,6 +159,12 @@ pub struct ContactNames {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkedContacts {
+    /// Every linked contact is in picked, writable places. The supplier must
+    /// report the owning account and the complete affected membership set,
+    /// including memberships of linked records. The complete item revision must
+    /// bind the actual identities and revisions of the affected records. If
+    /// ownership or any affected membership cannot be represented, report
+    /// `Unknown` instead.
     AllInScope,
     SomeOutside,
     Unknown,
@@ -176,7 +182,6 @@ pub struct ContactFacts {
     pub location: Option<ContactLocation>,
     /// None means unknown. A known set of names can contain absent fields.
     pub names: Option<ContactNames>,
-    /// AllInScope requires every linked contact to be in picked, writable places.
     pub linked: LinkedContacts,
     pub postal: PostalFacts,
 }
@@ -369,11 +374,11 @@ pub fn validate(change: &Change, facts: &TargetFacts) -> Result<ValidatedTarget,
             Refuse::Membership
         };
         let owner = resolve(places, &location.owning_account, code)?;
-        if owner.kind != ResolvedPlaceKind::ContactAccount {
+        // The owning account is affected even for a group request. It must be
+        // writable and have verified sharing, but does not have to be picked.
+        if owner.kind != ResolvedPlaceKind::ContactAccount || owner.access != Access::Write {
             return Err(code);
         }
-        // An account is also affected when the request uses a group. Its
-        // sharing is required independently of whether that account is picked.
         bind(&location.owning_account, owner)?;
         let mut seen = BTreeSet::new();
         for member in &location.memberships {
@@ -1451,6 +1456,62 @@ mod tests {
                     Refuse::Projection,
                 );
             }
+        }
+    }
+
+    fn assert_unpicked_owner_must_be_writable(
+        change: &Change,
+        mut facts: TargetFacts,
+        code: Refuse,
+    ) {
+        let picks = facts
+            .grant
+            .as_ref()
+            .unwrap()
+            .picked_places
+            .as_ref()
+            .unwrap();
+        assert!(!picks.contains("A"));
+        assert!(validate(change, &facts).is_ok());
+        for access in [Access::ReadOnly, Access::Unknown] {
+            resolved(&mut facts, "A").access = access;
+            assert_eq!(
+                validate(change, &facts).err(),
+                Some(code),
+                "{:?} with owner access {access:?}",
+                change.operation(),
+            );
+        }
+    }
+
+    #[test]
+    fn group_contact_owner_must_be_writable_for_create() {
+        let change = request(
+            ContactGroup,
+            "contacts.create",
+            r#", "fields":{"given_name":"A"}"#,
+        );
+        let mut facts = base(
+            &change,
+            ContactGroup,
+            Subject::Create(Destination::Contacts {
+                owning_account: Some("A".into()),
+                projected: Some(location("A", &["P"])),
+            }),
+        );
+        places(&mut facts).push(place("A", ContactAccount));
+        assert_unpicked_owner_must_be_writable(&change, facts, Refuse::Projection);
+    }
+
+    #[test]
+    fn group_contact_owner_must_be_writable_for_edit_and_delete() {
+        for (action, members) in [
+            ("contacts.edit", r#", "fields":{"given_name":"A"}"#),
+            ("contacts.delete", ""),
+        ] {
+            let change = request(ContactGroup, action, members);
+            let facts = contact_setup(&change, ContactGroup, &["P"]);
+            assert_unpicked_owner_must_be_writable(&change, facts, Refuse::Membership);
         }
     }
 }
