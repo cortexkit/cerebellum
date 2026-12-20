@@ -1,7 +1,7 @@
-//! Process-lifetime exclusion between the running module and offline profile fixes.
+//! Process-lifetime exclusion between module instances sharing a data home.
 //!
-//! The file contains no state. An operating-system lock proves that a process is
-//! alive and disappears on every exit path, including a crash.
+//! The file contains no state. The operating system releases the lock when no
+//! handle to the locked file remains, including after a crash.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -22,9 +22,8 @@ pub(crate) struct ModuleLivenessGuard {
 
 /// Take the module's process-lifetime lock without waiting.
 ///
-/// This runs before the runtime opens a durable store. The guard is then kept
-/// until the process exits. A doctor fix takes the same lock for its whole apply,
-/// so startup and a fix can never overlap.
+/// This runs before the runtime opens a durable store. The guard is kept for the
+/// life of the module so a second instance cannot open the same stores.
 pub(crate) fn acquire(data_home: &Path) -> Result<ModuleLivenessGuard, ModuleError> {
     let path = lock_path(data_home);
     let root = path.parent().expect("the module lock has a parent");
@@ -44,10 +43,21 @@ pub(crate) fn acquire(data_home: &Path) -> Result<ModuleLivenessGuard, ModuleErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::io::{BufRead, Write};
-    #[cfg(unix)]
-    use std::process::{Command, Stdio};
+    use crate::test_support::HANG_GUARD;
+    use std::fs;
+    use std::io::{self, Read, Write};
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+    use tokio::time::timeout;
+
+    const LOCK_READY: &str = "LOCK_READY";
+    const FIXTURE_PREFIX: &str = "cerebellum-module-liveness-";
+    const HOLDER_EXE: &str = if cfg!(windows) {
+        "ckdev-module-lock-holder.exe"
+    } else {
+        "ckdev-module-lock-holder"
+    };
 
     struct Fixture(PathBuf);
 
@@ -63,10 +73,10 @@ mod tests {
             #[cfg(not(windows))]
             let temporary = PathBuf::from("/tmp");
             let path = temporary.join(format!(
-                "cerebellum-module-liveness-{:032x}",
+                "{FIXTURE_PREFIX}{:032x}",
                 u128::from_ne_bytes(nonce)
             ));
-            fs::create_dir(&path).unwrap();
+            cerebellum_core::private_fs::create_dir(&path).unwrap();
             Self(path)
         }
     }
@@ -77,71 +87,107 @@ mod tests {
         }
     }
 
-    use std::fs;
+    fn assert_contended(result: Result<ModuleLivenessGuard, ModuleError>) {
+        match result {
+            Err(ModuleError::Message(message)) => assert_eq!(
+                message,
+                format!(
+                    "another Browser and Computer Use module or profile-folder fix is running: {}",
+                    fs::TryLockError::WouldBlock
+                ),
+                "the second module must fail because the lock is held"
+            ),
+            Err(error) => panic!("expected lock contention, got {error}"),
+            Ok(_) => panic!("a second module acquired the held startup lock"),
+        }
+    }
 
     #[test]
-    fn startup_refuses_while_the_profile_fix_lock_is_held() {
+    #[ignore = "fixture process for the module startup lock test"]
+    fn module_startup_lock_holder() {
+        // The parent places this copy beside the data home. Never take a path
+        // from the environment or construct a cleanup owner in the child.
+        let exe = std::env::current_exe().unwrap();
+        if exe.file_name() != Some(HOLDER_EXE.as_ref()) {
+            return;
+        }
+        let root = exe.parent().unwrap();
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(FIXTURE_PREFIX));
+        let data_home = root.join("data");
+        assert!(fs::symlink_metadata(&data_home).unwrap().is_dir());
+        let _guard = acquire(&data_home).unwrap();
+        println!("{LOCK_READY}");
+        io::stdout().flush().unwrap();
+        assert_eq!(io::stdin().read(&mut [0]).unwrap(), 0, "expected EOF");
+        // Leave the guard open so it is the process exit that releases the lock.
+        std::process::exit(0);
+    }
+
+    #[tokio::test]
+    async fn startup_lock_excludes_a_second_module_until_the_holder_exits() {
         let fixture = Fixture::new();
-        let path = lock_path(&fixture.0);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let file = cerebellum_core::private_fs::open_lock(&path).unwrap();
-        file.try_lock().unwrap();
-        assert!(acquire(&fixture.0).is_err());
-        drop(file);
-        acquire(&fixture.0).unwrap();
+        let data_home = fixture.0.join("data");
+        cerebellum_core::private_fs::create_dir(&data_home).unwrap();
+        let image = fixture.0.join(HOLDER_EXE);
+        fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+
+        let mut command = Command::new(image);
+        command
+            .args([
+                "--exact",
+                "module_liveness::tests::module_startup_lock_holder",
+                "--ignored",
+                "--nocapture",
+            ])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        #[cfg(windows)]
+        let mut child = cerebellum_windows::spawn::spawn_tokio_command(&mut command).unwrap();
+        #[cfg(not(windows))]
+        let mut child = command.spawn().unwrap();
+
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = timeout(HANG_GUARD, async {
+            while let Some(line) = lines.next_line().await? {
+                if line == LOCK_READY {
+                    return Ok(true);
+                }
+            }
+            Ok::<_, io::Error>(false)
+        })
+        .await;
+        let contender = matches!(ready, Ok(Ok(true))).then(|| acquire(&data_home));
+        // Reap the holder before asserting, so a failed assertion does not
+        // leave a running child using the parent's disposable directory.
+        drop(child.stdin.take());
+        let status = match timeout(HANG_GUARD, child.wait()).await {
+            Ok(status) => status.expect("wait for the startup lock holder"),
+            Err(_) => {
+                let _ = timeout(HANG_GUARD, child.kill()).await;
+                panic!("startup lock holder did not exit after EOF");
+            }
+        };
+        assert!(status.success(), "startup lock holder exited with {status}");
+        assert!(matches!(ready, Ok(Ok(true))), "holder readiness: {ready:?}");
+        assert_contended(contender.unwrap());
+        acquire(&data_home).expect("the startup lock is available after the holder exited");
     }
 
     #[cfg(unix)]
     #[test]
-    fn process_exit_releases_the_startup_lock() {
-        const CHILD: &str = "CEREBELLUM_MODULE_LIVENESS_CHILD";
-        let fixture = if std::env::var_os(CHILD).is_some() {
-            Fixture(PathBuf::from(
-                std::env::var_os("CEREBELLUM_TEST_DATA_HOME").expect("child data home"),
-            ))
-        } else {
-            Fixture::new()
-        };
-        if std::env::var_os(CHILD).is_some() {
-            let _guard = acquire(&fixture.0).unwrap();
-            println!("LOCK_READY");
-            std::io::stdout().flush().unwrap();
-            let mut byte = [0];
-            std::io::Read::read_exact(&mut std::io::stdin(), &mut byte).unwrap();
-            std::mem::forget(fixture);
-            return;
-        }
-
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "module_liveness::tests::process_exit_releases_the_startup_lock",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("CEREBELLUM_TEST_DATA_HOME", &fixture.0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        // The child gets the path through its own inherited environment rather
-        // than sharing a descriptor, so its exit exercises the kernel release.
-        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        loop {
-            line.clear();
-            assert!(
-                stdout.read_line(&mut line).unwrap() > 0,
-                "child exited before locking"
-            );
-            if line.contains("LOCK_READY") {
-                break;
-            }
-        }
-        assert!(acquire(&fixture.0).is_err());
-        child.stdin.take().unwrap().write_all(b"x").unwrap();
-        assert!(child.wait().unwrap().success());
-        acquire(&fixture.0).unwrap();
+    fn startup_lock_stays_held_when_a_descriptor_outlives_the_guard() {
+        let fixture = Fixture::new();
+        let guard = acquire(&fixture.0).unwrap();
+        // A dup shares the locked file description just like a child between
+        // fork and exec. Close-on-exec does not prevent this inheritance.
+        let inherited = guard._file.try_clone().unwrap();
+        drop(guard);
+        assert_contended(acquire(&fixture.0));
+        drop(inherited);
     }
 }
