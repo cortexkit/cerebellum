@@ -54,7 +54,7 @@ struct Tombstone {
     /// The cut whose `release` left this tombstone.
     cut: String,
     to: Destination,
-    /// The incoming cut allowed to supersede this particular release.
+    /// The incoming cut that bound to this release at import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_activation: Option<String>,
 }
@@ -436,15 +436,39 @@ impl Released {
         Ok(())
     }
 
-    /// Only a committed release can be followed by a fresh activation. A
-    /// synced admission block on its own does not show the old calls drained.
-    async fn activation_candidate(
+    /// Bind to the releases present at import, not ones that arrive later.
+    /// A live-only release block must not enter the durable map here.
+    async fn import_candidate(
         &self,
         path: Option<&Path>,
         agents: &[String],
         cut: &str,
-        document: &checkpoint::Document,
     ) -> Result<Option<Tombstones>, ErrorBody> {
+        let mut tombstones = self.current(path).await?;
+        let inner = self.inner.lock().unwrap();
+        let mut armed = false;
+        for agent in agents {
+            if inner.provisional.contains_key(agent) {
+                continue;
+            }
+            if let Some(tombstone) = tombstones.get_mut(agent) {
+                tombstone.pending_activation = Some(cut.to_owned());
+                armed = true;
+            }
+        }
+        Ok(armed.then_some(tombstones))
+    }
+
+    /// A synced admission block on its own does not show the old calls
+    /// drained. Even a parked import bound to that block needs a receipt.
+    async fn require_return_binding(
+        &self,
+        path: Option<&Path>,
+        agents: &[String],
+        id: &str,
+        cut: &checkpoint::Cut,
+        document: &checkpoint::Document,
+    ) -> Result<(), ErrorBody> {
         let blocked = {
             let inner = self.inner.lock().unwrap();
             agents
@@ -454,22 +478,27 @@ impl Released {
         if blocked {
             return Err(unavailable("a release admission block is not durable"));
         }
-        let mut tombstones = self.current(path).await?;
-        let mut armed = false;
+        let tombstones = self.current(path).await?;
         let mut proofs = BTreeMap::new();
         for agent in agents {
-            if let Some(tombstone) = tombstones.get_mut(agent) {
-                let released = proofs.entry(tombstone.cut.clone()).or_insert_with(|| {
-                    committed_agents(document, &tombstone.cut, Op::Release, Step::Released)
-                });
-                if !released.contains(agent) {
-                    return Err(unavailable("an agent release has not committed"));
-                }
-                tombstone.pending_activation = Some(cut.to_owned());
-                armed = true;
+            let Some(tombstone) = tombstones.get(agent) else {
+                continue;
+            };
+            if tombstone.pending_activation.as_deref() != Some(id)
+                || !matches!(cut.stage, Some(checkpoint::Stage::Proof(_)))
+            {
+                return Err(unavailable(
+                    "import did not bind to the current agent release",
+                ));
+            }
+            let released = proofs.entry(tombstone.cut.as_str()).or_insert_with(|| {
+                committed_agents(document, &tombstone.cut, Op::Release, Step::Released)
+            });
+            if !released.contains(agent) {
+                return Err(unavailable("an agent release has not committed"));
             }
         }
-        Ok(armed.then_some(tombstones))
+        Ok(())
     }
 
     /// Record the incoming cut before its checkpoint write, without admitting
@@ -489,10 +518,10 @@ impl Released {
         written.map_err(Into::into)
     }
 
-    /// Resolve markers only against a validated, synced checkpoint under the
-    /// checkpoint lock. A cut with no proof can be armed again on a fresh
-    /// attempt, but cannot lift the refusal. No cleanup I/O is needed to admit
-    /// calls after proof; a later tombstone write can compact the map.
+    /// Resolve markers only against a validated, synced checkpoint. Parked
+    /// imports keep their binding but cannot lift the refusal. No cleanup I/O
+    /// is needed to admit calls after activation proof; a later tombstone
+    /// write can compact the map.
     pub(super) fn project(&self, document: &checkpoint::Document) {
         let pending: Vec<_> = {
             let inner = self.inner.lock().unwrap();
@@ -502,23 +531,46 @@ impl Released {
             tombstones
                 .iter()
                 .filter_map(|(agent, entry)| {
-                    Some((agent.clone(), entry.pending_activation.clone()?))
+                    Some((
+                        agent.clone(),
+                        entry.cut.clone(),
+                        entry.pending_activation.clone()?,
+                    ))
                 })
                 .collect()
         };
         if pending.is_empty() {
             return;
         }
-        let mut proofs = BTreeMap::new();
+        let mut activations = BTreeMap::new();
+        let mut releases = BTreeMap::new();
         let resolved = pending
             .iter()
-            .map(|(agent, id)| {
-                let agents = proofs.entry(id.as_str()).or_insert_with(|| {
+            .filter_map(|(agent, release, id)| {
+                let parked = document.cuts.get(id).is_some_and(|cut| {
+                    cut.step == Step::Imported
+                        && matches!(cut.stage, Some(checkpoint::Stage::Proof(_)))
+                        && cut.payloads.contains_key(agent)
+                });
+                if parked {
+                    return None;
+                }
+                let activated = activations.entry(id.as_str()).or_insert_with(|| {
                     committed_agents(document, id, Op::Activate, Step::Activated)
                 });
-                (agent, agents.contains(agent))
+                let active = activated.contains(agent)
+                    && releases
+                        .entry(release.as_str())
+                        .or_insert_with(|| {
+                            committed_agents(document, release, Op::Release, Step::Released)
+                        })
+                        .contains(agent);
+                Some((agent, active))
             })
             .collect::<Vec<_>>();
+        if resolved.is_empty() {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
         let Known::Read(tombstones) = &mut inner.known else {
             unreachable!("checkpoint lock excludes other tombstone writers");
@@ -535,17 +587,16 @@ impl Released {
 }
 
 impl Participant {
-    pub(super) async fn arm_activation(
+    pub(super) async fn arm_import(
         &self,
         guard: checkpoint::Guard,
         writes: &WriteContext,
         agents: &[String],
         cut: &str,
-        document: &checkpoint::Document,
     ) -> Outcome<checkpoint::Guard> {
         let Some(tombstones) = self
             .released
-            .activation_candidate(self.released_path().as_deref(), agents, cut, document)
+            .import_candidate(self.released_path().as_deref(), agents, cut)
             .await?
         else {
             return Ok(guard);
@@ -556,6 +607,18 @@ impl Participant {
         });
         writes
             .until_stopped(async { worker.await.map_err(|error| writes.worker_failed(error))? })
+            .await
+    }
+
+    pub(super) async fn require_return_binding(
+        &self,
+        agents: &[String],
+        id: &str,
+        cut: &checkpoint::Cut,
+        document: &checkpoint::Document,
+    ) -> Result<(), ErrorBody> {
+        self.released
+            .require_return_binding(self.released_path().as_deref(), agents, id, cut, document)
             .await
     }
 
@@ -637,12 +700,10 @@ fn committed_agents(
     op: Op,
     step: Step,
 ) -> BTreeSet<String> {
-    let Some(saved) = document
-        .cuts
-        .get(id)
-        .filter(|cut| cut.step == step)
-        .and_then(|cut| cut.replies.get(op.method()))
-    else {
+    let Some(cut) = document.cuts.get(id).filter(|cut| cut.step == step) else {
+        return BTreeSet::new();
+    };
+    let Some(saved) = cut.replies.get(op.method()) else {
         return BTreeSet::new();
     };
     let Ok(request) = Request::decode(op.method(), &saved.request) else {
@@ -652,10 +713,21 @@ fn committed_agents(
         return BTreeSet::new();
     };
     let confirmed = match op {
-        Op::Activate => saved
-            .reply
-            .as_object()
-            .is_some_and(serde_json::Map::is_empty),
+        Op::Activate => {
+            // Activation drops the staged payloads and their proof. The
+            // saved import still has to name the same cut, refs and streams.
+            saved
+                .reply
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
+                && cut.replies.get(Op::Import.method()).is_some_and(|import| {
+                    import.request == saved.request
+                        && import
+                            .reply
+                            .get("items")
+                            .is_some_and(serde_json::Value::is_array)
+                })
+        }
         Op::Release => {
             saved
                 .reply
