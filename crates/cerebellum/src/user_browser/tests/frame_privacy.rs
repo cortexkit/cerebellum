@@ -314,6 +314,70 @@ async fn public_and_domain_grants_cover_only_their_approved_frame_origins() {
     }
 }
 
+const MIXED_CHILD_ORIGIN: &str = "https://example.org";
+
+fn mixed_site_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    let store = fixture.planes.management.unified_agent_grants().unwrap();
+    for subject in [
+        GrantSubject::Origin("https://example.com".into()),
+        GrantSubject::AllSites,
+    ] {
+        agent_enforcement::seed_level(store, BrowserTarget::UserBrowser, subject, 1);
+    }
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.child_url_override = Some(format!("{MIXED_CHILD_ORIGIN}/secret"));
+        state.main_peer = Some("8.8.8.8");
+    }
+    fixture
+}
+
+fn approve_mixed_child(fixture: &Fixture) {
+    agent_enforcement::seed_level(
+        fixture.planes.management.unified_agent_grants().unwrap(),
+        BrowserTarget::UserBrowser,
+        GrantSubject::Origin(MIXED_CHILD_ORIGIN.into()),
+        authorization::OBSERVE,
+    );
+}
+
+#[tokio::test]
+async fn mixed_site_grants_filter_child_snapshot_text_by_its_own_peer() {
+    for (peer, explicit, visible) in [
+        (Some("10.0.0.4"), false, false),
+        (None, false, false),
+        (Some("8.8.4.4"), false, true),
+        (Some("10.0.0.4"), true, true),
+        (None, true, true),
+    ] {
+        let fixture = mixed_site_fixture();
+        if explicit {
+            approve_mixed_child(&fixture);
+        }
+        fixture.state.lock().unwrap().child_peer = peer;
+        let tab = fixture.claim(1).await;
+        let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert!(cards.is_empty(), "{peer:?}: {cards:?}");
+        assert_eq!(reply["outcome"], "ok", "{peer:?}: {reply}");
+        let text = reply["state_text"].as_str().unwrap();
+        assert!(text.contains("Go"), "{peer:?}: {text}");
+        assert_eq!(text.contains("Child message"), visible, "{peer:?}: {text}");
+        assert_eq!(
+            text.contains("child field value"),
+            visible,
+            "{peer:?}: {text}"
+        );
+        if !visible {
+            assert_eq!(reply["omitted_frames"], 1, "{peer:?}: {reply}");
+            assert!(
+                text.contains("[Embedded content from example.org — not approved]"),
+                "{text}"
+            );
+        }
+    }
+}
+
 fn red_png(size: u32) -> String {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, size, size);
@@ -338,6 +402,40 @@ fn pixel(reply: &Value, x: usize, y: usize) -> [u8; 3] {
     bytes[y * info.line_size + channels * x..][..3]
         .try_into()
         .unwrap()
+}
+
+#[tokio::test]
+async fn mixed_site_grants_filter_child_screenshot_pixels_by_its_own_peer() {
+    for (peer, explicit, child_pixel) in [
+        (Some("10.0.0.4"), false, [0, 0, 0]),
+        (None, false, [0, 0, 0]),
+        (Some("8.8.4.4"), false, [255, 0, 0]),
+        (Some("10.0.0.4"), true, [255, 0, 0]),
+        (None, true, [255, 0, 0]),
+    ] {
+        let fixture = mixed_site_fixture();
+        if explicit {
+            approve_mixed_child(&fixture);
+        }
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.screenshot_metrics = Some(image_frames::screenshot_metrics(100, 100));
+            state.child_peer = peer;
+            state.screenshot_images.push_back(red_png(100));
+        }
+        let tab = fixture.claim(1).await;
+        let (reply, cards) = fixture
+            .call(
+                1,
+                json!({"browser":"user","action":"screenshot","tab":tab}),
+                "deny",
+            )
+            .await;
+        assert!(cards.is_empty(), "{peer:?}: {cards:?}");
+        assert_eq!(reply["outcome"], "ok", "{peer:?}: {reply}");
+        assert_eq!(pixel(&reply, 10, 10), [255, 0, 0], "{peer:?}");
+        assert_eq!(pixel(&reply, 40, 35), child_pixel, "{peer:?}");
+    }
 }
 
 #[tokio::test]

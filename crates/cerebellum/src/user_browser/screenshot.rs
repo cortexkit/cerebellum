@@ -165,7 +165,7 @@ pub(super) async fn capture(
     };
     let confirmed = confirm(context, tab, document).await?;
     if !grants.covers(context, &top_origin)
-        || frame_privacy::hidden(context, document, grants)
+        || frame_privacy::hidden(context, &confirmed, grants)
             .keys()
             .ne(hidden.keys())
     {

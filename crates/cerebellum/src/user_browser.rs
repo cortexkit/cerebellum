@@ -3889,7 +3889,7 @@ async fn capture_attempt(
             .filter(|frame| {
                 frame.parent_id.is_some() && !excluded.contains(frame.frame_id.as_str())
             })
-            .all(|frame| grants.covers(context, &frame.origin))
+            .all(|frame| grants.covers_frame(context, frame))
     {
         return Err(refusal("frame_tree_changed"));
     }

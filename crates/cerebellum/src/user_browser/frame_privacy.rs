@@ -20,17 +20,27 @@ impl<'a> From<&'a InvocationGrant> for ReadGrants<'a> {
 
 impl ReadGrants<'_> {
     pub(super) fn covers(self, context: &Context<'_>, origin: &str) -> bool {
+        self.covers_with_peer(context, origin, PeerScope::Eligible)
+    }
+
+    pub(super) fn covers_frame(self, context: &Context<'_>, frame: &FrameDocument) -> bool {
+        let peer = context.peer_scope(&frame.origin, frame.network);
+        self.covers_with_peer(context, &frame.origin, peer)
+    }
+
+    fn covers_with_peer(self, context: &Context<'_>, origin: &str, peer: PeerScope) -> bool {
         let grant = self
             .destinations
             .and_then(|grants| grants.get(origin))
             .or_else(|| (self.primary.origin == origin).then_some(self.primary));
-        // Use the input path's grant lookup: domain grants cover subdomains,
-        // and all-sites grants cover only public origins. Do not ask on a read.
-        context.granted(
+        // Check the connected address before choosing a standing grant. An
+        // unverified peer cannot use All Public Sites, but can use a site grant.
+        context.granted_with_peer(
             origin,
             Severity::new(1, false, false),
             &BTreeSet::new(),
             grant,
+            peer,
         )
     }
 }
@@ -49,7 +59,7 @@ pub(super) fn hidden<'a>(
         };
         if hidden.contains_key(parent.as_str()) {
             hidden.insert(frame.frame_id.as_str(), None);
-        } else if !grants.covers(context, &frame.origin) {
+        } else if !grants.covers_frame(context, frame) {
             let display_origin = if frame.origin == "null" {
                 origin(&frame.url).ok().unwrap_or_default()
             } else {
