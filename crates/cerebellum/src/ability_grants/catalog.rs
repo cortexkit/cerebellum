@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::private_content::ReplaceError;
+
 use super::{turn_on::AbilityVersion, AbilityGrants, GrantRow, Pair, StoreError};
 
 pub(crate) use super::Pair as GrantPair;
@@ -107,10 +109,20 @@ impl AbilityGrants {
                 CatalogRowEffect::Narrow(_) => (),
             }
         }
-        if self.machine_uuid.is_some() && changed {
-            if let Err(error) = self.storage.save(&stored) {
-                state.signal_invocations(|pair| affected.contains(pair));
-                return Err(error);
+        if self.machine_uuid.is_some() {
+            if changed {
+                if let Err(error) = self.storage.save(&stored) {
+                    if matches!(error, ReplaceError::AfterRename(_)) {
+                        for pair in affected {
+                            state.bump(pair);
+                        }
+                    } else {
+                        state.signal_invocations(|pair| affected.contains(pair));
+                    }
+                    return Err(error.into());
+                }
+            } else {
+                self.storage.confirm_survivor(&stored)?;
             }
         }
         for pair in affected {

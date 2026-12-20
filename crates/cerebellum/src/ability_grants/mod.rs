@@ -30,6 +30,8 @@ use std::sync::{Mutex, MutexGuard, Weak};
 
 use storage::Filesystem;
 
+use crate::private_content::ReplaceError;
+
 pub const STORE_FILE: &str = "ability-grants.json";
 
 /// Validate a snapshot with the store's own strict decoder without opening it.
@@ -144,6 +146,8 @@ struct ProcessState {
     generations: BTreeMap<Pair, u64>,
     removal_epochs: BTreeMap<String, u64>,
     removal_owed: BTreeMap<String, BTreeSet<String>>,
+    // Keep evidence for notices, not for authority or for confirming durability.
+    unconfirmed_revokes: BTreeSet<Pair>,
     offers: turn_on::Offers,
     invocations: BTreeMap<Pair, Vec<Weak<tokio::sync::Notify>>>,
     catalog_commit: Option<String>,
@@ -198,6 +202,11 @@ impl AbilityGrants {
         self.storage
             .loads
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_rename_for_test(&mut self) {
+        self.storage.fault = Some(storage::Fault::Rename);
     }
 
     pub(crate) fn in_memory() -> Self {
@@ -359,6 +368,7 @@ impl AbilityGrants {
         if self.machine_uuid.is_some() {
             stored.insert(pair.clone(), row);
             self.save_pair_locked(state, &pair, &stored)?;
+            state.unconfirmed_revokes.remove(&pair);
         } else {
             state.rows.insert(pair.clone(), row);
         }
@@ -399,17 +409,29 @@ impl AbilityGrants {
                 .is_some_and(|row| row.machine_uuid == self.machine_uuid);
             if belongs_here {
                 stored.remove(&pair);
-                self.save_pair_locked(state, &pair, stored)?;
+                if let Err(error) = self.save_pair_locked(state, &pair, stored) {
+                    if matches!(error, ReplaceError::AfterRename(_)) {
+                        state.unconfirmed_revokes.insert(pair);
+                    }
+                    return Err(error.into());
+                }
+            } else {
+                self.storage.confirm_survivor(stored)?;
             }
             belongs_here
         } else {
             state.rows.remove(&pair).is_some()
         };
         state.bump(pair.clone());
+        let was_unconfirmed = state.unconfirmed_revokes.remove(&pair);
         if !removed && stored.contains_key(&pair) {
             return Ok(None);
         }
-        Ok(Some(CommittedChange::new(pair, AccessState::None, removed)))
+        Ok(Some(CommittedChange::new(
+            pair,
+            AccessState::None,
+            removed || was_unconfirmed,
+        )))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, ProcessState>, StoreError> {
@@ -431,10 +453,12 @@ impl AbilityGrants {
         state: &mut ProcessState,
         pair: &Pair,
         rows: &Rows,
-    ) -> Result<(), StoreError> {
-        self.storage.save(rows).inspect_err(|_| {
-            // The waiter rechecks the old authority; a failed write did not change it.
-            state.signal_invocations(|key| key == pair);
+    ) -> Result<(), ReplaceError> {
+        self.storage.save(rows).inspect_err(|error| match error {
+            // A checked invocation can otherwise issue based on a stamp whose
+            // row was replaced, or survive a later grant with identical reach.
+            ReplaceError::AfterRename(_) => state.bump(pair.clone()),
+            ReplaceError::BeforeRename(_) => state.signal_invocations(|key| key == pair),
         })
     }
 }

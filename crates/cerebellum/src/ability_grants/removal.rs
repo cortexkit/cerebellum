@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use crate::private_content::ReplaceError;
+
 use super::{
     AbilityGrants, AccessState, CommittedChange, Pair, ProcessState, Rows, Snapshot, StoreError,
 };
@@ -76,6 +78,9 @@ impl AbilityGrants {
             let pair = Pair::new(agent_id, ability);
             let mut lookup = self.lookup_locked(&mut state, &pair, resolve, invalidate_offers)?;
             let revoked = if matches!(lookup.resolution, NamedResolution::Missing(_)) {
+                if self.machine_uuid.is_some() && lookup.changes.is_empty() {
+                    self.storage.confirm_survivor(&lookup.stored)?;
+                }
                 Ok(None)
             } else {
                 self.revoke_locked(&mut state, &mut lookup.stored, pair)
@@ -156,16 +161,42 @@ impl AbilityGrants {
         } else {
             &mut state.rows
         };
-        let mut removed = Vec::new();
+        let mut removed = BTreeSet::new();
         rows.retain(|pair, row| {
             if pair.ability != ability || row.machine_uuid != self.machine_uuid {
                 return true;
             }
-            removed.push(pair.clone());
+            removed.insert(pair.clone());
             false
         });
-        if self.machine_uuid.is_some() && !removed.is_empty() {
-            self.storage.save(stored)?;
+        if self.machine_uuid.is_some() {
+            if removed.is_empty() {
+                if state
+                    .unconfirmed_revokes
+                    .iter()
+                    .any(|pair| pair.ability == ability)
+                {
+                    self.storage.confirm_survivor(stored)?;
+                }
+            } else if let Err(error) = self.storage.save(stored) {
+                if matches!(error, ReplaceError::AfterRename(_)) {
+                    for pair in removed {
+                        state.bump(pair.clone());
+                        state.unconfirmed_revokes.insert(pair);
+                    }
+                }
+                return Err(error.into());
+            }
+            // Only report known removals once the surviving absence is durable.
+            state.unconfirmed_revokes.retain(|pair| {
+                if pair.ability != ability {
+                    return true;
+                }
+                if !stored.contains_key(pair) {
+                    removed.insert(pair.clone());
+                }
+                false
+            });
         }
         let pending_agents = state.removal_owed.remove(ability).unwrap_or_default();
         let changes = removed

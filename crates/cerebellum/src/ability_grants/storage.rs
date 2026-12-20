@@ -1,10 +1,13 @@
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor, FORMAT_FLOOR_FILE};
 use serde::{Deserialize, Serialize};
+
+use crate::private_content::{replace_atomically, sync_directory, ReplaceError};
 
 use super::{row, GrantRow, Rows, StoreError};
 
@@ -88,20 +91,20 @@ impl Filesystem {
         Self::decode(bytes).map(drop)
     }
 
-    pub(super) fn save(&self, rows: &Rows) -> Result<(), StoreError> {
+    pub(super) fn save(&self, rows: &Rows) -> Result<(), ReplaceError> {
         let bytes = serde_json::to_vec_pretty(&DocumentRef {
             format: ABILITY_GRANTS_FORMAT.version,
             rows: rows.values().collect(),
         })
-        .map_err(|error| StoreError::Write(io::Error::other(error)))?;
+        .map_err(|error| ReplaceError::BeforeRename(io::Error::other(error)))?;
         // A pre-command build can read this document version, but it refuses
         // rows with app_commands. Keep legacy-only writes readable by it.
         if rows.values().any(|row| !row.reach.app_commands.is_empty()) {
             self.floor
                 .raise(ABILITY_GRANTS_FORMAT)
-                .map_err(|error| StoreError::Write(io::Error::other(error)))?;
+                .map_err(|error| ReplaceError::BeforeRename(io::Error::other(error)))?;
         }
-        self.replace(&bytes).map_err(StoreError::Write)
+        self.replace(&bytes)
     }
 
     fn read(&self) -> io::Result<Vec<u8>> {
@@ -112,43 +115,78 @@ impl Filesystem {
         fs::read(self.path.as_ref().ok_or(io::ErrorKind::NotFound)?)
     }
 
-    fn replace(&self, bytes: &[u8]) -> io::Result<()> {
-        static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let path = self.path.as_deref().ok_or(io::ErrorKind::Unsupported)?;
-        let directory = path.parent().expect("grants path has a parent");
-        let temporary = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        cerebellum_core::private_fs::create_dir_all_durable(directory)?;
-        let file = cerebellum_core::private_fs::create_new_file(&temporary)?;
-        let written = (|| {
-            self.write(file, bytes)?;
-            #[cfg(test)]
-            if self.fault == Some(Fault::Rename) {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            fs::rename(&temporary, path)
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(temporary);
-        } else if let Ok(directory) = File::open(directory) {
-            // Once rename succeeds, the new file is visible. A directory sync
-            // error cannot turn that committed replacement into a failed write.
-            let _ = directory.sync_all();
-        }
-        written
+    fn path(&self) -> io::Result<&Path> {
+        self.path
+            .as_deref()
+            .ok_or(io::ErrorKind::Unsupported.into())
     }
 
-    fn write(&self, mut file: File, bytes: &[u8]) -> io::Result<()> {
+    fn replace(&self, bytes: &[u8]) -> Result<(), ReplaceError> {
         #[cfg(test)]
-        if self.fault == Some(Fault::Write) {
-            file.write_all(&bytes[..1])?;
-            return Err(io::ErrorKind::PermissionDenied.into());
+        if matches!(self.fault, Some(Fault::Write | Fault::Rename)) {
+            return Err(ReplaceError::BeforeRename(
+                io::ErrorKind::PermissionDenied.into(),
+            ));
         }
-        file.write_all(bytes)?;
-        file.sync_all()
+        replace_atomically(
+            self.path().map_err(ReplaceError::BeforeRename)?,
+            bytes,
+            sync_directory,
+        )
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn confirm_survivor(&self, _expected: &Rows) -> Result<(), StoreError> {
+        let path = self.path().map_err(StoreError::Write)?;
+        // A reloaded image may be visible even though its rename was never
+        // synced. If no journal directory exists, sync the existing ancestor
+        // instead; an empty store does not need to create a file or directory.
+        let mut directory = path.parent().expect("grants path has a parent");
+        loop {
+            if directory.as_os_str().is_empty() {
+                directory = Path::new(".");
+            }
+            match sync_directory(directory) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && !directory.try_exists().map_err(StoreError::Write)? =>
+                {
+                    directory = directory.parent().ok_or(StoreError::Write(error))?;
+                }
+                result => return result.map_err(StoreError::Write),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn confirm_survivor(&self, expected: &Rows) -> Result<(), StoreError> {
+        match self.read() {
+            Ok(bytes) => {
+                // A failed write-through move need not leave the old image.
+                // Re-publish the validated survivor using a fresh write-through
+                // move; Windows cannot flush the containing directory.
+                if Self::decode(&bytes)? != *expected {
+                    return Err(StoreError::Write(io::Error::other(
+                        "ability grant rows changed during confirmation",
+                    )));
+                }
+                self.replace(&bytes)?;
+                Ok(())
+            }
+            // Replacement never deletes the store entry to represent absence.
+            Err(error) if error.kind() == io::ErrorKind::NotFound && expected.is_empty() => Ok(()),
+            Err(error) => Err(StoreError::Read(error)),
+        }
+    }
+}
+
+impl From<ReplaceError> for StoreError {
+    fn from(error: ReplaceError) -> Self {
+        match error {
+            ReplaceError::BeforeRename(error) | ReplaceError::AfterRename(error) => {
+                Self::Write(error)
+            }
+        }
     }
 }
 
