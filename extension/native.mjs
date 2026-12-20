@@ -1,4 +1,4 @@
-import { bounded, DEADLINES, Refusal } from "./errors.mjs";
+import { bounded, DEADLINES, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { NavigationBlock } from "./navigation-guard.mjs";
 import { EXTENSION_REVISION } from "./revision.mjs";
 
@@ -149,6 +149,7 @@ export class NativeBridge {
     if (entry.ended || entry.cancelled) return;
     entry.cancelled = true;
     if (entry.state) entry.state.cancelled = true;
+    if (error.reason === "reply_deadline" && entry.state?.plan.action === "release_tab") error = releaseUnconfirmed();
     try {
       await this.cleanup(entry);
       if (error instanceof NavigationBlock) {
@@ -191,7 +192,8 @@ export class NativeBridge {
     // Check the whole escaped JSON envelope, not just the unescaped payload.
     const frame = { type: "relay", message: { id: entry.id, epoch: entry.epoch, body } };
     if (byteLength(frame) <= MAX_MESSAGE_BYTES) {
-      if (entry.state?.tabId !== undefined) await this.agent.guard(entry.state);
+      if (entry.state?.plan.action === "release_tab") this.agent.guardReleasedTab(entry.state);
+      else if (entry.state?.tabId !== undefined) await this.agent.guard(entry.state);
       this.post(entry, body);
     } else {
       const text = JSON.stringify(result);

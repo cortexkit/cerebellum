@@ -32,7 +32,7 @@ Goodbye uses `id:0`. Bodies follow `user_browser_bridge.rs`:
    recorded Agent group, and attaches a debugger for CDP plans only. It
    does not run any CDP commands or input in this phase.
 2. `attached`: `{type:"attached", extension_revision:<positive integer>}` as
-   of revision 20. For a guarded plan, cerebellum cancels and waits for detach
+   of revision 20. For a guarded plan or `release_tab`, cerebellum cancels and waits for cleanup
    instead of sending `dispatch` if the revision is absent or incompatible.
 3. `dispatch`: `{type:"dispatch"}`. Exactly one dispatch is accepted.
 4. `dispatched`: `{type:"dispatched", input_dispatched:false}` immediately
@@ -115,7 +115,8 @@ Native option selection requires revision 8; other operations still accept revis
 unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
 asking the person to reload the extension in `chrome://extensions`. Guarded plans
-require revision 35 at Attach, before Dispatch. Raise both
+require revision 35 at Attach, before Dispatch; `release_tab` requires revision
+36. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes; a test compares them. The manifest
 `version` is not this revision: Chrome keeps running whichever unpacked copy it
@@ -127,6 +128,7 @@ The result tables below omit `extension_revision`.
 | `status` | none | `{tabs:[{tab, claimed, handed, interaction_epoch}], connection_epoch}` |
 | `open_tab` | optional `url` (HTTP(S), default `about:blank`), optional `opener_tab` (claimed handle from this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `claim_tab` | required `tab` (unclaimed handed handle, or already claimed by this route) | `{tab, interaction_epoch, connection_epoch}` |
+| `release_tab` | required nonempty `tab` (handed handle claimed by this route) | `{tab, connection_epoch}` |
 | `close` | none | `{connection_epoch}` |
 | `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean}` |
 
@@ -147,6 +149,14 @@ Revision 34 and earlier minted UUIDs. Status lists only this route's
 claims and unclaimed handed tabs, not another route's claims or unclaimed
 agent-opened tabs. Closing drops/rotates old handles. Agent-opened tabs remain in
 the group; handed tabs are ungrouped. No close path closes Chrome or a tab.
+
+`release_tab` leaves the named tab open and returns only that route's claim on
+that handed tab. The extension checks the exact handle and Agent group membership
+before checking route ownership, then checks whether the tab was handed over.
+It uses no debugger and dispatches no page input. A rejected ungroup with the
+original tab still in custody reports `tab_release_refused` without a remedy.
+An unconfirmed result, including a fresh handover under the same Chrome tab id,
+reports `tab_release_unconfirmed`: call `status` rather than repeating the release.
 
 CDP replies pair `interaction_epoch`, the counter of observed interactions and
 unattributed navigation, with `observer_available`, which is true only after all

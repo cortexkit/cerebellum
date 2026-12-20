@@ -29,6 +29,8 @@ const loadPrefix = load => `t-${HANDLE_ALPHABET[load >> 5]}${HANDLE_ALPHABET[loa
 // A handle whose load number or record cannot be stored is never minted: a
 // handle without a durable record could later be minted again for another tab.
 const handleStorageFailed = () => new Refusal("extension_error", "the extension could not record tab handles in Chrome storage; reload it in chrome://extensions");
+export const isMember = (tab, group) => !!tab && !!group && tab.groupId === group.id && tab.windowId === group.windowId;
+export const notInGroup = () => new Refusal("tab_not_in_agent_group", "hand the tab over using the extension");
 
 export class AgentTabs {
   #group = null;
@@ -261,23 +263,30 @@ export class AgentTabs {
     ]);
   }
 
-  async eligible(tabId) {
+  async eligible(tabId, record = this.tabs.get(tabId)) {
     await this.ready;
-    if (!this.group || !this.tabs.has(tabId)) throw new Refusal("tab_not_in_agent_group", "hand the tab over using the extension");
+    const group = this.group;
+    if (!group || !record || this.tabs.get(tabId) !== record) throw notInGroup();
     let tab;
     try { tab = await this.chrome.tabs.get(tabId); } catch { /* Treat a closed tab as withdrawn from the Agent group. */ }
-    if (!tab || tab.groupId !== this.group.id || tab.windowId !== this.group.windowId) {
-      this.withdraw(tabId);
-      throw new Refusal("tab_not_in_agent_group", "hand the tab over using the extension");
+    // The lookup describes the record and group at its start, not a later
+    // handover that happened to reuse the same Chrome tab id.
+    if (this.tabs.get(tabId) !== record || this.group !== group) throw notInGroup();
+    if (!isMember(tab, group)) {
+      this.withdraw(tabId, record);
+      throw notInGroup();
     }
     return tab;
   }
 
-  withdraw(tabId) {
-    if (!this.tabs.delete(tabId)) return;
+  withdraw(tabId, record = this.tabs.get(tabId)) {
+    if (!record || this.tabs.get(tabId) !== record) return;
+    this.tabs.delete(tabId);
     this.custodyChanged();
-    this.onWithdraw(tabId);
-    void this.save();
+    this.onWithdraw(tabId, record);
+    const saving = this.save();
+    void saving.catch(() => {}); // Event listeners cannot await persistence.
+    return saving;
   }
 
   async join(tabId, kind) {
@@ -290,12 +299,16 @@ export class AgentTabs {
   }
 
   async joinTab(tabId, kind) {
+    const previous = this.tabs.get(tabId);
     // Minted first, so a tab whose handle cannot be recorded is never grouped.
     const handle = await this.mintHandle();
-    if (this.group) {
-      try { await this.chrome.tabGroups.get(this.group.id); } catch { this.group = null; }
+    const recordedGroup = this.group;
+    if (recordedGroup) {
+      try { await this.chrome.tabGroups.get(recordedGroup.id); }
+      catch { if (this.group === recordedGroup) this.group = null; }
     }
     const joining = await this.chrome.tabs.get(tabId);
+    if (this.tabs.get(tabId) !== previous) throw notInGroup();
     if (this.group && joining.windowId !== this.group.windowId) throw new Refusal("agent_group_other_window", "move the tab to the Agent group's window before handing it over");
     if (!this.group) {
       const id = await this.chrome.tabs.group({ tabIds: [tabId] });
@@ -304,9 +317,16 @@ export class AgentTabs {
     } else {
       await this.chrome.tabs.group({ groupId: this.group.id, tabIds: [tabId] });
     }
+    if (this.tabs.get(tabId) !== previous) throw notInGroup();
     const record = this.remember(tabId, kind, handle);
-    await this.save();
-    await this.eligible(tabId);
+    try {
+      await this.save();
+      await this.eligible(tabId, record);
+    } catch (error) {
+      // A failed open leaves the tab itself open, but not in extension custody.
+      if (kind === "opened") this.withdraw(tabId, record);
+      throw error;
+    }
     return record;
   }
 
@@ -329,13 +349,13 @@ export class AgentTabs {
       this.adoptionDecision(tabId, source, !this.group ? "no_recorded_group" : this.joining.has(tabId) ? "owned_join_in_progress" : "already_recorded");
       return false;
     }
+    const group = this.group;
     let tab;
     try { tab = await this.chrome.tabs.get(tabId); }
     catch { this.adoptionDecision(tabId, source, "tab_unavailable"); return false; }
     // Only the recorded group's identity conveys handover, never its title.
     // A delayed group event must not re-adopt a tab the person already removed.
-    const member = () => this.group && !this.tabs.has(tabId) && !this.joining.has(tabId)
-      && tab.groupId === this.group.id && tab.windowId === this.group.windowId;
+    const member = () => this.group === group && !this.tabs.has(tabId) && !this.joining.has(tabId) && isMember(tab, group);
     if (!member()) {
       this.adoptionDecision(tabId, source, "membership_changed_or_recorded");
       return false;
@@ -351,16 +371,17 @@ export class AgentTabs {
       this.adoptionDecision(tabId, source, "membership_changed_or_recorded");
       return false;
     }
-    this.remember(tabId, "handed", handle);
+    const record = this.remember(tabId, "handed", handle);
     try {
       await this.save();
-      await this.eligible(tabId);
+      await this.eligible(tabId, record);
+      if (this.tabs.get(tabId) !== record) throw notInGroup();
       await this.onAdopt(tabId);
-      await this.eligible(tabId);
+      await this.eligible(tabId, record);
       this.adoptionDecision(tabId, source, "adopted_handed");
       return true;
     } catch (error) {
-      this.withdraw(tabId);
+      this.withdraw(tabId, record);
       this.adoptionDecision(tabId, source, error?.reason ?? "adoption_failed");
       throw error;
     }
@@ -370,6 +391,7 @@ export class AgentTabs {
     await this.ready;
     const group = this.group;
     if (!group) return;
+    const recorded = [...this.tabs];
     // Membership changes need not emit tabs.onUpdated with changeInfo.groupId.
     // Query only the recorded group so status discovers a drag-in even when no
     // event arrives, without enumerating the person's other tabs or groups.
@@ -379,12 +401,12 @@ export class AgentTabs {
       this.adoptionDecision("none", source, "group_query_failed");
       throw error;
     }
-    if (this.group?.id !== group.id || this.group?.windowId !== group.windowId) return;
+    if (this.group !== group) return;
     const ids = new Set(members.map(tab => tab.id));
-    for (const tabId of this.tabs.keys()) {
-      if (!ids.has(tabId) && !this.joining.has(tabId)) {
+    for (const [tabId, record] of recorded) {
+      if (this.tabs.get(tabId) === record && !ids.has(tabId) && !this.joining.has(tabId)) {
         this.adoptionDecision(tabId, source, "withdrawn_from_group");
-        this.withdraw(tabId);
+        this.withdraw(tabId, record);
       }
     }
     for (const tab of members) {
@@ -413,14 +435,8 @@ export class AgentTabs {
       releaseCreation();
       this.creations.delete(creating);
     }
-    try {
-      const record = await this.join(tab.id, "opened");
-      return { tabId: tab.id, ...record };
-    } catch (error) {
-      // Even a failed open is left for the person to close; teardown never closes tabs.
-      this.withdraw(tab.id);
-      throw error;
-    }
+    const record = await this.join(tab.id, "opened");
+    return { tabId: tab.id, record, ...record };
   }
 
   async adoptPopup(tabId) {
@@ -430,13 +446,15 @@ export class AgentTabs {
     // recorded group is the narrowly scoped popup-disposition exception.
     this.joining.add(tabId);
     try {
+      const previous = this.tabs.get(tabId);
       // Minted first, so a pop-up whose handle cannot be recorded is never grouped.
       const handle = await this.mintHandle();
-      if (!this.group) throw new Refusal("tab_not_in_agent_group");
+      if (!this.group || this.tabs.get(tabId) !== previous) throw notInGroup();
       await this.chrome.tabs.group({ groupId: this.group.id, tabIds: [tabId] });
+      if (this.tabs.get(tabId) !== previous) throw notInGroup();
       const record = this.remember(tabId, "opened", handle);
       await this.save();
-      await this.eligible(tabId);
+      await this.eligible(tabId, record);
       return record;
     } finally { this.joining.delete(tabId); }
   }
@@ -458,8 +476,10 @@ export class AgentTabs {
   async resolve(handle) {
     const pair = [...this.tabs].find(([, tab]) => tab.handle === handle);
     if (!pair) throw new Refusal("unknown_tab", "use status to get an eligible tab handle");
-    await this.eligible(pair[0]);
-    return { tabId: pair[0], ...pair[1] };
+    const [tabId, record] = pair;
+    await this.eligible(tabId, record);
+    if (this.tabs.get(tabId) !== record || record.handle !== handle) throw notInGroup();
+    return { tabId, record, ...record };
   }
 
   // Each eligible member, checked once here: its handle, its kind and, for
@@ -469,12 +489,12 @@ export class AgentTabs {
     await this.ready;
     await this.reconcile();
     const result = [];
-    for (const [tabId, record] of this.tabs) {
+    for (const [tabId, record] of [...this.tabs]) {
       try {
-        await this.eligible(tabId);
+        await this.eligible(tabId, record);
         result.push({ tab: record.handle, kind: record.kind, tabId });
       } catch { /* Withdrawn tabs must not contribute even a handle. */ }
     }
-    return result;
+    return result.filter(({ tabId, tab }) => this.tabs.get(tabId)?.handle === tab);
   }
 }

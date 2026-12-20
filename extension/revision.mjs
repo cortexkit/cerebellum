@@ -46,6 +46,7 @@
 // measured at a Date.now() millisecond edge when the mark arrives.
 // Revision 35 mints short tab handles (`t-` and six base32 characters)
 // instead of UUIDs.
+// Revision 36 returns one claimed handed tab without closing it.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 35;
+export const EXTENSION_REVISION = 36;

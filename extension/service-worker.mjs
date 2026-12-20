@@ -18,9 +18,9 @@ export function start(chrome) {
     ]);
   };
   let agent;
-  const tabs = new AgentTabs(chrome, tabId => {
+  const tabs = new AgentTabs(chrome, (tabId, record) => {
     peers.withdraw(tabId);
-    agent?.withdraw(tabId);
+    agent?.withdraw(tabId, record);
   }, tabId => epochs.install(tabId));
   const peers = new DocumentPeers(chrome, tabs);
   peers.listen();
@@ -58,11 +58,13 @@ export function start(chrome) {
     // their previous tab/window. No outside URL, title or page text is retained.
     const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     for (const tab of active) events.remember({ id: tab.id, windowId: tab.windowId, active: true });
-    for (const tabId of tabs.tabs.keys()) {
-      await tabs.eligible(tabId);
+    for (const [tabId, record] of [...tabs.tabs]) {
+      await tabs.eligible(tabId, record);
+      if (tabs.tabs.get(tabId) !== record) continue;
       // A forcibly stopped worker may leave its extension-owned attachment alive.
       // Detach only recorded group members, never enumerate debugger targets.
       await bounded(chrome.debugger.detach({ tabId }), "cancel").catch(() => {});
+      if (tabs.tabs.get(tabId) !== record) continue;
       await epochs.install(tabId);
     }
     bridge.connect();

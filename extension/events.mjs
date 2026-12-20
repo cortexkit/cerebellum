@@ -158,7 +158,7 @@ export class BrowserEvents {
     });
     this.chrome.debugger.onDetach.addListener(source => {
       for (const state of this.agent.active) {
-        if (state.tabId !== source.tabId) continue;
+        if (state.tabId !== source.tabId || state.plan.action === "release_tab") continue;
         state.attached = false;
         if (!state.detaching) {
           state.cancelled = true;
@@ -225,26 +225,30 @@ export class BrowserEvents {
     if (!popup || this.tabs.tabs.has(tabId)) return;
     // The opener, not a page-supplied URL, determines whether popup recovery is
     // allowed. Never group, activate, or restore anything for an outside opener.
-    await this.tabs.eligible(popup.openerTabId);
+    const opener = this.tabs.tabs.get(popup.openerTabId);
+    await this.tabs.eligible(popup.openerTabId, opener);
     // The pop-up inherits the claim of the route whose input opened it, and
     // only while that route still holds the opener. A claim that changed
     // hands or ended since then is never copied.
-    if (this.agent.claims.get(popup.openerTabId) !== popup.owner) {
+    const ownerStillHoldsOpener = () => this.tabs.tabs.get(popup.openerTabId) === opener
+      && this.agent.claims.get(popup.openerTabId) === popup.owner;
+    if (!ownerStillHoldsOpener()) {
       this.tabs.adoptionDecision(tabId, "popup", "opener_claim_changed");
       return;
     }
-    await this.tabs.adoptPopup(tabId);
+    const record = await this.tabs.adoptPopup(tabId);
     // Grouping and the observer install wait on Chrome, and the opener's
     // route can end meanwhile, releasing its claims. A pop-up of a
     // route that has ended stays an unclaimed agent-opened tab, and nothing
     // is focused for it.
-    const ownerStillHoldsOpener = () => this.agent.claims.get(popup.openerTabId) === popup.owner;
+    if (this.tabs.tabs.get(tabId) !== record) return;
     if (!ownerStillHoldsOpener()) {
       this.tabs.adoptionDecision(tabId, "popup", "opener_claim_changed");
       return;
     }
     this.agent.claim(tabId, popup.owner);
     await this.epochs.install(tabId);
+    if (this.tabs.tabs.get(tabId) !== record) return;
     if (!ownerStillHoldsOpener()) {
       if (this.agent.claims.get(tabId) === popup.owner) this.agent.dropClaim(tabId);
       this.tabs.adoptionDecision(tabId, "popup", "opener_claim_changed");

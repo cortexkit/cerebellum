@@ -11,7 +11,7 @@ export const release = { method: "Input.dispatchMouseEvent", params: { type: "mo
 export async function setup(options) {
   const chrome = fakeChrome(options);
   let agent;
-  const tabs = new AgentTabs(chrome, id => agent?.withdraw(id), id => epochs.install(id));
+  const tabs = new AgentTabs(chrome, (id, record) => agent?.withdraw(id, record), id => epochs.install(id));
   await tabs.ready;
   const epochs = new InteractionEpochs(chrome, tabs);
   agent = new Agent(chrome, tabs, epochs);
