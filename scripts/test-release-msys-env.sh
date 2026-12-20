@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 # Hosted Windows runners have failed this script with a bare exit status and no
-# message, so name the failing line, status and command on the way out.
-trap 'printf "test-release-msys-env: line %s: exit %s: %s\n" "$LINENO" "$?" "$BASH_COMMAND" >&2' ERR
+# message, so report the line and status. Don't print the command: Bash can
+# include expanded environment assignments in the command text.
+trap 'printf "test-release-msys-env: line %s: exit %s\n" "$LINENO" "$?" >&2' ERR
 
 # Do not pass an inherited progress path on to any subprocess.
 unset preflight_progress_file
@@ -159,6 +160,9 @@ case $1 in
 esac
 EOF
   source "$tree/scripts/release/clean-env.sh"
+  # Bash 3.2 can run the inherited ERR trap for expected child failures.
+  # Keep the harness's diagnostic out of the launcher's captured output.
+  trap - ERR
   failures=0
   # expect NAME STATUS OUTPUT MODE
   expect() {
