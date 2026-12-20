@@ -60,7 +60,10 @@ mod stable_refs;
 
 #[path = "browser_session_wire/grant_answers.rs"]
 mod grant_answers;
-use grant_answers::{minted_level, open_grant_and_allow, open_grant_and_allow_on_clock};
+use grant_answers::{
+    answer_browser, minted_level, open_grant_and_allow, open_grant_and_allow_on_clock,
+    planes_on_clock,
+};
 
 #[path = "support/basal_flow_scope.rs"]
 mod basal_flow_scope;
@@ -1595,21 +1598,11 @@ async fn wire_click_without_a_covering_grant_dispatches_no_input() {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_grant_admits_it() {
-    use cerebellum::agent_grants::AgentGrants;
-    use cerebellum::browser_standing_grants::ManualWallClock;
-
     let launcher = Arc::new(RecordingLauncher {
         cross_site_link_target: true,
         ..RecordingLauncher::default()
     });
-    let clock = Arc::new(ManualWallClock::at(100));
-    let grants = AgentGrants::in_memory(Some("test-machine".into())).with_clock(clock.clone());
-    let mut planes = permission_support::planes_with_grants(
-        Arc::new(HealthState::new()),
-        Some(config()),
-        cerebellum::JournalPersistence::Isolated,
-        grants,
-    );
+    let (mut planes, clock) = planes_on_clock(config());
     planes.launch_service = Some(launcher.clone());
     bind_management_route(&planes).await;
     // No hazards and no tier: the ordinary browsing grant, ceiling tier 2.
@@ -1723,11 +1716,7 @@ async fn wire_click_above_the_grant_ceiling_names_the_severity_and_the_named_gra
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn wire_no_grant_names_the_origin_and_severity_and_the_named_grant_admits_it() {
     let launcher = Arc::new(RecordingLauncher::default());
-    let mut planes = permission_support::planes(
-        Arc::new(HealthState::new()),
-        Some(config()),
-        cerebellum::JournalPersistence::Isolated,
-    );
+    let (mut planes, _) = planes_on_clock(config());
     planes.launch_service = Some(launcher.clone());
     bind_management_route(&planes).await;
     launch_at(&planes, &launcher.page, "https://page.example:8443").await;
@@ -4682,11 +4671,7 @@ async fn an_origin_scope_refusal_names_the_grant_that_admits_the_read_and_follow
         navigation_settle_deadline_ms: CLICK_SETTLE_DEADLINE_MS,
         ..config()
     };
-    let mut planes = permission_support::planes(
-        Arc::new(HealthState::new()),
-        Some(config),
-        cerebellum::JournalPersistence::Isolated,
-    );
+    let (mut planes, _) = planes_on_clock(config);
     planes.launch_service = Some(Arc::new(CdpClickLauncher {
         unanswered: None,
         scenario: ClickScenario::CrossOriginRedirect,
@@ -5431,12 +5416,10 @@ async fn blocking_grant_fixture_with_store(
     store: Option<Arc<cerebellum::agent_grants::AgentGrants>>,
 ) -> (Planes, Arc<RecordingLauncher>) {
     let launcher = Arc::new(RecordingLauncher::default());
-    let mut planes = permission_support::planes(
-        Arc::new(HealthState::new()),
-        Some(config()),
-        cerebellum::JournalPersistence::Isolated,
-    );
+    let (mut planes, _) = planes_on_clock(config());
     if let Some(store) = store {
+        let store = Arc::into_inner(store).expect("the fresh fixture store is uniquely owned");
+        let store = Arc::new(store.with_plane_clock(&planes));
         planes = permission_support::attach(planes, store, None);
     }
     planes.launch_service = Some(launcher.clone());
@@ -5543,25 +5526,6 @@ async fn consent_frame(rx: &mut mpsc::Receiver<Frame>) -> Frame {
         .await
         .expect("prompt reply")
         .unwrap()
-}
-
-async fn answer_browser(
-    planes: &Planes,
-    tx: &mpsc::Sender<Frame>,
-    question: &Frame,
-    decision: &str,
-) {
-    let outcome = match decision {
-        "no_answer" => cerebellum::cingulate_client::ScriptedAnswer::NoAnswer,
-        "not_put_to_anyone" | "refused" => {
-            cerebellum::cingulate_client::ScriptedAnswer::NotPutToAnyone
-        }
-        "undeliverable" => cerebellum::cingulate_client::ScriptedAnswer::Undeliverable,
-        _ => cerebellum::cingulate_client::ScriptedAnswer::Answered(json!({"decision":decision})),
-    };
-    assert!(ScriptedCarrier::for_planes(planes)
-        .answer_id(body(question)["id"].as_str().unwrap(), outcome));
-    let _ = tx;
 }
 
 #[tokio::test]
@@ -8818,11 +8782,7 @@ fn admission_stamp() -> subc_protocol::scope::ScopeStamp {
 
 fn scope_admission_planes() -> (Planes, Arc<RecordingLauncher>) {
     let launcher = Arc::new(RecordingLauncher::default());
-    let mut planes = permission_support::planes(
-        Arc::new(HealthState::new()),
-        Some(config()),
-        cerebellum::JournalPersistence::Isolated,
-    );
+    let (mut planes, _) = planes_on_clock(config());
     planes.launch_service = Some(launcher.clone());
     (planes, launcher)
 }
@@ -10956,9 +10916,11 @@ async fn navigate_joins_open_grant_and_waits_for_the_drain_winners_stored_effect
     let standing = permission_support::store(
         storage.clone(),
         "test-machine",
-        Arc::new(cerebellum::browser_standing_grants::SystemWallClock),
+        Arc::new(cerebellum::browser_standing_grants::ManualWallClock::at(
+            100,
+        )),
     );
-    let (planes, launcher) = blocking_grant_fixture_with_store(Some(standing.clone())).await;
+    let (planes, launcher) = blocking_grant_fixture_with_store(Some(standing)).await;
     bind_management_route(&planes).await;
     let service = ScriptedCarrier::for_planes(&planes);
     let (tx, mut rx) = mpsc::channel(8);
@@ -11031,7 +10993,10 @@ async fn navigate_joins_open_grant_and_waits_for_the_drain_winners_stored_effect
         1,
         "only the election winner stores the answer"
     );
-    assert_eq!(permission_support::rows(&standing, "test-project").len(), 1);
+    assert_eq!(
+        permission_support::rows(planes.management.agent_grants(), "test-project").len(),
+        1
+    );
     assert_eq!(launcher.effects.lock().unwrap().as_slice(), ["navigate"]);
     assert!(
         rx.try_recv().is_err(),
