@@ -291,41 +291,7 @@ const DEFAULT_MODULE_ID: &str = "cerebellum";
 const HELLO_CORR: u64 = 1;
 const EGRESS_BUFFER: usize = budgets::EGRESS_BUFFER;
 
-fn route_limits(frame: &Frame, planes: &Planes) -> (u64, u64) {
-    let body = serde_json::from_slice::<Value>(&frame.body).unwrap_or(Value::Null);
-    if planes
-        .routes
-        .get(frame.header.channel, frame.header.epoch)
-        .is_some_and(|facts| facts.surface == RouteSurface::Management)
-    {
-        if let Some(limits) = budgets::MANAGEMENT_LIMITS
-            .iter()
-            .find(|limits| body["method"] == limits.method)
-        {
-            return (limits.envelope_ms, limits.reply_max_ms);
-        }
-    }
-    if body["name"] == flat_tools::BROWSER_USE && body["arguments"]["browser"] == "user" {
-        if let Some(budget) = budgets::user_browser_call(
-            body["arguments"]["action"].as_str().unwrap_or_default(),
-            &body["arguments"],
-        ) {
-            let envelope = budgets::CALL_RECORD_BEGIN_MS
-                + budgets::BROWSER_QUEUE_WAIT_LIMIT_MS
-                + budgets::user_consent_count(budget.action) * budgets::USER_CONSENT_MS
-                + budget.work_ms;
-            return (envelope, envelope + budgets::TERMINAL_SUFFIX_MS);
-        }
-    }
-    if body["name"] == flat_tools::COMPUTER_USE {
-        (
-            budgets::COMPUTER_ENVELOPE_MS,
-            budgets::COMPUTER_REPLY_MAX_MS,
-        )
-    } else {
-        (budgets::BROWSER_ENVELOPE_MS, budgets::BROWSER_REPLY_MAX_MS)
-    }
-}
+use wire::route_limits;
 
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -3385,6 +3351,9 @@ async fn handle_frame(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
 ) -> Result<bool, ModuleError> {
+    if wire::automations_discovery::handle_lifecycle(&frame, planes) {
+        return Ok(true);
+    }
     match frame.header.ty {
         FrameType::Ping if frame.header.channel == 0 => {
             let pong = Frame::build_with_version(
@@ -3761,6 +3730,9 @@ async fn handle_route_request(
         )
         .await;
     };
+    if wire::automations_discovery::applies(&facts) {
+        return Box::pin(wire::automations_discovery::serve(&frame, writer, planes)).await;
+    }
     if ability_catalog::handles(&frame, &facts) {
         return Box::pin(ability_catalog::handle(&frame, writer, &facts, planes)).await;
     }
@@ -3929,12 +3901,14 @@ async fn handle_route_request(
     }
 
     let mut provider_operation = false;
+    let mut discovery = false;
     let mut ability_without_agent = false;
     // Draining can apply a permission, so reject an unsupported tool mode before
     // reading or settling any consent answers for that call.
     if facts.surface == RouteSurface::Tools {
         if let Ok(request) = serde_json::from_slice::<Value>(&frame.body) {
             if let Some(name) = request.get("name").and_then(Value::as_str) {
+                discovery = tool_provider::is_discovery(name);
                 provider_operation = tool_provider::is_operation(name)
                     || name == journal::call_records::WITHDRAW_OPERATION;
                 ability_without_agent =
@@ -3987,6 +3961,10 @@ async fn handle_route_request(
         None
     };
     let cursor_agent = permission_scope::cursor_agent(&facts, worker.as_ref());
+    // Discovery must not apply answers or start held calls. Other provider
+    // operations also skip the lookup needed to identify a worker's parent.
+    let skip_sweep =
+        discovery || (provider_operation && permission_scope::is_worker(facts.head_context()));
     let cursor_session = permission_scope::cursor_session(&facts);
     let detail = codemode::call_detail(&frame, &facts);
     permission_scope::WORKER_HOLDER
@@ -4000,7 +3978,7 @@ async fn handle_route_request(
                         std::cell::RefCell::new(detail),
                         codemode::CALL_MODE.scope(
                             facts.call_mode.clone(),
-                            dispatch_resolved_route(frame, writer, planes, &facts),
+                            dispatch_resolved_route(frame, writer, planes, &facts, skip_sweep),
                         ),
                     ),
                 ),
@@ -4014,6 +3992,7 @@ async fn dispatch_resolved_route(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
     facts: &AcceptedBindFacts,
+    skip_sweep: bool,
 ) -> Result<(), ModuleError> {
     let (ver, channel, epoch, corr) = (
         frame.header.ver,
@@ -4021,17 +4000,39 @@ async fn dispatch_resolved_route(
         frame.header.epoch,
         frame.header.corr,
     );
-    let ability = facts.surface == RouteSurface::Tools && ability_use::is_request(&frame);
-    if !ability && !browser_held::resuming() {
-        if let Ok(live) = consent_drain::live_call(&frame, facts, planes) {
-            // A failed drain is retried on a later call; it must not replace this
-            // call's ordinary reply with a consent refusal.
-            let _ = planes
-                .consent_drain
-                .run_recording(&planes.consent, &live, Some(&planes.calls))
-                .await;
+    // A consent drain can write permissions. A moved agent must be refused
+    // before that work, and a call already admitted keeps its hold through dispatch.
+    let _released_hold = if facts.surface == RouteSurface::Tools {
+        match planes.agent_data.admit_call(facts) {
+            Ok(hold) => Some(hold),
+            Err(refusal) => return send_release_refusal(&frame, writer, refusal).await,
         }
-        Box::pin(browser_held::run_ready(planes)).await;
+    } else {
+        None
+    };
+    let ability = facts.surface == RouteSurface::Tools && ability_use::is_request(&frame);
+    if !skip_sweep && !ability && !browser_held::resuming() {
+        let live = consent_drain::live_call(&frame, facts, planes);
+        // A live management session needs a release hold for the sweep, not
+        // for its management operation. Workers use the already resolved parent.
+        let management_hold = if facts.surface == RouteSurface::Management
+            && live.as_ref().is_ok_and(|live| live.agent_id().is_some())
+        {
+            planes.agent_data.admit_call(facts).ok()
+        } else {
+            None
+        };
+        if facts.surface == RouteSurface::Tools || management_hold.is_some() {
+            if let Ok(live) = live {
+                // A failed drain is retried on a later call; it must not replace
+                // this call's ordinary reply with a consent refusal.
+                let _ = planes
+                    .consent_drain
+                    .run_recording(&planes.consent, &live, Some(&planes.calls))
+                    .await;
+            }
+            Box::pin(browser_held::run_ready(planes)).await;
+        }
     }
 
     let dispatch = dispatch_bound_route(frame, writer, planes, facts);
@@ -4071,7 +4072,9 @@ async fn dispatch_bound_route(
             Box::pin(ability_catalog::handle(&frame, writer, facts, planes)).await
         }
         // Boxed for the same stack-frame reason as the route worker's handler.
-        RouteSurface::Tools => Box::pin(handle_keyed_tool_request(frame, writer, planes)).await,
+        RouteSurface::Tools => {
+            Box::pin(handle_admitted_keyed_tool_request(frame, writer, planes)).await
+        }
         RouteSurface::Management => {
             Box::pin(handle_management_request(frame, writer, facts, planes)).await
         }

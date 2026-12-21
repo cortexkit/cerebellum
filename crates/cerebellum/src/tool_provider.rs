@@ -42,15 +42,15 @@ pub(crate) fn view_replies() -> Vec<(String, Vec<u8>)> {
     views::published_replies()
 }
 
-pub(crate) fn is_operation(name: &str) -> bool {
+pub(crate) fn is_discovery(name: &str) -> bool {
     matches!(
         name,
-        ops::ROLE_DESCRIBE
-            | ops::TOOL_CATALOG
-            | ops::TOOL_VIEWS
-            | ops::LATE_RESULTS
-            | ops::LATE_RESULTS_ACK
+        ops::ROLE_DESCRIBE | ops::TOOL_CATALOG | ops::TOOL_VIEWS
     )
+}
+
+pub(crate) fn is_operation(name: &str) -> bool {
+    is_discovery(name) || matches!(name, ops::LATE_RESULTS | ops::LATE_RESULTS_ACK)
 }
 
 pub(crate) fn browser_tools() -> Vec<subc_protocol::manifest::Tool> {
@@ -252,6 +252,10 @@ pub(crate) fn check_call_mode(
     Ok(())
 }
 
+pub(crate) fn no_catalog_variants(field: &str) -> ErrorBody {
+    errors::invalid_request(field, "no variants or system text are served")
+}
+
 fn catalog(
     arguments: &Map<String, Value>,
     admitted_tools: impl FnOnce() -> Vec<CatalogTool>,
@@ -268,10 +272,7 @@ fn catalog(
     // silently offering a default configuration the caller did not request.
     for field in ["preset", "system_text"] {
         if arguments.contains_key(field) {
-            return Err(errors::invalid_request(
-                field,
-                "no variants or system text are served",
-            ));
+            return Err(no_catalog_variants(field));
         }
     }
     for (field, value) in arguments {

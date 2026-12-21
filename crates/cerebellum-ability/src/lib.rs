@@ -11,6 +11,7 @@ pub mod emlx;
 pub mod events;
 pub mod filter;
 pub mod helper_server;
+mod html_text;
 pub mod ical;
 pub mod ids;
 pub mod items;

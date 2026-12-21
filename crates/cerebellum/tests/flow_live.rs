@@ -540,6 +540,22 @@ impl Fixture {
     }
 
     async fn open(&self, carrier: &str, scoped: bool) -> (TcpStream, Frame) {
+        self.open_with_identity(
+            carrier,
+            scoped,
+            BindIdentity::new("flow-live", "flow-live-conversation"),
+            Some(vec!["elicitation".into()]),
+        )
+        .await
+    }
+
+    async fn open_with_identity(
+        &self,
+        carrier: &str,
+        scoped: bool,
+        identity: BindIdentity,
+        consumer_capabilities: Option<Vec<String>>,
+    ) -> (TcpStream, Frame) {
         let mut client = connect(&self.connection).await;
         let reply = client_request(
             &mut client,
@@ -550,12 +566,12 @@ impl Fixture {
                 target: RouteTarget::ToolProvider {
                     module_id: "cerebellum".into(),
                 },
-                identity: BindIdentity::new("flow-live", "flow-live-conversation"),
+                identity,
                 consumer_identity: Some(ConsumerIdentity {
                     module_id: carrier.into(),
                     launch_nonce: self.nonce.clone(),
                 }),
-                consumer_capabilities: Some(vec!["elicitation".into()]),
+                consumer_capabilities,
                 admission_facts: None,
                 scope: scoped.then(|| self.scope.clone()),
             },
@@ -865,6 +881,98 @@ async fn wrong_carrier_broca_is_refused_by_cerebellum() {
     assert_eq!(reply.header.ty, FrameType::Error);
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
     assert_eq!(body["code"], "principal_denied", "{body}");
+}
+
+#[tokio::test]
+async fn installer_discovers_ability_use_but_cannot_run_it_on_the_same_route() {
+    use cortexkit_role_tool_provider::{
+        catalog::CatalogAnswer, describe::RoleDescribe, ops, PROVIDES,
+    };
+    let Some(home) = managed_settings::fenced_home(
+        "installer_discovers_ability_use_but_cannot_run_it_on_the_same_route",
+        HANG_GUARD,
+    )
+    .await
+    else {
+        return;
+    };
+    let fixture = Fixture::start(home, "basal", false).await;
+    let (mut client, opened) = fixture
+        .open_with_identity(
+            "basal",
+            false,
+            BindIdentity::new("basal", "basal:flows"),
+            None,
+        )
+        .await;
+    let ClientControlResponse::RouteOpen {
+        route_channel,
+        route_epoch,
+        ..
+    } = control_response(opened).expect("the plain installer bind")
+    else {
+        panic!("expected a route")
+    };
+    let before = fixture.launch_journal();
+    // The installer's real envelopes, with deterministic correlation keys.
+    // Reuse the catalog key on the last request to rule out keyed replay.
+    for (corr, body) in [
+        (
+            11,
+            r#"{"arguments":{},"call_key":"basal-catalog-read-0-0","name":"role.describe"}"#,
+        ),
+        (
+            12,
+            r#"{"arguments":{"params":{}},"call_key":"basal-catalog-read-0-1","name":"tool.catalog"}"#,
+        ),
+        (
+            13,
+            r#"{"arguments":{"ability":"@cortexkit/ability-install-check","action":"page.title","input":{}},"call_key":"basal-catalog-read-0-1","name":"ability_use"}"#,
+        ),
+    ] {
+        let frame = Frame::build(
+            FrameType::Request,
+            cerebellum::control_flags(),
+            route_channel,
+            route_epoch,
+            corr,
+            body.as_bytes().to_vec(),
+        )
+        .unwrap();
+        write_frame(&mut client, &frame).await.unwrap();
+        let reply = next_frame(&mut client).await;
+        assert_eq!(
+            (reply.header.channel, reply.header.epoch, reply.header.corr),
+            (route_channel, route_epoch, corr)
+        );
+        match corr {
+            11 => {
+                assert_eq!(reply.header.ty, FrameType::Response);
+                let role: RoleDescribe = serde_json::from_slice(&reply.body).unwrap();
+                assert!(role.major(PROVIDES).unwrap().serves(ops::TOOL_CATALOG));
+            }
+            12 => {
+                assert_eq!(reply.header.ty, FrameType::Response);
+                let catalog: CatalogAnswer = serde_json::from_slice(&reply.body).unwrap();
+                let ability = catalog
+                    .tools
+                    .iter()
+                    .find(|t| t.name == "ability_use")
+                    .unwrap();
+                assert!(ability
+                    .modes
+                    .as_ref()
+                    .unwrap()
+                    .contains(&subc_protocol::call_mode::CallMode::Flow));
+            }
+            _ => {
+                assert_eq!(reply.header.ty, FrameType::Error);
+                let error: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(error.code, "principal_denied");
+            }
+        }
+    }
+    assert_eq!(fixture.launch_journal(), before);
 }
 
 #[tokio::test]

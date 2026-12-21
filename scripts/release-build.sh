@@ -348,16 +348,19 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # stale, and build.rs refuses to build with a stale key.
 #
 # On that branch, bind it with exactly one line of this form, unquoted, with
-# nothing after the value:
+# nothing after the value, placed directly below the anchor line that closes
+# this block ("# The readers binding line goes directly below this line."):
 #   export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@<sha>
-# build.rs ignores that one line when it compares this script with the
-# reviewed commit (crates/cerebellum/readers_review_binding.rs); any other
-# form, a second such line, or any other edit to this script makes the key
-# stale. A new key name (v2 and later) needs that guard updated first.
+# build.rs ignores that one line in that one position when it compares this
+# script with the reviewed commit (crates/cerebellum/readers_review_binding.rs);
+# any other form, any other position, a second such line, or any other edit to
+# this script makes the key stale. A new key name (v2 and later) needs that
+# guard updated first.
 #
 # Last minted value, kept as history: macos-ability-readers-review/v1@eee514ae
 # (minted by SUBC after its source reviews;
 # audits/macos-ability-readers-review-key-eee514ae.md).
+# The readers binding line goes directly below this line.
 
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",

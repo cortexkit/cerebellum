@@ -11,6 +11,8 @@ use tokio::sync::mpsc;
 
 use crate::{tool_display, tool_provider, ModuleError, Planes, RouteSurface};
 
+pub(super) mod automations_discovery;
+
 pub(super) async fn preflight_request(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
@@ -20,6 +22,9 @@ pub(super) async fn preflight_request(
     let Some(facts) = planes.routes.get(header.channel, header.epoch) else {
         return Ok(ControlFlow::Continue(None));
     };
+    if automations_discovery::applies(&facts) {
+        return automations_discovery::preflight(frame, writer).await;
+    }
 
     // Fork replies go to the asker, outside the session that holds the grants.
     // Refuse before arming display records or entering the route worker, which
@@ -41,6 +46,45 @@ pub(super) async fn preflight_request(
     Ok(ControlFlow::Continue(
         planes.routes.display.arm(frame, &facts),
     ))
+}
+
+pub(super) fn route_limits(frame: &Frame, planes: &Planes) -> (u64, u64) {
+    use crate::{budgets, flat_tools};
+    use serde_json::Value;
+
+    let body = serde_json::from_slice::<Value>(&frame.body).unwrap_or(Value::Null);
+    if planes
+        .routes
+        .get(frame.header.channel, frame.header.epoch)
+        .is_some_and(|facts| facts.surface == RouteSurface::Management)
+    {
+        if let Some(limits) = budgets::MANAGEMENT_LIMITS
+            .iter()
+            .find(|limits| body["method"] == limits.method)
+        {
+            return (limits.envelope_ms, limits.reply_max_ms);
+        }
+    }
+    if body["name"] == flat_tools::BROWSER_USE && body["arguments"]["browser"] == "user" {
+        if let Some(budget) = budgets::user_browser_call(
+            body["arguments"]["action"].as_str().unwrap_or_default(),
+            &body["arguments"],
+        ) {
+            let envelope = budgets::CALL_RECORD_BEGIN_MS
+                + budgets::BROWSER_QUEUE_WAIT_LIMIT_MS
+                + budgets::user_consent_count(budget.action) * budgets::USER_CONSENT_MS
+                + budget.work_ms;
+            return (envelope, envelope + budgets::TERMINAL_SUFFIX_MS);
+        }
+    }
+    if body["name"] == flat_tools::COMPUTER_USE {
+        (
+            budgets::COMPUTER_ENVELOPE_MS,
+            budgets::COMPUTER_REPLY_MAX_MS,
+        )
+    } else {
+        (budgets::BROWSER_ENVELOPE_MS, budgets::BROWSER_REPLY_MAX_MS)
+    }
 }
 
 fn has_fork_id(body: &[u8]) -> bool {
