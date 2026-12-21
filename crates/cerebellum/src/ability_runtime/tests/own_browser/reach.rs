@@ -603,9 +603,8 @@ async fn non_navigation_uses_the_live_top_page_before_dispatch() {
 
 #[tokio::test]
 async fn a_site_consent_wait_does_not_resume_a_click_on_an_unpicked_top_page() {
-    use crate::cingulate_client::{wire::CONSENT_AWAIT, Reply};
     let consent = crate::tests::ScriptedConsent::new();
-    let (planes, launcher) = consent_planes(&consent, true);
+    let (planes, launcher) = consent_planes(&consent);
     let blocks = Blocks::new(planes);
     blocks.open().await;
     let target = retain_target(&blocks, &launcher.site, ORIGIN).await;
@@ -632,8 +631,11 @@ async fn a_site_consent_wait_does_not_resume_a_click_on_an_unpicked_top_page() {
         }).await.expect("the click must reach the consent wait");
         *launcher.site.live_url.lock().unwrap() = Some(REDIRECT);
         answer
-            .send(json!({"elicitation_id":"held-site","state":"answered",
-            "answered_choice_id":"allow_30m"}))
+            .send(accepted_website_answer(
+                &blocks.planes,
+                "held-site",
+                "allow_30m",
+            ))
             .unwrap();
         tokio::time::timeout(Duration::from_secs(3), &mut call)
             .await

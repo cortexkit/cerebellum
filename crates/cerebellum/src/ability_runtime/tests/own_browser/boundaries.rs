@@ -257,10 +257,8 @@ async fn deadline_keeps_dispatch_evidence_after_navigation_slot_is_aborted() {
 
 #[tokio::test]
 async fn revoked_ability_cannot_resume_navigation_from_a_site_card() {
-    use crate::cingulate_client::{wire::CONSENT_AWAIT, Reply};
-
     let consent = crate::tests::ScriptedConsent::new();
-    let (planes, launcher) = consent_planes(&consent, true);
+    let (planes, launcher) = consent_planes(&consent);
     consent.raises("revoke-site");
     let (called, awaiting) = oneshot::channel();
     let (approve, reply) = oneshot::channel();
@@ -282,8 +280,7 @@ async fn revoked_ability_cannot_resume_navigation_from_a_site_card() {
             .unwrap();
         store.revoke(AGENT, ABILITY).unwrap().unwrap();
         approve
-            .send(json!({"elicitation_id":"revoke-site","state":"answered",
-            "answered_choice_id":"allow_30m"}))
+            .send(accepted_website_answer(&planes, "revoke-site", "allow_30m"))
             .unwrap();
     };
     let call = crate::call_context::ROUTE_GUARD.scope(

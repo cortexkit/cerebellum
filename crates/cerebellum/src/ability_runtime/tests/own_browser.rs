@@ -3,11 +3,16 @@ use std::{sync::Mutex, time::Duration};
 use super::*;
 use crate::{
     ability_runtime::{test_guest::BROWSER_GUEST, Failure, Invocation, Progress},
+    agent_grants::{AgentGrants, BrowserTarget, GrantHolder, GrantSubject},
     browser_session::{
         BrowserSessionLauncher, CleanupStage, LaunchedBrowser, NavigationDriveError,
         NavigationWait, OwnedBrowserProcess, ProcessControlFailure, SessionCleanup,
         SessionCleanupOutcome, BROWSER_LAUNCH,
     },
+    browser_standing_grants::{
+        InMemoryStandingGrantStorage, ManualWallClock, StandingBrowserGrants,
+    },
+    cingulate_client::{answer_time::THIRTY_MINUTES_MS, wire::CONSENT_AWAIT, Reply},
     Frame, FrameType, RouteIdentity, TerminalArbiter, Value,
 };
 use cerebellum_core::identity::{ProfileDisposition, SessionKind};
@@ -648,31 +653,53 @@ async fn held_past_grace(hold_launch: bool, revoke: bool) {
     }
 }
 
-fn consent_planes(
+fn consent_planes(consent: &crate::tests::ScriptedConsent) -> (Planes, Arc<Launcher>) {
+    let grants = AgentGrants::in_memory(Some("ability-browser-fixture".into()))
+        .with_clock(Arc::new(ManualWallClock::at(1_000)))
+        .with_test_website_clock();
+    consent.script.advertise_answer_uptime();
+    consent_planes_with_grants(consent, Some(grants))
+}
+
+fn consent_planes_with_grants(
     consent: &crate::tests::ScriptedConsent,
-    legacy: bool,
+    grants: Option<AgentGrants>,
 ) -> (Planes, Arc<Launcher>) {
     let mut planes = planes();
     let launcher = Arc::new(Launcher::default());
     planes.launch_service = Some(Arc::new(launcher.clone()));
-    if legacy {
-        use crate::browser_standing_grants::{InMemoryStandingGrantStorage, StandingBrowserGrants};
-        planes.management = Arc::new(
-            crate::ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
-                .with_standing_browser_grants(Arc::new(StandingBrowserGrants::open(
-                    Arc::new(InMemoryStandingGrantStorage::new()),
-                    Some("legacy-site-fixture".into()),
-                ))),
-        );
-        planes.browser = Arc::new(
-            Arc::try_unwrap(planes.browser)
-                .ok()
-                .unwrap()
-                .with_shared_grants(planes.management.browser_grants()),
-        );
-    }
+    let management =
+        crate::ManagementPlane::new(Arc::new(crate::management::PlatformResolver::new()))
+            .with_isolated_storage(true);
+    planes.management = Arc::new(match grants {
+        Some(grants) => management.with_agent_grants(Arc::new(grants)),
+        // The legacy store passes the initial offerability check. Freezing the
+        // offer must still fail because there is no unified store to settle it.
+        None => management.with_standing_browser_grants(Arc::new(StandingBrowserGrants::open(
+            Arc::new(InMemoryStandingGrantStorage::new()),
+            Some("legacy-site-fixture".into()),
+        ))),
+    });
+    planes.browser = Arc::new(
+        Arc::try_unwrap(planes.browser)
+            .ok()
+            .unwrap()
+            .with_shared_grants(planes.management.browser_grants()),
+    );
     let planes = planes.with_cingulate(Arc::new(consent.script.clone()), Arc::new(consent.store()));
     (planes, launcher)
+}
+
+fn accepted_website_answer(planes: &Planes, id: &str, choice: &str) -> Value {
+    let store = planes.management.unified_agent_grants().unwrap();
+    // The test desk and grant store share the same fixed suspend-inclusive clock.
+    json!({
+        "elicitation_id": id,
+        "state": "answered",
+        "answered_choice_id": choice,
+        "answered_at_ms": store.now_ms(),
+        "answered_uptime_ms": store.accepted_uptime_ms().unwrap(),
+    })
 }
 
 async fn ask(planes: &Planes, facts: &AcceptedBindFacts) -> Result<Value, Failure> {
@@ -696,10 +723,15 @@ fn assert_pending(result: Result<Value, Failure>, id: &str) {
 #[tokio::test]
 async fn own_browser_in_call_site_approval_resumes_the_derived_navigation() {
     let consent = crate::tests::ScriptedConsent::new();
-    consent
-        .raises("in-call-site")
-        .answered_in_call("in-call-site", "allow_30m");
-    let (planes, launcher) = consent_planes(&consent, true);
+    let (planes, launcher) = consent_planes(&consent);
+    consent.raises("in-call-site").script.then(
+        CONSENT_AWAIT,
+        Reply::Result(accepted_website_answer(
+            &planes,
+            "in-call-site",
+            "allow_30m",
+        )),
+    );
     let facts = attended_facts();
     planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
     let reply = ask(&planes, &facts).await.unwrap();
@@ -708,11 +740,22 @@ async fn own_browser_in_call_site_approval_resumes_the_derived_navigation() {
         .0
         .conversation_key
         .clone();
-    let grants = planes.management.browser_grants();
-    let grants = grants.lock().await;
-    assert!(grants
-        .current_grants()
-        .any(|grant| grant.conversation_key == route));
+    assert_ne!(route, facts.identity.conversation_key);
+    let store = planes.management.unified_agent_grants().unwrap();
+    let now = store.now_ms();
+    let grants = store.live_rows(None, now).unwrap();
+    assert_eq!(grants.len(), 1);
+    let grant = &grants[0];
+    assert_eq!(
+        grant.holder,
+        GrantHolder::Head {
+            agent_id: facts.identity.agent_project_id.clone(),
+        }
+    );
+    assert_eq!(grant.browser_target, Some(BrowserTarget::AgentProfile));
+    assert_eq!(grant.subject, GrantSubject::Origin(ORIGIN.into()));
+    assert_eq!(grant.expires_at_ms, Some(now + THIRTY_MINUTES_MS));
+    assert_eq!(grant.card_ref.as_deref(), Some("in-call-site"));
     assert_eq!(
         launcher.navigations.lock().unwrap().as_slice(),
         &[(route.clone(), ORIGIN.into())]
@@ -721,20 +764,55 @@ async fn own_browser_in_call_site_approval_resumes_the_derived_navigation() {
 }
 
 #[tokio::test]
+async fn own_browser_refuses_to_offer_site_consent_without_unified_grants() {
+    let consent = crate::tests::ScriptedConsent::new();
+    let (planes, launcher) = consent_planes_with_grants(&consent, None);
+    let facts = attended_facts();
+    planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
+
+    let result = ask(&planes, &facts).await;
+    let Err(Failure::Reply(reply)) = result else {
+        panic!("expected a site consent refusal without a unified grant store, got {result:?}");
+    };
+    assert_eq!(reply["outcome"], "ability_failed", "{reply}");
+    assert_eq!(reply["detail"]["code"], "authorization_denied", "{reply}");
+    assert_eq!(
+        reply["detail"]["message"],
+        crate::tool_dispatch::in_call_grant_remedy("undeliverable").unwrap(),
+        "{reply}"
+    );
+    assert!(consent.cards().is_empty());
+    assert!(launcher.navigations.lock().unwrap().is_empty());
+    assert_eq!(launcher.closed.lock().unwrap().len(), 1);
+    assert!(planes
+        .management
+        .browser_grants()
+        .lock()
+        .await
+        .current_grants()
+        .next()
+        .is_none());
+}
+
+#[tokio::test]
 async fn own_browser_late_site_answers_only_reuse_persisting_grants() {
     for (legacy, choice) in [(false, "allow_origin_always"), (true, "allow_30m")] {
         let consent = crate::tests::ScriptedConsent::new();
         consent.raises("first-site").unanswered("first-site");
-        let (planes, launcher) = consent_planes(&consent, legacy);
+        let (planes, launcher) = consent_planes(&consent);
         let facts = attended_facts();
         planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
         assert_pending(ask(&planes, &facts).await, "first-site");
         assert_eq!(launcher.closed.lock().unwrap().len(), 1);
         assert!(launcher.navigations.lock().unwrap().is_empty());
 
-        consent.feed(
-            json!([{"elicitation_id":"first-site","state":"answered","answered_choice_id":choice}]),
-        );
+        let answer = if legacy {
+            // A legacy answer without acceptance stamps cannot settle a frozen offer.
+            json!({"elicitation_id":"first-site","state":"answered","answered_choice_id":choice})
+        } else {
+            accepted_website_answer(&planes, "first-site", choice)
+        };
+        consent.feed(json!([answer]));
         crate::call_context::ROUTE_GUARD
             .scope(Arc::new(planes.health.enter_request()), async {
                 let live = crate::consent_drain::live_call(&request(), &facts, &planes).unwrap();
@@ -775,7 +853,7 @@ async fn own_browser_codemode_detaches_site_consent_without_awaiting() {
             json!({"elicitation_id":"detached-site","state":"pending","detached":true}),
         ),
     );
-    let (planes, launcher) = consent_planes(&consent, false);
+    let (planes, launcher) = consent_planes(&consent);
     let head = attended_facts();
     let mut facts = head.clone().with_codemode_head(&head);
     facts.call_mode = subc_protocol::call_mode::CallMode::Codemode;
