@@ -560,6 +560,13 @@ fi
 build_host=false
 target=$(rustc --print host-tuple)
 case "$target" in
+  x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
+    # Ship without a VC++ Redistributable install. cc also reads crt-static
+    # from Cargo's target features and uses /MT for native MSVC objects.
+    CARGO_ENCODED_RUSTFLAGS+=$'\x1f-C\x1ftarget-feature=+crt-static'
+    ;;
+esac
+case "$target" in
   *-linux-*)   [[ -z $linux_review ]] || build_host=true; unset CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION ;;
   *-windows-*) [[ -z $windows_review ]] || build_host=true; unset CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION ;;
   *-apple-darwin)

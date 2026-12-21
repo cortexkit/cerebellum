@@ -478,6 +478,11 @@ jobs:
             zip -q -X -r "$archive" .
           fi
 
+      - name: Check Windows release ZIPs for dynamic Visual C++ runtime imports
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python scripts/release/check-windows-crt.py assets/*.zip
+
       - name: Verify archived files and write checksums
         shell: bash
         run: |
