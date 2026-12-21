@@ -54,7 +54,9 @@ async fn mark_covered(store: &Store) -> MarkedRules {
 async fn authorize_issue(store: &Arc<Store>, marked: &MarkedRules) -> Result<(), Refusal> {
     let to = ["Reader@example.org".into()];
     let rules = Store::lock_issue_rules(store, |store| store, cutoff()).await?;
-    rules.authorize_issue(scope(&to), marked, Some(&computer()))
+    rules
+        .authorize_issue(scope(&to), marked, Some(&computer()))
+        .map(drop)
 }
 
 #[tokio::test]

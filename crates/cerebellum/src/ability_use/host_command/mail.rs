@@ -15,6 +15,8 @@ use cerebellum_ability::app_command::{address_eq, address_parts, MailDraft};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
+use crate::mail_handoffs::Token;
+
 use super::{Context, Outcome};
 pub(super) use authority::Bind;
 pub(super) use authority::Commit;
@@ -279,9 +281,9 @@ trait Adapter: Send + 'static {
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,
-        issue: impl FnOnce() -> Result<(), MailError>,
+        issue: impl FnOnce() -> Result<Token, MailError>,
     ) -> Result<(), MailError>;
-    fn send<I: FnOnce() -> Result<(), MailError>>(
+    fn send<I: FnOnce() -> Result<Token, MailError>>(
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,
@@ -480,11 +482,11 @@ impl<A: Adapter> Work<A> {
         let result = self.budget.event(A::DELETE_TIMEOUT, |time| {
             let deadline = time.deadline;
             self.adapter.save(time, target, || {
-                issue
-                    .issue(deadline)
+                let handoff = issue
+                    .issue(deadline, None)
                     .map_err(|why| MailError::IssueRefused(why.code))?;
                 issued = true;
-                Ok(())
+                Ok(handoff)
             })
         });
         if !issued {
@@ -542,12 +544,17 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
     }
     .await;
     // Keep ownership of the one message while the arbiter can detach its route.
-    match tokio::task::spawn_blocking(move || match save {
+    let worker = tokio::task::spawn_blocking(move || match save {
         Ok((sender, mark)) => work.save(&sender, mark),
         Err(refusal) => work.cleanup(refusal),
-    })
-    .await
-    {
+    });
+    let result = tokio::select! {
+        biased;
+        _ = context.handoff.unknown() => return Outcome::DraftUncertain,
+        result = worker => result,
+    };
+    match result {
+        _ if context.handoff.is_unknown() => Outcome::DraftUncertain,
         Ok(outcome) => outcome,
         Err(_) if context.terminal.witness.committed() => Outcome::DraftUncertain,
         Err(_) => Outcome::MailRefused(Refusal::possible_residual()),

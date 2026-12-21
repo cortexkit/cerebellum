@@ -121,7 +121,7 @@ impl Adapter for Native {
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,
-        issue: impl FnOnce() -> Result<(), MailError>,
+        issue: impl FnOnce() -> Result<super::Token, MailError>,
     ) -> Result<(), MailError> {
         let process = self.process(time)?;
         let mut refused = None;
@@ -131,7 +131,7 @@ impl Adapter for Native {
         refused.map_or(result, Err)
     }
 
-    fn send<I: FnOnce() -> Result<(), MailError>>(
+    fn send<I: FnOnce() -> Result<super::Token, MailError>>(
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,

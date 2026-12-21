@@ -14,6 +14,28 @@ pub(crate) struct SendScope<'a> {
     pub(crate) recipients: &'a [String],
 }
 
+pub(crate) struct CoveredSend {
+    computer: ComputerId,
+    mail_account_id: String,
+    sender: String,
+    recipients: Vec<String>,
+    allows: Vec<String>,
+}
+
+impl CoveredSend {
+    pub(crate) fn relies_on(&self, rule_id: &str) -> bool {
+        self.allows.iter().any(|id| id == rule_id)
+    }
+
+    pub(crate) fn blocked_by(&self, rule: &Rule) -> bool {
+        rule.effect == Effect::Block
+            && rule.computer == self.computer
+            && rule.account.mail_account_id == self.mail_account_id
+            && rule.from.iter().any(|from| address_eq(from, &self.sender))
+            && self.recipients.iter().any(|to| rule.recipients.covers(to))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Evaluation {
     pub(crate) computer: ComputerId,
@@ -368,17 +390,31 @@ impl CommitRules<'_> {
         scope: SendScope<'_>,
         marked: &MarkedRules,
         current_self: Option<&ComputerId>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Option<CoveredSend>, Refusal> {
         let allows = self.live_allows(scope, &marked.computer, current_self)?;
         match &marked.path {
-            MarkedPath::Covered(before) if allows.iter().any(|id| before.contains(id)) => Ok(()),
-            MarkedPath::Covered(_) => Err(Refusal::Withdrawn),
+            MarkedPath::Covered(before) => {
+                let allows: Vec<_> = allows
+                    .into_iter()
+                    .filter(|id| before.contains(id))
+                    .collect();
+                if allows.is_empty() {
+                    return Err(Refusal::Withdrawn);
+                }
+                Ok(Some(CoveredSend {
+                    computer: marked.computer.clone(),
+                    mail_account_id: scope.mail_account_id.into(),
+                    sender: scope.sender.into(),
+                    recipients: scope.recipients.to_vec(),
+                    allows,
+                }))
+            }
             MarkedPath::Consumed { id, state } => {
                 let pending = self.pending_review(scope, &marked.computer, id)?;
                 if pending.state.same_channel(state)
                     && *pending.state.borrow() == ReviewState::Consumed
                 {
-                    Ok(())
+                    Ok(None)
                 } else {
                     Err(Refusal::Withdrawn)
                 }

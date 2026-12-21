@@ -157,7 +157,7 @@ impl InvocationGuard {
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     pub(crate) fn with_checked_grant<T>(
         &self,
-        issue: impl FnOnce() -> T,
+        issue: impl FnOnce(&str) -> T,
     ) -> Result<T, GuardRefusal> {
         let state = self
             .store
@@ -169,7 +169,7 @@ impl InvocationGuard {
         {
             return Err(GuardRefusal::GrantChanged);
         }
-        Ok(issue())
+        Ok(issue(&self.pair.agent_id))
     }
 
     pub(crate) fn check_origin(&self, origin: Option<&str>) -> Result<(), CommitRefused> {

@@ -314,7 +314,7 @@ fn stale_handles_and_exhausted_windows_do_not_reach_the_issue_notification() {
         gone: false,
     };
     let mut window = EventWindow::new(Instant::now(), Duration::from_secs(1));
-    let hook = || panic!("a refused event reached the issue hook");
+    let hook = || -> Result<(), MailError> { panic!("a refused event reached the issue hook") };
     let prepare = || -> Result<fn() -> Result<(), MailError>, MailError> {
         panic!("a refused event reached issue preparation")
     };

@@ -6,8 +6,8 @@ use std::sync::{
 use tokio::time::{timeout_at, Instant};
 
 use crate::{
-    terminal_arbiter::MutationDenied, AcceptedBindFacts, RouteBindings, TerminalArbiter,
-    TerminalCause,
+    email_rules::matching::CoveredSend, mail_handoffs::Token, terminal_arbiter::MutationDenied,
+    AcceptedBindFacts, RouteBindings, TerminalArbiter, TerminalCause,
 };
 
 use super::{super::Context, Refusal};
@@ -198,13 +198,20 @@ impl AuthorizedCommit {
 }
 
 impl IssueCommit {
-    pub(super) fn issue(self, cutoff: Instant) -> Result<(), Refusal> {
+    pub(super) fn issue(
+        self,
+        cutoff: Instant,
+        covered: Option<CoveredSend>,
+    ) -> Result<Token, Refusal> {
         self.0
             .guard
-            .with_checked_grant(|| {
+            .with_checked_grant(|agent| {
                 check_cutoff(cutoff)?;
                 self.0.terminal.witness.mark_committed();
-                Ok(())
+                Ok(self
+                    .0
+                    .handoffs
+                    .register(agent, self.0.handoff.clone(), covered))
             })
             .map_err(|_| Refusal::new("withdrawn"))?
     }

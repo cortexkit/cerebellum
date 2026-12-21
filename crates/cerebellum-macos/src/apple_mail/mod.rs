@@ -360,11 +360,13 @@ impl MailProcess {
 
     /// `on_issue` runs after identity, construction, and time checks. It must
     /// not block. An error prevents the event from reaching Apple Event Manager.
-    pub fn save(
+    /// Its return value is dropped when the synchronous Apple Event returns;
+    /// it must not hold any permission locks.
+    pub fn save<T>(
         &self,
         message: &mut OutgoingMessage,
         window: &mut EventWindow,
-        on_issue: impl FnOnce() -> Result<(), MailError>,
+        on_issue: impl FnOnce() -> Result<T, MailError>,
     ) -> Result<(), MailError> {
         self.message_exchange(
             message,
@@ -379,8 +381,9 @@ impl MailProcess {
     /// `Ok(true)` is Mail's explicit acceptance for sending, not delivery.
     /// `prepare` runs after identity, construction and time checks. It may
     /// take a brief readiness guard for the nonblocking issue decision it
-    /// returns. Neither step may retain authority across the event send.
-    pub fn send<I: FnOnce() -> Result<(), MailError>>(
+    /// returns. As with Save, the issue callback can return a handoff token,
+    /// but must release all permission locks before returning.
+    pub fn send<T, I: FnOnce() -> Result<T, MailError>>(
         &self,
         message: &mut OutgoingMessage,
         window: &mut EventWindow,
@@ -427,7 +430,7 @@ impl MailProcess {
         Ok(())
     }
 
-    fn message_exchange<I: FnOnce() -> Result<(), MailError>>(
+    fn message_exchange<T, I: FnOnce() -> Result<T, MailError>>(
         &self,
         message: &mut OutgoingMessage,
         window: &mut EventWindow,
@@ -448,7 +451,7 @@ impl MailProcess {
         result
     }
 
-    fn exchange<I: FnOnce() -> Result<(), MailError>>(
+    fn exchange<T, I: FnOnce() -> Result<T, MailError>>(
         &self,
         window: &mut EventWindow,
         timeout: Duration,

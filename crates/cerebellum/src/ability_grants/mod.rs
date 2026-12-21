@@ -388,10 +388,22 @@ impl AbilityGrants {
         agent_id: &str,
         ability: &str,
     ) -> Result<Option<CommittedChange>, StoreError> {
+        self.revoke_then(agent_id, ability, || ())
+            .map(|(change, ())| change)
+    }
+
+    /// Capture the affected Mail handoffs before releasing the process lock.
+    pub(crate) fn revoke_then<T>(
+        &self,
+        agent_id: &str,
+        ability: &str,
+        capture: impl FnOnce() -> T,
+    ) -> Result<(Option<CommittedChange>, T), StoreError> {
         let mut state = self.lock()?;
         let mut stored = self.load_locked(&mut state)?;
         let pair = Pair::new(agent_id, ability);
-        self.revoke_locked(&mut state, &mut stored, pair)
+        let change = self.revoke_locked(&mut state, &mut stored, pair)?;
+        Ok((change, capture()))
     }
 
     fn revoke_locked(

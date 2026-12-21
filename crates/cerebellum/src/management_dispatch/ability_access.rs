@@ -504,25 +504,41 @@ async fn dispatch(
     // The store owns and invalidates its pending turn-on offers under the lock.
     let invalidate_external = |_: &str| Default::default();
     if method == REVOKE {
-        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-        if let Some(catalog) = catalog {
-            if catalog.installed(params.ability) {
-                if let Some(change) = store.revoke(params.agent_id, params.ability)? {
+        let capture_mail = || {
+            (params.ability == crate::ability::MAIL_DRAFTS).then(|| {
+                planes
+                    .management
+                    .email_rules
+                    .handoffs
+                    .for_agent(params.agent_id)
+            })
+        };
+        let (state, drain) = {
+            let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+            if let Some(catalog) = catalog.filter(|catalog| catalog.installed(params.ability)) {
+                let (change, drain) =
+                    store.revoke_then(params.agent_id, params.ability, capture_mail)?;
+                if let Some(change) = change {
                     if change.row_removed {
                         publish(change);
                         catalog.revoked(params.agent_id, params.ability)?;
                     }
                 }
-                return Ok(Some(json!({"result": {"state": "none"}})));
+                (AccessState::None, drain)
+            } else {
+                store.revoke_named_then(
+                    params.agent_id,
+                    params.ability,
+                    || resolve_local(planes, params.ability),
+                    invalidate_external,
+                    publish,
+                    capture_mail,
+                )?
             }
+        };
+        if let Some(drain) = drain {
+            drain.wait().await;
         }
-        let state = store.revoke_named(
-            params.agent_id,
-            params.ability,
-            || resolve_local(planes, params.ability),
-            invalidate_external,
-            publish,
-        )?;
         return Ok(Some(json!({"result": {"state": state.as_str()}})));
     }
 

@@ -233,9 +233,13 @@ async fn run(transport: impl Transport, planes: Planes, gauges: &Gauges) {
 
 async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> BusResult<()> {
     let store = planes.management.agent_grants();
+    let handoffs = &planes.management.email_rules.handoffs;
     // An empty server count is stronger than a local read timeout: a revoke
     // awaiting redelivery is still outstanding even when none arrives now.
     if store.revoke_drain.draining() && bounded(reader.empty()).await? {
+        // Starting the revoke drain closes admission for covered Send calls.
+        // Reopen admission only after the already-admitted sends have settled.
+        handoffs.covered().wait().await;
         store.revoke_drain.finish();
         gauges.drained.fetch_add(1, Relaxed);
     }
@@ -252,6 +256,8 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
     let Some(event) = delivery.revoke() else {
         gauges.invalid.fetch_add(1, Relaxed);
         store.revoke_drain.unapplied();
+        // A malformed delivery cannot identify which agent lost access.
+        handoffs.covered().wait().await;
         // Terminate to make progress on valid records, but don't reopen the
         // gate: the malformed record could have revoked a remembered grant.
         return bounded(delivery.term()).await;

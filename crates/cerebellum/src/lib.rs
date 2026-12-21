@@ -150,6 +150,7 @@ pub mod launch_recovery;
 pub mod login_capture;
 mod login_fill_consent;
 pub mod login_import;
+mod mail_handoffs;
 pub mod management;
 mod management_bounds;
 pub mod manifest;

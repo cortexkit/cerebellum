@@ -73,6 +73,26 @@ impl AbilityGrants {
         invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
         publish: impl FnMut(CommittedChange),
     ) -> Result<AccessState, StoreError> {
+        self.revoke_named_then(
+            agent_id,
+            ability,
+            resolve,
+            invalidate_offers,
+            publish,
+            || (),
+        )
+        .map(|(state, ())| state)
+    }
+
+    pub(crate) fn revoke_named_then<T, E, D>(
+        &self,
+        agent_id: &str,
+        ability: &str,
+        resolve: impl FnOnce() -> Result<Option<T>, E>,
+        invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
+        publish: impl FnMut(CommittedChange),
+        capture: impl FnOnce() -> D,
+    ) -> Result<(AccessState, D), StoreError> {
         let (changes, revoked) = {
             let mut state = self.lock()?;
             let pair = Pair::new(agent_id, ability);
@@ -85,14 +105,15 @@ impl AbilityGrants {
             } else {
                 self.revoke_locked(&mut state, &mut lookup.stored, pair)
             };
-            (lookup.changes, revoked)
+            (lookup.changes, revoked.map(|change| (change, capture())))
         };
         let mut publish = publish;
         changes.into_iter().for_each(&mut publish);
-        if let Some(change) = revoked?.filter(|change| change.row_removed) {
+        let (revoked, drain) = revoked?;
+        if let Some(change) = revoked.filter(|change| change.row_removed) {
             publish(change);
         }
-        Ok(AccessState::None)
+        Ok((AccessState::None, drain))
     }
 
     fn lookup_locked<T, E>(

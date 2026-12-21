@@ -393,7 +393,7 @@ impl Adapter for Driver {
         &mut self,
         time: &mut Window,
         target: &mut Message,
-        issue: impl FnOnce() -> Result<(), MailError>,
+        issue: impl FnOnce() -> Result<super::Token, MailError>,
     ) -> Result<(), MailError> {
         if time.deadline <= Instant::now() || time.budget.is_zero() {
             return Err(MailError::Expired);
@@ -402,7 +402,7 @@ impl Adapter for Driver {
         if matches!(change, Some(Change::Identity | Change::Build)) {
             return failure(change);
         }
-        issue()?;
+        let _handoff = issue()?;
         self.fake
             .events
             .lock()
@@ -419,7 +419,7 @@ impl Adapter for Driver {
         failure(self.event(Id, time, Some(target.id))?)
     }
 
-    fn send<I: FnOnce() -> Result<(), MailError>>(
+    fn send<I: FnOnce() -> Result<super::Token, MailError>>(
         &mut self,
         time: &mut Window,
         target: &mut Message,
@@ -432,7 +432,7 @@ impl Adapter for Driver {
         if matches!(change, Some(Change::Identity | Change::Build)) {
             return failure(change).map(|()| false);
         }
-        prepare()?()?;
+        let _handoff = prepare()?()?;
         self.fake
             .events
             .lock()

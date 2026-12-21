@@ -327,7 +327,7 @@ async fn construct_and_send<A: Adapter>(
         Err(refusal) => Err(refusal),
     };
     let send_context = Arc::clone(context);
-    match spawn_blocking(move || match authorized {
+    let worker = spawn_blocking(move || match authorized {
         Ok((mark, rules)) => work.send(
             &sender,
             mark,
@@ -335,9 +335,14 @@ async fn construct_and_send<A: Adapter>(
             send_context.send.as_ref().expect("send services"),
         ),
         Err(refusal) => work.cleanup(refusal),
-    })
-    .await
-    {
+    });
+    let result = tokio::select! {
+        biased;
+        _ = context.handoff.unknown() => return Outcome::SendUncertain,
+        result = worker => result,
+    };
+    match result {
+        _ if context.handoff.is_unknown() => Outcome::SendUncertain,
         Ok(outcome) => outcome,
         Err(_) if context.terminal.witness.committed() => Outcome::SendUncertain,
         Err(_) => Outcome::MailRefused(Refusal::possible_residual()),
@@ -367,16 +372,16 @@ impl<A: Adapter> Work<A> {
             let current_self = tokio::time::timeout_at(cutoff, services.computer())
                 .await
                 .map_err(|_| Refusal::new("expired"))?;
-            rules
+            let covered = rules
                 .authorize_issue(
                     services.scope(sender, &self.draft),
                     marked_rules,
                     current_self.as_ref(),
                 )
                 .map_err(rule_refusal)?;
-            Ok::<_, Refusal>((rules, mark.prepare_issue(cutoff).await?))
+            Ok::<_, Refusal>((rules, mark.prepare_issue(cutoff).await?, covered))
         });
-        let (rules, issue) = match authority {
+        let (rules, issue, covered) = match authority {
             Ok(authorized) => authorized,
             Err(refusal) => return self.cleanup(refusal),
         };
@@ -397,12 +402,12 @@ impl<A: Adapter> Work<A> {
                     None
                 };
                 Ok(move || {
-                    let result = issue.issue(deadline);
+                    let result = issue.issue(deadline, covered);
                     drop(ready);
                     drop(rules);
-                    result.map_err(|why| MailError::IssueRefused(why.code))?;
+                    let handoff = result.map_err(|why| MailError::IssueRefused(why.code))?;
                     *issued = true;
-                    Ok(())
+                    Ok(handoff)
                 })
             })
         });

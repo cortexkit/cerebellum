@@ -32,6 +32,10 @@ pub(crate) struct Context {
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     commit: mail::Commit,
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    handoff: crate::mail_handoffs::Signal,
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    handoffs: Arc<crate::mail_handoffs::Registry>,
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     send: Option<mail::SendServices>,
     #[cfg(all(test, app_commands_reviewed))]
     pub(crate) test_checks: mail::TestChecks,
@@ -171,6 +175,10 @@ pub(super) async fn invoke(
         bind: mail::Bind::new(call),
         #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
         commit: Default::default(),
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        handoff: Default::default(),
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        handoffs: Arc::clone(&call.planes.management.email_rules.handoffs),
         #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
         send,
         #[cfg(all(test, app_commands_reviewed))]

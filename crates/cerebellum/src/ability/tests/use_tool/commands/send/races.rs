@@ -1,3 +1,9 @@
+use std::{
+    future::{poll_fn, Future},
+    pin::Pin,
+    task::Poll,
+};
+
 use super::{
     review::{cancel, start},
     *,
@@ -96,6 +102,110 @@ async fn revoke_allow_from_feed(f: &Fixture, allow: &str) {
     assert_eq!(confirmation["outcome"], "revoked");
 }
 
+async fn poll_once<T>(mut future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
+    poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn allow_revoke_feed_waits_for_the_native_send_before_confirming() {
+    let (fake, entered, release) = pause_adapter(Send, true);
+    let f = rig_for(&fake, false);
+    let allow = add(&f, Effect::Allow).await;
+    let (_writer, mut outgoing) = start(&f, SEND).await;
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .unwrap();
+
+    let revoke = revoke_allow_from_feed(&f, &allow);
+    tokio::pin!(revoke);
+    assert!(
+        poll_once(revoke.as_mut()).await.is_pending(),
+        "confirmed during Send"
+    );
+    assert!(f
+        .planes
+        .management
+        .email_rules
+        .list(Some(AGENT))
+        .await
+        .unwrap()
+        .is_empty());
+
+    release.send(()).unwrap();
+    tokio::time::timeout(HANG_GUARD, revoke).await.unwrap();
+    assert_eq!(receive(&mut outgoing).await.1["result"]["status"], "sent");
+    writes(&fake, 1, 0);
+}
+
+#[tokio::test]
+async fn stuck_native_send_is_reported_uncertain_when_the_revoke_bound_expires() {
+    let (fake, entered, release) = pause_adapter(Send, true);
+    let f = rig_for(&fake, false);
+    let allow = add(&f, Effect::Allow).await;
+    let (_writer, mut outgoing) = start(&f, SEND).await;
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .unwrap();
+    tokio::time::pause();
+
+    let revoke = revoke_allow_from_feed(&f, &allow);
+    tokio::pin!(revoke);
+    assert!(poll_once(revoke.as_mut()).await.is_pending());
+    tokio::time::advance(Duration::from_millis(600)).await;
+    assert!(poll_once(revoke.as_mut()).await.is_pending());
+    tokio::time::advance(Duration::from_millis(101)).await;
+    assert!(
+        poll_once(revoke.as_mut()).await.is_ready(),
+        "withdrawal still waiting after its bound"
+    );
+
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(reply["result"]["status"], "uncertain");
+    assert_eq!(reply["effect_status"], "effect_indeterminate");
+    assert_audit(&f, "uncertain", None).await;
+    release.send(()).unwrap();
+    writes(&fake, 1, 0);
+}
+
+#[tokio::test]
+async fn a_matching_block_is_visible_while_its_save_waits_for_send() {
+    let (fake, entered, release) = pause_adapter(Send, true);
+    let f = rig_for(&fake, false);
+    add(&f, Effect::Allow).await;
+    let (_writer, mut outgoing) = start(&f, SEND).await;
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .unwrap();
+
+    let block = add(&f, Effect::Block);
+    tokio::pin!(block);
+    assert!(poll_once(block.as_mut()).await.is_pending());
+    let rules = f
+        .planes
+        .management
+        .email_rules
+        .list(Some(AGENT))
+        .await
+        .unwrap();
+    assert!(rules.iter().any(|rule| rule.effect == Effect::Block));
+    let reply = exchange(
+        &f,
+        raw(
+            CHANNEL,
+            8,
+            command("send", SEND, "", Some("send-after-block")),
+        ),
+    )
+    .await
+    .1;
+    assert_eq!(reply["outcome"], "blocked_by_rule");
+    writes(&fake, 1, 0);
+
+    release.send(()).unwrap();
+    tokio::time::timeout(HANG_GUARD, block).await.unwrap();
+    assert_eq!(receive(&mut outgoing).await.1["result"]["status"], "sent");
+}
+
 #[tokio::test]
 async fn confirmed_allow_withdrawal_prevents_issue_but_never_recalls_an_issued_send() {
     for (after_issue, replacement) in [(false, false), (false, true), (true, false)] {
@@ -108,13 +218,19 @@ async fn confirmed_allow_withdrawal_prevents_issue_but_never_recalls_an_issued_s
             .await
             .unwrap();
         assert_eq!(fake.terminal().witness.committed(), after_issue);
-        tokio::time::timeout(HANG_GUARD, revoke_allow_from_feed(&f, &allow))
-            .await
-            .unwrap();
+        let revoke = revoke_allow_from_feed(&f, &allow);
+        tokio::pin!(revoke);
+        if after_issue {
+            assert!(poll_once(revoke.as_mut()).await.is_pending());
+            release.send(()).unwrap();
+        }
+        tokio::time::timeout(HANG_GUARD, revoke).await.unwrap();
         if replacement {
             assert_ne!(add(&f, Effect::Allow).await, allow);
         }
-        release.send(()).unwrap();
+        if !after_issue {
+            release.send(()).unwrap();
+        }
         let reply = receive(&mut outgoing).await.1;
         let outcome = if after_issue {
             assert_eq!(reply["result"]["status"], "sent");
@@ -151,10 +267,9 @@ async fn a_covered_send_requires_drain_readiness_at_the_issue_callback() {
     assert_audit(&f, "withdrawn", None).await;
 }
 
-async fn revoke_mail_ability(f: &Fixture) {
+async fn revoke_mail_ability(f: &Fixture, agent: &str, channel: u16) {
     use subc_protocol::{peer::OperatorApp, BindIdentity, Principal, RouteTarget};
 
-    let channel = CHANNEL + 1;
     let mut facts = crate::AcceptedBindFacts::from_bind(
         &BindIdentity::new("test", "settings"),
         Some(Principal::Direct),
@@ -173,7 +288,7 @@ async fn revoke_mail_ability(f: &Fixture) {
             7,
             serde_json::to_vec(&json!({
                 "method": "ability_access.revoke",
-                "params": {"agent_id": AGENT, "ability": MAIL_DRAFTS},
+                "params": {"agent_id": agent, "ability": MAIL_DRAFTS},
             }))
             .unwrap(),
         ),
@@ -183,7 +298,7 @@ async fn revoke_mail_ability(f: &Fixture) {
     assert_eq!(reply, json!({"result":{"state":"none"}}));
     assert!(f
         .store()
-        .snapshot(AGENT, MAIL_DRAFTS)
+        .snapshot(agent, MAIL_DRAFTS)
         .unwrap()
         .row
         .is_none());
@@ -199,6 +314,13 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
         ] {
             let (fake, paused, release) = pause_adapter(stage, after_issue);
             let f = rig_for(&fake, false);
+            let other = "another-fonso";
+            if after_issue {
+                let mut row = f.store().snapshot(AGENT, MAIL_DRAFTS).unwrap().row.unwrap();
+                row.agent_id = other.into();
+                let stamp = f.store().snapshot(other, MAIL_DRAFTS).unwrap().stamp;
+                assert!(f.store().compare_and_write(row, stamp).unwrap().is_some());
+            }
             if event == Send {
                 add(&f, Effect::Allow).await;
             }
@@ -211,13 +333,54 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
                 .await
                 .unwrap();
             assert_eq!(fake.terminal().witness.committed(), after_issue);
-            tokio::time::timeout(HANG_GUARD, revoke_mail_ability(&f))
+            let revoke = revoke_mail_ability(&f, AGENT, CHANNEL + 1);
+            tokio::pin!(revoke);
+            if after_issue {
+                tokio::time::timeout(
+                    HANG_GUARD,
+                    poll_fn(|cx| {
+                        assert!(
+                            revoke.as_mut().poll(cx).is_pending(),
+                            "Settings confirmed during the Apple Event"
+                        );
+                        if f.store()
+                            .snapshot(AGENT, MAIL_DRAFTS)
+                            .unwrap()
+                            .row
+                            .is_none()
+                        {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    }),
+                )
                 .await
                 .unwrap();
+                assert!(matches!(
+                    f.store()
+                        .resolve_named(
+                            AGENT,
+                            "@cortexkit/ability-mail",
+                            || Ok::<_, ()>(Some(())),
+                            |_| Default::default(),
+                            |_| {},
+                        )
+                        .unwrap(),
+                    crate::ability_grants::NamedResolution::Resolved { .. }
+                ));
+                tokio::time::timeout(HANG_GUARD, revoke_mail_ability(&f, other, CHANNEL + 2))
+                    .await
+                    .unwrap();
+                release.send(()).unwrap();
+            }
+            tokio::time::timeout(HANG_GUARD, revoke).await.unwrap();
             if regrant {
                 seed(&f);
             }
-            release.send(()).unwrap();
+            if !after_issue {
+                release.send(()).unwrap();
+            }
             let reply = receive(&mut outgoing).await.1;
             let steps = fake.steps();
             let outcome = if after_issue {

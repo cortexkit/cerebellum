@@ -190,6 +190,7 @@ struct State {
 pub(crate) struct Store {
     storage: Storage,
     state: Mutex<State>,
+    pub(crate) handoffs: std::sync::Arc<crate::mail_handoffs::Registry>,
 }
 
 impl Default for Store {
@@ -203,6 +204,7 @@ impl Store {
         Self {
             storage,
             state: Mutex::default(),
+            handoffs: Default::default(),
         }
     }
 
@@ -336,6 +338,16 @@ impl Store {
             }
         }
         saved?;
+        let drain = self.handoffs.for_rule_save(
+            add.agent_id,
+            replaced
+                .as_ref()
+                .filter(|row| row.effect == Effect::Allow)
+                .map(|row| row.rule_id.as_str()),
+            &created,
+        );
+        drop(state);
+        drain.wait().await;
         Ok(created)
     }
 
@@ -354,6 +366,11 @@ impl Store {
                 // Only a directory sync lets us confirm that absence.
                 self.storage.sync_present_store()?;
             }
+            // A concurrent revoke may have removed the Allow but not yet
+            // finished waiting for the Send it covered.
+            let drain = self.handoffs.for_allow(id);
+            drop(state);
+            drain.wait().await;
             return Ok(Removal::NotFound);
         };
         if rows[index].effect == Effect::Block && check != DenialCheck::Device {
@@ -371,6 +388,11 @@ impl Store {
             state.withdraw_reviews(&removed);
         }
         saved.map_err(AddError::ordinary)?;
+        let drain = (removed.effect == Effect::Allow).then(|| self.handoffs.for_allow(id));
+        drop(state);
+        if let Some(drain) = drain {
+            drain.wait().await;
+        }
         Ok(Removal::Removed)
     }
 

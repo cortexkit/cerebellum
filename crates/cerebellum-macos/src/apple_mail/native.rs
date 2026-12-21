@@ -170,27 +170,27 @@ impl Desc {
         })
     }
 
-    pub(super) fn send(
+    pub(super) fn send<T>(
         &self,
         timeout: Ticks,
-        on_issue: impl FnOnce() -> Result<(), MailError>,
+        on_issue: impl FnOnce() -> Result<T, MailError>,
     ) -> Result<Self, MailError> {
         // Wait for a reply, without requesting interaction, switching layers, reconnecting,
         // or recording the event in a script recorder.
         const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
         let mut reply = Self::empty();
-        on_issue()?;
+        let handoff = on_issue()?;
         // SAFETY: the event is already constructed and the reply is initialized. The mode
         // asks for a synchronous reply and timeout cannot be zero or an unbounded sentinel.
-        status(unsafe { AESendMessage(&self.0, &mut reply.0, MODE, timeout.0) }).map_err(
-            |status| {
-                if status == -1728 {
-                    MailError::ObjectGone
-                } else {
-                    MailError::Transport(status)
-                }
-            },
-        )?;
+        let result = unsafe { AESendMessage(&self.0, &mut reply.0, MODE, timeout.0) };
+        drop(handoff);
+        status(result).map_err(|status| {
+            if status == -1728 {
+                MailError::ObjectGone
+            } else {
+                MailError::Transport(status)
+            }
+        })?;
         Ok(reply)
     }
 
