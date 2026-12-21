@@ -4208,9 +4208,9 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         let declarations = declarations.as_object_mut().unwrap();
         assert!(declarations.remove("callosum").is_some());
         assert!(declarations.is_empty());
-        // Pin the one ordered addition; the previous full-byte digests still
-        // pin every field of the resulting predecessor.
-        let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
+        // Strip permission guidance before checking the predecessor's bytes.
+        // The grant-revoke declaration was also added after those pins.
+        let provides = crate::permission_setup::historical_provides(&mut manifest);
         let revoke = provides
             .iter()
             .position(|capability| capability == crate::permissions::CAPABILITY)

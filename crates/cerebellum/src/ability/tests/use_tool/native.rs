@@ -1,5 +1,101 @@
 use super::*;
 
+use crate::{ability_helper::PermissionStatus, permission_setup as setup};
+use tokio::sync::oneshot;
+
+enum SetupCall {
+    Show(
+        setup::Feature,
+        Vec<setup::Permission>,
+        oneshot::Sender<Result<(setup::RequestId, u64), setup::Error>>,
+    ),
+    Withdraw(setup::RequestId),
+}
+
+struct SetupBackend(mpsc::UnboundedSender<SetupCall>);
+
+impl setup::Backend for SetupBackend {
+    fn setup_show(
+        &self,
+        feature: setup::Feature,
+        permissions: Vec<setup::Permission>,
+    ) -> setup::Reply<'_, (setup::RequestId, u64)> {
+        Box::pin(async move {
+            let (send, receive) = oneshot::channel();
+            self.0
+                .send(SetupCall::Show(feature, permissions, send))
+                .map_err(|_| setup::Error::NotSent)?;
+            receive.await.map_err(|_| setup::Error::OutcomeUnknown)?
+        })
+    }
+
+    fn setup_withdraw(&self, id: setup::RequestId) -> setup::Reply<'_, ()> {
+        Box::pin(async move {
+            self.0
+                .send(SetupCall::Withdraw(id))
+                .map_err(|_| setup::Error::NotSent)
+        })
+    }
+}
+
+#[tokio::test]
+async fn permission_setup_standing_head_grant_needs_no_card_and_never_awaits_daemon() {
+    let mut fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
+    let (reader, status) = AbilityPlane::for_permission_setup_test();
+    Arc::get_mut(&mut fixture.planes.management)
+        .unwrap()
+        .abilities = reader;
+    fixture.head();
+    fixture.seed(AGENT);
+    let (send, mut calls) = mpsc::unbounded_channel();
+    fixture.planes.permission_setup =
+        Arc::new(setup::Signals::new(Some(Arc::new(SetupBackend(send)))));
+    let bound = std::time::Duration::from_secs(2);
+    let refusal = json!({
+        "outcome": "permission_missing",
+        "message": "the ability token is unavailable",
+        "ability_progress": {"host_calls": 1, "acted": false},
+    });
+
+    for service_reply in [
+        Err(setup::Error::Refused {
+            code: "desktop_unavailable".into(),
+        }),
+        Ok((setup::RequestId("calendar-request".into()), 300_000)),
+    ] {
+        let reply = tokio::time::timeout(bound, fixture.calendar(None))
+            .await
+            .expect("tool reply does not wait for setup_show");
+        assert_eq!(reply, refusal);
+        let Some(SetupCall::Show(feature, permissions, resolve)) =
+            tokio::time::timeout(bound, calls.recv())
+                .await
+                .expect("standing head grant should signal without a card")
+        else {
+            panic!("expected a setup_show call");
+        };
+        assert_eq!(feature, setup::Feature::Calendar);
+        assert_eq!(permissions, [setup::Permission::Calendars]);
+        // The helper and tool can finish successfully before the daemon has
+        // returned the show id. Withdrawal must still use that id.
+        if service_reply.is_ok() {
+            status(PermissionStatus::Granted);
+            let reply = tokio::time::timeout(bound, fixture.calendar(None))
+                .await
+                .unwrap();
+            assert_eq!(reply["result"], json!({"items":[]}));
+        }
+        resolve
+            .send(service_reply)
+            .expect("setup_show is still pending after the tool replied");
+    }
+    let Some(SetupCall::Withdraw(id)) = tokio::time::timeout(bound, calls.recv()).await.unwrap()
+    else {
+        panic!("expected a setup_withdraw call");
+    };
+    assert_eq!(id, setup::RequestId("calendar-request".into()));
+}
+
 const BUILTINS: [(Token, &str, &str); 5] = [
     (Token::Calendar, CALENDAR, "calendars.list"),
     (

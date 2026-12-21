@@ -55,6 +55,17 @@ pub const LATE_RESULTS_CAPABILITY: &str = "late-results/v1";
 /// head session's turn ended and that session's cursor badge should go.
 pub const SESSION_TURN_ENDED_CAPABILITY: &str = "session-turn-ended/v1";
 
+pub(super) fn declare_permission_setup(manifest: &mut ModuleManifest, computer_admitted: bool) {
+    let provides = crate::permission_setup::provides(
+        cfg!(target_os = "macos"),
+        computer_admitted,
+        cfg!(macos_ability_readers_reviewed),
+    );
+    if let Some(capabilities) = &mut manifest.capabilities {
+        capabilities.provides.extend(provides);
+    }
+}
+
 pub fn browser_wire_tools() -> Vec<Tool> {
     crate::browser::tool_definitions()
         .into_iter()

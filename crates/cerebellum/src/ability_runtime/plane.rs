@@ -436,6 +436,7 @@ impl<'a> PlaneCall<'a> {
             // commitment before its first input, so an unmarked witness after this
             // point means nothing was dispatched.
             call.commit_point_follows();
+            let setup_cancel = cancel.clone();
             let context = computer_capability::ServeContext {
                 cancel,
                 // The durable agent identity, taken from the accepted bind
@@ -489,6 +490,15 @@ impl<'a> PlaneCall<'a> {
                 .await;
             if self.suppressed(false) {
                 return SeamOutcome::Suppressed;
+            }
+            if cfg!(target_os = "macos") && self.inner.is_none() && !setup_cancel.is_cancelled() {
+                if let Ok(reply) = &result {
+                    planes.permission_setup.observe(
+                        accepted_facts,
+                        crate::permission_setup::Feature::ComputerUse,
+                        || computer_capability::setup_observation(servable.capability(), reply),
+                    );
+                }
             }
             return SeamOutcome::from_plane(
                 result,

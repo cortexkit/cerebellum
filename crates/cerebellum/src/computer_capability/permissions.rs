@@ -16,7 +16,10 @@ use cerebellum_computer::platform::{
 use cerebellum_computer::platform::{PermissionLivenessProbe, PermissionProbeResult};
 use serde_json::{json, Value};
 
-use crate::blocking_permits::PermitPool;
+use crate::{
+    blocking_permits::PermitPool,
+    permission_setup::{Observation, Permission},
+};
 
 pub(super) struct CallPermissions {
     startup: PermissionLivenessReport,
@@ -192,6 +195,69 @@ fn required_services(capability: ComputerCapability) -> Result<Vec<PermissionSer
         services.push(PermissionService::Accessibility);
     }
     Ok(services)
+}
+
+pub(crate) fn setup_observation(
+    capability: ComputerCapability,
+    reply: &Value,
+) -> Option<Observation> {
+    match reply["outcome"].as_str()? {
+        // A missing attribution, failed probe or grant pending relaunch does
+        // not name a permission the person needs to turn on.
+        "permission_missing" if reply["detail"]["state"] == "unavailable" => {
+            let permission = match reply["detail"]["permission"].as_str()? {
+                "accessibility" => Permission::Accessibility,
+                "screen_recording" => Permission::ScreenRecording,
+                "input_monitoring" => Permission::InputMonitoring,
+                _ => return None,
+            };
+            Some(Observation::Missing(permission))
+        }
+        "accessibility_permission_unavailable" => {
+            Some(Observation::Missing(Permission::Accessibility))
+        }
+        // A read with no visible state can report completion and a reason.
+        // Only a named permission refusal is actionable in that envelope.
+        "completed"
+            if capability == ComputerCapability::ReadState && reply.get("reason").is_some() =>
+        {
+            (reply["reason"] == "accessibility_not_permitted")
+                .then_some(Observation::Missing(Permission::Accessibility))
+        }
+        "completed"
+            if capability == ComputerCapability::ReadState
+                && reply["image_unavailable"]["reason"] == "screen_recording_not_live" =>
+        {
+            Some(Observation::Missing(Permission::ScreenRecording))
+        }
+        "completed" | "already_running" | "launched" | "launched_no_window" => {
+            let mut permissions = Vec::new();
+            for service in required_services(capability).ok()? {
+                let permission = match service {
+                    PermissionService::Accessibility | PermissionService::PostEvent => {
+                        Permission::Accessibility
+                    }
+                    PermissionService::ScreenRecording => Permission::ScreenRecording,
+                    PermissionService::InputMonitoring | PermissionService::RawHidObservation => {
+                        Permission::InputMonitoring
+                    }
+                };
+                if !permissions.contains(&permission) {
+                    permissions.push(permission);
+                }
+            }
+            // Screen Recording is optional for the semantic read. Only an
+            // image in the reply proves this read also used that permission.
+            if capability == ComputerCapability::ReadState
+                && reply["image"]["image_id"].is_string()
+                && !permissions.contains(&Permission::ScreenRecording)
+            {
+                permissions.push(Permission::ScreenRecording);
+            }
+            Some(Observation::Succeeded(permissions))
+        }
+        _ => None,
+    }
 }
 
 fn refuse_missing(

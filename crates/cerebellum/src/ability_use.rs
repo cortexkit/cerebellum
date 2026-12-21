@@ -178,6 +178,11 @@ pub(super) async fn handle(
     if reply.get("outcome").is_some() {
         audit.progress.annotate_failure(&mut reply);
     }
+    if let Some(feature) = audit.setup_feature {
+        planes.permission_setup.observe(facts, feature, || {
+            crate::permission_setup::reader_observation(feature, &reply)
+        });
+    }
     let h = &frame.header;
     crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
 }
@@ -348,6 +353,12 @@ impl Call<'_> {
             self.cancel.clone(),
         )?;
         crate::grant_enforcement::track_invocation(&guard);
+        if self.planes.management.abilities.platform == cerebellum_ability::tokens::Platform::MacOs
+        {
+            if let values::PreparedInput::Native(call) = &prepared {
+                audit.setup_feature = Some(call.setup_feature());
+            }
+        }
         let result =
             Box::pin(self.invoke(prepared, operation, selected, &guard, &mut audit.progress))
                 .await?;
@@ -572,6 +583,7 @@ struct Audit {
     operation: Option<String>,
     progress: Progress,
     stamp: Option<Stamp>,
+    setup_feature: Option<crate::permission_setup::Feature>,
 }
 
 impl Audit {

@@ -159,6 +159,7 @@ mod open_app_history;
 pub mod outlook_guard;
 mod permission_cards;
 mod permission_scope;
+mod permission_setup;
 mod permissions;
 mod private_content;
 #[cfg(test)]
@@ -914,6 +915,7 @@ fn build_manifest_with_computer_plane_and_provenance(
     if let Some(tool) = flat_tools::computer_tool(&admitted_names) {
         tools.push(tool);
     }
+    manifest::declare_permission_setup(&mut manifest, !admitted_names.is_empty());
     manifest
 }
 
@@ -3165,6 +3167,7 @@ impl CancelHandle {
 pub struct Planes {
     agent_data: Arc<agent_data::Participant>,
     catalog: Option<Arc<ability_catalog::Consumer>>,
+    permission_setup: Arc<permission_setup::Signals>,
     #[cfg(test)]
     route_test_handler: Option<RouteTestHandler>,
     /// A cursor coordinator for the frame loop's end signals, on every
