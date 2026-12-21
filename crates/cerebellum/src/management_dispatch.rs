@@ -3,7 +3,6 @@ use super::*;
 pub(crate) mod ability_access;
 pub(crate) mod browser_detect;
 pub(crate) mod operator_confirmation;
-#[cfg(test)]
 mod permission_status;
 
 /// Whether the management dispatcher has an explicit arm for this operation.
@@ -14,6 +13,7 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         || permissions::is_operation(name)
         || ability_access::is_operation(name)
         || name == management::DETECT_BROWSER
+        || name == permission_status::METHOD
         || matches!(
             name,
             management::OPEN_TARGET
@@ -263,6 +263,9 @@ pub(super) async fn handle_management_request_observed(
     let method = object.get("method").and_then(Value::as_str);
     if method == Some(image_handles::RESOLVE) && !private_content::is_broca(&facts.principal) {
         return deny_image_resolve(writer, (ver, channel, epoch, corr)).await;
+    }
+    if method == Some(permission_status::METHOD) {
+        return Box::pin(permission_status::serve(&frame, writer, facts, planes)).await;
     }
     // Older clients may still send origin with a retired ability request.
     // Report the retired method rather than rejecting its request fields.

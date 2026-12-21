@@ -8,10 +8,20 @@ use subc_protocol::{Frame, FrameType};
 use tokio::sync::mpsc;
 
 use super::ability_access;
-use crate::{AcceptedBindFacts, ModuleError, RouteSurface, TerminalArbiter};
+use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface, TerminalArbiter};
 
 #[cfg(target_os = "macos")]
 mod macos;
+
+pub(super) const METHOD: &str = "permission.status";
+const ALL_FEATURES: &[&str] = &[
+    "computer-use",
+    "calendar",
+    "reminders",
+    "contacts",
+    "mail",
+    "messages",
+];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Row {
@@ -61,8 +71,11 @@ impl Row {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum State {
+    #[cfg(any(test, target_os = "macos"))]
     Granted,
+    #[cfg(any(test, target_os = "macos"))]
     Denied,
+    #[cfg(any(test, target_os = "macos"))]
     NotRequested,
     Unavailable,
     Unknown,
@@ -157,7 +170,7 @@ fn bounded_rows<'de, D: de::Deserializer<'de>>(
 fn requested_rows(body: &[u8], supported_features: &[&str]) -> Result<Vec<Row>, ()> {
     let body = std::str::from_utf8(body).map_err(|_| ())?;
     let Object(request) = serde_json::from_str::<Object<Request>>(body).map_err(|_| ())?;
-    if request.method != "permission.status" {
+    if request.method != METHOD {
         return Err(());
     }
     let Object(Params { rows: pairs }) = request.params;
@@ -182,6 +195,18 @@ struct StatusRow {
     state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
     relaunch_required: Option<bool>,
+}
+
+impl StatusRow {
+    fn new(row: Row, state: State, relaunch_required: Option<bool>) -> Self {
+        let (feature, permission) = row.pair();
+        Self {
+            feature,
+            permission,
+            state,
+            relaunch_required,
+        }
+    }
 }
 
 async fn collect_status<F>(rows: Vec<Row>, probe: impl FnOnce(Vec<Row>) -> F) -> Result<Value, ()>
@@ -211,32 +236,52 @@ where
     let statuses = rows
         .into_iter()
         .map(|row| {
-            let (feature, permission) = row.pair();
             let (state, relaunch_required) = if row.full_disk_access() {
                 (State::Unknown, None)
             } else {
                 let reading = by_row.remove(&row).ok_or(())?;
                 (reading.state, reading.relaunch_required)
             };
-            Ok(StatusRow {
-                feature,
-                permission,
-                state,
-                relaunch_required,
-            })
+            Ok(StatusRow::new(row, state, relaunch_required))
         })
         .collect::<Result<Vec<_>, ()>>()?;
     Ok(json!({"result": {"rows": statuses}}))
 }
 
+pub(super) async fn serve(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    facts: &AcceptedBindFacts,
+    _planes: &Planes,
+) -> Result<(), ModuleError> {
+    #[cfg(all(test, not(target_os = "macos")))]
+    if let Ok(probe) = tests::entry::PROBE.try_with(|probe| *probe) {
+        return handle(
+            frame,
+            writer,
+            facts,
+            ALL_FEATURES,
+            Some(|rows| std::future::ready(probe(rows))),
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    let probe = Some(|rows| macos::probe(_planes.computer.as_deref().ok(), rows));
+    #[cfg(not(target_os = "macos"))]
+    let probe = None::<fn(Vec<Row>) -> std::future::Ready<Result<Vec<Reading>, ()>>>;
+
+    handle(frame, writer, facts, ALL_FEATURES, probe).await
+}
+
 /// Serve a management request using the daemon's accepted bind facts.
-/// The backend supplies only attributed, read-only evidence for the rows it receives.
-pub(super) async fn handle<F>(
+/// Without a platform backend, every valid row is unavailable.
+async fn handle<F>(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
     facts: &AcceptedBindFacts,
     supported_features: &[&str],
-    probe: impl FnOnce(Vec<Row>) -> F,
+    probe: Option<impl FnOnce(Vec<Row>) -> F>,
 ) -> Result<(), ModuleError>
 where
     F: Future<Output = Result<Vec<Reading>, ()>>,
@@ -260,9 +305,18 @@ where
         } else {
             match requested_rows(&frame.body, supported_features) {
                 Err(()) => ability_access::refusal("invalid_request"),
-                Ok(rows) => collect_status(rows, probe)
-                    .await
-                    .unwrap_or_else(|()| ability_access::refusal("backend_unavailable")),
+                Ok(rows) => match probe {
+                    Some(probe) => collect_status(rows, probe)
+                        .await
+                        .unwrap_or_else(|()| ability_access::refusal("backend_unavailable")),
+                    None => {
+                        let rows: Vec<_> = rows
+                            .into_iter()
+                            .map(|row| StatusRow::new(row, State::Unavailable, None))
+                            .collect();
+                        json!({"result": {"rows": rows}})
+                    }
+                },
             }
         };
         if stopped() {

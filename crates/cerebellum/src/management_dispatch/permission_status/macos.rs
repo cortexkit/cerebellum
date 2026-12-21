@@ -32,7 +32,13 @@ pub(super) async fn probe(
     rows: Vec<Row>,
 ) -> Result<Vec<Reading>, ()> {
     read(rows, |needs| async move {
-        plane.ok_or(())?.setup_readings(needs).await
+        match plane {
+            Some(plane) => plane.setup_readings(needs).await,
+            None => Ok(needs
+                .into_iter()
+                .map(|need| (need, SetupPermissionStatus::Unknown))
+                .collect()),
+        }
     })
     .await
 }
@@ -69,6 +75,19 @@ mod tests {
     use super::*;
     use crate::management_dispatch::permission_status::collect_status;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_missing_computer_plane_cannot_attribute_a_main_process_grant() {
+        let response = collect_status(vec![Row::Accessibility], |rows| probe(None, rows))
+            .await
+            .unwrap();
+        assert_eq!(
+            response,
+            json!({"result":{"rows":[
+                {"feature":"computer-use","permission":"accessibility","state":"unknown"}
+            ]}})
+        );
+    }
 
     #[tokio::test]
     async fn a_checklist_for_readers_needs_no_computer_or_personal_data() {

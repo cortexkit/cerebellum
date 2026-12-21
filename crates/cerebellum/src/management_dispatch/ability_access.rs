@@ -64,7 +64,9 @@ pub(crate) fn dispatch_before_session(frame: &Frame, facts: &AcceptedBindFacts) 
                 .ok()
                 .is_some_and(|body| {
                     body["method"].as_str().is_some_and(|method| {
-                        is_operation(method) || method == crate::management::DETECT_BROWSER
+                        is_operation(method)
+                            || method == crate::management::DETECT_BROWSER
+                            || method == super::permission_status::METHOD
                     })
                 }))
 }

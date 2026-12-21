@@ -11,19 +11,14 @@ use super::*;
 use crate::terminal_arbiter::TerminalCause;
 use cerebellum_core::identity::PairedDevice;
 
+// The management harness constructs the native computer plane on macOS and
+// would run startup preflights. The provider has separate pure macOS tests.
+#[cfg(not(target_os = "macos"))]
+pub(super) mod entry;
 mod vectors;
 
 const POSITIVE_REQUEST: &[u8] = br#"{"method":"permission.status","params":{"rows":[{"feature":"computer-use","permission":"accessibility"}]}}"#;
 const POSITIVE_RESPONSE: &[u8] = br#"{"result":{"rows":[{"feature":"computer-use","permission":"accessibility","state":"granted","relaunch_required":false}]}}"#;
-const ALL_FEATURES: &[&str] = &[
-    "computer-use",
-    "calendar",
-    "reminders",
-    "contacts",
-    "mail",
-    "messages",
-];
-
 fn desktop() -> AcceptedBindFacts {
     let mut facts = AcceptedBindFacts::from_bind(
         &BindIdentity::new("", ""),
@@ -67,7 +62,7 @@ where
     F: Future<Output = Result<Vec<Reading>, ()>>,
 {
     let (writer, mut outgoing) = mpsc::channel(2);
-    handle(frame, &writer, caller, supported_features, probe)
+    handle(frame, &writer, caller, supported_features, Some(probe))
         .await
         .unwrap();
     let reply = outgoing.try_recv().expect("one terminal response");
@@ -213,7 +208,7 @@ async fn only_management_request_frames_are_processed() {
     control.header.channel = 0;
     let (writer, mut outgoing) = mpsc::channel(1);
     for frame in [response, control] {
-        handle(&frame, &writer, &desktop(), ALL_FEATURES, no_probe)
+        handle(&frame, &writer, &desktop(), ALL_FEATURES, Some(no_probe))
             .await
             .unwrap();
         assert!(matches!(
@@ -346,7 +341,7 @@ async fn cancelled_requests_do_not_probe_or_emit_a_second_reply() {
         assert!(TerminalArbiter::current()
             .unwrap()
             .stop(TerminalCause::Cancelled));
-        handle(&frame, &writer, &caller, ALL_FEATURES, no_probe)
+        handle(&frame, &writer, &caller, ALL_FEATURES, Some(no_probe))
             .await
             .unwrap();
     })
@@ -361,11 +356,11 @@ async fn cancelled_requests_do_not_probe_or_emit_a_second_reply() {
             &writer,
             &caller,
             ALL_FEATURES,
-            move |rows| async move {
+            Some(move |rows| async move {
                 assert_eq!(rows, [Row::Accessibility]);
                 entered.send(()).unwrap();
                 future::pending::<Result<Vec<Reading>, ()>>().await
-            },
+            }),
         );
         let cancel = async {
             pending.await.unwrap();
@@ -381,17 +376,23 @@ async fn cancelled_requests_do_not_probe_or_emit_a_second_reply() {
     assert!(outgoing.try_recv().is_err());
 
     TerminalArbiter::scope_for_test(frame.clone(), async {
-        handle(&frame, &writer, &caller, ALL_FEATURES, |rows| async move {
-            assert_eq!(rows, [Row::Accessibility]);
-            assert!(TerminalArbiter::current()
-                .unwrap()
-                .stop(TerminalCause::Cancelled));
-            Ok(vec![reading(
-                Row::Accessibility,
-                State::Granted,
-                Some(false),
-            )])
-        })
+        handle(
+            &frame,
+            &writer,
+            &caller,
+            ALL_FEATURES,
+            Some(|rows| async move {
+                assert_eq!(rows, [Row::Accessibility]);
+                assert!(TerminalArbiter::current()
+                    .unwrap()
+                    .stop(TerminalCause::Cancelled));
+                Ok(vec![reading(
+                    Row::Accessibility,
+                    State::Granted,
+                    Some(false),
+                )])
+            }),
+        )
         .await
         .unwrap();
     })

@@ -400,12 +400,12 @@ fn missing_permission_remedy(service: PermissionService) -> String {
     format!("Verify that {facility} is available in the active Linux desktop session")
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use cerebellum_computer::platform::native::{
     probe_setup_permissions, SetupPermission, SetupPermissionStatus,
 };
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 impl super::RunningComputerPlane {
     /// Settings must never reuse the positive action cache. Look up only the
     /// requested services and hold the work slot even if the caller goes away.
