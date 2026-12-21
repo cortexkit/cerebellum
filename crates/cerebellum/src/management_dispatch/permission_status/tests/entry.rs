@@ -95,6 +95,30 @@ async fn management_refuses_head_paired_and_flow_routes_without_a_probe() {
 }
 
 #[tokio::test]
+async fn permission_status_refuses_a_worker_without_resolving_its_parent() {
+    use crate::{cingulate_client::worker_vectors::worker_stamp, permission_scope::test_support};
+
+    let stamp = worker_stamp();
+    let worker = AcceptedBindFacts {
+        principal: Some(stamp.owner.clone()),
+        ..unstamped()
+    }
+    .with_scope(Some(stamp));
+    let planes = planes(worker);
+    let (_, requests) = test_support::describe(&planes, test_support::live_head());
+
+    let reply = PROBE
+        .scope(unexpected_probe, route_call(&planes, POSITIVE_REQUEST))
+        .await;
+    assert_eq!(reply, json!({"outcome": "operator_authority_required"}));
+    let requests = requests.lock().unwrap();
+    assert!(
+        requests.is_empty(),
+        "permission.status looked up the worker's parent: {requests:?}"
+    );
+}
+
+#[tokio::test]
 async fn management_rejects_malformed_permission_batches_before_a_probe() {
     let planes = planes(desktop());
     let cases: &[(&str, &[u8])] = &[
