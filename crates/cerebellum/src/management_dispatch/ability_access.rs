@@ -20,7 +20,7 @@ use crate::ability_catalog::{reconcile, wording::refusal_text};
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest, Target},
     turn_on::AbilityVersion,
-    AccessState, GrantRow, NamedResolution, StoreError,
+    AbilityGrants, AccessState, GrantRow, NamedResolution, Snapshot, StoreError,
 };
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface, TerminalArbiter};
 
@@ -131,8 +131,11 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
 
 struct Params<'a> {
     agent_id: &'a str,
+    /// Empty for the list operations and for a grant in the `items` form.
     ability: &'a str,
     grant: Option<GrantParams<'a>>,
+    /// A grant of several abilities under one operator confirmation.
+    items: Option<Vec<GrantItem<'a>>>,
 }
 
 struct GrantParams<'a> {
@@ -140,11 +143,27 @@ struct GrantParams<'a> {
     picks: BTreeMap<String, Vec<String>>,
 }
 
+/// One ability of a grant in the `items` form, shaped like the single form.
+struct GrantItem<'a> {
+    ability: &'a str,
+    grant: GrantParams<'a>,
+}
+
+/// Advertises that `ability_access.grant` accepts `params.items`.
+pub(crate) const GRANT_ITEMS_CAPABILITY: &str = "ability-access-grant-items/v1";
+
+/// The most abilities one `items` grant may turn on.
+const MAX_GRANT_ITEMS: usize = 16;
+
 impl<'a> Params<'a> {
     fn parse(method: &str, request: &'a Map<String, Value>) -> Result<Self, Value> {
         let params = member(request, "params", "/params", Value::as_object)?;
+        // A grant names its abilities either in `items` or as one top-level
+        // ability, never both: the other form's members are unknown fields.
+        let batch = method == GRANT && params.contains_key("items");
         let allowed: &[_] = match method {
             LIST | GUIDES => &["agent_id"],
+            GRANT if batch => &["agent_id", "items"],
             GRANT => &["agent_id", "ability", "reach_digest", "picks"],
             _ => &["agent_id", "ability"],
         };
@@ -159,6 +178,14 @@ impl<'a> Params<'a> {
         if !(1..=128).contains(&agent_id.len()) || !agent_id.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(invalid("/agent_id", "invalid_value"));
         }
+        if batch {
+            return Ok(Self {
+                agent_id,
+                ability: "",
+                grant: None,
+                items: Some(GrantItem::parse_all(params)?),
+            });
+        }
         let ability = if matches!(method, LIST | GUIDES) {
             ""
         } else {
@@ -169,24 +196,66 @@ impl<'a> Params<'a> {
             ability
         };
         let grant = (method == GRANT)
-            .then(|| GrantParams::parse(params))
+            .then(|| GrantParams::parse(params, ""))
             .transpose()?;
         Ok(Self {
             agent_id,
             ability,
             grant,
+            items: None,
         })
     }
 }
 
+impl<'a> GrantItem<'a> {
+    /// Parse `params.items`: 1 to [`MAX_GRANT_ITEMS`] objects naming distinct
+    /// abilities. Each member path is reported under its item, as `/items/0/picks`.
+    fn parse_all(params: &'a Map<String, Value>) -> Result<Vec<Self>, Value> {
+        let items = member(params, "items", "/items", Value::as_array)?;
+        if !(1..=MAX_GRANT_ITEMS).contains(&items.len()) {
+            return Err(invalid("/items", "invalid_value"));
+        }
+        let mut parsed: Vec<Self> = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let prefix = format!("/items/{index}");
+            let item = item
+                .as_object()
+                .ok_or_else(|| invalid(&prefix, "wrong_type"))?;
+            if let Some(key) = item
+                .keys()
+                .filter(|key| !["ability", "reach_digest", "picks"].contains(&key.as_str()))
+                .min()
+            {
+                return Err(invalid(pointer(&prefix, key), "unknown_field"));
+            }
+            let path = format!("{prefix}/ability");
+            let ability = member(item, "ability", &path, Value::as_str)?;
+            if !valid_ability(ability) || parsed.iter().any(|seen| seen.ability == ability) {
+                return Err(invalid(path, "invalid_value"));
+            }
+            let grant = GrantParams::parse(item, &prefix)?;
+            parsed.push(Self { ability, grant });
+        }
+        Ok(parsed)
+    }
+}
+
 impl<'a> GrantParams<'a> {
-    fn parse(params: &'a Map<String, Value>) -> Result<Self, Value> {
-        let reach_digest = member(params, "reach_digest", "/reach_digest", Value::as_str)?;
-        let picks = member(params, "picks", "/picks", Value::as_object)?;
+    /// `prefix` is the JSON pointer of the object holding the members: empty
+    /// for the single form, `/items/N` for an item.
+    fn parse(params: &'a Map<String, Value>, prefix: &str) -> Result<Self, Value> {
+        let reach_digest = member(
+            params,
+            "reach_digest",
+            &format!("{prefix}/reach_digest"),
+            Value::as_str,
+        )?;
+        let picks_path = format!("{prefix}/picks");
+        let picks = member(params, "picks", &picks_path, Value::as_object)?;
         let picks = picks
             .iter()
             .map(|(section, ids)| {
-                let path = pointer("/picks", section);
+                let path = pointer(&picks_path, section);
                 let ids = ids.as_array().ok_or_else(|| invalid(&path, "wrong_type"))?;
                 let ids = ids
                     .iter()
@@ -462,7 +531,10 @@ async fn dispatch(
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
         let abilities =
             listed_abilities(store, planes, catalog, params.agent_id, ListView::Settings)?;
-        return Ok(Some(json!({"result": {"abilities": abilities}})));
+        return Ok(Some(json!({"result": {
+            "abilities": abilities,
+            "grant_items": {"max": MAX_GRANT_ITEMS},
+        }})));
     }
     if method == GUIDES {
         let catalog = reconcile::installations(planes)?;
@@ -471,8 +543,18 @@ async fn dispatch(
         return Ok(Some(json!({"result": {"guides": guides}})));
     }
 
+    let call = grant::Call {
+        frame,
+        writer,
+        facts,
+        planes,
+        gate: gate.clone(),
+    };
+    if let Some(items) = params.items {
+        return call.run_items(store, params.agent_id, items).await;
+    }
+
     let catalog = reconcile::catalog(planes, params.ability)?;
-    let resolve = || resolve_package(planes, catalog, params.ability);
     let publish = |change| planes.calls.events.ability_access_changed(change);
     // The store owns and invalidates its pending turn-on offers under the lock.
     let invalidate_external = |_: &str| Default::default();
@@ -499,29 +581,13 @@ async fn dispatch(
         return Ok(Some(json!({"result": {"state": state.as_str()}})));
     }
 
-    let (resolved, grant) = {
-        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-        match store.resolve_named(
-            params.agent_id,
-            params.ability,
-            resolve,
-            invalidate_external,
-            publish,
-        )? {
-            NamedResolution::Resolved { ability, grant } => (ability, *grant),
-            NamedResolution::Missing(missing) => return Ok(Some(refusal(missing.code()))),
-            NamedResolution::Invalid(error) => return Ok(Some(error.reply())),
-        }
-    };
+    let (resolved, grant) =
+        match resolve_named(planes, store, catalog, params.agent_id, params.ability)? {
+            Ok(found) => found,
+            Err(reply) => return Ok(Some(reply)),
+        };
     let package = resolved.package();
     if let Some(request) = params.grant {
-        let call = grant::Call {
-            frame,
-            writer,
-            facts,
-            planes,
-            gate,
-        };
         return call
             .run(
                 store,
@@ -563,6 +629,33 @@ async fn dispatch(
         result["picks"] = surviving_ids(&offer, row, &version);
     }
     Ok(Some(json!({"result": result})))
+}
+
+/// Resolve one named ability and read its grant, holding the catalog's serving
+/// guard so the package and the grant row are read as a pair. A missing or
+/// invalid package is the refusal to reply with.
+fn resolve_named(
+    planes: &Planes,
+    store: &AbilityGrants,
+    catalog: Option<&reconcile::Reconciler>,
+    agent_id: &str,
+    ability: &str,
+) -> Result<Result<(ResolvedPackage, Snapshot), Value>, StoreError> {
+    let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+    Ok(
+        match store.resolve_named(
+            agent_id,
+            ability,
+            || resolve_package(planes, catalog, ability),
+            // The store owns and invalidates its pending turn-on offers under the lock.
+            |_: &str| Default::default(),
+            |change| planes.calls.events.ability_access_changed(change),
+        )? {
+            NamedResolution::Resolved { ability, grant } => Ok((ability, *grant)),
+            NamedResolution::Missing(missing) => Err(refusal(missing.code())),
+            NamedResolution::Invalid(error) => Err(error.reply()),
+        },
+    )
 }
 
 fn catalog_refusal(code: &str) -> Value {
