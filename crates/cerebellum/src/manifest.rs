@@ -56,6 +56,9 @@ pub const LATE_RESULTS_CAPABILITY: &str = "late-results/v1";
 pub const SESSION_TURN_ENDED_CAPABILITY: &str = "session-turn-ended/v1";
 
 pub(super) fn declare_permission_setup(manifest: &mut ModuleManifest, computer_admitted: bool) {
+    if !crate::permission_setup::SETUP_BACKEND_AVAILABLE {
+        return;
+    }
     let provides = crate::permission_setup::provides(
         cfg!(target_os = "macos"),
         computer_admitted,

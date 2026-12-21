@@ -491,7 +491,7 @@ impl<'a> PlaneCall<'a> {
             if self.suppressed(false) {
                 return SeamOutcome::Suppressed;
             }
-            if cfg!(target_os = "macos") && self.inner.is_none() && !setup_cancel.is_cancelled() {
+            if self.inner.is_none() && !setup_cancel.is_cancelled() {
                 if let Ok(reply) = &result {
                     planes.permission_setup.observe(
                         accepted_facts,

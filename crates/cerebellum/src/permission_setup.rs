@@ -10,6 +10,9 @@ use tokio::time::Instant;
 
 use crate::{AcceptedBindFacts, RouteSurface};
 
+// Advertise only when the production daemon adapter and status route are wired.
+pub(crate) const SETUP_BACKEND_AVAILABLE: bool = false;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Feature {
     ComputerUse,
@@ -190,7 +193,11 @@ pub(crate) struct Signals {
 }
 
 impl Signals {
-    pub(crate) fn new(backend: Option<Arc<dyn Backend>>) -> Self {
+    pub(crate) fn production(backend: Option<Arc<dyn Backend>>) -> Self {
+        Self::new(backend.filter(|_| SETUP_BACKEND_AVAILABLE))
+    }
+
+    fn new(backend: Option<Arc<dyn Backend>>) -> Self {
         Self {
             backend,
             slots: Default::default(),
@@ -287,13 +294,7 @@ impl Signals {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-pub(super) fn historical_provides(manifest: &mut Value) -> &mut Vec<Value> {
-    let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
-    let setup = self::provides(true, true, true);
-    provides.retain(|tag| !setup.iter().any(|added| tag == added.as_str()));
-    provides
-}
-
+#[cfg(test)]
+pub(crate) use tests::{scripted_signals, SetupCall};
 #[cfg(test)]
 mod tests;

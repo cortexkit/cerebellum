@@ -376,7 +376,7 @@ impl Planes {
         let planes = Self {
             health,
             catalog: None,
-            permission_setup: Arc::new(permission_setup::Signals::new(None)),
+            permission_setup: Arc::new(permission_setup::Signals::production(None)),
             agent_data: Arc::new(match journal {
                 JournalPersistence::Durable => crate::agent_data::Participant::production(),
                 JournalPersistence::Isolated => crate::agent_data::Participant::in_memory(),

@@ -1,42 +1,7 @@
 use super::*;
 
 use crate::{ability_helper::PermissionStatus, permission_setup as setup};
-use tokio::sync::oneshot;
-
-enum SetupCall {
-    Show(
-        setup::Feature,
-        Vec<setup::Permission>,
-        oneshot::Sender<Result<(setup::RequestId, u64), setup::Error>>,
-    ),
-    Withdraw(setup::RequestId),
-}
-
-struct SetupBackend(mpsc::UnboundedSender<SetupCall>);
-
-impl setup::Backend for SetupBackend {
-    fn setup_show(
-        &self,
-        feature: setup::Feature,
-        permissions: Vec<setup::Permission>,
-    ) -> setup::Reply<'_, (setup::RequestId, u64)> {
-        Box::pin(async move {
-            let (send, receive) = oneshot::channel();
-            self.0
-                .send(SetupCall::Show(feature, permissions, send))
-                .map_err(|_| setup::Error::NotSent)?;
-            receive.await.map_err(|_| setup::Error::OutcomeUnknown)?
-        })
-    }
-
-    fn setup_withdraw(&self, id: setup::RequestId) -> setup::Reply<'_, ()> {
-        Box::pin(async move {
-            self.0
-                .send(SetupCall::Withdraw(id))
-                .map_err(|_| setup::Error::NotSent)
-        })
-    }
-}
+use setup::SetupCall;
 
 #[tokio::test]
 async fn permission_setup_standing_head_grant_needs_no_card_and_never_awaits_daemon() {
@@ -47,9 +12,8 @@ async fn permission_setup_standing_head_grant_needs_no_card_and_never_awaits_dae
         .abilities = reader;
     fixture.head();
     fixture.seed(AGENT);
-    let (send, mut calls) = mpsc::unbounded_channel();
-    fixture.planes.permission_setup =
-        Arc::new(setup::Signals::new(Some(Arc::new(SetupBackend(send)))));
+    let (signals, mut calls) = setup::scripted_signals();
+    fixture.planes.permission_setup = signals;
     let bound = std::time::Duration::from_secs(2);
     let refusal = json!({
         "outcome": "permission_missing",
