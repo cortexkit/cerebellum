@@ -236,7 +236,7 @@ impl Desc {
         Ok(reply)
     }
 
-    fn bytes(&self, limit: usize) -> Option<Vec<u8>> {
+    pub(crate) fn bytes(&self, limit: usize) -> Option<Vec<u8>> {
         // SAFETY: a live descriptor is readable by Apple Event Manager.
         let len = unsafe { AEGetDescDataSize(&self.0) };
         let size = usize::try_from(len).ok().filter(|len| *len <= limit)?;

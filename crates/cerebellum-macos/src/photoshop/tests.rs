@@ -86,11 +86,8 @@ fn exported(event: &Desc, document: i32, file: &str, web_format: &[u8; 4]) -> De
     assert_document(&event.get(code(b"----")).unwrap(), document);
     let target = event.get(code(b"kfil")).unwrap();
     assert_eq!(target.kind(), code(b"furl"));
-    // Coercing a file URL to text returns the URL as it was written.
-    assert_eq!(
-        target.coerce(code(b"utf8")).unwrap().as_text().as_deref(),
-        Some(format!("file://{FOLDER}/{file}").as_str())
-    );
+    let url = format!("file://{FOLDER}/{file}");
+    assert_eq!(target.bytes(1_024), Some(url.into_bytes()));
     let kind = event.get(code(b"fltp")).unwrap();
     assert_eq!(kind.as_code(code(b"enum")), Some(code(b"e643")));
 
@@ -135,10 +132,8 @@ fn an_export_is_one_save_for_web_of_a_numbered_document() {
 fn a_folder_cannot_end_the_file_url_or_reach_photoshop_unescaped() {
     let event = export(1, ExportFormat::Png, "/tmp/Zoë's \"a\"?b#c%2F").unwrap();
     let url = event.get(code(b"kfil")).unwrap();
-    assert_eq!(
-        url.coerce(code(b"utf8")).unwrap().as_text().as_deref(),
-        Some("file:///tmp/Zo%C3%AB%27s%20%22a%22%3Fb%23c%252F/export.png")
-    );
+    let expected = "file:///tmp/Zo%C3%AB%27s%20%22a%22%3Fb%23c%252F/export.png";
+    assert_eq!(url.bytes(1_024), Some(expected.into()));
 }
 
 fn reply(error: Option<i32>, body: Option<Desc>) -> Desc {

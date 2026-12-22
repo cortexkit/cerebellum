@@ -50,7 +50,8 @@ const OTHER_ROUTES: &[&str] = &[
     "do javascript",
     "DjxM",
     "do action",
-    "DoAc",
+    // With the closing quote, because accessibility code has a `DoAction`.
+    "DoAc\"",
 ];
 
 /// Everything the repository ships or runs. The extension's files and the
@@ -88,12 +89,6 @@ const ALLOWED_ROUTES: &[(&str, &str, usize, &str)] = &[
     (
         DICTIONARY,
         "do action",
-        1,
-        "the list of commands that are never sent",
-    ),
-    (
-        DICTIONARY,
-        "DoAc",
         1,
         "the list of commands that are never sent",
     ),
@@ -269,18 +264,28 @@ fn photoshop_requests_use_a_fixed_set_of_codes_and_one_checked_send() {
         panic!("a new Photoshop source file needs the checks below: {names:?}");
     };
 
-    let built = code(requests);
-    let codes: Vec<_> = built.split("b\"").skip(1).map(|rest| &rest[..4]).collect();
+    // `code` blanks text, so the codes come from the source as written.
+    let source = std::fs::read_to_string(workspace().join(requests)).expect("read source");
+    let codes: Vec<_> = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| line.split("b\"").skip(1))
+        .map(|rest| &rest[..4])
+        .collect();
     assert_eq!(codes, PHOTOSHOP_CODES);
+    let built = code(requests);
     assert_eq!(built.matches("Desc::event(").count(), 1);
     // The only outside value is the private folder's path. No request has text.
     assert!(!built.contains("Desc::text("));
     assert!(!built.contains(".send("));
+    // Only the file checked above builds descriptors.
     for other in [adapter, replies] {
         let other = code(other);
-        for builder in ["Desc::", "code(", "b\""] {
-            assert!(!other.contains(builder), "{builder}");
-        }
+        assert!(!other.contains("Desc::"));
+        let lines: Vec<_> = other.lines().enumerate().collect();
+        assert!(!source_scan::tokens(&lines)
+            .iter()
+            .any(|(_, token)| *token == "code"));
     }
 
     let adapter = code(adapter);

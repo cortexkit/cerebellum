@@ -5,8 +5,8 @@ use crate::apple_events::native::{reply_status, Desc, ReplyError, SendError, DIR
 
 /// The table of error numbers, from a reply or from sending. No answer of
 /// Photoshop has been recorded yet, so every row is an assumption from the
-/// general meaning that macOS's headers give the number. The attended check
-/// with the real app has to confirm each row before the ability is offered.
+/// general meaning that macOS's headers give the number. A person has to run
+/// each case with the real Photoshop before anyone can rely on this table.
 fn reason(number: i32) -> Reason {
     match number {
         // Assumption: errAENoSuchObject, no document has this number or none is open.
