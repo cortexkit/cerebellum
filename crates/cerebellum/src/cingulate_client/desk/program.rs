@@ -75,7 +75,7 @@ impl ConsentDesk {
         }
     }
 
-    fn set_program_waits(&self, id: &str, waits: bool) {
+    pub(crate) fn set_program_waits(&self, id: &str, waits: bool) {
         let website = lock(&self.website);
         let changed = match lock(&self.registry).get_mut(id) {
             Some(card) if !card.applied && card.lifecycle.program_waits != waits => {

@@ -2758,7 +2758,11 @@ const PROGRAM: u16 = 10;
 
 #[cfg(not(windows))]
 async fn program_exchange(planes: &Planes, channel: u16, body: Value) -> Frame {
-    let mut frame = tool_frame(900, body);
+    // The resumed fill keeps its request's correlation id, so a poll beside it
+    // needs another one.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(900);
+    let corr = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut frame = tool_frame(corr, body);
     frame.header.channel = channel;
     if channel == 0 {
         frame.header.epoch = 0;
@@ -2832,7 +2836,10 @@ async fn a_programs_saved_login_card_is_detached_only_when_the_program_ends() {
                 )
                 .await;
                 let results: Value = serde_json::from_slice(&results.body).unwrap();
-                if let [entry] = results["entries"].as_array().unwrap().as_slice() {
+                let entries = results["entries"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("late results: {results}"));
+                if let [entry] = entries.as_slice() {
                     break entry.clone();
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;

@@ -176,6 +176,24 @@ async fn an_ordinary_call_joining_the_programs_site_card_keeps_its_wake() {
 }
 
 #[tokio::test]
+async fn a_joined_call_that_loses_the_service_leaves_the_detach_to_the_program() {
+    let script = ScriptedCingulate::new().advertise_answer_uptime();
+    let store = store();
+    let fixture = fixture(&script, &store, &[]).await;
+    raises(&script);
+    hold(&fixture).await;
+    feeds(&script, json!([]));
+    script.then(wire::CONSENT_AWAIT, Reply::Transport);
+    let refused = fixture.finish(fixture.start_arbitrated(open_tab())).await;
+    assert_eq!(refused["reason"], "consent_unavailable", "{refused}");
+    assert_eq!(detach_count(&script), 0);
+    feeds(&script, json!([]));
+    detaches(&script);
+    withdraw(&fixture).await;
+    assert_eq!(detach_count(&script), 1);
+}
+
+#[tokio::test]
 async fn a_program_joining_a_waiting_calls_site_card_saves_no_offer_for_it() {
     let script = ScriptedCingulate::new().advertise_answer_uptime();
     let store = store();
