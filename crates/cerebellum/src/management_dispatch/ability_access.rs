@@ -8,6 +8,7 @@ mod packaged;
 use std::{collections::BTreeMap, sync::Arc};
 
 use cerebellum_ability::{
+    address::same_pick,
     package::{builtin_manifest, parse_builtin, Package, PackageError},
     Platform,
 };
@@ -421,10 +422,16 @@ fn surviving_ids(offer: &OfferedPicks, row: &GrantRow, version: &AbilityVersion)
             .filter(|option| match offer.target(section.key, &option.id) {
                 Some(Target::App(app)) => picks.apps.contains(app),
                 Some(Target::Site(site)) => picks.sites.contains(site),
-                Some(Target::Store { token, id }) => picks
-                    .stores
-                    .get(token.as_str())
-                    .is_some_and(|listed| listed.contains(id)),
+                Some(Target::Store { token, id }) => {
+                    picks.stores.get(token.as_str()).is_some_and(|listed| {
+                        // An address is offered in its canonical spelling, but
+                        // an older pick can hold another spelling of it. That
+                        // pick still grants the address, so it is shown.
+                        listed.contains(id)
+                            || token.info().scope_check.covering_id().is_some()
+                                && listed.iter().any(|saved| same_pick(saved, id))
+                    })
+                }
                 None => false,
             })
             .map(|option| &option.id)

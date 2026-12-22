@@ -17,6 +17,7 @@ use std::{
 };
 
 use cerebellum_ability::{
+    address::Address as ChatAddress,
     caps::{self, ENTRY_BYTES, FREE_TEXT_BYTES},
     emlx,
     filter::TaggedItem,
@@ -279,7 +280,7 @@ fn read_contact_names(reader: &SqliteReader) -> Result<ContactNames> {
             else {
                 return Ok(());
             };
-            let owners = names.entry(people::Address::parse(address)).or_default();
+            let owners = names.entry(ChatAddress::parse(address)).or_default();
             if let Some(name) = people::card_name(text(row, 0)?, text(row, 1)?, text(row, 2)?) {
                 owners.insert(name);
             }
