@@ -683,6 +683,8 @@ pub const USER_SNAPSHOT_PLANS: u64 = 2 + 2 + 1;
 // Screenshot: two document reads, image capture, a document recheck, and a
 // top-document read for sign-in prompts.
 pub const USER_SCREENSHOT_PLANS: u64 = 2 + 1 + 1 + 1;
+// Input first gives the page focus (document + focus) and may try once more if
+// the page then replaced the element. Those plans spend this allowance as well.
 // Click: document + classify + quad + verify(document, DOM) + position(hit,
 // DOM) + input + landed document = 9. Press and release share one attachment.
 pub const USER_CLICK_PLANS: u64 = 1 + 1 + 1 + 2 + 2 + 1 + 1;

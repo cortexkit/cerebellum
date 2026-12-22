@@ -73,7 +73,8 @@ static TERMINAL_READ_ONLY_METHODS: std::sync::LazyLock<Vec<String>> =
 
 pub(super) fn mutating_plan(command: &Value) -> bool {
     match command["action"].as_str() {
-        Some("status") => false,
+        // Ending the emulated focus of a finished call sends nothing to the page.
+        Some("status" | "release_focus") => false,
         Some("cdp") => command["commands"]
             .as_array()
             .is_none_or(|commands| mutating_commands(commands)),
@@ -114,6 +115,7 @@ struct ExecutionState {
     quarantined: bool,
     held: bool,
     observer_continuity: Option<u64>,
+    focus_hold: focus_hold::FocusHold,
 }
 
 // Permission waits pause work only for time actually spent waiting. An unused
@@ -163,6 +165,8 @@ impl UserExecution {
     }
 
     fn park(self: &Arc<Self>) -> ConsentPark {
+        // The page must not keep a made-up focus while a person decides.
+        debug_assert!(!self.state.lock().unwrap().focus_hold.is_open());
         self.clock.lock().unwrap().parking = Some(tokio::time::Instant::now());
         self.clock_changed.notify_one();
         ConsentPark(Arc::clone(self))
@@ -253,6 +257,9 @@ struct TabIdentity {
     claimed: bool,
     handed: bool,
     interaction_epoch: u64,
+    /// The host an unclaimed handed tab shows, from revision 39.
+    #[serde(default)]
+    site: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1349,7 +1356,12 @@ async fn invoke(
             .is_some_and(|commands| commands.iter().any(|command| command["method"] == method))
     };
     // An outdated refusal names the revision this operation needs.
-    let (minimum_revision, required_revision) = if command.get("navigation_guard").is_some() {
+    let (minimum_revision, required_revision) = if focus_hold::needed(&command) {
+        (
+            revision::FOCUS_HOLD_MIN_REVISION,
+            revision::FOCUS_HOLD_MIN_REVISION,
+        )
+    } else if command.get("navigation_guard").is_some() {
         (
             revision::NAVIGATION_GUARD_MIN_REVISION,
             revision::NAVIGATION_GUARD_MIN_REVISION,
@@ -1452,6 +1464,11 @@ fn decode_invocation(
                         reply["remedy"] = observer::unavailable(Some(problem))["remedy"].clone();
                     }
                 }
+                if reply["reason"] == "cdp_error" {
+                    if let Some(detail) = command_error(&detail["command_error"]) {
+                        reply["detail"] = detail;
+                    }
+                }
                 if navigation_guard::is_blocked(&reply) {
                     navigation_guard::blocked_reply(&mut reply, &detail)?;
                 }
@@ -1546,11 +1563,15 @@ async fn plan(
     if let Some(epoch) = interaction {
         command["interaction_epoch"] = json!(epoch);
     }
+    focus_hold::mark(&mut command);
     let (raw, input_acknowledged) = invoke(bridge, route, cancel, "cdp", command, Some(connection))
         .await
-        .map_err(|reply| match navigation_policy {
-            Some(policy) => policy.explain_block(reply),
-            None => reply,
+        .map_err(|reply| {
+            focus_hold::forget();
+            match navigation_policy {
+                Some(policy) => policy.explain_block(reply),
+                None => reply,
+            }
         })?;
     // The extension prepares and sends native selection in one step. If the
     // step fails, only its final reply can confirm that no input was sent.
@@ -1580,6 +1601,7 @@ async fn plan(
                 let mut refusal = refusal("cdp_error");
                 refusal["detail"] = cdp_error_detail(&methods[index], failure.error);
                 refusal["input_dispatched"] = json!(dispatched);
+                refusal["remedy"] = json!(CDP_ERROR_REMEDY);
                 return Err(refusal);
             }
         }
@@ -1641,6 +1663,64 @@ fn scope_commands(frame: &FrameDocument, mut commands: Vec<Value>) -> Vec<Value>
 /// Longest Chrome error message relayed in a `cdp_error` refusal.
 const MAX_CDP_ERROR_MESSAGE_CHARS: usize = 200;
 
+const CDP_ERROR_REMEDY: &str = "Take a fresh snapshot, then try again.";
+
+/// The detail for a command the extension sent on its own, such as one that
+/// sets up the navigation guard, from what the refusal says about it.
+fn command_error(error: &Value) -> Option<Value> {
+    let method = error["method"].as_str().filter(|method| {
+        method.len() <= 64
+            && method
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
+    })?;
+    Some(cdp_error_detail(
+        method,
+        CdpError {
+            code: error["code"].as_i64()?,
+            message: error["message"].as_str()?.to_owned(),
+        },
+    ))
+}
+
+/// Take addresses and quoted text out of a Chrome message. Chrome quotes its
+/// own command and parameter names too, and those stay.
+fn withhold_page_text(message: &str) -> String {
+    let mut clean = String::new();
+    let mut rest = message;
+    while let Some(start) = rest.find(['"', '\'']) {
+        let quote = &rest[start..=start];
+        let (before, quoted) = (&rest[..start], &rest[start + 1..]);
+        clean.push_str(before);
+        clean.push_str(quote);
+        rest = quoted;
+        // An apostrophe inside a word, as in "wasn't", quotes nothing.
+        if quote == "'" && before.ends_with(char::is_alphanumeric) {
+            continue;
+        }
+        if let Some(end) = quoted.find(quote) {
+            let own = quoted[..end]
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '.');
+            clean.push_str(if own { &quoted[..end] } else { "…" });
+            clean.push_str(quote);
+            rest = &quoted[end + 1..];
+        }
+    }
+    clean.push_str(rest);
+    clean
+        .split(' ')
+        .map(|word| {
+            if word.contains("://") || word.starts_with("www.") {
+                "[address]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Which plan command Chrome rejected, with Chrome's own error code and
 /// message, so a refused plan says what failed. CDP error messages are fixed
 /// protocol strings such as "DOM agent hasn't been enabled" and carry no page
@@ -1652,7 +1732,7 @@ fn cdp_error_detail(method: &str, error: CdpError) -> Value {
     let message = if error.message.chars().count() <= MAX_CDP_ERROR_MESSAGE_CHARS
         && !error.message.chars().any(char::is_control)
     {
-        error.message
+        withhold_page_text(&error.message)
     } else {
         "Chrome debugger command failed".into()
     };
@@ -1904,6 +1984,15 @@ pub(crate) async fn serve(
 
 // Only mark a refusal at the point where it leaves the adapter. A refusal
 // caught by an intermediate check says nothing about the final page reply.
+/// Whether `site` is a host with an optional port, and nothing more of an address.
+fn is_host(site: &str) -> bool {
+    !site.is_empty()
+        && site.len() <= 262
+        && site
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_:[]".contains(&byte))
+}
+
 fn static_refusal(reply: Value) -> Value {
     crate::grant_enforcement::reply_release::static_refusal();
     reply
@@ -2841,7 +2930,11 @@ async fn serve_inner(
                     .or_insert_with(|| Arc::new(route));
                 visible.push(json!({"tab":tab.tab,"claim":"claimed_by_this_route","interaction_epoch":tab.interaction_epoch}));
             } else if tab.handed {
-                visible.push(json!({"tab":tab.tab,"claim":"unclaimed_handed","interaction_epoch":tab.interaction_epoch}));
+                let mut row = json!({"tab":tab.tab,"claim":"unclaimed_handed","interaction_epoch":tab.interaction_epoch});
+                if let Some(site) = tab.site.filter(|site| is_host(site)) {
+                    row["site"] = json!(site);
+                }
+                visible.push(row);
             }
         }
         return Ok(provider_metadata(
@@ -4503,12 +4596,15 @@ mod agent_enforcement;
 mod document_peers;
 use document_peers::PeerScope;
 mod error_page;
+mod focus_hold;
+pub(crate) use focus_hold::needed as needs_focus_hold;
 pub(crate) mod functions;
 use revision::{
     extension_revision_mismatch, MINIMUM_EXTENSION_REVISION, NATIVE_SELECT_MIN_REVISION,
 };
 pub(crate) use revision::{
-    EXTENSION_REVISION, NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
+    EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION,
+    RELEASE_TAB_MIN_REVISION,
 };
 mod release_tab;
 pub(crate) use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;
@@ -4521,6 +4617,7 @@ mod input;
 mod navigation_guard;
 mod observer;
 mod prompts;
+mod replacement;
 mod screenshot;
 mod scroll;
 use scroll::{device_pixels_per_css_pixel, scroll};

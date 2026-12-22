@@ -417,6 +417,10 @@ fn detail_lines(detail: &Map<String, Value>, remedy: Option<&str>, lines: &mut V
     if let Some(reason) = text(detail, "reason") {
         lines.push(format!("Reason: {}.", words(reason)));
     }
+    if let (Some(method), Some(message)) = (text(detail, "method"), text(detail, "message")) {
+        let message = message.trim_end_matches('.');
+        lines.push(format!("Chrome rejected {method}: {message}."));
+    }
     if let Some(signal) = signal_line(detail) {
         lines.push(signal);
     }
@@ -682,7 +686,10 @@ pub(super) fn facts(
                     };
                     let claimed = text_of(tab, "claim") == Some("claimed_by_this_route");
                     let claim = if claimed { "claimed" } else { "not claimed" };
-                    lines.push(format!("Available tab {handle} is {claim}."));
+                    let site = text_of(tab, "site")
+                        .map(|site| format!(" It shows {site}."))
+                        .unwrap_or_default();
+                    lines.push(format!("Available tab {handle} is {claim}.{site}"));
                 }
             } else {
                 lines.push("No tabs are available. Ask the person to move a tab into the Agent group or hand one over with the toolbar button.".into());
