@@ -78,7 +78,9 @@ impl StoreState {
         matches!(self, Self::Unreadable { .. })
     }
 
-    fn matches_confirmation(self, current: Self) -> bool {
+    /// Whether a save confirmed under this state may go on under the `current`
+    /// one. Finishing an interrupted write takes nothing from what was confirmed.
+    pub(crate) fn matches_confirmation(self, current: Self) -> bool {
         self == current || (self == Self::Recovering && current == Self::Usable)
     }
 }

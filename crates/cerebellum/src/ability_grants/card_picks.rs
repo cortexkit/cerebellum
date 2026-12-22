@@ -147,6 +147,32 @@ impl OfferedPicks {
             })
     }
 
+    /// The store picks of a saved grant as an offer, without reading any store.
+    /// An option id depends only on the store and the saved id, so these ids are
+    /// the ones a live offer gives the same places. The options have no labels:
+    /// this offer maps a request and is never shown. `None` when the grant
+    /// has no store picks to offer.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    pub(crate) fn from_saved(row: &GrantRow, platform: Platform) -> Option<Self> {
+        let mut sections = Sections::default();
+        for (name, ids) in &row.picks.stores {
+            let token = Token::parse(name)?;
+            let entries = ids.iter().map(|id| {
+                let option = PickOption {
+                    id: store_option_id(token, platform, id),
+                    label: String::new(),
+                    detail: None,
+                };
+                let id = id.clone();
+                (option, Target::Store { token, id })
+            });
+            if !sections.add(SectionKind::Store(token), SectionShape::default(), entries) {
+                return None;
+            }
+        }
+        sections.finish().ok()
+    }
+
     /// Preselect nothing in the sections of `tokens`. Used for scopes a saved
     /// grant already named: the person picks there, rather than starting from
     /// a default such as "All chats".

@@ -1,3 +1,6 @@
+#[cfg(any(test, organizer_changes_reviewed))]
+mod organizer;
+
 use super::{
     catalog_refusal, invalid, pick_refusal, refusal, resolve_local, resolve_named, GrantItem,
     GrantParams, ResolvedPackage,
@@ -18,6 +21,9 @@ use std::sync::Arc;
 use subc_protocol::Frame;
 use tokio::sync::mpsc;
 
+#[cfg(any(test, organizer_changes_reviewed))]
+use crate::ability_grants::settings_save::{CheckedSave, SaveItem};
+
 /// The longest summary `operator.confirm` accepts, in characters; the operator
 /// confirmation refuses a longer one as `summary_invalid`.
 const CONFIRM_SUMMARY_LIMIT: usize = 200;
@@ -36,6 +42,53 @@ struct Checked {
     picks: Picks,
     /// The grant this one replaces, if any. Its addresses stay offered.
     saved: Option<GrantRow>,
+    /// Whether the Fonso can make changes afterwards, where the confirmation
+    /// has to say so.
+    changes: Option<bool>,
+    /// Set for an ability whose items this computer can change.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    organizer: Option<organizer::Organizer>,
+}
+
+impl Checked {
+    /// Whether the picks were checked against the saved grant alone.
+    fn pure_withdrawal(&self) -> bool {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        return self
+            .organizer
+            .is_some_and(|organizer| organizer.item.pure_withdrawal);
+        #[cfg(not(any(test, organizer_changes_reviewed)))]
+        false
+    }
+
+    /// Whether the save withdraws the changes and standing approvals of every
+    /// Fonso, because the saved ones can't be read.
+    fn withdraws_all_changes(&self) -> bool {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        return self
+            .organizer
+            .is_some_and(|organizer| organizer.state.needs_emptying());
+        #[cfg(not(any(test, organizer_changes_reviewed)))]
+        false
+    }
+
+    fn listed<'a>(&self, package: &'a Package) -> Listed<'a> {
+        Listed {
+            title: title(package),
+            changes: self.changes,
+            withdraws_all_changes: self.withdraws_all_changes(),
+        }
+    }
+}
+
+/// How the confirmation names one ability.
+#[derive(Clone, Copy)]
+struct Listed<'a> {
+    title: &'a str,
+    /// Whether the Fonso can also make changes, or `None` for an ability
+    /// without that choice.
+    changes: Option<bool>,
+    withdraws_all_changes: bool,
 }
 
 /// One `items` entry that passed its checks, held until the confirmation.
@@ -75,6 +128,7 @@ impl Call<'_> {
     /// request stopped while the choices were read.
     async fn check(
         &self,
+        store: &AbilityGrants,
         package: &Package,
         saved: Option<GrantRow>,
         request: &GrantParams<'_>,
@@ -83,6 +137,27 @@ impl Call<'_> {
         if request.reach_digest != version.reach_digest {
             return Err(Some(refusal("ability_changed")));
         }
+        if request.changes == Some(true) && !store.supports_changes(&version.ability) {
+            return Err(Some(invalid(&request.changes_path, "invalid_value")));
+        }
+        let changes = store
+            .confirmation_states_changes(&version.ability)
+            .then_some(request.changes == Some(true));
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let organizer = match self.organizer(store, &version, saved.as_ref(), request)? {
+            // A live read would wait behind a running change, which must not
+            // hold up turning changes off.
+            Some((organizer, Some(picks))) => {
+                return Ok(Checked {
+                    version,
+                    picks,
+                    saved,
+                    changes,
+                    organizer: Some(organizer),
+                });
+            }
+            captured => captured.map(|(organizer, _)| organizer),
+        };
         let offer = match self.choices(&version, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => {
@@ -100,6 +175,9 @@ impl Call<'_> {
                 version,
                 picks,
                 saved,
+                changes,
+                #[cfg(any(test, organizer_changes_reviewed))]
+                organizer,
             }),
             Err(error) => Err(Some(invalid(
                 "picks",
@@ -109,24 +187,29 @@ impl Call<'_> {
     }
 
     /// Ask the operator once to turn on every ability of `subject`, naming each
-    /// by its title. A batch whose titles don't all fit is refused before
+    /// by its title and, where there is that choice, whether the Fonso can also
+    /// make changes. A batch whose full text doesn't fit is refused before
     /// anyone is asked. `Err(None)` means the request stopped during the
     /// confirmation.
-    async fn confirm(&self, subject: Subject<'_>, titles: &[&str]) -> Result<(), Option<Value>> {
+    async fn confirm(
+        &self,
+        subject: Subject<'_>,
+        items: &[Listed<'_>],
+    ) -> Result<(), Option<Value>> {
         let name = match self.planes.management.ability_fleet_identity() {
             Some(fleet) => fleet.name(subject.agent_id).await,
             None => None,
         };
-        let fits = titles_that_fit(titles, name.as_deref());
-        // When not even the first title fits, no smaller batch would help, and
+        let fits = items_that_fit(items, name.as_deref());
+        // When not even the first item fits, no smaller batch would help, and
         // the operator confirmation refuses the summary as it does for a
         // single ability.
-        if (1..titles.len()).contains(&fits) {
+        if (1..items.len()).contains(&fits) {
             let mut reply = invalid("/items", "invalid_value");
             reply["detail"]["max"] = json!(fits);
             return Err(Some(reply));
         }
-        let summary = summary(titles, name.as_deref());
+        let summary = summary(items, name.as_deref());
         match operator_confirmation::confirm(
             self.frame,
             self.writer,
@@ -149,13 +232,15 @@ impl Call<'_> {
     async fn recheck(
         &self,
         identity: Option<&CatalogIdentity>,
-        Checked {
+        checked: &Checked,
+        requested: &BTreeMap<String, Vec<String>>,
+    ) -> Result<AbilityVersion, Option<Value>> {
+        let Checked {
             version,
             picks,
             saved,
-        }: &Checked,
-        requested: &BTreeMap<String, Vec<String>>,
-    ) -> Result<AbilityVersion, Option<Value>> {
+            ..
+        } = checked;
         let changed = || Err(Some(refusal("ability_changed")));
         // Rechecking a confirmed request must not clean up rows or publish a
         // notice. The stamp detects a removal observed by another request,
@@ -170,6 +255,11 @@ impl Call<'_> {
         };
         if current.reach_digest != version.reach_digest || current.acts != version.acts {
             return changed();
+        }
+        if checked.pure_withdrawal() {
+            // The commit locks still compare the saved grant these picks were
+            // checked against.
+            return Ok(current);
         }
         let offer = match self.choices(&current, saved.as_ref()).await {
             Ok(offer) => offer,
@@ -246,13 +336,47 @@ impl Call<'_> {
         let catalog = reconcile::catalog(self.planes, &ability)?;
         let _commit = catalog.map(Reconciler::serving).transpose()?;
         let mut refused = None;
-        let committed = store.commit_settings_grant(row, stamp, || {
-            if !self.live() {
-                return false;
+        #[cfg_attr(
+            not(any(test, organizer_changes_reviewed)),
+            allow(unused_labels, reason = "Only the organizer save leaves early")
+        )]
+        let committed = 'committed: {
+            #[cfg(any(test, organizer_changes_reviewed))]
+            {
+                let items = vec![SaveItem {
+                    row: row.clone(),
+                    stamp,
+                    organizer: checked.organizer.map(|organizer| organizer.item),
+                }];
+                if store.needs_organizer_recheck(&items) {
+                    // These abilities are built in, so there is no installation
+                    // to verify.
+                    let state = checked.organizer.map(|organizer| organizer.state);
+                    let saved = store
+                        .recheck_settings_save(
+                            _commit.as_ref(),
+                            state,
+                            items,
+                            || self.live(),
+                            |_| true,
+                        )?
+                        .map(CheckedSave::commit)
+                        .transpose()?;
+                    break 'committed match saved.and_then(|mut saved| saved.pop()) {
+                        Some(change) => GrantCommit::Saved(change),
+                        None if self.live() => GrantCommit::Stale,
+                        None => GrantCommit::Stopped,
+                    };
+                }
             }
-            refused = verify_catalog(catalog, identity, &ability).err();
-            refused.is_none()
-        })?;
+            store.commit_settings_grant(row, stamp, || {
+                if !self.live() {
+                    return false;
+                }
+                refused = verify_catalog(catalog, identity, &ability).err();
+                refused.is_none()
+            })?
+        };
         if let Some(error) = refused {
             return Ok(Some(catalog_refusal(error.code())));
         }
@@ -280,7 +404,7 @@ impl Call<'_> {
         request: GrantParams<'_>,
         identity: Option<&CatalogIdentity>,
     ) -> Result<Option<Value>, StoreError> {
-        let checked = match self.check(package, row, &request).await {
+        let checked = match self.check(store, package, row, &request).await {
             Ok(checked) => checked,
             Err(reply) => return Ok(reply),
         };
@@ -289,7 +413,7 @@ impl Call<'_> {
             agent_id,
             abilities: &[&ability],
         };
-        if let Err(reply) = self.confirm(subject, &[title(package)]).await {
+        if let Err(reply) = self.confirm(subject, &[checked.listed(package)]).await {
             return Ok(reply);
         }
         let result = self
@@ -316,7 +440,10 @@ impl Call<'_> {
                     Ok(found) => found,
                     Err(reply) => return Ok(Some(naming(reply, ability))),
                 };
-            let item = match self.check(resolved.package(), snapshot.row, &grant).await {
+            let item = match self
+                .check(store, resolved.package(), snapshot.row, &grant)
+                .await
+            {
                 Ok(item) => item,
                 Err(reply) => return Ok(reply.map(|reply| naming(reply, ability))),
             };
@@ -329,16 +456,16 @@ impl Call<'_> {
             });
         }
 
-        let titles: Vec<_> = checked
+        let listed: Vec<_> = checked
             .iter()
-            .map(|item| title(item.resolved.package()))
+            .map(|item| item.checked.listed(item.resolved.package()))
             .collect();
         let abilities: Vec<_> = checked.iter().map(|item| item.ability).collect();
         let subject = Subject {
             agent_id,
             abilities: &abilities,
         };
-        if let Err(reply) = self.confirm(subject, &titles).await {
+        if let Err(reply) = self.confirm(subject, &listed).await {
             return Ok(reply);
         }
         let result = self.commit_items(store, agent_id, checked).await;
@@ -392,7 +519,7 @@ impl Call<'_> {
             }
         }
         let mut live = true;
-        let committed = store.commit_settings_grants(grants, |stale| {
+        let admit = |stale: &[bool]| {
             live = self.live();
             for (refused, stale) in refusals.iter_mut().zip(stale) {
                 if *stale {
@@ -400,7 +527,46 @@ impl Call<'_> {
                 }
             }
             live && refusals.iter().all(Option::is_none)
-        })?;
+        };
+        #[cfg_attr(
+            not(any(test, organizer_changes_reviewed)),
+            allow(unused_labels, reason = "Only the organizer save leaves early")
+        )]
+        let committed = 'committed: {
+            #[cfg(any(test, organizer_changes_reviewed))]
+            {
+                let rechecked: Vec<_> = grants
+                    .iter()
+                    .zip(&items)
+                    .map(|((row, stamp), item)| SaveItem {
+                        row: row.clone(),
+                        stamp: *stamp,
+                        organizer: item.checked.organizer.map(|organizer| organizer.item),
+                    })
+                    .collect();
+                if store.needs_organizer_recheck(&rechecked) {
+                    let state = organizer::confirmed_state(
+                        items.iter().filter_map(|item| item.checked.organizer),
+                    );
+                    let saved = store
+                        .recheck_settings_save(
+                            _commit.as_ref(),
+                            state,
+                            rechecked,
+                            || self.live(),
+                            admit,
+                        )?
+                        .map(CheckedSave::commit)
+                        .transpose()?;
+                    // The request can stop before any item is compared.
+                    if saved.is_none() && !self.live() {
+                        return Ok(None);
+                    }
+                    break 'committed saved;
+                }
+            }
+            store.commit_settings_grants(grants, admit)?
+        };
         if !live {
             return Ok(None);
         }
@@ -490,32 +656,57 @@ fn refused_items(refused: Vec<(&str, Value)>) -> Value {
     reply
 }
 
-/// How many titles from the start of the list fit in one confirmation summary.
-fn titles_that_fit(titles: &[&str], name: Option<&str>) -> usize {
-    (1..=titles.len())
+/// How many items from the start of the list fit in one confirmation summary.
+fn items_that_fit(items: &[Listed<'_>], name: Option<&str>) -> usize {
+    (1..=items.len())
         .take_while(|&count| {
-            summary(&titles[..count], name).chars().count() <= CONFIRM_SUMMARY_LIMIT
+            summary(&items[..count], name).chars().count() <= CONFIRM_SUMMARY_LIMIT
         })
         .count()
 }
 
 /// The confirmation summary, naming every ability: "Turn on Calendar,
 /// Contacts and Reminders for Lin". It never stands in a count for the names:
-/// the person must see what they turn on.
-fn summary(titles: &[&str], name: Option<&str>) -> String {
-    let listed = match titles {
+/// the person must see what they turn on. It also never leaves out that a Fonso
+/// can make changes, or that the save withdraws every Fonso's changes.
+fn summary(items: &[Listed<'_>], name: Option<&str>) -> String {
+    let titles: Vec<_> = items
+        .iter()
+        .map(|item| match item.changes {
+            Some(changes) => card_text::title_with_access(item.title, changes),
+            None => item.title.into(),
+        })
+        .collect();
+    let listed = match titles.as_slice() {
         [] | [_] => titles.concat(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     };
-    card_text::summary(&listed, name)
+    let mut summary = card_text::summary(&listed, name);
+    if items.iter().any(|item| item.withdraws_all_changes) {
+        summary.push_str(card_text::ALL_CHANGES_OFF);
+    }
+    summary
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn listed<'a>(titles: &[&'a str]) -> Vec<Listed<'a>> {
+        titles
+            .iter()
+            .map(|title| Listed {
+                title,
+                changes: None,
+                withdraws_all_changes: false,
+            })
+            .collect()
+    }
+
     #[test]
     fn a_summary_lists_every_title_and_never_counts_them() {
+        let summary = |titles: &[&str], name| summary(&listed(titles), name);
+        let titles_that_fit = |titles: &[&str], name| items_that_fit(&listed(titles), name);
         assert_eq!(
             summary(&["Calendar"], Some("Lin")),
             "Turn on Calendar for Lin"
@@ -540,5 +731,44 @@ mod tests {
         assert!(named.contains(&fits));
         assert_eq!(titles_that_fit(&[&fits, "x"], Some("Lin")), 2);
         assert_eq!(titles_that_fit(&[&fits, "xy"], Some("Lin")), 1);
+    }
+
+    #[test]
+    fn a_summary_says_what_each_fonso_can_do_and_never_drops_the_notice() {
+        let item = |title, changes, withdraws_all_changes| Listed {
+            title,
+            changes,
+            withdraws_all_changes,
+        };
+        assert_eq!(
+            summary(
+                &[
+                    item("Calendar", Some(true), false),
+                    item("Notes", None, false),
+                    item("Reminders", Some(false), false),
+                ],
+                Some("Lin")
+            ),
+            "Turn on Calendar (read and change), Notes and Reminders (read only) for Lin"
+        );
+        let all = ["Calendar", "Contacts", "Reminders"].map(|title| item(title, Some(true), true));
+        let longest = summary(&all, None);
+        assert!(longest.ends_with(card_text::ALL_CHANGES_OFF), "{longest}");
+        assert_eq!(items_that_fit(&all, None), 3);
+        // The notice counts from the first item that causes it.
+        let title = "y".repeat(CONFIRM_SUMMARY_LIMIT - "Turn on  for Lin".len());
+        let items = [
+            item(title.as_str(), None, false),
+            item("Calendar", Some(false), true),
+        ];
+        assert_eq!(items_that_fit(&items, Some("Lin")), 1);
+        let title = "y".repeat(
+            CONFIRM_SUMMARY_LIMIT
+                - "Turn on  and Calendar (read only) for Lin".len()
+                - card_text::ALL_CHANGES_OFF.len(),
+        );
+        let items = [item(title.as_str(), None, false), items[1]];
+        assert_eq!(items_that_fit(&items, Some("Lin")), 2);
+        assert_eq!(items_that_fit(&items, Some("Lina")), 1);
     }
 }
