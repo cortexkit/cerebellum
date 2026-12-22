@@ -628,6 +628,18 @@ async fn revoke_mail_ability(f: &Fixture, agent: &str, channel: u16) {
 }
 
 async fn withdraw_mail_ability(f: &Fixture, agent: &str, channel: u16) -> Value {
+    let params = json!({"agent_id": agent, "ability": MAIL_DRAFTS});
+    let reply = settings_call(f, channel, "ability_access.revoke", params).await;
+    assert!(f
+        .store()
+        .snapshot(agent, MAIL_DRAFTS)
+        .unwrap()
+        .row
+        .is_none());
+    reply
+}
+
+async fn settings_call(f: &Fixture, channel: u16, method: &str, params: Value) -> Value {
     use subc_protocol::{peer::OperatorApp, BindIdentity, Principal, RouteTarget};
 
     let mut facts = crate::AcceptedBindFacts::from_bind(
@@ -646,22 +658,74 @@ async fn withdraw_mail_ability(f: &Fixture, agent: &str, channel: u16) -> Value 
         raw(
             channel,
             7,
-            serde_json::to_vec(&json!({
-                "method": "ability_access.revoke",
-                "params": {"agent_id": agent, "ability": MAIL_DRAFTS},
-            }))
-            .unwrap(),
+            serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
         ),
     )
     .await;
     assert_eq!(kind, FrameType::Response);
-    assert!(f
-        .store()
-        .snapshot(agent, MAIL_DRAFTS)
-        .unwrap()
-        .row
-        .is_none());
     reply
+}
+
+/// The `ability_access.list` rows and the Mail Drafts `ability_access.get`
+/// result for one agent.
+async fn read_access(f: &Fixture, agent: &str) -> (Vec<Value>, Value) {
+    let params = json!({"agent_id": agent});
+    let list = settings_call(f, CHANNEL + 1, "ability_access.list", params).await;
+    let params = json!({"agent_id": agent, "ability": MAIL_DRAFTS});
+    let get = settings_call(f, CHANNEL + 1, "ability_access.get", params).await;
+    let rows = list["result"]["abilities"].as_array().unwrap().clone();
+    (rows, get["result"].clone())
+}
+
+#[tokio::test]
+async fn list_and_get_mark_the_mail_row_only_between_a_withdrawal_and_the_end_of_the_call() {
+    for (action, event) in [("create_draft", Save), ("send", Send)] {
+        let (fake, entered, release) = pause_before_event(event);
+        let f = rig_for(&fake, false);
+        add(&f, Effect::Allow).await;
+        let _outgoing = start_command(&f, action).await;
+        tokio::time::timeout(HANG_GUARD, entered.notified())
+            .await
+            .unwrap();
+        // While access is on, an outstanding call is not a withdrawal.
+        let granted = read_access(&f, AGENT).await;
+        assert_eq!(granted.1, json!({"state": "granted"}));
+        assert!(!json!(granted.0).to_string().contains("withdrawal"));
+        let other = read_access(&f, "another-fonso").await;
+
+        assert_eq!(
+            withdraw_mail_ability(&f, AGENT, CHANNEL + 1).await,
+            unconfirmed()
+        );
+        let (rows, get) = read_access(&f, AGENT).await;
+        let message = unconfirmed()["message"].clone();
+        assert_eq!(
+            get,
+            json!({"state": "none", "withdrawal": "unconfirmed", "message": message})
+        );
+        // The other agent has no grants either, so only the mark may differ.
+        let unmarked: Vec<_> = rows
+            .into_iter()
+            .map(|mut row| {
+                let mark = ["withdrawal", "message"]
+                    .map(|member| row.as_object_mut().unwrap().remove(member));
+                let expected = if row["ability"] == MAIL_DRAFTS {
+                    [Some(json!("unconfirmed")), Some(message.clone())]
+                } else {
+                    [None, None]
+                };
+                assert_eq!(mark, expected, "{row}");
+                row
+            })
+            .collect();
+        assert_eq!(unmarked, other.0);
+        assert_eq!(read_access(&f, "another-fonso").await, other);
+
+        release.send(()).unwrap();
+        // The waiting withdrawal is confirmed once the call has ended.
+        revoke_mail_ability(&f, AGENT, CHANNEL + 1).await;
+        assert_eq!(read_access(&f, AGENT).await, other, "{action}");
+    }
 }
 
 #[tokio::test]

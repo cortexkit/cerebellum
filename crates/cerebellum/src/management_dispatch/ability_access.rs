@@ -366,6 +366,27 @@ fn state(row: Option<&GrantRow>) -> AccessState {
     }
 }
 
+/// Mark a Mail row that reads "none" while Apple Mail may still finish a draft
+/// or email handed to it before the withdrawal. A call needs a grant to start,
+/// so an outstanding one means that access was withdrawn. The caller has
+/// already read `row`: a call that is outstanding when a withdrawal lands is
+/// then still found here, unless it has ended.
+fn mark_withdrawal(
+    planes: &Planes,
+    agent_id: &str,
+    ability: &str,
+    row: Option<&GrantRow>,
+    reply: &mut Value,
+) {
+    if row.is_none()
+        && ability == crate::ability::MAIL_DRAFTS
+        && planes.management.email_rules.handoffs.outstanding(agent_id)
+    {
+        reply["withdrawal"] = json!("unconfirmed");
+        reply["message"] = json!(crate::mail_handoffs::ACCESS_IS_OFF);
+    }
+}
+
 fn covering<'a>(row: Option<&'a GrantRow>, version: &AbilityVersion) -> Option<&'a GrantRow> {
     row.filter(|row| row.covers(&version.reach, version.acts))
 }
@@ -607,7 +628,9 @@ async fn dispatch(
     let version = AbilityVersion::from_package(package);
     let row = covering(grant.row.as_ref(), &version);
     if method == GET {
-        return Ok(Some(json!({"result": {"state": state(row).as_str()}})));
+        let mut result = json!({"state": state(row).as_str()});
+        mark_withdrawal(planes, params.agent_id, params.ability, row, &mut result);
+        return Ok(Some(json!({"result": result})));
     }
     let request = match caller {
         Caller::Desktop => PickRequest::DesktopChoices,

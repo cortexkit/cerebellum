@@ -42,11 +42,13 @@ const _: () = {
 
 /// The settings reply for a withdrawal that is saved but not settled.
 pub(crate) fn unconfirmed_withdrawal() -> Value {
-    json!({
-        "outcome": "save_unconfirmed",
-        "message": "Access is off. Apple Mail may still finish an email or draft that was already handed to it.",
-    })
+    json!({"outcome": "save_unconfirmed", "message": ACCESS_IS_OFF})
 }
+
+/// Said by an unsettled ability withdrawal, and beside the Mail row for as long
+/// as the call is outstanding, so an app opened later shows the same sentence.
+pub(crate) const ACCESS_IS_OFF: &str =
+    "Access is off. Apple Mail may still finish an email or draft that was already handed to it.";
 
 /// The settings reply for a saved rule that is not settled. The person added a
 /// "Don't allow" rule or narrowed an Allow, so some access may still be on.
@@ -159,6 +161,11 @@ impl Registry {
 
     pub(crate) fn for_agent(&self, agent: &str) -> Drain {
         self.snapshot(Some(agent), |_| true)
+    }
+
+    /// Whether a Save or Send for this agent hasn't returned yet.
+    pub(crate) fn outstanding(&self, agent: &str) -> bool {
+        !self.for_agent(agent).entries.is_empty()
     }
 
     pub(crate) fn for_allow(&self, rule_id: &str) -> Drain {

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use super::{builtins, builtins_with_guides, covering, state};
+use super::{builtins, builtins_with_guides, covering, mark_withdrawal, state};
 use crate::{
     ability_catalog::reconcile::Reconciler,
     ability_grants::{turn_on::AbilityVersion, AbilityGrants, GrantRow, StoreError},
@@ -48,6 +48,9 @@ pub(crate) fn listed_abilities(
         // Both views list each operation by the exact action `ability_use` takes.
         entry["operations"] = json!(names);
         add_namespace(view, &mut entry, package.namespace());
+        if matches!(view, ListView::Settings) {
+            mark_withdrawal(planes, agent, &version.ability, row, &mut entry);
+        }
         entries.insert(version.ability, entry);
     }
     if let Some(catalog) = catalog {

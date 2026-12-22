@@ -169,3 +169,30 @@ async fn a_change_that_waited_on_a_timed_out_mail_call_is_unconfirmed_once() {
         ]),
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_ability_list_marks_an_unconfirmed_mail_withdrawal_until_the_call_returns() {
+    let mut f = Setup::new(Some(true), true);
+    // Mail is listed only on macOS. The recording is the same on every host.
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .abilities
+        .platform = cerebellum_ability::Platform::MacOs;
+    let rule = allow(&f).await;
+    let outstanding = f.outstanding_send(&rule, &[&rule.rule_id]);
+    let params = json!({"agent_id":AGENT,"ability":crate::ability::MAIL_DRAFTS});
+    assert_eq!(f.call(ability_access::REVOKE, params).await, unconfirmed());
+    let params = json!({"agent_id":AGENT});
+    let during = f.call(ability_access::LIST, params.clone()).await;
+    drop(outstanding);
+    let after = f.call(ability_access::LIST, params.clone()).await;
+    mail_vectors::recording(
+        "withdrawal-list.json",
+        &json!([
+            exchange(ability_access::LIST, &params, &during),
+            exchange(ability_access::LIST, &params, &after),
+        ]),
+    );
+    assert!(during.to_string().contains(r#""withdrawal":"unconfirmed""#));
+    assert!(!after.to_string().contains("withdrawal"));
+}
