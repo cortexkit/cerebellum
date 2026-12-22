@@ -118,10 +118,12 @@ Native option selection requires revision 8; other operations still accept revis
 unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
 asking the person to reload the extension in `chrome://extensions`. Guarded plans
-require revision 37 at Attach, before Dispatch; `release_tab` requires revision
+require revision 38 at Attach, before Dispatch; `release_tab` requires revision
 36. Raise both
 constants together whenever a plan, reply
-or refusal shape in this document changes; a test compares them. The manifest
+or refusal shape in this document changes, or a fix must reach the person's
+Chrome; a test compares them. `scripts/extension-revision-check.sh` fails when
+the files Chrome runs change without a raise. The manifest
 `version` is not this revision: Chrome keeps running whichever unpacked copy it
 loaded, and that copy's `version` says nothing about the reply shapes it sends.
 The result tables below omit `extension_revision`.
@@ -348,7 +350,7 @@ that frame and returns `{result:{value:<boolean>}}` without sending any input.
 Only a focused document whose active element in the node's root is that exact
 node can confirm focus. The caller cannot supply a world, object ID or function.
 
-Guarded plans require `extension_revision:37` on `attached`. Older or missing
+Guarded plans require `extension_revision:38` on `attached`. Older or missing
 revisions are refused as `extension_outdated` and newer revisions as
 `extension_newer`, in both cases before `Dispatch` with `input_dispatched:false`.
 A guarded `char`, `Input.insertText`, or key-down includes the intended node as

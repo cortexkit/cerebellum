@@ -52,6 +52,10 @@
 // names the approval a blocked navigation lacked, lets a tab leave Chrome's
 // error page, and checks that a field or code editor is empty before typing
 // with clear_first.
+// Revision 38 counts pages and views the person opens during a click as the
+// person's, never replaces a page just loaded over Chrome's error page, and no
+// longer names an ad blocker's stop as the guard's. Older copies answer in the
+// same shape without these fixes, so guarded plans require it.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 37;
+export const EXTENSION_REVISION = 38;

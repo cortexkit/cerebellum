@@ -262,6 +262,8 @@ start_parallel_phase "extension tests (nonzero test count required)" node extens
 start_parallel_phase "repository-contained path dependencies" check_path_dependencies
 start_parallel_phase "source file size limit" \
   bash -c 'scripts/file-size-check.test.sh && scripts/file-size-check.sh'
+start_parallel_phase "extension changes raise its revision" \
+  bash -c 'scripts/extension-revision-check.test.sh && scripts/extension-revision-check.sh'
 start_parallel_phase "no test journals to the operator's disk" check_tests_do_not_journal_durably
 start_parallel_phase "no test requests macOS permissions" check_tests_do_not_request_macOS_permissions
 start_parallel_phase "only allowlisted .cortexkit paths are tracked" \
