@@ -528,9 +528,9 @@ impl TurnOnSettlement<'_> {
             .finish(result);
         drop(state);
         if let (Some(catalog), Some(identity), Some(change)) = (catalog, &identity, &change) {
-            let marker = catalog.granted(&change.agent_id, identity);
+            // The row is saved, so a failed marker write must not be reported as unsaved.
+            let _ = catalog.granted(&change.agent_id, identity);
             (self.publish)(change.clone());
-            marker?;
             Ok((result, None))
         } else {
             Ok((result, change))

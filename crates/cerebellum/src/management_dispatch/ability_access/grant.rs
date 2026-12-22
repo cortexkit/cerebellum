@@ -209,12 +209,11 @@ impl Call<'_> {
         match committed {
             GrantCommit::Saved(change) => {
                 let state = change.state.as_str();
-                let marker = match (catalog, identity) {
-                    (Some(catalog), Some(identity)) => catalog.granted(agent_id, identity),
-                    _ => Ok(()),
-                };
+                if let (Some(catalog), Some(identity)) = (catalog, identity) {
+                    // The row is saved, so a failed marker write must not be reported as unsaved.
+                    let _ = catalog.granted(agent_id, identity);
+                }
                 self.planes.calls.events.ability_access_changed(change);
-                marker?;
                 Ok(Some(json!({"result": {"state": state}})))
             }
             GrantCommit::Stale => Ok(Some(refusal("ability_changed"))),
