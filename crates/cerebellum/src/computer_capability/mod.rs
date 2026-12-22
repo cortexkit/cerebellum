@@ -138,6 +138,8 @@ mod windows_app_state_tests;
 mod windows_desk_source;
 #[cfg(windows)]
 pub(crate) mod windows_identity;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_identity_card;
 #[cfg(windows)]
 mod windows_source;
 #[doc(hidden)]

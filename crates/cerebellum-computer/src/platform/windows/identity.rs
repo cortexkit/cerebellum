@@ -1,5 +1,7 @@
 pub use crate::platform::windows_principal::*;
 
+#[cfg(any(windows, test))]
+mod bounded;
 pub mod installed_program;
 #[cfg(test)]
 mod installed_program_tests;

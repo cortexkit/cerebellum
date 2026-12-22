@@ -12,10 +12,11 @@ use super::{
     current_generation, image_name, remaining, IdentityError, LiveIdentity, PackagePublisher,
     HELD_CATALOG_PROVEN,
 };
+use crate::platform::windows::identity::bounded::{reprove_until, RecordReads, Worker};
 use crate::platform::windows::identity::installed_program::{on_local_volume, ProgramNames};
 use crate::platform::windows::identity::packaged::{
-    claimed_principal, reprove_package, verify_package, HandlePackage, PackageCheckError,
-    PackageReads, Registration, FRAME_HOST_IMAGE,
+    claimed_principal, verify_package, HandlePackage, PackageCheckError, PackageReads,
+    Registration, FRAME_HOST_IMAGE,
 };
 use crate::platform::windows::identity::{protected_surface, shell_image};
 use cerebellum_windows::{
@@ -78,41 +79,54 @@ pub(super) fn read(
         Err(PackageCheckError::ProcessChanged) => return Err(IdentityError::ProcessChanged),
         Err(PackageCheckError::Deadline) => return Err(IdentityError::Deadline),
     };
-    let display_name = if verified.display_name.trim().is_empty() {
-        image_name.clone()
-    } else {
-        verified.display_name
-    };
     Ok(Some(LiveIdentity {
         principal: verified.principal,
         image_path: PathBuf::from(verified.image_path),
         image_name,
         original_filename: None,
-        display_name,
+        display_name: verified.display_name,
         generation: verified.generation,
         session_writable: false,
         package: Some(PackagePublisher {
             publisher: verified.publisher,
-            publisher_display_name: verified.publisher_display_name,
             signature_kind: verified.signature_kind,
         }),
     }))
 }
 
+const RECORDS: RecordReads = RecordReads {
+    registration: read_registration,
+    compare_program: read_program,
+};
+
+/// Reads for an action's proof only. A list of the running apps that is being
+/// read at the same moment occupies another worker, so it can't make an
+/// approved action fail.
+static ACTION_WORKER: Worker = Worker::new();
+
 /// Prove a packaged process again on the handle an action is about to use. The
 /// caller keeps that handle until the action is done. A process without a
 /// package identity passes: its identity was read through the classic checks.
+///
+/// Returns by `deadline` even when the package service or a file open hangs. A
+/// reading left behind holds no handle of the process, and its result is
+/// dropped. While it hangs, every further proof of a packaged app is refused.
 pub(in crate::platform::windows) fn reprove(
     process: &RetainedProcessHandle,
     deadline: Instant,
 ) -> Result<(), PackageCheckError> {
     desk_step!(
         "package.reprove",
-        reprove_package(&mut LiveReads {
-            limited: process,
-            deadline,
-            handle: None,
-        })
+        reprove_until(
+            &mut LiveReads {
+                limited: process,
+                deadline,
+                handle: None,
+            },
+            RECORDS,
+            &ACTION_WORKER,
+            deadline
+        )
     )
 }
 
@@ -149,6 +163,67 @@ pub(super) fn runs_system_frame_host(process: &RetainedProcessHandle) -> bool {
             names.is_file_in_folder(FRAME_HOST_IMAGE)
         })
         .unwrap_or(false)
+}
+
+fn read_program(
+    folder: &str,
+    start: &str,
+    compare: fn(&ProgramNames) -> Option<String>,
+) -> Result<Option<String>, PackageCheckError> {
+    desk_step!(
+        "package.compare_program",
+        compare_program(folder, start, compare)
+    )
+    .map_err(|_| PackageCheckError::Unreadable)
+}
+
+fn read_registration(full_name: &str) -> Result<Registration, PackageCheckError> {
+    let facts = desk_step!(
+        "package.registration",
+        current_user_package_registration(full_name)
+    )
+    .map_err(|_| PackageCheckError::Unreadable)?;
+    // A package that is not Store- or System-signed can live in the
+    // person's own folders, so its install path stays out of the trace.
+    desk_note!(
+        "package.registration",
+        "full_name={} family={} signature_kind={} development_mode={} status_ok={} installed={} mutable={:?} external_paths={}",
+        facts.full_name,
+        facts.family,
+        facts.signature_kind,
+        facts.development_mode,
+        facts.status_ok,
+        if matches!(
+            facts.signature_kind,
+            crate::platform::windows::identity::packaged::SIGNATURE_KIND_STORE
+                | crate::platform::windows::identity::packaged::SIGNATURE_KIND_SYSTEM
+        ) {
+            format!("{:?}", facts.installed_path)
+        } else {
+            "(not shown)".to_owned()
+        },
+        facts.mutable_path.is_some(),
+        facts.external_paths.len()
+    );
+    // The registration's path comes from a Windows text field, so it is
+    // always valid Unicode.
+    let installed_path = facts
+        .installed_path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| PackageCheckError::Unreadable)?;
+    Ok(Registration {
+        full_name: facts.full_name,
+        family: facts.family,
+        publisher: facts.publisher,
+        display_name: facts.display_name,
+        signature_kind: facts.signature_kind,
+        development_mode: facts.development_mode,
+        status_ok: facts.status_ok,
+        external_location: !facts.external_paths.is_empty(),
+        mutable_location: facts.mutable_path.is_some(),
+        installed_path,
+    })
 }
 
 struct LiveReads<'a> {
@@ -205,53 +280,7 @@ impl PackageReads for LiveReads<'_> {
 
     fn registration(&mut self, full_name: &str) -> Result<Registration, PackageCheckError> {
         time_left(self.deadline)?;
-        let facts = desk_step!(
-            "package.registration",
-            current_user_package_registration(full_name)
-        )
-        .map_err(|_| PackageCheckError::Unreadable)?;
-        // A package that is not Store- or System-signed can live in the
-        // person's own folders, so its install path stays out of the trace.
-        desk_note!(
-            "package.registration",
-            "full_name={} family={} signature_kind={} development_mode={} status_ok={} installed={} mutable={:?} external_paths={}",
-            facts.full_name,
-            facts.family,
-            facts.signature_kind,
-            facts.development_mode,
-            facts.status_ok,
-            if matches!(
-                facts.signature_kind,
-                crate::platform::windows::identity::packaged::SIGNATURE_KIND_STORE
-                    | crate::platform::windows::identity::packaged::SIGNATURE_KIND_SYSTEM
-            ) {
-                format!("{:?}", facts.installed_path)
-            } else {
-                "(not shown)".to_owned()
-            },
-            facts.mutable_path.is_some(),
-            facts.external_paths.len()
-        );
-        // The registration's path comes from a Windows text field, so it is
-        // always valid Unicode.
-        let installed_path = facts
-            .installed_path
-            .into_os_string()
-            .into_string()
-            .map_err(|_| PackageCheckError::Unreadable)?;
-        Ok(Registration {
-            full_name: facts.full_name,
-            family: facts.family,
-            publisher: facts.publisher,
-            display_name: facts.display_name,
-            publisher_display_name: facts.publisher_display_name,
-            signature_kind: facts.signature_kind,
-            development_mode: facts.development_mode,
-            status_ok: facts.status_ok,
-            external_location: !facts.external_paths.is_empty(),
-            mutable_location: facts.mutable_path.is_some(),
-            installed_path,
-        })
+        read_registration(full_name)
     }
 
     fn start_name(&mut self) -> Result<String, PackageCheckError> {
@@ -269,11 +298,7 @@ impl PackageReads for LiveReads<'_> {
         compare: fn(&ProgramNames) -> Option<String>,
     ) -> Result<Option<String>, PackageCheckError> {
         time_left(self.deadline)?;
-        desk_step!(
-            "package.compare_program",
-            compare_program(folder, start, compare)
-        )
-        .map_err(|_| PackageCheckError::Unreadable)
+        read_program(folder, start, compare)
     }
 
     fn console_logon(&mut self) -> Result<(), PackageCheckError> {

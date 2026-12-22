@@ -298,7 +298,7 @@ fn unique_strings<'a>(
 }
 
 fn title<'a>(value: &'a Value, field: &str) -> Result<&'a str, PackageError> {
-    text(value, field, 80, |s| s.chars().count())
+    text(value, field, MAX_TITLE_CHARS, |s| s.chars().count())
 }
 
 fn text<'a>(
@@ -318,7 +318,17 @@ fn text<'a>(
 }
 
 pub(super) fn contains_control(text: &str) -> bool {
-    text.chars().any(|c| c.is_control() || format_control(c))
+    text.chars().any(is_text_control)
+}
+
+/// The longest title a consent card shows.
+pub const MAX_TITLE_CHARS: usize = 80;
+
+/// Whether `c` is a control character or an invisible formatting character,
+/// such as one that changes the direction of the text around it. Text that a
+/// consent card shows contains neither.
+pub fn is_text_control(c: char) -> bool {
+    c.is_control() || format_control(c)
 }
 
 // Every Unicode 15.1.0 General_Category=Cf scalar, grouped by adjacent code points.

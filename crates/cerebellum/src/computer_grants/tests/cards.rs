@@ -4,7 +4,7 @@ use crate::agent_grants::{GrantHolder, GrantSubject};
 #[cfg(takeover_timed_approval_reviewed)]
 pub(crate) mod timed_takeover;
 
-fn grants() -> Arc<ComputerGrants> {
+pub(super) fn grants() -> Arc<ComputerGrants> {
     Arc::new(ComputerGrants::open(
         Arc::new(InMemoryGrantStorage::new()),
         Some("machine-card".into()),
@@ -37,7 +37,7 @@ impl crate::management::TargetResolver for AppProcessFixture {
     }
 }
 
-struct SignerFixture(AppIdentity);
+pub(super) struct SignerFixture(pub(super) AppIdentity);
 
 impl AppCode for SignerFixture {
     fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
@@ -67,7 +67,7 @@ fn approval_fixture_app(ad_hoc: bool) -> GrantNeed {
     }
 }
 
-async fn approve_settings_fixture_card(
+pub(super) async fn approve_settings_fixture_card(
     service: &CardService,
     grants: &Arc<ComputerGrants>,
     need: &GrantNeed,

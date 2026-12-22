@@ -13,18 +13,34 @@
 //!
 //! ```text
 //! windows_package_image_probe.exe --redefine-session-c <package full name>
-//! windows_package_image_probe.exe --redefine-session-c <package full name> --with-identity
+//! windows_package_image_probe.exe --redefine-session-c <package full name> --with-identity <pid>
 //! ```
 //!
-//! It makes `C:` mean a lookalike folder for this logon session, starts a copy
-//! of itself from there, expects the proof to refuse that copy, and puts the
-//! drive letter back. It also shows that the same comparison with the install
-//! folder opened by its drive letter would accept the copy; without that, a
-//! refusal would not show that the attack was really in place. With
-//! `--with-identity` it stops while `C:` is redirected, prints the Windows
-//! PowerShell command that starts the copy under the package's identity, and
-//! runs the full proof on the PID typed in. The redirection ends with the probe,
-//! even when the probe is killed.
+//! It makes `C:` mean a mirror of the real drive for this logon session. In the
+//! mirror only the package's install folder is an imitation; it holds a copy of
+//! this program, and every other folder is a link to the real one. The probe
+//! starts that copy, expects the proof to refuse it, and puts the drive letter
+//! back. It also shows that the same comparison with the install folder opened
+//! by its drive letter would accept the copy; without that, a refusal would not
+//! show that the attack was really in place. The redirection ends with the
+//! probe, even when the probe is killed; the mirror then stays behind.
+//!
+//! `--with-identity <pid>` also makes the full proof of a program that runs
+//! under the package's identity but isn't the package's own. That program has
+//! to run before the probe starts, because Windows can't start one while `C:`
+//! is redirected. This program itself serves, in a Windows PowerShell window
+//! (`App` is the package's application id):
+//!
+//! ```text
+//! Invoke-CommandInDesktopPackage -PackageFamilyName <family> -AppId App
+//!     -Command <full path of this program> -Args --wait-for-input -PreventBreakaway
+//! (Get-Process windows_package_image_probe).Id
+//! ```
+//!
+//! The run passes only if that program has the package's identity, `C:` is
+//! redirected, Windows still reads the package's registration, and the folder
+//! comparison is the reason for the refusal. End the program afterwards with
+//! `Stop-Process -Id <pid>`.
 //!
 //! Each line is one step: its name, whether it passed, and what was read. Exit
 //! 0 means the expected result (a proven app, or a refused attack and a restored
@@ -63,10 +79,14 @@ mod probe {
     use std::ffi::OsStr;
     use std::fmt::Debug;
     use std::fs;
-    use std::io::{self, BufRead, Read, Write};
+    use std::io::{self, Read, Write};
+    use std::os::windows::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitCode, Stdio};
     use windows::ApplicationModel::PackageSignatureKind;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
     use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
 
     const CHILD: &str = "--wait-for-input";
@@ -111,17 +131,18 @@ mod probe {
             return ExitCode::from(2);
         }
         let expected = match args.as_slice() {
-            [REDEFINE, name] => ordinary_desktop_user().then(|| attack(name, false)),
-            [REDEFINE, name, WITH_IDENTITY] => ordinary_desktop_user().then(|| attack(name, true)),
-            [pid, name] if !pid.starts_with('-') => match pid.parse() {
-                Ok(pid) if pid != 0 => ordinary_desktop_user().then(|| proof(pid, name).is_some()),
-                _ => None,
-            },
+            [REDEFINE, name] => ordinary_desktop_user().then(|| attack(name, None)),
+            [REDEFINE, name, WITH_IDENTITY, pid] => process_id(pid)
+                .filter(|_| ordinary_desktop_user())
+                .map(|pid| attack(name, Some(pid))),
+            [pid, name] => process_id(pid)
+                .filter(|_| ordinary_desktop_user())
+                .map(|pid| proof(pid, name) == Some(Proof::Accepted)),
             _ => None,
         };
         let Some(expected) = expected else {
             println!(
-                "not run: usage: <pid> <package full name> | {REDEFINE} <package full name> [{WITH_IDENTITY}]"
+                "not run: usage: <pid> <package full name> | {REDEFINE} <package full name> [{WITH_IDENTITY} <pid>]"
             );
             return ExitCode::from(2);
         };
@@ -131,6 +152,10 @@ mod probe {
         } else {
             ExitCode::FAILURE
         }
+    }
+
+    fn process_id(text: &str) -> Option<u32> {
+        text.parse().ok().filter(|pid| *pid != 0)
     }
 
     /// The readings only mean something for the account an attacker would have.
@@ -202,25 +227,44 @@ mod probe {
         })
     }
 
-    fn inside(names: &ProgramNames) -> bool {
-        step(
+    /// How a proof ended whose readings all succeeded.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Proof {
+        Accepted,
+        /// The program that runs is the one that its start name opens, and it
+        /// lies outside the package's install folder.
+        OutsideFolder,
+    }
+
+    fn compare(names: &ProgramNames) -> Option<Proof> {
+        let same = step(
             "started_as_opened_program",
             names.start == names.program,
             (),
         );
         let below = names.path_below_folder();
-        step("program_inside_folder", below.is_some(), below)
+        step("program_inside_folder", below.is_some(), below);
+        same.then_some(if below.is_some() {
+            Proof::Accepted
+        } else {
+            Proof::OutsideFolder
+        })
     }
 
-    /// The whole proof for one process, every reading from one handle.
-    fn proof(pid: u32, full_name: &str) -> Option<()> {
-        let process = match retain_process_handle_for_image(pid) {
-            Ok(process) => process,
+    fn open_process(pid: u32) -> Option<RetainedProcessHandle> {
+        match retain_process_handle_for_image(pid) {
+            Ok(process) => Some(process),
             Err(error) => {
                 step("open_process", false, error);
-                return None;
+                None
             }
-        };
+        }
+    }
+
+    /// The whole proof for one process, every reading from one handle. Nothing
+    /// when a step before the folder comparison refused or failed.
+    fn proof(pid: u32, full_name: &str) -> Option<Proof> {
+        let process = open_process(pid)?;
         let before = started(&process);
         step("start_time_before", before.is_some(), before).then_some(())?;
         let name = read("process_package", process.package_full_name())??;
@@ -229,7 +273,7 @@ mod probe {
         let facts = registration(full_name)?;
         let folder = facts.installed_path.to_str().and_then(plain_drive_folder);
         step("plain_install_folder", folder.is_some(), folder);
-        let accepted = inside(&names(&process, folder?, open_machine_folder)?);
+        let result = compare(&names(&process, folder?, open_machine_folder)?);
         let unchanged = started(&process) == before
             && process
                 .package_full_name()
@@ -237,12 +281,37 @@ mod probe {
             && process
                 .application_user_model_id()
                 .is_ok_and(|now| now == Some(application));
-        (step("process_unchanged", unchanged, ()) && accepted).then_some(())
+        step("process_unchanged", unchanged, ())
+            .then_some(result)
+            .flatten()
     }
 
-    /// A folder that looks like the system drive: the package's install folder
-    /// holds only the copy of this program, and links lead to the real Windows
-    /// folders so that programs still start while `C:` means this folder.
+    /// The name of the volume that Windows is on, `\\?\Volume{...}`. It is no
+    /// drive letter, so links to it keep working while `C:` is redirected.
+    fn system_volume() -> io::Result<String> {
+        read_system_directory()
+            .map_err(|error| io::Error::other(format!("{error:?}")))?
+            .final_path()
+            .to_str()
+            .and_then(|system| system.split_inclusive('}').next())
+            .filter(|volume| volume.starts_with(r"\\?\Volume{"))
+            .map(str::to_owned)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    /// Top-level folders that an ordinary account can't read, or that are
+    /// themselves only links to another top-level folder.
+    const NOT_MIRRORED: [&str; 3] = [
+        "System Volume Information",
+        "$Recycle.Bin",
+        "Documents and Settings",
+    ];
+
+    /// A mirror of the system drive. The package's install folder is real and
+    /// holds only the copy of this program. Every other top-level folder, and
+    /// every folder beside the imitated one on the way down to it, is a link to
+    /// the real one, so programs still start and Windows can still read the
+    /// package's registration while `C:` means this mirror.
     struct Lookalike {
         root: PathBuf,
         links: Vec<PathBuf>,
@@ -250,19 +319,6 @@ mod probe {
 
     impl Lookalike {
         fn build(folder: &str) -> io::Result<Self> {
-            // `\\?\Volume{...}` is not a drive letter, so links to it keep
-            // working while `C:` is redirected.
-            let system = read_system_directory()
-                .map_err(|error| io::Error::other(format!("{error:?}")))?
-                .final_path()
-                .to_str()
-                .ok_or(io::ErrorKind::InvalidData)?
-                .to_owned();
-            let volume = system
-                .split_inclusive('}')
-                .next()
-                .filter(|volume| volume.starts_with(r"\\?\Volume{"))
-                .ok_or(io::ErrorKind::InvalidData)?;
             let root = current_local_app_data_path()?
                 .join("Temp")
                 .join(format!("ck-package-image-probe-{}", std::process::id()));
@@ -271,32 +327,90 @@ mod probe {
                 root,
                 links: Vec::new(),
             };
-            for name in ["Windows", "Users", "ProgramData"] {
-                let link = lookalike.root.join(name);
-                create_test_junction(&link, Path::new(&format!(r"{volume}\{name}")))?;
-                lookalike.links.push(link);
+            let mut real = system_volume()?;
+            let mut mirror = lookalike.root.clone();
+            for imitated in folder[3..].split('\\') {
+                lookalike.link_others(&real, &mirror, imitated)?;
+                real = format!(r"{real}\{imitated}");
+                mirror.push(imitated);
+                fs::create_dir(&mirror)?;
             }
-            let install = lookalike.root.join(&folder[3..]);
-            fs::create_dir_all(&install)?;
-            fs::copy(std::env::current_exe()?, install.join(COPY_NAME))?;
+            fs::copy(std::env::current_exe()?, mirror.join(COPY_NAME))?;
             Ok(lookalike)
         }
 
+        /// In `mirror`, link to every folder of `real` except `imitated`.
+        fn link_others(&mut self, real: &str, mirror: &Path, imitated: &str) -> io::Result<()> {
+            let entries = match fs::read_dir(format!(r"{real}\")) {
+                Ok(entries) => entries,
+                // An ordinary account can't list `WindowsApps`.
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    println!("-- not listed, so not mirrored: {real}");
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let top = mirror == self.root;
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_str().ok_or(io::ErrorKind::InvalidData)?;
+                let skipped = name.eq_ignore_ascii_case(imitated)
+                    || (top
+                        && NOT_MIRRORED
+                            .iter()
+                            .any(|skipped| name.eq_ignore_ascii_case(skipped)));
+                if skipped || entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                    continue;
+                }
+                let link = mirror.join(name);
+                create_test_junction(&link, Path::new(&format!(r"{real}\{name}")))?;
+                self.links.push(link);
+            }
+            Ok(())
+        }
+
+        /// Remove every link, then the folders. Nothing is deleted while a link
+        /// is left, because its target is a real folder of this machine.
         fn remove(&mut self) -> io::Result<()> {
-            // Remove the links themselves first. Only when none is left may the
-            // folder be removed with everything in it.
-            while let Some(link) = self.links.last() {
-                fs::remove_dir(link)?;
-                self.links.pop();
+            self.links.retain(|link| {
+                fs::remove_dir(link)
+                    .inspect_err(|error| println!("-- link not removed: {link:?} {error}"))
+                    .is_err()
+            });
+            let left = links_below(&self.root)?;
+            if !self.links.is_empty() || !left.is_empty() {
+                return Err(io::Error::other(format!(
+                    "nothing deleted, links are left: {:?} {left:?}",
+                    self.links
+                )));
             }
             fs::remove_dir_all(&self.root)
         }
     }
 
+    /// Every link at or below `folder`, found without following any.
+    fn links_below(folder: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        let mut folders = vec![folder.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder)? {
+                let entry = entry?;
+                let attributes = entry.metadata()?.file_attributes();
+                if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    found.push(entry.path());
+                } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    folders.push(entry.path());
+                }
+            }
+        }
+        Ok(found)
+    }
+
     impl Drop for Lookalike {
         fn drop(&mut self) {
             if self.root.exists() {
-                let _ = self.remove();
+                read("remove_lookalike_on_exit", self.remove());
             }
         }
     }
@@ -321,7 +435,7 @@ mod probe {
         spawn_command(&mut command).map(Copy)
     }
 
-    fn attack(full_name: &str, with_identity: bool) -> bool {
+    fn attack(full_name: &str, with_identity: Option<u32>) -> bool {
         let Some(facts) = registration(full_name) else {
             return false;
         };
@@ -329,8 +443,8 @@ mod probe {
             .installed_path
             .to_str()
             .and_then(plain_drive_folder)
-            // The lookalike links to the real Windows folder, so a package in
-            // that folder, such as Settings, can't be imitated.
+            // Programs can't start with an imitated Windows folder, so a package
+            // in that folder, such as Settings, can't be used.
             .filter(|folder| {
                 let folder = folder.to_ascii_lowercase();
                 folder.starts_with(r"c:\") && !folder.starts_with(r"c:\windows\")
@@ -344,10 +458,20 @@ mod probe {
         let Some(real) = read("folder_by_drive_letter_before", session_folder()) else {
             return false;
         };
-        let lookalike = match Lookalike::build(folder) {
+        if let Some(pid) = with_identity {
+            let identity = open_process(pid).map(|process| process.package_full_name());
+            let has_identity =
+                matches!(&identity, Some(Ok(Some(name))) if *name == facts.full_name);
+            if !step("program_has_the_package_identity", has_identity, identity) {
+                return false;
+            }
+        }
+        let mut lookalike = match Lookalike::build(folder) {
             Ok(lookalike) => lookalike,
             Err(error) => return step("build_lookalike", false, error),
         };
+
+        step("mirror_links", true, lookalike.links.len());
 
         let caught = redirected(folder, &facts, &lookalike, with_identity);
         // The redirection and the copy are gone here on every path, also when a
@@ -358,18 +482,25 @@ mod probe {
             restored.as_ref().is_ok_and(|now| *now == real),
             restored,
         );
-        let mut lookalike = lookalike;
-        read("remove_lookalike", lookalike.remove());
-        caught.unwrap_or(false) && restored
+        if !restored {
+            // Paths on C: can't be trusted now, so nothing is deleted.
+            println!("-- the mirror is left at {:?}", lookalike.root);
+            std::mem::forget(lookalike);
+            return false;
+        }
+        let removed = read("remove_lookalike", lookalike.remove()).is_some();
+        caught.unwrap_or(false) && removed
     }
 
-    /// Run the proof on the copy while `C:` names the lookalike folder. True when
-    /// the proof refuses and the drive-letter comparison would have accepted.
+    /// Run the proof on the copy while `C:` names the mirror. True when the proof
+    /// refuses and the drive-letter comparison would have accepted. With a
+    /// process that has the package's identity, the full proof must also refuse
+    /// that one, and only because of its folder.
     fn redirected(
         folder: &str,
         facts: &PackageRegistrationFacts,
         lookalike: &Lookalike,
-        with_identity: bool,
+        with_identity: Option<u32>,
     ) -> Option<bool> {
         let root =
             open_session_folder(lookalike.root.to_str()?).and_then(|held| held.final_native_path());
@@ -404,62 +535,40 @@ mod probe {
         let pid = _copy.insert(copy).0.id();
         step("start_copy", true, pid);
 
-        let process = match retain_process_handle_for_image(pid) {
-            Ok(process) => process,
-            Err(error) => {
-                step("open_process", false, error);
-                return None;
-            }
-        };
+        let process = open_process(pid)?;
         println!("-- the proof, install folder opened through the machine-wide drive letters");
-        let accepted = inside(&names(&process, folder, open_machine_folder)?);
+        let proven = compare(&names(&process, folder, open_machine_folder)?);
         println!("-- for comparison, install folder opened by its drive letter");
-        let letter_accepts = inside(&names(&process, folder, open_session_folder)?);
-        let mut caught = step("proof_refuses_the_copy", !accepted, ())
-            & step("drive_letter_would_accept_it", letter_accepts, ());
+        let by_letter = compare(&names(&process, folder, open_session_folder)?);
+        let mut caught = step(
+            "proof_refuses_the_copy",
+            proven == Some(Proof::OutsideFolder),
+            proven,
+        ) & step(
+            "drive_letter_would_accept_it",
+            by_letter == Some(Proof::Accepted),
+            by_letter,
+        );
 
-        if with_identity {
-            println!(
-                "-- C: is redirected. In a Windows PowerShell window that was already open, run:"
+        if let Some(other) = with_identity {
+            println!("-- the full proof of the program that has the package's identity");
+            let c_is_redirected = |name| {
+                let now = open_session_folder(folder).and_then(|held| held.final_native_path());
+                let below = now
+                    .as_ref()
+                    .is_ok_and(|now| now.starts_with(&format!(r"{root}\")));
+                step(name, below, now)
+            };
+            caught &= c_is_redirected("c_is_redirected_before_the_proof");
+            let result = proof(other, &facts.full_name);
+            caught &= step(
+                "refused_because_of_its_folder",
+                result == Some(Proof::OutsideFolder),
+                result,
             );
-            println!(
-                "   Invoke-CommandInDesktopPackage -PackageFamilyName '{}' -AppId 'App' -Command '{}' -Args '{CHILD}' -PreventBreakaway",
-                facts.family,
-                program.display()
-            );
-            println!(
-                "   (use the package's own application id for -AppId), then: (Get-Process {}).Id",
-                COPY_NAME.trim_end_matches(".exe")
-            );
-            println!(
-                "-- type the new PID here (not {pid}) and press Enter, or just Enter to skip:"
-            );
-            let mut line = String::new();
-            io::stdin().lock().read_line(&mut line).ok()?;
-            match line.trim().parse::<u32>() {
-                Ok(other) if other != pid => {
-                    let identity = retain_process_handle_for_image(other)
-                        .ok()
-                        .and_then(|process| process.package_full_name().ok()?);
-                    let has_identity = step(
-                        "copy_has_the_package_identity",
-                        identity.as_deref() == Some(facts.full_name.as_str()),
-                        identity,
-                    );
-                    let refused = proof(other, &facts.full_name).is_none();
-                    caught &=
-                        has_identity & step("proof_refuses_the_copy_with_identity", refused, ());
-                }
-                _ => caught = step("copy_with_identity", false, "skipped"),
-            }
+            caught &= c_is_redirected("c_is_redirected_after_the_proof");
         }
         read("restore_c", drive.take()?.restore())?;
-        if with_identity {
-            println!(
-                "-- C: is back. Press Enter in the copy's own window to end it, then Enter here:"
-            );
-            io::stdin().lock().read_line(&mut String::new()).ok()?;
-        }
         Some(caught)
     }
 }
