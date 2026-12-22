@@ -15,27 +15,41 @@ pub(super) fn stamp_revision(state: &DoubleState, mut value: Value) -> Value {
 pub(super) enum BlockedNavigation {
     ReportOrigin(String),
     WithholdOrigin(String),
+    /// The click starts this document request, allowed or stopped by the policy.
+    Request {
+        method: &'static str,
+        url: String,
+    },
 }
 
 pub(super) fn blocked_by_policy(state: &DoubleState, plan: &Value) -> bool {
-    state
-        .attempted_navigation_after_click
-        .as_ref()
-        .is_some_and(|origin| {
-            let (BlockedNavigation::ReportOrigin(origin)
-            | BlockedNavigation::WithholdOrigin(origin)) = origin;
-            plan["navigation_guard"]["origins"]
-                .as_array()
-                .is_some_and(|sites| {
-                    sites.contains(&json!("https://example.com")) && !sites.contains(&json!(origin))
-                })
-        })
+    let guard = &plan["navigation_guard"];
+    match &state.attempted_navigation_after_click {
+        Some(BlockedNavigation::Request { method, url }) => {
+            navigation_guard::releases_mouse(plan) && !navigation_guard::allows(guard, method, url)
+        }
+        Some(
+            BlockedNavigation::ReportOrigin(origin) | BlockedNavigation::WithholdOrigin(origin),
+        ) => {
+            navigation_guard::allows(guard, "GET", "https://example.com")
+                && !navigation_guard::allows(guard, "GET", origin)
+        }
+        None => false,
+    }
 }
 
 pub(super) fn blocked_reply(state: &DoubleState) -> MessageBody {
     let mut reason = json!({"reason":"navigation_blocked", "navigation_dispatched":false});
-    if let Some(BlockedNavigation::ReportOrigin(origin)) = &state.attempted_navigation_after_click {
-        reason["origin"] = json!(origin);
+    match &state.attempted_navigation_after_click {
+        Some(BlockedNavigation::ReportOrigin(origin)) => {
+            reason["origin"] = json!(origin);
+            reason["approval"] = json!("load");
+        }
+        Some(BlockedNavigation::Request { method, url }) => {
+            reason["origin"] = json!(origin(url).unwrap());
+            reason["approval"] = json!(navigation_guard::level(method));
+        }
+        _ => {}
     }
     MessageBody::Refused {
         reason: stamp_revision(state, reason).to_string(),
@@ -98,7 +112,7 @@ async fn user_click_reports_a_blocked_navigation_without_claiming_no_effect() {
     assert_eq!(reply["input_dispatched"], true, "{reply}");
     assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
     assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
-    assert_eq!(reply["remedy"], "Chrome blocked navigation to this site before sending the request. Ask the person to approve the site, then read the tab again before retrying.");
+    assert_eq!(reply["remedy"], "Chrome blocked navigation to https://unapproved.example before sending the request, because the person hasn't approved opening that site. Call open_grant with the arguments in detail.grant_request. Once allowed, read the tab, and navigate it to the site if it shows an error page.");
     assert_unconfirmed_without_page(&reply);
     crate::browser::validate_user_browser_result("click", &reply).unwrap();
 }

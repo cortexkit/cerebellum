@@ -17,6 +17,16 @@ async fn invoke(bridge: &UserBrowserBridge, command: Value) -> ActionOutcome {
         .await
 }
 
+/// A navigation guard that allows `origins` both for loading a page and for
+/// the action itself.
+fn guard_for(origins: Value, ms: u64, quiet_ms: u64) -> Value {
+    let level = json!({"origins":origins,"domains":[]});
+    json!({
+        "load":level,"action":level,"settle":{"ms":ms,"quiet_ms":quiet_ms},
+        "fail_closed_on_cancel":true,"guard_popups":true
+    })
+}
+
 async fn open(bridge: &UserBrowserBridge) -> Value {
     let reply = invoke(bridge, json!({"version":2,"action":"open_tab"})).await;
     assert_eq!(reply.terminal, Terminal::Completed, "{reply:?}");
@@ -48,7 +58,7 @@ pub(super) async fn blocks_unapproved_document_requests(
 ) {
     let denied = std::env::var("CK_BRIDGE_CI_NAVIGATION_DENIED").unwrap();
     let child = base.replace("127.0.0.1", "localhost");
-    let guard = json!({"origins":[base,child],"domains":[],"settle":{"ms":3000,"quiet_ms":500},"fail_closed_on_cancel":true,"guard_popups":true});
+    let guard = guard_for(json!([base, child]), 3000, 500);
 
     let tab = open(bridge).await;
     let hop = invoke(
@@ -60,6 +70,7 @@ pub(super) async fn blocks_unapproved_document_requests(
     )
     .await;
     assert_blocked("main frame redirect", hop, &denied, false, false);
+    leaves_error_page(bridge, &tab, &guard, &format!("{base}/frame-host")).await;
 
     // Rust handles an explicit _blank link as an openerless background tab,
     // then a guarded Page.navigate. The adapter test checks that routing;
@@ -72,6 +83,9 @@ pub(super) async fn blocks_unapproved_document_requests(
         "rules": include_str!("../../resources/public_suffix_list.dat"),
         "excluded_suffixes": ["localhost", "local", "corp"],
     });
+    for level in ["load", "action"] {
+        public_guard[level]["public_sites"] = json!(true);
+    }
     let hop = invoke(
         bridge,
         json!({
@@ -161,7 +175,7 @@ pub(super) async fn blocks_unapproved_document_requests(
             // Change the grants so the second click takes a fresh tab inventory
             // and cannot reuse the scope in which the popup was a new tab.
             let mut next = guard.clone();
-            next["domains"] = json!(["unused-fixture-grant.example.net"]);
+            next["load"]["domains"] = json!(["unused-fixture-grant.example.net"]);
             let clicked = click_popup(bridge, &tab, &next, true).await;
             assert_blocked(
                 "prior popup location assignment",
@@ -180,9 +194,47 @@ pub(super) async fn blocks_unapproved_document_requests(
     young_frame_press(bridge, base, coord).await;
 }
 
+/// The block left Chrome's error page in the tab. The extension must name it
+/// and still be able to navigate away, although no observer can run there.
+async fn leaves_error_page(bridge: &UserBrowserBridge, tab: &Value, guard: &Value, url: &str) {
+    let metadata = || {
+        invoke(
+            bridge,
+            json!({"version":2,"action":"cdp","tab":tab,"commands":[
+                {"method":"Page.getFrameTree","params":{}}
+            ]}),
+        )
+    };
+    let shown = metadata().await;
+    assert_eq!(shown.terminal, Terminal::Completed, "{shown:?}");
+    assert_eq!(shown.result.unwrap()["error_page"], "blocked");
+    let left = invoke(
+        bridge,
+        json!({
+            "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+            "commands":[{"method":"Page.navigate","params":{"url":url}}]
+        }),
+    )
+    .await;
+    assert_eq!(left.terminal, Terminal::Completed, "{left:?}");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let landed = metadata().await.result.unwrap();
+            if landed["observer_available"] == true {
+                assert!(landed.get("error_page").is_none(), "{landed}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the page after the error page never became observable");
+    println!("leaves_error_page passed after a blocked main frame redirect");
+}
+
 async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path) {
     let tab = open(bridge).await;
-    let guard = json!({"origins":[base],"domains":[],"settle":{"ms":0,"quiet_ms":1},"fail_closed_on_cancel":true,"guard_popups":true});
+    let guard = guard_for(json!([base]), 0, 1);
     let loaded = invoke(
         bridge,
         json!({
@@ -325,7 +377,7 @@ async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path)
 
 async fn young_frame_press(bridge: &UserBrowserBridge, base: &str, coord: &Path) {
     let tab = open(bridge).await;
-    let guard = json!({"origins":[base],"domains":[],"settle":{"ms":0,"quiet_ms":1},"fail_closed_on_cancel":true,"guard_popups":true});
+    let guard = guard_for(json!([base]), 0, 1);
     let reply = invoke(
         bridge,
         json!({"version":2,"action":"cdp","tab":tab,"navigation_guard":guard,

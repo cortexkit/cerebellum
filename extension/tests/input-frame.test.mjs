@@ -5,7 +5,7 @@ import { classifyCommand } from "../commands.mjs";
 import { BrowserEvents } from "../events.mjs";
 import typeClearState from "../type-clear.mjs";
 import { deferred } from "./fake-chrome.mjs";
-import { press, release, setup, turn } from "./harness.mjs";
+import { guardPolicy, press, release, setup, turn } from "./harness.mjs";
 
 const focus = { method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } };
 const key = type => ({ method: "Input.dispatchKeyEvent", params: { type, key: "Escape" } });
@@ -109,7 +109,7 @@ async function guardedKeyboard(t) {
   } }));
   const act = commands => f.run({
     ...f.cdp([focus, ...commands].map(command => ({ ...command, ...scope }))), interaction_epoch: epoch,
-    navigation_guard: { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 }, fail_closed_on_cancel: true, guard_popups: true },
+    navigation_guard: guardPolicy(),
   });
   return { f, run, act, insert, end, seen, blurred: () => { active = false; }, blurOnInput: () => { blurOnInput = true; } };
 }
@@ -665,10 +665,7 @@ test("a guarded press refuses if the hit changes during the live group query", a
     }
     return query(options);
   };
-  await assert.rejects(run({ navigation_guard: {
-    origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 },
-    fail_closed_on_cancel: true, guard_popups: true,
-  } }), error => error.reason === "element_intercepted" && error.detail.input_dispatched !== true);
+  await assert.rejects(run({ navigation_guard: guardPolicy() }), error => error.reason === "element_intercepted" && error.detail.input_dispatched !== true);
   assert.equal(input(f).length, 0);
 });
 
@@ -699,10 +696,7 @@ for (const membershipChange of ["joined tab", "repeated hint", "single hint"]) {
       if (method === press.method && params.type === "mousePressed") queriesAtPress = queries;
       return send(target, method, params);
     };
-    const pending = run({ navigation_guard: {
-      origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 },
-      fail_closed_on_cancel: true, guard_popups: true,
-    } });
+    const pending = run({ navigation_guard: guardPolicy() });
     if (membershipChange === "single hint") {
       await pending;
       assert.equal(queriesAtPress, 2, "the group was queried again before the press");

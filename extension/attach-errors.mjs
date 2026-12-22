@@ -6,7 +6,10 @@ export function attachFailureKind(error) {
   const message = chromeMessage(error);
   if (/^another debugger is already attached to the tab with id:\s*\d+\.?$/i.test(message)) return "another_debugger";
   if (/^no tab with (?:given )?id[:\s]+\d+\.?$/i.test(message)) return "tab_gone";
-  if (/^(?:cannot access a chrome:\/\/ URL|cannot access a chrome-extension:\/\/ URL of different extension|the extensions gallery cannot be scripted|cannot access a Chrome Web Store page)\.?$/i.test(message)) return "restricted_page";
+  if (/^cannot access a chrome:\/\/ URL\.?$/i.test(message)) return "browser_page";
+  if (/^cannot access a chrome-extension:\/\/ URL of different extension\.?$/i.test(message)) return "extension_page";
+  if (/^cannot access contents of url "chrome-error:\/\//i.test(message)) return "error_page";
+  if (/^(?:the extensions gallery cannot be scripted|cannot access a Chrome Web Store page)\.?$/i.test(message)) return "restricted_page";
   return "unknown";
 }
 
@@ -16,6 +19,9 @@ export function attachRefusal(error, kind = attachFailureKind(error)) {
     another_debugger: "Chrome rejected the debugger attach: DevTools or another extension is debugging this tab. Close it, then read again.",
     active_plan: "Chrome rejected the debugger attach while one of our plans is attached to this tab. Wait for that plan to finish, then read again.",
     tab_gone: "Chrome rejected the debugger attach because the tab no longer exists. Read status and claim the tab again.",
+    page_changing: "Chrome rejected the debugger attach because this tab was still changing pages. Wait a few seconds, then retry.",
+    extension_frame: "Chrome rejected the debugger attach because another extension has a frame open in this page. Wait a few seconds, then retry. If it happens again, ask the person to close that extension's panel on the page.",
+    error_page: "Chrome rejected the debugger attach because this tab shows an error page. Open the site in a new tab with open_tab, or ask the person to reload this tab.",
     restricted_page: "Chrome rejected the debugger attach because this page cannot be automated. Use a regular web page instead.",
   };
   if (error instanceof Refusal && error.reason === "attach_deadline") {

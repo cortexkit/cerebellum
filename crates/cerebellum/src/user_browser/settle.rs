@@ -54,6 +54,9 @@ pub(super) async fn readback(
     };
     let ready = async {
         let landed = context.observed_document(tab).await?;
+        if let Some(error_page) = &landed.error_page {
+            return Err(error_page.refusal());
+        }
         if landed.interaction != before.interaction {
             return Err(read_again(false));
         }

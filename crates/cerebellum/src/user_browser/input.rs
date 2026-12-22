@@ -938,6 +938,15 @@ async fn input_inner(
     };
     // Acting inside a child does not revisit the unchanged top page. A real
     // top-page navigation, or a child redirect, still needs its landing grant.
+    // If the person moved the tab since, its new site isn't this action's result.
+    let refused = |site: &str, peer: PeerScope| {
+        let reply = if landed.interaction == snapshot.interaction {
+            context.landing_refusal(site, peer)
+        } else {
+            peer.refusal()
+        };
+        prior_input(reply, dispatched)
+    };
     let frame = landed
         .frames
         .iter()
@@ -948,13 +957,13 @@ async fn input_inner(
         frame.map_or_else(Default::default, |live| live.network),
     );
     if !landing_allowed(site, peer) {
-        return Err(prior_input(peer.refusal(), dispatched));
+        return Err(refused(site, peer));
     }
     if landed.committed != current.committed {
         let site = origin(&landed.committed.url)?;
         let peer = context.peer_scope(&site, landed.root_network());
         if !landing_allowed(&site, peer) {
-            return Err(prior_input(peer.refusal(), dispatched));
+            return Err(refused(&site, peer));
         }
     }
     let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"input_dispatched":dispatched,"connection_epoch":context.connection,"interaction_epoch":landed.interaction});

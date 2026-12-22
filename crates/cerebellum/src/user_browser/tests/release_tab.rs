@@ -438,20 +438,18 @@ async fn release_refuses_a_revision_35_probe_without_attaching_release() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    assert_eq!(snapshot["outcome"], "ok");
     fixture.state.lock().unwrap().extension_revision = Some(Some(35));
     let (reply, _) = fixture.call(1, args(&tab), "deny").await;
     assert_eq!(reply["reason"], "extension_outdated");
     assert_eq!(reply["detail"]["required_revision"], 36);
     assert_eq!(reply["input_dispatched"], false);
     assert_eq!(fixture.state.lock().unwrap().release.attaches, 0);
-    let (next, _) = fixture
-        .call(
-            1,
-            click(&tab, &snapshot, &reference(&snapshot, "Go")),
-            "allow_30m",
-        )
-        .await;
+    // The refused return leaves the claim and its approval usable. Revision 35
+    // is also too old for guarded input, so show that with a read.
+    let (next, cards) = fixture.snapshot(1, &tab, "deny").await;
     assert_eq!(next["outcome"], "ok");
+    assert!(cards.is_empty());
 }
 
 #[tokio::test]

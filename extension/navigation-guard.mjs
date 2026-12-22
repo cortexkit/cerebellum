@@ -1,4 +1,5 @@
 import { bounded, Refusal } from "./errors.mjs";
+import { BLOCKED_BY_CLIENT } from "./error-page.mjs";
 
 const fields = (value, names) => value && typeof value === "object" && !Array.isArray(value)
   && Object.keys(value).every(key => names.includes(key));
@@ -31,16 +32,32 @@ export class NavigationBlock extends Refusal {
     }
     const { remedy: _privateRemedy, ...detail } = this.detail;
     return new Refusal(block.granted ? "granted_navigation_blocked" : "navigation_blocked",
-      block.granted ? GRANTED_BLOCK_REMEDY : "read again", { ...detail, origin: block.origin });
+      block.granted ? GRANTED_BLOCK_REMEDY : "read again",
+      { ...detail, origin: block.origin, ...(block.granted ? {} : { approval: block.approval }) });
   }
 }
+
+// Loading a page with GET or HEAD needs only the approval to open the site.
+// Any other method can carry out the action itself at the destination, so it
+// needs the action's approval there. A method Chrome did not name might be
+// one of those, so it takes the stricter set.
+const isPageLoad = method => method === "GET" || method === "HEAD";
+
+const validLevel = (level, pub) => fields(level, ["origins", "domains", "public_sites"])
+  && strings(level.origins) && strings(level.domains)
+  && (level.public_sites === undefined || level.public_sites === true && pub !== undefined);
+
+// The destinations one level of the policy allows. The public suffix list is
+// large, so the plan carries it once and each level only refers to it.
+export const policyLevel = ({ public_sites: sites, ...policy }, name) =>
+  ({ ...policy[name], public_sites: policy[name].public_sites ? sites : undefined });
 
 export function validateNavigationPolicy(policy) {
   const pub = policy?.public_sites;
   const settle = policy?.settle;
-  if (!fields(policy, ["origins", "domains", "public_sites", "settle", "fail_closed_on_cancel", "guard_popups"])
+  if (!fields(policy, ["load", "action", "public_sites", "settle", "fail_closed_on_cancel", "guard_popups"])
       || policy.fail_closed_on_cancel !== true || policy.guard_popups !== true
-      || !strings(policy.origins) || !strings(policy.domains)
+      || !validLevel(policy.load, pub) || !validLevel(policy.action, pub)
       || (pub !== undefined && (!fields(pub, ["rules", "excluded_suffixes"]) || typeof pub.rules !== "string"
         || pub.rules.length > 512 * 1024 || !strings(pub.excluded_suffixes)))
       || !fields(settle, ["ms", "quiet_ms"]) || !Number.isSafeInteger(settle.ms) || settle.ms < 0 || settle.ms > 30000
@@ -88,18 +105,23 @@ export class NavigationGuard {
   constructor(chrome, tabId, policy, popups, captureCustody) {
     this.chrome = chrome;
     this.tabId = tabId;
-    this.covered = navigationMatcher(policy);
+    const load = policyLevel(policy, "load");
+    this.covers = { load: navigationMatcher(load), action: navigationMatcher(policyLevel(policy, "action")) };
+    // Chrome's session rules match these exactly, unlike public sites.
+    this.namedLoad = navigationMatcher({ ...load, public_sites: undefined });
     this.popups = popups;
     this.sessions = new Map();
     this.pending = new Set();
     this.listener = (source, method, params) => {
       if (source.tabId !== tabId || method !== "Fetch.requestPaused" || !this.sessions.has(source.sessionId)) return;
       const url = webOrigin(params.request?.url);
+      const approval = isPageLoad(params.request?.method) ? "load" : "action";
       const custody = captureCustody(tabId);
-      // Fetch sees each redirect hop as a new request. As with the first
-      // request, a denied hop is never continued, even on a CDP error.
+      // Fetch sees each redirect hop as a new request with its own method: a
+      // 307 or 308 repeats a POST, a 302 or 303 turns it into a GET. As with
+      // the first request, a denied hop is never continued, even on a CDP error.
       const task = (async () => {
-        const covered = this.covered(url);
+        const covered = this.covers[approval](url);
         let scopeFailed = false;
         if (covered && !this.cancelled) {
           // A new document can open a popup as soon as it runs. Add its host
@@ -111,7 +133,11 @@ export class NavigationGuard {
         await this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
           requestId: params.requestId, ...(allow ? {} : { errorReason: "BlockedByClient" }),
         });
-        if (!allow && !scopeFailed && url) this.noteBlock(url, custody, false);
+        if (!allow && !scopeFailed && url) {
+          this.noteBlock(url, custody, { approval });
+          // Chrome's navigation error, which has no method, can arrive first.
+          if (this.blocked?.origin === url.origin) this.blocked.approval = approval;
+        }
         if (!allow && !url) this.failed = true;
       })().catch(() => {
         if (this.sessions.has(source.sessionId) && !this.stopping) this.failed = true;
@@ -125,23 +151,29 @@ export class NavigationGuard {
       if (related(sourceTabId)) popups.popupTabs.add(newTabId);
     };
     this.navigationError = ({ tabId: failedTabId, url, error }) => {
-      if (!related(failedTabId) || error !== "net::ERR_BLOCKED_BY_CLIENT") return;
+      if (!related(failedTabId) || error !== BLOCKED_BY_CLIENT) return;
       // Session rules can block a redirect before Fetch sees that hop. Keep
       // the denied origin so an unobservable Chrome error page does not hide
       // the block. Chrome's error does not identify which rule blocked it.
+      // It also omits the request method. If the site is approved for loading
+      // but not for the action, the load rules would have let a GET through,
+      // so the stopped request was one that needs the action's approval.
       const destination = webOrigin(url);
-      if (destination) this.noteBlock(destination, captureCustody(failedTabId), this.covered(destination));
+      if (!destination) return;
+      const approval = this.namedLoad(destination) ? "action" : "load";
+      const granted = this.covers.action(destination) || approval === "load" && this.covers.load(destination);
+      this.noteBlock(destination, captureCustody(failedTabId), granted ? { granted } : { approval });
     };
     chrome.debugger.onEvent.addListener(this.listener);
     chrome.webNavigation.onCreatedNavigationTarget.addListener(this.navigationTarget);
     chrome.webNavigation.onErrorOccurred.addListener(this.navigationError);
   }
 
-  noteBlock(destination, custody, granted) {
+  noteBlock(destination, custody, why) {
     this.stopped = true;
     if (!custody) return;
-    const block = { origin: destination.origin, custody, granted };
-    if (granted) this.grantedBlocked ??= block;
+    const block = { origin: destination.origin, custody, ...why };
+    if (why.granted) this.grantedBlocked ??= block;
     else this.blocked ??= block;
   }
 

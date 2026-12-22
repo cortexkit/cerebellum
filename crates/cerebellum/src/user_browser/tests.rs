@@ -103,6 +103,8 @@ pub(crate) struct DoubleState {
     settled: bool,
     attempted_navigation_after_click: Option<action_replies::BlockedNavigation>,
     click_landing: Option<String>,
+    /// The tab shows Chrome's error page for this failed load.
+    error_page: Option<navigation_guard::FailedLoad>,
     screenshot_metrics: Option<Value>,
     pub(crate) tabs: BTreeMap<String, DoubleTab>,
     pub(crate) commands: Vec<Value>,
@@ -459,7 +461,7 @@ impl Fixture {
                             if state.unpainted_input && click_regressions::focus_only(&command) {
                                 Err("viewport_not_ready".into())
                             } else {
-                                execute(&mut state, route, epoch, &command)
+                                navigation_guard::execute(&mut state, route, epoch, &command)
                             };
                         let input = result.as_ref().is_ok_and(|(_, input)| *input);
                         bridge.receive_for_policy_test(Message {
@@ -808,12 +810,6 @@ fn execute(
         .clone()
         .unwrap_or_else(|| tab.url.clone());
     let commands = command["commands"].as_array().unwrap();
-    if command.get("navigation_guard").is_some_and(|policy| {
-        matches!(state.extension_revision, Some(Some(revision)) if revision < 15
-            || revision == 15 && policy.get("guard_popups").is_some())
-    }) {
-        return Err("invalid_plan".into());
-    }
     let native_selection = commands
         .iter()
         .any(|command| command["method"] == input::NATIVE_SELECT_METHOD);
@@ -1430,6 +1426,7 @@ fn reference(reply: &Value, name: &str) -> String {
 
 mod action_replies;
 mod image_frames;
+mod navigation_guard;
 
 fn type_field_fixture(input_type: &str, autocomplete: &str) -> Fixture {
     let fixture = Fixture::new();
@@ -2783,7 +2780,7 @@ async fn explicit_new_tab_links_are_background_opens_and_script_popup_flags_surf
     assert!(sent(&fixture, "cdp")
         .iter()
         .any(|plan| plan["tab"] == reply["tab"]
-            && plan["navigation_guard"]["origins"] == json!(["https://example.com"])
+            && plan["navigation_guard"]["load"]["origins"] == json!(["https://example.com"])
             && plan["commands"][0]
                 == command("Page.navigate", json!({"url":"https://example.com/new"}))));
     fixture.state.lock().unwrap().new_tab_link = false;

@@ -61,6 +61,17 @@ or keystroke. These limits apply to the Fonso's actions, not to how the site res
 
 ## Navigation and pictures
 
+Following a link or redirect to another site needs that site's own approval.
+For a page that only opens, Browse is enough, even if the click that led there
+needed more. A request that sends data to the other site, such as a form
+submission, needs the same level there as the action itself. If a site isn't
+approved, Chrome stops the request before sending it and shows an error page.
+The Fonso can't read that page, but it can navigate the tab away, or to the same
+site once you approve it. Reloading the tab yourself also works.
+
+In your Chrome, each card asks about one site, so an `open_grant` call there
+takes one site. A batch of up to 256 sites works only in the Fonso's own browser.
+
 During input or navigation and until the page and its
 network traffic quiet down or the wait times out, the guard blocks page, frame,
 and popup navigations to unapproved sites, including redirects. Popup rules match
@@ -191,8 +202,8 @@ Use an unpacked extension for development. Branded Chrome 137 and later ignores
    host automatically; use its toolbar button to hand over a tab when desired.
 
 `status` reports the extension revision Chrome is running. An older extension
-can support some actions but not others. For example, revision 35 supports
-guarded navigation, but returning a single tab requires revision 36. If an
+can support some actions but not others. For example, returning a single tab
+requires revision 36, while input and navigation require revision 37. If an
 action reports `extension_outdated` or `extension_newer`, install the extension
 that came with this build and reload it in `chrome://extensions`.
 

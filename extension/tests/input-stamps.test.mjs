@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { validatePlan } from "../agent.mjs";
 import { expectedInput } from "../input-frame.mjs";
-import { route, setup } from "./harness.mjs";
+import { guardPolicy, route, setup } from "./harness.mjs";
 import { sentinel } from "./sentinel-fixture.mjs";
 
 const point = { clientX: 10, clientY: 20, button: 0 };
@@ -110,7 +110,7 @@ test("only the exact guarded neutral editor key and release shapes are accepted"
   const keyup = { method: "Input.dispatchKeyEvent", params: { type: "keyUp", key: "Unidentified" } };
   const plan = (keydown, release = keyup) => ({
     version: 2, tab: "test", action: "cdp", interaction_epoch: 0, observer_continuity: 0,
-    navigation_guard: { origins: ["https://example.com"], domains: [], settle: { ms: 0, quiet_ms: 1 }, fail_closed_on_cancel: true, guard_popups: true },
+    navigation_guard: guardPolicy({ settle: { ms: 0, quiet_ms: 1 } }),
     commands: [scope({ ...keydown, params: { ...keydown.params, focusBackendNodeId: 7 } }), scope(release)],
   });
   for (const command of ["insertTab", "insertLineBreak"]) assert.doesNotThrow(() => validatePlan(plan(editKey(command))));

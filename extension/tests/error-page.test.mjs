@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BrowserEvents } from "../events.mjs";
+import { PopupNavigationRules } from "../popup-navigation-rules.mjs";
+import { guardPolicy, read, setup as setupExtension, turn } from "./harness.mjs";
+
+const blocked = "https://blocked.example/settings";
+const metadata = [{ method: "Page.getNavigationHistory", params: {} }, { method: "Page.getFrameTree", params: {} }];
+const navigate = { method: "Page.navigate", params: { url: blocked } };
+
+async function setup() {
+  const f = await setupExtension();
+  f.agent.popupNavigationRules = new PopupNavigationRules(f.chrome, 0);
+  new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
+  Object.assign(f.chrome.tabData.get(2), { status: "complete", url: "https://example.com/", documentId: "document-2" });
+  await f.fresh();
+  let failed = null;
+  // Chrome puts its error page where the page would be. The debugger reports
+  // the failed address as unreachableUrl, while no observer can be injected.
+  const showErrorPage = (error, { listed = true } = {}) => {
+    failed = { listed };
+    f.chrome.tabData.get(2).documentId = "error-document";
+    f.chrome.observations.delete("2:0");
+    f.chrome.sentinels.delete("2:0");
+    f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 2, frameId: 0, url: blocked, error });
+  };
+  const showPage = url => {
+    failed = null;
+    Object.assign(f.chrome.tabData.get(2), { url, documentId: "landed-document" });
+    f.chrome.webNavigation.onBeforeNavigate.emit({ tabId: 2, frameId: 0, url });
+    f.chrome.webNavigation.onCommitted.emit({ tabId: 2, frameId: 0, documentId: "landed-document" });
+  };
+  const { executeScript } = f.chrome.scripting;
+  f.chrome.scripting.executeScript = async options => {
+    if (failed) throw new Error("Frame with ID 0 is showing error page");
+    return executeScript(options);
+  };
+  const { getAllFrames } = f.chrome.webNavigation;
+  f.chrome.webNavigation.getAllFrames = async query => {
+    const frames = await getAllFrames(query);
+    // Chrome versions differ in which address they list for an error page.
+    if (failed) Object.assign(frames[0], { errorOccurred: true, url: failed.listed ? blocked : "chrome-error://chromewebdata/" });
+    return frames;
+  };
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    const result = await send(target, method, params);
+    if (method === "Page.getFrameTree" && failed) {
+      Object.assign(result.frameTree.frame, { url: "chrome-error://chromewebdata/", unreachableUrl: blocked });
+    }
+    if (method === "Page.navigate") showPage(params.url);
+    return result;
+  };
+  const block = () => {
+    f.agent.popupNavigationRules.active = {};
+    showErrorPage("net::ERR_BLOCKED_BY_CLIENT");
+    f.agent.popupNavigationRules.active = null;
+  };
+  const policy = guardPolicy({ origins: ["https://blocked.example"], settle: { ms: 250, quiet_ms: 60 } });
+  const leave = () => f.run({ ...f.cdp([navigate]), navigation_guard: policy });
+  return { ...f, showErrorPage, showPage, block, leave };
+}
+
+test("a tab leaves the error page of a blocked navigation once the site is approved", async () => {
+  for (const listed of [true, false]) {
+    const f = await setup();
+    f.showErrorPage("net::ERR_BLOCKED_BY_CLIENT", { listed });
+    const stuck = await f.run(f.cdp([read]));
+    assert.equal(stuck.observer_available, false, "nothing can observe an error page");
+    await f.leave();
+    await turn();
+    const landed = await f.run(f.cdp(metadata));
+    assert.equal(landed.observer_available, true);
+    assert.equal(landed.error_page, undefined);
+    assert.equal((await f.fresh()).observer_available, true);
+  }
+});
+
+test("reloading from Chrome also recovers the tab", async () => {
+  const f = await setup();
+  f.block();
+  await f.run(f.cdp([read]));
+  f.showPage(blocked);
+  await turn();
+  const landed = await f.fresh();
+  assert.equal(landed.observer_available, true);
+  assert.equal((await f.run(f.cdp(metadata))).error_page, undefined);
+});
+
+test("a page read says whether the error page came from a block", async () => {
+  const f = await setup();
+  f.block();
+  assert.equal((await f.run(f.cdp(metadata))).error_page, "blocked");
+  // Stopping a new attempt leaves the same error page in place.
+  f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 2, frameId: 0, url: blocked, error: "net::ERR_ABORTED" });
+  assert.equal((await f.run(f.cdp(metadata))).error_page, "blocked");
+  f.showErrorPage("net::ERR_NAME_NOT_RESOLVED");
+  assert.equal((await f.run(f.cdp(metadata))).error_page, "not_loaded");
+  // Without our rules in place, something else blocked the person's page.
+  f.showErrorPage("net::ERR_BLOCKED_BY_CLIENT");
+  assert.equal((await f.run(f.cdp(metadata))).error_page, "not_loaded");
+});
+
+test("only an error page is exempt: an unobserved website still refuses navigation", async () => {
+  const f = await setup();
+  await assert.rejects(f.leave(), { reason: "observer_unavailable" });
+  assert.ok(!f.chrome.calls.some(call => call[2] === "Page.navigate"));
+});
+
+test("a child frame showing an error page does not make the rest of the tab unreadable", async () => {
+  const f = await setup();
+  const { getAllFrames } = f.chrome.webNavigation;
+  let child = { frameId: 5, parentFrameId: 0, url: "https://widget.example/", documentId: "child-error", errorOccurred: true };
+  f.chrome.webNavigation.getAllFrames = async query => [...await getAllFrames(query), child];
+  const { executeScript } = f.chrome.scripting;
+  let childError = "Frame with ID 5 is showing error page";
+  f.chrome.scripting.executeScript = async options => {
+    if (options.target.documentIds?.[0] === child.documentId) throw new Error(childError);
+    return executeScript(options);
+  };
+  const seen = await f.fresh();
+  assert.equal(seen.observer_available, true);
+  await f.run(f.input(seen.interaction_epoch));
+  // An aborted navigation sets the same flag but keeps a live document,
+  // where the person can still type unobserved.
+  child = { ...child, documentId: "child-live" };
+  childError = "Cannot access contents of the page. Extension manifest must request permission to access the respective host.";
+  assert.equal((await f.run(f.cdp([read]))).observer_available, false);
+});
