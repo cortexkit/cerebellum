@@ -7,6 +7,10 @@
 //! commands' recipient grammar (`app_command::address_parts`) allows fewer
 //! characters, so not every address valid here can be mailed through them.
 
+mod reply;
+
+pub use reply::{Content, FullMailItem, Mail, MailItem};
+
 /// The longest address a permission can name, in bytes.
 pub const MAX_MAIL_ADDRESS_BYTES: usize = 100;
 

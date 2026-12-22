@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::{refusal, Failure};
-use crate::ability::StoreCall;
+use crate::{ability::StoreCall, mail_address::reads};
 
 pub(super) struct Arguments<'a> {
     pub ability: &'a str,
@@ -52,6 +52,7 @@ pub(super) enum PreparedInput<'a> {
     Native(StoreCall<'a>),
     Packaged { input: Value, module: &'a [u8] },
     HostCommand(&'a CheckedCommand, CommandArgs),
+    MailAddress(reads::Request),
 }
 
 pub(super) fn prepare_host_command<'a>(
@@ -124,6 +125,12 @@ pub(super) fn prepare<'a>(
             input: prepare_packaged(declaration, input).map_err(invalid)?,
             module,
         }
+    } else if package.manifest()["reach"]["mail_address"] == true {
+        let input = prepare_packaged(declaration, input).map_err(invalid)?;
+        PreparedInput::MailAddress(
+            reads::Request::from_checked(action, &input)
+                .ok_or_else(|| refusal("internal_error"))?,
+        )
     } else {
         let token = package.manifest()["reach"]["stores"][0]
             .as_str()

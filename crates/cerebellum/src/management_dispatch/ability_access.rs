@@ -841,6 +841,10 @@ pub(crate) struct Fixtures {
     pub(crate) invoke_app_command: Option<crate::ability_use::host_command::TestAdapter>,
     #[cfg(test)]
     pub(crate) fail_app_command_spawn: bool,
+    /// Runs once an `ability_use` call's journal entry is written, before the
+    /// call goes on to its reply.
+    #[cfg(test)]
+    pub(crate) audit_written: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(test)]

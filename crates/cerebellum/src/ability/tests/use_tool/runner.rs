@@ -5,7 +5,7 @@ use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
 
 const HEAD: &str = "runner-ability-head";
 
-async fn bind_tool(
+pub(super) async fn bind_tool(
     fixture: &Fixture,
     channel: u16,
     module: &str,
@@ -52,7 +52,7 @@ async fn bind_tool(
     ));
 }
 
-fn head_stamp() -> ScopeStamp {
+pub(super) fn head_stamp() -> ScopeStamp {
     ScopeStamp::new(principal("prefrontal").unwrap(), HEAD, 1, ScopeKind::Head)
         .with_owner_authorized(true)
         .with_attributes(
@@ -60,6 +60,20 @@ fn head_stamp() -> ScopeStamp {
                 .with_agent_id(Some(AGENT.into()))
                 .with_delegates(true),
         )
+}
+
+/// A program the agent of [`head_stamp`] runs.
+pub(super) fn linked_run_stamp() -> ScopeStamp {
+    let owner = principal("prefrontal").unwrap();
+    ScopeStamp::new(owner.clone(), "runner-ability-run", 1, ScopeKind::Ephemeral)
+        .with_owner_authorized(true)
+        .with_attributes(
+            ScopeAttributes::new()
+                .with_agent_id(Some(AGENT.into()))
+                .with_run_id(Some("ability-run".into())),
+        )
+        .with_parent(Some(ScopeParent::new(owner, HEAD, 1)))
+        .with_parent_state(Some(ParentState::Linked))
 }
 
 async fn assert_calendar_read(fixture: &Fixture, channel: u16) {
@@ -117,17 +131,14 @@ async fn linked_run_reads_the_runner_heads_granted_ability() {
         CallMode::Classic,
     )
     .await;
-    let owner = principal("prefrontal").unwrap();
-    let run = ScopeStamp::new(owner.clone(), "runner-ability-run", 1, ScopeKind::Ephemeral)
-        .with_owner_authorized(true)
-        .with_attributes(
-            ScopeAttributes::new()
-                .with_agent_id(Some(AGENT.into()))
-                .with_run_id(Some("ability-run".into())),
-        )
-        .with_parent(Some(ScopeParent::new(owner, HEAD, 1)))
-        .with_parent_state(Some(ParentState::Linked));
-    bind_tool(&fixture, CHANNEL + 1, "basal", run, CallMode::Codemode).await;
+    bind_tool(
+        &fixture,
+        CHANNEL + 1,
+        "basal",
+        linked_run_stamp(),
+        CallMode::Codemode,
+    )
+    .await;
     assert_calendar_read(&fixture, CHANNEL + 1).await;
 }
 

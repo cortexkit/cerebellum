@@ -18,6 +18,9 @@ type Work = Box<dyn FnOnce(&mut dyn MailSource) + Send>;
 pub(crate) struct MailWorker {
     sender: mpsc::Sender<Work>,
     slot: Arc<Semaphore>,
+    /// How many questions have queued so far, answered ones included.
+    #[cfg(test)]
+    pub(super) queued: std::sync::atomic::AtomicUsize,
 }
 
 impl MailWorker {
@@ -34,7 +37,24 @@ impl MailWorker {
         Ok(Self {
             sender,
             slot: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            queued: Default::default(),
         })
+    }
+
+    /// Wait until `count` questions have queued since the start.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_queued(&self, count: usize) {
+        timeout_at(
+            tokio::time::Instant::now() + crate::test_support::HANG_GUARD,
+            async {
+                while self.queued.load(std::sync::atomic::Ordering::SeqCst) < count {
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await
+        .expect("the question must queue behind the held one");
     }
 
     /// Settings never queue behind other Mail questions.
@@ -103,6 +123,9 @@ impl MailWorker {
         }
         let at = tokio::time::Instant::from_std(deadline);
         let permit = if wait {
+            #[cfg(test)]
+            self.queued
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             timeout_at(at, self.slot.clone().acquire_owned())
                 .await
                 .map_err(|_| SourceError::Deadline)?

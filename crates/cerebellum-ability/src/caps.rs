@@ -82,8 +82,8 @@ pub(crate) fn addresses(values: &mut Vec<Address>) -> bool {
     cut
 }
 
-/// The caller orders handles before this function drops entries or cuts strings.
-pub(crate) fn participants(values: &mut Vec<String>) -> bool {
+/// The caller orders the entries before this function drops some or cuts strings.
+pub(crate) fn entries(values: &mut Vec<String>) -> bool {
     let mut cut = cut_list(values, ADDRESS_ENTRIES);
     for entry in values {
         cut |= cut_string(entry, ENTRY_BYTES);

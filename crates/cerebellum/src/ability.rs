@@ -639,6 +639,12 @@ impl Refusal {
     }
 }
 
+/// The refusal every ability gives for a list cursor it doesn't accept.
+pub(crate) fn args_invalid() -> Value {
+    let (outcome, message) = Refusal::ArgsInvalid.wire();
+    json!({"outcome": outcome, "message": message})
+}
+
 #[cfg(test)]
 mod tests;
 

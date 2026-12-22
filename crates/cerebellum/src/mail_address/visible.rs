@@ -30,6 +30,7 @@ pub(crate) enum ReadError {
     /// Deliberately says nothing about why: gone, moved, junk, for another
     /// address, unreadable and never existed all look the same.
     NotFound,
+    InvalidCursor,
     Source(SourceError),
 }
 
@@ -43,6 +44,7 @@ impl ReadError {
     pub(crate) fn reply(self) -> Value {
         match self {
             Self::NotFound => json!({"outcome": "mail_not_found"}),
+            Self::InvalidCursor => crate::ability::args_invalid(),
             Self::Source(error) => error.reply(),
         }
     }
