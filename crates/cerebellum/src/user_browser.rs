@@ -2539,7 +2539,8 @@ impl Context<'_> {
         // A program's call may still be suspended on the card. Then this call
         // leaves the card and its grant intent alone. The intent goes back on
         // disk only with the last waiting call: no other can cancel it then.
-        // Always asked under the settlement lock, which a joining call holds.
+        // Run this only under the settlement lock. A joining call takes that
+        // lock too, so it can't join between the check and the save.
         let leave_to_program = || {
             let held = crate::codemode::program_holds(ask_id);
             if held && holding.is_last() {
