@@ -1,7 +1,7 @@
 import { attachFailureKind } from "./attach-errors.mjs";
 
-// PROVISIONAL WORDING: every sentence the person reads on the toolbar button
-// when handing over a tab fails. They are plain sentences without a reason code.
+// Every sentence the person reads on the toolbar button when handing over a
+// tab fails. They are plain sentences without a reason code.
 const SENTENCES = {
   browser_page: "This page can't be handed over. Chrome keeps its own pages private.",
   extension_page: "This page can't be handed over. It belongs to another extension.",

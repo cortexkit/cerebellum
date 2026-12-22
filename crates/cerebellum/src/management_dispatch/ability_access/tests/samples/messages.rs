@@ -155,7 +155,7 @@ async fn messages_address_picks_match_the_recorded_samples() {
     for option in &options[1..] {
         let label = option["label"].as_str().unwrap();
         let unmatched = label.starts_with('+') || label.starts_with("friend");
-        assert_eq!(option["detail"] == "Not in Contacts", unmatched, "{option}");
+        assert_eq!(option["detail"] == "No matching contact", unmatched, "{option}");
     }
     let id_of = |label: &str| {
         options

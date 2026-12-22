@@ -542,7 +542,7 @@ async fn a_covering_store_section_offers_all_first_preselected_exclusive_and_sea
             "empty":"No chats yet.",
             "options":[
                 {"id":id("all"), "label":"All chats"},
-                {"id":id("h:+15550000002"), "label":"+15550000002", "detail":"Not in Contacts"},
+                {"id":id("h:+15550000002"), "label":"+15550000002", "detail":"No matching contact"},
                 {"id":id("h:+15551234567"), "label":"Ada", "detail":"+15551234567"},
                 {"id":id("h:ada@example.com"), "label":"Ada", "detail":"ada@example.com"},
                 {"id":id("h:+15550000001"), "label":"zed", "detail":"+15550000001"}
@@ -988,9 +988,9 @@ async fn an_address_in_no_contact_says_so_without_changing_any_label() {
         shown(&[
             ("All chats · 1", None),
             ("+15550000002", None),
-            ("All chats · 2", Some("Not in Contacts")),
+            ("All chats · 2", Some("No matching contact")),
             ("Mom", Some("+15550000001")),
-            ("Mom", Some("Not in Contacts")),
+            ("Mom", Some("No matching contact")),
         ])
     );
     assert_eq!(
@@ -1001,7 +1001,7 @@ async fn an_address_in_no_contact_says_so_without_changing_any_label() {
     assert!(offer(Token::Mail, Surface::Settings)
         .await
         .iter()
-        .all(|(_, detail)| detail.as_deref() != Some("Not in Contacts")));
+        .all(|(_, detail)| detail.as_deref() != Some("No matching contact")));
 }
 
 /// What tells two long names apart must survive the length limit.
