@@ -75,7 +75,7 @@ impl AfterClick {
 }
 
 const CLICK: [&str; 2] = ["Input.dispatchMouseEvent", "Input.dispatchMouseEvent"];
-const PAGE_REMEDY: &str = "The page below was read after the action. Check it before deciding what to do next. Don't repeat the action unless the page shows that it had no effect.";
+const PAGE_REMEDY: &str = "The page in this reply was read after the action. Check it before deciding what to do next. Don't repeat the action unless the page shows that it had no effect.";
 
 /// The whole reply to a click whose child frame was replaced, when it carries
 /// no page.
@@ -460,7 +460,7 @@ async fn typing_that_never_sent_its_text_keeps_its_own_remedy_with_the_page() {
     let typing = json!({"browser":"user","action":"type","tab":tab,"ref":reference(&page,"Message"),"text":"hello"});
     let (reply, _) = fixture.call(1, typing, "allow_30m").await;
     assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
-    assert_eq!(reply["remedy"], "The requested text was not sent. Focus or caret input may have taken effect. Check the page below before deciding whether to retry typing.");
+    assert_eq!(reply["remedy"], "The requested text was not sent. Focus or caret input may have taken effect. Check the page in this reply before deciding whether to retry typing.");
     assert!(
         reply["state_text"]
             .as_str()

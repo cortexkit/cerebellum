@@ -78,7 +78,7 @@ struct Unconfirmed {
     result_line: bool,
 }
 
-const PAGE_READ_REMEDY: &str = "The page below was read after the action. Check it before deciding what to do next. Don't repeat the action unless the page shows that it had no effect.";
+const PAGE_READ_REMEDY: &str = "The page in this reply was read after the action. Check it before deciding what to do next. Don't repeat the action unless the page shows that it had no effect.";
 const CARET_UNCONFIRMED: &str = "Sent, but not confirmed. The caret keys may have gone elsewhere. The requested text was not sent.";
 const KEYS_UNCONFIRMED: &str = "Sent, but not confirmed. Keyboard input may have gone elsewhere.";
 
@@ -187,14 +187,15 @@ fn word_failure(action: &str, mut reply: Value, attempt: &Attempt) -> Unconfirme
         reply["remedy"] = json!(format!(
             "{state} Take a fresh read before deciding whether to retry typing."
         ));
-        remedy_with_page =
-            format!("{state} Check the page below before deciding whether to retry typing.");
+        remedy_with_page = format!(
+            "{state} Check the page in this reply before deciding whether to retry typing."
+        );
     } else {
         reply = dispatched_outcome(reply);
         result_line = true;
         if reply["reason"] == "type_focus_not_ready" {
             remedy_with_page = if action == "type" && !text_attempted {
-                format!("{CARET_UNCONFIRMED} Check the page below before retrying.")
+                format!("{CARET_UNCONFIRMED} Check the page in this reply before retrying.")
             } else {
                 format!("{KEYS_UNCONFIRMED} {PAGE_READ_REMEDY}")
             };
