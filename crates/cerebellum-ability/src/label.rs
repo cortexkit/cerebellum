@@ -27,8 +27,9 @@ fn breaks_line(c: char) -> bool {
 /// Characters that show nothing by themselves: text-direction marks, joiners,
 /// zero-width spaces, the soft hyphen, blank filler letters, variation
 /// selectors and Unicode's other default-ignorable characters. A label keeps
-/// them inside a name, where they shape the text around them; an application's
-/// name, which the application chose, loses them (see [`clean_app_name`]).
+/// them inside a name, where they shape the text around them. An application's
+/// name, which the application chose, loses them (see [`clean_app_name`]), and
+/// an address with one is never offered (see [`is_address_label`]).
 pub fn is_invisible(c: char) -> bool {
     matches!(
         c,
@@ -69,31 +70,7 @@ pub fn is_label(text: &str) -> bool {
 /// a label, it holds no character that is invisible or changes the direction of
 /// the text: with one, it would look exactly like a different address.
 pub fn is_address_label(text: &str) -> bool {
-    is_label(text) && !text.contains(|c| invisible(c) || invisible_in_an_address(c))
-}
-
-/// More characters that show nothing by themselves. A name may consist of
-/// words in a script that uses them, so only an address is refused for them:
-/// fillers, joiners, variation selectors, deprecated format characters,
-/// annotation marks, the empty Braille cell and the invisible tag characters.
-fn invisible_in_an_address(c: char) -> bool {
-    matches!(
-        c,
-        '\u{34f}'
-            | '\u{115f}'
-            | '\u{1160}'
-            | '\u{17b4}'
-            | '\u{17b5}'
-            | '\u{180b}'..='\u{180f}'
-            | '\u{206a}'..='\u{206f}'
-            | '\u{2800}'
-            | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fffb}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}'
-    )
+    is_label(text) && !text.contains(is_invisible)
 }
 
 /// `text` as a label, or `None` when nothing readable is left. A text that is
