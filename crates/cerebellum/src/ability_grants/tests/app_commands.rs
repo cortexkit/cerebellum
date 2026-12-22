@@ -127,20 +127,42 @@ fn legacy_grant_bytes_and_floor_stay_unchanged_until_a_command_grant() {
 
     let command = command_row();
     save(&store, command.clone());
+    let command_image: Value = serde_json::from_slice(&fs::read(home.path()).unwrap()).unwrap();
+    assert_eq!(
+        command_image["format"],
+        json!(2),
+        "a command image must not pass the old reader's exact format-1 check"
+    );
     let reader_formats = crate::durable_formats::readable_formats();
     assert!(reader_formats.contains(&ABILITY_GRANTS_FORMAT));
-    assert_eq!(read_floors(&floor).unwrap()["ability-grants"], 1);
+    assert_eq!(read_floors(&floor).unwrap()["ability-grants"], 2);
+    let reopened = home.store(Some(MACHINE));
+    assert_eq!(snapshot(&reopened).row, Some(row()));
     assert_eq!(
-        home.store(Some(MACHINE))
-            .snapshot(AGENT, &command.ability)
-            .unwrap()
-            .row,
+        reopened.snapshot(AGENT, &command.ability).unwrap().row,
         Some(command.clone())
     );
 
+    save(&store, row());
+    let rewritten: Value = serde_json::from_slice(&fs::read(home.path()).unwrap()).unwrap();
+    assert_eq!(rewritten, command_image);
+
     store.revoke(AGENT, &command.ability).unwrap();
     assert_eq!(fs::read(home.path()).unwrap(), legacy_bytes);
-    assert_eq!(read_floors(&floor).unwrap()["ability-grants"], 1);
+    assert_eq!(read_floors(&floor).unwrap()["ability-grants"], 2);
+}
+
+#[test]
+fn version_one_with_a_command_row_is_malformed_even_for_a_legacy_row_lookup() {
+    let home = DataHome::new();
+    let contents =
+        serde_json::to_vec(&json!({"format": 1, "rows": [row(), command_row()]})).unwrap();
+    home.seed(&contents);
+    let store = home.store(Some(MACHINE));
+    assert!(matches!(
+        store.snapshot(AGENT, ABILITY),
+        Err(StoreError::Malformed(_))
+    ));
 }
 
 #[test]

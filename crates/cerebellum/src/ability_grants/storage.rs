@@ -5,13 +5,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor, FORMAT_FLOOR_FILE};
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Serialize};
 
 use crate::private_content::{replace_atomically, sync_directory, ReplaceError};
 
 use super::{row, GrantRow, Rows, StoreError};
 
-pub(crate) const ABILITY_GRANTS_FORMAT: DurableFormat = DurableFormat::new("ability-grants", 1);
+const FIRST_STORE_VERSION: u64 = 1;
+// Older builds reject the app_commands field, so command grants require version 2.
+const COMMAND_STORE_VERSION: u64 = 2;
+
+/// The highest version this build reads.
+pub(crate) const ABILITY_GRANTS_FORMAT: DurableFormat =
+    DurableFormat::new("ability-grants", COMMAND_STORE_VERSION);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,8 +80,18 @@ impl Filesystem {
         let mut decoder = serde_json::Deserializer::from_slice(bytes);
         let document: Document = row::object(&mut decoder).map_err(StoreError::Malformed)?;
         decoder.end().map_err(StoreError::Malformed)?;
-        if document.format != ABILITY_GRANTS_FORMAT.version {
+        if !matches!(document.format, FIRST_STORE_VERSION | COMMAND_STORE_VERSION) {
             return Err(StoreError::UnsupportedFormat(document.format));
+        }
+        if document.format == FIRST_STORE_VERSION
+            && document
+                .rows
+                .iter()
+                .any(|row| !row.reach.app_commands.is_empty())
+        {
+            return Err(StoreError::Malformed(serde_json::Error::custom(
+                "format 1 cannot contain command grants",
+            )));
         }
         let mut rows = Rows::new();
         for row in document.rows {
@@ -92,16 +108,21 @@ impl Filesystem {
     }
 
     pub(super) fn save(&self, rows: &Rows) -> Result<(), ReplaceError> {
+        // Removing the last command grant writes version 1 again, but the
+        // recorded floor stays at version 2 because floors never go down.
+        let format = if rows.values().any(|row| !row.reach.app_commands.is_empty()) {
+            COMMAND_STORE_VERSION
+        } else {
+            FIRST_STORE_VERSION
+        };
         let bytes = serde_json::to_vec_pretty(&DocumentRef {
-            format: ABILITY_GRANTS_FORMAT.version,
+            format,
             rows: rows.values().collect(),
         })
         .map_err(|error| ReplaceError::BeforeRename(io::Error::other(error)))?;
-        // A pre-command build can read this document version, but it refuses
-        // rows with app_commands. Keep legacy-only writes readable by it.
-        if rows.values().any(|row| !row.reach.app_commands.is_empty()) {
+        if format != FIRST_STORE_VERSION {
             self.floor
-                .raise(ABILITY_GRANTS_FORMAT)
+                .raise(DurableFormat::new(ABILITY_GRANTS_FORMAT.name, format))
                 .map_err(|error| ReplaceError::BeforeRename(io::Error::other(error)))?;
         }
         self.replace(&bytes)
