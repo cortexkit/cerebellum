@@ -1,7 +1,7 @@
 import { BLOCKED_BY_CLIENT } from "./error-page.mjs";
 
 export class BrowserEvents {
-  constructor(chrome, tabs, epochs, agent, handoverFailed = (_tabId, error) => console.error(`Agent handover failed: ${error?.reason ?? error?.name}`)) {
+  constructor(chrome, tabs, epochs, agent, handoverFailed = (_tabId, error) => console.error(`Handing the tab to a Fonso failed: ${error?.reason ?? error?.name}`)) {
     this.chrome = chrome;
     this.tabs = tabs;
     this.epochs = epochs;
@@ -193,7 +193,7 @@ export class BrowserEvents {
         this.epochs.endAction(state.inputAction);
       }
     });
-    console.info("Agent group listeners registered: tabs.onUpdated, tabs.onMoved, tabGroups.onUpdated; status reconciliation enabled");
+    console.info("Fonso group listeners registered: tabs.onUpdated, tabs.onMoved, tabGroups.onUpdated; status reconciliation enabled");
   }
 
   // Withdraws a recorded tab if Chrome no longer has it in a recorded group.
@@ -201,8 +201,7 @@ export class BrowserEvents {
     if (!this.tabs.tabs.has(tabId)) return;
     void this.tabs.recheck(tabId, source, group => {
       // Taking a tab out also uses the group, unless an agent returned the tab.
-      const returning = [...this.agent.active].some(state => state.tabId === tabId && state.pendingRelease);
-      if (!returning) this.tabs.touched(group);
+      if (!this.agent.isReturning(tabId)) this.tabs.touched(group);
     });
   }
 

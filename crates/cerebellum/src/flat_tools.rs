@@ -34,7 +34,7 @@ const COMPUTER_DESCRIPTION: &str = "Drive a named application through its access
 
 const BROWSER_DESCRIPTION: &str = concat!(
     "browser:own (default) uses your Chrome profile; close needs the browser_session_id from launch. Public reads/ordinary clicks need no permission; forms, signed-in typing and private sites can ask. ",
-    "browser:user uses the CortexKit extension in the person's Chrome, only on Agent group tabs: handed or from open_tab. ",
+    "browser:user uses the CortexKit extension in the person's Chrome, only on Fonso group tabs: handed or from open_tab. ",
     "Get exact tab handles from status. If a tab is missing, ask the person to hand it over; never guess or use a Chrome tab number. Claim handed tabs with claim_tab; page actions need tab. ",
     "release_tab returns one claimed handed tab, not a tab you opened. close takes no action arguments, releases all your claims, and never closes the person's tabs. Site approval; all public sites if enabled. No launch.\n\n",
     "Snapshot before acting; in codemode, read state_text. zoom ref expands its subtree. Refs last while their element exists on the same page. ",
@@ -1828,7 +1828,7 @@ mod tests {
         assert!(BROWSER_DESCRIPTION.starts_with("browser:own (default) uses your Chrome profile; close needs the browser_session_id from launch."));
         for rule in [
             "browser:user uses the CortexKit extension in the person's Chrome",
-            "only on Agent group tabs: handed or from open_tab",
+            "only on Fonso group tabs: handed or from open_tab",
             "Get exact tab handles from status",
             "ask the person to hand it over; never guess or use a Chrome tab number",
             "Claim handed tabs with claim_tab; page actions need tab",

@@ -50,7 +50,7 @@ test("handing over a tab in a second window makes a group there and moves no tab
   assert.notEqual(groupOf(f.chrome, 41), groupOf(f.chrome, 2));
   assert.deepEqual([...f.tabs.tabs.keys()], [2, 41]);
   assert.equal(f.chrome.calls.some(call => call[0] === "badge" && call[1].text === "!"), false);
-  assert.equal(f.chrome.groups.get(groupOf(f.chrome, 41)).title, "Agent");
+  assert.equal(f.chrome.groups.get(groupOf(f.chrome, 41)).title, "Fonso");
   // A second tab of either window joins the group its window has.
   await f.click(42);
   await f.click(1);
@@ -83,13 +83,14 @@ test("the first group a window gets is made once for two handovers at the same t
   assert.equal(groupOf(chrome, 41), groupOf(chrome, 42));
 });
 
-test("a group a person named Agent gets no tab and makes no tab available", async t => {
+for (const title of ["Fonso", "Agent"]) test(`a group a person named ${title} gets no tab and makes no tab available`, async t => {
   const f = await worker(t);
-  f.chrome.groups.set(99, { id: 99, windowId: 4, title: "Agent", color: "blue" });
+  f.chrome.groups.set(99, { id: 99, windowId: 4, title, color: "blue" });
   f.chrome.tabData.get(42).groupId = 99;
   await f.click(2);
   await f.click(41);
   assert.notEqual(groupOf(f.chrome, 41), 99);
+  assert.equal(f.chrome.groups.get(99).title, title);
   assert.deepEqual(await f.tabs.list().then(tabs => tabs.map(tab => tab.tabId)), [2, 41]);
 });
 
@@ -99,7 +100,7 @@ test("a window that can't have groups refuses and leaves the tab where it is", a
   await f.click(41);
   assert.equal(windowOf(f.chrome, 41), 4);
   assert.equal(f.tabs.tabs.has(41), false);
-  assert.match(f.chrome.calls.findLast(call => call[0] === "title")[1].title, /^This window can't have an Agent group\./);
+  assert.match(f.chrome.calls.findLast(call => call[0] === "title")[1].title, /^This window can't have a Fonso group\./);
 });
 
 test("a tab dragged out of every Agent group is withdrawn, and landing in another one is a new handover", async t => {
@@ -284,6 +285,45 @@ test("releasing a session's tabs ungroups them in every window and no others", a
   assert.deepEqual([...f.tabs.tabs.keys()], [42]);
 });
 
+test("close and the end of a session take the tabs a Fonso opened out of the group, and close does so with the handed ones", async t => {
+  for (const [end, handedStays] of [["close", false], ["goodbye", true]]) {
+    const f = await claimed(t);
+    const opened = await f.open({ url: "http://localhost/" });
+    const elsewhere = await f.open({}, other);
+    assert.equal(groupOf(f.chrome, opened), 7);
+    // Chrome's event about the ungrouped tab arrives before its answer.
+    const ungroup = f.chrome.tabs.ungroup;
+    f.chrome.tabs.ungroup = async id => {
+      await ungroup(id);
+      f.chrome.tabs.onUpdated.emit(id, { groupId: -1 }, { ...f.chrome.tabData.get(id) });
+    };
+    const touched = f.tabs.groups.get(7).touched;
+    if (end === "close") await f.run({ version: 2, action: "close" });
+    else await f.agent.goodbye(route);
+    await settle();
+    assert.equal(groupOf(f.chrome, opened), -1, end);
+    assert.equal(f.tabs.tabs.has(opened), false);
+    assert.equal(groupOf(f.chrome, 2), handedStays ? 7 : -1, end);
+    assert.equal(f.tabs.tabs.get(2), handedStays ? f.record : undefined);
+    assert.equal(groupOf(f.chrome, elsewhere), 7, "another session's tab stays");
+    assert.ok(f.chrome.tabData.has(opened), "no tab is closed");
+    if (handedStays) assert.equal(f.tabs.groups.get(7).touched, touched, "the person touched nothing");
+    assert.equal((await f.status()).length, handedStays ? 1 : 0);
+  }
+});
+
+test("an opened tab Chrome won't ungroup is never offered as a handed one", async t => {
+  const f = await claimed(t);
+  const { tab: handle } = await f.run({ version: 2, action: "open_tab" });
+  const { tabId } = await f.tabs.resolve(handle);
+  f.chrome.tabs.ungroup = async () => { throw new Error("Tabs cannot be edited right now (user may be dragging a tab)."); };
+  await f.agent.goodbye(route);
+  assert.equal(groupOf(f.chrome, tabId), 7);
+  assert.equal(f.tabs.tabs.get(tabId).kind, "opened");
+  assert.deepEqual((await f.status()).map(tab => tab.tab), [f.record.handle]);
+  await assert.rejects(f.tabs.resolve(handle), { reason: "unknown_tab" });
+});
+
 test("returning one tab from the second window leaves the first alone", async t => {
   const f = await claimed(t);
   const { handle } = await f.tabs.join(41, "handed");
@@ -363,10 +403,29 @@ test("the record of the version with one group is read after an update", async (
     await after.ready;
     assert.deepEqual([...after.tabs.keys()], [2]);
     assert.equal(after.tabs.get(2).handle === handle, !reloaded);
+    assert.equal(chrome.groups.get(7).title, "Fonso");
+    assert.equal(groupOf(chrome, 2), 7);
     await after.join(41, "handed");
     assert.equal(after.groups.size, 2);
     assert.equal(chrome.localStore.agentGroupRecord.id, undefined);
   }
+});
+
+test("an old group Chrome won't rename now is adopted and renamed at the next start", async () => {
+  const chrome = twoWindows();
+  await new SingleGroupTabs(chrome).join(2, "handed");
+  chrome.clearSession();
+  const update = chrome.tabGroups.update;
+  chrome.tabGroups.update = async () => { throw new Error("Tabs cannot be edited right now (user may be dragging a tab)."); };
+  const first = new AgentTabs(chrome);
+  await first.ready;
+  assert.deepEqual([...first.tabs.keys()], [2]);
+  assert.equal(chrome.groups.get(7).title, "Agent");
+  chrome.tabGroups.update = update;
+  const second = new AgentTabs(chrome);
+  await second.ready;
+  assert.equal(second.tabs.get(2).handle, first.tabs.get(2).handle);
+  assert.equal(chrome.groups.get(7).title, "Fonso");
 });
 
 test("the version with one group adopts nothing from the new record and deletes it", async () => {

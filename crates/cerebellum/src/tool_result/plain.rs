@@ -642,7 +642,7 @@ pub(super) fn facts(
                     lines.push(format!("Available tab {handle} is {claim}."));
                 }
             } else {
-                lines.push("No tabs are available. Ask the person to move a tab into the Agent group or hand one over with the toolbar button.".into());
+                lines.push("No tabs are available. Ask the person to move a tab into the Fonso group or hand one over with the toolbar button.".into());
             }
         }
     }

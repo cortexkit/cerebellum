@@ -57,7 +57,9 @@
 // longer names an ad blocker's stop as the guard's. Older copies answer in the
 // same shape without these fixes, so guarded plans require it.
 // Revision 39 gives each window its own Agent group, so handing over a tab
-// never needs or moves it to another window. No plan or reply changed shape,
+// never needs or moves it to another window. The groups are titled "Fonso", and
+// tabs an agent opened leave them when it closes or its session ends. No plan or
+// reply changed shape,
 // so no action requires it.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.

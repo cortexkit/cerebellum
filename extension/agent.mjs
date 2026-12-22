@@ -146,6 +146,8 @@ export class Agent {
     // Each route's most recently used tab, so a tab it opens lands beside it.
     this.lastUsed = new Map();
     this.groupInventory = new Map();
+    // Opened tabs this extension is taking out of their group right now.
+    this.returning = new Set();
     this.popupNavigationRules = new PopupNavigationRules(chrome, undefined, members => this.observeGroupMembers(members));
     this.popupFlags = new Set();
     this.pendingAttaches = new Set();
@@ -238,9 +240,7 @@ export class Agent {
         // tab is already the person's tab and must not be driven during cleanup.
         const tab = await this.chrome.tabs.get(tabId).catch(() => null);
         if (!this.tabs.tabs.has(tabId) && this.tabs.groups.of(tab)) await this.chrome.tabs.ungroup(tabId);
-      } else {
-        await this.rotateHandle(tabId, record);
-      }
+      } else await this.returnOpened(tabId, record);
     }
     await this.tabs.save();
   }
@@ -252,8 +252,9 @@ export class Agent {
     // A route close ends that route's claims, not the person's handovers.
     // Handed tabs stay in their recorded Agent group with their handles, so a
     // reconnecting route lists them as unclaimed and claims them again.
-    // Agent-opened tabs stay grouped too, with rotated handles, matching
-    // the explicit close action's release() behaviour.
+    // Tabs the agent opened leave the group, as they do on the close action:
+    // no other route could use them, and a tab the person closes while it is
+    // still grouped leaves a saved group behind in Chrome's bookmarks bar.
     const records = [...this.claims.keys()].map(tabId => [tabId, this.tabs.tabs.get(tabId)]);
     for (const [tabId, record] of records) {
       if (this.claims.get(tabId) !== key || this.tabs.tabs.get(tabId) !== record) continue;
@@ -261,10 +262,29 @@ export class Agent {
       this.blankNavigations.delete(tabId);
       probeReadDiagnostic("baseline_cleared", { tabId, reason: "released", baselinePresent: this.baselines.has(tabId) });
       this.baselines.delete(tabId);
-      if (record && record.kind !== "handed") await this.rotateHandle(tabId, record);
+      if (record && record.kind !== "handed") await this.returnOpened(tabId, record);
     }
     this.lastUsed.delete(key);
     await this.tabs.save();
+  }
+
+  // Takes a released agent-opened tab out of its group and out of custody. It
+  // stays recorded until Chrome confirms: a tab that is in a recorded group
+  // without a record would be adopted as one the person handed over. If Chrome
+  // refuses, the tab stays as an unclaimed opened tab that no route can use.
+  async returnOpened(tabId, record) {
+    this.returning.add(tabId);
+    try {
+      try { await this.tabs.eligible(tabId, record); } catch { return; } // It has left already.
+      try { await this.chrome.tabs.ungroup(tabId); }
+      catch { return await this.rotateHandle(tabId, record); }
+      this.tabs.withdraw(tabId, record);
+    } finally { this.returning.delete(tabId); }
+  }
+
+  // Whether this extension, not the person, is taking the tab out of its group.
+  isReturning(tabId) {
+    return this.returning.has(tabId) || [...this.active].some(state => state.tabId === tabId && state.pendingRelease);
   }
 
   // Gives a released agent-opened tab a new handle, so the old one no longer

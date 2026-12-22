@@ -245,8 +245,8 @@ test("handover failures are visible on the toolbar in plain words and log no pag
   for (const [error, level, title] of [
     [new Error("Cannot access a chrome:// URL"), "info", "This page can't be handed over. Chrome keeps its own pages private."],
     [new Error("Tabs cannot be edited right now (user may be dragging a tab)."), "info", "Chrome can't hand over a tab while a tab is being dragged. Let go of it and try again."],
-    [new Refusal("tab_not_in_agent_group"), "info", "This tab left the Agent group before it was handed over. Try again."],
-    [new Refusal("extension_error"), "error", "This tab couldn't be handed over. Reload the CortexKit extension on Chrome's extensions page and try again."],
+    [new Refusal("tab_not_in_agent_group"), "info", "This tab left the Fonso group before it was handed over. Try again."],
+    [new Refusal("extension_error"), "error", "This tab couldn't be handed over. Reload the Alfonso extension on Chrome's extensions page and try again."],
     [new Refusal("a_reason_added_later"), "error", unknown],
     [new Error('Cannot access contents of url "https://private.example/letter". PRIVATE TITLE'), "error", unknown],
   ]) {

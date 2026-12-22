@@ -280,7 +280,7 @@ test("disconnect keeps handed tabs grouped and unclaimed for reconnect", async (
   assert.equal(f.agent.claims.has(2), false);
 });
 
-test("goodbye keeps handed tabs grouped and lets a new route claim them", async () => {
+test("goodbye keeps handed tabs grouped for a new route and takes out the tabs it opened", async () => {
   const f = await setup();
   const handle = f.record.handle;
   const opened = await f.run({ version: 2, action: "open_tab" });
@@ -296,8 +296,8 @@ test("goodbye keeps handed tabs grouped and lets a new route claim them", async 
   assert.equal(f.tabs.tabs.get(2)?.handle, handle);
   assert.equal(f.tabs.tabs.get(2)?.kind, "handed");
   assert.equal(f.chrome.tabData.get(2).groupId, f.tabs.groups.latest().id);
-  assert.equal(f.chrome.tabData.get(openedId).groupId, f.tabs.groups.latest().id);
-  assert.notEqual(f.tabs.tabs.get(openedId)?.handle, opened.tab);
+  assert.equal(f.chrome.tabData.get(openedId).groupId, -1);
+  assert.equal(f.tabs.tabs.has(openedId), false);
   const other = { channel: 9, epoch: 4 };
   assert.deepEqual((await f.run({ version: 2, action: "status" }, other)).tabs,
     [{ tab: handle, claimed: false, handed: true, interaction_epoch: 0 }]);
@@ -380,14 +380,14 @@ test("a cancelled in-flight press has only a matching cleanup release", async ()
   assert.equal(f.chrome.calls.filter(call => call[0] === "detach").length, 2);
 });
 
-test("close leaves every tab alive and returns handed tabs", async () => {
+test("close leaves every tab alive and takes handed and opened tabs out of the group", async () => {
   const f = await setup();
   const opened = await f.run({ version: 2, action: "open_tab" });
   await f.run({ version: 2, action: "close" });
   assert.equal(f.chrome.tabData.has(1), true);
   assert.equal(f.chrome.tabData.has(2), true);
   assert.equal(f.chrome.tabData.get(2).groupId, -1);
-  assert.equal([...f.chrome.tabData.values()].find(tab => tab.id >= 10).groupId, 7);
+  assert.equal([...f.chrome.tabData.values()].find(tab => tab.id >= 10).groupId, -1);
   await assert.rejects(f.tabs.resolve(opened.tab), { reason: "unknown_tab" });
 });
 

@@ -226,7 +226,7 @@ test("a stale-session probe that finishes after the deadline cannot retry attach
   assert.equal(f.agent.active.size, 0);
 });
 
-test("releasing a claim cancels and detaches its active plan before reminting a handle", async () => {
+test("releasing a claim cancels and detaches its active plan before the tab leaves its group", async () => {
   const f = await setup();
   f.record.kind = "opened";
   const handle = f.record.handle;
@@ -235,7 +235,9 @@ test("releasing a claim cancels and detaches its active plan before reminting a 
   assert.equal(state.cancelled, true);
   assert.equal(state.attached, false);
   assert.equal(calls(f, "detach").length, 1);
-  assert.notEqual(f.record.handle, handle);
+  const order = f.chrome.calls.filter(call => ["detach", "ungroup"].includes(call[0])).map(call => call[0]);
+  assert.deepEqual(order, ["detach", "ungroup"]);
+  await assert.rejects(f.tabs.resolve(handle), { reason: "unknown_tab" });
   assert.equal(f.agent.claims.has(2), false);
   await f.agent.finish(state);
 });

@@ -1939,7 +1939,7 @@ mod tests {
         }));
         let no_tabs_text = texts(&no_tabs).join("\n");
         assert!(no_tabs_text.contains("The Chrome extension is not connected."));
-        assert!(no_tabs_text.contains("move a tab into the Agent group"));
+        assert!(no_tabs_text.contains("move a tab into the Fonso group"));
         assert!(no_tabs_text.contains("toolbar button"));
         assert!(!no_tabs_text.contains("Done."));
         assert!(model_view_problems_for_action(&no_tabs, "status").is_empty());

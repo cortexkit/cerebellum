@@ -10,7 +10,10 @@ const STORAGE_KEY = "agentGroup";
 // or disabled, so a copy of the group record also lives in storage.local.
 // It lets a reloaded extension recognise the Agent groups it made before.
 const LOCAL_KEY = "agentGroupRecord";
-const GROUP_TITLE = "Agent";
+const GROUP_TITLE = "Fonso";
+// The title revisions up to 38 gave their group. Such a group is still ours and
+// gets the present title when this version first finds it in the stored record.
+const FORMER_GROUP_TITLE = "Agent";
 const GROUP_COLOR = "blue";
 // Every tab handle minted during the current extension load, current or
 // retired. storage.session outlives a worker restart, so a restarted worker
@@ -161,6 +164,7 @@ export class AgentTabs {
       // storage.session lasts no longer than Chrome's ids, so the id still
       // names our group even if the person moved it while no worker ran.
       if (this.groups.follow(group, live.windowId)) changed = true;
+      await this.retitle(live);
       for (const tab of members) {
         // A worker restart keeps each recorded tab's handle, since an agent
         // may hold it. Only a tab without one, such as a tab dragged in while
@@ -205,15 +209,15 @@ export class AgentTabs {
     if (!record) return;
     const matches = [];
     for (const recorded of recordedGroups(record)) {
-      let members = [];
+      let members = [], live;
       try {
-        const group = await this.chrome.tabGroups.get(recorded.id);
-        if (group.windowId === recorded.windowId && group.title === GROUP_TITLE && group.color === GROUP_COLOR) {
+        live = await this.chrome.tabGroups.get(recorded.id);
+        if (live.windowId === recorded.windowId && [GROUP_TITLE, FORMER_GROUP_TITLE].includes(live.title) && live.color === GROUP_COLOR) {
           members = await this.chrome.tabs.query({ groupId: recorded.id, windowId: recorded.windowId });
         }
       } catch { members = []; }
       const known = new Set(recorded.members);
-      if (members.some(tab => known.has(tab.id))) matches.push({ recorded, members });
+      if (members.some(tab => known.has(tab.id))) matches.push({ recorded, members, live });
       else this.adoptionDecision("none", "reload", "record_mismatch", recorded);
     }
     if (this.browserStarted || !matches.length) {
@@ -221,9 +225,10 @@ export class AgentTabs {
       await this.chrome.storage.local.remove(LOCAL_KEY);
       return;
     }
-    for (const { recorded, members } of matches) {
+    for (const { recorded, members, live } of matches) {
       const group = this.groups.add(recorded);
       this.readopted.push(group);
+      await this.retitle(live);
       for (const tab of members) {
         // Minted under the new load's prefix, so no handle an agent held before
         // the reload names a tab again.
@@ -239,10 +244,17 @@ export class AgentTabs {
     await this.save();
   }
 
+  // Gives a group an earlier version made the present title. Its id, and so its
+  // tabs' handover, don't depend on it: if Chrome refuses the change now, for
+  // example during a drag, the next start of the worker tries again.
+  async retitle({ id, title }) {
+    if (title === FORMER_GROUP_TITLE) await this.chrome.tabGroups.update(id, { title: GROUP_TITLE }).catch(() => {});
+  }
+
   // Called on chrome.runtime.onStartup. After a browser start the stored
   // record's ids may name different groups, so it is discarded, and a group
   // re-adopted from it in this worker before the event arrived is dropped
-  // again without touching the group itself. A group made since then is ours.
+  // again and its tabs are left where they are. A group made since then is ours.
   async startedBrowser() {
     this.browserStarted = true;
     await this.ready;
@@ -447,7 +459,7 @@ export class AgentTabs {
 
   adoptionDecision(tabId, source, decision, group = this.groups.get(this.tabs.get(tabId)?.groupId)) {
     // Log identities and fixed decisions only, never a tab's URL or title.
-    console.info(`Agent group adoption: source=${source} tab=${tabId} group=${group?.id ?? "none"} decision=${decision}`);
+    console.info(`Fonso group adoption: source=${source} tab=${tabId} group=${group?.id ?? "none"} decision=${decision}`);
   }
 
   async adoptMember(tabId, source = "tabs.onUpdated") {

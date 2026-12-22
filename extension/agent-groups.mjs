@@ -1,7 +1,7 @@
 // The Agent tab groups this extension made or re-adopted, at most one per
 // window unless the person moves a whole group into a window that has one.
 // A group is known by its Chrome id alone, never by its title or colour, so a
-// group the person made and named "Agent" is not one of them.
+// group the person made and named "Fonso" is not one of them.
 //
 // When the person moves a whole group to another window, Chrome's documentation
 // for tabGroups.onMoved says only that the group "will be removed from one

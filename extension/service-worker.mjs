@@ -12,7 +12,7 @@ export function start(chrome) {
     const { sentence, expected, cause } = handoverFailure(error);
     // Chrome lists every console.error as an extension error, so a refusal
     // that needs no repair is logged as information.
-    console[expected ? "info" : "error"](`Agent handover failed: ${cause}`);
+    console[expected ? "info" : "error"](`Handing the tab to a Fonso failed: ${cause}`);
     // Without a tab id Chrome would mark the button in every tab.
     if (tabId === undefined) return;
     // A toolbar click has no reply channel. Keep the failure visible on that
@@ -40,7 +40,7 @@ export function start(chrome) {
     const handed = await tabs.toggle(tab.id);
     if (handed) await epochs.install(tab.id);
     await chrome.action.setBadgeText({ tabId: tab.id, text: "" });
-    await chrome.action.setTitle({ tabId: tab.id, title: "Hand tab to Agent / take it back" });
+    await chrome.action.setTitle({ tabId: tab.id, title: "Hand this tab to a Fonso / take it back" });
   };
   const handover = tab => { void toggle(tab).catch(error => handoverFailed(tab?.id, error)); };
   chrome.action.onClicked.addListener(handover);
@@ -49,7 +49,7 @@ export function start(chrome) {
   });
   const menu = async () => {
     await chrome.contextMenus.removeAll();
-    chrome.contextMenus.create({ id: "agent-handover", title: "Hand tab to Agent / take it back", contexts: ["all"] });
+    chrome.contextMenus.create({ id: "agent-handover", title: "Hand tab to a Fonso / take it back", contexts: ["all"] });
   };
   chrome.runtime.onInstalled.addListener(() => { void menu().catch(() => {}); });
   chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === "agent-reconnect") bridge.connect(); });

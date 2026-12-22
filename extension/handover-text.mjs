@@ -6,11 +6,11 @@ const SENTENCES = {
   browser_page: "This page can't be handed over. Chrome keeps its own pages private.",
   extension_page: "This page can't be handed over. It belongs to another extension.",
   tab_gone: "This tab was closed before it could be handed over.",
-  left_group: "This tab left the Agent group before it was handed over. Try again.",
-  group_gone: "The Agent group closed before this tab joined it. Try again.",
+  left_group: "This tab left the Fonso group before it was handed over. Try again.",
+  group_gone: "The Fonso group closed before this tab joined it. Try again.",
   dragging: "Chrome can't hand over a tab while a tab is being dragged. Let go of it and try again.",
-  no_groups: "This window can't have an Agent group. Move the tab to a normal Chrome window and try again.",
-  handles_not_saved: "This tab couldn't be handed over. Reload the CortexKit extension on Chrome's extensions page and try again.",
+  no_groups: "This window can't have a Fonso group. Move the tab to a normal Chrome window and try again.",
+  handles_not_saved: "This tab couldn't be handed over. Reload the Alfonso extension on Chrome's extensions page and try again.",
   unknown: "This tab couldn't be handed over. Reload the page and try again.",
 };
 
