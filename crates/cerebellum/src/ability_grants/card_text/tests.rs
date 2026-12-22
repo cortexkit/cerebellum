@@ -111,9 +111,10 @@ fn store_labels_reserve_source_names_and_disambiguate_in_source_order() {
                 label: (*label).into(),
                 account: account.map(str::to_owned),
                 kind: None,
+                detail: None,
             })
             .collect::<Vec<_>>();
-        store_options(&choices)
+        store_options(Token::Mail, &choices)
     }
     assert_eq!(
         labels(&[("Work", None), ("Work", Some("")), ("Work · 1", None)]),
@@ -136,4 +137,28 @@ fn store_labels_reserve_source_names_and_disambiguate_in_source_order() {
         ["Work · Home · 1", "Work · Office", "Work · Home · 2"]
     );
     assert_eq!(labels(&[("Work", Some("Home"))]), ["Work"]);
+}
+
+#[test]
+fn messages_numbers_only_rows_with_the_same_name_and_address_line() {
+    let choices: Vec<_> = [
+        ("Ada", "ada@example.com"),
+        ("Ada", "+15551234567"),
+        ("Ada", "ada@example.com"),
+        ("Ada · 1", "ada@example.com"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (name, address))| ScopeChoice {
+        id: i.to_string(),
+        label: name.into(),
+        detail: Some(address.into()),
+        account: None,
+        kind: None,
+    })
+    .collect();
+    assert_eq!(
+        store_options(Token::Messages, &choices),
+        ["Ada · 2", "Ada", "Ada · 3", "Ada · 1"]
+    );
 }

@@ -17,7 +17,7 @@ use tokio::sync::{oneshot, Notify};
 
 use super::*;
 use crate::ability_grants::{
-    card_picks::{self, OfferedPicks, PickError},
+    card_picks::{self, OfferedPicks, PickError, Surface},
     turn_on::*,
 };
 use crate::cingulate_client::{
@@ -99,6 +99,7 @@ fn choice(id: &str) -> ScopeChoice {
         label: format!("Calendar {id}"),
         account: None,
         kind: None,
+        detail: None,
     }
 }
 
@@ -106,6 +107,7 @@ async fn offer(package: &Package, ids: &[&str]) -> OfferedPicks {
     card_picks::build(
         &AbilityVersion::from_package(package).reach,
         Platform::MacOs,
+        Surface::Card,
         |_| None,
         |_| ready(Ok(ids.iter().map(|id| choice(id)).collect())),
     )
@@ -844,4 +846,218 @@ async fn unanswered_and_settled_offers_expire_on_separate_clocks() {
             .await,
         Err(FilingError::Desk(Ending::NoCard(NoCard::AbilityCardBusy)))
     ));
+}
+
+#[tokio::test]
+async fn an_exclusive_option_must_be_the_only_pick_in_its_section() {
+    let reach = crate::ability_grants::Reach {
+        apps: vec![],
+        sites: vec![],
+        stores: vec![Token::Messages.as_str().into()],
+    };
+    let choice = |id: &str, label: &str| ScopeChoice {
+        id: id.into(),
+        label: label.into(),
+        account: None,
+        kind: None,
+        detail: None,
+    };
+    let offered = card_picks::build(
+        &reach,
+        Platform::MacOs,
+        Surface::Settings,
+        |_| None,
+        |_| {
+            ready(Ok(vec![
+                choice("p:bob", "Bob"),
+                choice("all", "All chats"),
+                choice("p:ada", "Ada"),
+            ]))
+        },
+    )
+    .await
+    .unwrap();
+    let section = &offered.card_picks.sections[0];
+    let [all, ada, bob] = [0, 1, 2].map(|index| section.options[index].id.clone());
+    assert_eq!(section.exclusive, std::slice::from_ref(&all));
+    let pick = |ids: &[&String]| {
+        let ids = ids.iter().map(|id| (*id).clone()).collect();
+        map_picks(&offered, &[("conversation".to_owned(), ids)].into())
+            .map(|picks| picks.stores[Token::Messages.as_str()].clone())
+    };
+    assert_eq!(pick(&[&all]), Ok(vec!["all".to_owned()]));
+    assert_eq!(
+        pick(&[&ada, &bob]),
+        Ok(vec!["p:ada".to_owned(), "p:bob".to_owned()])
+    );
+    for conflict in [vec![&all, &ada], vec![&bob, &all], vec![&ada, &all, &bob]] {
+        assert_eq!(pick(&conflict), Err(Settlement::ExclusiveConflict));
+    }
+    // An id the offer never made stays a plain refusal.
+    let unknown = "not-offered".to_owned();
+    assert_eq!(pick(&[&all, &unknown]), Err(Settlement::NotOffered));
+    // Settling a card names the reason with the same word.
+    assert_eq!(
+        CallAnswer::Denied(Some(Settlement::ExclusiveConflict)).denial_reply(),
+        Some(json!({"outcome":"consent_denied","grant":"ability",
+            "detail":{"reason":"exclusive_conflict"}}))
+    );
+}
+
+/// What the Messages source lists for the settings page.
+fn messages_listing() -> Vec<ScopeChoice> {
+    [
+        ("all", "All chats", None),
+        ("h:ada@example.com", "Ada", Some("ada@example.com")),
+    ]
+    .map(|(id, label, detail)| ScopeChoice {
+        id: id.into(),
+        label: label.into(),
+        account: None,
+        kind: None,
+        detail: detail.map(str::to_owned),
+    })
+    .into()
+}
+
+async fn messages_offer(version: &AbilityVersion, surface: Surface) -> OfferedPicks {
+    card_picks::build(
+        &version.reach,
+        Platform::MacOs,
+        surface,
+        |_| None,
+        |_| ready(Ok(messages_listing())),
+    )
+    .await
+    .unwrap()
+}
+
+struct MessagesReady;
+impl FreshChoices for MessagesReady {
+    fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>> {
+        assert_eq!(token, Token::Messages);
+        Box::pin(ready(Ok(vec![card_text::covering_choice("all")])))
+    }
+}
+
+/// Answering the card with "All chats" saves what the settings page saves for
+/// "All chats", whether or not the Fonso had an earlier Messages grant. The
+/// card itself says nothing about a saved grant and preselects nothing.
+#[tokio::test]
+async fn a_messages_card_answer_settles_to_the_settings_grant_of_all_chats() {
+    let package = parse_builtin(builtin_manifest(Token::Messages)).unwrap();
+    let version = AbilityVersion::from_package(&package);
+    let settings = messages_offer(&version, Surface::Settings).await;
+    let card = messages_offer(&version, Surface::Card).await;
+    let all = settings.card_picks.sections[0].options[0].id.clone();
+    let selections = json!({"conversation": [all]});
+    let settings_picks = map_picks(
+        &settings,
+        &serde_json::from_value(selections.clone()).unwrap(),
+    )
+    .unwrap();
+
+    for earlier in [false, true] {
+        let home = DataHome::new();
+        if earlier {
+            // An earlier macOS build saved chat ids; this one is literally `all`.
+            let row = GrantRow {
+                agent_id: AGENT.into(),
+                ability: version.ability.clone(),
+                reach: version.reach.clone(),
+                reach_digest: version.reach_digest.clone(),
+                acts_allowed: version.acts,
+                picks: settings_picks.clone(),
+                granted_at_ms: 1,
+                machine_uuid: Some(MACHINE.into()),
+            };
+            home.seed(&serde_json::to_vec(&json!({"format": 1, "rows": [row]})).unwrap());
+        }
+        let store = AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
+        let covered =
+            |row: Option<GrantRow>| row.is_some_and(|row| row.covers(&version.reach, version.acts));
+        assert!(!covered(
+            store.snapshot(AGENT, &version.ability).unwrap().row
+        ));
+        let service = cingulate();
+        let desk = ConsentDesk::new(Arc::new(service.clone()));
+        let live = live("first");
+        let mut session = desk.session(&live).await.unwrap();
+        service.then(wire::CONSENT_REQUEST, raised(ASK));
+        let filed = file(&store, &mut session, &package, card.clone()).await;
+        assert_eq!(*filed.offered, card, "a saved grant changes no card");
+        service.then(
+            wire::CONSENT_AWAIT,
+            Reply::Result(allow(&card, selections.clone())),
+        );
+        let settle = TurnOnSettlement {
+            grants: &store,
+            resolve: &|_| Some(version.clone()),
+            choices: &MessagesReady,
+            publish: &|_| {},
+            catalog: None,
+        };
+        let CallAnswer::Covered { row, .. } = settle
+            .await_filed(&mut session, &filed, PARK, pending())
+            .await
+        else {
+            panic!("expected a grant")
+        };
+        assert_eq!(row.picks, settings_picks);
+        assert_eq!(row.picks.stores["cap/messages.read@1"], ["all"]);
+        assert_eq!(row.reach, version.reach);
+        assert_eq!(row.reach_digest, version.reach_digest);
+    }
+}
+
+/// The two offers share option ids, so only the digest tells an answer to one
+/// from an answer to the other. An answer to the settings offer, or one that
+/// picks someone the card never listed, grants nothing.
+#[tokio::test]
+async fn a_messages_card_refuses_an_answer_made_for_the_settings_offer() {
+    let package = parse_builtin(builtin_manifest(Token::Messages)).unwrap();
+    let version = AbilityVersion::from_package(&package);
+    let settings = messages_offer(&version, Surface::Settings).await;
+    let card = messages_offer(&version, Surface::Card).await;
+    assert_ne!(settings.picks_digest, card.picks_digest);
+    let id = |index: usize| settings.card_picks.sections[0].options[index].id.clone();
+    for (answered, picks) in [
+        (&settings, json!([id(0)])),
+        (&card, json!([id(1)])),
+        (&card, json!([id(0), id(1)])),
+        (&card, json!([])),
+    ] {
+        let home = DataHome::new();
+        let store = AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
+        let service = cingulate();
+        let desk = ConsentDesk::new(Arc::new(service.clone()));
+        let live = live("first");
+        let mut session = desk.session(&live).await.unwrap();
+        service.then(wire::CONSENT_REQUEST, raised(ASK));
+        let filed = file(&store, &mut session, &package, card.clone()).await;
+        service.then(
+            wire::CONSENT_AWAIT,
+            Reply::Result(allow(answered, json!({"conversation": picks}))),
+        );
+        let settle = TurnOnSettlement {
+            grants: &store,
+            resolve: &|_| Some(version.clone()),
+            choices: &MessagesReady,
+            publish: &|_| panic!("nothing is granted"),
+            catalog: None,
+        };
+        let answer = settle
+            .await_filed(&mut session, &filed, PARK, pending())
+            .await;
+        assert_eq!(
+            answer.denial_reply().unwrap()["detail"]["reason"],
+            "not_offered",
+            "{picks}"
+        );
+        assert!(store
+            .snapshot(AGENT, &version.ability)
+            .unwrap()
+            .row
+            .is_none());
+    }
 }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::ability_grants::{
-    card_picks::{self, PickError},
+    card_picks::{self, PickError, Surface},
     turn_on::{CallAnswer, FreshChoices, TurnOnSettlement},
 };
 use crate::ability_grants::{
@@ -472,6 +472,7 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     let offer = card_picks::build(
         &version.reach,
         Platform::Linux,
+        Surface::Card,
         |_| None,
         |_| async {
             Ok(vec![ScopeChoice {
@@ -479,6 +480,7 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
                 label: "Live".into(),
                 account: None,
                 kind: None,
+                detail: None,
             }])
         },
     )

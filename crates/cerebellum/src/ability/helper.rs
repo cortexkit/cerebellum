@@ -228,11 +228,25 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
     let helper = helpers.for_token(token);
     let deadline = lease.source_deadline();
     let gate = &request.gate;
-    let wire = match &request.operation {
+    let request_operation = &request.operation;
+    let wire = match request_operation {
         #[cfg(test)]
         ReadOperation::Setup => Request::Setup { token },
-        ReadOperation::OfferChoices(request) => {
-            let result = Box::pin(offer_choices(&helper, deadline, gate, token, *request)).await;
+        ReadOperation::OfferChoices(request) | ReadOperation::OfferReady(request) => {
+            let list = matches!(request_operation, ReadOperation::OfferChoices(_));
+            let result = Box::pin(async {
+                let ready = offer_ready(&helper, deadline, gate, token, *request).await?;
+                match ready {
+                    None => Ok(None),
+                    Some(_) if !list => Ok(Some(ReadReply::OfferReady)),
+                    Some(deadline) => {
+                        collect_choices(&helper, deadline, gate, token, token.info().scope_key)
+                            .await
+                            .map(|choices| choices.map(ReadReply::OfferChoices))
+                    }
+                }
+            })
+            .await;
             if matches!(result, Err(Refusal::SourceFailed)) {
                 helper.invalidate().await;
             }
@@ -287,7 +301,7 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
                 },
                 #[cfg(test)]
                 ReadOperation::Setup => unreachable!(),
-                ReadOperation::OfferChoices(_) => unreachable!(),
+                ReadOperation::OfferChoices(_) | ReadOperation::OfferReady(_) => unreachable!(),
             }
         }
     };
@@ -314,13 +328,17 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
     result.map(|value| Some(ReadReply::Wire(value)))
 }
 
-async fn offer_choices(
+/// Check that the store can be offered, setting it up first when the request
+/// allows that. The helper's status call opens the store and checks its layout
+/// but reads none of its records. Returns the deadline for a listing that
+/// follows, or `None` when the call was stopped.
+async fn offer_ready(
     helper: &Manager,
     mut deadline: Instant,
     gate: &TerminalArbiter,
     token: Token,
     request: PickRequest,
-) -> ReadResult {
+) -> Result<Option<Instant>, Refusal> {
     if let Some(reason) = unavailable(helper, deadline, gate, token).await? {
         if reason != "permission_missing" {
             return Err(Refusal::Unavailable(reason));
@@ -354,9 +372,7 @@ async fn offer_choices(
             return Err(Refusal::Unavailable(reason));
         }
     }
-    collect_choices(helper, deadline, gate, token, token.info().scope_key)
-        .await
-        .map(|choices| choices.map(ReadReply::OfferChoices))
+    Ok(Some(deadline))
 }
 
 async fn unavailable(
@@ -431,6 +447,7 @@ async fn collect_choices(
                 choice.id.len()
                     + choice.label.len()
                     + choice.account.as_ref().map_or(0, String::len)
+                    + choice.detail.as_ref().map_or(0, String::len)
             })
             .sum::<usize>();
         if held_bytes > MAX_HELPER_CHOICE_BYTES {
@@ -500,6 +517,9 @@ fn validate_result(token: Token, operation: ReadOperation, value: Value) -> Resu
     let ReadOperation::Call { op, args, scope } = operation else {
         return Err(Refusal::SourceFailed);
     };
+    // The signed helper enforces actual record provenance and scope membership.
+    // The host checks the response tags against the requested scope; it does
+    // not independently join the source database to verify those tags.
     page::validate_result(token, &op, &args, &scope, value).map_err(|_| Refusal::SourceFailed)
 }
 
@@ -532,7 +552,7 @@ fn validate_choices(
             let choice = choice.as_object().ok_or(Refusal::SourceFailed)?;
             if choice
                 .keys()
-                .any(|key| !matches!(key.as_str(), "id" | "label" | "kind" | "account"))
+                .any(|key| !matches!(key.as_str(), "id" | "label" | "kind" | "account" | "detail"))
             {
                 return Err(Refusal::SourceFailed);
             }
@@ -554,21 +574,24 @@ fn validate_choices(
             if (token == Token::Contacts) != kind.is_some() {
                 return Err(Refusal::SourceFailed);
             }
-            let account = choice
-                .get("account")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .filter(|account| account.len() <= CHOICE_LABEL_BYTES)
-                        .map(str::to_owned)
-                        .ok_or(Refusal::SourceFailed)
-                })
-                .transpose()?;
+            let [account, detail] = ["account", "detail"].map(|member| {
+                choice
+                    .get(member)
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .filter(|text| text.len() <= CHOICE_LABEL_BYTES)
+                            .map(str::to_owned)
+                            .ok_or(Refusal::SourceFailed)
+                    })
+                    .transpose()
+            });
             Ok(ScopeChoice {
                 id: id.into(),
                 label: label.into(),
                 kind,
-                account,
+                account: account?,
+                detail: detail?,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;

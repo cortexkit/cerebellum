@@ -33,6 +33,8 @@ pub enum Settlement {
     NoPicks,
     NotOffered,
     TooManyPicks,
+    /// An option that must be the only pick in its section was picked with others.
+    ExclusiveConflict,
     AbilityChanged,
     Ineligible(&'static str),
     StoreUnavailable,
@@ -45,6 +47,7 @@ impl Settlement {
             Self::NoPicks => "no_picks",
             Self::NotOffered => "not_offered",
             Self::TooManyPicks => "too_many_picks",
+            Self::ExclusiveConflict => "exclusive_conflict",
             Self::AbilityChanged => "ability_changed",
             Self::Ineligible(code) => code,
             Self::StoreUnavailable => "store_unavailable",
@@ -71,7 +74,9 @@ pub fn map_picks(
             .iter()
             .find(|section| section.key == key)
             .ok_or(Settlement::NotOffered)?;
-        if !(section.min..=section.max).contains(&ids.len()) {
+        // A store section's `max` is the binding limit, not the option count;
+        // more ids than that are refused below as too many picks.
+        if !(section.min..=section.options.len()).contains(&ids.len()) {
             return Err(Settlement::NotOffered);
         }
         let mut seen = BTreeSet::new();
@@ -79,6 +84,14 @@ pub fn map_picks(
             if !seen.insert(id) {
                 return Err(Settlement::NotOffered);
             }
+        }
+        if ids.len() > 1
+            && ids.iter().any(|id| section.exclusive.contains(id))
+            && ids.iter().all(|id| offer.target(key, id).is_some())
+        {
+            return Err(Settlement::ExclusiveConflict);
+        }
+        for id in ids {
             any = true;
             match offer.target(key, id).ok_or(Settlement::NotOffered)? {
                 Target::App(title) => picks.apps.push(title.clone()),
@@ -124,8 +137,8 @@ pub trait FreshChoices: Sync {
     fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>>;
 }
 
-/// Use the same complete source listing as the card, but do not run setup
-/// again while applying an answer.
+/// Use the same store offer as the card, but do not run setup again while
+/// applying an answer.
 pub struct CallChoices<'a> {
     pub planes: &'a Planes,
     pub facts: &'a AcceptedBindFacts,
@@ -134,7 +147,7 @@ pub struct CallChoices<'a> {
 
 impl FreshChoices for CallChoices<'_> {
     fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>> {
-        Box::pin(self.planes.management.abilities.offer_choices(
+        Box::pin(self.planes.management.abilities.card_choices(
             &self.planes.browser,
             self.facts,
             self.gate.clone(),

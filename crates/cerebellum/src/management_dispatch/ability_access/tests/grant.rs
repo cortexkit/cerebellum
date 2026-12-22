@@ -222,6 +222,7 @@ async fn validation_refuses_before_sending_a_check() {
                 label: format!("Calendar {id}"),
                 account: None,
                 kind: None,
+                detail: None,
             })
             .collect();
     }

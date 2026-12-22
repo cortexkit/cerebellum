@@ -45,14 +45,18 @@ async fn ids_follow_reach_digest_order_and_preserve_full_array_positions() {
         }
         _ => None,
     };
-    let first = build(&reach, Platform::MacOs, name, |_| ready(Ok(vec![])))
-        .await
-        .unwrap();
+    let first = build(&reach, Platform::MacOs, Surface::Settings, name, |_| {
+        ready(Ok(vec![]))
+    })
+    .await
+    .unwrap();
     reach.apps.reverse();
     reach.sites.reverse();
-    let second = build(&reach, Platform::MacOs, name, |_| ready(Ok(vec![])))
-        .await
-        .unwrap();
+    let second = build(&reach, Platform::MacOs, Surface::Settings, name, |_| {
+        ready(Ok(vec![]))
+    })
+    .await
+    .unwrap();
     assert_eq!(first, second);
     assert_eq!(
         serde_json::to_value(&first.card_picks).unwrap(),
@@ -87,6 +91,7 @@ async fn ids_follow_reach_digest_order_and_preserve_full_array_positions() {
     let linux = build(
         &reach,
         Platform::Linux,
+        Surface::Settings,
         |_| panic!("no applicable identity"),
         |_| ready(Ok(vec![])),
     )
@@ -104,7 +109,10 @@ async fn ids_follow_reach_digest_order_and_preserve_full_array_positions() {
     reach.sites.clear();
     reach.stores.push(Token::Calendar.as_str().into());
     assert_eq!(
-        build(&reach, Platform::Linux, name, |_| ready(Ok(vec![]))).await,
+        build(&reach, Platform::Linux, Surface::Settings, name, |_| ready(
+            Ok(vec![])
+        ))
+        .await,
         Err(PickError::NothingToPick)
     );
 }
@@ -131,6 +139,7 @@ async fn every_choice_section_serializes_its_singular_item_noun() {
     let offer = build(
         &reach,
         Platform::MacOs,
+        Surface::Settings,
         |_| None,
         |_| {
             ready(Ok(vec![ScopeChoice {
@@ -138,6 +147,7 @@ async fn every_choice_section_serializes_its_singular_item_noun() {
                 label: "Work".into(),
                 kind: None,
                 account: None,
+                detail: None,
             }]))
         },
     )
@@ -170,9 +180,15 @@ async fn digest_hashes_only_canonical_card_picks() {
         sites: vec!["https://example.com".into()],
         ..reach()
     };
-    let offer = build(&reach, Platform::Linux, |_| None, |_| ready(Ok(vec![])))
-        .await
-        .unwrap();
+    let offer = build(
+        &reach,
+        Platform::Linux,
+        Surface::Settings,
+        |_| None,
+        |_| ready(Ok(vec![])),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         offer.picks_digest,
         "sha256:805cb11e793ce316ee60c63b715560d79119bd276d4e82dea531c9f32d14ca93"
@@ -199,6 +215,7 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
     let offer = build(
         &reach,
         Platform::MacOs,
+        Surface::Settings,
         |_| None,
         |token| {
             ready(Ok(vec![ScopeChoice {
@@ -206,6 +223,7 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
                 label: "Work".into(),
                 kind: None,
                 account: Some("Account".into()),
+                detail: None,
             }]))
         },
     )
@@ -228,7 +246,10 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
             panic!("expected one option")
         };
         assert_eq!(option.label, "Work");
-        assert_eq!(option.id, store_option_id(token, &source_id));
+        assert_eq!(
+            option.id,
+            store_option_id(token, Platform::MacOs, &source_id)
+        );
         assert_eq!(
             offer.target(key, &option.id),
             Some(&Target::Store {
@@ -239,21 +260,70 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
     }
 }
 
+#[tokio::test]
+async fn a_choice_detail_rides_on_its_option_and_is_absent_otherwise() {
+    let reach = Reach {
+        stores: vec![
+            Token::Calendar.as_str().into(),
+            Token::Messages.as_str().into(),
+        ],
+        ..reach()
+    };
+    let offer = build(
+        &reach,
+        Platform::MacOs,
+        Surface::Settings,
+        |_| None,
+        |token| {
+            ready(Ok(vec![ScopeChoice {
+                detail: (token == Token::Messages).then(|| "ada@example.com".into()),
+                id: "work".into(),
+                label: "Work".into(),
+                kind: None,
+                account: None,
+            }]))
+        },
+    )
+    .await
+    .unwrap();
+    let sections = serde_json::to_value(&offer.card_picks).unwrap();
+    let options: Vec<_> = sections["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|section| (section["key"].clone(), section["options"][0].clone()))
+        .collect();
+    assert_eq!(
+        options,
+        [
+            (
+                json!("calendar"),
+                json!({"id": store_option_id(Token::Calendar, Platform::MacOs, "work"), "label": "Work"})
+            ),
+            (
+                json!("conversation"),
+                json!({"id": store_option_id(Token::Messages, Platform::MacOs, "work"), "label": "Work",
+                    "detail": "ada@example.com"})
+            ),
+        ]
+    );
+}
+
 #[test]
 fn store_option_ids_fit_cingulates_grammar_and_are_pinned_to_source_bytes() {
     let outlook = "QXV0b0FyY2hpdmVkTWFpbGJveElk.QWxwaGFCZXRhR2FtbWFFbnRyeUlk";
     let eds = "EDS-Calendar-UID";
     assert_eq!(
-        store_option_id(Token::Calendar, outlook),
+        store_option_id(Token::Calendar, Platform::Windows, outlook),
         "sae89c683434f3328e241a1fd"
     );
     assert_eq!(
-        store_option_id(Token::Calendar, eds),
+        store_option_id(Token::Calendar, Platform::Windows, eds),
         "s898b9c42b6ecab7008ef9553"
     );
     assert_ne!(
-        store_option_id(Token::Calendar, eds),
-        store_option_id(Token::Reminders, eds)
+        store_option_id(Token::Calendar, Platform::Windows, eds),
+        store_option_id(Token::Reminders, Platform::Windows, eds)
     );
 }
 
@@ -268,10 +338,12 @@ async fn duplicate_store_options_refuse_the_whole_offer() {
         label: label.into(),
         account: None,
         kind: None,
+        detail: None,
     };
     let error = build(
         &reach,
         Platform::Linux,
+        Surface::Settings,
         |_| None,
         |_| ready(Ok(vec![choice("First"), choice("Second")])),
     )
@@ -308,6 +380,7 @@ async fn digest_ignores_the_display_only_item_noun() {
     let offer = build(
         &reach,
         Platform::MacOs,
+        Surface::Settings,
         |_| None,
         |_| {
             ready(Ok(vec![ScopeChoice {
@@ -315,6 +388,7 @@ async fn digest_ignores_the_display_only_item_noun() {
                 label: "Work".into(),
                 kind: None,
                 account: None,
+                detail: None,
             }]))
         },
     )
@@ -364,6 +438,7 @@ async fn every_item_noun_matches_cingulates_grammar() {
     let offer = build(
         &reach,
         Platform::MacOs,
+        Surface::Settings,
         |_| None,
         |_| {
             ready(Ok(vec![ScopeChoice {
@@ -371,6 +446,7 @@ async fn every_item_noun_matches_cingulates_grammar() {
                 label: "Work".into(),
                 kind: None,
                 account: None,
+                detail: None,
             }]))
         },
     )
@@ -395,4 +471,482 @@ async fn every_item_noun_matches_cingulates_grammar() {
             "noun {noun:?} has no leading, trailing or doubled spaces",
         );
     }
+}
+
+#[tokio::test]
+async fn a_covering_store_section_offers_all_first_preselected_exclusive_and_searchable() {
+    let reach = Reach {
+        stores: vec![
+            Token::Messages.as_str().into(),
+            Token::Calendar.as_str().into(),
+        ],
+        ..reach()
+    };
+    let choice = |id: &str, label: &str, detail: Option<&str>| ScopeChoice {
+        id: id.into(),
+        label: label.into(),
+        kind: None,
+        account: None,
+        detail: detail.map(str::to_owned),
+    };
+    let offer = build(
+        &reach,
+        Platform::MacOs,
+        Surface::Settings,
+        |_| None,
+        |token| {
+            ready(Ok(match token {
+                Token::Messages => vec![
+                    choice("h:+15550000001", "zed", Some("+15550000001")),
+                    choice("h:+15550000002", "+15550000002", None),
+                    choice("all", "All chats", None),
+                    choice("h:ada@example.com", "Ada", Some("ada@example.com")),
+                    choice("h:+15551234567", "Ada", Some("+15551234567")),
+                ],
+                _ => vec![choice("work", "Work", None)],
+            }))
+        },
+    )
+    .await
+    .unwrap();
+    let id = |source: &str| store_option_id(Token::Messages, Platform::MacOs, source);
+    let section = |key: &str| {
+        json!(offer
+            .card_picks
+            .sections
+            .iter()
+            .find(|section| section.key == key)
+            .unwrap())
+    };
+    assert_eq!(
+        section("conversation"),
+        json!({
+            "key":"conversation", "kind":"ability.store.conversation",
+            "label":"Chats it may read", "min":0, "max":5, "item_noun":"conversation",
+            "default":[id("all")], "exclusive":[id("all")], "searchable":true,
+            "empty":"No chats yet.",
+            "options":[
+                {"id":id("all"), "label":"All chats"},
+                {"id":id("h:+15550000002"), "label":"+15550000002"},
+                {"id":id("h:+15551234567"), "label":"Ada", "detail":"+15551234567"},
+                {"id":id("h:ada@example.com"), "label":"Ada", "detail":"ada@example.com"},
+                {"id":id("h:+15550000001"), "label":"zed", "detail":"+15550000001"}
+            ]
+        })
+    );
+    // A container section carries none of the optional members.
+    let calendar = section("calendar");
+    for member in ["default", "exclusive", "searchable", "empty"] {
+        assert!(calendar.get(member).is_none(), "{member}");
+    }
+    assert!(calendar["options"][0].get("detail").is_none());
+}
+
+#[tokio::test]
+async fn a_covering_store_section_never_offers_more_than_a_thousand_options() {
+    let reach = Reach {
+        stores: vec![Token::Messages.as_str().into()],
+        ..reach()
+    };
+    let offer = build(
+        &reach,
+        Platform::MacOs,
+        Surface::Settings,
+        |_| None,
+        |_| {
+            ready(Ok((0..1_500)
+                .map(|n| ScopeChoice {
+                    id: format!("h:{n:04}"),
+                    label: format!("{n:04}"),
+                    kind: None,
+                    account: None,
+                    detail: None,
+                })
+                .chain([ScopeChoice {
+                    id: "all".into(),
+                    label: "All chats".into(),
+                    kind: None,
+                    account: None,
+                    detail: None,
+                }])
+                .collect()))
+        },
+    )
+    .await
+    .unwrap();
+    let section = &offer.card_picks.sections[0];
+    assert_eq!(section.options.len(), MAX_SECTION_OPTIONS);
+    // Every option is listed, but a grant binds at most `MAX_BOUND_IDS` of them.
+    assert_eq!(section.max, MAX_BOUND_IDS);
+    assert_eq!(section.options[0].label, "All chats");
+    assert_eq!(section.options[MAX_SECTION_OPTIONS - 1].label, "0998");
+}
+
+#[test]
+fn the_changed_macos_scope_hashes_its_saved_name_and_every_other_id_is_unchanged() {
+    // An earlier offer hashed the token itself; these pins are those ids.
+    let earlier = |token: Token, id: &str| {
+        let digest = format!("{:x}", Sha256::digest(format!("{}\n{id}", token.as_str())));
+        format!("s{}", &digest[..24])
+    };
+    assert_eq!(earlier(Token::Messages, "all"), "scec888f7770abf4b837a4722");
+    assert_eq!(earlier(Token::Mail, "work"), "s16d2369ca16ef0ce5c5d4cc0");
+    // On macOS, Messages picks changed meaning: the same source id, even `all`,
+    // gets a different option id from the private saved name.
+    assert_eq!(
+        store_option_id(Token::Messages, Platform::MacOs, "all"),
+        "sfa7622bc7dca556607092fc1"
+    );
+    // Every other scope keeps its ids, Mail's mailboxes included.
+    for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+        for token in [
+            Token::Calendar,
+            Token::Reminders,
+            Token::Contacts,
+            Token::Mail,
+        ] {
+            assert_eq!(
+                store_option_id(token, platform, "work"),
+                earlier(token, "work"),
+                "{platform:?} {token:?}"
+            );
+        }
+    }
+}
+
+fn numbered(count: usize, with_all: bool) -> Vec<ScopeChoice> {
+    let choice = |id: String, label: String| ScopeChoice {
+        id,
+        label,
+        kind: None,
+        account: None,
+        detail: None,
+    };
+    let mut choices: Vec<_> = (0..count)
+        .map(|n| choice(format!("h:{n:03}"), format!("{n:03}")))
+        .collect();
+    if with_all {
+        choices.push(choice("all".into(), "All chats".into()));
+    }
+    choices
+}
+
+#[tokio::test]
+async fn a_store_section_lists_every_option_but_asks_for_at_most_the_bound_limit() {
+    let app = |title: &str| AppReach {
+        title: title.into(),
+        macos: Some(MacosIdentity {
+            bundle_id: format!("com.example.{title}"),
+            team_id: None,
+        }),
+        windows: None,
+        linux: None,
+    };
+    let reach = Reach {
+        apps: (0..70).map(|n| app(&format!("app{n:02}"))).collect(),
+        sites: (0..70)
+            .map(|n| format!("https://site{n:02}.example"))
+            .collect(),
+        stores: vec![
+            Token::Messages.as_str().into(),
+            Token::Calendar.as_str().into(),
+        ],
+    };
+    let offer = build(
+        &reach,
+        Platform::MacOs,
+        Surface::Settings,
+        |_| None,
+        |token| {
+            ready(Ok(match token {
+                Token::Messages => numbered(80, true),
+                _ => numbered(MAX_BOUND_IDS + 1, false),
+            }))
+        },
+    )
+    .await
+    .unwrap();
+    let section = |key: &str| {
+        offer
+            .card_picks
+            .sections
+            .iter()
+            .find(|section| section.key == key)
+            .unwrap()
+    };
+    // Apps and sites still ask for up to every option.
+    for key in ["apps", "sites"] {
+        assert_eq!((section(key).options.len(), section(key).max), (70, 70));
+    }
+    for (key, listed) in [("conversation", 81), ("calendar", MAX_BOUND_IDS + 1)] {
+        assert_eq!(
+            (section(key).options.len(), section(key).max),
+            (listed, MAX_BOUND_IDS),
+            "{key}"
+        );
+    }
+
+    // The limit was already enforced: the most a grant binds still maps, and
+    // one more is still refused as too many picks rather than not offered.
+    for key in ["conversation", "calendar"] {
+        let people: Vec<_> = section(key)
+            .options
+            .iter()
+            .filter(|option| option.label != "All chats")
+            .map(|option| option.id.clone())
+            .collect();
+        let picks = |count: usize| [(key.to_owned(), people[..count].to_vec())].into();
+        let mapped =
+            crate::ability_grants::turn_on::map_picks(&offer, &picks(MAX_BOUND_IDS)).unwrap();
+        assert_eq!(mapped.stores.values().next().unwrap().len(), MAX_BOUND_IDS);
+        assert_eq!(
+            crate::ability_grants::turn_on::map_picks(&offer, &picks(MAX_BOUND_IDS + 1)),
+            Err(crate::ability_grants::turn_on::Settlement::TooManyPicks),
+            "{key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn without_defaults_clears_only_the_named_sections_and_rehashes_the_offer() {
+    let reach = Reach {
+        stores: vec![
+            Token::Messages.as_str().into(),
+            Token::Calendar.as_str().into(),
+        ],
+        ..reach()
+    };
+    let fresh = build(
+        &reach,
+        Platform::MacOs,
+        Surface::Settings,
+        |_| None,
+        |token| ready(Ok(numbered(2, token == Token::Messages))),
+    )
+    .await
+    .unwrap();
+    let mut offer = fresh.clone();
+    offer.without_defaults(&[Token::Calendar]);
+    assert_eq!(offer, fresh, "a section without a default is unchanged");
+
+    offer.without_defaults(&[Token::Messages]);
+    let conversation = &offer.card_picks.sections[1];
+    assert_eq!(conversation.key, "conversation");
+    assert!(conversation.default.is_empty());
+    assert_eq!(
+        conversation.exclusive,
+        fresh.card_picks.sections[1].exclusive
+    );
+    assert_ne!(offer.picks_digest, fresh.picks_digest);
+    assert_eq!(offer.picks_digest, picks_digest(&offer.card_picks));
+}
+
+const FAMILY: &str = "👩\u{200d}👩\u{200d}👧 Family";
+
+/// Names a store can hold that no label may carry, and how each is shown.
+/// `None` means nothing readable is left.
+const NAMES: [(&str, Option<&str>); 8] = [
+    ("Ada\nLovelace", Some("Ada Lovelace")),
+    ("Bea\tBaker", Some("Bea Baker")),
+    ("Cy\u{2028}Carter", Some("Cy Carter")),
+    (" Dee ", Some("Dee")),
+    ("   ", None),
+    ("\u{200f}\u{200e}", None),
+    ("\u{200f}דנה", Some("\u{200f}דנה")),
+    (FAMILY, Some(FAMILY)),
+];
+
+fn named(token: Token) -> Vec<ScopeChoice> {
+    NAMES
+        .iter()
+        .enumerate()
+        .map(|(n, (name, _))| ScopeChoice {
+            id: match token {
+                Token::Messages => format!("h:+1555000000{n}"),
+                _ => format!("source-{n}"),
+            },
+            label: (*name).into(),
+            kind: None,
+            account: None,
+            detail: (token == Token::Messages).then(|| format!("+1555000000{n}")),
+        })
+        .chain((token == Token::Messages).then(|| card_text::covering_choice("all")))
+        .collect()
+}
+
+/// Every built-in ability's turn-on card, built from a source full of
+/// unshowable names, passes the Approvals decoder's rules. The Messages card
+/// passes because it holds "All chats" and nothing the source listed; the
+/// settings offer of the same listing is refused by those rules.
+#[tokio::test]
+async fn every_built_in_turn_on_card_passes_the_approvals_decoder() {
+    use crate::cingulate_client::{card, double::card_picks::decode};
+    use cerebellum_ability::package::{builtin_manifest, parse_builtin};
+
+    for token in [
+        Token::Calendar,
+        Token::Reminders,
+        Token::Contacts,
+        Token::Messages,
+        Token::Mail,
+    ] {
+        let package = parse_builtin(builtin_manifest(token)).unwrap();
+        let reach = Reach {
+            stores: vec![token.as_str().into()],
+            ..reach()
+        };
+        let offer = async |surface| {
+            build(
+                &reach,
+                Platform::MacOs,
+                surface,
+                |_| None,
+                |token| ready(Ok(named(token))),
+            )
+            .await
+            .unwrap()
+        };
+        let on_card = offer(Surface::Card).await;
+        let (_, request) = card::ability_turn_on("agent", None, &package, &on_card);
+        decode(&request.params["card_picks"]).unwrap_or_else(|error| panic!("{token:?}: {error}"));
+
+        let settings = offer(Surface::Settings).await;
+        let prompt = request.params["prompt"].as_str().unwrap();
+        let specific = "\nTo choose specific people instead, turn Messages on in Abilities.";
+        if token == Token::Messages {
+            assert_eq!(
+                request.params["card_picks"],
+                json!({"sections":[{
+                    "key":"conversation", "kind":"ability.store.conversation",
+                    "label":"Chats it may read", "item_noun":"conversation", "min":1, "max":1,
+                    "options":[{"id":store_option_id(token, Platform::MacOs, "all"),
+                        "label":"All chats"}],
+                }]})
+            );
+            assert!(prompt.ends_with(specific), "{prompt}");
+            assert_eq!(
+                decode(&json!(settings.card_picks)),
+                Err("section has unknown member default".into())
+            );
+            assert_ne!(settings.picks_digest, on_card.picks_digest);
+        } else {
+            assert!(!prompt.contains(specific), "{prompt}");
+            // A container store offers the same picks in both places.
+            assert_eq!(settings, on_card);
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_settings_label_and_detail_can_be_shown_and_unshowable_addresses_are_left_out() {
+    let settings = async |token: Token, listed: Vec<ScopeChoice>| {
+        build(
+            &Reach {
+                stores: vec![token.as_str().into()],
+                ..reach()
+            },
+            Platform::MacOs,
+            Surface::Settings,
+            |_| None,
+            |_| ready(Ok(listed.clone())),
+        )
+        .await
+        .unwrap()
+    };
+    let shown = |offer: &OfferedPicks, token: Token, id: &str| {
+        let id = store_option_id(token, Platform::MacOs, id);
+        let option = offer.card_picks.sections[0]
+            .options
+            .iter()
+            .find(|option| option.id == id)?;
+        assert!(is_label(&option.label), "{:?}", option.label);
+        assert!(option.detail.as_deref().is_none_or(is_label));
+        Some((option.label.clone(), option.detail.clone()))
+    };
+
+    let mut listed = named(Token::Messages);
+    let unshowable = |id: &str, label: &str, detail: Option<&str>| ScopeChoice {
+        id: id.into(),
+        label: label.into(),
+        kind: None,
+        account: None,
+        detail: detail.map(str::to_owned),
+    };
+    // Cleaning an address would show one that is not the one granted.
+    let long = "9".repeat(201);
+    let refused = [
+        unshowable("h:a", "Eve", Some("eve\n@example.com")),
+        unshowable("h:b", "Eve", Some("eve\u{2028}@example.com")),
+        unshowable("h:c", "Eve", Some(&long)),
+        unshowable("h:d", "eve\t@example.com", None),
+    ];
+    listed.extend(refused.clone());
+    let offer = settings(Token::Messages, listed).await;
+    for (n, (name, label)) in NAMES.iter().enumerate() {
+        let address = format!("+1555000000{n}");
+        assert_eq!(
+            shown(&offer, Token::Messages, &format!("h:{address}")),
+            // A name with nothing left falls back to the address.
+            Some((
+                label.map_or_else(|| address.clone(), str::to_owned),
+                Some(address)
+            )),
+            "{name:?}"
+        );
+    }
+    for choice in refused {
+        assert_eq!(shown(&offer, Token::Messages, &choice.id), None);
+    }
+    assert_eq!(offer.card_picks.sections[0].options.len(), NAMES.len() + 1);
+
+    // A calendar has no address; its account, then its id, stand in.
+    let mut listed = named(Token::Calendar);
+    listed[4].account = Some("Work\naccount".into());
+    let offer = settings(Token::Calendar, listed).await;
+    for (n, (name, label)) in NAMES.iter().enumerate() {
+        let expected = match (label, n) {
+            (Some(label), _) => (*label).to_owned(),
+            (None, 4) => "Work account".to_owned(),
+            (None, _) => format!("source-{n}"),
+        };
+        assert_eq!(
+            shown(&offer, Token::Calendar, &format!("source-{n}")),
+            Some((expected, None)),
+            "{name:?}"
+        );
+    }
+}
+
+/// What tells two long names apart must survive the length limit.
+#[tokio::test]
+async fn long_repeated_names_stay_distinct_within_the_label_limit() {
+    let long = "é".repeat(150);
+    let listed: Vec<_> = (0..12)
+        .map(|n| ScopeChoice {
+            id: format!("source-{n:02}"),
+            label: long.clone(),
+            kind: None,
+            account: (n % 2 == 0).then(|| "Work".into()),
+            detail: None,
+        })
+        .collect();
+    let offer = build(
+        &Reach {
+            stores: vec![Token::Mail.as_str().into()],
+            ..reach()
+        },
+        Platform::MacOs,
+        Surface::Card,
+        |_| None,
+        |_| ready(Ok(listed.clone())),
+    )
+    .await
+    .unwrap();
+    let labels: std::collections::BTreeSet<_> = offer.card_picks.sections[0]
+        .options
+        .iter()
+        .map(|option| option.label.as_str())
+        .collect();
+    assert_eq!(labels.len(), 12);
+    assert!(labels.iter().all(|label| is_label(label)), "{labels:?}");
 }

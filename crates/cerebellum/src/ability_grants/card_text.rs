@@ -6,7 +6,12 @@ use std::{
     time::Duration,
 };
 
-use cerebellum_ability::{page::ScopeChoice, Token};
+use cerebellum_ability::{
+    label::{clean_label, cut_label, is_label, MAX_LABEL_BYTES},
+    page::ScopeChoice,
+    tokens::ScopeCheck,
+    Token,
+};
 
 use super::{LinuxIdentity, MacosIdentity, WindowsIdentity};
 use crate::{
@@ -19,6 +24,30 @@ pub const ALLOW: &str = "Allow";
 pub const DECLINE: &str = "Decline";
 pub const BUSY_REMEDY: &str = "A turn-on card for this ability is already waiting. Answer it, or turn the ability on in this Fonso's settings.";
 pub const SETUP_REMEDY: &str = "Finish setting this up on the computer, then try again.";
+
+/// Shown on the settings page when Messages lists nobody to pick beyond the
+/// option covering every chat.
+pub(super) const NO_CHATS: &str = "No chats yet.";
+/// The option covering every chat, as the Messages helper labels it.
+const ALL_CHATS: &str = "All chats";
+
+/// The only option a turn-on card offers for a store with an id covering
+/// everything.
+pub(crate) fn covering_choice(all: &str) -> ScopeChoice {
+    ScopeChoice {
+        id: all.into(),
+        label: ALL_CHATS.into(),
+        account: None,
+        kind: None,
+        detail: None,
+    }
+}
+
+/// The card's line for such a store: the card can't list people, so it says
+/// where they can be picked. Provisional: this wording is not final.
+pub fn specific_picks_line(ability_title: &str) -> String {
+    format!("To choose specific people instead, turn {ability_title} on in Abilities.")
+}
 
 pub(super) enum SectionKind {
     Apps,
@@ -137,44 +166,102 @@ pub fn app_option(identity: AppIdentity<'_>, installed_name: Option<&str>) -> St
     }
 }
 
-pub fn store_options(choices: &[ScopeChoice]) -> Vec<String> {
-    fn counts<'a>(labels: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+/// A store's choice with a label and detail that can be shown, or `None` when
+/// it must be left out. Names come from the person's data and are cleaned; a
+/// name with nothing left falls back to the choice's address or account.
+///
+/// Where picks are addresses, the address identifies what is granted, so it is
+/// shown exactly or the choice is left out. It is the detail, or the label of
+/// a choice without a detail.
+pub(super) fn presentable(token: Token, mut choice: ScopeChoice) -> Option<ScopeChoice> {
+    choice.account = choice.account.as_deref().and_then(clean_label);
+    if let ScopeCheck::Covering { all } = token.info().scope_check {
+        let address = choice.detail.as_deref().unwrap_or(&choice.label);
+        if choice.id != all && !is_label(address) {
+            return None;
+        }
+        choice.label = clean_label(&choice.label).or_else(|| choice.detail.clone())?;
+    } else {
+        choice.detail = choice.detail.as_deref().and_then(clean_label);
+        choice.label = clean_label(&choice.label)
+            .or_else(|| choice.detail.clone())
+            .or_else(|| choice.account.clone())
+            .or_else(|| clean_label(&choice.id))?;
+    }
+    Some(choice)
+}
+
+/// The labels of `presentable` choices, told apart where names repeat. A long
+/// name is cut to leave room for what tells it apart.
+pub fn store_options(token: Token, choices: &[ScopeChoice]) -> Vec<String> {
+    fn counts<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> HashMap<K, usize> {
         let mut counts = HashMap::new();
-        for label in labels {
-            *counts.entry(label).or_default() += 1;
+        for key in keys {
+            *counts.entry(key).or_default() += 1;
         }
         counts
     }
 
-    let source = counts(choices.iter().map(|choice| choice.label.as_str()));
+    // Messages shows the address below the name, so matching names don't need
+    // a suffix unless the address line also matches.
+    let details: Vec<_> = choices
+        .iter()
+        .map(|choice| {
+            (token == Token::Messages)
+                .then_some(choice.detail.as_deref())
+                .flatten()
+                .filter(|detail| !detail.is_empty())
+        })
+        .collect();
+    let source = counts(
+        choices
+            .iter()
+            .zip(&details)
+            .map(|(choice, &detail)| (choice.label.as_str(), detail)),
+    );
     let qualified: Vec<_> = choices
         .iter()
-        .map(|choice| match choice.account.as_deref() {
-            Some(account) if !account.is_empty() && source[choice.label.as_str()] > 1 => {
-                format!("{} · {account}", choice.label)
+        .zip(&details)
+        .map(|(choice, &detail)| match choice.account.as_deref() {
+            Some(account)
+                if !account.is_empty() && source[&(choice.label.as_str(), detail)] > 1 =>
+            {
+                let label = format!("{} · {account}", choice.label);
+                cut_label(&label, MAX_LABEL_BYTES).to_owned()
             }
             _ => choice.label.clone(),
         })
         .collect();
-    let step_one = counts(qualified.iter().map(String::as_str));
-    let mut used = HashSet::new();
+    let step_one = counts(
+        qualified
+            .iter()
+            .zip(&details)
+            .map(|(label, &detail)| (label.as_str(), detail)),
+    );
+    let mut used = HashMap::<_, HashSet<_>>::new();
     let mut next_suffix = HashMap::new();
     choices
         .iter()
         .zip(&qualified)
-        .map(|(choice, base)| {
+        .zip(details.iter().copied())
+        .map(|((choice, base), detail)| {
+            let used = used.entry(detail).or_default();
+            let key = (base.as_str(), detail);
             // A label does not collide with its own source or step-one label.
-            let another_source = source.get(base.as_str()).copied().unwrap_or(0)
-                > usize::from(choice.label == *base);
-            let label = if another_source || step_one[base.as_str()] > 1 || used.contains(base) {
-                let suffix = next_suffix.entry(base).or_insert(1);
+            let another_source =
+                source.get(&key).copied().unwrap_or(0) > usize::from(choice.label == *base);
+            let label = if another_source || step_one[&key] > 1 || used.contains(base) {
+                let suffix = next_suffix.entry(key).or_insert(1);
                 loop {
-                    let candidate = format!("{base} · {suffix}");
+                    let end = format!(" · {suffix}");
+                    let candidate =
+                        format!("{}{end}", cut_label(base, MAX_LABEL_BYTES - end.len()));
                     *suffix += 1;
-                    // This suffix is not the choice's own source label: a
-                    // qualified base starts with the entire source label.
-                    if !source.contains_key(candidate.as_str())
-                        && !step_one.contains_key(candidate.as_str())
+                    // This suffix is not the choice's own source label: an
+                    // uncut base starts with the entire source label, and a
+                    // cut one only skips a suffix.
+                    if !source.contains_key(&(candidate.as_str(), detail))
+                        && !step_one.contains_key(&(candidate.as_str(), detail))
                         && !used.contains(&candidate)
                     {
                         break candidate;

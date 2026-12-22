@@ -2,11 +2,14 @@
 
 use std::{collections::BTreeMap, future::Future, sync::Arc};
 
-use cerebellum_ability::{canonical::canonical_json_bytes, page::ScopeChoice, Platform, Token};
+use cerebellum_ability::{
+    canonical::canonical_json_bytes, label::is_label, page::ScopeChoice, scope::MAX_BOUND_IDS,
+    Platform, Token,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{card_text, card_text::SectionKind, Reach};
+use super::{card_text, card_text::SectionKind, scope_keys, Reach};
 use crate::{
     cingulate_client::desk::DeskSession, terminal_arbiter::TerminalArbiter, AcceptedBindFacts,
     Planes,
@@ -82,13 +85,31 @@ pub struct Section {
     pub min: usize,
     pub max: usize,
     pub options: Vec<PickOption>,
+    /// Option ids to preselect when nothing is picked yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub default: Vec<String>,
+    /// Option ids that must be the only pick in this section when picked.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclusive: Vec<String>,
+    /// The apps offer a search box that filters `options` by label and detail.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub searchable: bool,
+    /// Shown when `options` holds no person entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub empty: Option<&'static str>,
     item_noun: &'static str,
 }
+
+/// The most options a section offers. A covering-scope source caps its own
+/// listing first (by recent activity); this keeps the apps' bound regardless.
+pub const MAX_SECTION_OPTIONS: usize = 1_000;
 
 #[derive(Clone, Debug, Serialize, Eq, PartialEq)]
 pub struct PickOption {
     pub id: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -112,6 +133,37 @@ impl OfferedPicks {
 
     pub fn target(&self, section: &str, id: &str) -> Option<&Target> {
         self.targets.get(section)?.get(id)
+    }
+
+    /// Whether a store is offered through the id covering everything in it.
+    pub(crate) fn covers_a_whole_store(&self) -> bool {
+        self.targets
+            .values()
+            .flat_map(BTreeMap::values)
+            .any(|target| {
+                matches!(target, Target::Store { token, id }
+                    if token.info().scope_check.covering_id() == Some(id.as_str()))
+            })
+    }
+
+    /// Preselect nothing in the sections of `tokens`. Used for scopes a saved
+    /// grant already named: the person picks there, rather than starting from
+    /// a default such as "All chats".
+    pub(crate) fn without_defaults(&mut self, tokens: &[Token]) {
+        let mut changed = false;
+        for section in &mut self.card_picks.sections {
+            if tokens
+                .iter()
+                .any(|token| token.info().scope_key == section.key)
+                && !section.default.is_empty()
+            {
+                section.default.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            self.picks_digest = picks_digest(&self.card_picks);
+        }
     }
 
     /// Begin an attended turn-on only after coverage misses. A covered call
@@ -175,8 +227,27 @@ impl OfferedPicks {
             return Err(PickError::Stopped);
         }
         let plane = &planes.management.abilities;
-        let result = build(reach, plane.platform, installed_name, |token| {
-            plane.offer_choices(&planes.browser, facts, gate.clone(), token, request)
+        let surface = if request == PickRequest::AttendedCall {
+            Surface::Card
+        } else {
+            Surface::Settings
+        };
+        let result = build(reach, plane.platform, surface, installed_name, |token| {
+            let gate = gate.clone();
+            async move {
+                match surface {
+                    Surface::Card => {
+                        plane
+                            .card_choices(&planes.browser, facts, gate, token, request)
+                            .await
+                    }
+                    Surface::Settings => {
+                        plane
+                            .offer_choices(&planes.browser, facts, gate, token, request)
+                            .await
+                    }
+                }
+            }
         })
         .await;
         if gate.gate.stopped() {
@@ -189,10 +260,15 @@ impl OfferedPicks {
 // Store ids may be too long or use characters Cingulate refuses. Both the
 // settings page and the card use this stable id; only the mapping uses the
 // original id, which is what we save and use to call the personal store.
-fn store_option_id(token: Token, source_id: &str) -> String {
+// A scope whose ids changed meaning hashes a different name than its token,
+// so an id from an offer made with the earlier meaning is never offered again.
+fn store_option_id(token: Token, platform: Platform, source_id: &str) -> String {
     let digest = format!(
         "{:x}",
-        Sha256::digest(format!("{}\n{source_id}", token.as_str()))
+        Sha256::digest(format!(
+            "{}\n{source_id}",
+            scope_keys::option_domain(token, platform)
+        ))
     );
     format!("s{}", &digest[..24])
 }
@@ -203,10 +279,33 @@ struct Sections {
     targets: BTreeMap<&'static str, BTreeMap<String, Target>>,
 }
 
+/// Where an offer is shown. The two shapes have different digests, so an
+/// answer to a card is never read as a settings choice or the reverse.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Surface {
+    /// The settings page, which lists every choice.
+    Settings,
+    /// A turn-on card in the Approvals service, whose sections hold plain
+    /// options only. A store with an id covering everything offers just that
+    /// id there; see `AbilityPlane::card_choices`.
+    Card,
+}
+
+/// The section members a covering-scope store sets.
+#[derive(Default)]
+struct SectionShape {
+    min: usize,
+    empty: Option<&'static str>,
+    default: Vec<String>,
+    exclusive: Vec<String>,
+    searchable: bool,
+}
+
 impl Sections {
     fn add(
         &mut self,
         section_kind: SectionKind,
+        shape: SectionShape,
         entries: impl Iterator<Item = (PickOption, Target)>,
     ) -> bool {
         let (options, targets): (Vec<_>, BTreeMap<_, _>) = entries
@@ -222,21 +321,31 @@ impl Sections {
             return false;
         }
         let text = section_kind.text();
-        let (key, kind) = match section_kind {
-            SectionKind::Apps => ("apps", "ability.apps".into()),
-            SectionKind::Sites => ("sites", "ability.sites".into()),
+        // A grant binds at most `MAX_BOUND_IDS` ids per store, so a store
+        // section never asks for more, however many options it lists.
+        let (key, kind, max) = match section_kind {
+            SectionKind::Apps => ("apps", "ability.apps".into(), options.len()),
+            SectionKind::Sites => ("sites", "ability.sites".into(), options.len()),
             SectionKind::Store(token) => {
                 let key = token.info().scope_key;
-                (key, format!("ability.store.{key}"))
+                (
+                    key,
+                    format!("ability.store.{key}"),
+                    options.len().min(MAX_BOUND_IDS),
+                )
             }
         };
         self.sections.push(Section {
             key,
             kind,
             label: text.label,
-            min: 0,
-            max: options.len(),
+            min: shape.min,
+            max,
             options,
+            default: shape.default,
+            exclusive: shape.exclusive,
+            searchable: shape.searchable,
+            empty: shape.empty,
             item_noun: text.item_noun,
         });
         self.targets.insert(key, targets);
@@ -250,23 +359,7 @@ impl Sections {
         let card_picks = CardPicks {
             sections: self.sections,
         };
-        // The item noun names the listed items for the operator's display.
-        // It rides on the card and the settings sections from the same table,
-        // but it is not part of the picks digest, so strip it before hashing
-        // to keep the digest byte-identical for the same options.
-        let mut digest_value = serde_json::to_value(&card_picks).expect("pick sections serialize");
-        if let Some(sections) = digest_value
-            .get_mut("sections")
-            .and_then(|sections| sections.as_array_mut())
-        {
-            for section in sections {
-                if let Some(section) = section.as_object_mut() {
-                    section.remove("item_noun");
-                }
-            }
-        }
-        let canonical = canonical_json_bytes(&digest_value);
-        let picks_digest = format!("sha256:{:x}", Sha256::digest(canonical));
+        let picks_digest = picks_digest(&card_picks);
         Ok(OfferedPicks {
             card_picks,
             picks_digest,
@@ -275,9 +368,30 @@ impl Sections {
     }
 }
 
+fn picks_digest(card_picks: &CardPicks) -> String {
+    // The item noun names the listed items for the operator's display.
+    // It rides on the card and the settings sections from the same table,
+    // but it is not part of the picks digest, so strip it before hashing
+    // to keep the digest byte-identical for the same options.
+    let mut digest_value = serde_json::to_value(card_picks).expect("pick sections serialize");
+    if let Some(sections) = digest_value
+        .get_mut("sections")
+        .and_then(|sections| sections.as_array_mut())
+    {
+        for section in sections {
+            if let Some(section) = section.as_object_mut() {
+                section.remove("item_noun");
+            }
+        }
+    }
+    let canonical = canonical_json_bytes(&digest_value);
+    format!("sha256:{:x}", Sha256::digest(canonical))
+}
+
 pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>>>(
     reach: &Reach,
     platform: Platform,
+    surface: Surface,
     mut installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
     mut store_choices: impl FnMut(Token) -> F,
 ) -> Result<OfferedPicks, PickError> {
@@ -296,6 +410,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
     apps.sort_unstable_by(|a, b| a.title.cmp(&b.title));
     sections.add(
         SectionKind::Apps,
+        SectionShape::default(),
         apps.into_iter().enumerate().filter_map(|(index, app)| {
             use card_text::AppIdentity::*;
             let identity = match platform {
@@ -304,38 +419,79 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                 Platform::Linux => app.linux.as_ref().map(Linux),
             }?;
             let name = installed_name(identity);
-            Some((
-                PickOption {
-                    id: index.to_string(),
-                    label: card_text::app_option(identity, name.as_deref()),
-                },
-                Target::App(app.title.clone()),
-            ))
+            let label = card_text::app_option(identity, name.as_deref());
+            // An identity or origin is what the person agrees to, so one that
+            // can't be shown whole is left out rather than cut.
+            is_label(&label).then(|| {
+                (
+                    PickOption {
+                        id: index.to_string(),
+                        label,
+                        detail: None,
+                    },
+                    Target::App(app.title.clone()),
+                )
+            })
         }),
     );
     let mut sites: Vec<_> = reach.sites.iter().collect();
     sites.sort_unstable();
     sections.add(
         SectionKind::Sites,
-        sites.into_iter().enumerate().map(|(index, site)| {
-            (
-                PickOption {
-                    id: index.to_string(),
-                    label: site.clone(),
-                },
-                Target::Site(site.clone()),
-            )
-        }),
+        SectionShape::default(),
+        sites
+            .into_iter()
+            .enumerate()
+            .filter(|(_, site)| is_label(site))
+            .map(|(index, site)| {
+                (
+                    PickOption {
+                        id: index.to_string(),
+                        label: site.clone(),
+                        detail: None,
+                    },
+                    Target::Site(site.clone()),
+                )
+            }),
     );
-    for (token, choices) in listings {
-        let labels = card_text::store_options(&choices);
+    for (token, listed) in listings {
+        let mut shape = SectionShape::default();
+        let mut choices: Vec<_> = listed
+            .into_iter()
+            .filter_map(|choice| card_text::presentable(token, choice))
+            .collect();
+        let covering = token.info().scope_check.covering_id();
+        if let (Some(all), Surface::Card) = (covering, surface) {
+            // Whatever a source listed, a card never names anyone.
+            choices = vec![card_text::covering_choice(all)];
+            shape.min = 1;
+        } else if let Some(all) = covering {
+            // The rule covering everything comes first, then the rest by name.
+            choices.sort_by(|a, b| {
+                (b.id == all)
+                    .cmp(&(a.id == all))
+                    .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+                    .then_with(|| a.label.cmp(&b.label))
+                    .then_with(|| a.id.as_bytes().cmp(b.id.as_bytes()))
+            });
+            choices.truncate(MAX_SECTION_OPTIONS);
+            if choices.iter().any(|choice| choice.id == all) {
+                shape.default = vec![store_option_id(token, platform, all)];
+                shape.exclusive = shape.default.clone();
+            }
+            shape.searchable = true;
+            shape.empty = Some(card_text::NO_CHATS);
+        }
+        let labels = card_text::store_options(token, &choices);
         if !sections.add(
             SectionKind::Store(token),
+            shape,
             choices.into_iter().zip(labels).map(|(choice, label)| {
                 (
                     PickOption {
-                        id: store_option_id(token, &choice.id),
+                        id: store_option_id(token, platform, &choice.id),
                         label,
+                        detail: choice.detail,
                     },
                     Target::Store {
                         token,
