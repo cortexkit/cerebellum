@@ -163,6 +163,7 @@ mod open_app_history;
 pub mod outlook_guard;
 mod permission_cards;
 mod permission_scope;
+mod permission_setup;
 mod permissions;
 mod private_content;
 #[cfg(test)]
@@ -885,6 +886,7 @@ fn build_manifest_with_computer_plane_and_provenance(
     if let Some(tool) = flat_tools::computer_tool(&admitted_names) {
         tools.push(tool);
     }
+    manifest::declare_permission_setup(&mut manifest, !admitted_names.is_empty());
     manifest
 }
 
@@ -3145,6 +3147,7 @@ impl CancelHandle {
 pub struct Planes {
     agent_data: Arc<agent_data::Participant>,
     catalog: Option<Arc<ability_catalog::Consumer>>,
+    permission_setup: Arc<permission_setup::Signals>,
     #[cfg(test)]
     route_test_handler: Option<RouteTestHandler>,
     /// A cursor coordinator for the frame loop's end signals, on every
@@ -3341,10 +3344,11 @@ pub fn test_admitted_computer_capabilities() -> Arc<std::collections::BTreeSet<S
 }
 
 /// Hand a channel-0 response or error to the control request of this module's
-/// that is waiting for it: operator confirmation, a claim mint or a scope query.
+/// that is waiting for it: operator confirmation, a permission guide request, a
+/// claim mint or a scope query.
 /// Returns whether one was waiting; an answer nobody waits for is dropped.
 fn deliver_control_reply(frame: &Frame, planes: &Planes) -> bool {
-    if planes.operator_confirm.deliver(frame) {
+    if planes.operator_confirm.deliver(frame) || planes.permission_setup.deliver(frame) {
         return true;
     }
     let body = serde_json::from_slice(&frame.body).unwrap_or(serde_json::Value::Null);

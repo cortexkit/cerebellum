@@ -277,6 +277,74 @@ async fn settings_startup_serves_review_and_waits_for_the_effective_view() {
     assert!(report.result.is_ack());
 }
 
+/// A daemon can name a settings layer newer than this build. Its view decodes,
+/// and nothing else about it is invalid, but it is asked for again rather than
+/// applied, and it can't be the base of a review.
+#[tokio::test(start_paused = true)]
+async fn settings_view_from_an_unknown_layer_is_neither_applied_nor_reviewed() {
+    let view = |app_use: &str, sources: Value| {
+        json!({
+            "generation": 3,
+            "effective": {"computer_use": {"app_use": app_use}},
+            "sources": sources,
+            "layers": [],
+            "status": "active",
+        })
+    };
+    let newer = view("foreground", json!({"/computer_use/app_use": "household"}));
+    let decoded: ConfigView = serde_json::from_value(newer.clone()).unwrap();
+    assert!(settings::config_apply(&decoded).is_ok());
+
+    let (writer, mut sent) = mpsc::channel(8);
+    let session = Session::new(PROTOCOL_VERSION);
+    let (installed, mut updates) = tokio::sync::watch::channel(None);
+    let driver = session.live(&writer, None, move |settings| {
+        installed.send_replace(Some(settings.app_use));
+    });
+    let daemon = async {
+        session
+            .review(
+                &writer,
+                &frame(
+                    FrameType::Request,
+                    0,
+                    0,
+                    22,
+                    json!({"op":"config.review","layers":[],"base_generation":3,"base":newer}),
+                ),
+                "cerebellum",
+            )
+            .await
+            .unwrap();
+        let refused = sent.recv().await.unwrap();
+        assert_eq!(refused.header.ty, FrameType::Error);
+        assert_eq!(body(&refused)["code"], "invalid_request");
+
+        assert!(session.take(&frame(
+            FrameType::Push,
+            0,
+            0,
+            0,
+            json!({"op":"config.changed","generation":3,"fields":["/computer_use/app_use"]})
+        )));
+        let known = view("background", json!({"/computer_use/app_use": "user"}));
+        for active in [newer.clone(), known] {
+            let get = next_settings_request(&mut sent, "config.get").await;
+            answer_settings(&session, &get, json!({"op":"config.get","active":active}));
+        }
+        updates.changed().await.unwrap();
+        assert_eq!(
+            *updates.borrow(),
+            Some(cerebellum_core::config::AppUse::Background)
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::select! { () = daemon => {}, () = driver => panic!("live watcher exited") }
+    })
+    .await
+    .unwrap();
+}
+
 /// The next frame the module sends other than a config.get, which it repeats
 /// while a startup view is owed.
 async fn next_skipping_gets(sent: &mut mpsc::Receiver<Frame>) -> Frame {

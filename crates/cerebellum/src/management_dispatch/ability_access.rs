@@ -71,6 +71,7 @@ pub(crate) fn dispatch_before_session(frame: &Frame, facts: &AcceptedBindFacts) 
                         is_operation(method)
                             || super::email::is_operation(method)
                             || method == crate::management::DETECT_BROWSER
+                            || method == super::permission_status::METHOD
                     })
                 }))
 }

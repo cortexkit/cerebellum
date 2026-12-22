@@ -377,6 +377,7 @@ impl Planes {
         let planes = Self {
             health,
             catalog: None,
+            permission_setup: Arc::default(),
             agent_data: Arc::new(match journal {
                 JournalPersistence::Durable => crate::agent_data::Participant::production(),
                 JournalPersistence::Isolated => crate::agent_data::Participant::in_memory(),
@@ -559,6 +560,7 @@ impl Clone for Planes {
             private_content: Arc::clone(&self.private_content),
             agent_data: Arc::clone(&self.agent_data),
             catalog: self.catalog.clone(),
+            permission_setup: Arc::clone(&self.permission_setup),
             image_handles: Arc::clone(&self.image_handles),
             signed_in: Arc::clone(&self.signed_in),
             cancellations: self.cancellations.clone(),

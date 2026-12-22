@@ -4222,6 +4222,13 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
         let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
+        // The macOS permission guide came last, after every historical pin.
+        #[cfg(target_os = "macos")]
+        {
+            let guide =
+                crate::permission_setup::provides(true, true, cfg!(macos_ability_readers_reviewed));
+            assert_eq!(provides.split_off(provides.len() - guide.len()), guide);
+        }
         let revoke = provides
             .iter()
             .position(|capability| capability == crate::permissions::CAPABILITY)

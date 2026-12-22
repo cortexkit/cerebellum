@@ -36,6 +36,8 @@ pub mod windows;
 /// this module is platform-neutral and built on every host.
 #[cfg(target_os = "macos")]
 pub mod native;
+#[cfg(any(target_os = "macos", test))]
+mod passive_permissions;
 
 #[cfg(any(target_os = "macos", test))]
 mod display_name;
@@ -192,11 +194,19 @@ impl PermissionLivenessProbe {
             results
                 .iter()
                 .filter(|result| {
-                    result.responsible_process == self.responsible_process && result.off_main
+                    permission_attribution_matches(
+                        &self.responsible_process,
+                        &result.responsible_process,
+                        result.off_main,
+                    )
                 })
                 .cloned(),
         )
     }
+}
+
+fn permission_attribution_matches(expected: &str, observed: &str, off_main: bool) -> bool {
+    expected == observed && off_main
 }
 
 /// Keeps only permission readings that can be credited to the identified process.

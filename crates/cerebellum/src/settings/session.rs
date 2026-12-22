@@ -15,7 +15,7 @@ use subc_protocol::{
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::time::Instant;
 
-use super::{config_apply, config_review, LiveSettings, StartupSettings};
+use super::{config_apply, config_review, has_unknown_source, LiveSettings, StartupSettings};
 use crate::scope_watch::{ControlAnswer, ControlRequests};
 use crate::{control_flags, ModuleError};
 
@@ -219,12 +219,12 @@ impl Session {
         let body = frame.body.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (ty, body) = match serde_json::from_slice(&body) {
-                Ok(request) => (
+            let (ty, body) = match serde_json::from_slice::<ConfigReviewRequest>(&body) {
+                Ok(request) if !request.base.as_ref().is_some_and(has_unknown_source) => (
                     FrameType::Response,
                     serde_json::to_vec(&config_review(&module_id, request)),
                 ),
-                Err(_) => (
+                _ => (
                     FrameType::Error,
                     serde_json::to_vec(&ErrorBody::new(
                         "invalid_request",
@@ -442,9 +442,11 @@ impl Session {
             view.status != ConfigStatus::Pending
                 || view.attempt.is_none()
                 || view.project_id.is_some()
+                || has_unknown_source(view)
         }) || reply.active.as_ref().is_some_and(|view| {
             !matches!(view.status, ConfigStatus::Active | ConfigStatus::Unstamped)
                 || view.project_id.is_some()
+                || has_unknown_source(view)
         }) {
             return Err(None);
         }
