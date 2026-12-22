@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 mod automations_discovery;
 mod native;
 mod packaged;
+mod private_marks;
 mod runner;
 
 const AGENT: &str = "fixture-alfonso";

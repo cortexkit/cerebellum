@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use crate::{
     ability_catalog::wording::{refusal_text, TURN_ON_REMEDY},
     ability_grants::{GuardRefusal, StoreError},
+    private_content::Source,
 };
 
 const ACTED_REMEDY: &str = "Earlier steps may already have run; check before calling again.";
@@ -48,6 +49,10 @@ pub(crate) fn grant_required() -> Failure {
 pub(crate) struct Progress {
     pub(crate) host_calls: u32,
     pub(crate) acted: bool,
+    /// Sources of the private content this call delivered, to the caller or to
+    /// a guest whose reply can repeat it. Kept with the recorded reply so a
+    /// repeated delivery marks its receiver too.
+    pub(crate) private_sources: Vec<Source>,
 }
 
 impl Progress {

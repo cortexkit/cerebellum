@@ -632,27 +632,35 @@ pub(super) async fn handle_keyed_tool_request_inner(
         Begin::AbilityReplay(reply, stamp) => {
             let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
             if let Some(body) = reply.result() {
-                let result =
-                    match crate::ability_use::check_replay(planes, agent, &body, stamp).await {
-                        Ok(Some(refusal)) => refusal,
-                        Ok(None) => {
-                            let mut result = body.get("structuredContent").cloned().unwrap_or(body);
-                            crate::permission_cards::finalize_fenced_reply(
-                                &mut result,
-                                planes.management.agent_grants(),
-                                crate::permission_cards::GrantReply::OtherConsent,
-                            );
-                            result
-                        }
-                        Err(error) => {
-                            return crate::tool_provider::send_error(
-                                error,
-                                (ver, channel, epoch, corr),
-                                writer,
-                            )
-                            .await
-                        }
-                    };
+                let sources = reply.ability_sources();
+                let mut checked =
+                    crate::ability_use::check_replay(planes, agent, &body, stamp).await;
+                if matches!(checked, Ok(None)) && !sources.is_empty() {
+                    private_content::write_delivery_marks(planes, &facts, sources).await;
+                    // Writing the marks can take time. A grant that ended in
+                    // the meantime still withholds the kept answer.
+                    checked = crate::ability_use::check_replay(planes, agent, &body, stamp).await;
+                }
+                let result = match checked {
+                    Ok(Some(refusal)) => refusal,
+                    Ok(None) => {
+                        let mut result = body.get("structuredContent").cloned().unwrap_or(body);
+                        crate::permission_cards::finalize_fenced_reply(
+                            &mut result,
+                            planes.management.agent_grants(),
+                            crate::permission_cards::GrantReply::OtherConsent,
+                        );
+                        result
+                    }
+                    Err(error) => {
+                        return crate::tool_provider::send_error(
+                            error,
+                            (ver, channel, epoch, corr),
+                            writer,
+                        )
+                        .await
+                    }
+                };
                 return send_tool_response(writer, ver, channel, epoch, corr, result).await;
             }
             return send(writer, reply.readdressed(ver, channel, epoch, corr)).await;
