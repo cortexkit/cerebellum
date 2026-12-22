@@ -35,7 +35,7 @@ mod mac {
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEventMask,
         NSScreen, NSWindow, NSWindowAnimationBehavior, NSWindowSharingType, NSWindowStyleMask,
     };
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRect};
     use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration, time::Instant};
 
     const ROOT: &str = "/tmp/cereb-desk";
@@ -62,6 +62,16 @@ mod mac {
                 && m.uid() == cerebellum_macos::effective_user_id()
                 && m.mode() & 0o7777 == 0o700
         })
+    }
+
+    fn uncovered_frame(mut frame: NSRect) -> NSRect {
+        // Keep a visible window in the upper-left corner so AppKit does not
+        // hand the front to another app while the scratch window is exposed.
+        let height = frame.size.height.min(64.0);
+        frame.origin.y += frame.size.height - height;
+        frame.size.width = frame.size.width.min(64.0);
+        frame.size.height = height;
+        frame
     }
 
     fn cover_loop(run_dir: &Path) -> Result<(), String> {
@@ -125,7 +135,9 @@ mod mac {
                     window.close();
                     return Ok(());
                 }
-                Action::Uncover => window.orderOut(None),
+                Action::Uncover => {
+                    window.setFrame_display(uncovered_frame(screen.visibleFrame()), true)
+                }
                 Action::Cover | Action::Activate => {
                     window.setFrame_display(screen.visibleFrame(), true);
                     window.orderFrontRegardless();
@@ -176,9 +188,34 @@ mod mac {
         let arguments: Vec<_> = std::env::args_os().skip(1).collect();
         match arguments.as_slice() {
             [flag] if flag == "--check-session" => check_session(),
+            [flag, pid] if flag == "--check-front" => {
+                let expected = pid
+                    .to_str()
+                    .and_then(|pid| pid.parse::<i32>().ok())
+                    .filter(|&pid| pid > 0)
+                    .ok_or("invalid front PID")?;
+                match cerebellum_macos::frontmost_process_id() {
+                    Some(front) if front == expected => Ok(()),
+                    front => Err(format!("expected front PID {expected}, found {front:?}")),
+                }
+            }
             [directory] => cover_loop(Path::new(directory)),
-            _ => Err("usage: desk_cover_window <run folder> | --check-session".into()),
+            _ => Err(
+                "usage: desk_cover_window <run folder> | --check-session | --check-front <pid>"
+                    .into(),
+            ),
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn uncover_leaves_a_visible_corner_on_the_same_display() {
+        use objc2_foundation::{NSPoint, NSSize};
+        let display = NSRect::new(NSPoint::new(-1440.0, 40.0), NSSize::new(1440.0, 860.0));
+        assert_eq!(
+            uncovered_frame(display),
+            NSRect::new(NSPoint::new(-1440.0, 836.0), NSSize::new(64.0, 64.0))
+        );
     }
 }
 

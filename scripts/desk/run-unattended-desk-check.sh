@@ -27,6 +27,22 @@ start_cover() {
 }
 activate_cover() { open "$cover_app"; }
 
+archive_logs() {
+    local log archive
+    local -a existing=()
+    for log in "$@"; do
+        if [[ -L $log || ( -e $log && ! -f $log ) ]]; then
+            refuse "not a regular log file: $log"
+            return 2
+        fi
+        if [[ -f $log ]]; then existing+=("$log"); fi
+    done
+    if (( ${#existing[@]} == 0 )); then return 0; fi
+    archive=$(mktemp -d "$desk_root/previous-logs.XXXXXXXX") || return 2
+    mv "${existing[@]}" "$archive/" || return 2
+    printf 'Previous logs: %s\n' "$archive"
+}
+
 find_cover_pid() {
     local end=$((SECONDS + cover_ready_limit))
     while (( SECONDS < end )); do
@@ -84,9 +100,10 @@ cleanup() {
 
 run_arm() {
     local arm=$1 log=$2 launch_log=$3 limit=$4
-    local end=$((SECONDS + limit)) grace_end=0 overdue=0 stage=0 failed_cover=0 probe_pid
+    local end=$((SECONDS + limit)) grace_end=0 overdue=0 stage=0 failed_cover=0
+    local probe_pid scratch_front='' reactivated=0
     arm_status=2
-    nohup "$launcher" "$probe" --approve-desk-probe "$arm" </dev/null > "$launch_log" 2>&1 &
+    CK_DESK_COVER_PID=$cover_pid nohup "$launcher" "$probe" --approve-desk-probe "$arm" </dev/null > "$launch_log" 2>&1 &
     arm_pid=$!
     while running "$arm_pid"; do
         if (( ! overdue && SECONDS >= end )); then
@@ -108,6 +125,16 @@ run_arm() {
         fi
         if (( ! overdue && ! interrupted && ! failed_cover )) && [[ -f $log && ! -L $log ]] && ! stop_reported "$log"; then
             # Only the probe's requests change the cover once the arm starts.
+            if (( stage == 0 && ! reactivated )); then
+                scratch_front=$(awk '/^WAITING for the desk cover to return from scratch TextEdit PID [0-9]+$/ { print $NF; exit }' "$log")
+                if [[ -n $scratch_front ]]; then
+                    reactivated=1
+                    # Do not take the front away from an unrelated application.
+                    if "$cover" --check-front "$scratch_front" </dev/null; then
+                        activate_cover || failed_cover=1
+                    fi
+                fi
+            fi
             if (( stage < 2 )) && grep -Eq '^WAITING up to [0-9]+ s for .* to cover the scratch TextEdit' "$log"; then
                 stage=2
                 send_cover cover || failed_cover=1
@@ -197,16 +224,15 @@ main() {
     trap cleanup EXIT
     trap 'interrupted=1' HUP INT TERM
     cover_log=$desk_root/run-unattended-cover-$run_name.log
+    local -a logs=("$cover_log" "$cover_log.err")
     for arm in "${arms[@]}"; do
         log=$desk_root/run-${arm#--}.log
         launch_log=$desk_root/run-unattended-$run_name-${arm#--}.log
-        if [[ -e $log || -L $log || -e $launch_log || -L $launch_log ]]; then
-            refuse "archive the existing logs before starting: $log or $launch_log"; return 2
-        fi
+        logs+=("$log" "$launch_log")
     done
-    if [[ -e $cover_log || -L $cover_log ]]; then refuse "cover log already exists: $cover_log"; return 2; fi
     export XDG_DATA_HOME=$run
     "$cover" --check-session </dev/null || return 2
+    archive_logs "${logs[@]}" || return 2
     if ! start_cover || ! find_cover_pid || ! await_cover start; then print_table; return 2; fi
 
     for ((i=0; i<${#arms[@]}; i++)); do

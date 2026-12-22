@@ -1293,6 +1293,7 @@ mod desk {
     /// The agent the probe acts as; its badge and preview carry this name.
     const AGENT: &str = "desk-probe";
     const LAUNCH_WAIT: Duration = Duration::from_secs(15);
+    const RETURN_COVER_WAIT: Duration = Duration::from_secs(5);
     /// How long the person has to cover the scratch window.
     const COVER_WAIT: Duration = Duration::from_secs(30);
     /// How long the preview has to appear after an action.
@@ -2543,6 +2544,20 @@ mod desk {
         }
     }
 
+    fn front_description(pid: Option<i32>) -> String {
+        let Some(pid) = pid else {
+            return "unknown PID".into();
+        };
+        let app = cerebellum_macos::workspace_running_applications()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|app| i32::try_from(app.pid) == Ok(pid));
+        match app {
+            Some(app) => format!("{:?} (PID {pid})", app.name),
+            None => format!("unknown app (PID {pid})"),
+        }
+    }
+
     pub fn run(baseline: bool, arm: Option<(DeskArm, &Path)>) -> i32 {
         let focused_arm = arm.is_some();
         if let Some((DeskArm::FirstChord { restarted }, data)) = arm {
@@ -2673,6 +2688,19 @@ mod desk {
             eprintln!("UNMEASURABLE: the person's front app cannot be read");
             return 2;
         };
+        let unattended = focused_arm && std::env::var_os("CK_DESK_COVER_PID").is_some();
+        if unattended
+            && std::env::var("CK_DESK_COVER_PID")
+                .ok()
+                .and_then(|pid| pid.parse().ok())
+                != Some(person)
+        {
+            eprintln!(
+                "UNMEASURABLE: expected the driver's cover at startup; front is {}",
+                front_description(Some(person))
+            );
+            return 2;
+        }
         install_interrupt_handler();
         // Hold the interrupt registry until discovery has either registered the
         // new identity or refused it; Ctrl-C must not skip a pending launch.
@@ -2694,8 +2722,9 @@ mod desk {
         *pending = Some(scratch.identity.clone());
         drop(pending);
         println!(
-            "SCRATCH TextEdit pid {}; the person's front app is pid {person}",
-            scratch.pid()
+            "SCRATCH TextEdit pid {}; the original foreground was {}",
+            scratch.pid(),
+            front_description(Some(person))
         );
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -2720,7 +2749,13 @@ mod desk {
                         );
                     }
                 }
-                runtime.block_on(measure(&scratch, person, baseline, arm.map(|(arm, _)| arm)))
+                runtime.block_on(measure(
+                    &scratch,
+                    person,
+                    baseline,
+                    arm.map(|(arm, _)| arm),
+                    unattended,
+                ))
             })
         }));
         let cleaned_up = scratch.finish();
@@ -2842,15 +2877,19 @@ mod desk {
             attempt_kind, idle_gate_refused, overlap_sample_json, sample_overlap, AttemptTally,
         };
 
+        let started = Instant::now();
         let mut attempts = AttemptTally::default();
         let status = loop {
             let Some(attempt) = attempts.next_attempt() else {
                 break 0;
             };
-            if scratch_ownership(&scratch.identity).is_err()
-                || cerebellum_macos::frontmost_process_id() != Some(person)
-            {
-                eprintln!("UNMEASURABLE: ownership or foreground application changed");
+            let front = cerebellum_macos::frontmost_process_id();
+            let owned = scratch_ownership(&scratch.identity).is_ok();
+            if !owned || front != Some(person) {
+                eprintln!(
+                    "UNMEASURABLE: picture attempt {attempt} after {:?}: scratch owned={owned}; front is {}, expected PID {person}",
+                    started.elapsed(), front_description(front)
+                );
                 break 2;
             }
             let Some(window) = cerebellum_macos::frontmost_window_id(scratch.pid()) else {
@@ -2909,7 +2948,7 @@ mod desk {
             };
             let restore_request = timing.and_then(|timing| timing.first_restore_request());
             println!(
-                "{}",
+                "RECORD {}",
                 json!({
                     "picture_attempt": attempt,
                     "overlap_sampling": measure_overlap,
@@ -2955,7 +2994,7 @@ mod desk {
                 break 0;
             }
         };
-        println!("{}", attempts.summary());
+        println!("RECORD {}", attempts.summary());
         status
     }
 
@@ -3039,7 +3078,13 @@ mod desk {
     }
 
     /// Every phase against the scratch app. Returns the process exit code.
-    async fn measure(scratch: &Scratch, person: i32, baseline: bool, arm: Option<DeskArm>) -> i32 {
+    async fn measure(
+        scratch: &Scratch,
+        person: i32,
+        baseline: bool,
+        arm: Option<DeskArm>,
+        unattended: bool,
+    ) -> i32 {
         let focused_arm = arm.is_some();
         for repeat in 1..=if focused_arm {
             0
@@ -3143,8 +3188,17 @@ mod desk {
             })
         };
         let still_owned = || scratch_ownership(&scratch.identity).is_ok();
-        let safe_to_start =
-            || still_owned() && cerebellum_macos::frontmost_process_id() == Some(person);
+        let safe_to_start = || {
+            let owned = still_owned();
+            let front = cerebellum_macos::frontmost_process_id();
+            if !owned || front != Some(person) {
+                eprintln!(
+                    "Scratch owned={owned}; front is {}, expected PID {person}",
+                    front_description(front)
+                );
+            }
+            owned && front == Some(person)
+        };
 
         // The scratch window, read through the plane until it answers.
         let _ = cerebellum_macos::take_window_list_errors_for_probe();
@@ -3165,7 +3219,11 @@ mod desk {
             }
             if started.elapsed() > LAUNCH_WAIT {
                 if focused_arm {
-                    eprintln!("UNMEASURABLE: the scratch window never answered a read");
+                    eprintln!(
+                        "UNMEASURABLE: the scratch window never answered a read after {:?}; last outcome {}, reason {}; front is {}",
+                        started.elapsed(), read["outcome"], read["reason"],
+                        front_description(cerebellum_macos::frontmost_process_id())
+                    );
                     return 2;
                 }
                 eprintln!(
@@ -3177,12 +3235,36 @@ mod desk {
             tokio::time::sleep(Duration::from_millis(250)).await;
         };
         // A freshly launched app may have taken the front; give it back.
-        if cerebellum_macos::frontmost_process_id() != Some(person) {
+        let mut front = cerebellum_macos::frontmost_process_id();
+        if front != Some(person) {
             if focused_arm {
-                eprintln!("UNMEASURABLE: the original foreground application is not in front");
-                return 2;
+                let is_scratch = |front: Option<i32>| {
+                    front.is_some_and(|pid| u32::try_from(pid) == Ok(target_pid))
+                };
+                let start_return = Instant::now();
+                if unattended && is_scratch(front) && still_owned() {
+                    // LaunchServices, through the driver, can reactivate the
+                    // cover. A person's unrelated front app must be left alone.
+                    println!("WAITING for the desk cover to return from scratch TextEdit PID {target_pid}");
+                    while is_scratch(front)
+                        && still_owned()
+                        && start_return.elapsed() < RETURN_COVER_WAIT
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        front = cerebellum_macos::frontmost_process_id();
+                    }
+                }
+                if front != Some(person) || !still_owned() {
+                    eprintln!(
+                        "UNMEASURABLE: the original foreground application (PID {person}) is not in front of owned scratch; front is {}; waited {:?} to return the cover ({:?} since first read)",
+                        front_description(front), start_return.elapsed(), started.elapsed()
+                    );
+                    return 2;
+                }
+                println!("Desk cover returned after {:?}", start_return.elapsed());
+            } else {
+                let _ = cerebellum_macos::request_frontmost(person as u32);
             }
-            let _ = cerebellum_macos::request_frontmost(person as u32);
         }
         let fronted_read = || {
             serve(
@@ -3202,9 +3284,13 @@ mod desk {
         let image = if pointer_arm {
             let started = Instant::now();
             println!("WAITING up to {} s for a visible scratch image; keep the original app in front and move its window away from the scratch window", COVER_WAIT.as_secs());
+            let mut last_image = Value::Null;
             loop {
                 if !safe_to_start() || started.elapsed() > COVER_WAIT {
-                    eprintln!("UNMEASURABLE: no visible image of the owned scratch window");
+                    eprintln!(
+                        "UNMEASURABLE: no visible image of the owned scratch window after {:?}; front is {}; last image reply {last_image}",
+                        started.elapsed(), front_description(cerebellum_macos::frontmost_process_id())
+                    );
                     return 2;
                 }
                 let reply = serve(
@@ -3215,6 +3301,11 @@ mod desk {
                 if let Some(image) = attended_app_probe::PointerImage::from_reply(&reply) {
                     break Some(image);
                 }
+                last_image = json!({
+                    "outcome": reply["outcome"], "reason": reply["reason"],
+                    "image_unavailable": reply["image_unavailable"]["reason"],
+                    "width": reply["image"]["width_px"], "height": reply["image"]["height_px"],
+                });
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         } else {
@@ -3242,7 +3333,9 @@ mod desk {
             if started.elapsed() > COVER_WAIT {
                 eprintln!(
                     "UNMEASURABLE: the person's app (pid {person}) is not in front of a covered \
-                     scratch window (front {front:?}, covered {covered:?})"
+                     scratch window after {:?} (front {}, covered {covered:?})",
+                    started.elapsed(),
+                    front_description(front)
                 );
                 return 2;
             }
