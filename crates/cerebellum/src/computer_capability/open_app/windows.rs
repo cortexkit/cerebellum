@@ -1,11 +1,14 @@
 use super::{AppStateSource, InstalledApp, OpenAppError, ResolvedInstalled, Value};
-use crate::computer_capability::{fronting::Fronting, target_resolution::names_in_part};
+use crate::computer_capability::{
+    fronting::Fronting,
+    target_resolution::names_in_part,
+    windows_identity_card::{plain, program_card_name},
+};
 use crate::registration::{LaunchConnection, LaunchRoute};
 use crate::terminal_arbiter::windows_launch::creation::{
     CreateError, CreationEvidence, CreationWaiter, DaemonCreation, ResumeAuthority,
 };
-use crate::terminal_arbiter::windows_launch::LaunchPermit;
-use cerebellum_ability::label::app_name_or_identity;
+use crate::terminal_arbiter::windows_launch::{in_job::InJobLaunch, LaunchPermit};
 use cerebellum_computer::app_state::source::{
     AppStateReadError, DaemonCreated, OpenAppBounds, OpenedApp, RunningAppInstance,
     WindowsLaunchGate, WindowsResumeFailure,
@@ -73,12 +76,16 @@ impl Attempt {
         }
         let evidence = Arc::new(ResumeEvidence::new(super::arm_launch(work, cancel), None));
         let worker = match route {
-            LaunchRoute::InJob => WorkerLaunch::InJob(ResumeGate::prepare(
-                terminal,
-                cancel.clone(),
-                evidence.clone(),
-                deadline,
-            )),
+            LaunchRoute::InJob => {
+                let launch = InJobLaunch::capture(
+                    terminal,
+                    cancel.clone(),
+                    evidence.latch.clone(),
+                    deadline,
+                )
+                .ok_or(CreateError::Stopped)?;
+                WorkerLaunch::InJob(ResumeGate::new(Authority::InJob(launch), evidence.clone()))
+            }
             LaunchRoute::Refused => {
                 if let Some(terminal) = terminal {
                     terminal.prepare_windows_launch();
@@ -183,11 +190,7 @@ pub(in crate::computer_capability) fn daemon_resume_gate(
     cleanup: &crate::terminal_arbiter::windows_launch::creation::CreationCleanupGuard,
     evidence: Arc<ResumeEvidence>,
 ) -> impl WindowsLaunchGate + use<> {
-    ResumeGate {
-        authority: Authority::Daemon(cleanup.resume_authority()),
-        evidence,
-        refusal: OnceLock::new(),
-    }
+    ResumeGate::new(Authority::Daemon(cleanup.resume_authority()), evidence)
 }
 
 impl From<CreateError> for OpenAppError {
@@ -207,11 +210,7 @@ pub(super) struct ResumeGate {
 }
 
 enum Authority {
-    InJob {
-        terminal: Option<(Arc<crate::TerminalArbiter>, LaunchPermit)>,
-        cancel: crate::CancelHandle,
-        deadline: Instant,
-    },
+    InJob(InJobLaunch),
     Daemon(ResumeAuthority),
 }
 
@@ -261,22 +260,9 @@ impl ResumeEvidence {
 }
 
 impl ResumeGate {
-    pub(super) fn prepare(
-        terminal: Option<Arc<crate::TerminalArbiter>>,
-        cancel: crate::CancelHandle,
-        evidence: Arc<ResumeEvidence>,
-        deadline: Instant,
-    ) -> Self {
-        let terminal = terminal.map(|terminal| {
-            let permit = terminal.prepare_windows_launch();
-            (terminal, permit)
-        });
+    fn new(authority: Authority, evidence: Arc<ResumeEvidence>) -> Self {
         Self {
-            authority: Authority::InJob {
-                terminal,
-                cancel,
-                deadline,
-            },
+            authority,
             evidence,
             refusal: OnceLock::new(),
         }
@@ -284,7 +270,7 @@ impl ResumeGate {
 
     fn in_job_terminal(&self) -> Option<&(Arc<crate::TerminalArbiter>, LaunchPermit)> {
         match &self.authority {
-            Authority::InJob { terminal, .. } => terminal.as_ref(),
+            Authority::InJob(launch) => launch.terminal(),
             Authority::Daemon(_) => None,
         }
     }
@@ -292,19 +278,10 @@ impl ResumeGate {
 
 impl WindowsLaunchGate for ResumeGate {
     fn begin_creation(&self) -> bool {
-        let Authority::InJob {
-            terminal,
-            cancel,
-            deadline,
-        } = &self.authority
-        else {
-            return false;
-        };
-        !cancel.is_cancelled()
-            && Instant::now() < *deadline
-            && terminal
-                .as_ref()
-                .is_none_or(|(terminal, permit)| terminal.begin_windows_creation(*permit))
+        match &self.authority {
+            Authority::InJob(launch) => launch.begin_creation(),
+            Authority::Daemon(_) => false,
+        }
     }
 
     fn refuse_image(&self) {
@@ -319,7 +296,7 @@ impl WindowsLaunchGate for ResumeGate {
         &self,
         native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
-        let mut run = || {
+        let run = || {
             let result = native();
             if result == Err(WindowsResumeFailure::NotResumed) {
                 self.evidence.not_resumed.store(true, Ordering::Release);
@@ -334,25 +311,7 @@ impl WindowsLaunchGate for ResumeGate {
                     None
                 }
             },
-            Authority::InJob {
-                terminal,
-                cancel,
-                deadline,
-            } => {
-                if cancel.is_cancelled() || Instant::now() >= *deadline {
-                    self.evidence.latch.stop();
-                    return None;
-                }
-                if let Some((terminal, permit)) = terminal {
-                    terminal.resume_windows_launch(*permit, run)
-                } else if self.evidence.latch.start() {
-                    let result = run();
-                    self.evidence.latch.complete();
-                    Some(result)
-                } else {
-                    None
-                }
-            }
+            Authority::InJob(launch) => launch.resume(run),
         }
     }
 
@@ -387,24 +346,19 @@ impl WindowsLaunchGate for ResumeGate {
     }
 }
 
+/// The name in the question before a start. `app.name` is the title of a
+/// shortcut, which any program of the person's account can write.
 pub(super) fn consent_name(app: &InstalledApp) -> String {
-    // Cut the name before facts about the program are joined to it.
-    let name = app_name_or_identity(&app.name, &app.bundle_identity);
-    match app.bundle_identity.parse::<Principal>() {
-        Ok(Principal::Signed {
-            cn,
-            organization,
-            program,
-            ..
-        }) => {
-            let subject = [cn, organization]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{name} (any program this publisher, {subject}, signs as {program})")
-        }
-        _ => name,
+    match app.bundle_identity.parse() {
+        Ok(principal) => program_card_name(
+            &app.name,
+            &principal,
+            app.windows_entry
+                .as_ref()
+                .is_some_and(|entry| entry.session_writable()),
+        ),
+        // Only an identity that Windows read has facts to show.
+        Err(_) => plain(&app.name),
     }
 }
 
@@ -549,21 +503,32 @@ mod tests {
     }
 
     #[test]
-    fn windows_open_app_cuts_a_long_name_before_the_publisher_is_added() {
-        let mut long = app(&"x".repeat(300), "editor.exe", 1);
-        let cut = format!("{}…", "x".repeat(117));
-        assert_eq!(consent_name(&long), cut);
-        long.bundle_identity = Principal::Signed {
+    fn windows_open_app_start_question_names_the_same_facts_as_the_card() {
+        let mut shortcut = app(
+            "Calculator (Microsoft.WindowsCalculator, part of Windows)",
+            "x.exe",
+            1,
+        );
+        assert_eq!(
+            consent_name(&shortcut),
+            "Calculator Microsoft.WindowsCalculator, part of Windows (program x.exe, not signed)"
+        );
+        let signed = Principal::Signed {
             root: [1; 32],
             cn: "Publisher".into(),
             organization: String::new(),
             program: "editor.exe".into(),
-        }
-        .to_string();
+        };
+        shortcut.bundle_identity = signed.to_string();
+        shortcut.name = "x".repeat(300);
         assert_eq!(
-            consent_name(&long),
-            format!("{cut} (any program this publisher, Publisher, signs as editor.exe)")
+            consent_name(&shortcut),
+            program_card_name(&shortcut.name, &signed, false)
         );
+        assert!(consent_name(&shortcut).ends_with("… (program editor.exe, signed by Publisher)"));
+        shortcut.bundle_identity = "no Windows identity".into();
+        shortcut.name = "Notepad (part of Windows)".into();
+        assert_eq!(consent_name(&shortcut), "Notepad part of Windows");
     }
 
     #[test]

@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::agent_grants::{GrantHolder, GrantSubject};
+#[cfg(any(windows, test))]
+use crate::computer_capability::windows_identity_card::FILES_CAN_BE_CHANGED;
 use crate::consent_card::ConsentOption;
 
 impl ComputerGrants {
@@ -65,8 +67,13 @@ pub(super) fn render_options(
             Some(match *id {
                 #[cfg(any(windows, test))]
                 super::process_approval::ALLOW_RUNNING_APP => {
-                    ConsentOption::grant(*id, super::process_approval::LABEL)
-                        .with_detail(super::process_approval::WARNING)
+                    let option = ConsentOption::grant(*id, super::process_approval::LABEL);
+                    // The question already says it when the app's name does.
+                    if app.contains(FILES_CAN_BE_CHANGED) {
+                        option
+                    } else {
+                        option.with_detail(super::process_approval::WARNING)
+                    }
                 }
                 ALLOW_30M => ConsentOption::grant(*id, format!("Use {app} for 30 minutes")),
                 ALLOW_ALWAYS => ConsentOption::grant(*id, format!("Always allow {app}")),

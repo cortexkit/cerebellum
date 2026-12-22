@@ -1,15 +1,39 @@
-//! What a person is told a verified Windows packaged app is called.
+//! What a person is told a Windows app is called.
 //!
-//! Windows reads a package's display name from the package's files through the
-//! session's own drive letters, which an ordinary account can redirect. So the
-//! display name is text that another program may have written. The package's
-//! name, its signer and the kind of its signature come from the registration
-//! itself, which such a redirection does not change, and they are what the
-//! approval binds to. A card therefore always names them, in brackets behind
-//! the display name.
+//! The name an app goes by is the app's own words. A program writes its
+//! description itself, anyone can write a shortcut's title, and Windows reads a
+//! package's display name from the package's files through the session's own
+//! drive letters, which an ordinary account can redirect. What an approval
+//! binds to comes from Windows instead: the package or program file, its
+//! signer, and whether other programs can change the file. A card therefore
+//! always names those facts, in brackets behind the app's own words.
 
 use crate::browser::state_text::cap_chars;
+use cerebellum_ability::label::{clean_app_description, cut_label, MAX_LABEL_BYTES};
 use cerebellum_ability::package::{is_text_control, MAX_TITLE_CHARS};
+use cerebellum_computer::platform::windows_principal::Principal;
+use sha2::{Digest, Sha256};
+
+/// The longest name on a card, which leaves room for the longest option label
+/// around it.
+const MAX_CARD_NAME_BYTES: usize = MAX_LABEL_BYTES - "Allow in  for 30 minutes".len();
+
+/// The room that the facts always leave for the app's own words.
+const MIN_WORDS_BYTES: usize = 25;
+const MAX_FACTS_BYTES: usize = MAX_CARD_NAME_BYTES - MIN_WORDS_BYTES - " ()".len();
+
+/// How long a package or file name and a signer may be when the facts are
+/// longer than [`MAX_FACTS_BYTES`]. No package name is longer than 50.
+const MAX_PROGRAM_BYTES: usize = 50;
+const MAX_SIGNER_BYTES: usize = 56;
+
+const _: () = assert!(
+    "program , files can be changed, signed by ".len() + MAX_PROGRAM_BYTES + MAX_SIGNER_BYTES
+        <= MAX_FACTS_BYTES
+);
+
+/// How a name says that other programs can change the app's file.
+pub(crate) const FILES_CAN_BE_CHANGED: &str = "files can be changed";
 
 /// Whether `c` is a bracket of any script: every Unicode character
 /// classed as opening or closing punctuation, except the quotation marks among
@@ -29,20 +53,75 @@ fn is_bracket(c: char) -> bool {
     )
 }
 
-/// `text` as one line of plain card text, under the rule for the titles that
-/// ability cards show, and without brackets.
+/// Whether `c` is a comma of any script, or looks exactly like one.
+fn is_comma(c: char) -> bool {
+    matches!(c,
+        ',' | '\u{055D}' | '\u{060C}' | '\u{07F8}' | '\u{1363}' | '\u{1802}' | '\u{1808}'
+        | '\u{201A}' | '\u{2E32}' | '\u{2E34}' | '\u{2E41}' | '\u{2E49}' | '\u{2E4C}'
+        | '\u{3001}' | '\u{A4F9}' | '\u{A4FE}' | '\u{A60D}' | '\u{A6F5}'
+        | '\u{FE10}'..='\u{FE11}' | '\u{FE50}'..='\u{FE51}' | '\u{FF0C}' | '\u{FF64}'
+        | '\u{1DA87}'
+    )
+}
+
+/// `text` as one line of plain card text, without brackets and without
+/// characters that show nothing or change the direction of the text.
 ///
-/// Removing the brackets is enough to keep a display name from imitating the
-/// facts behind it: the only brackets left in a card's name are the pair that
-/// [`package_card_name`] adds, so what stands between them is always true.
-fn plain(text: &str) -> String {
+/// Removing the brackets is enough to keep an app's own words from imitating
+/// the facts behind them: the only brackets left in a card's name are the pair
+/// that [`with_facts`] adds, so what stands between them is always true.
+pub(super) fn plain(text: &str) -> String {
     let visible: String = text
         .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .filter(|&c| !is_text_control(c) && !is_bracket(c))
+        .filter(|&c| !is_bracket(c) && (c.is_whitespace() || !is_text_control(c)))
         .collect();
-    let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
-    cap_chars(line, MAX_TITLE_CHARS)
+    clean_app_description(&visible).unwrap_or_default()
+}
+
+/// A file name or a part of a signer's name as one of the facts. It loses the
+/// comma, which separates the facts, and the "…" that marks a shortened one.
+fn fact(text: &str) -> String {
+    plain(&text.replace(|c| is_comma(c) || c == '…', ""))
+}
+
+/// `text` within `max` bytes. A longer one ends with a digest of all of it,
+/// so another text with the same beginning never looks the same.
+fn shortened(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let digest = Sha256::digest(text);
+    let end: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{}…{end}", cut_label(text, max - "…".len() - end.len()))
+}
+
+/// The app's own `words` with the facts behind them in brackets, in at most
+/// [`MAX_CARD_NAME_BYTES`]. The words are cut first. Only facts that are too
+/// long by themselves are shortened.
+///
+/// `program` is the package's or file's name with `kind` before it. `state`
+/// is fixed text, and `signer` comes last: a signer's name can then hold any
+/// separator without reading as another fact.
+fn with_facts(words: &str, kind: &str, program: &str, state: &str, signer: &str) -> String {
+    let words = cap_chars(plain(words), MAX_TITLE_CHARS);
+    let whole = [kind, program, ", ", state, signer].concat().len() <= MAX_FACTS_BYTES;
+    let [program, signer] = [(program, MAX_PROGRAM_BYTES), (signer, MAX_SIGNER_BYTES)]
+        .map(|(text, max)| shortened(text, if whole { text.len() } else { max }));
+    // Only a package's name can stand alone before the brackets. A program
+    // chooses its file name, so that always stays marked as one inside them.
+    if kind.is_empty() && (words.is_empty() || words == program) {
+        return format!("{program} ({state}{signer})");
+    }
+    let facts = format!("{kind}{program}, {state}{signer}");
+    let words = if words.is_empty() { program } else { words };
+    let room = MAX_CARD_NAME_BYTES - facts.len() - " ()".len();
+    if words.len() <= room {
+        return format!("{words} ({facts})");
+    }
+    format!("{}… ({facts})", cut_label(&words, room - "…".len()))
 }
 
 /// The value of the only common name (`CN`) in a certificate subject such as
@@ -85,30 +164,76 @@ fn is_id(name: &str) -> bool {
 /// which of the two it was.
 ///
 /// `family` is the package's family name, `<package name>_<publisher id>`, and
-/// `publisher` the signer's certificate subject. When the display name is
-/// empty the package's name stands in its place, never the program's file name.
+/// `publisher` the signer's certificate subject. When the display name shows
+/// nothing the package's name stands in its place, never the program's file
+/// name.
 pub(crate) fn package_card_name(
     display_name: &str,
     family: &str,
     publisher: &str,
     part_of_windows: bool,
 ) -> String {
-    let package = family.rsplit_once('_').map_or(family, |(name, _)| name);
     let signer = common_name(publisher)
         .filter(|name| !is_id(name))
-        .map(|name| plain(&name))
+        .map(|name| plain(&name.replace('…', "")))
         .filter(|name| !name.is_empty());
-    let origin = match signer {
-        _ if part_of_windows => "part of Windows".to_owned(),
-        Some(signer) => format!("signed by {signer}"),
-        None => "from the Microsoft Store".to_owned(),
+    let (state, signer) = match signer {
+        _ if part_of_windows => ("part of Windows", String::new()),
+        Some(signer) => ("signed by ", signer),
+        None => ("from the Microsoft Store", String::new()),
     };
-    let name = plain(display_name);
-    if name.is_empty() || name == package {
-        format!("{package} ({origin})")
-    } else {
-        format!("{name} ({package}, {origin})")
+    with_facts(display_name, "", package_name(family), state, &signer)
+}
+
+fn package_name(family: &str) -> &str {
+    family.rsplit_once('_').map_or(family, |(name, _)| name)
+}
+
+/// The name of any other program, for a card. `words` is the program's own
+/// description or the title of the shortcut that starts it, and
+/// `files_can_change` whether other programs can change its file.
+///
+/// The file name comes from `principal`, because that is the one an approval
+/// covers: a signed program keeps it when its file is renamed.
+pub(crate) fn program_card_name(
+    words: &str,
+    principal: &Principal,
+    files_can_change: bool,
+) -> String {
+    let (program, signer) = match principal {
+        Principal::Signed {
+            cn,
+            organization,
+            program,
+            ..
+        } => {
+            let mut names = vec![fact(cn), fact(organization)];
+            names.retain(|name| !name.is_empty());
+            names.dedup();
+            if names.is_empty() {
+                names.push("a publisher without a readable name".to_owned());
+            }
+            (program, names.join(", "))
+        }
+        Principal::Unsigned { image_name, .. } => (image_name, String::new()),
+        // The package check supplies the signer. Without it, say so.
+        Principal::Packaged { family, .. } => {
+            return with_facts(words, "", package_name(family), "signer unknown", "")
+        }
+    };
+    let program = Some(fact(program))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "without a readable name".to_owned());
+    let mut state = String::new();
+    if files_can_change {
+        state = format!("{FILES_CAN_BE_CHANGED}, ");
     }
+    state += if signer.is_empty() {
+        "not signed"
+    } else {
+        "signed by "
+    };
+    with_facts(words, "program ", &program, &state, &signer)
 }
 
 #[cfg(test)]
@@ -155,7 +280,7 @@ mod tests {
 
     #[test]
     fn an_empty_display_name_is_replaced_by_the_package_name() {
-        for empty in ["", "  \r\n", "\u{202e}\u{200b}", "()"] {
+        for empty in ["", "  \r\n", "\u{202e}\u{200b}", "\u{3164}\u{2800}", "()"] {
             assert_eq!(
                 package_card_name(empty, CALCULATOR, MICROSOFT, false),
                 "Microsoft.WindowsCalculator (signed by Microsoft Corporation)",
@@ -227,5 +352,222 @@ mod tests {
                 "{publisher}"
             );
         }
+    }
+
+    fn signed(cn: &str, organization: &str, program: &str) -> Principal {
+        Principal::Signed {
+            root: [1; 32],
+            cn: cn.into(),
+            organization: organization.into(),
+            program: program.into(),
+        }
+    }
+
+    fn unsigned(image_name: &str) -> Principal {
+        Principal::Unsigned {
+            sha256: [7; 32],
+            image_name: image_name.into(),
+        }
+    }
+
+    #[test]
+    fn a_card_names_the_program_its_signer_and_changeable_files() {
+        let slack = signed(
+            "Slack Technologies, LLC",
+            "Slack Technologies, LLC",
+            "slack.exe",
+        );
+        for (words, principal, files_can_change, expected) in [
+            (
+                "Notepad",
+                unsigned("x.exe"),
+                false,
+                "Notepad (program x.exe, not signed)",
+            ),
+            (
+                "Notepad",
+                unsigned("x.exe"),
+                true,
+                "Notepad (program x.exe, files can be changed, not signed)",
+            ),
+            (
+                "Slack",
+                slack.clone(),
+                false,
+                "Slack (program slack.exe, signed by Slack Technologies LLC)",
+            ),
+            (
+                "Slack",
+                slack.clone(),
+                true,
+                "Slack (program slack.exe, files can be changed, signed by Slack Technologies LLC)",
+            ),
+            (
+                "Editor",
+                signed("Ada", "Example", "editor.exe"),
+                false,
+                "Editor (program editor.exe, signed by Ada, Example)",
+            ),
+            (
+                "Editor",
+                signed("\u{3164}", "", "\u{3164}"),
+                false,
+                "Editor (program without a readable name, signed by a publisher without a readable name)",
+            ),
+            (
+                "Calculator",
+                Principal::Packaged {
+                    family: CALCULATOR.into(),
+                    application: "App".into(),
+                },
+                false,
+                "Calculator (Microsoft.WindowsCalculator, signer unknown)",
+            ),
+        ] {
+            assert_eq!(
+                program_card_name(words, &principal, files_can_change),
+                expected
+            );
+        }
+        for hidden in ["", " \r\n", "\u{3164}\u{2800}", "[]"] {
+            assert_eq!(
+                program_card_name(hidden, &slack, false),
+                "slack.exe (program slack.exe, signed by Slack Technologies LLC)",
+                "{hidden:?}"
+            );
+        }
+    }
+
+    /// Everything a program can choose, put into every place it can choose:
+    /// its description or shortcut title, and its file name.
+    #[test]
+    fn no_program_can_show_the_name_of_an_app_with_other_facts() {
+        let store = package_card_name("Windows Calculator", CALCULATOR, MICROSOFT, false);
+        let windows = package_card_name("Windows Calculator", CALCULATOR, MICROSOFT, true);
+        let notepad = signed("Microsoft Corporation", "", "notepad.exe");
+        let real = [
+            store.clone(),
+            windows,
+            package_card_name("", CALCULATOR, MICROSOFT, false),
+            package_card_name("", WHATSAPP, STORE_ID, false),
+            program_card_name("Notepad", &notepad, false),
+            program_card_name("Notepad", &unsigned("notepad.exe"), false),
+        ];
+        let mut chosen = vec![
+            "Microsoft.WindowsCalculator".to_owned(),
+            "Microsoft.WindowsCalculator, signed by Microsoft Corporation".to_owned(),
+            "x.exe, signed by Microsoft Corporation) (y.exe".to_owned(),
+            "x.exe\u{FF0C} signed by Microsoft Corporation\u{FF09}".to_owned(),
+        ];
+        for name in &real {
+            chosen.push(name.clone());
+            chosen.push(name.replace('(', "\u{FF08}").replace(')', "\u{FF09}"));
+            chosen.push(format!("{name}{}", " ".repeat(500)));
+            chosen.push(name.split_once(" (").unwrap().0.to_owned());
+        }
+        for words in &chosen {
+            for file in &chosen {
+                for (principal, files_can_change) in [
+                    (unsigned(file), false),
+                    (unsigned(file), true),
+                    (signed("Contoso", "", file), false),
+                    (signed("Contoso, Microsoft Corporation", "", file), true),
+                    (notepad.clone(), true),
+                ] {
+                    let card = program_card_name(words, &principal, files_can_change);
+                    assert!(!real.contains(&card), "{card}");
+                    // The only brackets hold the facts, separated by commas.
+                    let (words, facts) = card.split_once(" (").unwrap();
+                    let facts = facts.strip_suffix(')').unwrap();
+                    assert!(!words.contains(is_bracket), "{card}");
+                    assert!(!facts.contains(is_bracket), "{card}");
+                    let mut facts = facts.split(", ");
+                    let program = facts.next().unwrap();
+                    assert!(program.starts_with("program "), "{card}");
+                    assert!(!program.contains(is_comma), "{card}");
+                    if files_can_change {
+                        assert_eq!(facts.next(), Some(FILES_CAN_BE_CHANGED), "{card}");
+                    }
+                    let signer = match &principal {
+                        Principal::Signed { cn, .. } => {
+                            format!("signed by {}", cn.replace(',', ""))
+                        }
+                        _ => "not signed".to_owned(),
+                    };
+                    assert_eq!(facts.next(), Some(signer.as_str()), "{card}");
+                    assert_eq!(facts.next(), None, "{card}");
+                }
+            }
+        }
+        // Nor can the facts of one program read as those of another.
+        let mut seen = std::collections::BTreeSet::new();
+        for (cn, organization, files_can_change) in [
+            ("Contoso", "", false),
+            ("Contoso", "", true),
+            ("files can be changed", "Contoso", false),
+            ("Contoso", "files can be changed", false),
+            ("Contoso, files can be changed", "", false),
+        ] {
+            let principal = signed(cn, organization, "x.exe");
+            assert!(seen.insert(program_card_name("App", &principal, files_can_change)));
+        }
+    }
+
+    #[test]
+    fn a_long_name_loses_the_apps_own_words_before_any_fact() {
+        let long = "é".repeat(300);
+        let fits = |card: &str| format!("Allow in {card} for 30 minutes").len() <= MAX_LABEL_BYTES;
+        for (card, facts) in [
+            (
+                program_card_name(&long, &unsigned(&format!("{}.exe", "f".repeat(100))), true),
+                format!(
+                    "… (program {}.exe, files can be changed, not signed)",
+                    "f".repeat(100)
+                ),
+            ),
+            (
+                package_card_name(
+                    &long,
+                    &format!("{}_8wekyb3d8bbwe", "p".repeat(50)),
+                    &format!("CN={}", "s".repeat(64)),
+                    false,
+                ),
+                format!("… ({}, signed by {})", "p".repeat(50), "s".repeat(64)),
+            ),
+        ] {
+            assert!(card.starts_with("ééé"), "{card}");
+            assert!(card.ends_with(&facts), "{card}");
+            assert!(fits(&card), "{} bytes: {card}", card.len());
+        }
+        // Facts that are too long by themselves keep the start of the signer.
+        let cn = "Contoso Industrial Automation and Robotics";
+        let endless = "f".repeat(255);
+        let card = |end: &str, file: &str| {
+            program_card_name(&long, &signed(cn, &format!("{long}{end}"), file), true)
+        };
+        let first = card("a", &endless);
+        assert!(fits(&first), "{} bytes: {first}", first.len());
+        assert!(first.starts_with("ééé"), "{first}");
+        assert!(
+            first.contains(", files can be changed, signed by Contoso Industrial Automation"),
+            "{first}"
+        );
+        // Another signer or file with the same beginning looks different, and
+        // so does one that is really called what a shortened name shows.
+        assert_ne!(first, card("b", &endless));
+        assert_ne!(first, card("a", &format!("{endless}f")));
+        let facts = first.split_once("(program ").unwrap().1;
+        let (file, rest) = facts.split_once(", files").unwrap();
+        let signer = rest
+            .split_once("signed by ")
+            .unwrap()
+            .1
+            .trim_end_matches(')');
+        assert_ne!(first, card("a", file));
+        let copied = program_card_name(&long, &signed(signer, "", &endless), true);
+        assert!(
+            !copied.ends_with(&format!("signed by {signer})")),
+            "{copied}"
+        );
     }
 }

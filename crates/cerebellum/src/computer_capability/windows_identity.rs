@@ -1,8 +1,9 @@
 use super::{
-    operator_apps, target_resolution::names_in_part, windows_identity_card::package_card_name,
+    operator_apps,
+    target_resolution::names_in_part,
+    windows_identity_card::{package_card_name, program_card_name},
 };
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
-use cerebellum_ability::label::{app_description_or_identity, app_name_or_identity};
 use cerebellum_computer::platform::{
     windows::{
         identity::{
@@ -266,14 +267,21 @@ pub(crate) fn name_to_check(grant: &ProcessGrant) -> Option<String> {
 }
 
 fn checked_name(identity: &LiveIdentity) -> String {
+    let name = &identity.display_name;
     match (&identity.package, &identity.principal) {
         (Some(package), Principal::Packaged { family, .. }) => {
-            format!(
-                "{} ({family}, {})",
-                identity.display_name, package.publisher
-            )
+            format!("{name} ({family}, {})", package.publisher)
         }
-        _ => describe(identity, &identity.display_name),
+        (
+            _,
+            Principal::Signed {
+                cn,
+                organization,
+                program,
+                ..
+            },
+        ) if !identity.session_writable => format!("{name} ({program}, {cn}, {organization})"),
+        _ => name.clone(),
     }
 }
 
@@ -290,34 +298,11 @@ pub(crate) fn card_name(identity: &LiveIdentity) -> String {
             package.signature_kind == SIGNATURE_KIND_SYSTEM,
         );
     }
-    let subject = identity.principal.to_string();
-    // Cut the name before the facts are joined to it: the program chose the
-    // name, and a long one would push away what the person decides on.
-    let name = app_name_or_identity(&identity.display_name, &subject);
-    app_description_or_identity(&describe(identity, &name), &subject)
-}
-
-/// `name` joined with the facts about this program that an approval binds.
-fn describe(identity: &LiveIdentity, name: &str) -> String {
-    if identity.session_writable {
-        return name.to_owned();
-    }
-    match &identity.principal {
-        Principal::Signed {
-            cn,
-            organization,
-            program,
-            ..
-        } => {
-            let subject = [cn.as_str(), organization.as_str()]
-                .into_iter()
-                .filter(|name| !name.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{name} (any program this publisher, {subject}, signs as {program})")
-        }
-        _ => name.to_owned(),
-    }
+    program_card_name(
+        &identity.display_name,
+        &identity.principal,
+        identity.session_writable,
+    )
 }
 
 pub(crate) struct RunningCode(pub(crate) ProcessGrant);
@@ -415,17 +400,32 @@ mod tests {
     }
 
     #[test]
-    fn a_long_name_is_cut_before_the_publisher_is_added() {
+    fn a_card_names_the_facts_that_windows_read_for_this_program() {
         let mut app = fixture(1, 1, "one.exe", &format!("{} Alfonso", "x".repeat(300))).identity;
-        let cut = format!("{}…", "x".repeat(117));
+        let cut = format!("{}…", "x".repeat(79));
         assert_eq!(
             card_name(&app),
-            format!("{cut} (any program this publisher, Publisher, CortexKit, signs as one.exe)")
+            format!("{cut} (program one.exe, signed by Publisher, CortexKit)")
         );
         // The check for the person's own apps still reads the whole name.
         assert!(operator_apps::title_names_operator_app(&checked_name(&app)));
         app.session_writable = true;
-        assert_eq!(card_name(&app), cut);
+        assert_eq!(
+            card_name(&app),
+            format!(
+                "{cut} (program one.exe, files can be changed, signed by Publisher, CortexKit)"
+            )
+        );
+        app.principal = Principal::Unsigned {
+            sha256: [7; 32],
+            image_name: "renamed.exe".into(),
+        };
+        app.session_writable = false;
+        app.display_name = "Notepad (part of Windows)".into();
+        assert_eq!(
+            card_name(&app),
+            "Notepad part of Windows (program renamed.exe, not signed)"
+        );
     }
 
     #[test]

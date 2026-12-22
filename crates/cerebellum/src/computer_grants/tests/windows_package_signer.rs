@@ -78,6 +78,48 @@ fn package_need(principal: &Principal, publisher: &str, display_name: &str) -> G
     }
 }
 
+/// Both a card's question and its options show the app's name.
+#[test]
+fn a_card_for_a_changeable_program_says_so_once_and_every_label_fits() {
+    use crate::computer_capability::windows_identity_card::program_card_name;
+    let long = "x".repeat(300);
+    let program = Principal::Signed {
+        root: [7; 32],
+        cn: long.clone(),
+        organization: long.clone(),
+        program: long.clone(),
+    };
+    for (files_can_change, times) in [(true, 1), (false, 0)] {
+        let need = GrantNeed::App {
+            bundle_identity: program.to_string(),
+            display_name: program_card_name(&long, &program, files_can_change),
+            code: Arc::new(SignerFixture(identity(program.to_string(), true))),
+        };
+        let offered: &[&str] = if files_can_change {
+            &["allow_running_app", DENY]
+        } else {
+            &[ALLOW_30M, ALLOW_ALWAYS, DENY]
+        };
+        let card = question_body(&need, offered, false, None)["params"].take();
+        for option in card["options"].as_array().unwrap() {
+            assert!(option["label"].as_str().unwrap().len() <= 200, "{option}");
+        }
+        assert_eq!(
+            card["prompt"]
+                .as_str()
+                .unwrap()
+                .matches("files can be changed")
+                .count()
+                + card["options"]
+                    .to_string()
+                    .matches("change this app's files")
+                    .count(),
+            times,
+            "{card}"
+        );
+    }
+}
+
 /// Only another package runs, and its display name is forged to say
 /// "Windows Calculator". The person has approved the real Calculator.
 #[tokio::test]

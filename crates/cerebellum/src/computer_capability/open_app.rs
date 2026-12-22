@@ -221,26 +221,22 @@ where
             .await
             .ok()
             .and_then(Result::ok);
+        #[cfg(windows)]
+        let shown_name =
+            app_description_or_identity(&windows::consent_name(&app), &app.bundle_identity);
+        #[cfg(not(windows))]
+        let shown_name = app_name_or_identity(&app.name, &app.bundle_identity);
         let Some(identity) = identity else {
             #[cfg(target_os = "windows")]
             let remedy = "On Windows, open_app requires an installed app with a verified publisher and program identity";
             #[cfg(not(target_os = "windows"))]
             let remedy = "On macOS, the installed application must carry a valid, non-ad-hoc signature before it can be launched";
-            return json!({"outcome":"consent_unavailable", "detail":{"reason":"app_identity_unreadable","grant":"app","grant_label":app_name_or_identity(&app.name, &app.bundle_identity)}, "remedy":remedy});
+            return json!({"outcome":"consent_unavailable", "detail":{"reason":"app_identity_unreadable","grant":"app","grant_label":shown_name}, "remedy":remedy});
         };
         let history_key = AppKey::verified(&app.bundle_identity, &identity);
         let need = GrantNeed::App {
             bundle_identity: app.bundle_identity.clone(),
-            display_name: {
-                #[cfg(windows)]
-                {
-                    app_description_or_identity(&windows::consent_name(&app), &app.bundle_identity)
-                }
-                #[cfg(not(windows))]
-                {
-                    app_name_or_identity(&app.name, &app.bundle_identity)
-                }
-            },
+            display_name: shown_name,
             code: code.clone(),
         };
         let admission = match context
