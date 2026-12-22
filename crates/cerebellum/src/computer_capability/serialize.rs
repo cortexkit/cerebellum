@@ -552,7 +552,7 @@ pub(super) fn queued_refusal(
             Served::OpenApp => {
                 let mut reply = super::open_app::cancelled_before_dispatch();
                 reply["remedy"] =
-                    serde_json::json!("the call was cancelled before it ran; nothing was done");
+                    serde_json::json!("The call was stopped before it started, so nothing was done. Call again only if you still need it.");
                 reply
             }
             Served::Type
@@ -567,7 +567,7 @@ pub(super) fn queued_refusal(
                 },
             ),
             _ => {
-                serde_json::json!({"outcome": "cancelled", "remedy": "the call was cancelled before it ran; nothing was done"})
+                serde_json::json!({"outcome": "cancelled", "remedy": "The call was stopped before it started, so nothing was done. Call again only if you still need it."})
             }
         }
     } else {

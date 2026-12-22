@@ -203,7 +203,7 @@ pub(crate) fn capacity_exhausted_reply(step: &str, call: &str) -> Value {
     json!({
         "outcome": "blocking_capacity_exhausted",
         "detail": {"dispatched": false, "step": step, "call": call},
-        "remedy": "too many earlier actions are still running; nothing was done. Retry later",
+        "remedy": "Too many earlier calls are still running, so this one wasn't started. Wait a few seconds, then call again.",
     })
 }
 

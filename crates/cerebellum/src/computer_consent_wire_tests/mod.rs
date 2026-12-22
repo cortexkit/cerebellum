@@ -393,7 +393,7 @@ async fn turn_stop_cancel_computer_queued_answers_before_the_head_card() {
     assert_eq!(
         serde_json::from_slice::<Value>(&reply.body).unwrap(),
         json!({
-            "outcome":"cancelled", "remedy":"the call was cancelled before it ran; nothing was done"
+            "outcome":"cancelled", "remedy":"The call was stopped before it started, so nothing was done. Call again only if you still need it."
         })
     );
     crate::turn_stop_vectors::check(

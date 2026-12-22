@@ -1135,7 +1135,7 @@ impl ConsentRefusal {
                 "remedy": remedy,
             }),
             Self::MissingFlowGrant { detail } => {
-                json!({"outcome":"consent_unavailable", "reason":"unattended_flow", "detail":detail, "remedy":"an unattended flow cannot ask a person; configure its owner's persistent app grant"})
+                json!({"outcome":"consent_unavailable", "reason":"unattended_flow", "detail":detail, "remedy":"This runs without a person, so nobody can be asked. Stop here and report that a lasting permission for this app is missing: the person can give it in the settings of Browser and Computer Use."})
             }
             Self::Draining => json!({
                 "outcome": "module_draining",
@@ -1761,7 +1761,7 @@ impl ComputerGrants {
         if context.agent_run {
             return Err(ConsentRefusal::Unavailable {
                 reason: "agent_run",
-                remedy: "an agent run cannot ask a person; configure standing grants in an attended session",
+                remedy: "This run can't ask the person. Stop here and report which permission is missing, so that the person can give it beforehand.",
             });
         }
         if context.unattended {
@@ -2576,7 +2576,7 @@ impl ComputerGrants {
             CardEnding::NoAnswer => {
                 return Settlement::Ended {
                     reason: "no_answer",
-                    remedy: "The person did not answer in time; retry this call to ask again.",
+                    remedy: "The person didn't answer in time, so nothing was done. Call again to ask once more when they are available.",
                 }
             }
             CardEnding::NotPutToAnyone => {
@@ -2626,7 +2626,7 @@ impl ComputerGrants {
                 }
                 _ => Settlement::Ended {
                     reason: "unrecognized_answer",
-                    remedy: "The answer could not be read; retry this call to ask again.",
+                    remedy: "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
                 },
             },
             Some(ALLOW_ONCE) => Settlement::Once,
@@ -2649,7 +2649,7 @@ impl ComputerGrants {
             }
             _ => Settlement::Ended {
                 reason: "unrecognized_answer",
-                remedy: "The answer could not be read; retry this call to ask again.",
+                remedy: "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
             },
         }
     }
@@ -3110,7 +3110,7 @@ fn card_refusal(ending: &CardEnding) -> ConsentRefusal {
         CardEnding::NoCard(why) => return no_card(*why),
         CardEnding::NoAnswer => (
             "no_answer",
-            "The person did not answer in time; retry this call to ask again.",
+            "The person didn't answer in time, so nothing was done. Call again to ask once more when they are available.",
         ),
         CardEnding::NotPutToAnyone => (
             "not_put_to_anyone",
@@ -3123,7 +3123,7 @@ fn card_refusal(ending: &CardEnding) -> ConsentRefusal {
         CardEnding::Withdrawn => ("question_withdrawn", ASK_AGAIN),
         CardEnding::Granted { .. } | CardEnding::Declined { .. } => (
             "unrecognized_answer",
-            "The answer could not be read; retry this call to ask again.",
+            "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
         ),
     };
     ConsentRefusal::Unavailable { reason, remedy }

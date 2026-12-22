@@ -147,7 +147,7 @@ where
         let target = request.target.clone();
         let resolved = tokio::task::spawn_blocking(move || resolve_installed(&target, &inventory, &*source))
             .await
-            .unwrap_or_else(|_| Err(json!({"outcome":"launch_failed", "remedy":"Application inventory could not be checked; retry list_apps before opening the app"})));
+            .unwrap_or_else(|_| Err(json!({"outcome":"launch_failed", "remedy":"The list of apps couldn't be read, so nothing was opened. Call list_apps, then try once more."})));
         // Only a complete inventory's miss asks whether the target is a
         // registered package; that read never launches or touches one.
         #[cfg(windows)]
@@ -287,7 +287,7 @@ where
             .computer_grants()
             .holds(&context.consent.caller, &need)
         {
-            return json!({"outcome":"consent_unavailable", "remedy":"the application changed after approval; retry to approve its current signer"});
+            return json!({"outcome":"consent_unavailable", "remedy":"The app changed after the person approved it, so it wasn't opened. Call again to ask them about the app as it is now."});
         }
         if context.cancel.is_cancelled() {
             return cancelled_before_dispatch();
@@ -565,13 +565,13 @@ where
             #[cfg(windows)]
             Err(OpenAppError::TimedOut) if guarded_windows_launch => json!({
                 "outcome":"launch_failed", "detail":{"dispatched":false},
-                "remedy":"The launch deadline expired before the application could run. This launch did not run the application."
+                "remedy":"The app didn't start in time, so it wasn't opened. Call open_app once more. If it fails again, ask the person to open it."
             }),
             #[cfg(windows)]
             Err(OpenAppError::Failed) if guarded_windows_launch => {
                 json!({
                     "outcome":"launch_failed", "detail":{"dispatched":false},
-                    "remedy":"The application could not be opened safely. This launch did not run the application."
+                    "remedy":"The app couldn't be opened safely, so it wasn't started. Ask the person to open it."
                 })
             }
             Err(OpenAppError::TimedOut) => {
@@ -598,7 +598,7 @@ where
             }
             Err(OpenAppError::ElevationRequired) => json!({
                 "outcome":"launch_failed", "detail":{"reason":"target_elevated"},
-                "remedy":"The application requires elevation. Nothing was started."
+                "remedy":"This app needs administrator rights, so it wasn't started. Repeating the call won't help. Ask the person to open it."
             }),
             #[cfg(windows)]
             Err(OpenAppError::IdentityMismatch) if guarded_windows_launch => {
@@ -606,7 +606,7 @@ where
             }
             Err(OpenAppError::IdentityMismatch) => json!({
                 "outcome":"launch_failed", "detail":{"reason":"identity_indeterminate"},
-                "remedy":"The launched application identity could not be confirmed. A process may have started; use list_apps before retrying."
+                "remedy":"It couldn't be confirmed that the app that started is the approved one. Call list_apps to see what runs before you open it again."
             }),
             #[cfg(windows)]
             Err(OpenAppError::StoppedBeforeResume) => cancelled_before_dispatch(),
@@ -621,7 +621,7 @@ where
             #[cfg(windows)]
             Err(OpenAppError::PendingReap) => json!({
                 "outcome":"launch_failed", "detail":{"reason":"pending_reap", "dispatched":false},
-                "remedy":"The launcher is still waiting for rejected children to exit. No new application was started."
+                "remedy":"An earlier app start is still being cleaned up, so nothing was started. Wait a few seconds, then call open_app again. If it's refused again, tell the person."
             }),
         };
         #[cfg(windows)]
@@ -1101,9 +1101,9 @@ pub(super) fn apply_open_app_audit(
     apply_open_app_evidence(summary, reply, exit_unconfirmed);
     if !finalized {
         let remedy = if reply["detail"]["dispatched"] == false {
-            "The application was not resumed, but the result could not be journaled; list_apps before retrying."
+            "The app wasn't started, and that couldn't be recorded. Call list_apps before you open it again."
         } else {
-            "the application may have launched, but its outcome could not be journaled; list_apps before retrying"
+            "The app may have started, but that couldn't be recorded. Call list_apps to see whether it runs before you open it again."
         };
         let mut failure = json!({"outcome":"audit_unavailable", "remedy":remedy});
         for field in ["dispatched", "exit_confirmed"] {

@@ -2320,6 +2320,11 @@ impl TerminalState {
     }
 }
 
+/// The remedy of a call that was stopped after its action was sent. Its bytes
+/// are part of the turn-stop-cancel-v1 contract, so they stay. The text an
+/// agent reads is worded in `tool_result::refusal_text` instead.
+pub(crate) const STOPPED_DISPATCH_REMEDY: &str = "read the state before retrying";
+
 fn unknown_dispatch_reply(cause: Option<TerminalCause>, step: CallStep, release: bool) -> Value {
     let step = match step {
         CallStep::Admission | CallStep::Queue | CallStep::Consent | CallStep::Preflight => {
@@ -2331,7 +2336,7 @@ fn unknown_dispatch_reply(cause: Option<TerminalCause>, step: CallStep, release:
         "effect_status":"effect_indeterminate", "detail":{
             "dispatched":true, "step":step.name(),
             "held_state":if release { "unknown" } else { "none_held" }},
-        "remedy":"read the state before retrying"});
+        "remedy":STOPPED_DISPATCH_REMEDY});
     if let Some(cause) = cause {
         body["detail"]["reason"] = json!(cause.name());
     }

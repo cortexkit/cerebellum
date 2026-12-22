@@ -633,7 +633,7 @@ pub(super) fn facts(
     let login_notice_absent = login_notice.is_none();
     if keys_sent_unconfirmed {
         lines.push("Keys were sent to the app, but their effect couldn't be confirmed.".into());
-        lines.push("Read the app again before retrying.".into());
+        lines.push("Call read_state to see the result before you send them again.".into());
     } else if let Some(notice) = login_notice {
         lines.push(notice);
     } else if let Some(line) = outcome.and_then(|code| outcome_line(code, object)) {
@@ -641,6 +641,7 @@ pub(super) fn facts(
     }
     let remedy = text(object, "remedy")
         .filter(|remedy| !remedy.trim().is_empty())
+        .filter(|remedy| *remedy != crate::terminal_arbiter::STOPPED_DISPATCH_REMEDY)
         .filter(|remedy| !lines.iter().any(|line| line == *remedy));
     if let Some(remedy) = remedy {
         // Some remedies are only the next call's name, `close`.

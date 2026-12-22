@@ -382,16 +382,16 @@ impl BrowserError {
                 crate::classification::CLASSIFICATION_CHANGED_REMEDY
             }
             Self::StaleSnapshot { .. } => {
-                "take a snapshot again and use only its new snapshot_id and refs"
+                "This snapshot can't be used any more. Take a new one and use only its snapshot_id and refs."
             }
             Self::PageChangedSinceSnapshot { .. } => {
                 "take a fresh snapshot (or screenshot for click_point) of the page as it is now and act on its snapshot_id; if detail.live_origin is not granted, that read needs open_grant for it first"
             }
             Self::RefNotFound { .. } => {
-                "choose a ref listed in the snapshot identified by snapshot_id"
+                "This ref isn't in the snapshot you named. Use a ref that snapshot lists, or take a new one."
             }
             Self::RefAmbiguous { .. } => {
-                "take a fresh snapshot and choose a ref that identifies exactly one current element"
+                "This ref matches more than one element now. Take a new snapshot and use a ref from it."
             }
             Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::TargetNotInDocument { .. }) => "The page changed, and this element isn't on it any more. Take a new snapshot and use a ref from it. The old ref won't work again.",
             Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::NotCaptured) => "It isn't known yet what this element does. Take a new snapshot, then click a ref from it.",
@@ -403,10 +403,10 @@ impl BrowserError {
                 "Something else on the page lies over the element, for example a dialog, a banner or a menu. Take a snapshot to see what it is. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot."
             }
             Self::OutsideViewportAfterScroll { .. } => {
-                "take a fresh snapshot and choose a ref whose resolved point can enter the visual viewport"
+                "The element couldn't be scrolled into view. Take a new snapshot, open or close what hides it, and use a ref from the page as it is then."
             }
             Self::PointOutsideViewport { .. } => {
-                "take a screenshot again and choose a point inside its current visual viewport"
+                "The point is outside the visible part of the page. Take a new screenshot and choose a point inside it."
             }
             Self::InvalidCoordinates { reason } => reason.remedy(),
             Self::ImageTooLarge { .. } => {
@@ -439,7 +439,7 @@ impl BrowserError {
                 ..
             } => grant_remedy(attempted_origin, *required),
             Self::NavigationPolicyRejected { .. } => {
-                "navigate to an http or https URL allowed by browser policy"
+                "Only http and https pages can be opened here. Call navigate with a full address such as https://example.com."
             }
             Self::NavigationFailed { .. } => {
                 "Chrome couldn't open the page: see detail.error_text. Check the address. If it's right, the site may be down: tell the person."
@@ -765,7 +765,7 @@ fn navigate_reply(tracker: &Tracker, should_settle: bool) -> Value {
             response["suggested_filename"] = json!(filename);
         }
         response["remedy"] = json!(
-            "the download was blocked because the Fonso browser does not save files; choose an in-page action that does not start a download"
+            "the download was blocked because the Fonso browser does not save files; Downloads aren't allowed in this browser, so it was stopped. Don't start it again. Ask the person to download the file."
         );
     } else if should_settle && !loaded {
         response["outcome"] = json!("not_settled");
@@ -1236,15 +1236,15 @@ impl LateEvent {
 
     fn remedy(&self) -> &'static str {
         match self {
-            Self::DownloadBlocked => "choose an in-page action that does not start a download",
+            Self::DownloadBlocked => "Downloads aren't allowed in this browser, so it was stopped. Don't start it again. Ask the person to download the file.",
             Self::JsDialogDismissed => {
-                "take a snapshot and continue from the page state after the dialog was dismissed"
+                "The page showed a dialog, which was closed without a yes. Take a snapshot to see what the page shows, and go on from there."
             }
             Self::NavigationPolicyRejected { .. } => {
-                "navigate to an http or https URL allowed by browser policy"
+                "Only http and https pages can be opened here. Call navigate with a full address such as https://example.com."
             }
             Self::AuthorizationDenied { .. } => {
-                "call open_grant to mint a grant covering this action, then retry"
+                "The person hasn't approved this action on this site. Call open_grant with the arguments in detail.grant_request, then call again."
             }
         }
     }
@@ -6739,7 +6739,7 @@ mod tests {
                     reason_code: "document_epoch_changed",
                 },
                 "stale_snapshot",
-                "take a snapshot again and use only its new snapshot_id and refs",
+                "This snapshot can't be used any more. Take a new one and use only its snapshot_id and refs.",
             ),
             (
                 "ref_not_found",
@@ -6747,13 +6747,13 @@ mod tests {
                     reference: "e1".to_string(),
                 },
                 "ref_not_found",
-                "choose a ref listed in the snapshot identified by snapshot_id",
+                "This ref isn't in the snapshot you named. Use a ref that snapshot lists, or take a new one.",
             ),
             (
                 "ref_ambiguous",
                 BrowserError::RefAmbiguous { candidate_count: 2 },
                 "ref_ambiguous",
-                "take a fresh snapshot and choose a ref that identifies exactly one current element",
+                "This ref matches more than one element now. Take a new snapshot and use a ref from it.",
             ),
             (
                 "element_intercepted",
@@ -6775,7 +6775,7 @@ mod tests {
                     reason: InvalidCoordinatesReason::NonFiniteMetadata,
                 },
                 "invalid_coordinates",
-                "take a fresh screenshot: this one's retained geometry cannot be mapped",
+                "Points on this screenshot can't be matched to the page any more. Take a new screenshot and choose the point again.",
             ),
             (
                 "coordinates_non_positive_dimensions",
@@ -6783,7 +6783,7 @@ mod tests {
                     reason: InvalidCoordinatesReason::NonPositiveDimensions,
                 },
                 "invalid_coordinates",
-                "take a fresh screenshot: this one reports no area to address",
+                "This screenshot is empty, so no point on it can be used. Take a new screenshot.",
             ),
             (
                 "coordinates_conversion_failure",
@@ -6791,7 +6791,7 @@ mod tests {
                     reason: InvalidCoordinatesReason::ConversionFailure,
                 },
                 "invalid_coordinates",
-                "take a fresh screenshot: this one's retained geometry cannot be mapped",
+                "Points on this screenshot can't be matched to the page any more. Take a new screenshot and choose the point again.",
             ),
             (
                 "coordinates_image_size_mismatch",
@@ -6883,7 +6883,7 @@ mod tests {
                     reason_code: "scheme_not_allowed",
                 },
                 "navigation_policy_rejected",
-                "navigate to an http or https URL allowed by browser policy",
+                "Only http and https pages can be opened here. Call navigate with a full address such as https://example.com.",
             ),
             (
                 "navigation_failed",
@@ -6969,23 +6969,23 @@ mod tests {
         let cases = [
             (
                 LateEvent::DownloadBlocked,
-                "choose an in-page action that does not start a download",
+                "Downloads aren't allowed in this browser, so it was stopped. Don't start it again. Ask the person to download the file.",
             ),
             (
                 LateEvent::JsDialogDismissed,
-                "take a snapshot and continue from the page state after the dialog was dismissed",
+                "The page showed a dialog, which was closed without a yes. Take a snapshot to see what the page shows, and go on from there.",
             ),
             (
                 LateEvent::NavigationPolicyRejected {
                     reason_code: "scheme_not_allowed".to_string(),
                 },
-                "navigate to an http or https URL allowed by browser policy",
+                "Only http and https pages can be opened here. Call navigate with a full address such as https://example.com.",
             ),
             (
                 LateEvent::AuthorizationDenied {
                     reason: "no_grant".to_string(),
                 },
-                "call open_grant to mint a grant covering this action, then retry",
+                "The person hasn't approved this action on this site. Call open_grant with the arguments in detail.grant_request, then call again.",
             ),
         ];
 
@@ -8036,7 +8036,7 @@ mod tests {
         assert_eq!(result["outcome"], "unsupported_download");
         assert_eq!(
             result["remedy"],
-            "choose an in-page action that does not start a download"
+            "Downloads aren't allowed in this browser, so it was stopped. Don't start it again. Ask the person to download the file."
         );
     }
 }

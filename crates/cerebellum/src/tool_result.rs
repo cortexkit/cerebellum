@@ -1054,7 +1054,7 @@ mod tests {
         assert_eq!(result["structuredContent"], reply);
         assert_eq!(
             texts(&result),
-            ["Keys were sent to the app, but their effect couldn't be confirmed.\nRead the app again before retrying."]
+            ["Keys were sent to the app, but their effect couldn't be confirmed.\nCall read_state to see the result before you send them again."]
         );
     }
 
@@ -2562,7 +2562,7 @@ mod tests {
             (
                 refusal(
                     "stale_snapshot",
-                    "the login could not be completely filled; the page remains protected because some values may have reached it; reload or navigate the page itself before retrying",
+                    "The login was only partly filled, and some of it may be on the page, so you can't read the page now. Navigate to it again before you call fill_login again.",
                     json!({"reason_code": "document_changed"}),
                 ),
                 vec!["Stale snapshot.", "Reason: document changed."],
@@ -2578,7 +2578,7 @@ mod tests {
             (
                 refusal(
                     "consent_unavailable",
-                    "the dedicated vault approval could not be filed; update Cingulate or report the refusal before retrying",
+                    "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Cingulate may need an update.",
                     json!({"reason_code": "secret_use_approval_unsupported", "reason": "Cingulate does not advertise secret-use-approval/v1"}),
                 ),
                 vec!["Consent unavailable.", "Reason: Cingulate does not advertise secret-use-approval/v1."],

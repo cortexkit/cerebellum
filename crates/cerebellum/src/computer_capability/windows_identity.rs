@@ -51,7 +51,7 @@ pub(crate) fn unreadable() -> Value {
     json!({
         "outcome": "consent_unavailable",
         "detail": { "reason": "app_identity_unreadable" },
-        "remedy": "the application's identity could not be read; nothing was done, retry"
+        "remedy": "It couldn't be confirmed which app this is, so nothing was done. Call list_apps, then try once more. If it's refused again, tell the person."
     })
 }
 

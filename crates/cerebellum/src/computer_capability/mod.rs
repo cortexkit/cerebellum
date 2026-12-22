@@ -2555,7 +2555,7 @@ where
         };
         let journaled = audit_thread::list_apps(audit, identity, summary).await;
         if journaled.is_err() {
-            return json!({"outcome":"audit_unavailable","remedy":"the module could not record the listing, so it withheld it; retry shortly"});
+            return json!({"outcome":"audit_unavailable","remedy":"The list of apps couldn't be recorded, so it was held back. Call list_apps again once. If it's refused again, tell the person."});
         }
         if locked {
             return screen_locked_reply();

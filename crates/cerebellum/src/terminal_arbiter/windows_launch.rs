@@ -59,7 +59,7 @@ pub(crate) fn image_refusal_reply() -> Value {
     json!({
         "outcome": "launch_failed",
         "detail": {"reason": "identity_indeterminate", "dispatched": false},
-        "remedy": "The application identity could not be confirmed. This launch did not run the application."
+        "remedy": "It couldn't be confirmed that this is the approved app, so it wasn't started. Ask the person to open it."
     })
 }
 
@@ -67,7 +67,7 @@ pub(crate) fn resume_failure_reply() -> Value {
     json!({
         "outcome": "launch_failed",
         "detail": {"dispatched": false, "step": "dispatch"},
-        "remedy": "The initial thread could not be resumed. This launch did not run the application."
+        "remedy": "Windows didn't let the app start, so it isn't running. Ask the person to open it."
     })
 }
 
@@ -103,7 +103,7 @@ pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>
             *body = json!({
                 "outcome": "dispatch_outcome_unknown",
                 "detail": {"dispatched": false, "exit_confirmed": false, "reason": cause.name(), "step": "dispatch"},
-                "remedy": "The application was not resumed, but cleanup could not be confirmed; read the state before retrying."
+                "remedy": "The application was not resumed, but cleanup could not be confirmed. Call list_apps before you try again."
             });
         });
     }

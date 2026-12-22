@@ -142,3 +142,21 @@ fn every_text_is_plain_and_ends_as_a_sentence() {
         }
     }
 }
+
+/// The turn-stop contract fixes the remedy of a call stopped after its action
+/// was sent. "Read the state before retrying" invites a repeat, and a page has
+/// no `read_state`, so the text is worded here.
+#[test]
+fn a_call_stopped_after_its_action_was_sent_doesnt_invite_a_repeat() {
+    let reply = json!({
+        "outcome":"dispatch_outcome_unknown", "effect_status":"effect_indeterminate",
+        "detail":{"dispatched":true,"held_state":"none_held","reason":"cancelled","step":"dispatch"},
+        "remedy":crate::terminal_arbiter::STOPPED_DISPATCH_REMEDY,
+    });
+    let result: Value =
+        serde_json::from_slice(&crate::tool_result::encode(reply.clone()).unwrap()).unwrap();
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains(UNKNOWN_EFFECT), "{text}");
+    assert!(!text.contains("retrying"), "{text}");
+    assert_eq!(result["structuredContent"]["remedy"], reply["remedy"]);
+}

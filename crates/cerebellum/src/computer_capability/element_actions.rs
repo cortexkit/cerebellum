@@ -131,7 +131,7 @@ pub(crate) fn stale_element_reply() -> Value {
 pub(crate) fn previous_run_reply() -> Value {
     json!({
         "outcome": "stale_element",
-        "remedy": "read_state again; ids from before a restart no longer apply",
+        "remedy": "This element id doesn't work any more, because the app or this tool changed since your last read. Call read_state and use a new id.",
     })
 }
 
@@ -150,7 +150,7 @@ fn maybe_sent_reply(call: &str) -> Value {
             "call": call,
             "held_state": "none_held",
         },
-        "remedy": "read the state before retrying",
+        "remedy": "It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first.",
     })
 }
 
@@ -174,7 +174,7 @@ pub(crate) fn cancelled_before_dispatch_reply() -> Value {
     json!({
         "outcome": "cancelled",
         "detail": {"dispatched": false, "step": "dispatch", "reason": "cancelled"},
-        "remedy": "the call was cancelled before the action was sent; nothing was done",
+        "remedy": "The call was stopped before the action was sent, so nothing was done. Call again only if you still need it.",
     })
 }
 
@@ -546,13 +546,13 @@ fn audit_unavailable_reply(acted: bool) -> Value {
         json!({
             "outcome": "audit_unavailable",
             "reason": "outcome_not_recorded",
-            "remedy": "the action was sent but its outcome could not be journaled; read the \
-                       state to see what happened before doing anything else",
+            "remedy": "The action was sent, but its result couldn't be recorded. Don't repeat \
+                       it yet. Call read_state to see what happened first.",
         })
     } else {
         json!({
             "outcome": "audit_unavailable",
-            "remedy": "the action could not be journaled, so it was not sent; retry later",
+            "remedy": "The action couldn't be recorded, so it wasn't sent. Call again once. If it's refused again, tell the person.",
         })
     }
 }
@@ -794,7 +794,7 @@ pub(crate) async fn admit_session_app(
         Err(ConsentRefusal::Cancelled) => {
             return SessionAdmission::Refused(json!({
                 "outcome": "cancelled",
-                "remedy": "the call was cancelled while it waited for the person; nothing was done",
+                "remedy": "The call was stopped while it waited for the person, so nothing was done. Call again only if you still need it.",
             }))
         }
         Err(refusal) => {

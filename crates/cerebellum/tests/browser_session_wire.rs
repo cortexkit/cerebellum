@@ -3256,7 +3256,12 @@ async fn present_and_resume_refusals_name_flat_actions() {
         "https://example.test",
     )
     .await;
-    check("no_session", &reply, "no_session", "launch the browser");
+    check(
+        "no_session",
+        &reply,
+        "no_session",
+        "No Fonso browser is open. Call navigate with the page's address: it starts the browser.",
+    );
 
     // A live session on another origin: the agent navigates there instead.
     let launcher = Arc::new(RecordingLauncher::default());
@@ -3277,7 +3282,7 @@ async fn present_and_resume_refusals_name_flat_actions() {
         "origin_mismatch",
         &reply,
         "origin_mismatch",
-        "call navigate",
+        "The browser shows another site than the one you named. Call navigate to open the page you want the person to see, then call present again.",
     );
 
     // An open handoff: the agent resumes it instead of presenting again.
@@ -3294,7 +3299,7 @@ async fn present_and_resume_refusals_name_flat_actions() {
         "https://landed.example:8443",
     )
     .await;
-    check("handoff_open", &reply, "handoff_open", "call resume");
+    check("handoff_open", &reply, "handoff_open", "The person already has the browser after an earlier present. Wait until they are done, then call resume.");
 
     // A front the browser refuses: the agent presents again once it can.
     let launcher = Arc::new(RecordingLauncher {
@@ -3314,7 +3319,7 @@ async fn present_and_resume_refusals_name_flat_actions() {
         "https://landed.example:8443",
     )
     .await;
-    check("present_failed", &reply, "present_failed", "call present");
+    check("present_failed", &reply, "present_failed", "The browser window didn't come to the front. Call present once more. If that fails too, ask the person to open the browser window.");
 
     // No handoff was ever presented: the agent presents one first.
     let planes = permission_support::planes(
@@ -3323,7 +3328,7 @@ async fn present_and_resume_refusals_name_flat_actions() {
         cerebellum::JournalPersistence::Isolated,
     );
     let reply = cerebellum::resume_browser_handoff_for_test(&planes, &route_identity()).await;
-    check("no_handoff", &reply, "no_handoff", "call present");
+    check("no_handoff", &reply, "no_handoff", "The browser isn't with the person now, so there is nothing to resume. Go on, or call present to bring it to them.");
 
     assert_eq!(remedies.len(), 5);
     for (name, remedy) in remedies {

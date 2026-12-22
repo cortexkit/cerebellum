@@ -2980,12 +2980,12 @@ async fn publish_browser_launch(
 
 pub(super) fn flow_consent_refusal(reason: &str) -> Value {
     json!({"outcome": "consent_unavailable", "detail": {"reason": reason},
-        "remedy": "an unattended flow cannot ask a person; configure its owner's standing grants"})
+        "remedy": "This runs without a person, so nobody can be asked. Stop here and report which permission is missing, so that the person can give it beforehand."})
 }
 
 pub(super) fn agent_run_consent_refusal() -> Value {
     json!({"outcome":"consent_unavailable", "reason":"agent_run", "detail":{"reason":"agent_run"},
-        "remedy":"an agent run cannot ask a person; configure standing grants in an attended session"})
+        "remedy":"This run can't ask the person. Stop here and report which permission is missing, so that the person can give it beforehand."})
 }
 
 /// A scope stamp carrying `flow_id` marks a flow (see `AcceptedBindFacts::flow_id`).
@@ -2998,7 +2998,7 @@ pub(super) fn session_flow_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
         return Some(json!({
             "outcome": "consent_unavailable",
             "detail": {"reason": "flow_carrier_not_admitted"},
-            "remedy": "open the flow route through authorized reserved:basal",
+            "remedy": "This runs without a person, and it isn't registered as one of their own automations, so it has no permission. Stop here and report this.",
         }));
     }
     flow_parent_refusal(facts)

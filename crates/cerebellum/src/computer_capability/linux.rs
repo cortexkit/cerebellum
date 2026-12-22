@@ -1708,7 +1708,7 @@ where
             Err(refusal) => return AppRefusal::Consent(refusal).reply(&subject),
         };
         if !grants.holds(&context.consent.caller, &need) {
-            return json!({"outcome":"consent_unavailable", "remedy":"the application grant is no longer held; retry to request approval"});
+            return json!({"outcome":"consent_unavailable", "remedy":"The person's permission for this app ended before the action, so nothing was done. Call again to ask them once more."});
         }
         if context.cancel.is_cancelled() {
             return launch_failure("cancelled");
@@ -1848,10 +1848,10 @@ fn launch_settle_reply(settle: semantic::launch::Settle) -> Value {
                 DesktopExit::Signal(signal) => json!({"signal":signal}),
             };
             json!({"outcome":"launch_failed", "reason":"launch_child_exited", "detail":detail,
-                "remedy":"the launched process exited; its activation effect is unknown. Check list_apps before retrying."})
+                "remedy":"The app's process ended right after it started. It may have handed over to a running copy. Call list_apps before you open it again."})
         }
         Settle::Unknown => json!({"outcome":"launch_failed", "reason":"launch_status_unknown",
-            "remedy":"the launched process could not be observed; check list_apps before retrying"}),
+            "remedy":"It isn't known whether the app started. Call list_apps before you open it again."}),
     }
 }
 
@@ -1864,7 +1864,7 @@ pub(super) fn semantic_read_refusal(reason: &'static str) -> Value {
         "operator_app_blocked" => json!({"outcome": "authorization_denied", "reason": reason,
             "remedy": "choose a different application"}),
         _ => json!({"outcome": "targets_unreadable", "reason": reason,
-            "remedy": "read the application again after the desktop and accessibility tree are available"}),
+            "remedy": "The apps on this desktop can't be read now. Wait a moment, then call read_state once more. If that fails too, tell the person."}),
     }
 }
 
@@ -1876,16 +1876,16 @@ pub(super) fn semantic_element_refusal(reason: &'static str) -> Value {
         }
         "secure_field_focused" => json!({
             "outcome": "secure_field_refused", "reason": reason,
-            "remedy": "use a readable non-sensitive element or ask the person to act directly"}),
+            "remedy": "This field may hold a secret, such as a password, so it can't be used. Ask the person to fill it in themselves."}),
         // The focus check itself failed: nothing says a secure field is there,
         // only that one could not be ruled out, so the remedy is a new read.
         "focus_unreadable" => json!({
             "outcome": "secure_field_refused", "reason": reason,
-            "remedy": "read the application again before retrying, or use a readable non-sensitive element"}),
+            "remedy": "It couldn't be checked whether this field holds a secret, so nothing was done. Call read_state, then use the element's new id. If it's refused again, ask the person to do this step."}),
         "web_content_needs_type" => json!({"outcome": "web_content_needs_type", "reason": reason,
-            "remedy": "edit this web field directly; this semantic action does not send keystrokes"}),
+            "remedy": "This field belongs to a web page and can only be typed into. Use type with this element instead of write_text."}),
         _ => json!({"outcome": "stale_element", "reason": reason,
-            "remedy": "read the application's state again before retrying"}),
+            "remedy": "The app changed after your last read, so this element id doesn't work any more. Call read_state and use a new id."}),
     }
 }
 

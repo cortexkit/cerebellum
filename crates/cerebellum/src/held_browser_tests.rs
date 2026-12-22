@@ -530,7 +530,7 @@ async fn fenced_agent_browser_early_replies_use_recovery_only_while_fenced() {
             let expected = match mode {
                 "resume" => OPEN_AND_RETRY,
                 "legacy" => {
-                    "an agent run cannot ask a person; configure standing grants in an attended session"
+                    "This run can't ask the person. Stop here and report which permission is missing, so that the person can give it beforehand."
                 }
                 _ => "an unattended flow cannot ask a person; configure its owner's standing grant",
             };

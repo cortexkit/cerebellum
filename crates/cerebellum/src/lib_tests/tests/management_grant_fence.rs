@@ -150,7 +150,7 @@ async fn legacy_import_login_keeps_its_route_refusal_while_the_grant_store_is_fe
     assert_eq!(refusal["reason"], "agent_run", "{refusal}");
     assert_eq!(
         refusal["remedy"],
-        "an agent run cannot ask a person; configure standing grants in an attended session",
+        "This run can't ask the person. Stop here and report which permission is missing, so that the person can give it beforehand.",
     );
 
     std::fs::write(path.with_extension("json.pending"), b"corrupt marker").unwrap();
