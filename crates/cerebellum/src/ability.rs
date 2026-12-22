@@ -296,6 +296,19 @@ impl AbilityPlane {
         }
     }
 
+    /// The one turn that organizer changes on this computer share. Absent on
+    /// a platform without helpers.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    #[allow(
+        dead_code,
+        reason = "The host flow for one organizer change will use the turn"
+    )]
+    pub(crate) fn change_turns(
+        &self,
+    ) -> Option<&Arc<crate::ability_helper::change_turn::ChangeTurns>> {
+        self.helpers.as_ref().map(helper::Helpers::change_turns)
+    }
+
     fn os_unsupported(&self, token: Token) -> bool {
         self.platform == Platform::MacOs
             && !self.macos_14_or_newer
