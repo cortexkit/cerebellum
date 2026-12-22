@@ -38,6 +38,10 @@ pub(crate) struct ScreenWatch {
     /// stops even if the person unlocks again at once, because what it read
     /// before the lock may no longer be what is there.
     seen: Arc<AtomicBool>,
+    /// Set when one of this call's gates let a mutation begin. An action
+    /// passes its gate right before the journal records it as sent, so while
+    /// this is unset nothing can have reached an application.
+    mutation_begun: Arc<AtomicBool>,
 }
 
 impl ScreenWatch {
@@ -45,6 +49,7 @@ impl ScreenWatch {
         Self {
             read: Some(read),
             seen: Arc::default(),
+            mutation_begun: Arc::default(),
         }
     }
 
@@ -92,7 +97,11 @@ impl MutationGate for LockGate {
     fn begin_mutation(&self) -> bool {
         // Asked first: the inner gate records that a mutation may have begun,
         // which would be untrue of one the lock stops.
-        !self.screen.locked() && self.call.begin_mutation()
+        let begun = !self.screen.locked() && self.call.begin_mutation();
+        if begun {
+            self.screen.mutation_begun.store(true, Ordering::SeqCst);
+        }
+        begun
     }
 
     fn stopped(&self) -> bool {
@@ -176,7 +185,7 @@ pub(super) fn settle_reply(
         if !caused {
             return;
         }
-        convert(&outcome, reply);
+        convert(capability, screen, &outcome, reply);
     }
     say_which_steps_ran(reply);
 }
@@ -205,7 +214,39 @@ fn add_note(capability: ComputerCapability, reply: &mut Value) {
     });
 }
 
-fn convert(outcome: &str, reply: &mut Value) {
+/// Whether it is certain that a refused call sent nothing.
+///
+/// The outcome word alone doesn't show it. An application can close the
+/// window of the button it was asked to press and then answer that the
+/// element is gone, and a post that failed after it started can still have
+/// gone out. Such a refusal counts only when no action of the call had begun.
+fn sent_nothing(
+    capability: ComputerCapability,
+    screen: &ScreenWatch,
+    outcome: &str,
+    reply: &Value,
+) -> bool {
+    // Set by the layer that stopped, which knows how far it got.
+    if reply["effect_status"] == "not_dispatched" || reply["detail"]["dispatched"] == false {
+        return true;
+    }
+    // Reads pass the gate too, to front an application or take a picture,
+    // but they have no input to send.
+    let only_reads = matches!(
+        capability,
+        ComputerCapability::ReadState | ComputerCapability::ListApps | ComputerCapability::Wait
+    );
+    if !only_reads && screen.mutation_begun.load(Ordering::SeqCst) {
+        return false;
+    }
+    (outcome == "cancelled" && reply["posts_returned"] == 0)
+        || matches!(
+            outcome,
+            "stale_element" | "secure_field_refused" | "targets_unreadable"
+        )
+}
+
+fn convert(capability: ComputerCapability, screen: &ScreenWatch, outcome: &str, reply: &mut Value) {
     let held = match (
         reply["reason"].as_str(),
         reply["detail"]["held_state"].as_str(),
@@ -219,14 +260,9 @@ fn convert(outcome: &str, reply: &mut Value) {
         _ => "",
     };
     let posts = reply["posts_returned"].as_u64();
-    let certain = reply["effect_status"] == "not_dispatched"
-        || reply["detail"]["dispatched"] == false
-        || (outcome == "cancelled" && posts == Some(0))
-        || matches!(
-            outcome,
-            "stale_element" | "secure_field_refused" | "targets_unreadable"
-        );
-    let nothing_sent = certain && held.is_empty() && posts.unwrap_or(0) == 0;
+    let nothing_sent = sent_nothing(capability, screen, outcome, reply)
+        && held.is_empty()
+        && posts.unwrap_or(0) == 0;
     // A shortcut that was already pressed names its keys; keep that.
     let keys_sent = reply["remedy"]
         .as_str()
@@ -347,6 +383,54 @@ mod tests {
             assert_eq!(remedy.contains("nothing was done"), !sent, "{reply}");
             assert_eq!(remedy.contains("may already have reached"), sent, "{reply}");
         }
+    }
+
+    #[test]
+    fn a_refusal_after_the_action_was_sent_never_says_that_nothing_was_done() {
+        let refusals = || {
+            [
+                // An app that closed the pressed button's window can answer
+                // that the element is gone.
+                json!({"outcome": "stale_element"}),
+                // A Linux key post that failed after it started.
+                json!({"outcome": "secure_field_refused", "reason": "focus_unreadable",
+                    "posts_returned": 0, "effect_status": "effect_indeterminate",
+                    "detail": {"held_state": "none_held"}}),
+                json!({"outcome": "targets_unreadable"}),
+                json!({"outcome": "cancelled", "posts_returned": 0}),
+            ]
+        };
+        for sent in [false, true] {
+            for mut reply in refusals() {
+                let (watch, _) = watch(&[Some(false), Some(true)]);
+                if sent {
+                    let gate = watch.guard(Arc::new(super::super::quarantine::ArbiterGate(None)));
+                    assert!(gate.begin_mutation());
+                }
+                while !watch.locked() {}
+                settle_reply(ComputerCapability::PressElement, &watch, &mut reply);
+                let remedy = reply["remedy"].as_str().unwrap();
+                assert_eq!(remedy.contains("nothing was done"), !sent, "{reply}");
+                assert_eq!(
+                    remedy.contains("read its state once the screen is unlocked"),
+                    sent,
+                    "{reply}"
+                );
+            }
+        }
+    }
+
+    /// Reading an application can pass the gate without sending it anything.
+    #[test]
+    fn a_read_that_passed_the_gate_still_sent_nothing() {
+        let (watch, _) = watch(&[Some(false), Some(true)]);
+        let gate = watch.guard(Arc::new(super::super::quarantine::ArbiterGate(None)));
+        assert!(gate.begin_mutation());
+        assert!(!gate.begin_mutation());
+        let mut reply = json!({"outcome": "targets_unreadable"});
+        settle_reply(ComputerCapability::ReadState, &watch, &mut reply);
+        let remedy = reply["remedy"].as_str().unwrap();
+        assert!(remedy.contains("nothing was done"), "{reply}");
     }
 
     #[test]

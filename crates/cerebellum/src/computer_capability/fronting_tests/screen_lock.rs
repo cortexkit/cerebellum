@@ -62,3 +62,32 @@ async fn a_lock_after_a_fronted_press_keeps_the_press_and_drops_the_reading() {
     assert_eq!(rig.desk.state().presses, [10]);
     assert_eq!(rig.screen.log(), ["front:4242", "restore:100"]);
 }
+
+/// An app can close the window of the button it was asked to press, and then
+/// answer that the button is gone. If the screen locks at that moment, the
+/// reply must not say that nothing was done: a second press could send or buy
+/// something twice.
+#[tokio::test]
+async fn a_press_answered_with_a_gone_element_under_a_lock_may_have_happened() {
+    let rig = rig(AppUse::Background, mail_desk()).await;
+    let send = rig.send_id().await;
+    rig.desk.state().press_error =
+        Some(cerebellum_computer::app_state::source::ElementActionError::Gone);
+    let screen = rig.screen.clone();
+    rig.desk.state().on_press = Some(support::DeskHook(Arc::new(move || {
+        screen.state().locked = true;
+    })));
+    let reply = rig
+        .call_under(
+            &under_terminal(),
+            "computer.press_element",
+            json!({"element_id": send}),
+        )
+        .await;
+    assert_eq!(rig.desk.state().presses, [10]);
+    assert_eq!(reply["outcome"], "screen_locked", "{reply}");
+    let remedy = reply["remedy"].as_str().unwrap();
+    assert!(!remedy.contains("nothing was done"), "{reply}");
+    assert!(remedy.contains("may already have reached"), "{reply}");
+    assert!(remedy.contains("read its state"), "{reply}");
+}
