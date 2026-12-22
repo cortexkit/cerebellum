@@ -12,6 +12,14 @@ use objc2_foundation::{
 
 use super::{wait_for_access_request, AccessCompletion, AccessRequestError};
 
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+mod details;
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+pub use details::{
+    AlertReading, EventDetails, EventOccurrence, ParticipantReading, ReminderDetails,
+    StructuredLocationReading,
+};
+
 /// Foundation's distant date sentinels, as Unix seconds.
 pub fn event_date_bounds() -> (f64, f64) {
     autoreleasepool(|_| {

@@ -92,6 +92,8 @@ pub fn validate_result(
     {
         return Err(invalid());
     }
+    #[cfg(organizer_changes_reviewed)]
+    let (items, revisions) = take_organizer_revisions(operation.item_kind, items)?;
     let mut items = match token.info().scope_check {
         ScopeCheck::Containers => {
             let items = items
@@ -149,18 +151,68 @@ pub fn validate_result(
         let cursor = cursor.as_str().ok_or_else(invalid)?;
         CursorContext::for_call(token, op, args, scope)?.validate(cursor)?;
     }
-    if serde_json::to_vec(&items).map_err(|_| invalid())?.len() > MAX_PAGE_BYTES {
+    if !operation.is_list && items[0].id() != args.as_json()["id"].as_str().expect("validated id") {
+        return Err(invalid());
+    }
+    let normalized = json!(items);
+    #[cfg(organizer_changes_reviewed)]
+    let normalized = restore_organizer_revisions(normalized, revisions);
+    if serde_json::to_vec(&normalized)
+        .map_err(|_| invalid())?
+        .len()
+        > MAX_PAGE_BYTES
+    {
         return Err(invalid());
     }
     if operation.is_list {
-        value["items"] = json!(items);
+        value["items"] = normalized;
     } else {
-        if items[0].id() != args.as_json()["id"].as_str().expect("validated id") {
-            return Err(invalid());
-        }
-        value["item"] = json!(items[0]);
+        value["item"] = normalized.as_array().expect("serialized items")[0].clone();
     }
     Ok(value)
+}
+
+#[cfg(organizer_changes_reviewed)]
+fn take_organizer_revisions(
+    kind: crate::ItemKind,
+    mut items: Vec<Value>,
+) -> Result<(Vec<Value>, Vec<Option<Value>>), ValidationError> {
+    use crate::{helper_server::pim_changes::valid_revision, ItemKind};
+
+    let mut revisions = Vec::new();
+    if matches!(
+        kind,
+        ItemKind::Event | ItemKind::Reminder | ItemKind::Contact
+    ) {
+        for item in &mut items {
+            let revision = item
+                .as_object_mut()
+                .and_then(|item| item.remove("revision"));
+            if revision
+                .as_ref()
+                .is_some_and(|v| !v.as_str().is_some_and(valid_revision))
+            {
+                return Err(ValidationError::new("result", "invalid helper result"));
+            }
+            revisions.push(revision);
+        }
+    }
+    Ok((items, revisions))
+}
+
+#[cfg(organizer_changes_reviewed)]
+fn restore_organizer_revisions(mut items: Value, revisions: Vec<Option<Value>>) -> Value {
+    for (item, revision) in items
+        .as_array_mut()
+        .expect("serialized items")
+        .iter_mut()
+        .zip(revisions)
+    {
+        if let Some(revision) = revision {
+            item["revision"] = revision;
+        }
+    }
+    items
 }
 
 /// Supply the complete source result, not a pre-cut source page, unless the
@@ -174,6 +226,36 @@ pub fn build_page(
     args: &ValidatedArgs,
     scope: &BoundScope,
     source: impl IntoIterator<Item = TaggedItem>,
+) -> Result<ItemPage, ValidationError> {
+    build_page_with_room(token, op, args, scope, source, 0)
+}
+
+/// Choose the page before asking the native store for revision fields, while
+/// leaving enough room for every returned item to gain a revision.
+#[cfg(organizer_changes_reviewed)]
+pub fn build_organizer_page(
+    op: &str,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    source: impl IntoIterator<Item = TaggedItem>,
+) -> Result<ItemPage, ValidationError> {
+    build_page_with_room(
+        scope.token(),
+        op,
+        args,
+        scope,
+        source,
+        crate::pim_revision::WIRE_BYTES,
+    )
+}
+
+fn build_page_with_room(
+    token: Token,
+    op: &str,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    source: impl IntoIterator<Item = TaggedItem>,
+    extra_item_bytes: usize,
 ) -> Result<ItemPage, ValidationError> {
     let context = CursorContext::for_call(token, op, args, scope)?;
     let last = context.seek(args.cursor())?;
@@ -213,12 +295,13 @@ pub fn build_page(
         items.push(item);
     }
     sort_items(op, &mut items)?;
-    let (items, next_cursor) = cut_page(
+    let (items, next_cursor) = cut_page_with_room(
         items,
         args.limit().expect("list args"),
         &context,
         last.as_ref(),
         sort_key,
+        extra_item_bytes,
     )?;
     Ok(ItemPage { items, next_cursor })
 }
@@ -381,6 +464,17 @@ pub(crate) fn cut_page<T: Serialize>(
     last: Option<&SortKey>,
     key: impl Fn(&T) -> SortKey,
 ) -> Result<(Vec<T>, Option<String>), ValidationError> {
+    cut_page_with_room(items, limit, context, last, key, 0)
+}
+
+fn cut_page_with_room<T: Serialize>(
+    items: Vec<T>,
+    limit: usize,
+    context: &CursorContext,
+    last: Option<&SortKey>,
+    key: impl Fn(&T) -> SortKey,
+    extra_item_bytes: usize,
+) -> Result<(Vec<T>, Option<String>), ValidationError> {
     let mut page = Vec::new();
     let mut bytes = 2; // The surrounding array brackets count toward the bound.
     let mut last_returned = None;
@@ -392,7 +486,7 @@ pub(crate) fn cut_page<T: Serialize>(
         let item_bytes = serde_json::to_vec(&item)
             .expect("serializable page item")
             .len();
-        let additional = item_bytes + usize::from(!page.is_empty());
+        let additional = item_bytes + extra_item_bytes + usize::from(!page.is_empty());
         if page.len() == limit || bytes + additional > MAX_PAGE_BYTES {
             let last = last_returned.ok_or_else(|| {
                 ValidationError::new("items", "item exceeds normalized item caps")
@@ -418,6 +512,33 @@ mod tests {
     };
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use serde_json::{json, Value};
+
+    #[test]
+    fn organizer_revision_is_optional_bounded_and_only_accepted_by_keyed_readers() {
+        let scope = validate_scope(Token::Reminders, &json!({"list":["bound"]})).unwrap();
+        let args = validate_args(Token::Reminders, "reminders.get", &json!({"id":"one"})).unwrap();
+        let item = Reminder {
+            id: "one".into(),
+            list: "bound".into(),
+            ..Default::default()
+        };
+        let original = json!({"item":item});
+        let validate =
+            |value| validate_result(Token::Reminders, "reminders.get", &args, &scope, value);
+        assert_eq!(validate(original.clone()).unwrap(), original);
+        for revision in [Value::Null, json!(""), json!("é".repeat(65)), json!(5)] {
+            let mut value = original.clone();
+            value["item"]["revision"] = revision;
+            assert!(validate(value).is_err());
+        }
+        let mut value = original;
+        value["item"]["revision"] = json!("é".repeat(64));
+        if cfg!(organizer_changes_reviewed) {
+            assert_eq!(validate(value.clone()).unwrap(), value);
+        } else {
+            assert!(validate(value).is_err());
+        }
+    }
 
     fn scoped(mut item: Item, container: &str) -> TaggedItem {
         match &mut item {

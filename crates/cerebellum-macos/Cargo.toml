@@ -11,6 +11,7 @@ default = ["computer-use"]
 # Keep desktop frameworks out of helpers that build without default features.
 computer-use = ["dep:block2", "objc2/exception", "dep:objc2-app-kit", "dep:objc2-core-graphics", "objc2-foundation/default", "dep:objc2-screen-capture-kit", "objc2-core-foundation/default"]
 ability-pim = ["dep:block2", "dep:objc2", "dep:objc2-contacts", "dep:objc2-event-kit", "dep:objc2-foundation"]
+organizer-readings = ["ability-pim", "objc2-contacts/CNPostalAddress", "objc2-event-kit/EKAlarm", "objc2-event-kit/EKParticipant", "objc2-event-kit/EKStructuredLocation"]
 ability-fda = ["dep:rusqlite"]
 # Exposes permission-skip helpers only when a dependent test target opts in.
 test-support = []

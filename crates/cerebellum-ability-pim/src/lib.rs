@@ -26,6 +26,9 @@ use cerebellum_macos::{
 };
 use serde_json::Value;
 
+#[cfg(organizer_changes_reviewed)]
+mod revisions;
+
 type Result<T> = std::result::Result<T, ErrorCode>;
 const FAILED: ErrorCode = ErrorCode::AbilitySourceFailed;
 const NOT_FOUND: ErrorCode = ErrorCode::AbilityItemNotFound;
@@ -184,6 +187,16 @@ impl<F: PimFramework> Store for PimStore<F> {
                 }
                 let (min, max) = event_date_bounds();
                 let bounds = (unix_ms(min).ok_or(FAILED)?, unix_ms(max).ok_or(FAILED)?);
+                #[cfg(organizer_changes_reviewed)]
+                {
+                    revisions::event_reply(op, &args, &scope, zone, bounds, |from, to| {
+                        calendars
+                            .iter()
+                            .flat_map(move |(_, c)| c.occurrences_for_revision(from, to))
+                            .collect()
+                    })
+                }
+                #[cfg(not(organizer_changes_reviewed))]
                 event_call(op, &args, &scope, zone, bounds, |from, to| {
                     calendars
                         .iter()
@@ -191,13 +204,10 @@ impl<F: PimFramework> Store for PimStore<F> {
                 })
             }
             Token::Reminders => {
+                let store = self.0.event_store();
                 let lists = bound_calendars(
                     &scope,
-                    self.0
-                        .event_store()
-                        .reminder_lists()
-                        .into_iter()
-                        .map(|c| (c.reading(), c)),
+                    store.reminder_lists().into_iter().map(|c| (c.reading(), c)),
                 )?;
                 let zone = system_zone()?;
                 if op == "lists.list" {
@@ -207,6 +217,13 @@ impl<F: PimFramework> Store for PimStore<F> {
                 for (_, list) in lists {
                     readings.extend(list.reminders().map_err(|_| FAILED)?.ok_or(FAILED)?);
                 }
+                #[cfg(organizer_changes_reviewed)]
+                {
+                    revisions::reminder_reply(op, &args, &scope, zone, readings, |id| {
+                        store.reminder_details(id)
+                    })
+                }
+                #[cfg(not(organizer_changes_reviewed))]
                 reminder_call(op, &args, &scope, zone, readings)
             }
             Token::Contacts => contact_call(self.0.contacts_store(), op, &args, &scope),
@@ -248,6 +265,14 @@ trait ContactSource {
     fn account_readings(&self) -> Result<Vec<ContainerReading>>;
     fn group_accounts(&self, id: &str) -> Result<Vec<ContainerReading>>;
     fn records(&self, container: &ContactContainer) -> Result<Vec<ContactReading>>;
+    #[cfg(organizer_changes_reviewed)]
+    fn member_ids(
+        &self,
+        place: cerebellum_macos::ability_store::MembershipPlace<'_>,
+    ) -> Result<Vec<String>>;
+    #[cfg(organizer_changes_reviewed)]
+    fn details(&self, ids: &[&str])
+        -> Result<Vec<cerebellum_macos::ability_store::ContactDetails>>;
 }
 
 impl ContactSource for ContactsStore {
@@ -269,6 +294,22 @@ impl ContactSource for ContactsStore {
             ContactContainer::Account(account) => self.contacts_in_container(&account.identifier),
         }
         .map_err(|_| FAILED)
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    fn member_ids(
+        &self,
+        place: cerebellum_macos::ability_store::MembershipPlace<'_>,
+    ) -> Result<Vec<String>> {
+        self.member_ids(place).map_err(|_| FAILED)
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    fn details(
+        &self,
+        ids: &[&str],
+    ) -> Result<Vec<cerebellum_macos::ability_store::ContactDetails>> {
+        self.contact_details(ids).map_err(|_| FAILED)
     }
 }
 
@@ -341,6 +382,8 @@ fn contact_call(
     let mut available: BTreeMap<_, _> = contact_containers(source)?
         .map(|container| (container.id(), container))
         .collect();
+    #[cfg(organizer_changes_reviewed)]
+    let place_ids = available.keys().cloned().collect::<Vec<_>>();
     let bound = scope
         .ids()
         .iter()
@@ -384,11 +427,15 @@ fn contact_call(
         }
     }
 
-    if let Some(id) = only_id {
-        get_item(scope, contacts.remove(id).map(Item::Contact))
-    } else {
-        item_page(op, args, scope, contacts.into_values().map(Item::Contact))
+    let items = contacts.into_values().map(Item::Contact).collect();
+    #[cfg(organizer_changes_reviewed)]
+    {
+        revisions::reply(op, args, scope, items, |page| {
+            revisions::contact_revisions(source, &place_ids, scope, page)
+        })
     }
+    #[cfg(not(organizer_changes_reviewed))]
+    item_reply(op, args, scope, items)
 }
 
 fn calendar_choice(calendar: CalendarReading) -> ScopeChoice {
@@ -456,6 +503,21 @@ fn item_page(
     serde_json::to_value(page).map_err(|_| FAILED)
 }
 
+#[cfg(any(test, not(organizer_changes_reviewed)))]
+fn item_reply(
+    op: &str,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    items: Vec<Item>,
+) -> Result<Value> {
+    if args.as_json()["id"].is_string() {
+        get_item(scope, items.into_iter().next())
+    } else {
+        item_page(op, args, scope, items)
+    }
+}
+
+#[cfg(any(test, not(organizer_changes_reviewed)))]
 fn get_item(scope: &BoundScope, item: Option<Item>) -> Result<Value> {
     let item = scoped_get(scope, item.map(TaggedItem::from_item))
         .map_err(|_| FAILED)?
@@ -538,6 +600,7 @@ fn project_event(
     Ok(Item::Event(item))
 }
 
+#[cfg(any(test, not(organizer_changes_reviewed)))]
 fn event_call<I: Iterator<Item = EventReading>>(
     op: &str,
     args: &ValidatedArgs,
@@ -546,6 +609,22 @@ fn event_call<I: Iterator<Item = EventReading>>(
     bounds: (i64, i64),
     query: impl FnOnce(i64, i64) -> I,
 ) -> Result<Value> {
+    item_reply(
+        op,
+        args,
+        scope,
+        event_items(op, args, scope, zone, bounds, query)?,
+    )
+}
+
+fn event_items<I: Iterator<Item = EventReading>>(
+    op: &str,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    zone: SourceTimeZone,
+    bounds: (i64, i64),
+    query: impl FnOnce(i64, i64) -> I,
+) -> Result<Vec<Item>> {
     if op == "events.get" {
         let id = args.as_json()["id"].as_str().ok_or(FAILED)?;
         let (series, original) = parse_occurrence_id(id).map_err(|_| NOT_FOUND)?;
@@ -566,10 +645,7 @@ fn event_call<I: Iterator<Item = EventReading>>(
                 .take()
                 .filter(|id| scope.contains(id))
             {
-                return get_item(
-                    scope,
-                    Some(project_event(event, zone, calendar, id.to_owned())?),
-                );
+                return Ok(vec![project_event(event, zone, calendar, id.to_owned())?]);
             }
         }
         return Err(NOT_FOUND);
@@ -593,7 +669,7 @@ fn event_call<I: Iterator<Item = EventReading>>(
             items.push(project_event(event, zone, calendar, id)?);
         }
     }
-    item_page(op, args, scope, items)
+    Ok(items)
 }
 
 fn reminder_due(due: DueDateComponents) -> Result<ReminderDue> {
@@ -641,6 +717,7 @@ fn project_reminder(reading: ReminderReading, zone: SourceTimeZone, list: String
     }))
 }
 
+#[cfg(any(test, not(organizer_changes_reviewed)))]
 fn reminder_call(
     op: &str,
     args: &ValidatedArgs,
@@ -648,6 +725,20 @@ fn reminder_call(
     zone: SourceTimeZone,
     readings: impl IntoIterator<Item = ReminderReading>,
 ) -> Result<Value> {
+    item_reply(
+        op,
+        args,
+        scope,
+        reminder_items(args, scope, zone, readings)?,
+    )
+}
+
+fn reminder_items(
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    zone: SourceTimeZone,
+    readings: impl IntoIterator<Item = ReminderReading>,
+) -> Result<Vec<Item>> {
     let requested = args.as_json().get("id").and_then(Value::as_str);
     let mut items = Vec::new();
     for mut reading in readings {
@@ -660,7 +751,7 @@ fn reminder_call(
         };
         if let Some(id) = requested {
             if reading.identifier == id {
-                return get_item(scope, Some(project_reminder(reading, zone, list)?));
+                return Ok(vec![project_reminder(reading, zone, list)?]);
             }
         } else if args.include_completed() || !reading.completed {
             items.push(project_reminder(reading, zone, list)?);
@@ -669,7 +760,7 @@ fn reminder_call(
     if requested.is_some() {
         Err(NOT_FOUND)
     } else {
-        item_page(op, args, scope, items)
+        Ok(items)
     }
 }
 
@@ -782,6 +873,22 @@ mod contacts_setup_tests {
                 "g:neighbor" | "a:neighbor" => vec![neighbor()],
                 _ => panic!("invented container: {id}"),
             })
+        }
+
+        #[cfg(organizer_changes_reviewed)]
+        fn member_ids(
+            &self,
+            _: cerebellum_macos::ability_store::MembershipPlace<'_>,
+        ) -> Result<Vec<String>> {
+            Err(FAILED)
+        }
+
+        #[cfg(organizer_changes_reviewed)]
+        fn details(
+            &self,
+            _: &[&str],
+        ) -> Result<Vec<cerebellum_macos::ability_store::ContactDetails>> {
+            Err(FAILED)
         }
     }
 
