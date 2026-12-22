@@ -311,6 +311,8 @@ pub use launch::{
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use macos::fronted_visibility::unobscured_window_visibility;
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
+pub use macos::responsible_desk_identity;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use macos::{
     activate_application, activate_application_while, application_bundle_path, capture_window,

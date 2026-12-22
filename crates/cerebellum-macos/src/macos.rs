@@ -125,19 +125,23 @@ pub fn establish_window_server_connection() {
 /// "we could not establish who holds the grant" and "we hold it" are opposite
 /// answers.
 pub fn responsible_process() -> Option<String> {
+    executable_path(responsible_process_id()?)
+}
+
+fn responsible_process_id() -> Option<u32> {
     let self_pid = std::process::id() as c_int;
     // SAFETY: takes a pid by value and returns a pid. No pointers involved.
     let responsible = unsafe { responsibility_get_pid_responsible_for_pid(self_pid) };
-    if responsible <= 0 {
-        return None;
-    }
+    (responsible > 0).then_some(responsible as u32)
+}
 
+fn executable_path(pid: u32) -> Option<String> {
     let mut buffer = vec![0 as c_char; PROC_PIDPATHINFO_MAXSIZE];
     // SAFETY: the buffer is owned here, and its true capacity is passed, so the
     // call cannot write past it. The value written is a NUL-terminated path.
     let written = unsafe {
         proc_pidpath(
-            responsible,
+            pid as c_int,
             buffer.as_mut_ptr(),
             PROC_PIDPATHINFO_MAXSIZE as c_uint,
         )
@@ -152,6 +156,19 @@ pub fn responsible_process() -> Option<String> {
         .to_str()
         .ok()
         .map(str::to_owned)
+}
+
+/// Read the path and signing identifier for the same TCC attribution PID.
+#[cfg(feature = "desk-probe")]
+pub fn responsible_desk_identity() -> (Option<String>, Option<String>) {
+    let Some(pid) = responsible_process_id() else {
+        return (None, None);
+    };
+    let path = executable_path(pid);
+    let identifier = crate::code_signing::process_signing_identifier(pid, Duration::from_secs(2))
+        .ok()
+        .flatten();
+    (path, identifier)
 }
 
 /// The application bundle a running process belongs to: its executable's

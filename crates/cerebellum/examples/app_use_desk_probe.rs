@@ -2,8 +2,8 @@
 //! in a covered app, and what the module and the agent-cursor helper cost
 //! once the agent is idle.
 //!
-//! Run it only with the person present and their approval, on an unlocked
-//! Mac, after building the module binary it uses as the cursor helper:
+//! Run the full probe only with the person present and their approval, on an
+//! unlocked Mac, after building the module binary it uses as the cursor helper:
 //!
 //! ```text
 //! cargo build -p cerebellum --features desk-probe --bin ck-cerebellum --example app_use_desk_probe
@@ -19,6 +19,9 @@
 //! for its permission grants, then checks Accessibility, Screen Recording and
 //! Input Monitoring without prompting. A missing permission exits 2; grant it
 //! to the printed executable in System Settings before retrying.
+//! Pass `--check-permissions` by itself through `disclaim_launch` to report
+//! those grants and the responsible program's signing identifier without
+//! opening any windows or creating a journal.
 //!
 //! The probe is its own scratch module: it builds a computer plane in this
 //! process with an isolated journal, never talks to the running daemon, and
@@ -103,6 +106,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 const APPROVAL_FLAG: &str = "--approve-desk-probe";
+const CHECK_PERMISSIONS_FLAG: &str = "--check-permissions";
 /// A helper invocation is not permission to run the desk probe.
 #[cfg(test)]
 const HELPER_FLAG: &str = "--agent-cursor";
@@ -426,6 +430,16 @@ fn approved(arguments: impl IntoIterator<Item = String>) -> bool {
         .any(|argument| argument == APPROVAL_FLAG)
 }
 
+fn permission_check_only(arguments: &[String]) -> Result<bool, &'static str> {
+    match arguments {
+        [arg] if arg == CHECK_PERMISSIONS_FLAG => Ok(true),
+        _ if arguments.iter().any(|arg| arg == CHECK_PERMISSIONS_FLAG) => {
+            Err("--check-permissions must be used by itself")
+        }
+        _ => Ok(false),
+    }
+}
+
 const TCC_PERMISSIONS: [&str; 3] = ["Accessibility", "Screen Recording", "Input Monitoring"];
 
 /// Decide from non-prompting answers alone, without consulting macOS or
@@ -487,7 +501,9 @@ fn desk_preflight(operation: impl FnOnce() -> i32) -> i32 {
         fn CGPreflightListenEventAccess() -> bool;
     }
 
-    let responsible = cerebellum_macos::responsible_process().unwrap_or_else(|| {
+    println!("PROBE PID: {}", std::process::id());
+    let (path, identifier) = cerebellum_macos::responsible_desk_identity();
+    let responsible = path.unwrap_or_else(|| {
         format!(
             "<unknown responsible process; probe executable: {}>",
             std::env::current_exe()
@@ -496,6 +512,10 @@ fn desk_preflight(operation: impl FnOnce() -> i32) -> i32 {
         )
     });
     println!("TCC responsible executable: {responsible}");
+    println!(
+        "TCC signing identifier: {}",
+        identifier.as_deref().unwrap_or("<unavailable>")
+    );
     // These three calls only inspect the current grants; none requests access.
     let answers = unsafe {
         [
@@ -1078,9 +1098,25 @@ fn visible_previews(windows: &[ListedWindow], helper: i32) -> usize {
 }
 
 fn main() {
+    let arguments: Vec<_> = std::env::args().skip(1).collect();
+    match permission_check_only(&arguments) {
+        Ok(false) => {}
+        Ok(true) => {
+            #[cfg(target_os = "macos")]
+            std::process::exit(desk_preflight(|| 0));
+            #[cfg(not(target_os = "macos"))]
+            {
+                eprintln!("UNMEASURABLE: macOS permission preflight required");
+                std::process::exit(2);
+            }
+        }
+        Err(reason) => {
+            eprintln!("REFUSED: {reason}");
+            std::process::exit(2);
+        }
+    }
     #[cfg(target_os = "macos")]
     {
-        let arguments: Vec<_> = std::env::args().skip(1).collect();
         let mut arms = DeskArm::MODES
             .into_iter()
             .filter(|(flag, _, _)| arguments.iter().any(|arg| arg == flag));
@@ -1112,7 +1148,8 @@ fn main() {
             }));
         }
         if let Some((_, arm, log_name)) = selected {
-            let Some(data_home) = covered_picture_probe::open_log(approved(arguments), log_name)
+            let Some(data_home) =
+                covered_picture_probe::open_log(approved(arguments.iter().cloned()), log_name)
             else {
                 std::process::exit(2);
             };
@@ -1123,7 +1160,7 @@ fn main() {
             std::process::exit(desk_preflight(|| desk::run(false, Some((arm, &data_home)))));
         }
     }
-    if !approved(std::env::args().skip(1)) {
+    if !approved(arguments.iter().cloned()) {
         eprintln!(
             "REFUSED: this probe fronts a scratch application on the person's screen and \
              draws the agent cursor. Run it only with the person present and their approval, \
@@ -1133,12 +1170,7 @@ fn main() {
     }
     #[cfg(target_os = "macos")]
     std::process::exit(desk_preflight(|| {
-        desk::run(
-            std::env::args()
-                .skip(1)
-                .any(|argument| argument == BASELINE_FLAG),
-            None,
-        )
+        desk::run(arguments.iter().any(|arg| arg == BASELINE_FLAG), None)
     }));
     #[cfg(not(target_os = "macos"))]
     {
@@ -3516,6 +3548,24 @@ mod desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_check_mode_cannot_select_an_arm() {
+        assert_eq!(permission_check_only(&[]), Ok(false));
+        assert_eq!(permission_check_only(&["--cancel-drag".into()]), Ok(false));
+        assert_eq!(
+            permission_check_only(&[CHECK_PERMISSIONS_FLAG.into()]),
+            Ok(true)
+        );
+        for flag in [
+            "--cancel-drag",
+            "--approve-desk-probe",
+            CHECK_PERMISSIONS_FLAG,
+        ] {
+            assert!(permission_check_only(&[CHECK_PERMISSIONS_FLAG.into(), flag.into()]).is_err());
+            assert!(permission_check_only(&[flag.into(), CHECK_PERMISSIONS_FLAG.into()]).is_err());
+        }
+    }
     use serde_json::json;
 
     const PERSON: i32 = 100;
