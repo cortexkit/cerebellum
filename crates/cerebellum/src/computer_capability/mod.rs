@@ -49,6 +49,8 @@ use cerebellum_computer::platform::AccessibilityElementName;
 #[cfg(target_os = "macos")]
 pub(crate) type NativeComputerPlatformDriver = cerebellum_computer::platform::MacOs26PlatformDriver;
 #[cfg(all(target_os = "macos", test))]
+mod stopped_typing_tests;
+#[cfg(all(target_os = "macos", test))]
 pub(crate) mod turn_stop_driver;
 #[cfg(target_os = "windows")]
 pub(crate) type NativeComputerPlatformDriver = cerebellum_computer::platform::WindowsPlatformDriver;
@@ -2074,6 +2076,14 @@ where
             return unposted(synthetic_dispatch_refusal(&DispatchError::AuditUnavailable));
         };
         let ticket = self.track_held_input(held_press, &work);
+        // Whether a cancelled dispatch may say in the call's stop reply how
+        // many posts returned. Only input posted to the application's own
+        // process may: a temporary front also owes a restore, whose result
+        // the reply reports, a field replacement is a write_text call, and
+        // Linux types through the keyboard the whole session shares.
+        let reports_stopped_typing = bracket_bound.is_none() && replacement.is_none();
+        #[cfg(target_os = "linux")]
+        let reports_stopped_typing = reports_stopped_typing && self.linux_session.is_none();
 
         // Posting is synchronous and may take seconds. Keep the frame reader
         // runnable even on a single-thread runtime so Cancel can set the signal.
@@ -2137,6 +2147,11 @@ where
             #[cfg(not(target_os = "linux"))]
             let dispatched = dispatcher.dispatch(&mut token, identity, request);
             own_input.end_posting(posting);
+            if let (true, Err(DispatchError::Cancelled { posts_returned, .. }), Some(terminal)) =
+                (reports_stopped_typing, &dispatched, &dispatch_work.terminal)
+            {
+                terminal.report_stopped_typing(*posts_returned);
+            }
             // Released first; only then may the previous application come
             // back, since a key still held would land on it.
             let cutoff = driver_hooks.as_ref().and_then(fronting::CellHooks::cutoff);
