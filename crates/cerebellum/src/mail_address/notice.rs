@@ -2,46 +2,132 @@
 
 use serde::Serialize;
 
-use super::{cursor, reads::Reader, SourceError};
+use super::{
+    notice_cursor::{MailHash, Memory, Pass, MAX_SEEN},
+    page::{Direction, Entry, PageQuery},
+    reads::Reader,
+    visible::is_visible,
+    SourceError,
+};
+
+/// How long before the newest mail of a pass a mail can arrive late and still be
+/// reported as new.
+const WINDOW_SECONDS: i64 = 48 * 60 * 60;
+/// The most new mail one check counts.
+const MAX_COUNT: u32 = 50;
 
 /// The whole successful reply. It says nothing about who wrote or what about:
 /// the automation doesn't need that, and it comes from strangers.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub(super) struct NewMail {
     pub address: String,
     /// What the next check continues from. Nothing else remembers it.
     pub cursor: String,
     /// The new mail this check found, never a running total.
     pub count: u32,
-    /// There is more to look at, so another check should follow at once.
+    /// There is more to look at, so another check should follow at once. This
+    /// can come with a count of 0.
     pub more: bool,
+    /// The given cursor was of no use, so what was counted with it no longer
+    /// counts either.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reset: bool,
 }
 
 /// Looks for mail to the reader's address that no earlier check has counted.
 ///
-/// This doesn't count yet. It asks whether Mail can be read, reports no new mail
-/// and returns a cursor that only names the permission. The finished check has to
-/// - go over all inboxes from the oldest time that can still be new, up to the
-///   second in which the check began, oldest first, and continue behind the
-///   cursor's position if an earlier check stopped on the way;
-/// - count each matching mail once and remember it in the cursor;
-/// - count nothing on the first pass, whose mail was there before;
-/// - stop with `more` once it has counted 50 mails, looked at as many as one
-///   call may, or has no time for another page;
-/// - start over, and say so in the reply, if the cursor isn't one of its own or
-///   belongs to another permission.
+/// A pass goes over all inboxes from the floor up to its bound, oldest first,
+/// and can take several checks. The next pass starts at the floor again, not
+/// behind the last mail, and so finds mail that arrived late.
 ///
-/// The caller has checked the permission and checks it again before the result
-/// leaves. An error never comes with a count or a cursor.
+/// `call_second` is the second in which the call began. The caller has checked
+/// the permission and checks it again before the result leaves. An error never
+/// comes with a count or a cursor.
 pub(super) async fn check(
     reader: &Reader<'_>,
-    _cursor: Option<&str>,
+    cursor: Option<&str>,
+    call_second: i64,
 ) -> Result<NewMail, SourceError> {
+    let known = cursor.map(|cursor| Memory::decode(&reader.grant, cursor));
+    let reset = matches!(known, Some(None));
+    let mut memory = known.flatten().unwrap_or_else(|| Memory {
+        floor: call_second.saturating_sub(WINDOW_SECONDS),
+        seen: Default::default(),
+        pass: Some(Pass::begin(true, call_second)),
+    });
+    let mut pass = memory
+        .pass
+        .take()
+        .unwrap_or_else(|| Pass::begin(false, call_second));
+
     reader.check_state().await?;
+    let mut count = 0;
+    let mut looked_at = 0;
+    let more = loop {
+        let query = PageQuery {
+            direction: Direction::OldestFirst,
+            oldest_second: Some(memory.floor),
+            newest_second: Some(pass.bound.saturating_sub(1)),
+            after: pass.position,
+            limit: reader.limits.page.min(reader.limits.scan - looked_at),
+        };
+        let page = reader.worker.page(query, reader.next_question()).await?;
+        let mut processed = 0;
+        for entry in page.entries() {
+            match entry {
+                Entry::Readable(mail) if is_visible(mail, reader.address) => {
+                    let hash = MailHash::new(&reader.grant, mail);
+                    let second = mail.key.received_second;
+                    if let Some(newest) = memory.seen.get_mut(&hash) {
+                        *newest = second.max(*newest);
+                    } else {
+                        // The cursor has no room for another mail when
+                        // MAX_SEEN is reached. The check stops there, and so
+                        // would the next one, so the pass can't end yet. The
+                        // rule still to build: count this mail, move the floor
+                        // to the second after the oldest remembered mail,
+                        // forget all mail older than the floor and go on.
+                        if memory.seen.len() == MAX_SEEN || count == MAX_COUNT {
+                            break;
+                        }
+                        memory.seen.insert(hash, second);
+                        count += u32::from(!pass.first);
+                    }
+                }
+                _ => {}
+            }
+            let met = entry.position().map(|position| position.received_second);
+            pass.newest_second = pass.newest_second.max(met);
+            processed += 1;
+        }
+        let progress = page.progress(processed)?;
+        pass.position = progress.position;
+        // Also passes unreadable mail that has no position of its own.
+        let met = progress.position.map(|position| position.received_second);
+        pass.newest_second = pass.newest_second.max(met);
+        if progress.end {
+            break false;
+        }
+        looked_at += page.looked_at();
+        if processed < page.looked_at()
+            || looked_at >= reader.limits.scan
+            || !reader.has_time_for(1)
+        {
+            break true;
+        }
+    };
+    if more {
+        memory.pass = Some(pass);
+    } else if let Some(newest) = pass.newest_second {
+        let floor = memory.floor.max(newest.saturating_sub(WINDOW_SECONDS));
+        memory.floor = floor;
+        memory.seen.retain(|_, second| *second >= floor);
+    }
     Ok(NewMail {
         address: reader.address.to_owned(),
-        cursor: cursor::encode_notice(&reader.grant),
-        count: 0,
-        more: false,
+        cursor: memory.encode(&reader.grant),
+        count,
+        more,
+        reset,
     })
 }

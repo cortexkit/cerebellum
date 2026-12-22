@@ -112,6 +112,9 @@ pub(crate) async fn handle(
         deadline: crate::call_context::CALL_DEADLINE
             .try_with(|end| *end)
             .unwrap_or(started + CALL_LIMIT),
+        began_second: (crate::wall_clock_ms() / 1_000)
+            .try_into()
+            .unwrap_or(i64::MAX),
     };
     let mut permission = None;
     let result = call.run(arguments, &mut permission).await;
@@ -159,6 +162,8 @@ struct Call<'a> {
     planes: &'a Planes,
     gate: Arc<TerminalArbiter>,
     deadline: Instant,
+    /// By this computer's clock, which mail's received times are compared with.
+    began_second: i64,
 }
 
 impl Call<'_> {
@@ -190,7 +195,7 @@ impl Call<'_> {
             address,
             grant: GrantDigest::new(guard.agent_id(), address, guard.granted_at_ms()),
             call_end: Some(self.deadline.into_std()),
-            limits: Limits::default(),
+            limits: Limits::of_a_check(),
         };
         // Dropping the check also gives up its place in front of Mail, so an
         // ended call or a permission taken away never starts another question.
@@ -198,7 +203,7 @@ impl Call<'_> {
             biased;
             _ = self.gate.watch_reply() => return Err(Failure::Stopped),
             reason = guard.wait_for_refusal() => return Err(ended(reason)),
-            result = notice::check(&reader, cursor) => result,
+            result = notice::check(&reader, cursor, self.began_second) => result,
         };
         guard.check().map_err(ended)?;
         result.map_err(|error| Failure::Reply(error.reply()))

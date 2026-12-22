@@ -14,6 +14,9 @@ use super::{
 
 /// How long one question to Mail may take, waiting for the worker included.
 const QUESTION_LIMIT: Duration = Duration::from_secs(10);
+/// The same for a check for new mail, whose call has only 10 seconds in all. It
+/// is enough for a page, and leaves time for another one if Mail is quick.
+const CHECK_QUESTION_LIMIT: Duration = Duration::from_secs(4);
 /// Kept free at the end of a call, so that a Mail that doesn't answer still
 /// ends in a reply and a journal entry instead of the call's own timeout.
 const REPLY_RESERVE: Duration = Duration::from_millis(500);
@@ -59,13 +62,14 @@ impl Request {
     }
 }
 
-/// How many mails a call looks at, whether or not they match.
+/// How far a call looks and how long it waits for one answer.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
-    /// In one question to Mail.
+    /// The mails looked at in one question to Mail, whether or not they match.
     pub page: usize,
-    /// In the whole call.
+    /// The same for the whole call.
     pub scan: usize,
+    pub question: Duration,
 }
 
 impl Default for Limits {
@@ -73,6 +77,16 @@ impl Default for Limits {
         Self {
             page: PAGE_SIZE,
             scan: SCAN_LIMIT,
+            question: QUESTION_LIMIT,
+        }
+    }
+}
+
+impl Limits {
+    pub(super) fn of_a_check() -> Self {
+        Self {
+            question: CHECK_QUESTION_LIMIT,
+            ..Self::default()
         }
     }
 }
@@ -95,7 +109,7 @@ impl Reader<'_> {
 
     /// The deadline of a question asked now.
     pub(super) fn next_question(&self) -> Instant {
-        let limit = Instant::now() + QUESTION_LIMIT;
+        let limit = Instant::now() + self.limits.question;
         self.last_question_end().map_or(limit, |end| limit.min(end))
     }
 
@@ -104,7 +118,7 @@ impl Reader<'_> {
     /// something to answer asks only then.
     pub(super) fn has_time_for(&self, questions: u32) -> bool {
         self.last_question_end()
-            .is_none_or(|end| Instant::now() + QUESTION_LIMIT * questions <= end)
+            .is_none_or(|end| Instant::now() + self.limits.question * questions <= end)
     }
 
     /// The state question sends Mail nothing. Asking it first keeps a read from
