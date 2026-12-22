@@ -4,6 +4,92 @@ pub(super) fn is_char(command: &Value) -> bool {
     command["method"] == "Input.dispatchKeyEvent" && command["params"]["type"] == "char"
 }
 
+#[tokio::test]
+async fn type_clear_first_does_not_insert_into_a_blank_editor_mirror() {
+    let fixture = type_field_fixture("text", "");
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.typed_value.clear();
+        state.type_editor_document = Some("old offscreen text".into());
+    }
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let (reply, _) = fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"type","tab":tab,
+        "ref":reference(&snapshot,"Message"),"text":"new","clear_first":true}),
+            "allow_30m",
+        )
+        .await;
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(
+        state.type_editor_document.as_deref(),
+        Some("old offscreen text")
+    );
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["reason"], "type_clear_not_ready", "{reply}");
+    assert_eq!(reply["input_dispatched"], true, "{reply}");
+    assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
+    assert!(
+        reply["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("The clear keys may already have removed"),
+        "{reply}"
+    );
+    assert!(!state
+        .inputs
+        .iter()
+        .any(|method| method == "Input.dispatchKeyEvent(char)"));
+}
+
+#[tokio::test]
+async fn type_clear_first_requires_plain_fields_to_be_empty_too() {
+    for (tag, ignore_delete) in [("textarea", false), ("div", false), ("textarea", true)] {
+        let fixture = type_field_fixture("text", "");
+        {
+            let mut state = fixture.state.lock().unwrap();
+            let target = &mut state.dom_override.as_mut().unwrap()["nodes"][3];
+            target["localName"] = json!(tag);
+            target["nodeName"] = json!(tag.to_ascii_uppercase());
+            if tag == "div" {
+                target["attributes"] = json!(["contenteditable", "true"]);
+            }
+            state.ax_override.as_mut().unwrap()["nodes"][2]["role"]["value"] = json!("textbox");
+            state.type_ignore_clear = ignore_delete;
+        }
+        let tab = fixture.claim(1).await;
+        let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+        let (reply, _) = fixture
+            .call(
+                1,
+                json!({"browser":"user","action":"type","tab":tab,
+            "ref":reference(&snapshot,"Message"),"text":"new","clear_first":true}),
+                "allow_30m",
+            )
+            .await;
+        assert_eq!(
+            reply["outcome"],
+            if ignore_delete {
+                "outcome_unknown"
+            } else {
+                "ok"
+            },
+            "{tag}: {reply}"
+        );
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(state.typed_value, if ignore_delete { "7" } else { "new" });
+        assert_eq!(
+            state
+                .inputs
+                .iter()
+                .any(|method| method == "Input.dispatchKeyEvent(char)"),
+            !ignore_delete
+        );
+    }
+}
+
 fn replacement_fixture(name: &str, role: &str, attrs: Value, frame: &str) -> Fixture {
     let fixture = Fixture::new();
     let mut tree = ax();

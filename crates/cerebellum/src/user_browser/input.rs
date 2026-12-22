@@ -57,9 +57,26 @@ pub(super) async fn input(
     current: &Document,
 ) -> Result<Value, Value> {
     let mut text_attempted = false;
-    let result = input_inner(context, tab, action, args, current, &mut text_attempted).await;
+    let mut clear_attempted = false;
+    let result = input_inner(
+        context,
+        tab,
+        action,
+        args,
+        current,
+        &mut text_attempted,
+        &mut clear_attempted,
+    )
+    .await;
     result.map_err(|mut reply| {
-        if action == "type" && !text_attempted && reply["input_dispatched"] == true
+        if reply["reason"] == "type_clear_not_ready" || clear_attempted && !text_attempted && !navigation_guard::is_blocked(&reply) {
+            if reply["input_dispatched"] == true {
+                reply["outcome"] = json!("outcome_unknown");
+                reply["effect_status"] = json!("effect_indeterminate");
+            }
+            let clear = if clear_attempted { "The clear keys may already have removed text. " } else { "" };
+            reply["remedy"] = json!(format!("Could not confirm the field was cleared. The requested text was not sent. {clear}Take a fresh read and ask the person to select all and delete in separate steps, then type without clear_first."));
+        } else if action == "type" && !text_attempted && reply["input_dispatched"] == true
             && !navigation_guard::is_blocked(&reply)
             && !(reply["reason"] == "type_focus_not_ready" && reply["outcome"] == "outcome_unknown")
         {
@@ -84,6 +101,7 @@ async fn input_inner(
     args: &Value,
     current: &Document,
     text_attempted: &mut bool,
+    clear_attempted: &mut bool,
 ) -> Result<Value, Value> {
     let key = context.key;
     let keyboard = action == "type" || key.is_some();
@@ -519,7 +537,12 @@ async fn input_inner(
                 Some("number" | "email")
             ));
     if keyboard {
-        revision::require_revision(context, revision::PAINT_INPUT_MIN_REVISION).await?;
+        let required = if action == "type" && args["clear_first"] == true {
+            revision::TYPE_CLEAR_MIN_REVISION
+        } else {
+            revision::PAINT_INPUT_MIN_REVISION
+        };
+        revision::require_revision(context, required).await?;
     } else if action == "click" && physical_input {
         revision::require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
     }
@@ -584,15 +607,14 @@ async fn input_inner(
                 steps.push(command("Input.dispatchKeyEvent", key.event(down)));
             }
         } else {
-            let declaration = if args["clear_first"] == true {
-                functions::SELECT
+            if args["clear_first"] == true {
+                steps.push(command(typing::TYPE_CLEAR_STATE_METHOD, json!({})));
             } else {
-                functions::APPEND_CARET
-            };
-            steps.push(command(
-                "Runtime.callFunctionOn",
-                json!({"functionDeclaration":declaration,"returnByValue":true}),
-            ));
+                steps.push(command(
+                    "Runtime.callFunctionOn",
+                    json!({"functionDeclaration":functions::APPEND_CARET,"returnByValue":true}),
+                ));
+            }
             append_typing_steps(
                 &mut steps,
                 args["text"].as_str().expect("validated type text"),
@@ -612,6 +634,7 @@ async fn input_inner(
     let mut download = None;
     let mut after_focus = false;
     let mut selected = None;
+    let mut clear_kind = None;
     let mut settled = false;
     let mut steps = steps.into_iter().peekable();
     while let Some(mut step) = steps.next() {
@@ -685,8 +708,11 @@ async fn input_inner(
             .await
             .map_err(|reply| prior_input(reply, dispatched))?;
         }
+        let clears = step["method"] == typing::TYPE_CLEAR_STATE_METHOD;
         let mut commands = if native_option {
             vec![step]
+        } else if clears {
+            typing::clear_plan(&identity)
         } else if action == "type" && step["method"] == "Runtime.callFunctionOn" {
             if args["clear_first"] != true
                 && matches!(
@@ -759,8 +785,13 @@ async fn input_inner(
             commands
         };
         for step in &mut commands {
-            if typing_command_width(step) > 0
-                || step["method"] == "Input.dispatchKeyEvent" && step["params"]["type"] == "keyDown"
+            if typing_command_width(step) > 0 {
+                step["params"]["focusBackendNodeId"] = json!(identity.backend_node_id);
+                if let Some(kind) = clear_kind.take() {
+                    step["params"]["clearKind"] = json!(kind);
+                }
+            } else if step["method"] == "Input.dispatchKeyEvent"
+                && step["params"]["type"] == "keyDown"
             {
                 step["params"]["focusBackendNodeId"] = json!(identity.backend_node_id);
             }
@@ -781,9 +812,17 @@ async fn input_inner(
             )
             .await;
         *text_attempted |= inserts_text
-            && !matches!(&outcome, Err(reply) if reply["reason"] == "type_focus_not_ready" && reply["input_dispatched"] == false);
+            && !matches!(&outcome, Err(reply) if matches!(reply["reason"].as_str(), Some("type_focus_not_ready" | "type_clear_not_ready")) && reply["input_dispatched"] == false);
+        *clear_attempted |=
+            clears && !matches!(&outcome, Err(reply) if reply["input_dispatched"] == false);
         match outcome {
             Ok(result) => {
+                if clears {
+                    let Some(kind) = typing::cleared_kind(&result.results) else {
+                        return Err(prior_input(refusal("type_clear_not_ready"), true));
+                    };
+                    clear_kind = Some(kind.to_owned());
+                }
                 if result
                     .results
                     .iter()

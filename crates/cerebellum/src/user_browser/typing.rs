@@ -1,6 +1,43 @@
 use super::*;
 
 pub(super) const HAS_FOCUS_METHOD: &str = "Extension.hasFocus";
+pub(super) const TYPE_CLEAR_STATE_METHOD: &str = "Extension.typeClearState";
+pub(super) const PREPARE_TYPE_CLEAR_METHOD: &str = "Extension.prepareTypeClear";
+
+pub(super) fn clear_plan(identity: &BackendNodeIdentity) -> Vec<Value> {
+    let field = || {
+        command(
+            TYPE_CLEAR_STATE_METHOD,
+            json!({"backendNodeId":identity.backend_node_id}),
+        )
+    };
+    let mut commands = vec![
+        input::focus_emulation(),
+        command(
+            PREPARE_TYPE_CLEAR_METHOD,
+            json!({"backendNodeId":identity.backend_node_id}),
+        ),
+    ];
+    // Native controls already have a scoped selection. For a code editor or
+    // a hidden field mirroring editor text, use the renderer's shortcut.
+    for (key, code, vk) in [("a", "KeyA", 65), ("Backspace", "Backspace", 8)] {
+        for event in ["keyDown", "keyUp"] {
+            let mut params = json!({"type":event,"key":key,"code":code,"windowsVirtualKeyCode":vk});
+            if code == "KeyA" {
+                params["modifiers"] = json!({"$result":1,"path":["result","value","modifiers"]});
+            }
+            commands.push(command("Input.dispatchKeyEvent", params));
+        }
+    }
+    commands.push(field());
+    commands
+}
+
+pub(super) fn cleared_kind(results: &[Value]) -> Option<&str> {
+    let before = results.get(1)?.pointer("/result/value/kind")?.as_str()?;
+    let after = results.last()?.pointer("/result/value")?;
+    (after["kind"] == before && after["empty"] == true).then_some(before)
+}
 
 pub(super) async fn confirm_focus(
     context: &Context<'_>,

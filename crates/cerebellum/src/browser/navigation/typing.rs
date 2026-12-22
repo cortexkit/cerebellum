@@ -4,6 +4,8 @@ use crate::browser_type::{
     RecordingAuthorizer, RecordingJournal, TypeDispatch, TypeDriverError, TypeGeometry, TypeTarget,
 };
 
+const TYPE_CLEAR_SOURCE: &str = include_str!("../../../../../extension/type-clear.mjs");
+
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     pub fn type_classified(
         &mut self,
@@ -24,6 +26,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         {
             return Ok(BrowserTypeResult::NotReady {
                 reason_code: "type_attachment_not_ready".into(),
+                command_sent: None,
             });
         }
         let mut adapter = TypeAdapter {
@@ -33,7 +36,8 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             deadline_ms,
             deadline,
             clock,
-            selected: false,
+            selected: None,
+            clear_key_attempted: false,
             runtime_enabled: false,
         };
         let snapshot = match adapter.observe_type_target() {
@@ -46,13 +50,23 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         // the driver. The executor runs here only to re-check the target
         // before and after focus, so it gets throwaway in-memory journal and
         // authorizer stand-ins: no second journal record, no stored text.
-        Ok(BrowserTypeExecutor::execute(
+        let mut result = BrowserTypeExecutor::execute(
             &mut adapter,
             &mut RecordingJournal::default(),
             &mut RecordingAuthorizer::allowing(),
             &snapshot,
             &request,
-        ))
+        );
+        match &mut result {
+            BrowserTypeResult::NotReady {
+                reason_code,
+                command_sent,
+            } if reason_code == "type_clear_not_ready" || adapter.clear_key_attempted => {
+                *command_sent = Some(adapter.clear_key_attempted);
+            }
+            _ => {}
+        }
+        Ok(result)
     }
 }
 
@@ -63,11 +77,27 @@ struct TypeAdapter<'a, IO: CdpPipeIo> {
     deadline_ms: u64,
     deadline: Instant,
     clock: SystemNavigationClock,
-    selected: bool,
+    selected: Option<(String, String)>,
+    clear_key_attempted: bool,
     runtime_enabled: bool,
 }
 
 impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
+    fn type_clear_state(
+        &mut self,
+        object_id: &str,
+        select_native: bool,
+    ) -> Result<Value, TypeDriverError> {
+        let declaration = TYPE_CLEAR_SOURCE.trim_start_matches("export default ");
+        let reply = self.command("Runtime.callFunctionOn", serde_json::json!({"objectId":object_id,"functionDeclaration":declaration,"returnByValue":true,"arguments":[{"value":select_native}]}))?;
+        reply
+            .get("result")
+            .and_then(|result| result.get("value"))
+            .filter(|value| value["kind"].is_string())
+            .cloned()
+            .ok_or_else(|| TypeDriverError::new("type_clear_not_ready"))
+    }
+
     fn verify_focus(&mut self, object_id: &str) -> Result<(), TypeDriverError> {
         let focused = self.command("Runtime.callFunctionOn", serde_json::json!({"objectId":object_id,"functionDeclaration":"function() { return this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this; }","returnByValue":true}))?;
         if focused
@@ -99,6 +129,12 @@ impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
         if self.clock.now() >= self.deadline {
             return Err(TypeDriverError::new("type_deadline_expired"));
         }
+        if method == "Input.dispatchKeyEvent"
+            && matches!(params["key"].as_str(), Some("a" | "Backspace"))
+        {
+            // If Chrome doesn't answer, the key may still have reached the page.
+            self.clear_key_attempted = true;
+        }
         let not_ready = match method {
             "DOM.focus" => "type_focus_not_ready",
             "DOM.resolveNode" => "type_context_not_ready",
@@ -109,14 +145,7 @@ impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
             "Runtime.callFunctionOn"
                 if params["functionDeclaration"]
                     .as_str()
-                    .is_some_and(|function| function.contains("this.select()")) =>
-            {
-                "type_selection_not_ready"
-            }
-            "Runtime.callFunctionOn"
-                if params["functionDeclaration"]
-                    .as_str()
-                    .is_some_and(|function| function.contains("length === 0")) =>
+                    .is_some_and(|function| function.starts_with("function typeClearState(")) =>
             {
                 "type_clear_not_ready"
             }
@@ -273,20 +302,37 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
     }
 
     fn select_type_target_contents(&mut self, _: &str) -> Result<(), TypeDriverError> {
+        // Ask the isolated renderer world for native DOM state. A page's own
+        // JavaScript can wrap value and selection accessors in its main world.
+        let world = self.command("Page.createIsolatedWorld", serde_json::json!({"frameId":self.target.identity.frame_id,"worldName":"cerebellum-type-clear"}))?;
+        let execution_context = world
+            .get("executionContextId")
+            .and_then(Value::as_u64)
+            .filter(|id| *id != 0)
+            .ok_or_else(|| TypeDriverError::new("type_clear_not_ready"))?;
         let resolved = self.command(
             "DOM.resolveNode",
-            serde_json::json!({"backendNodeId":self.target.identity.backend_node_id}),
+            serde_json::json!({"backendNodeId":self.target.identity.backend_node_id,"executionContextId":execution_context}),
         )?;
         let object_id = resolved
             .get("object")
             .and_then(|object| object.get("objectId"))
             .and_then(Value::as_str)
             .ok_or_else(|| TypeDriverError::new("cdp_failure"))?;
-        let selected = self.command("Runtime.callFunctionOn", serde_json::json!({"objectId":object_id,"functionDeclaration":"function() { if (typeof this.select === 'function') { this.select(); } else { const range = this.ownerDocument.createRange(); range.selectNodeContents(this); const selection = this.ownerDocument.getSelection(); selection.removeAllRanges(); selection.addRange(range); } }","returnByValue":true}))?;
-        if selected.contains_key("exceptionDetails") {
-            return Err(TypeDriverError::new("selection_failed"));
+        let state = self.type_clear_state(object_id, true)?;
+        let kind = state["kind"]
+            .as_str()
+            .expect("type_clear_state validates kind");
+        if kind != "field" {
+            let modifiers = state["modifiers"]
+                .as_u64()
+                .filter(|value| matches!(*value, 2 | 4))
+                .ok_or_else(|| TypeDriverError::new("type_clear_not_ready"))?;
+            for event in ["keyDown", "keyUp"] {
+                self.command("Input.dispatchKeyEvent", serde_json::json!({"type":event,"key":"a","code":"KeyA","windowsVirtualKeyCode":65,"modifiers":modifiers}))?;
+            }
         }
-        self.selected = true;
+        self.selected = Some((object_id.into(), kind.into()));
         Ok(())
     }
 
@@ -303,16 +349,18 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
             .and_then(Value::as_str)
             .ok_or_else(|| TypeDriverError::new("cdp_failure"))?;
         self.verify_focus(object_id)?;
-        if self.selected {
+        if let Some((clear_object_id, kind)) = self.selected.take() {
             self.command("Input.dispatchKeyEvent", serde_json::json!({"type":"keyDown","key":"Backspace","code":"Backspace","windowsVirtualKeyCode":8}))?;
             self.command("Input.dispatchKeyEvent", serde_json::json!({"type":"keyUp","key":"Backspace","code":"Backspace","windowsVirtualKeyCode":8}))?;
-            let empty = self.command("Runtime.callFunctionOn", serde_json::json!({"objectId":object_id,"functionDeclaration":"function() { return (typeof this.value === 'string' ? this.value : this.textContent).length === 0; }","returnByValue":true}))?;
-            if empty
-                .get("result")
-                .and_then(|result| result.get("value"))
-                .and_then(Value::as_bool)
-                != Some(true)
+            if kind != "field"
+                && !crate::browser_type::browser_type_dispatch_eligible(
+                    &self.observe_type_target()?,
+                )
             {
+                return Err(TypeDriverError::new("classification_changed"));
+            }
+            let readback = self.type_clear_state(&clear_object_id, false)?;
+            if readback["kind"] != kind || readback["empty"] != true {
                 return Err(TypeDriverError::new("type_clear_not_ready"));
             }
         } else if matches!(

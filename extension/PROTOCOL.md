@@ -310,6 +310,8 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Extension.settle` (local read-only pseudo-command; extension contract revision 11)
 - `Extension.frameRects` (local read-only screenshot geometry check)
 - `Extension.hasFocus` (frame-scoped keyboard focus check, contract revision 25)
+- `Extension.prepareTypeClear` (guarded scoped native selection or select-all shortcut choice, contract revision 37)
+- `Extension.typeClearState` (frame-scoped empty-field check, contract revision 37)
 - `Extension.chooseNativeOption` (frame-scoped input, described below)
 
 `Extension.chooseNativeOption` requires a verified frame scope and exactly
@@ -337,6 +339,16 @@ focus sample in the same plan. A false
 sample refuses with `type_focus_not_ready` before sending text or either key
 event, including the End pair used to set a number or email field's caret.
 A preparatory `Extension.hasFocus` sample cannot substitute for this check.
+`Extension.typeClearState` takes the same frame and backend node binding. In
+an isolated world it returns a field kind, an emptiness boolean and the
+renderer's select-all modifier, not any of the field text. `Extension.prepareTypeClear`
+takes the same binding and selects only the contents of an ordinary field. A
+`KeyA` pair that references its `result.value.modifiers` is skipped if the
+ordinary field was already selected. Otherwise the editor receives its
+platform's select-all shortcut before Backspace. Guarded
+typing can attach the returned `clearKind` to the first character or neutral
+editor key so the extension refuses with `type_clear_not_ready` if the field
+has refilled or changed kind since the clear. `clearKind` is never sent to CDP.
 
 There is no await between evaluating the returned focus sample (with final
 synchronous guard checks) and submitting the insertion or key-down. Focus can

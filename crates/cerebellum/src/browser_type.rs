@@ -338,11 +338,21 @@ pub enum StaleReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserTypeResult {
     Ok,
-    InvalidRequest { field: String, reason_code: String },
-    StaleSnapshot { reason: StaleReason },
+    InvalidRequest {
+        field: String,
+        reason_code: String,
+    },
+    StaleSnapshot {
+        reason: StaleReason,
+    },
     AuthorizationDenied,
-    NotReady { reason_code: String },
-    InternalError { reason_code: String },
+    NotReady {
+        reason_code: String,
+        command_sent: Option<bool>,
+    },
+    InternalError {
+        reason_code: String,
+    },
 }
 
 impl BrowserTypeResult {
@@ -364,8 +374,15 @@ impl BrowserTypeResult {
                 "outcome": "authorization_denied",
                 "detail": { "reason": "no_grant" }
             }),
-            Self::NotReady { reason_code } => {
-                json!({"outcome":"type_not_ready","detail":{"reason_code":reason_code}})
+            Self::NotReady {
+                reason_code,
+                command_sent,
+            } => {
+                let mut detail = json!({"reason_code":reason_code});
+                if let Some(sent) = command_sent {
+                    detail["command_sent"] = json!(sent);
+                }
+                json!({"outcome":"type_not_ready","detail":detail})
             }
             Self::InternalError { reason_code } => json!({
                 "outcome": "internal_error",
@@ -608,6 +625,7 @@ fn driver_failure(error: &TypeDriverError, fallback: &str) -> BrowserTypeResult 
     };
     BrowserTypeResult::NotReady {
         reason_code: reason.into(),
+        command_sent: None,
     }
 }
 

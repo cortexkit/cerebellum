@@ -1,13 +1,31 @@
 use super::*;
 use crate::browser_type::{BrowserTypeResult, TypeDispatch};
 
+pub(super) fn type_not_ready_remedy(reason_code: &str, command_sent: Option<bool>) -> String {
+    if reason_code != "type_clear_not_ready" {
+        return "the typing step in detail.reason_code was not ready; snapshot again and inspect the field before retrying, because earlier input may have reached the page".into();
+    }
+    let warning = if command_sent == Some(true) {
+        "Clear keys may already have removed text. "
+    } else {
+        ""
+    };
+    format!("Could not confirm the field was cleared. The requested text was not sent. {warning}Take a fresh read and ask the person to select all and delete in separate steps, then type without clear_first.")
+}
+
+pub(super) fn type_not_ready_detail(reason_code: &str, command_sent: Option<bool>) -> Value {
+    let mut detail = json!({"reason_code":reason_code});
+    if let Some(sent) = command_sent {
+        detail["command_sent"] = json!(sent);
+    }
+    detail
+}
+
 pub(super) fn check_type_document(
     expected: Option<&CommittedDocument>,
     live: Result<CommittedDocument, crate::browser_session::NavigationDriveError>,
 ) -> Result<(), BrowserError> {
-    let live = live.map_err(|_| BrowserError::TypeNotReady {
-        reason_code: "type_document_not_ready",
-    })?;
+    let live = live.map_err(|_| BrowserError::TypeNotReady("type_document_not_ready", None))?;
     check_snapshot_document(expected, Ok(live))
 }
 
@@ -258,9 +276,8 @@ impl BrowserPlane {
             reason_code: JournalReasonCode::InternalFailure,
         })?;
         operation.finish();
-        let result = result?.map_err(|_| BrowserError::TypeNotReady {
-            reason_code: "type_attachment_not_ready",
-        })?;
+        let result =
+            result?.map_err(|_| BrowserError::TypeNotReady("type_attachment_not_ready", None))?;
         let response = result.to_value();
         if let BrowserTypeResult::Ok = result {
             let response = json!({"outcome":"ok","characters_dispatched":characters});
@@ -294,8 +311,11 @@ impl BrowserPlane {
             BrowserTypeResult::StaleSnapshot { .. } => BrowserError::StaleSnapshot {
                 reason_code: "document_or_target_changed",
             },
-            BrowserTypeResult::NotReady { reason_code } => BrowserError::TypeNotReady {
-                reason_code: match reason_code.as_str() {
+            BrowserTypeResult::NotReady {
+                reason_code,
+                command_sent,
+            } => BrowserError::TypeNotReady(
+                match reason_code.as_str() {
                     "type_runtime_not_ready" => "type_runtime_not_ready",
                     "type_context_not_ready" => "type_context_not_ready",
                     "type_deadline_expired" => "type_deadline_expired",
@@ -309,7 +329,8 @@ impl BrowserPlane {
                     "type_attachment_not_ready" => "type_attachment_not_ready",
                     _ => "type_observation_not_ready",
                 },
-            },
+                command_sent,
+            ),
             BrowserTypeResult::AuthorizationDenied => {
                 map_authorization_error(crate::authorization::AuthorizationError::NoGrant)
             }

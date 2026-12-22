@@ -1,12 +1,12 @@
 import { observerUnavailable } from "./epochs.mjs";
 import { bounded, DEADLINES, Refusal, releaseUnconfirmed } from "./errors.mjs";
-import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
+import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
 import { CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
-import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, frameRangeDownFocus, isCharInput, isMarkedInput, isNeutralEditorKey, isRangeDownKey, requirePaintedFrame } from "./input-frame.mjs";
+import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, frameRangeDownFocus, frameTypeClearState, isCharInput, isMarkedInput, isNeutralEditorKey, isRangeDownKey, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
@@ -97,6 +97,7 @@ export function validatePlan(plan) {
       if (!closed(command, ["method", "params", "frame_id", "session_id", "loader_id"]) || ["frame_id", "session_id", "loader_id"].some(key => key in command && (typeof command[key] !== "string" || !command[key] && key !== "loader_id")) || ["frame_id", "session_id", "loader_id"].some(key => key in command) && !["frame_id", "session_id", "loader_id"].every(key => key in command)) throw new Refusal("invalid_plan", "provide the complete verified frame scope");
       classifyCommand(command);
       const { method, params } = command;
+      if (method === PREPARE_TYPE_CLEAR_METHOD && !plan.navigation_guard) throw new Refusal("invalid_command");
       const keyEvent = method === "Input.dispatchKeyEvent";
       const keyUp = keyEvent && params.type === "keyUp";
       const char = isCharInput(command);
@@ -108,12 +109,15 @@ export function validatePlan(plan) {
       if (plan.navigation_guard && char) {
         const code = typeof params.text === "string" && params.text.codePointAt(0);
         if (!code || code < 32 || code >= 0xD800 && code <= 0xDFFF || [...params.text].length !== 1
-            || !closed(params, ["type", "text", "focusBackendNodeId"])) throw new Refusal("invalid_command");
+            || !closed(params, ["type", "text", "focusBackendNodeId", "clearKind"])) throw new Refusal("invalid_command");
       }
+      if ("clearKind" in params && (!plan.navigation_guard || !Number.isSafeInteger(params.focusBackendNodeId)
+          || !(char || keyEvent && isNeutralEditorKey(params))
+          || !["field", ".CodeMirror", ".cm-editor", ".monaco-editor", ".ace_editor"].includes(params.clearKind))) throw new Refusal("invalid_command");
       if (keyEvent && "commands" in params) {
         const release = plan.commands[index + 1];
         if (!plan.navigation_guard || !isNeutralEditorKey(params)
-            || !closed(params, ["type", "key", "commands", "focusBackendNodeId"])
+            || !closed(params, ["type", "key", "commands", "focusBackendNodeId", "clearKind"])
             || !matchingKeyRelease(command, release) || release.params.key !== "Unidentified"
             || !closed(release.params, ["type", "key"])) throw new Refusal("invalid_command");
       }
@@ -903,7 +907,7 @@ export class Agent {
     let readFailure;
     const hasInput = state.plan.commands.some(command => classifyCommand(command) === "input");
     // A focus result can authorize later input, but taking the sample is not input.
-    const needsInputBaseline = hasInput || state.plan.commands.some(command => command.method === HAS_FOCUS_METHOD);
+    const needsInputBaseline = hasInput || state.plan.commands.some(command => [HAS_FOCUS_METHOD, TYPE_CLEAR_STATE_METHOD].includes(command.method));
     const focusPreparation = state.plan.commands.length === 1 && state.plan.commands[0].method === FOCUS_EMULATION;
     const paintedFrames = new Set();
     const hasRead = state.plan.commands.some(command => ["Accessibility.getFullAXTree", "DOM.getFlattenedDocument", "DOM.getOuterHTML", "Page.captureScreenshot"].includes(command.method));
@@ -925,14 +929,26 @@ export class Agent {
       this.settleClickNavigation(state, true);
       let command = { ...planned, params: resolveParams(planned.params, results) };
       const focusCheck = command.method === HAS_FOCUS_METHOD;
+      const clearState = command.method === TYPE_CLEAR_STATE_METHOD;
+      const prepareClear = command.method === PREPARE_TYPE_CLEAR_METHOD;
       await this.guard(state);
       if (skipLineBreakRelease) {
         skipLineBreakRelease = false;
         results.push({ result: {} });
         continue;
       }
+      // The prepare command selected the ordinary field in the DOM. Only
+      // editor surfaces need the platform select-all key pair.
+      if (command.method === "Input.dispatchKeyEvent" && command.params.code === "KeyA"
+          && command.params.modifiers === 0
+          && planned.params.modifiers?.path?.join(".") === "result.value.modifiers"
+          && state.plan.commands[planned.params.modifiers?.$result]?.method === PREPARE_TYPE_CLEAR_METHOD) {
+        results.push({ result: {} });
+        previousCapture = undefined;
+        continue;
+      }
       const kind = classifyCommand(command);
-      const checkInput = kind === "input" || focusCheck;
+      const checkInput = kind === "input" || focusCheck || clearState;
       const rootRead = kind === "read" && !needsInputBaseline;
       const scope = command.frame_id ? await state.frames.resolve(command, rootRead) : null;
       const target = scope?.target ?? { tabId: state.tabId };
@@ -997,7 +1013,7 @@ export class Agent {
         }
         const popups = (kind === "input" || kind === "navigate") && state.navigationGuard?.popups;
         const { clickTarget, ...mouseParams } = command.method === "Input.dispatchMouseEvent" ? command.params : {};
-        const { focusBackendNodeId, ...keyboardParams } = command.params;
+        const { focusBackendNodeId, clearKind, ...keyboardParams } = command.params;
         const lineBreak = command.method === "Input.dispatchKeyEvent" && isNeutralEditorKey(command.params) && command.params.commands[0] === "insertLineBreak";
         if (focusBackendNodeId !== undefined) command = { ...command, params: keyboardParams };
         if (pressed?.focusBackendNodeId !== undefined) command = { ...command, params: pressed.params };
@@ -1048,7 +1064,13 @@ export class Agent {
                 await this.waitForInputStamp(state, frameId);
                 continue;
               }
-            } else if (!await frameHasFocus(state.frames, scope, planned, focusBackendNodeId)) throw new Refusal("type_focus_not_ready");
+            } else if (clearKind === undefined && !await frameHasFocus(state.frames, scope, planned, focusBackendNodeId)) throw new Refusal("type_focus_not_ready");
+            if (clearKind !== undefined) {
+              // The page can refill after the clear operation finishes. Sample both
+              // focus and emptiness as the final renderer check before typing.
+              const cleared = await frameTypeClearState(state.frames, scope, planned, focusBackendNodeId);
+              if (cleared?.kind !== clearKind || cleared.empty !== true) throw new Refusal("type_clear_not_ready");
+            }
           }
           // Renderer checks are the last awaits before dispatch. A later hint
           // can veto the membership sample; any retry also repeats the renderer check.
@@ -1111,6 +1133,16 @@ export class Agent {
           result = await this.wait(state, command.params.ms);
         } else if (focusCheck) {
           result = { result: { value: await frameHasFocus(state.frames, scope, planned, command.params.backendNodeId) } };
+        } else if (clearState || prepareClear) {
+          let value;
+          if (prepareClear) popups?.noteInput();
+          try {
+            value = await frameTypeClearState(state.frames, scope, planned, command.params.backendNodeId, prepareClear);
+          } finally {
+            if (prepareClear) popups?.noteInput();
+          }
+          if (!value) throw new Refusal("type_clear_not_ready");
+          result = { result: { value } };
         } else if (command.method === "Extension.settle") {
           result = await settlePage(this.chrome, target, command.params, () => this.guard(state),
              { observeTab: (tabId, tab) => this.observeGroupTab(tabId, tab) });

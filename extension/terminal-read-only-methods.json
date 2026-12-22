@@ -18,5 +18,6 @@
   "Runtime.enable",
   "Extension.settle",
   "Extension.frameRects",
-  "Extension.hasFocus"
+  "Extension.hasFocus",
+  "Extension.typeClearState"
 ]

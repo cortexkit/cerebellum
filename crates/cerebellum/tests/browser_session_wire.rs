@@ -4103,6 +4103,7 @@ impl CdpPipeIo for ChromeLikePipe {
                     .unwrap() = true;
                 self.reply(id, json!({}));
             }
+            "Page.createIsolatedWorld" => self.reply(id, json!({"executionContextId":7})),
             "DOM.resolveNode" => {
                 let page = self.typing.as_ref().unwrap();
                 if page.cold_runtime && !*page.runtime_enabled.lock().unwrap() {
@@ -4114,30 +4115,46 @@ impl CdpPipeIo for ChromeLikePipe {
             "Runtime.callFunctionOn" => {
                 let page = self.typing.as_ref().unwrap();
                 let function = command["params"]["functionDeclaration"].as_str().unwrap();
-                let value = if function.contains("this.select()") {
-                    *page.selected.lock().unwrap() = true;
-                    None
-                } else if function.contains("collapse(false)") {
+                if function.starts_with("function typeClearState(") {
+                    if page.fail_clear_probe {
+                        self.reply(id, json!({"result":{"value":null}}));
+                        return Ok(());
+                    }
+                    if page.editor_document.is_none()
+                        && command["params"]["arguments"][0]["value"] == true
+                    {
+                        *page.selected.lock().unwrap() = true;
+                    }
+                    let kind = if page.editor_document.is_some() {
+                        ".cm-editor"
+                    } else {
+                        "field"
+                    };
+                    let empty = page.value.lock().unwrap().is_empty()
+                        && page
+                            .editor_document
+                            .as_ref()
+                            .is_none_or(|document| document.lock().unwrap().is_empty());
+                    self.reply(
+                        id,
+                        json!({"result":{"value":{"kind":kind,"empty":empty,"modifiers":2}}}),
+                    );
+                    return Ok(());
+                }
+                let value = if function.contains("collapse(false)") {
                     assert!(
                         !matches!(page.input_type.as_str(), "number" | "email"),
                         "number and email inputs reject setSelectionRange"
                     );
                     *page.caret.lock().unwrap() = page.value.lock().unwrap().len();
                     *page.selected.lock().unwrap() = false;
-                    Some(true)
-                } else if function.contains("length === 0") {
-                    Some(page.value.lock().unwrap().is_empty())
+                    true
                 } else if function.contains("hasFocus()") {
-                    Some(*page.has_focus.lock().unwrap())
+                    *page.has_focus.lock().unwrap()
                 } else {
-                    Some(true)
+                    true
                 };
-                self.reply(
-                    id,
-                    value
-                        .map(|value| json!({"result":{"type":"boolean","value":value}}))
-                        .unwrap_or_else(|| json!({"result":{"type":"undefined"}})),
-                );
+                self.reply(id, json!({"result":{"type":"boolean","value":value}}));
             }
             "Input.dispatchKeyEvent" => {
                 let page = self.typing.as_ref().unwrap();
@@ -4150,7 +4167,8 @@ impl CdpPipeIo for ChromeLikePipe {
                     if page.blur_after_end {
                         *page.has_focus.lock().unwrap() = false;
                     }
-                } else if command["params"]["type"] == "keyDown"
+                } else if command["params"]["key"] == "Backspace"
+                    && command["params"]["type"] == "keyDown"
                     && *page.selected.lock().unwrap()
                     && !page.ignore_delete
                 {
@@ -4171,6 +4189,9 @@ impl CdpPipeIo for ChromeLikePipe {
                 if *page.selected.lock().unwrap() {
                     value.clear();
                     *caret = 0;
+                }
+                if let Some(document) = &page.editor_document {
+                    document.lock().unwrap().insert_str(*caret, text);
                 }
                 value.insert_str(*caret, text);
                 *caret += text.len();
@@ -10013,6 +10034,8 @@ struct TypePage {
     caret: Arc<Mutex<usize>>,
     selected: Arc<Mutex<bool>>,
     ignore_delete: bool,
+    fail_clear_probe: bool,
+    editor_document: Option<Arc<Mutex<String>>>,
     fail_focus: bool,
     cold_runtime: bool,
     has_focus: Arc<Mutex<bool>>,
@@ -10116,6 +10139,49 @@ async fn wire_type_clear_first_replaces_value() {
         "ok"
     );
     assert_eq!(*value.lock().unwrap(), "replacement");
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn wire_type_clear_first_does_not_insert_into_a_blank_editor_mirror() {
+    let document = Arc::new(Mutex::new("old offscreen text".into()));
+    let (planes, _, commands, reference) = type_fixture(TypePage {
+        editor_document: Some(document.clone()),
+        ..Default::default()
+    })
+    .await;
+    let reply = type_wire(&planes, &reference, "new", true).await;
+    assert_eq!(
+        reply["detail"]["reason_code"], "type_clear_not_ready",
+        "{reply}"
+    );
+    assert_eq!(reply["detail"]["command_sent"], true, "{reply}");
+    assert_eq!(*document.lock().unwrap(), "old offscreen text");
+    assert!(!commands
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|method| method == "Input.insertText"));
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn wire_type_failed_clear_probe_reports_that_no_clear_key_was_sent() {
+    let (planes, _, commands, reference) = type_fixture(TypePage {
+        fail_clear_probe: true,
+        ..Default::default()
+    })
+    .await;
+    let reply = type_wire(&planes, &reference, "new", true).await;
+    assert_eq!(
+        reply["detail"]["reason_code"], "type_clear_not_ready",
+        "{reply}"
+    );
+    assert_eq!(reply["detail"]["command_sent"], false, "{reply}");
+    assert!(!commands.lock().unwrap().iter().any(|method| matches!(
+        method.as_str(),
+        "Input.dispatchKeyEvent" | "Input.insertText"
+    )));
 }
 
 #[tokio::test]

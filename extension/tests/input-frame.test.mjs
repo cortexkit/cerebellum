@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { classifyCommand } from "../commands.mjs";
 import { BrowserEvents } from "../events.mjs";
+import typeClearState from "../type-clear.mjs";
 import { deferred } from "./fake-chrome.mjs";
 import { press, release, setup, turn } from "./harness.mjs";
 
@@ -121,6 +122,73 @@ test("guarded insertion refuses if focus moves after an earlier passing probe", 
   f.chrome.tabs.query = options => { blurred(); return query(options); };
   await assert.rejects(act([insert]), { reason: "type_focus_not_ready" });
   assert.equal(input(f).length, 0);
+});
+
+test("the first character after a clear is refused if the editor refilled", async t => {
+  const { f, act } = await guardedKeyboard(t);
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "Runtime.callFunctionOn" && params.functionDeclaration === typeClearState.toString()) {
+      assert.equal(params.objectId, "isolated-field");
+      return Promise.resolve({ result: { value: { kind: ".cm-editor", empty: false, modifiers: 2 } } });
+    }
+    return send(target, method, params);
+  };
+  const char = { method: "Input.dispatchKeyEvent", params: { type: "char", text: "x", focusBackendNodeId: 31, clearKind: ".cm-editor" } };
+  await assert.rejects(act([char]), { reason: "type_clear_not_ready" });
+  assert.equal(input(f).length, 0);
+});
+
+test("the clear uses a scoped native selection or sends the editor its platform shortcut", async t => {
+  for (const [kind, modifiers] of [["field", 0], [".cm-editor", 2], [".cm-editor", 4]]) {
+    const { f, act } = await guardedKeyboard(t);
+    const send = f.chrome.debugger.sendCommand;
+    const prepare = { method: "Extension.prepareTypeClear", params: { backendNodeId: 31 } };
+    const keys = ["keyDown", "keyUp"].map(type => ({ method: "Input.dispatchKeyEvent", params: {
+      type, key: "a", code: "KeyA", windowsVirtualKeyCode: 65,
+      modifiers: { $result: 1, path: ["result", "value", "modifiers"] },
+      ...(type === "keyDown" ? { focusBackendNodeId: 31 } : {}),
+    } }));
+    f.chrome.debugger.sendCommand = (target, method, params) => {
+      if (method === "Runtime.callFunctionOn" && params.functionDeclaration === typeClearState.toString()) {
+        assert.deepEqual(params.arguments, [{ value: true }]);
+        return Promise.resolve({ result: { value: { kind, empty: false, modifiers } } });
+      }
+      return send(target, method, params);
+    };
+    await act([prepare, ...keys]);
+    assert.deepEqual(input(f).map(call => [call[3].type, call[3].modifiers]), modifiers ? [["keyDown", modifiers], ["keyUp", modifiers]] : []);
+  }
+});
+
+test("a blank editor mirror is not sufficient evidence about its document", () => {
+  class HTMLInputElement {}
+  class HTMLTextAreaElement {}
+  const visible = { getBoundingClientRect: () => ({ width: 100, height: 20 }) };
+  let gap = false;
+  const area = { ...visible, textContent: "offscreen text", innerText: "offscreen text",
+    querySelector: selector => selector.includes(".cm-gap") && gap,
+    querySelectorAll: selector => selector === ".cm-line" ? [visible] : [] };
+  const editor = { matches: name => name === ".cm-editor", querySelector: name => name === ".cm-content" && area };
+  const mirror = Object.assign(new HTMLTextAreaElement(), { ...visible, isConnected: true, value: "", validity: { badInput: false },
+    ownerDocument: { hasFocus: () => true }, getRootNode: () => ({ activeElement: mirror }), matches: () => false, parentElement: editor });
+  const sample = runInNewContext(`(${typeClearState})`, {
+    HTMLInputElement, HTMLTextAreaElement, navigator: { platform: "MacIntel" },
+    getComputedStyle: () => ({ visibility: "visible", opacity: "1" }),
+  });
+  assert.equal(sample.call(mirror).empty, false);
+  area.textContent = area.innerText = "";
+  gap = true;
+  assert.equal(sample.call(mirror).empty, false);
+  gap = false;
+  assert.equal(sample.call(mirror).empty, true);
+  assert.equal(sample.call(mirror).modifiers, 4);
+  mirror.parentElement = undefined;
+  assert.equal(sample.call(mirror).kind, "field");
+  assert.equal(sample.call(mirror).empty, true);
+  mirror.getBoundingClientRect = () => ({ width: 1, height: 1 });
+  assert.equal(sample.call(mirror).kind, "mirror");
+  assert.equal(sample.call(mirror).empty, false);
 });
 
 test("the End caret path sends neither key event if the field is not focused", async t => {

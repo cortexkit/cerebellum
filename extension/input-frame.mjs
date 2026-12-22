@@ -1,5 +1,6 @@
 import { bounded, Refusal } from "./errors.mjs";
 import { CONFIRM_TAB_FOCUS, HAS_FOCUS, LINE_BREAK_FOCUS, RANGE_DOWN_FOCUS } from "./runtime-functions.mjs";
+import typeClearState from "./type-clear.mjs";
 
 export async function frameHasFocus(frames, scope, command, backendNodeId) {
   return (await readFrameFocus(frames, scope, command, backendNodeId, HAS_FOCUS)) === true;
@@ -17,7 +18,11 @@ export function frameRangeDownFocus(frames, scope, command, backendNodeId) {
   return readFrameFocus(frames, scope, command, backendNodeId, RANGE_DOWN_FOCUS);
 }
 
-async function readFrameFocus(frames, { frame, target }, command, backendNodeId, functionDeclaration) {
+export function frameTypeClearState(frames, scope, command, backendNodeId, selectNative = false) {
+  return readFrameFocus(frames, scope, command, backendNodeId, typeClearState.toString(), [{ value: selectNative }]);
+}
+
+async function readFrameFocus(frames, { frame, target }, command, backendNodeId, functionDeclaration, args) {
   // Resolve the node in the isolated world so the focus check reads Chrome's
   // DOM state, not JavaScript wrappers supplied by the page.
   await frames.send(target, "Runtime.enable");
@@ -28,7 +33,7 @@ async function readFrameFocus(frames, { frame, target }, command, backendNodeId,
   // Creating the world and resolving the node took several Chrome calls.
   // Confirm the frame is still the expected document before the final sample.
   await frames.resolve(command);
-  const reply = await frames.send(target, "Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration, returnByValue: true });
+  const reply = await frames.send(target, "Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration, returnByValue: true, ...(args ? { arguments: args } : {}) });
   return !reply.exceptionDetails && reply.result?.value;
 }
 

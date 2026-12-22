@@ -108,6 +108,8 @@ pub(crate) struct DoubleState {
     pub(crate) commands: Vec<Value>,
     pub(crate) inputs: Vec<String>,
     typed_value: String,
+    type_editor_document: Option<String>,
+    type_ignore_clear: bool,
     typed_selected: bool,
     typed_caret: usize,
     type_name_after_focus: Option<String>,
@@ -1122,13 +1124,27 @@ fn execute(
             }
             "Runtime.callFunctionOn" => {
                 let declaration = command["params"]["functionDeclaration"].as_str().unwrap();
-                if declaration == functions::SELECT {
+                if declaration == functions::SELECT && state.type_editor_document.is_none() {
                     state.typed_selected = true;
                 } else if declaration == functions::APPEND_CARET {
                     state.typed_selected = false;
                     state.typed_caret = state.typed_value.len();
                 }
                 json!({"result":{"value":true}})
+            }
+            typing::TYPE_CLEAR_STATE_METHOD | typing::PREPARE_TYPE_CLEAR_METHOD => {
+                let (kind, empty) = if let Some(editor) = &state.type_editor_document {
+                    (
+                        ".cm-editor",
+                        editor.is_empty() && state.typed_value.is_empty(),
+                    )
+                } else {
+                    if method == typing::PREPARE_TYPE_CLEAR_METHOD {
+                        state.typed_selected = true;
+                    }
+                    ("field", state.typed_value.is_empty())
+                };
+                json!({"result":{"value":{"kind":kind,"empty":empty,"modifiers":2}}})
             }
             typing::HAS_FOCUS_METHOD => {
                 if state.type_focus_checks_before_mutation > 0 {
@@ -1157,6 +1173,9 @@ fn execute(
                     state.typed_caret = 0;
                 }
                 let text = command["params"]["text"].as_str().unwrap();
+                if let Some(document) = &mut state.type_editor_document {
+                    document.insert_str(state.typed_caret, text);
+                }
                 state.typed_value.insert_str(state.typed_caret, text);
                 state.typed_caret += text.len();
                 state.typed_selected = false;
@@ -1164,6 +1183,17 @@ fn execute(
             }
             "Input.dispatchKeyEvent" => {
                 state.inputs.push(method.into());
+                if command["params"]["type"] == "keyDown" {
+                    match command["params"]["key"].as_str() {
+                        Some("a") => state.typed_selected = true,
+                        Some("Backspace") if state.typed_selected && !state.type_ignore_clear => {
+                            state.typed_value.clear();
+                            state.typed_caret = 0;
+                            state.typed_selected = false;
+                        }
+                        _ => {}
+                    }
+                }
                 if state.press_key_submits
                     && command["params"]["type"] == "keyDown"
                     && command["params"]["key"] == "Enter"
@@ -4445,6 +4475,8 @@ fn user_plan_mutation_classification_pins_every_admitted_method() {
         ("Extension.wait", true),
         ("Extension.settle", false),
         (typing::HAS_FOCUS_METHOD, false),
+        (typing::TYPE_CLEAR_STATE_METHOD, false),
+        (typing::PREPARE_TYPE_CLEAR_METHOD, true),
         ("Page.navigate", true),
     ];
     for (method, expected) in methods {

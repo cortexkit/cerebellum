@@ -19,6 +19,8 @@ const INPUT_METHODS = new Set(["Input.dispatchMouseEvent", "Input.dispatchKeyEve
 export const NATIVE_SELECT_METHOD = "Extension.chooseNativeOption";
 export const FRAME_RECTS_METHOD = "Extension.frameRects";
 export const HAS_FOCUS_METHOD = "Extension.hasFocus";
+export const TYPE_CLEAR_STATE_METHOD = "Extension.typeClearState";
+export const PREPARE_TYPE_CLEAR_METHOD = "Extension.prepareTypeClear";
 
 export function classifyCommand(command) {
   if (!command || typeof command.method !== "string" || !command.params || typeof command.params !== "object" || Array.isArray(command.params)) throw new Refusal("invalid_command", "update cerebellum and the extension together");
@@ -38,12 +40,12 @@ export function classifyCommand(command) {
         || !frames.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(id)) || !hidden.every(id)) throw new Refusal("invalid_command");
     return "read";
   }
-  if ([NATIVE_SELECT_METHOD, HAS_FOCUS_METHOD].includes(command.method)) {
-    const focus = command.method === HAS_FOCUS_METHOD;
+  if ([NATIVE_SELECT_METHOD, HAS_FOCUS_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD].includes(command.method)) {
+    const read = command.method === HAS_FOCUS_METHOD || command.method === TYPE_CLEAR_STATE_METHOD;
     if (!command.frame_id || !command.loader_id || !command.session_id || Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.backendNodeId) || command.params.backendNodeId <= 0) {
-      throw new Refusal("invalid_command", focus ? "provide a backend node id in a verified frame" : "provide a native option backend node id in a verified frame");
+      throw new Refusal("invalid_command", command.method === NATIVE_SELECT_METHOD ? "provide a native option backend node id in a verified frame" : "provide a backend node id in a verified frame");
     }
-    return focus ? "read" : "input";
+    return read ? "read" : "input";
   }
   const objectId = command.params.objectId;
   const validObjectId = typeof objectId === "string" && objectId.length > 0 || objectId && typeof objectId === "object" && Number.isInteger(objectId.$result) && objectId.$result >= 0 && Array.isArray(objectId.path) && Object.keys(objectId).every(key => ["$result", "path"].includes(key));

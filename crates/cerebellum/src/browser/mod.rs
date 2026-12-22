@@ -284,9 +284,7 @@ pub enum BrowserError {
         reason_code: &'static str,
         navigation_sent: bool,
     },
-    TypeNotReady {
-        reason_code: &'static str,
-    },
+    TypeNotReady(&'static str, Option<bool>),
     CommandTimeout {
         step: String,
         command_sent: bool,
@@ -337,7 +335,7 @@ impl BrowserError {
             Self::PageNavigatedDuringRead { .. } => "page_navigated_during_read",
             Self::NotSettled { .. } => "not_settled",
             Self::NavigateNotReady { .. } => "navigate_not_ready",
-            Self::TypeNotReady { .. } => "type_not_ready",
+            Self::TypeNotReady(..) => "type_not_ready",
             Self::CommandTimeout { .. } => "command_timeout",
             Self::BrowserCrashed => "browser_crashed",
             Self::ZoomStepFailure { .. } => "zoom_not_ready",
@@ -359,7 +357,7 @@ impl BrowserError {
             Self::InvalidRequest { field, reason_code: "unsupported_mode" } => return format!("{field} is not accepted in dom_full or ax mode. Use actionable mode or omit {field}."),
             Self::NavigateNotReady { navigation_sent: false, .. } => "the setup step in detail.reason_code did not become ready before the deadline; Page.navigate was not sent; retry navigation when the browser is ready",
             Self::NavigateNotReady { navigation_sent: true, .. } => "Page.navigate was sent but its response did not arrive before the deadline; navigation may have completed; snapshot first to inspect the current page, then retry only if needed",
-            Self::TypeNotReady { .. } => "the typing step in detail.reason_code was not ready; snapshot again and inspect the field before retrying, because earlier input may have reached the page",
+            Self::TypeNotReady(reason_code, command_sent) => return typing::type_not_ready_remedy(reason_code, *command_sent),
             Self::CommandTimeout { .. } => "the CDP step in detail.step exceeded its deadline; let the page settle, then retry snapshot; if reads keep failing, use navigate to reload the page, or close then launch if the browser connection is unavailable; inspect the page before retrying input because earlier input may have reached it",
             Self::CdpStepFailure { .. } | Self::ZoomStepFailure { .. } => "the CDP step in detail.step could not supply a valid response; let the page settle, then retry snapshot; if reads keep failing, use navigate to reload the page, or close then launch if the browser connection is unavailable; report detail.reason_code and detail.step if recovery fails; do not assume earlier input completed",
             Self::InvalidRequest { .. } => {
@@ -484,7 +482,9 @@ impl BrowserError {
                 reason_code,
                 navigation_sent,
             } => json!({"reason_code":reason_code,"navigation_sent":navigation_sent}),
-            Self::TypeNotReady { reason_code } => json!({"reason_code":reason_code}),
+            Self::TypeNotReady(reason_code, command_sent) => {
+                typing::type_not_ready_detail(reason_code, *command_sent)
+            }
             Self::CommandTimeout { step, command_sent } => {
                 json!({"reason_code":"command_deadline_expired","step":step,"command_sent":command_sent})
             }
@@ -5510,7 +5510,7 @@ fn journal_outcome(error: &BrowserError) -> Outcome {
         | BrowserError::NavigationFailed { .. }
         | BrowserError::NavigationPolicyRejected { .. } => Outcome::InternalError,
         BrowserError::CommandTimeout { .. }
-        | BrowserError::TypeNotReady { .. }
+        | BrowserError::TypeNotReady(..)
         | BrowserError::NavigateNotReady { .. } => Outcome::InvalidRequest,
         // Screenshot and read refusals of a tab in a fill window are
         // decided before any journal entry is reserved; a fill writes none.
@@ -7088,7 +7088,7 @@ mod tests {
             BrowserError::PageNavigatedDuringRead { .. } => "PageNavigatedDuringRead",
             BrowserError::NotSettled { .. } => "NotSettled",
             BrowserError::NavigateNotReady { .. } => "NavigateNotReady",
-            BrowserError::TypeNotReady { .. } => "TypeNotReady",
+            BrowserError::TypeNotReady(..) => "TypeNotReady",
             BrowserError::CommandTimeout { .. } => "CommandTimeout",
             BrowserError::CdpStepFailure { .. } => "CdpStepFailure",
             BrowserError::ZoomStepFailure { .. } => "ZoomStepFailure",
@@ -7220,9 +7220,7 @@ mod tests {
                 reason_code: "navigate_response",
                 navigation_sent: true,
             },
-            BrowserError::TypeNotReady {
-                reason_code: "focus_unconfirmed",
-            },
+            BrowserError::TypeNotReady("focus_unconfirmed", None),
             BrowserError::CommandTimeout {
                 step: "DOM.getOuterHTML".into(),
                 command_sent: true,
