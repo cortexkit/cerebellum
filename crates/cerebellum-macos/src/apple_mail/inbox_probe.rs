@@ -177,25 +177,23 @@ pub(super) fn question_event(pid: i32, question: Question<'_>) -> Result<Desc, i
         Question::InboxCount => wire::count(pid, inbox()?, MESSAGE),
         Question::Inbox(selection, field) => {
             let mails = mails(selection)?;
-            let property = |field| wire::property(mails, field);
-            match field {
-                MailField::Id => wire::read(pid, property(wire::ID)?),
-                MailField::MessageId => wire::read(pid, property(code(b"meid"))?),
-                MailField::Received => wire::read(pid, property(RECEIVED)?),
-                MailField::Junk => wire::read(pid, property(code(b"isjk"))?),
-                MailField::Deleted => wire::read(pid, property(code(b"isdl"))?),
-                MailField::Headers => wire::read(pid, property(code(b"alhe"))?),
-                // Without the asked-for type, Mail may answer with styled text.
-                MailField::Text => wire::read_text(pid, property(wire::CONTENT)?),
-                MailField::To | MailField::Cc => {
-                    let class = if field == MailField::To {
-                        wire::TO
-                    } else {
-                        wire::CC
-                    };
-                    let recipients = wire::all(mails, class)?;
-                    wire::read(pid, wire::property(recipients, wire::ADDRESS)?)
-                }
+            let (container, property) = match field {
+                MailField::Id => (mails, wire::ID),
+                MailField::MessageId => (mails, code(b"meid")),
+                MailField::Received => (mails, RECEIVED),
+                MailField::Junk => (mails, code(b"isjk")),
+                MailField::Deleted => (mails, code(b"isdl")),
+                MailField::Headers => (mails, code(b"alhe")),
+                MailField::Text => (mails, wire::CONTENT),
+                MailField::To => (wire::all(mails, wire::TO)?, wire::ADDRESS),
+                MailField::Cc => (wire::all(mails, wire::CC)?, wire::ADDRESS),
+            };
+            let subject = wire::property(container, property)?;
+            // Without the asked-for type, Mail may answer with styled text.
+            if field == MailField::Text {
+                wire::read_text(pid, subject)
+            } else {
+                wire::read(pid, subject)
             }
         }
     }

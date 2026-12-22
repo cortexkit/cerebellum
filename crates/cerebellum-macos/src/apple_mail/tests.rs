@@ -276,7 +276,10 @@ fn inbox_questions_select_mails_by_range_id_and_date() {
     let examined = assert_property(&test.get(code(b"obj1")).unwrap(), b"rdrc");
     assert_eq!(examined.kind(), code(b"exmn"));
     let limit = raw_value(&test.get(code(b"obj2")).unwrap());
-    assert_eq!((&limit.kind, &limit.bytes[..]), (b"ldt ", &date.to_ne_bytes()[..]));
+    assert_eq!(
+        (&limit.kind, &limit.bytes[..]),
+        (b"ldt ", &date.to_ne_bytes()[..])
+    );
 
     let count = question_event(PID, Question::InboxCount).unwrap();
     assert_event(&count, b"core", b"cnte");

@@ -209,11 +209,7 @@ impl Desc {
 
     /// The test `left operator right` that selects elements by a property.
     #[cfg(feature = "desk-probe")]
-    pub(super) fn comparison(
-        operator: Code,
-        mut left: Self,
-        mut right: Self,
-    ) -> Result<Self, i32> {
+    pub(super) fn comparison(operator: Code, mut left: Self, mut right: Self) -> Result<Self, i32> {
         // SAFETY: both input descriptors are live; disposeInputs=0 leaves them owned here.
         Self::output(|out| unsafe {
             CreateCompDescriptor(operator, &mut left.0, &mut right.0, 0, out)
