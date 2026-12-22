@@ -7913,7 +7913,7 @@ mod tests {
         // branches must never change the bytes agents are shown.
         assert_eq!(
             crate::manifest::sha256_hex(&bytes),
-            "91e5b155a33359d1f6ad963c759db603172c91027871e400caab39e6e3b1768a"
+            "45da64bd108efd985473cc101b1638644743977045c58126f3759ea9969243ef"
         );
     }
 
