@@ -19,6 +19,26 @@ private_dir() { [[ -d $1 && ! -L $1 && $(stat -f '%Lp:%u' "$1") == "700:$UID" ]]
 running() { [[ -n $1 ]] && kill -0 "$1" 2>/dev/null; }
 pause() { sleep 0.2; }
 
+# macOS brings an application to the front when `open` launches it or opens it
+# again. A program started from a remote shell can't do that for itself.
+start_cover() {
+    : > "$cover_log" && open -n --env CK_DESK_PROBE_APPROVED=1 --stdout "$cover_log" \
+        --stderr "$cover_log.err" "$cover_app" --args "$run"
+}
+activate_cover() { open "$cover_app"; }
+
+find_cover_pid() {
+    local end=$((SECONDS + cover_ready_limit))
+    while (( SECONDS < end )); do
+        cover_pid=$(awk '/^COVER PID: [0-9]+$/ { print $3; exit }' "$cover_log" 2>/dev/null)
+        [[ -z $cover_pid ]] || return 0
+        pause
+    done
+    # It may still start; then it reads this first.
+    send_cover quit
+    refuse "cover window did not start; see $cover_log and $cover_log.err"
+}
+
 send_cover() {
     ((cover_seq += 1))
     printf '%s %s\n' "$cover_seq" "$1" > "$run/cover-command.new" &&
@@ -32,7 +52,7 @@ await_cover() {
         (( SECONDS < end && ! interrupted )) || break
         pause
     done
-    refuse "cover window not ready; see $cover_log"
+    refuse "cover window not ready; see $cover_log and $cover_log.err"
 }
 
 stop_reported() {
@@ -144,11 +164,12 @@ main() {
     shopt -s dotglob nullglob
     contents=("$run"/*)
     if (( ${#contents[@]} )); then refuse 'run folder is not empty'; return 2; fi
-    local bundle cover arm prior log launch_log limit i code=0 cold_seen=0
+    local bundle cover cover_app arm prior log launch_log limit i code=0 cold_seen=0
     bundle=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 2
     launcher=$bundle/examples/disclaim_launch
     probe=$bundle/examples/app_use_desk_probe
-    cover=$bundle/examples/desk_cover_window
+    cover_app=$bundle/examples/DeskCover.app
+    cover=$cover_app/Contents/MacOS/desk_cover_window
     if [[ ! -x $launcher || ! -x $probe || ! -x $cover ]]; then
         refuse 'launcher, probe or cover is missing from this bundle'; return 2
     fi
@@ -186,16 +207,14 @@ main() {
     if [[ -e $cover_log || -L $cover_log ]]; then refuse "cover log already exists: $cover_log"; return 2; fi
     export XDG_DATA_HOME=$run
     "$cover" --check-session </dev/null || return 2
-    nohup "$cover" "$run" </dev/null > "$cover_log" 2>&1 &
-    cover_pid=$!
-    if ! await_cover start; then print_table; return 2; fi
+    if ! start_cover || ! find_cover_pid || ! await_cover start; then print_table; return 2; fi
 
     for ((i=0; i<${#arms[@]}; i++)); do
         arm=${arms[i]}
         log=$desk_root/run-${arm#--}.log
         launch_log=$desk_root/run-unattended-$run_name-${arm#--}.log
         if (( interrupted )) || ! "$cover" --check-session </dev/null ||
-            ! send_cover activate || ! await_cover "$cover_seq"; then
+            ! send_cover activate || ! activate_cover || ! await_cover "$cover_seq"; then
             code=1
             break
         fi

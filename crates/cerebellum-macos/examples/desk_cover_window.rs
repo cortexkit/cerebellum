@@ -1,5 +1,9 @@
 //! An ordinary opaque window for the unattended desk probe. It reads no pixels
 //! and posts no events. The driver writes commands in its private run folder.
+//!
+//! The driver starts it as an application bundle with `open`: a program started
+//! from a remote shell can't bring itself to the front, but macOS activates what
+//! `open` launches or opens again.
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,10 +32,10 @@ mod mac {
     use super::{command, Action};
     use objc2::{msg_send, rc::Retained, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSScreen,
-        NSWindow, NSWindowAnimationBehavior, NSWindowSharingType, NSWindowStyleMask,
+        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEventMask,
+        NSScreen, NSWindow, NSWindowAnimationBehavior, NSWindowSharingType, NSWindowStyleMask,
     };
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
     use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration, time::Instant};
 
     const ROOT: &str = "/tmp/cereb-desk";
@@ -71,7 +75,10 @@ mod mac {
         check_session()?;
         let mtm = MainThreadMarker::new().ok_or("AppKit must start on the main thread")?;
         let app = NSApplication::sharedApplication(mtm);
-        if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+        // An application bundle is a regular application from the start, and then
+        // setting the policy again reports false.
+        let regular = NSApplicationActivationPolicy::Regular;
+        if app.activationPolicy() != regular && !app.setActivationPolicy(regular) {
             return Err("could not start a regular foreground application".into());
         }
         app.finishLaunching();
@@ -99,9 +106,10 @@ mod mac {
 
         let file = run_dir.join("cover-command");
         let mut previous = None;
+        println!("COVER PID: {}", std::process::id());
         println!("READY start");
         loop {
-            pump();
+            pump(&app);
             let Ok(line) = fs::read_to_string(&file) else {
                 continue;
             };
@@ -124,13 +132,14 @@ mod mac {
                 }
             }
             if action == Action::Activate {
-                // There is no foreground shell application to yield to us in
-                // a remote session. Ask AppKit to activate only this program.
+                // The driver opens this application again right after writing
+                // the command. That is what activates it; asking here as well
+                // only helps where macOS allows it.
                 #[allow(deprecated)]
                 app.activateIgnoringOtherApps(true);
-                let deadline = Instant::now() + Duration::from_secs(3);
+                let deadline = Instant::now() + Duration::from_secs(5);
                 while !app.isActive() && Instant::now() < deadline {
-                    pump();
+                    pump(&app);
                 }
                 if !app.isActive() {
                     return Err("the cover window's app did not become active".into());
@@ -140,15 +149,24 @@ mod mac {
         }
     }
 
-    fn pump() {
-        let tick = Duration::from_millis(50);
-        // SAFETY: AppKit defines this process-lifetime run-loop mode constant.
-        if !NSRunLoop::currentRunLoop().runMode_beforeDate(
-            unsafe { NSDefaultRunLoopMode },
-            &NSDate::dateWithTimeIntervalSinceNow(tick.as_secs_f64()),
-        ) {
-            std::thread::sleep(tick);
-        }
+    /// Wait up to 50 ms for an event and handle it. Running the run loop alone
+    /// isn't enough: AppKit learns that the application became active from an
+    /// event that has to be sent.
+    fn pump(app: &NSApplication) {
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: AppKit defines this process-lifetime run-loop mode constant.
+            let mode = unsafe { NSDefaultRunLoopMode };
+            let deadline = NSDate::dateWithTimeIntervalSinceNow(0.05);
+            if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                Some(&deadline),
+                mode,
+                true,
+            ) {
+                app.sendEvent(&event);
+                app.updateWindows();
+            }
+        });
     }
 
     pub(super) fn run() -> Result<(), String> {

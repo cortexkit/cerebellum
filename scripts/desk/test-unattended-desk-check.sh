@@ -6,7 +6,8 @@ scratch=$(mktemp -d /tmp/cereb-desk-script-test.XXXXXXXX)
 source "$here/../lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 bundle=$scratch/bundle
-mkdir -p "$bundle/examples"
+cover=examples/DeskCover.app/Contents/MacOS/desk_cover_window
+mkdir -p "$bundle/${cover%/*}"
 cp "$here/run-unattended-desk-check.sh" "$bundle/"
 
 cat > "$bundle/driver" <<'EOF'
@@ -29,10 +30,13 @@ pause() {
         SECONDS=$((SECONDS + 121))
     fi
 }
+# `open` starts the cover as an unrelated process; so does this.
+start_cover() { nohup "$cover" "$run" </dev/null > "$cover_log" 2>&1 & }
+activate_cover() { echo opened >> "$desk_root/opened"; }
 main "$@"
 EOF
 
-cat > "$bundle/examples/desk_cover_window" <<'EOF'
+cat > "$bundle/$cover" <<'EOF'
 #!/bin/bash
 if [[ $1 == --check-session ]]; then
     case $FAKE_SCENARIO in
@@ -41,6 +45,8 @@ if [[ $1 == --check-session ]]; then
     esac
     exit 0
 fi
+if [[ $FAKE_SCENARIO == no-cover ]]; then exit 2; fi
+echo "COVER PID: $$"
 echo 'READY start'
 previous=
 while [[ -d $1 ]]; do
@@ -101,7 +107,7 @@ echo "WAITING up to 30 s for the person's front app to cover the scratch TextEdi
 wait_for_cover cover
 echo "RECORD $arm"
 EOF
-chmod +x "$bundle/driver" "$bundle/examples/"*
+chmod +x "$bundle/driver" "$bundle/$cover" "$bundle/examples/"{disclaim_launch,app_use_desk_probe}
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 scenario() {
@@ -123,12 +129,15 @@ for precondition in locked textedit; do
 done
 scenario unpaired --first-chord-restart
 [[ $status == 2 && ! -e $FAKE_ROOT/cover-actions ]] || fail 'accepted restart without cold'
-printf 'PASS approval, session and cold/restart guards\n'
+scenario no-cover --typing-timing
+[[ $status == 2 && ! -e $FAKE_ROOT/invocations && ! -e $FAKE_ROOT/unattended.lock ]] || fail 'ran without a cover'
+printf 'PASS approval, session, cover and cold/restart guards\n'
 
 scenario success --takeover-timing --cancel-drag --typing-timing --cancel-type --fronted-press \
     --first-chord-cold --first-chord-restart --covered-picture
 expected=$'activate\nuncover\ncover\nactivate\nuncover\ncover\nactivate\ncover\nactivate\ncover\nactivate\ncover\nactivate\ncover\nactivate\ncover\nactivate\ncover\nquit'
 [[ $status == 0 && $(< "$FAKE_ROOT/cover-actions") == "$expected" ]] || fail 'unexpected cover sequence'
+[[ $(wc -l < "$FAKE_ROOT/opened") -eq 8 ]] || fail 'did not open the cover again before every arm'
 [[ $(grep -c $'\t0\tRECORD ' "$FAKE_ROOT/table") == 8 && ! -e $FAKE_ROOT/unattended.lock ]] || fail 'missing records or lock cleanup'
 mkdir -m 700 "$FAKE_ROOT/new"
 status=0
