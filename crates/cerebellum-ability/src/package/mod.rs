@@ -16,7 +16,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{canonical::canonical_json_bytes, schema::CheckedSchema};
 
-pub use builtin::{builtin_guide, builtin_mail_drafts_manifest, builtin_manifest};
+use builtin::host::HostReach;
+pub use builtin::{
+    builtin_guide, builtin_mail_drafts_manifest, builtin_manifest,
+    host::{HostBuiltin, HOST_BUILTINS, MAIL_ADDRESS, MAIL_DRAFTS},
+};
 pub use guide::{
     check_guide, codemode_operation_name, valid_namespace, GuideProblem, MAX_NAMESPACE_BYTES,
     RESERVED_NAMESPACES,
@@ -28,30 +32,38 @@ pub use review::{review_manifest, CheckedCommand, ReviewedManifest};
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 10 * 1024 * 1024;
 
-const BUILTIN_NAMES: [&str; 6] = [
+const STORE_BUILTIN_NAMES: [&str; 5] = [
     "@cortexkit/ability-calendar",
     "@cortexkit/ability-reminders",
     "@cortexkit/ability-contacts",
     "@cortexkit/ability-messages",
     "@cortexkit/ability-mail",
-    "@cortexkit/ability-mail-drafts",
 ];
+
+fn builtin_names() -> impl Iterator<Item = &'static str> {
+    STORE_BUILTIN_NAMES
+        .into_iter()
+        .chain(HOST_BUILTINS.iter().map(|builtin| builtin.name))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Grammar {
     Builtin,
-    BuiltinMailDrafts,
+    HostBuiltin(HostReach),
     Installed,
     Review,
 }
 
 impl Grammar {
     fn is_builtin(self) -> bool {
-        matches!(self, Self::Builtin | Self::BuiltinMailDrafts)
+        matches!(self, Self::Builtin | Self::HostBuiltin(_))
     }
 
     fn allows_commands(self) -> bool {
-        matches!(self, Self::Review | Self::BuiltinMailDrafts)
+        matches!(
+            self,
+            Self::Review | Self::HostBuiltin(HostReach::AppCommands)
+        )
     }
 }
 
@@ -281,9 +293,12 @@ fn parse(
 ) -> Result<Package, PackageError> {
     let grammar = if module.is_some() {
         Grammar::Installed
-    } else if bytes == builtin_mail_drafts_manifest() {
+    } else if let Some(builtin) = HOST_BUILTINS
+        .iter()
+        .find(|builtin| bytes == builtin.manifest)
+    {
         // The reserved name alone does not identify the compiled-in manifest.
-        Grammar::BuiltinMailDrafts
+        Grammar::HostBuiltin(builtin.reach)
     } else {
         Grammar::Builtin
     };
@@ -345,7 +360,7 @@ fn check_manifest(
     grammar: Grammar,
 ) -> Result<members::Checked<'_>, PackageError> {
     let checked = members::check(manifest, grammar)?;
-    if !grammar.is_builtin() && BUILTIN_NAMES.contains(&checked.name) {
+    if !grammar.is_builtin() && builtin_names().any(|name| name == checked.name) {
         return Err(invalid("/name", PackageReason::BuiltinName));
     }
     Ok(checked)

@@ -4,7 +4,7 @@ use crate::app_command::AppCommand;
 
 use super::{load_bytes, load_dir, parse_builtin, refused, TestDir, MODULE};
 use crate::package::{
-    review_manifest, PackageReason, PackageReason::*, ReviewedManifest, BUILTIN_NAMES,
+    builtin_names, review_manifest, PackageReason, PackageReason::*, ReviewedManifest,
     MAX_MANIFEST_BYTES,
 };
 
@@ -111,10 +111,11 @@ fn ordinary_review_keeps_the_installed_digest_and_name_rules() {
     namespace["namespace"] = json!("demo_drafts");
     refused_value(&namespace, "", MemberUnknown);
     let reserved = "@cortexkit/ability-mail-drafts";
-    for name in BUILTIN_NAMES {
+    for name in builtin_names() {
         ordinary["name"] = json!(name);
         refused_value(&ordinary, "/name", BuiltinName);
     }
+    ordinary["name"] = json!(reserved);
     let bytes = serde_json::to_vec(&ordinary).unwrap();
     let temp = TestDir::new();
     refused(load_bytes(&bytes, MODULE.into()), "/name", BuiltinName);

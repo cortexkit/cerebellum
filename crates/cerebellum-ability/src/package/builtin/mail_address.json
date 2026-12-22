@@ -1,0 +1,140 @@
+{
+  "format": "ck-ability/1",
+  "name": "@cortexkit/ability-mail-address",
+  "namespace": "mail_address",
+  "title": "Mail to one address",
+  "version": "1.0.0",
+  "platforms": ["macos"],
+  "reach": {"apps": [], "sites": [], "stores": [], "mail_address": true},
+  "operations": [
+    {
+      "name": "messages.list",
+      "title": "List messages",
+      "summary": "Lists messages in Mail's inboxes that were sent to the address chosen for this Fonso.",
+      "acts": false,
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "cursor": {"type": "string"},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
+        }
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "next_cursor": {"type": "string"},
+          "items": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "date_ms", "from", "to", "cc", "subject", "read", "attachments", "truncated"],
+              "properties": {
+                "id": {"type": "string", "minLength": 1, "maxLength": 1024, "x-maxUtf8Bytes": 1024},
+                "date_ms": {"anyOf": [{"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991}, {"type": "null"}]},
+                "from": {"anyOf": [
+                  {"type": "object", "additionalProperties": false, "required": ["name", "address"], "properties": {
+                    "name": {"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256},
+                    "address": {"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}
+                  }},
+                  {"type": "object", "additionalProperties": false, "required": ["name", "address"], "properties": {
+                    "name": {"type": "null"},
+                    "address": {"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}
+                  }},
+                  {"type": "null"}
+                ]},
+                "to": {"type": "array", "maxItems": 256, "items": {
+                  "type": "object", "additionalProperties": false, "required": ["name", "address"], "properties": {
+                    "name": {"anyOf": [{"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}, {"type": "null"}]},
+                    "address": {"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}
+                  }
+                }},
+                "cc": {"type": "array", "maxItems": 256, "items": {
+                  "type": "object", "additionalProperties": false, "required": ["name", "address"], "properties": {
+                    "name": {"anyOf": [{"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}, {"type": "null"}]},
+                    "address": {"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}
+                  }
+                }},
+                "subject": {"anyOf": [{"type": "string", "maxLength": 16384, "x-maxSerializedBytes": 16384}, {"type": "null"}]},
+                "read": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+                "attachments": {"type": "integer", "minimum": 0},
+                "truncated": {
+                  "type": "array", "uniqueItems": true, "maxItems": 4,
+                  "items": {"type": "string", "enum": ["from", "to", "cc", "subject"]}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "messages.get",
+      "title": "Get message",
+      "summary": "Reads one message and its text if the message is still available to this Fonso.",
+      "acts": false,
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 1024, "x-maxUtf8Bytes": 1024}
+        }
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["item"],
+        "properties": {
+          "item": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "date_ms", "from", "to", "cc", "subject", "read", "attachments", "truncated", "body", "body_state", "attachment_names"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1, "maxLength": 1024, "x-maxUtf8Bytes": 1024},
+              "date_ms": {"anyOf": [{"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991}, {"type": "null"}]},
+              "from": {"anyOf": [
+                {"type": "object", "additionalProperties": false, "required": ["name", "address"], "properties": {
+                  "name": {"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256},
+                  "address": {"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}
+                }},
+                {"type": "object", "additionalProperties": false, "required": ["name", "address"], "properties": {
+                  "name": {"type": "null"},
+                  "address": {"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}
+                }},
+                {"type": "null"}
+              ]},
+              "to": {"type": "array", "maxItems": 256, "items": {
+                "type": "object", "additionalProperties": false, "required": ["name", "address"], "properties": {
+                  "name": {"anyOf": [{"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}, {"type": "null"}]},
+                  "address": {"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}
+                }
+              }},
+              "cc": {"type": "array", "maxItems": 256, "items": {
+                "type": "object", "additionalProperties": false, "required": ["name", "address"], "properties": {
+                  "name": {"anyOf": [{"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}, {"type": "null"}]},
+                  "address": {"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}
+                }
+              }},
+              "subject": {"anyOf": [{"type": "string", "maxLength": 16384, "x-maxSerializedBytes": 16384}, {"type": "null"}]},
+              "read": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+              "attachments": {"type": "integer", "minimum": 0},
+              "truncated": {
+                "type": "array", "uniqueItems": true, "maxItems": 6,
+                "items": {"type": "string", "enum": ["from", "to", "cc", "subject", "body", "attachment_names"]}
+              },
+              "body": {"anyOf": [{"type": "string", "maxLength": 262144, "x-maxSerializedBytes": 262144}, {"type": "null"}]},
+              "body_state": {"type": "string", "enum": ["ok", "html", "no_text", "not_downloaded", "undecodable"]},
+              "attachment_names": {"type": "array", "maxItems": 256, "items": {"type": "string", "maxLength": 256, "x-maxSerializedBytes": 256}}
+            }
+          }
+        }
+      }
+    }
+  ]
+}

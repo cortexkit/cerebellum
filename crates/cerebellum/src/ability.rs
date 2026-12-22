@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use cerebellum_ability::{
     cursor::CursorContext,
+    package::{HostBuiltin, HOST_BUILTINS},
     tokens::{Platform, ScopeCheck, Token},
     validate_args, validate_scope, BoundScope, ValidatedArgs, ValidationError,
 };
@@ -33,13 +34,28 @@ mod outlook;
 mod serving;
 use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
 
-pub(crate) const MAIL_DRAFTS: &str = "@cortexkit/ability-mail-drafts";
-/// Mail to one address. No build up to this one offers it, but a newer build
-/// can have saved permissions for it before the person went back to this one.
-pub(crate) const MAIL_ADDRESS: &str = "@cortexkit/ability-mail-address";
+#[cfg(test)]
+pub(crate) use cerebellum_ability::package::MAIL_ADDRESS;
+pub(crate) use cerebellum_ability::package::MAIL_DRAFTS;
 
 pub(crate) const fn app_commands_reviewed(platform: Platform) -> bool {
     cfg!(app_commands_reviewed) && matches!(platform, Platform::MacOs)
+}
+
+pub(crate) fn host_builtin(name: &str) -> Option<&'static HostBuiltin> {
+    HOST_BUILTINS.iter().find(|builtin| builtin.name == name)
+}
+
+pub(crate) fn host_builtin_reviewed(builtin: &HostBuiltin, platform: Platform) -> bool {
+    let platform = match platform {
+        Platform::MacOs => "macos",
+        Platform::Windows => "windows",
+        Platform::Linux => "linux",
+    };
+    builtin.platform == platform
+        && env!("CEREBELLUM_BOUND_HOST_BUILTINS")
+            .split(',')
+            .any(|key| key == builtin.review_key)
 }
 
 /// Whether this build knows `name` as a built-in ability but doesn't offer it
@@ -47,7 +63,7 @@ pub(crate) const fn app_commands_reviewed(platform: Platform) -> bool {
 /// package, whose saved permissions are deleted for every agent. A hidden
 /// built-in keeps them, and a withdrawal removes only the one it names.
 pub(crate) fn hidden_builtin(platform: Platform, name: &str) -> bool {
-    name == MAIL_ADDRESS || (name == MAIL_DRAFTS && !app_commands_reviewed(platform))
+    host_builtin(name).is_some_and(|builtin| !host_builtin_reviewed(builtin, platform))
 }
 
 pub(crate) const fn platform() -> Platform {

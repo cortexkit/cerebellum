@@ -56,8 +56,8 @@ impl SelectionError {
 }
 
 pub(crate) fn builtin(name: &str) -> bool {
-    // Reserve the command name even when this build cannot list or serve it.
-    if name == crate::ability::MAIL_DRAFTS {
+    // Reserve host-run names even when this build cannot list or serve them.
+    if crate::ability::host_builtin(name).is_some() {
         return true;
     }
     static BUILTINS: OnceLock<Vec<String>> = OnceLock::new();

@@ -10,7 +10,10 @@ use super::{load_bytes, load_dir, parse_builtin, refused, TestDir};
 use crate::{
     app_command::AppCommand,
     canonical::canonical_json_bytes,
-    package::{review_manifest, valid_namespace, PackageReason, ReviewedManifest, BUILTIN_NAMES},
+    package::{
+        builtin_names, review_manifest, valid_namespace, PackageReason, ReviewedManifest,
+        MAIL_ADDRESS,
+    },
 };
 
 const PRIVATE_MARKER: &str = "corpus-private-marker";
@@ -29,11 +32,18 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+fn historical_reserved_names() -> Vec<&'static str> {
+    // Both app-command registries were published before Mail to one address.
+    let mut reserved_names: Vec<_> = builtin_names()
+        .filter(|name| *name != MAIL_ADDRESS)
+        .collect();
+    reserved_names.sort_unstable();
+    reserved_names
+}
+
 #[test]
 fn registry_vector_matches_canonical_production_metadata() {
     let spec = AppCommand::MailCreateDraft.spec();
-    let mut reserved_names = BUILTIN_NAMES;
-    reserved_names.sort_unstable();
     let registry = json!({
         "version": 1,
         "commands": [{
@@ -43,7 +53,7 @@ fn registry_vector_matches_canonical_production_metadata() {
             "outside": spec.outside,
             "label": spec.label,
         }],
-        "reserved_names": reserved_names,
+        "reserved_names": historical_reserved_names(),
     });
     assert_eq!(
         fs::read(corpus().join("registry.json")).unwrap(),

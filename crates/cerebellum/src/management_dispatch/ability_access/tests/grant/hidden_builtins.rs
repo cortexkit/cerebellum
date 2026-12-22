@@ -1,8 +1,9 @@
 //! Saved permissions for built-in abilities this build knows but doesn't offer.
 
-use super::app_commands::{draft, fixture, invoke, stored_version};
+use super::app_commands::{fixture, invoke, stored_version};
 use super::*;
 use crate::ability::{MAIL_ADDRESS, MAIL_DRAFTS};
+use cerebellum_ability::package::builtin_mail_drafts_manifest;
 
 const OTHER: &str = "other-agent";
 
@@ -24,7 +25,9 @@ fn address_row(agent: &str, address: &str) -> GrantRow {
 }
 
 #[tokio::test]
-async fn an_address_permission_shows_and_serves_nothing_and_stays() {
+async fn mail_address_review_key_controls_listing_and_lookup_without_touching_rows() {
+    let key = option_env!("CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION")
+        .is_some_and(|value| !value.trim().is_empty());
     for platform in [Platform::MacOs, Platform::Linux, Platform::Windows] {
         let f = fixture(platform);
         // Only the permissions page's own module may list permissions.
@@ -46,6 +49,46 @@ async fn an_address_permission_shows_and_serves_nothing_and_stays() {
             save(&f, address_row(AGENT, "ada@example.com")),
             save(&f, address_row(OTHER, "bob@example.com")),
         ];
+        if key && platform == Platform::MacOs {
+            let listed = call(&f.planes, LIST, json!({"agent_id": AGENT})).await;
+            let command = listed["result"]["abilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["ability"] == MAIL_ADDRESS)
+                .unwrap();
+            assert_eq!(command["namespace"], "mail_address");
+            assert_eq!(
+                command["operations"],
+                json!(["messages.list", "messages.get"])
+            );
+            assert_eq!(command["acts"], false);
+            let guides = call(&f.planes, GUIDES, json!({"agent_id": AGENT})).await;
+            let guide = guides["result"]["guides"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["ability"] == MAIL_ADDRESS)
+                .unwrap();
+            assert_eq!(guide["namespace"], "mail_address");
+            assert!(guide["guide"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("tools.mail_address.messages_list"));
+            let used = invoke(&f, MAIL_ADDRESS, "send", json!({}), None).await;
+            assert_eq!(used["outcome"], "ability_unknown_action", "{used}");
+            assert_eq!(
+                used["detail"]["operations"],
+                json!(["messages.list", "messages.get"])
+            );
+            assert_eq!(
+                f.store().snapshot(AGENT, MAIL_ADDRESS).unwrap().row,
+                Some(rows[0].clone())
+            );
+            assert!(notices(&f).is_empty());
+            assert_eq!(f.source_calls.load(Ordering::Relaxed), 0);
+            continue;
+        }
         assert_eq!(shown().await, without);
 
         let named = json!({"agent_id": AGENT, "ability": MAIL_ADDRESS});
@@ -59,7 +102,7 @@ async fn an_address_permission_shows_and_serves_nothing_and_stays() {
                 "{method}"
             );
         }
-        let used = invoke(&f, MAIL_ADDRESS, "send", draft(), None).await;
+        let used = invoke(&f, MAIL_ADDRESS, "messages.list", json!({}), None).await;
         assert_eq!(used["outcome"], "ability_unknown", "{used}");
         let used = used.to_string();
         assert!(!used.contains("mail-address") && !used.contains("example.com"));

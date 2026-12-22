@@ -1,5 +1,8 @@
 use crate::Token;
 
+#[path = "builtin/host.rs"]
+pub(super) mod host;
+
 /// The compiled-in package manifest for a personal-store reader.
 pub fn builtin_manifest(token: Token) -> &'static [u8] {
     match token {
@@ -13,7 +16,7 @@ pub fn builtin_manifest(token: Token) -> &'static [u8] {
 
 /// The compiled-in manifest for the separate Apple Mail command ability.
 pub fn builtin_mail_drafts_manifest() -> &'static [u8] {
-    include_bytes!("builtin/mail_drafts.json")
+    host::MAIL_DRAFTS_BUILTIN.manifest
 }
 
 /// The compiled-in guide for a personal-store reader, written for a model
