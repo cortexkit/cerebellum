@@ -251,6 +251,102 @@ async fn keyed_page_retry_rechecks_before_the_final_outbound_permit() {
     }
 }
 
+struct RestoringHost(u32);
+
+const FRONTED_APP: u32 = 41;
+const PREVIOUS_APP: u32 = 40;
+
+impl crate::terminal_arbiter::RestoreHost for RestoringHost {
+    fn now_ms(&mut self) -> u64 {
+        5
+    }
+
+    fn pause_ms(&mut self, _: u64) {}
+
+    fn frontmost_pid(&mut self) -> Option<u32> {
+        Some(self.0)
+    }
+
+    fn request_front(&mut self, pid: u32) -> bool {
+        self.0 = pid;
+        true
+    }
+
+    fn hardware_input_snapshot(
+        &mut self,
+    ) -> Option<crate::computer::dispatch::HardwareInputSnapshot> {
+        Some(crate::computer::dispatch::HardwareInputSnapshot {
+            coverage_start_ms: 0,
+            last_input_ms: None,
+        })
+    }
+}
+
+/// A reply can wait for a window to be put back before it is sent. A page
+/// permission that ends during the wait must still withhold a stored page.
+#[tokio::test]
+async fn a_stored_page_that_waits_for_a_restore_is_still_checked_before_it_leaves() {
+    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose, HeldState, RestoreObligation};
+
+    let (mut fixture, store, clock) = fixture();
+    fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));
+    seed(&store, ROOT, Some(LEASE));
+    seed(&store, CHILD, Some(100));
+    let tab = fixture.claim(1).await;
+    let call =
+        json!({"name":"browser_use","call_key":"after-restore","arguments":snapshot_args(&tab)});
+    let original = request(&fixture, 1, call.clone()).await;
+    assert!(original.to_string().contains("Child message"), "{original}");
+
+    for permission_ends in [false, true] {
+        let clock = clock.clone();
+        let restores = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restored = restores.clone();
+        Arc::make_mut(&mut fixture.planes).route_test_handler = Some(Arc::new(move || {
+            let terminal = crate::TerminalArbiter::current().unwrap();
+            let cell = terminal
+                .register_restore(RestoreObligation {
+                    previous_pid: PREVIOUS_APP,
+                    target_pid: FRONTED_APP,
+                    target_name: "Fixture".into(),
+                    mode: FrontingMode::Background,
+                    purpose: FrontingPurpose::NeedsFront,
+                    lock: Box::new(()),
+                    host: Box::new(RestoringHost(FRONTED_APP)),
+                    gate: None,
+                })
+                .unwrap();
+            assert!(cell.begin_front_attempt(0));
+            cell.front_confirmed();
+            cell.front_attempt_returned();
+            let clock = clock.clone();
+            let restored = restored.clone();
+            // The route runs this only after it has chosen the stored reply.
+            terminal.set_release(async move {
+                if permission_ends {
+                    clock.suspend_ms(100);
+                }
+                assert_eq!(
+                    cell.decide().restore,
+                    crate::computer::dispatch::RestoreStatus::Restored
+                );
+                restored.fetch_add(1, Ordering::Relaxed);
+                HeldState::NoneHeld
+            });
+            Box::pin(async {})
+        }));
+        let reply = request(&fixture, 1, call.clone()).await;
+        assert_eq!(restores.load(Ordering::Relaxed), 1);
+        if permission_ends {
+            assert_eq!(reply["code"], "call_result_not_retained", "{reply}");
+            assert!(!reply.to_string().contains("Child message"));
+        } else {
+            assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
+            assert!(reply.to_string().contains("Child message"), "{reply}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn completed_withdraw_rechecks_before_the_final_outbound_permit() {
     let (fixture, store, _) = fixture();

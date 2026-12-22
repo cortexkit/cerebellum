@@ -21,7 +21,11 @@ enum Reading {
     Jpeg,
     OneWayJpeg,
     TemporaryJpeg,
-    FallbackJpeg { scoped: bool },
+    /// The application read is already the one in front.
+    AlreadyFrontJpeg,
+    FallbackJpeg {
+        scoped: bool,
+    },
     Withheld,
 }
 
@@ -32,6 +36,7 @@ impl Reading {
             Self::Jpeg
                 | Self::OneWayJpeg
                 | Self::TemporaryJpeg
+                | Self::AlreadyFrontJpeg
                 | Self::FallbackJpeg { .. }
                 | Self::Withheld
         )
@@ -80,7 +85,9 @@ impl<const BACKGROUND: bool> CaptureBackend for PictureBackend<BACKGROUND> {
                 });
             }
             Reading::Missing(reason) => return Err(reason),
-            Reading::TemporaryJpeg => panic!("expected a temporary front"),
+            Reading::TemporaryJpeg | Reading::AlreadyFrontJpeg => {
+                panic!("expected the legacy capture")
+            }
             Reading::Late => std::thread::sleep(
                 cutoff.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
             ),
@@ -348,6 +355,9 @@ async fn read_with_backend<
     if matches!(reading, Reading::Withheld) {
         screen.state().panic_in_restore_focus = true;
     }
+    if matches!(reading, Reading::AlreadyFrontJpeg) {
+        desk.state().frontmost = Some(TARGET);
+    }
     let driver_screen = screen.clone();
     let permissions = if recording {
         support::live_permissions()
@@ -445,6 +455,9 @@ async fn read_with_backend<
         );
     } else if matches!(reading, Reading::OneWayJpeg) {
         assert_eq!(screen.state().log, ["front:4242"], "{reply}");
+    } else if matches!(reading, Reading::AlreadyFrontJpeg) {
+        // Only the capture ran: no application was fronted or put back.
+        assert_eq!(screen.state().log, ["read"], "{reply}");
     } else {
         assert!(
             screen.state().log.is_empty(),
@@ -684,6 +697,31 @@ async fn legacy_capture_keeps_a_restored_picture_and_withholds_a_failed_restore(
     );
     assert!(!failed.supplemented);
     missing(&failed, "restore_failed");
+}
+
+/// A background read whose application is already in front switches nothing.
+/// Its picture is delivered and the reply gives no reason for not fronting.
+/// The plane withholds replies that don't match their published schema, so
+/// this also shows that the reason is optional there.
+#[tokio::test]
+async fn an_already_frontmost_picture_is_delivered_without_a_not_fronted_reason() {
+    let served = read_with_backend::<_, false>(
+        Reading::AlreadyFrontJpeg,
+        Some(true),
+        true,
+        true,
+        support::audit(),
+    )
+    .await;
+    assert_eq!(served.reply["outcome"], "completed", "{}", served.reply);
+    assert_eq!(
+        served.reply["fronting"],
+        json!({"mode":"background", "fronted":false, "purpose":"needs_front", "restore":"not_needed"})
+    );
+    assert_eq!(
+        served.reply["image"]["data_b64"],
+        cerebellum_core::serde_base64::encode(&small_jpeg())
+    );
 }
 
 #[tokio::test]

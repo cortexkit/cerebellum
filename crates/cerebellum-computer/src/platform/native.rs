@@ -171,14 +171,20 @@ pub fn grant_for_pid(pid: u32, timeout: Duration) -> Option<ProcessGrant> {
 pub fn application_name(pid: u32, timeout: Duration) -> Option<String> {
     super::display_name::display_name(
         || cerebellum_macos::running_application_name(pid),
-        || {
-            enumerate_windows_for("sck_enumeration_for_application_name", timeout)
-                .ok()?
-                .into_iter()
-                .find(|window| window.owner_pid == pid)
-                .map(|window| window.owner_application_name)
-        },
+        || listed_application_name(pid, timeout),
     )
+}
+
+/// The name the window server lists for the application owning `pid`'s windows,
+/// read by listing the windows now. `None` when the listing fails, the process
+/// owns no window, or the listed name is empty.
+pub fn listed_application_name(pid: u32, timeout: Duration) -> Option<String> {
+    enumerate_windows_for("sck_enumeration_for_application_name", timeout)
+        .ok()?
+        .into_iter()
+        .find(|window| window.owner_pid == pid)
+        .map(|window| window.owner_application_name)
+        .filter(|name| !name.trim().is_empty())
 }
 
 /// [`cerebellum_macos::enumerate_windows`], naming in desk-probe builds why

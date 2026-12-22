@@ -1,11 +1,16 @@
 //! The name a person sees an application called, for consent questions,
 //! reply headers and restore notices.
 //!
-//! The name is chosen by the application, so it is never identity evidence,
-//! and no check reads it. A whole window-server listing (a ScreenCaptureKit
-//! enumeration, tens of milliseconds) is therefore not worth taking just to
-//! read it: the application's own running-application record is asked first,
-//! and the listing is taken only when that record has no name.
+//! The name is chosen by the application, so it never proves who the
+//! application is. A whole window-server listing (a ScreenCaptureKit
+//! enumeration, tens of milliseconds) is not worth taking just to show it:
+//! the application's own running-application record is asked first, and the
+//! listing is taken only when that record has no name.
+//!
+//! One safety check does read names: an application whose bundle identity or
+//! executable can't be read is refused when a name it goes by suggests it is
+//! one of the person's own confirmation apps. The two sources can disagree,
+//! so that check asks for the listed name as well as this one.
 
 /// The display name: `running_name` first, and `listed_name` only when the
 /// first answers no name, so the listing runs only as a fallback.

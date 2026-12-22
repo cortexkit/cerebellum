@@ -990,6 +990,57 @@ async fn ckdesk_is_refused_an_unidentified_app_titled_alfonso() {
     assert_refused(&reply, "Alfonso Beta");
 }
 
+/// The running-application record and the window server can name one process
+/// differently. When its executable cannot be read, a name from either that
+/// says Alfonso refuses it, even if the other says something else or fails.
+#[test]
+fn an_unidentified_app_is_refused_when_either_of_its_names_says_alfonso() {
+    /// Names the process as macOS does: the running-application name first,
+    /// and the listed name only when that is missing.
+    struct TwoNames {
+        running: Option<&'static str>,
+        listed: Option<&'static str>,
+    }
+    impl TargetResolver for TwoNames {
+        fn resolve(&self, _: &str) -> TargetResolution {
+            unreachable!("the process is already resolved")
+        }
+        fn display_name(&self, _: &ProcessGrant) -> Option<String> {
+            self.running.or(self.listed).map(str::to_owned)
+        }
+        fn listed_name(&self, _: &ProcessGrant) -> Option<String> {
+            self.listed.map(str::to_owned)
+        }
+    }
+
+    let rig = rig();
+    let unidentified = apps()
+        .into_iter()
+        .find(|app| app.bundle_identity == UNIDENTIFIED)
+        .expect("a fixture app");
+    let grant = process(&unidentified);
+    for (running, listed, refused) in [
+        (Some("Helper"), Some("Alfonso"), true),
+        (Some("Alfonso"), Some("Helper"), true),
+        (Some("Helper"), Some("Helper"), false),
+        (None, Some("Alfonso"), true),
+        (Some("Alfonso"), None, true),
+        (Some("Helper"), None, false),
+        // With no name at all, the bundle identity stands in for it.
+        (None, None, false),
+    ] {
+        let management = Arc::new(ManagementPlane::new(Arc::new(TwoNames { running, listed })));
+        let refusal = rig
+            .plane
+            .operator_lookup(&management, &head(OTHER_AGENT))
+            .process_refusal(&grant, Vec::new());
+        assert_eq!(refusal.is_some(), refused, "{running:?} {listed:?}");
+        if let Some(reply) = refusal {
+            assert_refused(&reply, "unidentified");
+        }
+    }
+}
+
 #[cfg(not(windows))]
 #[tokio::test]
 async fn list_apps_shows_development_builds_to_ckdesk_alone() {
