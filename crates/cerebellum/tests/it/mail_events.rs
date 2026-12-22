@@ -22,6 +22,7 @@ const _: () = assert!(
 const SENDER: &str = "crates/cerebellum-macos/src/apple_mail/native.rs";
 const SEAM: &str = "crates/cerebellum-macos/src/apple_mail/mod.rs";
 const ENTRY: &str = "crates/cerebellum/src/lib.rs";
+const BINARY: &str = "crates/cerebellum/src/main.rs";
 const DESK_CHECK: &str = "crates/cerebellum/src/ability_use/host_command/mail/desk.rs";
 
 /// These tests call the module's opener to show that it does nothing.
@@ -120,4 +121,14 @@ fn only_the_production_entry_and_the_attended_check_open_mail_events() {
     );
 
     assert_eq!(users("open_events_for_attended_check"), [SEAM, DESK_CHECK]);
+}
+
+/// The compiler does the check. Linux never compiles it, so this only makes
+/// sure that it stays.
+#[test]
+fn an_optimised_macos_build_that_cannot_open_mail_events_does_not_compile() {
+    let check = "#[cfg(all(target_os = \"macos\", not(debug_assertions)))]\n\
+                 const _: () = assert!(\n    cerebellum_macos::apple_mail::MODULE_CAN_SEND,";
+    let source = std::fs::read_to_string(workspace().join(BINARY)).expect("read source");
+    assert!(source.contains(check));
 }
