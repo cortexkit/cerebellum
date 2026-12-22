@@ -116,6 +116,13 @@ pub(crate) struct DoubleState {
     click_landing: Option<String>,
     /// The tab shows Chrome's error page for this failed load.
     error_page: Option<navigation_guard::FailedLoad>,
+    /// After a click, the page navigates to this URL just before the given
+    /// document read, counting from 1. Earlier reads still see the old page.
+    landing_before_read: Option<(usize, String)>,
+    /// How many document reads after a click find no observer on the page.
+    observer_missing_after_click: usize,
+    /// The top document's connected address after its text has been read.
+    main_peer_after_capture: Option<Option<&'static str>>,
     screenshot_metrics: Option<Value>,
     pub(crate) tabs: BTreeMap<String, DoubleTab>,
     pub(crate) commands: Vec<Value>,
@@ -187,6 +194,8 @@ pub(crate) struct DoubleState {
     unmapped_child_owner: bool,
     same_origin_child: bool,
     child_url_override: Option<String>,
+    /// The origin Chrome's renderer reports for the child frame.
+    child_security_origin: Option<&'static str>,
     ambiguous_frames: bool,
     frame_pair: bool,
     stray_navigation: bool,
@@ -898,6 +907,23 @@ fn execute(
     if metadata_popup {
         state.popup_once_on_metadata = false;
     }
+    let reads_document = commands
+        .iter()
+        .any(|command| command["method"] == "Page.getFrameTree");
+    if reads_document && state.inputs.iter().any(|input| input.contains("Mouse")) {
+        if let Some((reads, url)) = &mut state.landing_before_read {
+            *reads -= 1;
+            if *reads == 0 {
+                tab.url = std::mem::take(url);
+                tab.loader += 1;
+                state.landing_before_read = None;
+            }
+        }
+        if state.observer_missing_after_click > 0 {
+            state.observer_missing_after_click -= 1;
+            state.observer_unavailable_reads = 1;
+        }
+    }
     let mut results = Vec::new();
     // Each plan is a fresh debugger attachment, so agents enabled by an
     // earlier plan are disabled again, as in Chrome.
@@ -942,6 +968,9 @@ fn execute(
             "Page.getFrameTree" => {
                 let mut tree = json!({"frameTree":{"frame":{"id":"main","loaderId":format!("l{}",tab.loader),"url":tab.url},"childFrames":[{"frame":{"id":"foreign","parentId":"main","loaderId":child_loader,"url":child_url}}]}});
                 tree["frame_coverage_complete"] = json!(!state.incomplete_frame_coverage);
+                if let Some(origin) = state.child_security_origin {
+                    tree["frameTree"]["childFrames"][0]["frame"]["securityOrigin"] = json!(origin);
+                }
                 if state.frame_pair {
                     for id in ["pair-one", "pair-two"] {
                         tree["frameTree"]["childFrames"].as_array_mut().unwrap().push(json!({"frame":{"id":id,"parentId":"main","loaderId":"pair-loader","url":tab.url}}));
@@ -971,6 +1000,9 @@ fn execute(
                 state
                     .captures
                     .push(command["params"]["frameId"].as_str().unwrap().into());
+                if let Some(peer) = state.main_peer_after_capture.take() {
+                    state.main_peer = peer;
+                }
                 if command["frame_id"] == "foreign" && state.child_ax_unavailable {
                     json!({"nodes":[]})
                 } else if command["frame_id"] == "foreign" {

@@ -378,6 +378,226 @@ async fn mixed_site_grants_filter_child_snapshot_text_by_its_own_peer() {
     }
 }
 
+const LANDED_ORIGIN: &str = "https://example.net";
+
+#[derive(Clone, Copy, Debug)]
+enum Arrival {
+    /// The first document read after the click finds the new page before its
+    /// interaction observer is ready.
+    ObserverMissing,
+    /// The page navigates after the landing check has passed, just before the
+    /// read that fills the reply.
+    AfterTheLandingCheck,
+}
+
+/// Click on a page with its own approval while "all public sites" is also
+/// approved, and land on another public name connected to `peer`.
+async fn land_after_a_click(
+    arrival: Arrival,
+    peer: Option<&'static str>,
+    approve_landing: bool,
+) -> (Value, Vec<String>) {
+    let fixture = Fixture::new();
+    let store = fixture.planes.management.unified_agent_grants().unwrap();
+    let mut subjects = vec![
+        (GrantSubject::Origin("https://example.com".into()), 2),
+        (GrantSubject::AllSites, 1),
+    ];
+    if approve_landing {
+        subjects.push((GrantSubject::Origin(LANDED_ORIGIN.into()), 1));
+    }
+    for (subject, level) in subjects {
+        agent_enforcement::seed_level(store, BrowserTarget::UserBrowser, subject, level);
+    }
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.top_level_only = true;
+        state.main_peer = peer;
+    }
+    let tab = fixture.claim(1).await;
+    let (page, cards) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(page["outcome"], "ok", "{page}");
+    assert!(cards.is_empty(), "{cards:?}");
+    {
+        let mut state = fixture.state.lock().unwrap();
+        let url = format!("{LANDED_ORIGIN}/landed");
+        match arrival {
+            Arrival::ObserverMissing => {
+                state.landing_before_read = Some((1, url));
+                state.observer_missing_after_click = 1;
+            }
+            Arrival::AfterTheLandingCheck => state.landing_before_read = Some((2, url)),
+        }
+        let mut landed = ax();
+        landed["nodes"][1]["name"]["value"] = json!("Landed secret");
+        state.ax_override = Some(landed);
+        state.captures.clear();
+    }
+    let request = click(&tab, &page, &reference(&page, "Go"));
+    let (reply, cards) = fixture.call(1, request, "deny").await;
+    assert_eq!(reply["input_dispatched"], true, "{reply}");
+    assert!(cards.is_empty(), "{cards:?}");
+    let state = fixture.state.lock().unwrap();
+    assert!(state.landing_before_read.is_none(), "the page never landed");
+    assert!(state.tabs[&tab].url.starts_with(LANDED_ORIGIN));
+    (reply, state.captures.clone())
+}
+
+async fn check_landing(arrival: Arrival) {
+    for (peer, approve_landing, readable) in [
+        (Some("10.0.0.4"), false, false),
+        (None, false, false),
+        (Some("8.8.8.8"), false, true),
+        // An approval of the site itself doesn't depend on its address.
+        (Some("10.0.0.4"), true, true),
+        (None, true, true),
+    ] {
+        let case = format!("{arrival:?}, peer {peer:?}, site approved {approve_landing}");
+        let (reply, captures) = land_after_a_click(arrival, peer, approve_landing).await;
+        let text = reply.to_string();
+        assert_eq!(text.contains("Landed secret"), readable, "{case}: {reply}");
+        assert_eq!(text.contains("example.net"), readable, "{case}: {reply}");
+        assert_eq!(!captures.is_empty(), readable, "{case}: {captures:?}");
+        assert_eq!(
+            reply.get("snapshot_id").is_some(),
+            readable,
+            "{case}: {reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_landed_page_without_an_observer_is_read_only_if_its_own_peer_allows_it() {
+    check_landing(Arrival::ObserverMissing).await;
+}
+
+#[tokio::test]
+async fn a_second_navigation_after_the_landing_check_is_read_only_if_its_own_peer_allows_it() {
+    check_landing(Arrival::AfterTheLandingCheck).await;
+}
+
+/// The page's text is read between two document reads. The second one can
+/// report a different connected address for the same document.
+#[tokio::test]
+async fn a_landed_page_whose_peer_changes_while_it_is_read_is_left_out_of_the_reply() {
+    for (peer, readable) in [
+        (Some("10.0.0.4"), false),
+        (None, false),
+        (Some("8.8.4.4"), true),
+    ] {
+        let fixture = mixed_site_fixture();
+        let tab = fixture.claim(1).await;
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.top_level_only = true;
+            state.tabs.get_mut(&tab).unwrap().url = format!("{LANDED_ORIGIN}/landed");
+            state.main_peer_after_capture = Some(peer);
+        }
+        let facts = fixture.planes.routes.get(1, 1).unwrap();
+        let route = Route {
+            channel: 1,
+            epoch: 1,
+        };
+        let context = Context {
+            waited_for_revoke_drain: Default::default(),
+            planes: &fixture.planes,
+            facts: &facts,
+            route,
+            inbound: route,
+            cancel: CancelHandle::pending(),
+            connection: fixture.epoch,
+            action: "snapshot",
+            key: None,
+        };
+        // The reply is built under the approval of the page that was clicked,
+        // which is not the page the tab shows now.
+        let result = crate::grant_enforcement::scope(CancelHandle::pending(), async {
+            let clicked = context
+                .authorize(
+                    "https://example.com",
+                    Severity::new(1, false, false),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            assert!(!clicked.is_all_sites());
+            let document = context.observed_document(&tab).await.unwrap();
+            capture(
+                &context,
+                &tab,
+                &json!({}),
+                &document,
+                (&clicked).into(),
+                None,
+            )
+            .await
+        })
+        .await;
+        if readable {
+            let page = result.unwrap();
+            assert!(page["state_text"].as_str().unwrap().contains("Go"));
+        } else {
+            let refused = result.unwrap_err();
+            assert_eq!(
+                refused["reason"], "landing_site_not_authorized",
+                "{refused}"
+            );
+        }
+    }
+}
+
+/// Chrome's renderer reports a child frame's origin. A report that doesn't
+/// match the frame's URL must hide the frame without failing the page read.
+#[tokio::test]
+async fn a_child_frame_cannot_claim_an_origin_its_url_does_not_have() {
+    for (url, reported, visible) in [
+        (CHILD_URL, "https://example.com", false),
+        (CHILD_URL, "https://approved.example", false),
+        (
+            "https://approved.example/frame",
+            "https://example.com",
+            false,
+        ),
+        (
+            "https://approved.example/frame",
+            "https://approved.example",
+            true,
+        ),
+        // A sandboxed document has no origin that a site approval can name.
+        ("https://approved.example/frame", "null", false),
+        ("about:srcdoc", "https://example.com", true),
+        ("about:blank", "https://example.com", true),
+        ("about:srcdoc", "https://approved.example", false),
+        ("about:blank", "https://approved.example", false),
+        ("data:text/html,hello", "https://approved.example", false),
+    ] {
+        let case = format!("{url} reported as {reported}");
+        let fixture = Fixture::new();
+        let store = fixture.planes.management.unified_agent_grants().unwrap();
+        for origin in ["https://example.com", "https://approved.example"] {
+            agent_enforcement::seed_level(
+                store,
+                BrowserTarget::UserBrowser,
+                GrantSubject::Origin(origin.into()),
+                authorization::OBSERVE,
+            );
+        }
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.child_url_override = Some(url.into());
+            state.child_security_origin = Some(reported);
+        }
+        let tab = fixture.claim(1).await;
+        let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;
+        assert!(cards.is_empty(), "{case}: {cards:?}");
+        assert_eq!(reply["outcome"], "ok", "{case}: {reply}");
+        let text = reply["state_text"].as_str().unwrap();
+        assert!(text.contains("Go"), "{case}: {text}");
+        assert_eq!(text.contains("Child message"), visible, "{case}: {text}");
+        assert_eq!(text.contains("— not approved]"), !visible, "{case}: {text}");
+    }
+}
+
 pub(super) fn red_png(size: u32) -> String {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, size, size);

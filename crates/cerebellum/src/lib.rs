@@ -3937,6 +3937,13 @@ async fn handle_route_request(
     // Provider operations do not read or mint grants. Resolving their head
     // would make role discovery depend on consent authority and could return a
     // tool-call refusal where the caller expects a provider-operation answer.
+    // For a worker known only by its parent, this also means the check for a
+    // moved agent cannot see the agent, so withdraw, late pull and late
+    // acknowledgement keep working after the agent moves away. That is
+    // intended: they can only cancel a call, return results already recorded
+    // for the calling principal, or release those results. None of them changes
+    // a permission or starts work, and refusing them would strand results that
+    // exist only on this computer.
     let worker = if facts.admits_session_calls() && !provider_operation && !ability_without_agent {
         match permission_scope::resolve_worker(&facts, &planes.scopes).await {
             Ok(worker) => worker,
