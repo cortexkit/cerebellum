@@ -283,6 +283,12 @@ mod framework {
         hid_access(LISTEN_EVENT)
     }
 
+    /// The boolean CoreGraphics preflight for Input Monitoring. Unlike the
+    /// request API, it does not prompt or attempt to register an event tap.
+    pub fn listen_event_is_permitted() -> bool {
+        objc2_core_graphics::CGPreflightListenEventAccess()
+    }
+
     /// Read the event-posting grant without prompting.
     ///
     /// `kIOHIDRequestTypePostEvent` (0) is the posting side of the same TCC
@@ -660,8 +666,8 @@ mod framework {
 #[cfg(target_os = "macos")]
 pub use framework::{
     event_post_access, heartbeat_marker_event, horizontal_scroll_wheel_event,
-    input_monitoring_access, key_combination_events, mouse_click_events, mouse_drag_events,
-    mouse_move_event, mouse_move_event_from_private_source, scroll_wheel_event,
+    input_monitoring_access, key_combination_events, listen_event_is_permitted, mouse_click_events,
+    mouse_drag_events, mouse_move_event, mouse_move_event_from_private_source, scroll_wheel_event,
     seconds_since_last_deliberate_input, seconds_since_last_input, text_input_events,
 };
 

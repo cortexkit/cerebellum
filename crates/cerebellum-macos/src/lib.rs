@@ -283,6 +283,8 @@ pub use ax_state::{
     AxAppStateError, AxRetainedElement, AxStateElement, AxStateValue,
 };
 #[cfg(target_os = "macos")]
+pub use code_signing::installed_image_identity;
+#[cfg(target_os = "macos")]
 pub use code_signing::{
     audit_token_satisfies_requirement, bundle_code_requirement_all_architectures,
     bundle_code_satisfies_requirement, bundle_code_signing_identity, code_satisfies_requirement,
@@ -300,8 +302,8 @@ pub use event_tap::{SessionEvent, SessionEventTapError};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use input::{
     event_post_access, heartbeat_marker_event, horizontal_scroll_wheel_event,
-    input_monitoring_access, key_combination_events, mouse_click_events, mouse_drag_events,
-    mouse_move_event, mouse_move_event_from_private_source, scroll_wheel_event,
+    input_monitoring_access, key_combination_events, listen_event_is_permitted, mouse_click_events,
+    mouse_drag_events, mouse_move_event, mouse_move_event_from_private_source, scroll_wheel_event,
     seconds_since_last_deliberate_input, seconds_since_last_input, text_input_events,
 };
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
@@ -312,9 +314,9 @@ pub use input::{
 #[cfg(target_os = "macos")]
 pub use launch::{
     executed_image_identity, process_descriptors, spawn_barred, spawn_barred_cursor,
-    spawn_barred_socket, spawn_barred_stdin, spawn_barred_until, terminate_exact_generation,
-    BarredChild, ExecutedImageIdentity, ImageIdentityError, ProcessControlError, ProcessGeneration,
-    ReleasedChild, SpawnError, TerminationOutcome,
+    spawn_barred_socket, spawn_barred_stdin, spawn_barred_stdout_until, spawn_barred_until,
+    terminate_exact_generation, BarredChild, ExecutedImageIdentity, ImageIdentityError,
+    ProcessControlError, ProcessGeneration, ReleasedChild, SpawnError, TerminationOutcome,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use macos::fronted_visibility::unobscured_window_visibility;

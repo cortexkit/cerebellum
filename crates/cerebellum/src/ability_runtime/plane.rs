@@ -488,10 +488,28 @@ impl<'a> PlaneCall<'a> {
                     computer_capability::native_capture_backend()
                 })
                 .await;
+            #[cfg(target_os = "macos")]
+            let (result, restart_needed) = {
+                let mut result = result;
+                let restart_needed = match &mut result {
+                    Ok(reply) if !self.suppressed(false) => {
+                        Box::pin(plane.explain_late_permission_refusal(
+                            servable.capability(),
+                            reply,
+                            &setup_cancel,
+                        ))
+                        .await
+                    }
+                    _ => false,
+                };
+                (result, restart_needed)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let restart_needed = false;
             if self.suppressed(false) {
                 return SeamOutcome::Suppressed;
             }
-            if self.inner.is_none() && !setup_cancel.is_cancelled() {
+            if !restart_needed && self.inner.is_none() && !setup_cancel.is_cancelled() {
                 if let Ok(reply) = &result {
                     planes.permission_setup.observe(
                         accepted_facts,
