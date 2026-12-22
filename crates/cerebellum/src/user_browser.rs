@@ -188,6 +188,17 @@ impl UserExecution {
         state.quarantined |= state.in_flight;
     }
 
+    /// Wait until no plan of this call is left in the extension.
+    async fn idle(&self) {
+        loop {
+            let done = self.done.notified();
+            if !self.state.lock().unwrap().in_flight {
+                return;
+            }
+            done.await;
+        }
+    }
+
     pub(super) fn stopped(&self) -> bool {
         self.state.lock().unwrap().stopped
     }
@@ -4510,6 +4521,7 @@ mod scroll;
 use scroll::{device_pixels_per_css_pixel, scroll};
 mod settle;
 mod typing;
+mod unconfirmed_read;
 mod website_offer;
 
 #[cfg(test)]
@@ -4690,6 +4702,10 @@ fn prior_input(mut reply: Value, dispatched: bool) -> Value {
     }
     reply
 }
+
+/// For a call that ended before the reply about its sent action arrived.
+pub(crate) const UNKNOWN_DISPATCH_REMEDY: &str =
+    "The action may already have taken effect, so don't repeat it. Read the page again.";
 
 fn dispatched_outcome(mut reply: Value) -> Value {
     if reply["outcome"] == "refused" && reply["input_dispatched"] == true {

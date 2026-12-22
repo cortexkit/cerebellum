@@ -30,6 +30,7 @@ pub(crate) const OTHER_INPUTS: &[&str] = &[
     "crates/cerebellum-linux/Cargo.toml",
     "crates/cerebellum-native-host/Cargo.toml",
     "crates/cerebellum-windows/Cargo.toml",
+    "crates/windows-program-linking.rs",
     "engram-catalog.json",
     "scripts/check-placed-hardening.sh",
     "scripts/check-repo-path-deps.sh",

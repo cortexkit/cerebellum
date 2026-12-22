@@ -1,18 +1,26 @@
-use super::{catalog_refusal, invalid, pick_refusal, refusal, resolve_local, GrantParams};
-use crate::ability_catalog::reconcile::{self, CatalogIdentity};
+use super::{
+    catalog_refusal, invalid, pick_refusal, refusal, resolve_local, resolve_named, GrantItem,
+    GrantParams, ResolvedPackage,
+};
+use crate::ability_catalog::reconcile::{self, CatalogIdentity, Reconciler, SelectionError};
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest},
     card_text,
     turn_on::{map_picks, AbilityVersion},
-    AbilityGrants, GrantCommit, GrantRow, Stamp, StoreError,
+    AbilityGrants, GrantCommit, GrantRow, Picks, Stamp, StoreError,
 };
 use crate::management_dispatch::operator_confirmation::{self, Check};
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
 use cerebellum_ability::package::Package;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use subc_protocol::Frame;
 use tokio::sync::mpsc;
+
+/// The longest summary `operator.confirm` accepts, in characters; the operator
+/// confirmation refuses a longer one as `summary_invalid`.
+const CONFIRM_SUMMARY_LIMIT: usize = 200;
 
 pub(super) struct Call<'a> {
     pub(super) frame: &'a Frame,
@@ -20,6 +28,27 @@ pub(super) struct Call<'a> {
     pub(super) facts: &'a AcceptedBindFacts,
     pub(super) planes: &'a Planes,
     pub(super) gate: Arc<TerminalArbiter>,
+}
+
+/// A request that passed the checks made before the operator is asked.
+struct Checked {
+    version: AbilityVersion,
+    picks: Picks,
+}
+
+/// One `items` entry that passed its checks, held until the confirmation.
+struct CheckedItem<'r> {
+    ability: &'r str,
+    resolved: ResolvedPackage,
+    stamp: Stamp,
+    requested: BTreeMap<String, Vec<String>>,
+    checked: Checked,
+}
+
+impl CheckedItem<'_> {
+    fn identity(&self) -> Option<&CatalogIdentity> {
+        self.resolved.selected().map(|copy| &copy.identity)
+    }
 }
 
 impl Call<'_> {
@@ -35,19 +64,16 @@ impl Call<'_> {
         .await
     }
 
-    pub(super) async fn run(
+    /// Check a request against the package it names. `Err(None)` means the
+    /// request stopped while the choices were read.
+    async fn check(
         &self,
-        store: &AbilityGrants,
-        agent_id: &str,
         package: &Package,
-        stamp: Stamp,
-        request: GrantParams<'_>,
-        identity: Option<&CatalogIdentity>,
-    ) -> Result<Option<Value>, StoreError> {
+        request: &GrantParams<'_>,
+    ) -> Result<Checked, Option<Value>> {
         let version = AbilityVersion::from_package(package);
-        let changed = || Some(refusal("ability_changed"));
         if request.reach_digest != version.reach_digest {
-            return Ok(changed());
+            return Err(Some(refusal("ability_changed")));
         }
         let offer = match self.choices(&version).await {
             Ok(offer) => offer,
@@ -57,28 +83,27 @@ impl Call<'_> {
                 } else {
                     "not_offered"
                 };
-                return Ok(Some(invalid("picks", reason)));
+                return Err(Some(invalid("picks", reason)));
             }
-            Err(error) => return Ok(pick_refusal(error)),
+            Err(error) => return Err(pick_refusal(error)),
         };
-        let picks = match map_picks(&offer, &request.picks) {
-            Ok(picks) => picks,
-            Err(error) => {
-                return Ok(Some(invalid(
-                    "picks",
-                    error.reason().expect("pick refusal"),
-                )))
-            }
-        };
+        match map_picks(&offer, &request.picks) {
+            Ok(picks) => Ok(Checked { version, picks }),
+            Err(error) => Err(Some(invalid(
+                "picks",
+                error.reason().expect("pick refusal"),
+            ))),
+        }
+    }
 
+    /// Ask the operator once to turn on every titled ability. `Err(None)`
+    /// means the request stopped during the confirmation.
+    async fn confirm(&self, agent_id: &str, titles: &[&str]) -> Result<(), Option<Value>> {
         let name = match self.planes.management.ability_fleet_identity() {
             Some(fleet) => fleet.name(agent_id).await,
             None => None,
         };
-        let title = package.manifest()["title"]
-            .as_str()
-            .expect("validated ability title");
-        let summary = card_text::summary(title, name.as_deref());
+        let summary = summary(titles, name.as_deref());
         match operator_confirmation::confirm(
             self.frame,
             self.writer,
@@ -88,11 +113,22 @@ impl Call<'_> {
         )
         .await
         {
-            Check::Confirmed => {}
-            Check::Refused(reply) => return Ok(Some(reply)),
-            Check::Stopped => return Ok(None),
+            Check::Confirmed => Ok(()),
+            Check::Refused(reply) => Err(Some(reply)),
+            Check::Stopped => Err(None),
         }
+    }
 
+    /// Recheck a confirmed request against the current package and choices,
+    /// without saving anything. `Err(None)` means the request stopped while
+    /// the choices were read.
+    async fn recheck(
+        &self,
+        identity: Option<&CatalogIdentity>,
+        Checked { version, picks }: &Checked,
+        requested: &BTreeMap<String, Vec<String>>,
+    ) -> Result<AbilityVersion, Option<Value>> {
+        let changed = || Err(Some(refusal("ability_changed")));
         // Rechecking a confirmed request must not clean up rows or publish a
         // notice. The stamp detects a removal observed by another request,
         // even if the package is back by the time we recheck.
@@ -100,22 +136,26 @@ impl Call<'_> {
             version.clone()
         } else {
             let Ok(Some(current)) = resolve_local(self.planes, &version.ability) else {
-                return Ok(changed());
+                return changed();
             };
             AbilityVersion::from_package(&current)
         };
         if current.reach_digest != version.reach_digest || current.acts != version.acts {
-            return Ok(changed());
+            return changed();
         }
         let offer = match self.choices(&current).await {
             Ok(offer) => offer,
-            Err(PickError::NothingToPick) => return Ok(changed()),
-            Err(error) => return Ok(pick_refusal(error)),
+            Err(PickError::NothingToPick) => return changed(),
+            Err(error) => return Err(pick_refusal(error)),
         };
-        if !map_picks(&offer, &request.picks).is_ok_and(|fresh| fresh == picks) {
-            return Ok(changed());
+        if !map_picks(&offer, requested).is_ok_and(|fresh| fresh == *picks) {
+            return changed();
         }
-        #[cfg(test)]
+        Ok(current)
+    }
+
+    #[cfg(test)]
+    async fn hold_before_commit(&self) {
         if let Some(hold) = &self
             .planes
             .management
@@ -124,31 +164,43 @@ impl Call<'_> {
         {
             hold().await;
         }
-        let row = GrantRow {
-            agent_id: agent_id.into(),
-            ability: current.ability,
-            reach: current.reach,
-            reach_digest: current.reach_digest,
-            acts_allowed: current.acts,
-            picks,
-            granted_at_ms: crate::wall_clock_ms(),
-            machine_uuid: None,
-        };
+    }
+
+    /// Whether the request may still save: its route is open and it has not
+    /// been cancelled.
+    fn live(&self) -> bool {
         let route = &self.frame.header;
-        let catalog = reconcile::catalog(self.planes, &row.ability)?;
-        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+        self.planes.routes.get(route.channel, route.epoch).is_some() && !self.gate.gate.stopped()
+    }
+
+    /// Recheck a confirmed request, then save its row and publish the change.
+    /// `Ok(None)` means the request stopped; [`TerminalArbiter`] sends the
+    /// only reply.
+    async fn commit(
+        &self,
+        store: &AbilityGrants,
+        agent_id: &str,
+        stamp: Stamp,
+        identity: Option<&CatalogIdentity>,
+        checked: Checked,
+        requested: &BTreeMap<String, Vec<String>>,
+    ) -> Result<Option<Value>, StoreError> {
+        let current = match self.recheck(identity, &checked, requested).await {
+            Ok(current) => current,
+            Err(reply) => return Ok(reply),
+        };
+        #[cfg(test)]
+        self.hold_before_commit().await;
+        let row = grant_row(agent_id, current, checked.picks);
+        let ability = row.ability.clone();
+        let catalog = reconcile::catalog(self.planes, &ability)?;
+        let _commit = catalog.map(Reconciler::serving).transpose()?;
         let mut refused = None;
         let committed = store.commit_settings_grant(row, stamp, || {
-            if self.planes.routes.get(route.channel, route.epoch).is_none()
-                || self.gate.gate.stopped()
-            {
+            if !self.live() {
                 return false;
             }
-            if let (Some(catalog), Some(identity)) = (catalog, identity) {
-                refused = catalog.verify_offer(identity).err();
-            } else if catalog.is_some_and(|catalog| catalog.installed(&version.ability)) {
-                refused = Some(reconcile::SelectionError::Changed);
-            }
+            refused = verify_catalog(catalog, identity, &ability).err();
             refused.is_none()
         })?;
         if let Some(error) = refused {
@@ -157,16 +209,269 @@ impl Call<'_> {
         match committed {
             GrantCommit::Saved(change) => {
                 let state = change.state.as_str();
-                let marker = match (catalog, identity) {
-                    (Some(catalog), Some(identity)) => catalog.granted(agent_id, identity),
-                    _ => Ok(()),
-                };
+                if let (Some(catalog), Some(identity)) = (catalog, identity) {
+                    // The row is saved, so a failed marker write must not be reported as unsaved.
+                    let _ = catalog.granted(agent_id, identity);
+                }
                 self.planes.calls.events.ability_access_changed(change);
-                marker?;
                 Ok(Some(json!({"result": {"state": state}})))
             }
-            GrantCommit::Stale => Ok(changed()),
+            GrantCommit::Stale => Ok(Some(refusal("ability_changed"))),
             GrantCommit::Stopped => Ok(None),
         }
+    }
+
+    pub(super) async fn run(
+        &self,
+        store: &AbilityGrants,
+        agent_id: &str,
+        package: &Package,
+        stamp: Stamp,
+        request: GrantParams<'_>,
+        identity: Option<&CatalogIdentity>,
+    ) -> Result<Option<Value>, StoreError> {
+        let checked = match self.check(package, &request).await {
+            Ok(checked) => checked,
+            Err(reply) => return Ok(reply),
+        };
+        if let Err(reply) = self.confirm(agent_id, &[title(package)]).await {
+            return Ok(reply);
+        }
+        self.commit(store, agent_id, stamp, identity, checked, &request.picks)
+            .await
+    }
+
+    /// Grant several abilities under one confirmation. Every item is checked
+    /// before the operator is asked, and any refusal refuses the whole request
+    /// naming that item's ability. The operator approves the listed abilities
+    /// together, so [`Self::commit_items`] then saves all of them or none.
+    pub(super) async fn run_items(
+        &self,
+        store: &AbilityGrants,
+        agent_id: &str,
+        items: Vec<GrantItem<'_>>,
+    ) -> Result<Option<Value>, StoreError> {
+        let mut checked = Vec::with_capacity(items.len());
+        for GrantItem { ability, grant } in items {
+            let catalog = reconcile::catalog(self.planes, ability)?;
+            let (resolved, snapshot) =
+                match resolve_named(self.planes, store, catalog, agent_id, ability)? {
+                    Ok(found) => found,
+                    Err(reply) => return Ok(Some(naming(reply, ability))),
+                };
+            let item = match self.check(resolved.package(), &grant).await {
+                Ok(item) => item,
+                Err(reply) => return Ok(reply.map(|reply| naming(reply, ability))),
+            };
+            checked.push(CheckedItem {
+                ability,
+                resolved,
+                stamp: snapshot.stamp,
+                requested: grant.picks,
+                checked: item,
+            });
+        }
+
+        let titles: Vec<_> = checked
+            .iter()
+            .map(|item| title(item.resolved.package()))
+            .collect();
+        if let Err(reply) = self.confirm(agent_id, &titles).await {
+            return Ok(reply);
+        }
+        self.commit_items(store, agent_id, checked).await
+    }
+
+    /// Recheck every confirmed item, then save all their rows in one write and
+    /// publish the changes in request order. Any refused item refuses the whole
+    /// request, naming every refused ability, with nothing saved. `Ok(None)`
+    /// means the request stopped; [`TerminalArbiter`] sends the only reply.
+    async fn commit_items(
+        &self,
+        store: &AbilityGrants,
+        agent_id: &str,
+        items: Vec<CheckedItem<'_>>,
+    ) -> Result<Option<Value>, StoreError> {
+        let mut refusals = Vec::with_capacity(items.len());
+        let mut grants = Vec::with_capacity(items.len());
+        for item in &items {
+            let checked = &item.checked;
+            let (version, refused) = match self
+                .recheck(item.identity(), checked, &item.requested)
+                .await
+            {
+                Ok(current) => (current, None),
+                // This row is never saved, but the later checks still run on
+                // every item so that the refusal names all that changed.
+                Err(Some(reply)) => (checked.version.clone(), Some(reply)),
+                Err(None) => return Ok(None),
+            };
+            refusals.push(refused);
+            let row = grant_row(agent_id, version, checked.picks.clone());
+            grants.push((row, item.stamp));
+        }
+        #[cfg(test)]
+        self.hold_before_commit().await;
+
+        let catalogs = items
+            .iter()
+            .map(|item| reconcile::catalog(self.planes, item.ability))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Every catalog item has the same reconciler, whose commit lock must be
+        // taken only once. As everywhere, it is taken before the store lock.
+        let reconciler = catalogs.iter().copied().flatten().next();
+        let _commit = reconciler.map(Reconciler::serving).transpose()?;
+        for ((item, catalog), refused) in items.iter().zip(catalogs).zip(&mut refusals) {
+            if refused.is_none() {
+                *refused = verify_catalog(catalog, item.identity(), item.ability)
+                    .err()
+                    .map(|error| catalog_refusal(error.code()));
+            }
+        }
+        let mut live = true;
+        let committed = store.commit_settings_grants(grants, |stale| {
+            live = self.live();
+            for (refused, stale) in refusals.iter_mut().zip(stale) {
+                if *stale {
+                    refused.get_or_insert_with(|| refusal("ability_changed"));
+                }
+            }
+            live && refusals.iter().all(Option::is_none)
+        })?;
+        if !live {
+            return Ok(None);
+        }
+        let Some(changes) = committed else {
+            let refused = items
+                .iter()
+                .zip(refusals)
+                .filter_map(|(item, refused)| Some((item.ability, refused?)))
+                .collect();
+            return Ok(Some(refused_items(refused)));
+        };
+        if let Some(reconciler) = reconciler {
+            let identities: Vec<_> = items.iter().filter_map(CheckedItem::identity).collect();
+            // The rows are already saved, and a marker has no effect while its
+            // row exists. Failing here would tell the caller that nothing was
+            // saved.
+            let _ = reconciler.granted_all(agent_id, &identities);
+        }
+        // One queue entry, so a full queue can't announce only part of the save.
+        self.planes.calls.events.ability_access_batch(&changes);
+        let results: Vec<_> = changes
+            .iter()
+            .map(|change| json!({"ability": change.ability, "state": change.state.as_str()}))
+            .collect();
+        Ok(Some(json!({"result": {"items": results}})))
+    }
+}
+
+fn grant_row(agent_id: &str, version: AbilityVersion, picks: Picks) -> GrantRow {
+    GrantRow {
+        agent_id: agent_id.into(),
+        ability: version.ability,
+        reach: version.reach,
+        reach_digest: version.reach_digest,
+        acts_allowed: version.acts,
+        picks,
+        granted_at_ms: crate::wall_clock_ms(),
+        machine_uuid: None,
+    }
+}
+
+/// Check that the installation the operator was asked about is still the one
+/// in use. The caller holds the catalog's serving guard.
+fn verify_catalog(
+    catalog: Option<&Reconciler>,
+    identity: Option<&CatalogIdentity>,
+    ability: &str,
+) -> Result<(), SelectionError> {
+    match (catalog, identity) {
+        (Some(catalog), Some(identity)) => catalog.verify_offer(identity),
+        (Some(catalog), None) if catalog.installed(ability) => Err(SelectionError::Changed),
+        _ => Ok(()),
+    }
+}
+
+fn title(package: &Package) -> &str {
+    package.manifest()["title"]
+        .as_str()
+        .expect("validated ability title")
+}
+
+/// Name the refused item's ability in a refusal's `detail`.
+fn naming(mut reply: Value, ability: &str) -> Value {
+    match reply.get_mut("detail").and_then(Value::as_object_mut) {
+        Some(detail) => {
+            detail.insert("ability".into(), json!(ability));
+        }
+        None => reply["detail"] = json!({"ability": ability}),
+    }
+    reply
+}
+
+/// Refuse a whole confirmed request with the refusal of its first refused item,
+/// naming that item's ability. When several items were refused,
+/// `detail.abilities` also lists all of their abilities in request order.
+fn refused_items(refused: Vec<(&str, Value)>) -> Value {
+    let abilities: Vec<_> = refused.iter().map(|(ability, _)| *ability).collect();
+    let several = (abilities.len() > 1).then(|| json!(abilities));
+    let (ability, reply) = refused
+        .into_iter()
+        .next()
+        .expect("a declined save has a refused item");
+    let mut reply = naming(reply, ability);
+    if let Some(abilities) = several {
+        reply["detail"]["abilities"] = abilities;
+    }
+    reply
+}
+
+/// The confirmation summary, naming every ability: "Turn on Calendar,
+/// Contacts and Reminders for Lin". When the list would make the summary too
+/// long for `operator.confirm`, it counts the abilities instead. One ability
+/// is always named, as the single form has always done.
+fn summary(titles: &[&str], name: Option<&str>) -> String {
+    let listed = match titles {
+        [] | [_] => titles.concat(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    let summary = card_text::summary(&listed, name);
+    if titles.len() < 2 || summary.chars().count() <= CONFIRM_SUMMARY_LIMIT {
+        summary
+    } else {
+        card_text::summary(&format!("{} abilities", titles.len()), name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_summary_lists_every_title_and_counts_them_past_the_limit() {
+        assert_eq!(
+            summary(&["Calendar"], Some("Lin")),
+            "Turn on Calendar for Lin"
+        );
+        assert_eq!(
+            summary(&["Calendar", "Contacts"], None),
+            "Turn on Calendar and Contacts for this Fonso"
+        );
+        assert_eq!(
+            summary(&["Calendar", "Contacts", "Reminders"], Some("Lin")),
+            "Turn on Calendar, Contacts and Reminders for Lin"
+        );
+        let long = "x".repeat(60);
+        let titles = [long.as_str(); 16];
+        assert_eq!(
+            summary(&titles, Some("Lin")),
+            "Turn on 16 abilities for Lin"
+        );
+        // Exactly at the limit the list is still named.
+        let fits = "y".repeat(CONFIRM_SUMMARY_LIMIT - "Turn on  and x for Lin".len());
+        let named = summary(&[fits.as_str(), "x"], Some("Lin"));
+        assert_eq!(named.chars().count(), CONFIRM_SUMMARY_LIMIT);
+        assert!(named.contains(&fits));
     }
 }

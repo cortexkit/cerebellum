@@ -234,6 +234,12 @@ impl GrantCell {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub(super) fn save_count(&self) -> u64 {
+        self.storage
+            .saves
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(super) fn is_locked(&self) -> bool {
         self.process.try_lock().is_err()
     }

@@ -521,6 +521,68 @@ impl RestoreCell {
         self.inner().decided
     }
 
+    /// Whether this obligation was registered for a target that was already
+    /// frontmost: nothing was switched, so nothing is owed back.
+    pub(crate) fn switched_nothing(&self) -> bool {
+        self.previous_pid == self.target_pid
+    }
+
+    /// Proof for optional picture text. If cleanup is using the cell, skip
+    /// the supplement rather than wait for a decision or a lock.
+    ///
+    /// The decision must show that nobody else's application is still held
+    /// behind the target: either the previous application was put back, or
+    /// the target was already frontmost, so no switch happened and nothing
+    /// needed restoring. A `NotNeeded` decision after a real switch (for
+    /// example, cleanup taking the obligation before the front) does not
+    /// qualify.
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+    pub(crate) fn picture_restore_is_quiescent(&self) -> bool {
+        use cerebellum_computer::dispatch::RestoreStatus;
+        self.inner.try_lock().is_ok_and(|inner| {
+            inner.decided.is_some_and(|decision| {
+                let settled = match decision.restore {
+                    RestoreStatus::Restored => true,
+                    RestoreStatus::NotNeeded => self.switched_nothing(),
+                    RestoreStatus::Failed { .. } | RestoreStatus::SkippedPerson { .. } => false,
+                };
+                settled && !decision.person_input_during_fronting
+            }) && inner.deciding.is_none()
+                && inner.pending_since.is_none()
+                && !inner.handoff_owed
+                && !inner.watch_holds
+                && inner.late_start.is_none()
+                && inner.lock.is_none()
+                && inner.reads_in_flight == 0
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_each_picture_restore_blocker(&self, mut check: impl FnMut(&'static str)) {
+        assert!(self.picture_restore_is_quiescent());
+        macro_rules! while_set {
+            ($field:ident, $blocked:expr, $before:expr) => {{
+                self.inner().$field = $blocked;
+                check(stringify!($field));
+                self.inner().$field = $before;
+            }};
+        }
+        let decision = self.decided();
+        while_set!(decided, None, decision);
+        while_set!(deciding, Some(DecidingRestore::begin()), None);
+        while_set!(pending_since, Some(1), None);
+        while_set!(handoff_owed, true, false);
+        while_set!(watch_holds, true, false);
+        while_set!(
+            late_start,
+            Some(Box::new(|| panic!("started a deferred restore"))),
+            None
+        );
+        while_set!(lock, Some(Box::new(())), None);
+        while_set!(reads_in_flight, 1, 0);
+        assert!(self.picture_restore_is_quiescent());
+    }
+
     #[cfg(windows)]
     pub(crate) fn settled_windows_restore(&self) -> bool {
         let inner = self.inner();
@@ -1390,6 +1452,8 @@ pub(crate) struct TerminalState {
     /// `release` alone.
     restore: Option<Arc<RestoreCell>>,
     pub(crate) settlement: Option<PendingSettlement>,
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+    pub(crate) picture_text_receipt: Option<crate::tool_result::PictureTextReceiptCell>,
     /// Run once, under this state's lock, at the moment the terminal is
     /// chosen, then dropped. They hold this lock while they run, so each must
     /// be constant-time and non-blocking: no I/O, no await, and no lock but
@@ -1477,6 +1541,8 @@ pub struct TerminalArbiter {
     late_fronting_recorder: std::sync::Mutex<Option<LateFrontingRecorder>>,
     pub(crate) fronting_domain: std::sync::atomic::AtomicUsize,
     route_namespace: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) picture_text_boundary_bytes_for_test: std::sync::OnceLock<usize>,
 }
 
 tokio::task_local! {
@@ -1524,6 +1590,8 @@ impl TerminalArbiter {
                 release: None,
                 restore: None,
                 settlement: None,
+                #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+                picture_text_receipt: None,
                 on_terminal: Vec::new(),
                 reply_watchers: Vec::new(),
             }),
@@ -1538,11 +1606,18 @@ impl TerminalArbiter {
             late_fronting_recorder: std::sync::Mutex::new(None),
             fronting_domain: std::sync::atomic::AtomicUsize::new(0),
             route_namespace: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            picture_text_boundary_bytes_for_test: std::sync::OnceLock::new(),
         }
     }
 
     pub fn current() -> Option<Arc<Self>> {
         CALL_TERMINAL.try_with(Arc::clone).ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_restore_for_test(&self) -> Option<Arc<RestoreCell>> {
+        self.state.lock().unwrap().restore.clone()
     }
 
     pub(crate) fn begin_own_browser_startup(&self) -> bool {
@@ -1905,6 +1980,9 @@ impl TerminalArbiter {
                 // never describe a possibly dispatched action as still queued
                 // or waiting for permission.
                 let mut reply = state.unknown_stop_dispatch_reply(cause);
+                if self.is_user_browser() {
+                    reply["remedy"] = json!(crate::user_browser::UNKNOWN_DISPATCH_REMEDY);
+                }
                 if browser_release_possible == Some(true) {
                     reply["remedy"] = json!(crate::user_browser::RELEASE_TAB_STATUS_REMEDY);
                 }
@@ -2106,6 +2184,12 @@ impl TerminalArbiter {
         }
     }
 
+    fn is_user_browser(&self) -> bool {
+        serde_json::from_slice::<Value>(&self.request.body).is_ok_and(|request| {
+            request["name"] == flat_tools::BROWSER_USE && request["arguments"]["browser"] == "user"
+        })
+    }
+
     fn is_open_app(&self) -> bool {
         serde_json::from_slice::<Value>(&self.request.body).is_ok_and(|request| {
             request["name"] == "computer.open_app"
@@ -2290,8 +2374,14 @@ pub(crate) async fn run_arbitrated_route(
             },
         }
     }
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+    let picture_text_receipt;
     let (chosen, mut disclosure, silent, release, mut restore, pending) = {
         let mut state = terminal.state.lock().unwrap();
+        #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+        {
+            picture_text_receipt = state.picture_text_receipt.take();
+        }
         let (chosen, disclosure) = match state.stored.take() {
             Some(relay) => {
                 debug_assert!(state
@@ -2478,7 +2568,22 @@ pub(crate) async fn run_arbitrated_route(
                 }
             }
         } else {
-            chosen =
+            #[cfg(test)]
+            terminal
+                .picture_text_boundary_bytes_for_test
+                .set(chosen.body.len())
+                .unwrap();
+            #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+            let chosen = crate::tool_result::finish_arbitrated_response_with_picture_text(
+                &planes,
+                &terminal.request,
+                chosen,
+                picture_text_receipt
+                    .as_deref()
+                    .and_then(std::sync::OnceLock::get),
+            );
+            #[cfg(not(any(test, feature = "desk-probe", macos_picture_text_reviewed)))]
+            let chosen =
                 crate::tool_result::finish_arbitrated_response(&planes, &terminal.request, chosen);
             let _ = tokio::time::timeout_at(connection_end, async {
                 if let Some(mut pending) = pending {

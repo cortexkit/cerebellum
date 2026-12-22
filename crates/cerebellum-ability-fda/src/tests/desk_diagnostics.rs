@@ -556,8 +556,8 @@ fn conversation_text_counts_name_why_each_message_has_no_text() {
         let reply = helper.call(
             Token::Messages,
             "desk.conversation_text_counts",
-            json!({}),
-            json!({"conversation":[chat]}),
+            json!({"conversation":chat}),
+            json!({"conversation":["all"]}),
         );
         assert_eq!(reply["type"], "result", "{reply}");
         assert!(!reply.to_string().contains("fixture"), "{reply}");
@@ -614,7 +614,7 @@ fn conversation_text_counts_name_why_each_message_has_no_text() {
         Token::Messages,
         "messages.list",
         json!({"conversation":"fixture"}),
-        json!({"conversation":["fixture"]}),
+        json!({"conversation":["all"]}),
     );
     let texts = page["value"]["items"]
         .as_array()
@@ -629,10 +629,15 @@ fn conversation_text_counts_name_why_each_message_has_no_text() {
     assert_eq!(texts, 2);
 
     for (args, scope) in [
-        (json!({"extra":true}), json!({"conversation":["fixture"]})),
+        (json!({}), json!({"conversation":["all"]})),
         (
-            json!({}),
-            json!({"conversation":["fixture", "fixture-empty"]}),
+            json!({"conversation":"fixture", "extra":true}),
+            json!({"conversation":["all"]}),
+        ),
+        // The desk check binds one pick at a time.
+        (
+            json!({"conversation":"fixture"}),
+            json!({"conversation":["h:one", "h:two"]}),
         ),
     ] {
         assert_eq!(
@@ -649,8 +654,18 @@ fn conversation_text_counts_name_why_each_message_has_no_text() {
         helper.call(
             Token::Messages,
             "desk.conversation_text_counts",
-            json!({}),
-            json!({"conversation":["missing"]})
+            json!({"conversation":"missing"}),
+            json!({"conversation":["all"]})
+        ),
+        json!({"type":"error","code":"ability_item_not_found"})
+    );
+    // A pick from an earlier build names a chat, not an address.
+    assert_eq!(
+        helper.call(
+            Token::Messages,
+            "desk.conversation_text_counts",
+            json!({"conversation":"fixture"}),
+            json!({"conversation":["fixture"]})
         ),
         stale()
     );
@@ -671,8 +686,8 @@ fn conversation_text_counts_without_newer_columns_report_them_absent() {
     let reply = helper.call(
         Token::Messages,
         "desk.conversation_text_counts",
-        json!({}),
-        json!({"conversation":["fixture"]}),
+        json!({"conversation":"fixture"}),
+        json!({"conversation":["all"]}),
     );
     assert_eq!(reply["value"]["absent_columns"], 4, "{reply}");
     assert_eq!(reply["value"]["recoverable"], Value::Null);
@@ -732,8 +747,8 @@ fn conversation_text_counts_name_each_decoder_refusal_and_empty_result() {
     let reply = helper.call(
         Token::Messages,
         "desk.conversation_text_counts",
-        json!({}),
-        json!({"conversation":["fixture"]}),
+        json!({"conversation":"fixture"}),
+        json!({"conversation":["all"]}),
     );
     assert_eq!(reply["type"], "result", "{reply}");
     assert!(!reply.to_string().contains("fixture"), "{reply}");
@@ -807,8 +822,8 @@ fn conversation_text_counts_say_what_carries_each_empty_body() {
     let reply = helper.call(
         Token::Messages,
         "desk.conversation_text_counts",
-        json!({}),
-        json!({"conversation":["fixture"]}),
+        json!({"conversation":"fixture"}),
+        json!({"conversation":["all"]}),
     );
     assert_eq!(reply["type"], "result", "{reply}");
     assert!(!reply.to_string().contains("fixture"), "{reply}");
@@ -869,7 +884,7 @@ fn a_payload_over_the_value_limit_is_counted_and_a_refused_read_is_named() {
     drop(chat);
 
     let mut helper = fx.start();
-    let scope = json!({"conversation":["fixture"]});
+    let scope = json!({"conversation":["all"]});
     let page = helper.call(
         Token::Messages,
         "messages.list",
@@ -880,7 +895,7 @@ fn a_payload_over_the_value_limit_is_counted_and_a_refused_read_is_named() {
     let reply = helper.call(
         Token::Messages,
         "desk.conversation_text_counts",
-        json!({}),
+        json!({"conversation":"fixture"}),
         scope,
     );
     assert_eq!(reply["type"], "result", "{reply}");
@@ -892,8 +907,8 @@ fn a_payload_over_the_value_limit_is_counted_and_a_refused_read_is_named() {
     let reply = helper.call(
         Token::Messages,
         "desk.conversation_text_counts",
-        json!({}),
-        json!({"conversation":["fixture-large-body"]}),
+        json!({"conversation":"fixture-large-body"}),
+        json!({"conversation":["all"]}),
     );
     assert_eq!(
         reply,

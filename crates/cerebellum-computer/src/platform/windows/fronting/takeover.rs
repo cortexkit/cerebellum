@@ -529,7 +529,7 @@ pub(in crate::platform::windows) fn dispatch_takeover(
         ));
     }
     let target = &request.synthetic.target;
-    let process = target_process(target)?;
+    let process = dispatch_process(target)?;
     let window = Binding::read(hwnd, Some(process))
         .filter(Binding::safe_integrity)
         .ok_or(DriverError::Unsupported(

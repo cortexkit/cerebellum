@@ -40,6 +40,13 @@ fn wic_scales_bgra_to_a_jpeg_with_the_requested_dimensions() {
     assert_eq!(jpeg_dimensions(&bytes), (17, 11));
 }
 
+#[test]
+fn wic_encodes_picture_text_fixture_at_full_and_half_size() {
+    let [full, half] = picture_text_fixture_wic_jpegs().expect("encode the synthetic WIC fixture");
+    assert_eq!(jpeg_dimensions(&full), (800, 400));
+    assert_eq!(jpeg_dimensions(&half), (400, 200));
+}
+
 struct Fixture {
     hwnd: usize,
     gui: Option<std::thread::JoinHandle<()>>,

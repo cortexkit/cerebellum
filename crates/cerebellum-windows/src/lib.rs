@@ -71,6 +71,8 @@ macro_rules! desk_note {
 #[cfg(windows)]
 mod devtools_pipe;
 #[cfg(windows)]
+mod dll_search;
+#[cfg(windows)]
 mod file_identity;
 #[cfg(windows)]
 mod foreground_events;
@@ -82,7 +84,14 @@ mod image_file_facts;
 mod image_namespace;
 #[cfg(windows)]
 mod input_facts;
-#[cfg(all(windows, any(test, feature = "spawn-test-fixtures")))]
+#[cfg(all(
+    windows,
+    any(
+        test,
+        feature = "spawn-test-fixtures",
+        all(feature = "desk-probe", debug_assertions)
+    )
+))]
 mod junction_fixture;
 #[cfg(windows)]
 mod launch_facts;
@@ -93,11 +102,15 @@ mod named_pipe;
 #[cfg(windows)]
 mod named_pipe_server;
 #[cfg(windows)]
+mod ocr;
+#[cfg(windows)]
 mod package_facts;
 #[cfg(any(windows, test))]
 mod path_names;
 #[cfg(any(windows, test))]
 mod pe_product;
+#[cfg(all(windows, any(test, feature = "picture-text-fixture")))]
+mod picture_text_fixture;
 #[cfg(windows)]
 mod pointer_facts;
 #[cfg(windows)]
@@ -117,6 +130,8 @@ pub use subc_client_rs::app_launch::SuspendedApp;
 pub use subc_protocol::session::AppLaunchOutcome;
 #[cfg(windows)]
 pub mod profile_fs;
+#[cfg(windows)]
+mod program_names;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub mod raw_input_probe;
@@ -126,6 +141,8 @@ mod registry_values;
 mod restart_manager_fixture;
 #[cfg(any(target_os = "windows", test))]
 mod session;
+#[cfg(all(windows, any(test, all(feature = "desk-probe", debug_assertions))))]
+mod session_drive_fixture;
 #[cfg(windows)]
 mod signer_facts;
 #[cfg(windows)]
@@ -171,6 +188,8 @@ pub use browser_session_facts::{
     current_local_app_data_path, current_process_session_connection, SessionConnection,
     SESSION_STATE_ACTIVE,
 };
+#[cfg(all(windows, feature = "picture-text-fixture"))]
+pub use capture_facts::picture_text_fixture_wic_jpegs;
 #[cfg(windows)]
 pub use capture_facts::{
     capture_support, first_window_jpeg, per_monitor_v2, set_process_per_monitor_v2,
@@ -180,6 +199,8 @@ pub use capture_facts::{
 pub use devtools_pipe::{
     DevToolsMailboxWake, DevToolsPipeReader, DevToolsReadiness, PreparedDevToolsPipe,
 };
+#[cfg(windows)]
+pub use dll_search::search_dlls_in_system32_only;
 #[cfg(windows)]
 pub use file_identity::{file_change_time, file_identity, FileIdentity};
 #[cfg(windows)]
@@ -198,15 +219,20 @@ pub use input_facts::{
     absolute_mouse_probe, async_key_down, input_tick, post_input, post_tagged_input, InputHooks,
     RawInputEvent, RawInputPost,
 };
-#[cfg(all(windows, feature = "spawn-test-fixtures"))]
+#[cfg(all(
+    windows,
+    any(
+        feature = "spawn-test-fixtures",
+        all(feature = "desk-probe", debug_assertions)
+    )
+))]
 pub use junction_fixture::create_test_junction;
 #[cfg(windows)]
 pub use launch_facts::{
     activate_application, current_process_in_job, last_input_tick, machine_package_root,
-    machine_package_volume_roots, package_applications, process_parents,
-    program_files_and_local_app_data_directories, read_shortcut, registered_packages,
-    start_menu_directories, suspended_process, PackageApplication, RegisteredPackage,
-    ShortcutFields, SuspendedProcess,
+    package_applications, process_parents, program_files_and_local_app_data_directories,
+    read_shortcut, registered_packages, start_menu_directories, suspended_process,
+    PackageApplication, RegisteredPackage, ShortcutFields, SuspendedProcess,
 };
 #[cfg(all(windows, feature = "bridge-test-identities"))]
 pub use named_pipe::create_test_pipe_instance_default_security;
@@ -218,21 +244,33 @@ pub use named_pipe::{
 #[cfg(windows)]
 pub use named_pipe_server::create_named_pipe_instance;
 #[cfg(windows)]
+pub use ocr::{recognize_picture_text, OcrLine, OcrTextPass, OcrWordRect};
+#[cfg(windows)]
 pub use package_facts::{
     current_user_package_display_names, current_user_package_registration, PackageRegistrationFacts,
 };
 #[cfg(windows)]
 pub use path_names::read_normalized_path_order;
+#[cfg(all(windows, feature = "picture-text-fixture"))]
+pub use picture_text_fixture::picture_text_fixture_bgra;
 #[cfg(windows)]
 pub use pointer_facts::{
     cursor_position, gui_thread_capture, mouse_wheel_routing, virtual_screen, window_at_point,
 };
 #[cfg(windows)]
 pub use process_readings::system_time_100ns;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use program_names::open_session_folder;
+#[cfg(windows)]
+pub use program_names::{open_machine_folder, open_native_file, HeldName};
 #[cfg(windows)]
 pub use registry_values::set_current_user_default_string;
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]
 pub use restart_manager_fixture::{restart_manager_file_holders, RestartManagerFileHolder};
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use session_drive_fixture::SessionDriveLetter;
 #[cfg(windows)]
 pub use signer_facts::{AuthenticodeFacts, CatalogMember, MicrosoftRootFacts, SignerFields};
 #[cfg(windows)]

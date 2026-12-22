@@ -1,8 +1,14 @@
 # Messages (namespace `messages`)
 
 Reads the person's message conversations on this Mac. It can't send or change
-anything. You only see the conversations the person picked when they turned
-Messages on for you; other conversations never appear.
+anything. When the person turned Messages on for you, they chose either all
+chats or individual phone numbers, email addresses, or other handles. Each pick
+covers only the address shown, not other addresses on the same contact card.
+With address picks you see one-to-one chats with those addresses, and a group
+chat only when every other participant's address was picked. In those chats
+you see the person's own messages and messages from picked addresses; messages
+from someone who has left a group, or from an unknown sender, are left out.
+A new chat with a picked address shows up without asking again.
 
 Call it from a codemode program. `tools.messages.<operation>` sends
 `ability_use` with ability `@cortexkit/ability-messages` and the action in
@@ -43,7 +49,7 @@ same operation again with the same input plus `cursor: next_cursor`. Stop when
 const chats = await tools.messages.conversations_list({});
 const latest = chats.items
   .sort((a, b) => (b.last_message_ms ?? 0) - (a.last_message_ms ?? 0))[0];
-if (!latest) return "No picked conversations";
+if (!latest) return "No conversations I may read";
 const r = await tools.messages.messages_list({
   conversation: latest.id, since_ms: Date.now() - 3 * 86400000,
 });
@@ -58,10 +64,11 @@ A failed call throws; `e.code` says why.
 
 - `ability_grant_required` or `ability_off`: Messages is not on for you. Ask
   the person to turn it on in your settings in Alfonso.
-- `ability_out_of_reach`: the person picked no conversations, or
-  `conversation` is one they didn't pick. Use ids from `conversations.list`.
-- `ability_scope_stale`: a picked conversation is gone. Ask the person to
-  update their picks.
+- `ability_out_of_reach`: the person picked nothing for Messages.
+- `ability_item_not_found`: `conversation` is unknown or outside the chats
+  you may read. Use ids from `conversations.list`.
+- `ability_scope_stale`: the saved picks use an older or unrecognized form.
+  Ask the person to choose their addresses again.
 - `ability_input_invalid` or `ability_args_invalid`: fix the input.
 - `ability_source_failed`, `ability_source_timeout`: Messages could not
   answer. Try again later.

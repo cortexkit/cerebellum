@@ -215,12 +215,16 @@ fn inner_admission_keeps_catalog_and_translation_refusals() {
 
 #[tokio::test]
 async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end() {
-    for (desktop, browser, guest_error, sources) in [
-        (true, false, false, json!(["desktop_app"])),
-        (false, true, false, json!(["signed_in_site"])),
-        (true, true, false, json!(["desktop_app", "signed_in_site"])),
-        (true, false, true, json!(["desktop_app"])),
-    ] {
+    use crate::private_content_marks_tests::{
+        bind_tool_scope, exact_scope, head_stamp, store_cases,
+    };
+
+    for (seed, (desktop, browser, guest_error, sources)) in store_cases([
+        (true, false, false, &["desktop_app"][..]),
+        (false, true, false, &["signed_in_site"][..]),
+        (true, true, false, &["desktop_app", "signed_in_site"][..]),
+        (true, false, true, &["desktop_app"][..]),
+    ]) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let directory = std::env::temp_dir().join(format!(
             "ability-marks-{}-{}",
@@ -230,11 +234,9 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
         std::fs::create_dir(&directory).unwrap();
         let _scratch = Scratch(directory.clone());
         let path = directory.join("marks.json");
-        std::fs::write(
-            &path,
-            br#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#,
-        )
-        .unwrap();
+        if let Some(seed) = seed {
+            std::fs::write(&path, seed).unwrap();
+        }
         let mut planes = planes();
         planes.private_content = Arc::new(PrivateContent::open(path.clone()));
         planes
@@ -251,10 +253,14 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
         // A parent reference alone cannot establish that both sessions have
         // the same agent ID. Bind the head independently of the link.
         let mut facts = facts(&CallObservation::new());
-        let head = crate::private_content_marks_tests::head_stamp(PARENT, "fixture-ability-agent");
-        facts.scope.as_mut().unwrap().parent_state =
-            Some(subc_protocol::scope::ParentState::Linked);
-        let head_facts = crate::private_content_marks_tests::bind_tool_scope(&head);
+        let head = head_stamp(PARENT, "fixture-ability-agent");
+        let child = facts.scope.as_mut().unwrap();
+        child.parent_state = Some(subc_protocol::scope::ParentState::Linked);
+        assert_eq!(child.parent.as_ref(), Some(&exact_scope(&head)));
+        assert_eq!(child.owner, head.owner);
+        assert_ne!(child.scope_ref, head.scope_ref);
+        assert!(child.attributes.flow_id.is_none());
+        let head_facts = bind_tool_scope(&head);
         assert!(crate::codemode::admitted_head_scope(&head_facts).is_some());
         planes.routes.insert(2, 1, head_facts);
         let mut browser_identity = facts.identity.clone();
@@ -317,10 +323,10 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
             marks.delivered(&planes, &other_profile, ReplyPlane::OwnBrowser, &snapshot);
         }
         assert_eq!(writes.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            br#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#
-        );
+        match seed {
+            Some(raw) => assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes()),
+            None => assert!(!path.exists()),
+        }
         let result = if guest_error {
             Err("guest failure")
         } else {
@@ -329,8 +335,25 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
         assert_eq!(marks.finish(&planes, &facts, result).await, result);
 
         assert_eq!(writes.load(Ordering::SeqCst), 1);
-        assert!(path.is_file());
-        for stamp in [facts.scope.as_ref().unwrap(), &head] {
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["version"], 4);
+        assert_eq!(document["heads"], json!({}));
+        assert_eq!(document["runs"], json!({}));
+        let sessions = document["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let child = facts.scope.as_ref().unwrap();
+        for ((stamp, retention), row) in [(&head, "head"), (child, "run")].into_iter().zip(sessions)
+        {
+            assert_eq!(row["owner"], "prefrontal");
+            assert_eq!(row["ref"], stamp.scope_ref);
+            assert_eq!(row["scope_epoch"], stamp.scope_epoch);
+            assert_eq!(row["retention"], retention);
+            assert_eq!(row["vetoes"], json!([]));
+            assert_eq!(row["marks"].as_object().unwrap().len(), sources.len());
+            for &source in sources {
+                assert_eq!(row["marks"][source]["agent_id"], "fixture-ability-agent");
+            }
             assert_eq!(
                 planes
                     .private_content
@@ -341,8 +364,7 @@ async fn desktop_and_signed_in_browser_marks_are_written_once_at_invocation_end(
             );
         }
         for scope in [DERIVED, OUTER] {
-            let stamp =
-                crate::private_content_marks_tests::head_stamp(scope, "fixture-ability-agent");
+            let stamp = head_stamp(scope, "fixture-ability-agent");
             assert_eq!(
                 planes
                     .private_content

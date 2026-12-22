@@ -15,6 +15,7 @@ mod html_text;
 pub mod ical;
 pub mod ids;
 pub mod items;
+pub mod label;
 pub mod mime;
 pub mod order;
 pub mod package;

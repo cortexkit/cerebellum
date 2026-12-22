@@ -280,7 +280,7 @@ async fn only_an_unchanged_sign_in_click_gets_the_system_prompt_hint() {
         if hint {
             assert_eq!(
                 reply["state_text"].as_str().unwrap().lines().next(),
-                Some("Sent; no change on the page yet. Read the page before you try again."),
+                Some("Sent; no change on the page yet. Don't repeat the action; read the page again."),
                 "{reply}"
             );
         }

@@ -20,6 +20,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, IsIconic};
 
+use crate::dll_search::require_registered_class;
+
 mod jpeg;
 mod readback;
 #[cfg(test)]
@@ -73,6 +75,7 @@ impl Drop for Apartment {
 
 pub fn capture_support() -> Option<bool> {
     let _apartment = Apartment::enter().ok()?;
+    require_registered_class::<GraphicsCaptureSession>().ok()?;
     GraphicsCaptureSession::IsSupported().ok()
 }
 
@@ -85,6 +88,28 @@ pub struct WindowFrameMetadata {
 struct DesktopFrame {
     info: WindowFrameMetadata,
     bgra: Vec<u8>,
+}
+
+/// Use the capture path's Windows Imaging Component encoder on the synthetic
+/// picture-text fixture, at 800×400 and then 400×200. No window is created or read.
+#[cfg(any(test, feature = "picture-text-fixture"))]
+pub fn picture_text_fixture_wic_jpegs() -> Result<[Vec<u8>; 2]> {
+    use crate::picture_text_fixture::{picture_text_fixture_bgra, HEIGHT, WIDTH};
+
+    let _apartment = Apartment::enter()?;
+    let (width, height) = (WIDTH as u32, HEIGHT as u32);
+    let frame = DesktopFrame {
+        info: WindowFrameMetadata {
+            width,
+            height,
+            received_at: Instant::now(),
+        },
+        bgra: picture_text_fixture_bgra()?,
+    };
+    Ok([
+        jpeg::encode(&frame, width, height)?,
+        jpeg::encode(&frame, width / 2, height / 2)?,
+    ])
 }
 
 #[derive(Debug)]
@@ -181,6 +206,8 @@ fn first_window_frame(
     if Instant::now() >= deadline || !may_acquire() {
         return Ok(None);
     }
+    require_registered_class::<GraphicsCaptureItem>()?;
+    require_registered_class::<Direct3D11CaptureFramePool>()?;
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let hwnd = HWND(window as usize as *mut core::ffi::c_void);
     let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };

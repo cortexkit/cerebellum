@@ -251,6 +251,102 @@ async fn keyed_page_retry_rechecks_before_the_final_outbound_permit() {
     }
 }
 
+struct RestoringHost(u32);
+
+const FRONTED_APP: u32 = 41;
+const PREVIOUS_APP: u32 = 40;
+
+impl crate::terminal_arbiter::RestoreHost for RestoringHost {
+    fn now_ms(&mut self) -> u64 {
+        5
+    }
+
+    fn pause_ms(&mut self, _: u64) {}
+
+    fn frontmost_pid(&mut self) -> Option<u32> {
+        Some(self.0)
+    }
+
+    fn request_front(&mut self, pid: u32) -> bool {
+        self.0 = pid;
+        true
+    }
+
+    fn hardware_input_snapshot(
+        &mut self,
+    ) -> Option<crate::computer::dispatch::HardwareInputSnapshot> {
+        Some(crate::computer::dispatch::HardwareInputSnapshot {
+            coverage_start_ms: 0,
+            last_input_ms: None,
+        })
+    }
+}
+
+/// A reply can wait for a window to be put back before it is sent. A page
+/// permission that ends during the wait must still withhold a stored page.
+#[tokio::test]
+async fn a_stored_page_that_waits_for_a_restore_is_still_checked_before_it_leaves() {
+    use crate::terminal_arbiter::{FrontingMode, FrontingPurpose, HeldState, RestoreObligation};
+
+    let (mut fixture, store, clock) = fixture();
+    fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));
+    seed(&store, ROOT, Some(LEASE));
+    seed(&store, CHILD, Some(100));
+    let tab = fixture.claim(1).await;
+    let call =
+        json!({"name":"browser_use","call_key":"after-restore","arguments":snapshot_args(&tab)});
+    let original = request(&fixture, 1, call.clone()).await;
+    assert!(original.to_string().contains("Child message"), "{original}");
+
+    for permission_ends in [false, true] {
+        let clock = clock.clone();
+        let restores = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restored = restores.clone();
+        Arc::make_mut(&mut fixture.planes).route_test_handler = Some(Arc::new(move || {
+            let terminal = crate::TerminalArbiter::current().unwrap();
+            let cell = terminal
+                .register_restore(RestoreObligation {
+                    previous_pid: PREVIOUS_APP,
+                    target_pid: FRONTED_APP,
+                    target_name: "Fixture".into(),
+                    mode: FrontingMode::Background,
+                    purpose: FrontingPurpose::NeedsFront,
+                    lock: Box::new(()),
+                    host: Box::new(RestoringHost(FRONTED_APP)),
+                    gate: None,
+                })
+                .unwrap();
+            assert!(cell.begin_front_attempt(0));
+            cell.front_confirmed();
+            cell.front_attempt_returned();
+            let clock = clock.clone();
+            let restored = restored.clone();
+            // The route runs this only after it has chosen the stored reply.
+            terminal.set_release(async move {
+                if permission_ends {
+                    clock.suspend_ms(100);
+                }
+                assert_eq!(
+                    cell.decide().restore,
+                    crate::computer::dispatch::RestoreStatus::Restored
+                );
+                restored.fetch_add(1, Ordering::Relaxed);
+                HeldState::NoneHeld
+            });
+            Box::pin(async {})
+        }));
+        let reply = request(&fixture, 1, call.clone()).await;
+        assert_eq!(restores.load(Ordering::Relaxed), 1);
+        if permission_ends {
+            assert_eq!(reply["code"], "call_result_not_retained", "{reply}");
+            assert!(!reply.to_string().contains("Child message"));
+        } else {
+            assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
+            assert!(reply.to_string().contains("Child message"), "{reply}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn completed_withdraw_rechecks_before_the_final_outbound_permit() {
     let (fixture, store, _) = fixture();
@@ -720,9 +816,13 @@ async fn live_website_row_cannot_release_a_page_while_revocations_are_unchecked(
 }
 
 async fn add_resumed_snapshot(fixture: &Fixture, tab: &str, key: &str) {
+    add_resumed_reply(fixture, snapshot_args(tab), key, "Child message").await;
+}
+
+async fn add_resumed_reply(fixture: &Fixture, args: Value, key: &str, page_text: &str) {
     use crate::journal::call_records::{DispatchEvidence, HandoffEnding, Lookup};
-    let reply = run(fixture, snapshot_args(tab), key).await;
-    assert!(reply.to_string().contains("Child message"), "{reply}");
+    let reply = run(fixture, args, key).await;
+    assert!(reply.to_string().contains(page_text), "{reply}");
     let calls = &fixture.planes.calls;
     let carrier = "reserved:basal";
     let Lookup::Own(snapshot) = calls.lookup(carrier, key) else {
@@ -731,7 +831,7 @@ async fn add_resumed_snapshot(fixture: &Fixture, tab: &str, key: &str) {
     let retained = snapshot.reply.unwrap();
     let proof = retained
         .page_proof()
-        .expect("the snapshot used page grants");
+        .expect("the page read used page grants");
     let now = crate::wall_clock_ms();
     // Simulate an already settled continuation by persisting its durable
     // outcome and overlaying a reply produced by the real browser tool.
@@ -929,5 +1029,161 @@ async fn late_page_pull_falls_back_to_the_durable_result_after_expiry() {
             .filter(|method| *method == wire::CONSENT_REQUEST)
             .count(),
         1
+    );
+}
+
+/// A click whose reply carries the page: confirmed, or unconfirmed because a
+/// child frame was replaced while it ran.
+async fn page_click(fixture: &Fixture, confirmed: bool, lease: Option<u64>) -> (AgentGrant, Value) {
+    let store = fixture.planes.management.unified_agent_grants().unwrap();
+    let row = seed(store, ROOT, lease);
+    let tab = fixture.claim(1).await;
+    let (page, _) = fixture.snapshot(1, &tab, "deny").await;
+    let mut after = ax();
+    after["nodes"][2]["name"]["value"] = json!("Page text after the click");
+    let mut state = fixture.state.lock().unwrap();
+    state.captures.clear();
+    state.ax_override = Some(after);
+    state.after_click.child_replaced = !confirmed;
+    (row, click(&tab, &page, &reference(&page, "Go")))
+}
+
+fn assert_page_click(reply: &Value, confirmed: bool) {
+    assert_eq!(
+        reply["outcome"],
+        if confirmed { "ok" } else { "outcome_unknown" },
+        "{reply}"
+    );
+    assert!(reply.to_string().contains("Page text after"), "{reply}");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_reply_with_a_page_is_replayed_only_while_its_approval_holds() {
+    for confirmed in [true, false] {
+        for expires in [true, false] {
+            let (fixture, store, clock) = fixture();
+            let (row, args) = page_click(&fixture, confirmed, expires.then_some(100)).await;
+            let call = json!({"name":"browser_use","call_key":"click","arguments":args});
+            let original = request(&fixture, 1, call.clone()).await;
+            assert_page_click(&original, confirmed);
+            let before = requests(&fixture);
+            assert_eq!(request(&fixture, 1, call.clone()).await, original);
+
+            // The approval ends while the replay waits to be sent.
+            let ended = wire_request(
+                &fixture,
+                1,
+                call.clone(),
+                Some(&mut |_| {
+                    if expires {
+                        clock.suspend_ms(100);
+                    } else {
+                        assert!(store.revoke(&row.id, store.now_ms()).unwrap());
+                    }
+                }),
+            )
+            .await;
+            let ended: Value = serde_json::from_slice(&ended.body).unwrap();
+            // It has also ended before the next replay is looked up.
+            let withdraw = json!({"name":"tool.withdraw","arguments":{"call_key":"click"}});
+            let withdrawn = request(&fixture, 1, withdraw).await;
+            for reply in [ended, request(&fixture, 1, call).await] {
+                assert_eq!(reply["code"], "call_result_not_retained", "{reply}");
+                assert!(!reply.to_string().contains("Page text after"), "{reply}");
+            }
+            assert!(
+                !withdrawn.to_string().contains("Page text after"),
+                "{withdrawn}"
+            );
+            assert_eq!(requests(&fixture), before, "no replay reaches Chrome");
+        }
+    }
+}
+
+/// The approval ends once Chrome has given up the page, before the reply is
+/// complete.
+#[tokio::test]
+async fn an_approval_withdrawn_after_the_page_was_read_keeps_it_out_of_the_reply() {
+    for confirmed in [true, false] {
+        let (fixture, store, _) = fixture();
+        let (row, args) = page_click(&fixture, confirmed, None).await;
+        // The last document read follows the capture. A confirmed click also
+        // reads the document once for its landing check.
+        let reads = if confirmed { 3 } else { 2 };
+        let revoke = move || assert!(store.revoke(&row.id, store.now_ms()).unwrap());
+        fixture.state.lock().unwrap().after_click.on_document_read =
+            Some((reads, Box::new(revoke)));
+        let call = json!({"name":"browser_use","call_key":"click","arguments":args});
+        let reply = request(&fixture, 1, call.clone()).await;
+        {
+            let state = fixture.state.lock().unwrap();
+            assert_eq!(state.captures, ["main", "foreign"], "{confirmed}");
+            assert!(state.after_click.on_document_read.is_none());
+        }
+        for reply in [reply, request(&fixture, 1, call).await] {
+            let text = reply.to_string();
+            assert!(!text.contains("Page text after"), "{confirmed}: {reply}");
+            assert!(!text.contains("Child message"), "{confirmed}: {reply}");
+        }
+    }
+}
+
+/// A first reply is chosen before it waits for a place in the outgoing queue.
+/// An approval that ends in that wait must not separate the two outcomes.
+#[tokio::test]
+async fn a_chosen_first_reply_is_delivered_alike_for_both_outcomes() {
+    let mut delivered = Vec::new();
+    for confirmed in [true, false] {
+        let (fixture, store, _) = fixture();
+        let (row, args) = page_click(&fixture, confirmed, None).await;
+        let call = json!({"name":"browser_use","call_key":"click","arguments":args});
+        let mut revoked = false;
+        let reply = wire_request(
+            &fixture,
+            1,
+            call.clone(),
+            Some(&mut |_| {
+                if !std::mem::replace(&mut revoked, true) {
+                    assert!(store.revoke(&row.id, store.now_ms()).unwrap());
+                }
+            }),
+        )
+        .await;
+        let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+        delivered.push(reply.to_string().contains("Page text after"));
+        let replay = request(&fixture, 1, call).await;
+        assert!(!replay.to_string().contains("Page text after"), "{replay}");
+    }
+    assert_eq!(delivered[0], delivered[1]);
+}
+
+/// A program can also pull the reply later, with `late_results`.
+#[tokio::test]
+async fn an_unconfirmed_page_leaves_late_results_when_its_approval_expires() {
+    let (fixture, _, clock) = fixture();
+    let (_, args) = page_click(&fixture, false, Some(LEASE)).await;
+    // The program acts on its head's tab and snapshot.
+    bind_run(&fixture, true).await;
+    add_resumed_reply(&fixture, args, "late-click", "Page text after").await;
+    let pull = || {
+        request(
+            &fixture,
+            RUN,
+            json!({"name":"late_results","arguments":{"since":null}}),
+        )
+    };
+    let live = pull().await;
+    let result = structured(&live["entries"][0]["result"]);
+    assert_eq!(result["outcome"], "outcome_unknown", "{live}");
+    assert!(result.to_string().contains("Page text after"), "{live}");
+    clock.suspend_ms(LEASE);
+    let expired = pull().await;
+    assert_eq!(
+        expired["entries"][0]["event_id"],
+        live["entries"][0]["event_id"]
+    );
+    assert!(
+        !expired.to_string().contains("Page text after"),
+        "{expired}"
     );
 }

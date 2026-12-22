@@ -1,7 +1,7 @@
 use super::*;
 use crate::ability_catalog::reconcile::tests::{
-    apply_card_version, fixture_io::catalog_io, grant_store, mark_withdrawn, reports_queued, Home,
-    ROOT,
+    apply_card_version, fail_marker_writes, fixture_io::catalog_io, grant_store, mark_withdrawn,
+    reports_queued, Home, ROOT,
 };
 
 async fn offer_then_change(version: &str, incarnation: &str, revoked: bool) {
@@ -173,4 +173,55 @@ async fn catalog_card_cannot_grant_after_copy_alteration() {
     );
     assert!(store.snapshot(AGENT, ROOT).unwrap().row.is_none());
     assert_eq!(reports_queued(&catalog), 0);
+}
+
+#[tokio::test]
+async fn a_card_grant_whose_marker_write_fails_still_covers_the_call_and_publishes() {
+    let home = Home::new();
+    let catalog = home.load();
+    let store = grant_store(&catalog);
+    catalog_io!(apply_card_version(&catalog, 1, "1.0.0", "first", false)).await;
+    mark_withdrawn(&catalog, AGENT);
+    fail_marker_writes(&catalog);
+    let selected = catalog.select(ROOT).unwrap().unwrap();
+    let package = &selected.copy.package;
+    let service = cingulate();
+    let desk = ConsentDesk::new(Arc::new(service.clone()));
+    let call = live("first");
+    let mut session = desk.session(&call).await.unwrap();
+    service.then(wire::CONSENT_REQUEST, raised(ASK));
+    let filing = store
+        .file_turn_on_with_identity(
+            &mut session,
+            package,
+            offer(package, &["a"]).await,
+            None,
+            Some(&selected.identity),
+        )
+        .await
+        .unwrap();
+
+    let published = Mutex::new(Vec::new());
+    let settle = TurnOnSettlement {
+        grants: store,
+        resolve: &|_| panic!("the offer has a catalog identity"),
+        choices: &sources(&["a"]),
+        publish: &|change| published.lock().unwrap().push(change),
+        catalog: Some(&catalog),
+    };
+    service.then(
+        wire::CONSENT_AWAIT,
+        Reply::Result(allow(&filing.offered, first(&filing.offered))),
+    );
+    let answer = settle
+        .await_filed(&mut session, &filing, PARK, pending())
+        .await;
+    assert!(
+        matches!(answer, CallAnswer::Covered { .. }),
+        "the saved card grant must cover the call"
+    );
+    assert!(store.snapshot(AGENT, ROOT).unwrap().row.is_some());
+    assert_eq!(published.lock().unwrap().len(), 1);
+    // The write really failed: the marker is still there.
+    assert!(catalog.withdrawn(AGENT, ROOT).unwrap());
 }

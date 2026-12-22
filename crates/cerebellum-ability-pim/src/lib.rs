@@ -303,6 +303,7 @@ fn contact_choices(source: &impl ContactSource) -> Result<Vec<ScopeChoice>> {
                 kind: Some(container.kind()),
                 label: container.name(),
                 account,
+                detail: None,
             })
         })
         .collect()
@@ -396,6 +397,7 @@ fn calendar_choice(calendar: CalendarReading) -> ScopeChoice {
         label: calendar.title,
         account: calendar.source_title,
         kind: None,
+        detail: None,
     }
 }
 

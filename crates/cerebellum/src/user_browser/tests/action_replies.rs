@@ -59,7 +59,11 @@ pub(super) fn blocked_reply(state: &DoubleState) -> MessageBody {
 }
 
 fn assert_unconfirmed_without_page(reply: &Value) {
-    assert_eq!(reply["state_text"], "Sent, but not confirmed. Read the state before you try again; trying again may do it twice.\n", "{reply}");
+    assert_eq!(
+        reply["state_text"],
+        "Sent, but not confirmed. Don't repeat the action; read the page again.\n",
+        "{reply}"
+    );
     assert!(reply.get("state_report").is_none(), "{reply}");
     assert!(reply.get("snapshot_id").is_none(), "{reply}");
 }
@@ -82,7 +86,7 @@ async fn user_click_reports_a_private_navigation_block_without_origin_or_retry_g
     assert_eq!(reply["reason"], "navigation_blocked", "{reply}");
     assert_eq!(
         reply["remedy"],
-        "Chrome stopped a navigation. Read the tab again before retrying."
+        "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent."
     );
     assert_eq!(reply["input_dispatched"], true, "{reply}");
     assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
@@ -181,7 +185,7 @@ async fn user_click_reports_checkbox_changes_and_masks_field_values() {
         again["state_text"]
             .as_str()
             .and_then(|text| text.lines().next()),
-        Some("Sent; no change on the page yet. Read the page before you try again."),
+        Some("Sent; no change on the page yet. Don't repeat the action; read the page again."),
         "{again}"
     );
     println!("{read}\n{again}");

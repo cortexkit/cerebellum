@@ -814,7 +814,12 @@ impl PerProcessEventTransport for MacOsPerProcessEventTransport {
     }
 
     fn window_server_visibility(&mut self, pid: u32) -> WindowServerVisibility {
-        let enumerate = || cerebellum_macos::enumerate_windows(self.window_list_timeout);
+        let enumerate = || {
+            super::native::enumerate_windows_for(
+                "sck_enumeration_for_window_server_visibility",
+                self.window_list_timeout,
+            )
+        };
         #[cfg(feature = "desk-probe")]
         let windows = keyboard_probe_timing::measure(Phase::EnumerateWindows, enumerate);
         #[cfg(not(feature = "desk-probe"))]

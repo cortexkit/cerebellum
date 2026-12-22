@@ -3,8 +3,8 @@
 # On Windows, run releases only from a trusted native environment. Program Files,
 # ProgramData and the installed SDK roots are trusted inputs, just like PATH and HOME.
 
-# The identifiers the compiler reads. Both the launcher and the build use
-# this list so the environment filter cannot disagree with the review checks.
+# The identifiers the compiler reads. The launcher recognizes these names and
+# the release script uses the same inventory to check and report its inputs.
 readonly ATTESTATIONS=(
   CEREBELLUM_TAKEOVER_POINTER_FRONTING_REVIEW_REVISION
   CEREBELLUM_CAPTURE_REVIEW_REVISION
@@ -42,6 +42,7 @@ readonly ATTESTATIONS=(
   CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION
   # Built-in macOS readers; leave unset until the review is issued.
   CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION
+  CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
   CEREBELLUM_APP_USE_FRONTING_REVIEW_REVISION
   CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION
   CEREBELLUM_RELEASE_SIGNING_TOPOLOGY_REVISION
@@ -59,6 +60,15 @@ readonly ATTESTATIONS=(
 # once, with its newline, at the end of the output.
 readonly RELEASE_SUCCESS_MARKER='release-build.sh: finished'
 readonly RELEASE_UNFINISHED_ERROR='error: release-build.sh exited 0 without its success marker, so it did not finish.'
+
+# These reviews enter shipping builds only through their source exports in
+# release-build.sh. An unbound anchor must stay unbound regardless of the caller.
+release_env_is_source_owned() {
+  case "$1" in
+    CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION | CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 release_env_allows() {
   local attestation
@@ -134,6 +144,7 @@ release_build() {
   script="$(dirname "${BASH_SOURCE[0]}")/../release-build.sh"
   while IFS= read -r name; do
     case "$name" in PATH | HOME) continue ;; esac
+    if release_env_is_source_owned "$name"; then continue; fi
     if release_env_allows "$name"; then
       # Handle ProgramFiles(x86) below; Bash cannot always expand that name.
       [[ $name == *'('* ]] || release_env+=("$name=${!name}")

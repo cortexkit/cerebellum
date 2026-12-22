@@ -174,6 +174,8 @@ pub(crate) struct Reconciler {
     host_review_override: Mutex<Option<bool>>,
     #[cfg(test)]
     replay_stop: Mutex<Option<commit::ReplayStop>>,
+    #[cfg(test)]
+    marker_writes_fail: AtomicBool,
 }
 
 impl Reconciler {
@@ -231,6 +233,8 @@ impl Reconciler {
             host_review_override: Mutex::new(None),
             #[cfg(test)]
             replay_stop: Mutex::new(None),
+            #[cfg(test)]
+            marker_writes_fail: AtomicBool::new(false),
         });
         if let Some(mut pending) = recovery {
             if let Err(error) = this.commit_attempt(&mut pending, true) {

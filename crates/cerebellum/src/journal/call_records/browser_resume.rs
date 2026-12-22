@@ -423,6 +423,8 @@ impl CallRecords {
                 action: entry.replay_tool.as_ref().map(|tool| tool.action.clone()),
                 release,
                 outcome: entry.record.outcome.clone(),
+                #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+                picture_text_original_len: None,
             })));
             entry.reply_bytes = size;
             entry.cached_at = Some(Instant::now());

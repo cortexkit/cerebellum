@@ -984,13 +984,19 @@ mod tests {
     /// is what a reply's stated dimensions are read back from.
     #[test]
     fn a_scaled_jpeg_has_exactly_the_requested_dimensions() {
-        let (width, height) = (300, 200);
+        let (width, height) = (800, 400);
         let bgra: Vec<u8> = (0..width * height)
             .flat_map(|pixel| [(pixel % 251) as u8, 40, 200, 255])
             .collect();
-        let jpeg = encode_scaled_jpeg(&bgra, width, height, 150, 100).unwrap();
-        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
-        assert_eq!(frame_size(&jpeg), Some((150, 100)));
+        for (target_width, target_height) in [(800, 400), (400, 200)] {
+            let jpeg =
+                encode_scaled_jpeg(&bgra, width, height, target_width, target_height).unwrap();
+            assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+            assert_eq!(
+                frame_size(&jpeg),
+                Some((target_width as u16, target_height as u16))
+            );
+        }
     }
 
     #[test]

@@ -118,6 +118,8 @@ use image_freshness::{ImageFreshnessSource, NativeImageFreshnessSource};
 mod read_image;
 mod read_image_background;
 mod read_state;
+#[cfg(test)]
+pub(crate) use read_state::PictureTextWorkerTest;
 #[cfg(target_os = "macos")]
 mod select_all;
 use read_image::ImageReadPlan;
@@ -138,6 +140,8 @@ mod windows_app_state_tests;
 mod windows_desk_source;
 #[cfg(windows)]
 pub(crate) mod windows_identity;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_identity_card;
 #[cfg(windows)]
 mod windows_source;
 #[doc(hidden)]

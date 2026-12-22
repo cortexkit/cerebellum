@@ -43,10 +43,10 @@ impl Fixture {
 async fn message_container_outside_picks_is_refused_before_source_status() {
     let fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
     fixture.flow();
-    for (token, ability) in [
-        (Token::Messages, "@cortexkit/ability-messages"),
-        (Token::Mail, "@cortexkit/ability-mail"),
-    ] {
+    // Mail picks are mailboxes, so the host can refuse an unpicked one itself.
+    // Messages picks are people the host can't map to chats; the Messages
+    // reader helper (crates/cerebellum-ability-fda) refuses a chat outside them.
+    for (token, ability) in [(Token::Mail, "@cortexkit/ability-mail")] {
         fixture.seed_picks(AGENT, token, &["first"]);
         assert_eq!(
             fixture
@@ -511,4 +511,85 @@ async fn journal_has_one_whitelisted_entry_per_call_and_no_requested_text() {
         .journal_export_for_test()
         .await
         .contains("private-marker"));
+}
+
+/// A grant file as an earlier macOS build wrote it: Mail mailbox picks and
+/// Messages chat-id picks under the public tokens. One chat id is literally
+/// `all`, and another is the id a fresh grant picks, so only the saved meaning
+/// tells them apart.
+fn earlier_macos_grants() -> Vec<u8> {
+    let rows: Vec<_> = [
+        (Token::Mail, &["first"][..]),
+        (Token::Messages, &["all", "first"][..]),
+    ]
+    .into_iter()
+    .map(|(token, ids)| {
+        let version =
+            AbilityVersion::from_package(&parse_builtin(builtin_manifest(token)).unwrap());
+        GrantRow {
+            agent_id: AGENT.into(),
+            ability: version.ability,
+            reach_digest: version.reach_digest,
+            acts_allowed: version.acts,
+            reach: version.reach,
+            granted_at_ms: 1,
+            machine_uuid: Some("fixture-machine".into()),
+            picks: Picks {
+                apps: vec![],
+                sites: vec![],
+                stores: [(
+                    token.as_str().into(),
+                    ids.iter().map(|&id| id.into()).collect(),
+                )]
+                .into(),
+            },
+        }
+    })
+    .collect();
+    serde_json::to_vec(&json!({"format": 1, "rows": rows})).unwrap()
+}
+
+#[tokio::test]
+async fn an_earlier_macos_messages_grant_must_be_picked_again_and_a_mail_grant_keeps_working() {
+    let home = DataHome::new();
+    let mut fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
+    Arc::get_mut(&mut fixture.planes.management)
+        .unwrap()
+        .ability_grants = Some(Arc::new(AbilityGrants::at_data_home_on(
+        &home.0,
+        Some("fixture-machine".into()),
+        Platform::MacOs,
+    )));
+    std::fs::create_dir_all(home.grants_path().parent().unwrap()).unwrap();
+    std::fs::write(home.grants_path(), earlier_macos_grants()).unwrap();
+    fixture.flow();
+    let (messages, mail) = (BUILTINS[3], BUILTINS[4]);
+    let ran = |(_, ability, action): (Token, &str, &str)| json!({"ability":ability, "version":"1.0.0", "action":action, "result":{"items":[]}});
+    assert_eq!(
+        fixture.native(messages.1, messages.2, json!({})).await,
+        json!({"outcome":"ability_grant_required",
+            "remedy":"Turn on this ability in this Fonso's settings."})
+    );
+    let saved = fixture.store().snapshot(AGENT, messages.1).unwrap().row;
+    assert!(saved.is_some(), "the earlier row is kept");
+    assert!(fixture.source.steps.lock().unwrap().is_empty());
+
+    // The saved mailbox runs unchanged, with nothing picked again.
+    assert_eq!(fixture.native(mail.1, mail.2, json!({})).await, ran(mail));
+    // A fresh Messages grant of an id the earlier row also held runs with it.
+    fixture.seed_picks(AGENT, messages.0, &["first"]);
+    assert_eq!(
+        fixture.native(messages.1, messages.2, json!({})).await,
+        ran(messages)
+    );
+    let seen = fixture.source.scopes.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|(scope, _, _)| scope.as_json())
+            .collect::<Vec<_>>(),
+        [
+            json!({"mailbox":["first"]}),
+            json!({"conversation":["first"]})
+        ]
+    );
 }

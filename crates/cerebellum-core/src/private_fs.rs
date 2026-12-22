@@ -142,6 +142,10 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Create missing directories with access for the current user only. An existing
+/// `path` loses every grant to another account and stops inheriting from its
+/// parent, but keeps its owner, its deny entries and the user's own grants, so
+/// its access list need not equal that of a new directory.
 #[cfg(windows)]
 pub fn create_dir_all(path: &Path) -> io::Result<()> {
     reject_reparse_components(path)?;
@@ -462,7 +466,7 @@ pub fn tighten_data_tree(root: &Path) -> usize {
             }
             Ok(_) => {}
         }
-        if cortexkit_lease::create_private_dir(&directory).is_err() {
+        if !tighten_directory(&directory) {
             failures += 1;
         }
         if directory == root.join("journal") || directory == root.join("browser") {
@@ -491,6 +495,28 @@ pub fn tighten_data_tree(root: &Path) -> usize {
         }
     }
     failures
+}
+
+/// Tighten one existing directory and report whether it ended up private. The
+/// caller has checked that neither it nor its parents are links.
+#[cfg(windows)]
+fn tighten_directory(directory: &Path) -> bool {
+    use cortexkit_lease::{create_private_dir, protect_dir_only, verify_private, NotPrivate};
+    // For an existing directory this succeeds even if the access list couldn't
+    // be changed, so look at the result.
+    if create_private_dir(directory).is_err() {
+        return false;
+    }
+    match verify_private(directory) {
+        Ok(()) => true,
+        // Older releases let Windows choose the owner of new directories. For an
+        // elevated user that is often the Administrators group. Make the user the
+        // owner, and leave what is inside the directory alone.
+        Err(NotPrivate::Owner { .. }) => {
+            protect_dir_only(directory).is_ok() && verify_private(directory).is_ok()
+        }
+        Err(_) => false,
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -679,7 +705,7 @@ mod tests {
 mod windows_tests {
     use super::*;
     use cortexkit_lease::test_support::{
-        assert_broad_inherited, assert_owner_only, grant_everyone, read_acl,
+        assert_broad_inherited, assert_owner_only, current_user_sid, grant_everyone, read_acl,
     };
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -725,6 +751,26 @@ mod windows_tests {
         if !directory {
             assert_eq!(acl.aces[0].flags, 0, "file ACE has no inheritance flags");
         }
+    }
+
+    /// Tightening an existing directory keeps the user's own grants and any deny
+    /// entries, so only a new directory has one exact list of entries.
+    fn assert_tightened_directory(path: &Path) {
+        const INHERITED_ACE: u8 = 0x10;
+        let acl = read_acl(path);
+        assert!(
+            acl.protected,
+            "the parent's permissions still apply: {path:?}"
+        );
+        assert!(acl.aces.iter().all(|ace| ace.flags & INHERITED_ACE == 0));
+        let user = current_user_sid();
+        let mut grants = acl.aces.iter().filter(|ace| ace.kind == ACCESS_ALLOWED);
+        assert!(
+            grants.clone().any(|ace| ace.sid == user),
+            "{path:?}: {acl:?}"
+        );
+        assert!(grants.all(|ace| ace.sid == user), "{path:?}: {acl:?}");
+        fs::read_dir(path).expect("the user keeps access");
     }
 
     #[test]
@@ -776,7 +822,117 @@ mod windows_tests {
         fs::create_dir(&existing).unwrap();
         assert_broad_inherited(&existing);
         create_dir_all(&existing).unwrap();
-        assert_protected_owner_only(&existing, true);
+        assert_tightened_directory(&existing);
+    }
+
+    const ACCESS_ALLOWED: u8 = 0;
+    const ADMINISTRATORS: &str = "*S-1-5-32-544";
+    const OWNER_RIGHTS: &str = "*S-1-3-4";
+
+    fn icacls(path: &Path, args: &[&str]) -> bool {
+        use std::process::{Command, Stdio};
+        let program = cerebellum_windows::windows_system_directory()
+            .unwrap()
+            .join("icacls.exe");
+        let mut command = Command::new(program);
+        command
+            .arg(path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cerebellum_windows::spawn::spawn_command(&mut command).unwrap();
+        child.wait().unwrap().success()
+    }
+
+    /// Give a directory to Administrators, as a release run by an elevated user
+    /// did. Only an elevated token may do that; the hosted CI runners have one.
+    fn give_to_administrators(path: &Path) -> bool {
+        let given = icacls(path, &["/setowner", ADMINISTRATORS]);
+        assert!(
+            given || std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "the hosted runner must be able to change the owner"
+        );
+        if !given {
+            eprintln!("NOT VERIFIED: changing a folder's owner needs an elevated token");
+        }
+        given
+    }
+
+    fn user_grant(rights: &str) -> String {
+        let user = cerebellum_windows::current_process_token_user_sid().unwrap();
+        format!("*{user}:{rights}")
+    }
+
+    /// The accounts other than the user that an access list grants something.
+    fn others_with_access(path: &Path) -> Vec<Vec<u8>> {
+        let user = current_user_sid();
+        read_acl(path)
+            .aces
+            .into_iter()
+            .filter(|ace| ace.kind == ACCESS_ALLOWED && ace.mask != 0 && ace.sid != user)
+            .map(|ace| ace.sid)
+            .collect()
+    }
+
+    #[test]
+    fn windows_tightening_takes_our_directories_back_from_administrators() {
+        let scratch = Scratch::broad("owner");
+        let journal = scratch.0.join("journal");
+        let profiles = scratch.0.join("browser").join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::create_dir(&journal).unwrap();
+        let own = user_grant("(OI)(CI)F");
+        for path in [&journal, &profiles] {
+            assert!(icacls(path, &["/inheritance:r", "/grant:r", &own]));
+            if !give_to_administrators(path) {
+                return;
+            }
+        }
+        // The lease crate leaves this list alone while another account owns the
+        // directory, because the entry limits what that owner may do.
+        let owner = format!("{OWNER_RIGHTS}:(OI)(CI)F");
+        assert!(icacls(&journal, &["/grant", &owner]));
+        // Tightening doesn't visit files in this directory, so only the
+        // directory's repair could change this one.
+        let file = profiles.join("Cookies");
+        fs::write(&file, b"before").unwrap();
+        let before = others_with_access(&file);
+
+        assert_eq!(tighten_data_tree(&scratch.0), 0);
+        for path in [&scratch.0, &journal, &scratch.0.join("browser"), &profiles] {
+            cortexkit_lease::verify_private(path).unwrap();
+            assert_tightened_directory(path);
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"before");
+        fs::write(&file, b"after").unwrap();
+        let after = others_with_access(&file);
+        assert!(after.iter().all(|sid| before.contains(sid)), "{after:?}");
+        assert_eq!(tighten_data_tree(&scratch.0), 0, "the second start");
+    }
+
+    #[test]
+    fn windows_tightening_counts_a_directory_it_cannot_make_private() {
+        let scratch = Scratch::broad("refused");
+        let journal = scratch.0.join("journal");
+        let browser = scratch.0.join("browser");
+        for path in [&journal, &browser] {
+            fs::create_dir(path).unwrap();
+        }
+        assert_broad_inherited(&browser);
+        // Everyone may read this directory, and neither the user nor the owner
+        // may change its access list or owner.
+        let read_only = user_grant("(OI)(CI)RX");
+        let owner = format!("{OWNER_RIGHTS}:(OI)(CI)RX");
+        let everyone = "*S-1-1-0:(OI)(CI)RX";
+        if !give_to_administrators(&journal) {
+            return;
+        }
+        let grants = ["/inheritance:r", "/grant:r", &read_only, &owner, everyone];
+        assert!(icacls(&journal, &grants));
+
+        assert_eq!(tighten_data_tree(&scratch.0), 1);
+        assert_tightened_directory(&browser);
     }
 
     #[test]
@@ -800,7 +956,7 @@ mod windows_tests {
         let chrome_before = read_acl(&chrome);
         assert_eq!(tighten_data_tree(&scratch.0), 0);
         for path in [&scratch.0, &journal, &browser, &profiles] {
-            assert_protected_owner_only(path, true);
+            assert_tightened_directory(path);
         }
         for path in [&state, &catalog] {
             assert_protected_owner_only(path, false);

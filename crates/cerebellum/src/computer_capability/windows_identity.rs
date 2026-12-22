@@ -1,10 +1,16 @@
-use super::{operator_apps, target_resolution::names_in_part};
+use super::{
+    operator_apps, target_resolution::names_in_part, windows_identity_card::package_card_name,
+};
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
 use cerebellum_computer::platform::{
-    windows::identity::{
-        exact_process_identity, identity_inventory, live_identity, package_requirement,
-        packaged::PackageRefusal, resolve_principal, shell_image, IdentityError, IdentityInventory,
-        LiveIdentity, Principal, RunningIdentity, IDENTITY_BOUND,
+    windows::{
+        identity::{
+            exact_process_identity, identity_inventory, live_identity, package_requirement,
+            packaged::{PackageRefusal, SIGNATURE_KIND_SYSTEM},
+            resolve_principal, shell_image, IdentityError, IdentityInventory, LiveIdentity,
+            Principal, RunningIdentity, IDENTITY_BOUND,
+        },
+        launch::script_host,
     },
     ProcessGrant, TargetResolution,
 };
@@ -21,6 +27,9 @@ fn shell_target(target: &str) -> bool {
 
 pub(super) fn blocked(identity: &LiveIdentity) -> bool {
     shell_image(&identity.image_name)
+        // A running command or script host is refused like a launch of one:
+        // agents have their own shell tools.
+        || script_host(&identity.image_path)
         || operator_apps::identity_blocked(&identity.image_name)
         || identity
             .image_path
@@ -82,7 +91,15 @@ fn matching_names(app: &RunningIdentity, target: &str) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case(target))
 }
 
-pub(super) fn resolve_in_inventory(
+/// The running app that `target` names, by its app identity or by a name.
+///
+/// A name only selects an app; only the approval decides whether that app may
+/// be used. A package's display name can be forged by another program of the
+/// signed-in person, so a name may lead to another package than the one it
+/// seems to mean. The approval is then looked up for the package that was
+/// found, by its family, application id and publisher, and a missing approval
+/// raises a question that names that package.
+pub(crate) fn resolve_in_inventory(
     target: &str,
     inventory: &IdentityInventory,
 ) -> Result<TargetResolution, Value> {
@@ -237,25 +254,26 @@ pub(crate) fn grant_for_pid(pid: u32) -> Option<ProcessGrant> {
 }
 
 pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
-    let identity = read(grant).ok()?;
+    read(grant).ok().map(card_name)
+}
+
+/// The name a person sees for an app: on consent cards, in the list of
+/// permissions and beside the agent's cursor.
+pub(crate) fn card_name(identity: LiveIdentity) -> String {
+    if let (Some(package), Principal::Packaged { family, .. }) =
+        (&identity.package, &identity.principal)
+    {
+        return package_card_name(
+            &identity.display_name,
+            family,
+            &package.publisher,
+            package.signature_kind == SIGNATURE_KIND_SYSTEM,
+        );
+    }
     if identity.session_writable {
-        return Some(identity.display_name);
+        return identity.display_name;
     }
-    if let Some(package) = &identity.package {
-        // The approval question names the app and who published it; the
-        // approval binds the package family, its application id and that
-        // publisher.
-        let publisher = if package.publisher_display_name.trim().is_empty() {
-            &package.publisher
-        } else {
-            &package.publisher_display_name
-        };
-        return Some(format!(
-            "{} (published by {publisher})",
-            identity.display_name
-        ));
-    }
-    Some(match identity.principal {
+    match identity.principal {
         Principal::Signed {
             cn,
             organization,
@@ -273,7 +291,7 @@ pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
             )
         }
         _ => identity.display_name,
-    })
+    }
 }
 
 pub(crate) struct RunningCode(pub(crate) ProcessGrant);
@@ -307,7 +325,7 @@ impl AppCode for RunningCode {
     }
 }
 
-fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppIdentityUnreadable> {
+pub(crate) fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppIdentityUnreadable> {
     if let Some(package) = &identity.package {
         let requirement =
             package_requirement(&identity.principal, &package.publisher).ok_or_else(|| {
@@ -493,6 +511,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn windows_an_already_running_script_host_is_never_a_target() {
+        let windows = cerebellum_windows::system_windows_directory().unwrap();
+        for (program, display) in [
+            ("cmd.exe", "Command Prompt"),
+            ("powershell.exe", "Windows PowerShell"),
+        ] {
+            let mut host = fixture(30, 1, program, display);
+            host.identity.image_path = windows.join("System32").join(program);
+            host.identity.image_name = program.into();
+            let canonical = host.identity.principal.to_string();
+            assert!(blocked(&host.identity), "{program}");
+            let inventory = IdentityInventory {
+                apps: vec![host],
+                ..Default::default()
+            };
+            for target in [display, program, canonical.as_str()] {
+                assert_eq!(
+                    resolve_in_inventory(target, &inventory).unwrap_err()["reason"],
+                    "operator_app_blocked",
+                    "{target}"
+                );
+            }
+        }
+        // The same name outside the Windows folder is an ordinary program.
+        let mut lookalike = fixture(31, 2, "cmd.exe", "Some Tool");
+        lookalike.identity.image_path = r"C:\Tools\cmd.exe".into();
+        assert!(!blocked(&lookalike.identity));
+    }
+
     fn packaged(pid: u32, publisher: &str) -> RunningIdentity {
         let mut app = fixture(pid, 1, "CalculatorApp.exe", "Windows Calculator");
         app.identity.principal = Principal::Packaged {
@@ -503,7 +551,6 @@ mod tests {
         app.identity.package = Some(
             cerebellum_computer::platform::windows::identity::PackagePublisher {
                 publisher: publisher.into(),
-                publisher_display_name: "Microsoft Corporation".into(),
                 signature_kind: 3,
             },
         );
@@ -518,7 +565,7 @@ mod tests {
             PackageRefusal::ExternalLocation,
             PackageRefusal::FilesWritable,
             PackageRefusal::StatusBad,
-            PackageRefusal::FilesUnreadable,
+            PackageRefusal::ImageOutsidePackage,
         ] {
             let inventory = IdentityInventory {
                 apps: vec![fixture(1, 1, "other.exe", "Other")],
@@ -583,6 +630,7 @@ mod tests {
                 "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy",
                 "Windows Security",
             ),
+            ("Microsoft.SecHealthUI_8wekyb3d8bbwe", "Windows Security"),
         ] {
             let inventory = IdentityInventory {
                 apps: vec![package(20, family, display)],
@@ -640,6 +688,20 @@ mod tests {
             app_identity(&other).unwrap().designated_requirement,
             requirement.designated_requirement
         );
+        // Nor does another family with the same display name and publisher:
+        // the display name is never what an approval is matched on.
+        let mut lookalike = packaged(12, "CN=Microsoft Corporation").identity;
+        lookalike.principal = Principal::Packaged {
+            family: "Microsoft.WindowsCalculator_abcdefghjkmnp".into(),
+            application: "App".into(),
+        };
+        assert_eq!(lookalike.display_name, identity.display_name);
+        lookalike.generation = identity.generation;
+        assert_ne!(
+            app_identity(&lookalike).unwrap().designated_requirement,
+            requirement.designated_requirement
+        );
+        assert!(!lookalike.matches_grant(&identity.grant(12)));
         // A classic signed program stays without a lasting signer.
         assert!(!app_identity(&fixture(11, 1, "one.exe", "One").identity)
             .unwrap()

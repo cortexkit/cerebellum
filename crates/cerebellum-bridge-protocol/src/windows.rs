@@ -100,7 +100,21 @@ fn path_matches(image: &OpenedProcessImage, root: &OpenedMachineDirectory, relat
     // Compare exact normalized names, including in case-sensitive directories.
     measure_image_check("normalized image path comparison", || {
         image.final_path().as_os_str() == root.final_path().join(relative).as_os_str()
+            && image.start_name().is_none_or(|start| {
+                image
+                    .final_native_path()
+                    .is_ok_and(|opened| started_as_opened(start, &opened))
+            })
     })
+}
+
+/// Whether the file found under a process's start name is where the process was
+/// started from. An account could start its own program from a folder and then
+/// replace that folder with a link to the protected one. Windows starts its own
+/// programs with paths such as `C:\WINDOWS\system32\cmd.exe`, so the letter case
+/// is ignored, for ASCII only. An 8.3 start name refuses.
+fn started_as_opened(start: &str, opened: &str) -> bool {
+    start.eq_ignore_ascii_case(opened)
 }
 
 fn verify_cmd_signer(image: &OpenedProcessImage) -> Result<(), ImageRefusal> {

@@ -1475,7 +1475,7 @@ async fn wire_snapshot_mints_the_ref_that_wire_click_dispatches() {
         unchanged["state_text"]
             .as_str()
             .and_then(|text| text.lines().next()),
-        Some("Sent; no change on the page yet. Read the page before you try again."),
+        Some("Sent; no change on the page yet. Don't repeat the action; read the page again."),
         "{unchanged}"
     );
 }

@@ -559,8 +559,8 @@ mod dep_info {
         ]);
         // The CEREBELLUM_*_REVIEW_REVISION variables name the reviewed commit
         // a build may ship. Their CI test values refuse a release build, and
-        // a real value checks the worktree against that commit. None changes
-        // which files compile on macOS, so check with all of them unset.
+        // a real value checks the worktree against that commit. Check the
+        // unbound release here; picture text has a separate source inventory.
         for (name, _) in std::env::vars_os() {
             if name.to_str().is_some_and(|name| {
                 name.starts_with("CEREBELLUM_") && name.ends_with("_REVIEW_REVISION")

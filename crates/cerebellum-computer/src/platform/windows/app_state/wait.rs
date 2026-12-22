@@ -150,6 +150,8 @@ fn read_reason(error: ReadError) -> String {
         ReadError::Bound => "search_bound_exceeded",
         ReadError::Unsupported => "scoped_read_unsupported",
         ReadError::Unreadable => "accessibility_read_failed",
+        // Only an action's last check before sending reports a lock.
+        ReadError::Locked => "screen_locked",
     }
     .into()
 }

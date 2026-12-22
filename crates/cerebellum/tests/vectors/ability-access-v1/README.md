@@ -62,6 +62,79 @@ for example, “Choose at least one calendar first.” The Cingulate card's
 greyed Allow reads “Choose at least one calendar first.” The noun is display
 only and is not part of `picks_digest`.
 
+## Optional section and option members
+
+A section or option may carry these members. Each is absent unless it applies,
+so a reader that ignores them still works, and `picks_digest` covers them only
+when present.
+
+- Section `default` (array of option IDs): preselect these only when the
+  grant has no `picks` member for this section's key. An empty list in
+  `picks` means nothing is preselected. A section has a `default` only when
+  the agent has no saved grant that named its scope; once one did, `picks`
+  carries this section explicitly, with exactly the saved picks still
+  offered, or an empty list when none are.
+- Section `exclusive` (array of option IDs): an option that must be the only
+  pick in its own section; picks in other sections don't count. A grant that
+  names one together with any other option of that section is refused with
+  `invalid_request` and `detail.reason: "exclusive_conflict"`.
+- Section `searchable: true`: the section can be long; filter `options`
+  locally by `label` and `detail`.
+- Section `empty` (string): show it when `options` has no person entries, for
+  Messages "No chats yet."
+- Option `detail` (string): a second line under the label.
+
+`options` are in display order. A section never offers more than 1,000
+options. A store section's `max` is at most 64, the most ids one grant binds
+for a store, even when it lists more options; a grant or card answer picking
+more is refused with `detail.reason: "too_many_picks"`. App and site
+sections ask for up to all their options.
+
+Labels and details are one line of 1 to 200 bytes, without control characters
+or line separators. A name that has them is cleaned; an address that has them
+is left out.
+
+The members above appear only in `choices`. The Cingulate turn-on card carries
+none of them: a scope with an option covering everything offers only that
+option there, with `min` and `max` 1, so the Messages card offers "All chats"
+and no address. Its option id is the one `choices` gives, and granting either
+saves the same grant, but the two offers have different `picks_digest` values.
+
+## Picks that changed meaning on macOS
+
+On macOS, Messages picks are participant addresses or "All chats"; they were
+chats before. A grant saved before that change grants nothing for Messages,
+whatever its saved ids are, until the person picks again: `get` and `list`
+report `none`, and `choices` returns an explicit empty list for the section in
+`picks` and no `default` for it. The option ids of Messages on macOS changed
+too, so a pick from an offer made before the change is refused as
+`not_offered`. Every other scope, Mail's mailboxes included, keeps its option
+ids and its saved grants.
+
+## Messages
+
+Messages offers one section, `conversation` ("Chats it may read"), with
+"All chats" first (in `default` and `exclusive`), then one option per participant
+address, sorted by name. `label` names the matching Contacts cards and `detail`
+shows the address. An address on no card is labelled with itself. Two addresses
+on one card are separate choices. Saved Contacts card ids (`p:`) must be picked
+again; a card never decides which chats are readable. The section is
+`searchable` and its `empty` text is "No chats yet.". `management/messages/`
+records a `choices` reply with 300 synthetic addresses, a grant of
+"All chats" (`grant.all`), a grant of three addresses (`grant.people`), the
+`exclusive_conflict` refusal of "All chats" picked with an address, and an
+old-reader control: `choices.old-reader` is the same reply without
+`default`, `exclusive`, `searchable`, `empty` and `detail`, and
+`grant.old-reader` is a grant of two addresses built from it, which succeeds.
+`choices.earlier-grant` is the reply when an earlier build saved chats (one
+literally named `all`): `picks` holds an explicit empty `conversation` list and
+the section has no `default`, so "All chats" is preselected only when no grant
+is saved. `grant.earlier-offer` picks "All chats" with its id from before the
+change, byte for byte the earlier `grant.all` request, and is refused as
+`not_offered`. `choices.saved-gone` is the reply for a current grant whose
+saved addresses are no longer listed: `picks` holds an explicit empty
+`conversation` list, and "All chats" is offered but not preselected.
+
 The parameter and pick refusals have request and reply files with the same
 stem. `missing_ability` gives `ability_unknown` when there was no grant and
 `ability_not_installed` when removal clears a saved grant. `retired_method`

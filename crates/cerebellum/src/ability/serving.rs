@@ -27,6 +27,8 @@ use crate::{
 pub(super) enum ReadReply {
     Wire(Value),
     OfferChoices(Vec<ScopeChoice>),
+    /// The store can be offered; nothing in it was read.
+    OfferReady,
 }
 
 pub(super) type ReadResult = Result<Option<ReadReply>, Refusal>;
@@ -101,6 +103,9 @@ pub(super) enum ReadOperation {
         cursor: Option<String>,
     },
     OfferChoices(PickRequest),
+    /// The same check that comes before `OfferChoices`, setup included, but
+    /// without listing anything.
+    OfferReady(PickRequest),
     Call {
         op: String,
         args: ValidatedArgs,
@@ -178,13 +183,19 @@ pub(super) fn read_inner(source: &(impl ReadAccess + ?Sized), request: ReadReque
     if let Some(reason) = availability.unavailable_reason {
         return Err(
             if reason == "source_unresponsive"
-                && !matches!(request.operation, ReadOperation::OfferChoices(_))
+                && !matches!(
+                    request.operation,
+                    ReadOperation::OfferChoices(_) | ReadOperation::OfferReady(_)
+                )
             {
                 Refusal::SourceTimeout
             } else {
                 Refusal::Unavailable(reason)
             },
         );
+    }
+    if matches!(request.operation, ReadOperation::OfferReady(_)) {
+        return Ok(Some(ReadReply::OfferReady));
     }
     if matches!(request.operation, ReadOperation::OfferChoices(_)) {
         // Native sources provide one complete result, unlike the helper's
@@ -208,7 +219,7 @@ fn read_available(
     operation: ReadOperation,
 ) -> Result<Value, Refusal> {
     match operation {
-        ReadOperation::OfferChoices(_) => {
+        ReadOperation::OfferChoices(_) | ReadOperation::OfferReady(_) => {
             unreachable!("served separately")
         }
         #[cfg(test)]

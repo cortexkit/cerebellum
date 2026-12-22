@@ -64,6 +64,7 @@ impl StatusSource for FakeStore {
                 label: id.into(),
                 account: None,
                 kind: None,
+                detail: None,
             })
             .into())
     }

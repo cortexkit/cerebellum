@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use super::{AppReach, GrantRow, Picks, Reach};
+use cerebellum_ability::Token;
+
+use super::{scope_keys, AppReach, GrantRow, Picks, Reach};
 
 /// Dispatch authority for a covering row, projected onto the current version.
 #[derive(Debug, Eq, PartialEq)]
@@ -79,6 +81,29 @@ impl GrantRow {
             sites,
             stores,
         }
+    }
+
+    /// The stores in `current` this row already reached or picked, under any
+    /// name, including a row an earlier build saved. Whatever survives of such
+    /// a grant, nothing is preselected for these scopes: a default such as
+    /// "All chats" is only for a scope this agent was never granted. Whether
+    /// the row still covers does not matter.
+    pub fn scopes_granted_before(&self, current: &Reach) -> Vec<Token> {
+        current
+            .stores
+            .iter()
+            .filter_map(|store| Token::parse(store))
+            .filter(|token| {
+                let earlier = scope_keys::earlier_name(*token);
+                [Some(token.as_str()), earlier]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| {
+                        self.reach.stores.iter().any(|store| store == name)
+                            || self.picks.stores.contains_key(name)
+                    })
+            })
+            .collect()
     }
 
     pub fn allowed_reach(&self, current: &Reach, acts: bool) -> Option<AllowedReach> {

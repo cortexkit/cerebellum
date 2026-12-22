@@ -8,6 +8,10 @@ pub(crate) enum Line {
     AppChanged,
     NoEffect,
     Unconfirmed,
+    UnconfirmedPage,
+    /// As `Unconfirmed`, for an action in the person's Chrome. A page read soon
+    /// after an action can miss its effect, so never invite a second try there.
+    UnconfirmedNoPage,
     MaybeSent,
     PageChanged,
     PageUnchanged,
@@ -24,9 +28,11 @@ impl Line {
             Self::AppChanged => "Done: the app changed (see below).",
             Self::NoEffect => "Sent, but no change was seen. Read the state before you try again.",
             Self::Unconfirmed => "Sent, but not confirmed. Read the state before you try again; trying again may do it twice.",
+            Self::UnconfirmedPage => "Sent, but not confirmed (see the page below).",
+            Self::UnconfirmedNoPage => "Sent, but not confirmed. Don't repeat the action; read the page again.",
             Self::MaybeSent => "Maybe sent: the app didn't answer. Read the state before you try again; trying again may do it twice.",
             Self::PageChanged => "Sent; the page changed (see below).",
-            Self::PageUnchanged => "Sent; no change on the page yet. Read the page before you try again.",
+            Self::PageUnchanged => "Sent; no change on the page yet. Don't repeat the action; read the page again.",
             Self::ToggleOn => "Done: it is now on.",
             Self::ToggleOff => "Done: it is now off.",
             Self::ToggleUnchanged => "Sent, but it didn't change.",
@@ -54,3 +60,6 @@ impl Line {
         reply["state_text"] = Value::String(format!("{}\n{body}", self.text()));
     }
 }
+
+// The page report keeps room for `PageUnchanged`, whichever line it gets.
+const _: () = assert!(Line::UnconfirmedPage.bytes() <= Line::PageUnchanged.bytes());

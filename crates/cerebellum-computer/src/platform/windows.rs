@@ -45,6 +45,28 @@ fn session_lock_state_from_flag(flag: i32) -> Option<bool> {
     }
 }
 
+/// The lock state an action on Windows goes by. In the console session a
+/// reading that fails or that Windows can't name counts as locked, so an
+/// action never runs on a screen that may be locked. Outside the console
+/// session the state stays unknown: those sessions are refused by the
+/// console-session checks every read and action takes, with their own reason.
+#[cfg(any(windows, test))]
+fn console_lock_state(console: bool, flag: Option<i32>) -> Option<bool> {
+    console.then(|| flag.and_then(session_lock_state_from_flag).unwrap_or(true))
+}
+
+/// Whether this process's console session is locked right now; see
+/// [`console_lock_state`].
+#[cfg(windows)]
+pub(crate) fn session_lock_state() -> Option<bool> {
+    match cerebellum_windows::current_session_provenance() {
+        cerebellum_windows::SessionProvenance::Console { session_id } => {
+            console_lock_state(true, cerebellum_windows::session_lock_flag(session_id))
+        }
+        _ => console_lock_state(false, None),
+    }
+}
+
 impl WindowsElevation {
     /// Read this process's primary token without prompting for elevation.
     #[cfg(target_os = "windows")]
@@ -1287,12 +1309,7 @@ impl PlatformDriver for WindowsPlatformDriver {
     fn session_locked(&self) -> Option<bool> {
         #[cfg(windows)]
         {
-            let cerebellum_windows::SessionProvenance::Console { session_id } =
-                cerebellum_windows::current_session_provenance()
-            else {
-                return None;
-            };
-            cerebellum_windows::session_lock_flag(session_id).and_then(session_lock_state_from_flag)
+            session_lock_state()
         }
         #[cfg(not(windows))]
         {
@@ -1398,6 +1415,21 @@ mod tests {
         assert_eq!(session_lock_state_from_flag(1), Some(false));
         assert_eq!(session_lock_state_from_flag(-1), None);
         assert_eq!(session_lock_state_from_flag(2), None);
+    }
+
+    #[test]
+    fn windows_console_lock_state_fails_closed_on_an_unknown_reading() {
+        assert_eq!(console_lock_state(true, Some(0)), Some(true));
+        assert_eq!(console_lock_state(true, Some(1)), Some(false));
+        // A failed WTS read, WTS_SESSIONSTATE_UNKNOWN, or a flag Windows
+        // doesn't document is taken as locked.
+        for flag in [None, Some(-1), Some(2)] {
+            assert_eq!(console_lock_state(true, flag), Some(true), "{flag:?}");
+        }
+        // Outside the console session the console-session checks refuse.
+        for flag in [None, Some(0), Some(1)] {
+            assert_eq!(console_lock_state(false, flag), None, "{flag:?}");
+        }
     }
 
     fn permissions() -> PermissionLivenessReport {

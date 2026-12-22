@@ -1,0 +1,102 @@
+{
+  "format": 1,
+  "rows": [
+    {
+      "agent_id": "head",
+      "ability": "@cortexkit/ability-calendar",
+      "reach": {
+        "apps": [],
+        "sites": [],
+        "stores": [
+          "cap/calendar.read@1"
+        ]
+      },
+      "reach_digest": "sha256:calendar",
+      "acts_allowed": false,
+      "picks": {
+        "apps": [],
+        "sites": [],
+        "stores": {
+          "cap/calendar.read@1": [
+            "work"
+          ]
+        }
+      },
+      "granted_at_ms": 1,
+      "machine_uuid": "this-machine"
+    },
+    {
+      "agent_id": "head",
+      "ability": "@cortexkit/ability-mail",
+      "reach": {
+        "apps": [],
+        "sites": [],
+        "stores": [
+          "cap/mail.read@1"
+        ]
+      },
+      "reach_digest": "sha256:mail",
+      "acts_allowed": false,
+      "picks": {
+        "apps": [],
+        "sites": [],
+        "stores": {
+          "cap/mail.read@1": [
+            "imap://work@example.test/INBOX"
+          ]
+        }
+      },
+      "granted_at_ms": 1,
+      "machine_uuid": "this-machine"
+    },
+    {
+      "agent_id": "head",
+      "ability": "@cortexkit/ability-messages",
+      "reach": {
+        "apps": [],
+        "sites": [],
+        "stores": [
+          "cap/messages.read@1"
+        ]
+      },
+      "reach_digest": "sha256:messages",
+      "acts_allowed": false,
+      "picks": {
+        "apps": [],
+        "sites": [],
+        "stores": {
+          "cap/messages.read@1": [
+            "all",
+            "p:00000000-0000-4000-8000-000000000000:ABPerson"
+          ]
+        }
+      },
+      "granted_at_ms": 1,
+      "machine_uuid": "this-machine"
+    },
+    {
+      "agent_id": "outlook-agent",
+      "ability": "@cortexkit/ability-mail",
+      "reach": {
+        "apps": [],
+        "sites": [],
+        "stores": [
+          "cap/mail.read@1"
+        ]
+      },
+      "reach_digest": "sha256:mail",
+      "acts_allowed": false,
+      "picks": {
+        "apps": [],
+        "sites": [],
+        "stores": {
+          "cap/mail.read@1": [
+            "AAMkOutlookInbox"
+          ]
+        }
+      },
+      "granted_at_ms": 1,
+      "machine_uuid": "windows-machine"
+    }
+  ]
+}

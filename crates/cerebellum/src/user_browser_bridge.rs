@@ -171,7 +171,7 @@ impl ActionOutcome {
         self.terminal = terminal;
         self.reason = reason;
         self.remedy = match terminal {
-            Terminal::OutcomeUnknown => Some("Read the tab again before deciding what to do; the command was not replayed."),
+            Terminal::OutcomeUnknown => Some("The command may already have taken effect, so don't repeat it. Read the tab again."),
             _ if reason == Some(Reason::NotConnected) => Some("Load the Chrome extension and connect its native host, then use open_tab or claim_tab."),
             _ => None,
         };

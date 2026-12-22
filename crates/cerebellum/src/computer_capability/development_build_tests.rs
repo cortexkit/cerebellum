@@ -19,7 +19,7 @@ use crate::computer_grants::{
     AlwaysOpenRoute, AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantCaller,
     QuestionCarrier,
 };
-use crate::management::{ManagementPlane, TargetResolver};
+use crate::management::{ListedNameUnreadable, ManagementPlane, TargetResolver};
 use cerebellum_computer::app_state::source::{ReadBounds, RunningApp};
 use cerebellum_computer::capture::InMemoryCaptureBackend;
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution, UnreadableReason};
@@ -990,6 +990,57 @@ async fn ckdesk_is_refused_an_unidentified_app_titled_alfonso() {
     assert_refused(&reply, "Alfonso Beta");
 }
 
+/// The running-application record and the window server can name one process
+/// differently. When its executable cannot be read, a name from either that
+/// says Alfonso refuses it, even if the other says something else or fails.
+#[test]
+fn an_unidentified_app_is_refused_when_either_of_its_names_says_alfonso() {
+    /// Names the process as macOS does: the running-application name first,
+    /// and the listed name only when that is missing.
+    struct TwoNames {
+        running: Option<&'static str>,
+        listed: Option<&'static str>,
+    }
+    impl TargetResolver for TwoNames {
+        fn resolve(&self, _: &str) -> TargetResolution {
+            unreachable!("the process is already resolved")
+        }
+        fn display_name(&self, _: &ProcessGrant) -> Option<String> {
+            self.running.or(self.listed).map(str::to_owned)
+        }
+        fn listed_name(&self, _: &ProcessGrant) -> Result<Option<String>, ListedNameUnreadable> {
+            Ok(self.listed.map(str::to_owned))
+        }
+    }
+
+    let rig = rig();
+    let unidentified = apps()
+        .into_iter()
+        .find(|app| app.bundle_identity == UNIDENTIFIED)
+        .expect("a fixture app");
+    let grant = process(&unidentified);
+    for (running, listed, refused) in [
+        (Some("Helper"), Some("Alfonso"), true),
+        (Some("Alfonso"), Some("Helper"), true),
+        (Some("Helper"), Some("Helper"), false),
+        (None, Some("Alfonso"), true),
+        (Some("Alfonso"), None, true),
+        (Some("Helper"), None, false),
+        // With no name at all, the bundle identity stands in for it.
+        (None, None, false),
+    ] {
+        let management = Arc::new(ManagementPlane::new(Arc::new(TwoNames { running, listed })));
+        let refusal = rig
+            .plane
+            .operator_lookup(&management, &head(OTHER_AGENT))
+            .process_refusal(&grant, Vec::new());
+        assert_eq!(refusal.is_some(), refused, "{running:?} {listed:?}");
+        if let Some(reply) = refusal {
+            assert_refused(&reply, "unidentified");
+        }
+    }
+}
+
 #[cfg(not(windows))]
 #[tokio::test]
 async fn list_apps_shows_development_builds_to_ckdesk_alone() {
@@ -1062,6 +1113,7 @@ async fn windows_protected_surfaces_are_refused_before_any_grant_lookup() {
         "win-package:Microsoft.CredDialogHost_cw5n1h2txyewy!App",
         "win-package:Microsoft.AccountsControl_cw5n1h2txyewy!App",
         "win-package:Microsoft.Windows.SecHealthUI_cw5n1h2txyewy!SecHealthUI",
+        "win-package:Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI",
         "SearchHost.exe",
         r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe",
     ] {
@@ -1099,4 +1151,434 @@ async fn windows_protected_surfaces_are_refused_before_any_grant_lookup() {
         counting.resolved.load(Ordering::SeqCst) > 0,
         "Settings never reached resolution: {reply}"
     );
+}
+
+/// One application under test, named as macOS names it: by its own record and
+/// by the window server's list, each of which can be missing. It has no
+/// readable process unless `identified` is set.
+struct TwoSources {
+    running: &'static str,
+    listed: Listed,
+    /// Whether this platform has a window server list of names at all.
+    lists_names: bool,
+    identified: bool,
+    listings: std::sync::atomic::AtomicUsize,
+}
+
+/// What the window server's list says about it: `Ok(None)` when it has no
+/// window there.
+type Listed = Result<Option<&'static str>, ListedNameUnreadable>;
+
+/// Its bundle identity says nothing about Alfonso.
+const HELPER: &str = "com.example.Helper";
+const HELPER_PID: u32 = 7301;
+
+impl TwoSources {
+    fn new(running: &'static str, listed: Listed) -> Self {
+        Self {
+            running,
+            listed,
+            lists_names: true,
+            identified: false,
+            listings: Default::default(),
+        }
+    }
+
+    fn grant() -> ProcessGrant {
+        ProcessGrant {
+            pid: HELPER_PID,
+            bundle_identity: HELPER.into(),
+            process_generation_evidence: "generation-7301".into(),
+        }
+    }
+
+    fn listings(&self) -> usize {
+        self.listings.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl TargetResolver for Arc<TwoSources> {
+    fn resolve(&self, bundle_identity: &str) -> TargetResolution {
+        if bundle_identity != HELPER {
+            Desktop(apps()).resolve(bundle_identity)
+        } else if self.identified {
+            TargetResolution::Resolved(TwoSources::grant())
+        } else {
+            TargetResolution::Unreadable(UnreadableReason::GenerationUnreadable { pid: HELPER_PID })
+        }
+    }
+
+    fn display_name(&self, grant: &ProcessGrant) -> Option<String> {
+        (grant.pid == HELPER_PID).then(|| self.running.to_owned())
+    }
+
+    fn listed_name(&self, grant: &ProcessGrant) -> Result<Option<String>, ListedNameUnreadable> {
+        self.listings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(grant.pid, HELPER_PID);
+        Ok(self.listed?.map(str::to_owned))
+    }
+
+    fn has_listed_names(&self) -> bool {
+        self.lists_names
+    }
+
+    fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
+        (self.identified && pid == HELPER_PID).then(TwoSources::grant)
+    }
+
+    fn app_code(&self, grant: &ProcessGrant) -> Arc<dyn AppCode> {
+        if grant.pid == HELPER_PID {
+            return Arc::new(InjectedCode::new(Ok(support::team_identity(
+                support::FIXTURE_TEAM,
+            ))));
+        }
+        Desktop(apps()).app_code(grant)
+    }
+}
+
+/// A desk whose frontmost and only other application is `names`, running
+/// `executable` where that can be read.
+fn rig_with(names: &Arc<TwoSources>, executable: Option<&'static str>) -> Rig {
+    let mut rig = rig();
+    {
+        let mut desk = rig.desk.state();
+        desk.frontmost = Some(HELPER_PID);
+        desk.running = Some(vec![RunningApp {
+            name: names.running.into(),
+            bundle_identity: HELPER.into(),
+            pid: HELPER_PID,
+            frontmost: true,
+        }]);
+    }
+    let original = Arc::clone(&rig.plane.process_executable);
+    rig.plane.process_executable = Arc::new(move |process| {
+        if process.pid == HELPER_PID {
+            executable.map(str::to_owned).ok_or_else(Default::default)
+        } else {
+            original(process)
+        }
+    });
+    rig.management = Arc::new(ManagementPlane::new(Arc::new(Arc::clone(names))));
+    rig
+}
+
+impl Rig {
+    fn lookup(&self) -> operator_apps::Lookup {
+        self.plane
+            .operator_lookup(&self.management, &head(OTHER_AGENT))
+    }
+}
+
+/// The names an unidentified application can go by, and whether they refuse a
+/// pointer action on it.
+const NAME_PAIRS: [(&str, Listed, bool); 7] = [
+    ("Helper", Ok(Some("Alfonso")), true),
+    ("Alfonso", Ok(Some("Helper")), true),
+    ("Helper", Ok(Some("Alf\u{200b}onso")), true),
+    ("Alf\u{200b}onso", Ok(Some("Helper")), true),
+    // The listed name cannot be read, so nothing rules Alfonso out.
+    ("Helper", Err(ListedNameUnreadable), true),
+    ("Helper", Ok(Some("Helper")), false),
+    ("Helper", Ok(Some("Alfonsoville")), false),
+];
+
+#[test]
+fn a_frontmost_app_without_a_readable_process_is_checked_by_both_names() {
+    for (running, listed, refused) in NAME_PAIRS {
+        let names = Arc::new(TwoSources::new(running, listed));
+        let refusal = rig_with(&names, None).lookup().frontmost_refusal();
+        assert_eq!(refusal.is_some(), refused, "{running:?} {listed:?}");
+        if let Some(reply) = refusal {
+            assert_refused(&reply, "frontmost");
+            // An unread name may belong to any app, so the remedy must not
+            // claim that this one confirms the person's actions.
+            assert_eq!(
+                reply["remedy"].as_str().unwrap().contains("Retry"),
+                listed.is_err(),
+                "{reply}"
+            );
+        }
+    }
+
+    // An app missing from the running-application list still has its names read.
+    let names = Arc::new(TwoSources::new("Helper", Ok(Some("Alfonso"))));
+    let rig = rig_with(&names, None);
+    rig.desk.state().running = Some(Vec::new());
+    assert!(rig.lookup().frontmost_refusal().is_some());
+
+    // Where no list of names exists, a missing one says nothing.
+    let mut names = TwoSources::new("Helper", Ok(None));
+    names.lists_names = false;
+    let rig = rig_with(&Arc::new(names), None);
+    assert!(rig.lookup().frontmost_refusal().is_none());
+    assert!(rig.lookup().named_refusal(HELPER, true).is_none());
+}
+
+/// An app can keep its windows out of the list, as the desktop app does with
+/// its review windows, so a missing window alone proves nothing about an app
+/// that can't be identified. An identified one isn't stopped for having none.
+#[test]
+fn a_frontmost_app_with_no_listed_window_is_refused_only_without_an_identity() {
+    for (listed, identity, refused) in [
+        (Err(ListedNameUnreadable), HELPER, true),
+        (Err(ListedNameUnreadable), "", true),
+        (Ok(None), HELPER, false),
+        (Ok(None), "", true),
+    ] {
+        // An app without a bundle identity is left out of the running list,
+        // or its entry has a blank one.
+        for listed_as_running in [true, false] {
+            if !listed_as_running && !identity.is_empty() {
+                continue;
+            }
+            let rig = rig_with(&Arc::new(TwoSources::new("Helper", listed)), None);
+            {
+                let mut desk = rig.desk.state();
+                let running = desk.running.as_mut().unwrap();
+                running[0].bundle_identity = identity.into();
+                if !listed_as_running {
+                    running.clear();
+                }
+            }
+            let refusal = rig.lookup().frontmost_refusal();
+            assert_eq!(
+                refusal.is_some(),
+                refused,
+                "{listed:?} {identity:?} {listed_as_running}"
+            );
+        }
+    }
+
+    // With no window listed, the running name and the identity still decide.
+    let rig = rig_with(&Arc::new(TwoSources::new("Alfonso", Ok(None))), None);
+    assert!(rig.lookup().frontmost_refusal().is_some());
+    let rig = rig_with(&Arc::new(TwoSources::new("Helper", Ok(None))), None);
+    rig.desk.state().running.as_mut().unwrap()[0].bundle_identity = DAILY.into();
+    assert!(rig.lookup().frontmost_refusal().is_some());
+
+    // The app a pointer action names is refused for a missing window too.
+    let rig = rig_with(&Arc::new(TwoSources::new("Helper", Ok(None))), None);
+    assert!(rig.lookup().named_refusal(HELPER, true).is_some());
+    assert!(rig.lookup().named_refusal(HELPER, false).is_none());
+}
+
+#[test]
+fn a_named_app_without_a_readable_process_is_checked_by_both_names() {
+    for (running, listed, refused) in NAME_PAIRS {
+        for target in [HELPER, running] {
+            let names = Arc::new(TwoSources::new(running, listed));
+            let lookup = rig_with(&names, None).lookup();
+            let refusal = lookup.named_refusal(target, true);
+            assert_eq!(
+                refusal.is_some(),
+                refused,
+                "{target:?}: {running:?} {listed:?}"
+            );
+            if let Some(reply) = refusal {
+                assert_refused(&reply, target);
+            }
+            // An unread name stops only pointer actions: the others are
+            // refused by the action itself, with the reason it could not read.
+            assert_eq!(
+                lookup.named_refusal(target, false).is_some(),
+                refused && listed.is_ok(),
+                "{target:?}: {running:?} {listed:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_takeover_click_is_refused_while_an_app_listed_as_alfonso_is_in_front() {
+    use cerebellum_computer::app_state::image::ImageMapping;
+    use cerebellum_computer::app_state::session::RegisteredImage;
+
+    for listed in [Ok(Some("Alfonso")), Err(ListedNameUnreadable)] {
+        let names = Arc::new(TwoSources::new("Helper", listed));
+        let rig = rig_with(&names, None);
+        let shown = support::grant();
+        let image = rig.management.app_state_sessions().register_window_image(
+            &support::identity().conversation_key,
+            RegisteredImage {
+                bundle_identity: shown.bundle_identity,
+                pid: shown.pid,
+                process_generation: shown.process_generation_evidence,
+                width_px: 100,
+                height_px: 100,
+                mapping: ImageMapping::for_window(
+                    (0.0, 0.0),
+                    (100.0, 100.0),
+                    (100, 100),
+                    (100, 100),
+                )
+                .unwrap(),
+            },
+            1,
+        );
+        let reply = rig
+            .serve_as(
+                &head(OTHER_AGENT),
+                "computer.takeover_click",
+                json!({"image_id": image, "x": 10, "y": 10}),
+            )
+            .await;
+        assert_refused(&reply, "takeover_click");
+        // The named target is refused in the same way.
+        let reply = rig
+            .serve_as(
+                &head(OTHER_AGENT),
+                "computer.takeover_scroll",
+                json!({"target": HELPER, "axis": "vertical", "amount_lines": 1}),
+            )
+            .await;
+        assert_refused(&reply, "takeover_scroll");
+    }
+}
+
+#[tokio::test]
+async fn list_apps_leaves_out_an_unidentified_app_listed_as_alfonso() {
+    for (listed, shown) in [
+        (Ok(Some("Alfonso")), false),
+        (Ok(Some("Alf\u{200b}onso")), false),
+        (Ok(Some("Helper")), true),
+        (Ok(None), true),
+        (Err(ListedNameUnreadable), true),
+    ] {
+        let names = Arc::new(TwoSources::new("Helper", listed));
+        let rig = rig_with(&names, None);
+        let reply = rig
+            .serve_as(&head(OTHER_AGENT), "computer.list_apps", json!({}))
+            .await;
+        assert_eq!(
+            rig.listed(&reply).contains(&HELPER.to_string()),
+            shown,
+            "{listed:?}: {reply}"
+        );
+    }
+}
+
+/// The window list takes tens of milliseconds, so it is read for names only
+/// when they decide.
+#[tokio::test]
+async fn an_app_with_a_readable_identity_gets_no_window_listing_for_its_name() {
+    let mut names = TwoSources::new("Helper", Ok(Some("Alfonso")));
+    names.identified = true;
+    let names = Arc::new(names);
+    let rig = rig_with(&names, Some("Helper"));
+    let lookup = rig.lookup();
+    assert!(lookup.frontmost_refusal().is_none());
+    assert!(lookup.named_refusal(HELPER, true).is_none());
+    let reply = rig
+        .serve_as(&head(OTHER_AGENT), "computer.list_apps", json!({}))
+        .await;
+    assert_eq!(rig.listed(&reply), [HELPER]);
+    assert_eq!(
+        rig.management.application_name(&TwoSources::grant()),
+        "Helper"
+    );
+    assert_eq!(names.listings(), 0);
+}
+
+/// Every name an application can choose gives a card and replies one readable
+/// line. An invisible running name counts as missing.
+#[test]
+fn an_application_name_is_shown_as_one_visible_line() {
+    for (running, listed, shown) in [
+        ("Notes", None, "Notes"),
+        ("\u{200b}", Some("Listed"), "Listed"),
+        ("\u{200b}", Some("\u{202e}"), HELPER),
+        ("\u{200b}", None, HELPER),
+        ("Notes\u{202e}", None, "Notes"),
+        ("Notes\nDone.", None, "Notes Done."),
+        ("\u{202b}الملاحظات\u{202c}", None, "الملاحظات"),
+        ("\u{200f}פתקים", None, "פתקים"),
+    ] {
+        let names = Arc::new(TwoSources::new(running, Ok(listed)));
+        let management = ManagementPlane::new(Arc::new(Arc::clone(&names)));
+        let name = management.application_name(&TwoSources::grant());
+        assert_eq!(name, shown, "{running:?} {listed:?}");
+        let reply = element_actions::point_in_another_window_reply(&name, "nothing was pressed");
+        let remedy = reply["remedy"].as_str().unwrap();
+        assert!(!remedy.contains(char::is_control), "{remedy:?}");
+        assert!(remedy.contains(&format!("window of {shown} than")));
+    }
+    #[cfg(not(windows))]
+    {
+        let long: &'static str = Box::leak("Notes ".repeat(100).into_boxed_str());
+        let management = ManagementPlane::new(Arc::new(Arc::new(TwoSources::new(
+            long,
+            Ok(Some("Listed")),
+        ))));
+        let name = management.application_name(&TwoSources::grant());
+        assert!(name.len() <= cerebellum_ability::label::MAX_APP_NAME_BYTES);
+        assert!(name.starts_with("Notes Notes"));
+    }
+}
+
+#[tokio::test]
+async fn an_approval_card_shows_the_cleaned_name() {
+    for (running, shown) in [
+        ("\u{200b}", HELPER),
+        ("Notes\u{202e}", "Notes"),
+        ("Notes\nDone.", "Notes Done."),
+    ] {
+        let mut names = TwoSources::new(running, Ok(None));
+        names.identified = true;
+        let rig = rig_with(&Arc::new(names), Some("Helper"));
+        let carrier = ScriptedCarrier::answering(&["deny"]);
+        rig.serve(
+            "computer.read_state",
+            json!({"target": HELPER}),
+            asking(head(OTHER_AGENT), &carrier),
+        )
+        .await;
+        let questions = carrier.questions();
+        assert_eq!(questions.len(), 1, "{running:?}");
+        let card = &questions[0]["params"];
+        assert_eq!(
+            card["prompt"],
+            format!("Allow access to {shown}?"),
+            "{card}"
+        );
+        // The identity the approval binds stays as it was.
+        assert_eq!(card["scope"]["app"], HELPER);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_open_app_card_shows_the_cleaned_name() {
+    for (installed, shown) in [
+        ("\u{200b}", support::TARGET_BUNDLE_ID),
+        ("Notes\u{202e}\nDone.", "Notes Done."),
+    ] {
+        let rig = rig();
+        {
+            let mut desk = rig.desk.state();
+            desk.running = Some(Vec::new());
+            desk.installed.complete = true;
+            desk.installed.apps = vec![cerebellum_computer::app_state::source::InstalledApp {
+                name: installed.into(),
+                bundle_identity: support::TARGET_BUNDLE_ID.into(),
+                path: "/Applications/Fixture.app".into(),
+                version: None,
+                build_version: None,
+            }];
+        }
+        let carrier = ScriptedCarrier::answering(&["deny"]);
+        let reply = rig
+            .serve(
+                "computer.open_app",
+                json!({"target": support::TARGET_BUNDLE_ID}),
+                asking(head(OTHER_AGENT), &carrier),
+            )
+            .await;
+        let questions = carrier.questions();
+        assert_eq!(questions.len(), 1, "{installed:?}: {reply}");
+        assert_eq!(
+            questions[0]["params"]["prompt"],
+            format!("Allow access to {shown}?")
+        );
+    }
 }

@@ -213,13 +213,17 @@ pub fn ability_turn_on(
         .expect("validated ability version");
     let (publisher, _) = ability.split_once('/').expect("validated publisher scope");
     let acts = ability_acts(package);
+    let mut prompt = card_text::prompt(publisher, version, acts);
+    if offer.covers_a_whole_store() {
+        prompt.push(card_text::specific_picks_line(title));
+    }
     let subject = subject::ability_turn_on(agent_id, ability, package.reach_digest(), acts);
     let card = CardRequest(CardDetails {
         kind: CardKind::AbilityTurnOn,
         params: json!({
             "kind": wire::KIND_CONSENT,
             "title": card_text::title(title, alfonso_name),
-            "prompt": card_text::prompt(publisher, version, acts).join("\n"),
+            "prompt": prompt.join("\n"),
             "scope": {"ability": ability},
             "target": {"kind": "ability", "label": title},
             "options": [

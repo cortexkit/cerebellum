@@ -241,6 +241,39 @@ async fn action_readback_never_repeats_a_frame_whose_approval_was_revoked() {
 }
 
 #[tokio::test]
+async fn a_ref_in_an_embedded_page_scrolls_only_while_that_page_is_approved() {
+    for revoked in [false, true] {
+        let fixture = Fixture::new();
+        fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());
+        let store = fixture.planes.management.unified_agent_grants().unwrap();
+        let child = agent_enforcement::seed_level(
+            store,
+            BrowserTarget::UserBrowser,
+            GrantSubject::Origin("https://ungranted.example".into()),
+            authorization::OBSERVE,
+        );
+        let tab = fixture.claim(1).await;
+        let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+        let target = reference(&snapshot, "Child go");
+        if revoked {
+            store.revoke(&child, store.now_ms()).unwrap();
+        }
+        let args = json!({"browser":"user","action":"scroll","tab":tab,"ref":target});
+        let (reply, cards) = fixture.call(1, args, "deny").await;
+        assert!(cards.is_empty(), "{cards:?}");
+        assert_eq!(scroll_steps(&fixture).is_empty(), revoked, "{reply}");
+        if revoked {
+            assert_eq!(reply["outcome"], "refused", "{reply}");
+            assert_eq!(reply["reason"], "landing_site_not_authorized", "{reply}");
+            assert_eq!(reply["input_dispatched"], false, "{reply}");
+            assert!(!reply.to_string().contains("ungranted.example"), "{reply}");
+        } else {
+            assert_eq!(reply["outcome"], "ok", "{reply}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn separately_approved_cross_origin_fields_are_readable_and_zoomable() {
     let fixture = Fixture::new();
     fixture.state.lock().unwrap().child_url_override = Some(CHILD_URL.into());

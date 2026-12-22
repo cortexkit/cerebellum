@@ -234,6 +234,11 @@ pub(crate) fn mark_withdrawn(install: &Reconciler, agent: &str) {
     install.records.write_withdrawn(&markers).unwrap();
 }
 
+/// Fail every later change to the withdrawn markers.
+pub(crate) fn fail_marker_writes(install: &Reconciler) {
+    install.marker_writes_fail.store(true, Relaxed);
+}
+
 fn generation(id: &str, state: &str, closure: &[Value]) -> Value {
     json!({"generation_id": id, "state": state, "closure": closure})
 }

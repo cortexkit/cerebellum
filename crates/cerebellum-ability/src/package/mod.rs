@@ -19,6 +19,7 @@ pub use guide::{
     check_guide, codemode_operation_name, valid_namespace, GuideProblem, MAX_NAMESPACE_BYTES,
     RESERVED_NAMESPACES,
 };
+pub use members::{is_text_control, MAX_TITLE_CHARS};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 10 * 1024 * 1024;

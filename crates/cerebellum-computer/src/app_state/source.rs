@@ -218,6 +218,32 @@ impl RawAppState {
         timing: RereadTiming<'_>,
         wait: impl FnOnce(Duration) -> bool,
     ) -> usize {
+        self.reread_shell_windows_inner(source, target, timing, |delay, _| wait(delay), None)
+    }
+
+    /// Performs the same retry, reporting each attempted reread. The wait
+    /// sees the original shell only when the first read was complete and it
+    /// was the only window root. Other roots, such as a menu bar, may coexist.
+    pub fn reread_shell_windows_reporting(
+        &mut self,
+        source: &dyn AppStateSource,
+        target: &ProcessGrant,
+        timing: RereadTiming<'_>,
+        wait: impl FnOnce(Duration, Option<&RawElement>) -> bool,
+    ) -> Vec<ShellReread> {
+        let mut reports = Vec::new();
+        self.reread_shell_windows_inner(source, target, timing, wait, Some(&mut reports));
+        reports
+    }
+
+    fn reread_shell_windows_inner(
+        &mut self,
+        source: &dyn AppStateSource,
+        target: &ProcessGrant,
+        timing: RereadTiming<'_>,
+        wait: impl FnOnce(Duration, Option<&RawElement>) -> bool,
+        mut reports: Option<&mut Vec<ShellReread>>,
+    ) -> usize {
         let shells: Vec<usize> = self
             .roots
             .iter()
@@ -225,15 +251,31 @@ impl RawAppState {
             .filter(|(_, root)| is_empty_shell_window(root))
             .map(|(index, _)| index)
             .collect();
-        if shells.is_empty() || !wait(Duration::from_millis(SHELL_RETRY_DELAY_MS)) {
+        if shells.is_empty() {
             return 0;
         }
-        let phase_end = (timing.now)() + timing.phase;
+        let sole_shell = match shells.as_slice() {
+            [index]
+                if reports.is_some()
+                    && self.is_complete()
+                    && self
+                        .roots
+                        .iter()
+                        .filter(|root| root.role.as_deref() == Some("AXWindow"))
+                        .count()
+                        == 1 =>
+            {
+                Some(&self.roots[*index])
+            }
+            _ => None,
+        };
+        if !wait(Duration::from_millis(SHELL_RETRY_DELAY_MS), sole_shell) {
+            return 0;
+        }
+        let cutoff = ((timing.now)() + timing.phase).min(timing.call_end);
         let mut reread_count = 0;
         for &index in &shells {
-            let left = phase_end
-                .min(timing.call_end)
-                .saturating_duration_since((timing.now)());
+            let left = cutoff.saturating_duration_since((timing.now)());
             if left.is_zero() {
                 break;
             }
@@ -243,14 +285,34 @@ impl RawAppState {
                 ..ReadBounds::default()
             };
             let window = &self.roots[index];
-            let Ok(mut reread) = source.read_element_state(target, &window.handle, bounds, false)
-            else {
+            let reread = source.read_element_state(target, &window.handle, bounds, false);
+            let before_cutoff = reports.is_some() && (timing.now)() < cutoff;
+            let root = reread
+                .as_ref()
+                .ok()
+                .and_then(|state| match state.roots.as_slice() {
+                    [root] => Some(root),
+                    _ => None,
+                });
+            let same_element =
+                root.is_some_and(|root| root.handle.same_element(window.handle.as_ref()));
+            let still_shell =
+                (same_element || reports.is_some()) && root.is_some_and(is_empty_shell_window);
+            if let Some(reports) = reports.as_deref_mut() {
+                reports.push(ShellReread {
+                    index,
+                    complete: reread.as_ref().is_ok_and(RawAppState::is_complete),
+                    same_element,
+                    still_shell,
+                    before_cutoff,
+                });
+            }
+            // Timing and completeness are evidence for the caller, not new
+            // restrictions on the ordinary tree replacement.
+            let Ok(mut reread) = reread else {
                 continue;
             };
-            if reread.roots.len() != 1
-                || !reread.roots[0].handle.same_element(window.handle.as_ref())
-                || is_empty_shell_window(&reread.roots[0])
-            {
+            if !same_element || still_shell {
                 continue;
             }
             self.roots[index] = reread.roots.remove(0);
@@ -283,6 +345,21 @@ pub struct RereadTiming<'a> {
     pub now: &'a dyn Fn() -> Instant,
     /// When the call's work must be done.
     pub call_end: Instant,
+}
+
+/// Raw evidence from one attempted shell reread, before any shell warning is added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShellReread {
+    /// Index of the original window in the application read's roots.
+    pub index: usize,
+    /// The reread returned successfully with no missing or limited subtrees.
+    pub complete: bool,
+    /// The reread returned a single root with the original handle's identity.
+    pub same_element: bool,
+    /// The sole root returned by the reread was an empty shell.
+    pub still_shell: bool,
+    /// The reread returned strictly before both the phase and call deadlines.
+    pub before_cutoff: bool,
 }
 
 /// Whether a window exposes nothing of its own content: everything in it is
@@ -750,6 +827,17 @@ pub trait AppStateSource: Send + Sync {
     /// be positively established, which a caller must treat as "not the
     /// window it expected", never as a match.
     fn element_window_number(&self, _element: &ElementHandle) -> Option<u32> {
+        None
+    }
+
+    /// Observe the number of the retained window for `target` within `bound`.
+    /// A source without a bounded observation must not query by other means.
+    fn element_window_number_until(
+        &self,
+        _target: &ProcessGrant,
+        _element: &ElementHandle,
+        _bound: Instant,
+    ) -> Option<u32> {
         None
     }
 

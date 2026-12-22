@@ -15,6 +15,8 @@ use super::live_call::LiveCall;
 use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{Refusal, RefusalCode};
 
+pub mod card_picks;
+
 pub const VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/vectors/consent-requester-v2"
@@ -213,6 +215,11 @@ impl CingulateRoute for ScriptedRoute {
         params: Value,
     ) -> BoxFuture<'a, Result<Value, CallError>> {
         Box::pin(async move {
+            if let Some(picks) = params.get("card_picks") {
+                if let Err(reason) = card_picks::decode(picks) {
+                    panic!("Approvals would refuse this card: {reason}");
+                }
+            }
             self.0
                 .calls
                 .lock()
