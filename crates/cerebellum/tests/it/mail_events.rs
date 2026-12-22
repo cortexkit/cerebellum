@@ -1,11 +1,11 @@
-//! No test may send Apple Mail an event.
+//! No automated test may send a native Apple Event.
 //!
-//! Mail events are closed in every process until its program opens them, and a
-//! build that contains tests can't open them for the module. These scans keep
-//! it that way: one place sends events, it checks first, and only the module's
-//! production entry and the attended desk check open them. Every other known way
-//! to script an application is refused by name, outside an exact list. They read
-//! source, so they run on every host.
+//! Apple Events are closed in every process until its program opens them, and
+//! a build that contains tests can't open them for the module. These scans pin
+//! the checked native calls for sending and reading Automation permission, and
+//! the production entry and attended desk check that can open them. Every other
+//! known way to script an application is refused by name, outside an exact list.
+//! The scans run on every host.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,8 @@ const _: () = assert!(
     "a test build must not be able to send Apple Mail an event"
 );
 
-const SENDER: &str = "crates/cerebellum-macos/src/apple_mail/native.rs";
+const NATIVE: &str = "crates/cerebellum-macos/src/apple_events/native.rs";
+const SWITCH: &str = "crates/cerebellum-macos/src/apple_events/mod.rs";
 const SEAM: &str = "crates/cerebellum-macos/src/apple_mail/mod.rs";
 const ENTRY: &str = "crates/cerebellum/src/lib.rs";
 const BINARY: &str = "crates/cerebellum/src/main.rs";
@@ -32,8 +33,8 @@ const OPENER_TESTS: &[&str] = &[
     "crates/cerebellum/src/ability_use/host_command/mail/native.rs",
 ];
 
-/// Names that every other way to reach Mail has to use: the script runner, the
-/// Foundation classes, Scripting Bridge and the Carbon calls.
+/// Known ways to script apps or check Automation permission: the script runner,
+/// the Foundation classes, Scripting Bridge and the Carbon calls.
 const OTHER_ROUTES: &[&str] = &[
     "osascript",
     "NSAppleScript",
@@ -41,21 +42,28 @@ const OTHER_ROUTES: &[&str] = &[
     "ScriptingBridge",
     "SBApplication",
     "AESend",
+    "AEDeterminePermissionToAutomateTarget",
 ];
 
 /// Everything the repository ships or runs. The extension's files and the
 /// scripts could start a script runner as well as the Rust code could.
 const SCANNED: &[&str] = &["crates", "scripts", "extension", "abilities"];
 
-/// The exact uses of those names, with how often each file has one. None but
-/// the first reaches Mail. The others are examples that a person starts by hand
-/// and that no build ships.
+/// The exact uses of those names, with how often each file has one. Apart from
+/// the shared adapter code, these are examples a person starts by hand that no
+/// build ships.
 const ALLOWED_ROUTES: &[(&str, &str, usize, &str)] = &[
     (
-        SENDER,
+        NATIVE,
         "AESend",
         2,
         "the declaration and the one checked call of AESendMessage",
+    ),
+    (
+        NATIVE,
+        "AEDeterminePermissionToAutomateTarget",
+        2,
+        "the declaration and the one checked read with prompting disabled",
     ),
     (
         "crates/cerebellum-macos/examples/observed_stage_cost.rs",
@@ -181,16 +189,31 @@ fn code(path: &str) -> String {
 }
 
 #[test]
-fn one_call_sends_mail_events_and_it_refuses_while_they_are_closed() {
+fn one_call_sends_apple_events_and_it_refuses_while_they_are_closed() {
     // The declaration and one call.
-    assert_eq!(uses("AESendMessage"), [(SENDER.to_owned(), 2)]);
-    let code = code(SENDER);
-    let send = function_body(&code, "pub(super) fn send<T>");
+    assert_eq!(uses("AESendMessage"), [(NATIVE.to_owned(), 2)]);
+    let native = code(NATIVE);
+    let send = function_body(&native, "pub(crate) fn send<T,");
     let checked = send.find("if !events_open()").expect("the closed check");
     let issued = send.find("on_issue()").expect("the issue callback");
     let sent = send.find("AESendMessage(").expect("the event");
     assert!(checked < issued && issued < sent);
-    assert!(code.contains("static EVENTS_OPEN: AtomicBool = AtomicBool::new(false);"));
+    assert!(code(SWITCH).contains("static EVENTS_OPEN: AtomicBool = AtomicBool::new(false);"));
+}
+
+#[test]
+fn automation_is_read_only_while_open_and_never_prompts() {
+    assert_eq!(
+        uses("AEDeterminePermissionToAutomateTarget"),
+        [(NATIVE.to_owned(), 2)]
+    );
+    let native = code(NATIVE);
+    let read = function_body(&native, "pub(super) fn automation_status");
+    let checked = read.find("if !events_open()").expect("the closed check");
+    let called = read
+        .find("AEDeterminePermissionToAutomateTarget(&target.0, WILDCARD, WILDCARD, 0)")
+        .expect("the app-wide check with prompting disabled");
+    assert!(checked < called);
 }
 
 /// How often each file has one of [`OTHER_ROUTES`], inside longer names, macros
@@ -239,12 +262,13 @@ fn nothing_else_uses_another_way_to_script_an_application() {
 }
 
 #[test]
-fn only_the_production_entry_and_the_attended_check_open_mail_events() {
-    assert_eq!(users("open_events"), [SEAM, SENDER]);
+fn only_the_production_entry_and_the_attended_check_open_apple_events() {
+    assert_eq!(users("open_events"), [SWITCH]);
+    assert_eq!(users("EVENTS_OPEN"), [SWITCH]);
 
     let mut module = users("open_events_for_module");
     module.retain(|path| !OPENER_TESTS.contains(&path.as_str()));
-    assert_eq!(module, [SEAM, ENTRY]);
+    assert_eq!(module, [SWITCH, SEAM, ENTRY]);
     let entry = code(ENTRY);
     // Without this call Mail would not work in a release.
     let production = function_body(&entry, "pub async fn run_entry()");
@@ -252,10 +276,13 @@ fn only_the_production_entry_and_the_attended_check_open_mail_events() {
     assert_eq!(
         entry.matches("open_events_for_module").count(),
         1,
-        "the entry tests use must leave Mail events closed"
+        "the entry tests use must leave Apple Events closed"
     );
 
-    assert_eq!(users("open_events_for_attended_check"), [SEAM, DESK_CHECK]);
+    assert_eq!(
+        users("open_events_for_attended_check"),
+        [SWITCH, SEAM, DESK_CHECK]
+    );
 }
 
 /// The compiler does the check. Linux never compiles it, so this only makes
