@@ -60,14 +60,20 @@ readonly ATTESTATIONS=(
 readonly RELEASE_SUCCESS_MARKER='release-build.sh: finished'
 readonly RELEASE_UNFINISHED_ERROR='error: release-build.sh exited 0 without its success marker, so it did not finish.'
 
-# These reviews enter shipping builds only through their source exports in
-# release-build.sh. An unbound anchor must stay unbound regardless of the caller.
+# These identifiers enter shipping builds only through their source exports in
+# release-build.sh. An unbound one must stay unbound regardless of the caller.
+# Only the two keys for the person's own Chrome (*_USER_BROWSER_*) come from the
+# caller, because the release workflow binds each of them for one platform. A new identifier is owned by the source
+# as soon as it is in the list above.
 release_env_is_source_owned() {
+  local attestation
   case "$1" in
-    CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION | CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION | \
-      CEREBELLUM_APP_COMMANDS_REVIEW_REVISION) return 0 ;;
-    *) return 1 ;;
+    CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION | CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION) return 1 ;;
   esac
+  for attestation in "${ATTESTATIONS[@]}"; do
+    [[ $1 != "$attestation" ]] || return 0
+  done
+  return 1
 }
 
 release_env_allows() {
