@@ -3,8 +3,9 @@
 //! Mail events are closed in every process until its program opens them, and a
 //! build that contains tests can't open them for the module. These scans keep
 //! it that way: one place sends events, it checks first, and only the module's
-//! production entry and the attended desk check open them. They read source, so
-//! they run on every host.
+//! production entry and the attended desk check open them. Every other known way
+//! to script an application is refused by name, outside an exact list. They read
+//! source, so they run on every host.
 
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,87 @@ const OPENER_TESTS: &[&str] = &[
     "crates/cerebellum/src/ability_use/host_command/mail/native.rs",
 ];
 
+/// Names that every other way to reach Mail has to use: the script runner, the
+/// Foundation classes, Scripting Bridge and the Carbon calls.
+const OTHER_ROUTES: &[&str] = &[
+    "osascript",
+    "NSAppleScript",
+    "NSAppleEventDescriptor",
+    "ScriptingBridge",
+    "SBApplication",
+    "AESend",
+];
+
+/// Everything the repository ships or runs. The extension's files and the
+/// scripts could start a script runner as well as the Rust code could.
+const SCANNED: &[&str] = &["crates", "scripts", "extension", "abilities"];
+
+/// The exact uses of those names, with how often each file has one. None but
+/// the first reaches Mail. The others are examples that a person starts by hand
+/// and that no build ships.
+const ALLOWED_ROUTES: &[(&str, &str, usize, &str)] = &[
+    (
+        SENDER,
+        "AESend",
+        2,
+        "the declaration and the one checked call of AESendMessage",
+    ),
+    (
+        "crates/cerebellum-macos/examples/observed_stage_cost.rs",
+        "osascript",
+        1,
+        "asks System Events which app is in front",
+    ),
+    (
+        "crates/cerebellum-macos/examples/showmenu_focus.rs",
+        "osascript",
+        3,
+        "asks System Events which app is in front and quits its own TextEdit",
+    ),
+    (
+        "crates/cerebellum-macos/examples/unfocused_keystroke.rs",
+        "osascript",
+        4,
+        "asks System Events which app is in front, and types into, reads and quits its own TextEdit",
+    ),
+    (
+        "crates/cerebellum-macos/examples/unfocused_pointer.rs",
+        "osascript",
+        3,
+        "asks System Events which app is in front, and reads and quits its own TextEdit",
+    ),
+    (
+        "crates/cerebellum/examples/live_native_click.rs",
+        "osascript",
+        1,
+        "quits the Calculator it launched",
+    ),
+    (
+        "crates/cerebellum/examples/live_native_menu.rs",
+        "osascript",
+        1,
+        "quits the TextEdit it launched",
+    ),
+    (
+        "crates/cerebellum/examples/live_synthetic_input.rs",
+        "osascript",
+        1,
+        "asks System Events which app is in front",
+    ),
+    (
+        "crates/cerebellum/examples/v13_desk_arms.rs",
+        "osascript",
+        1,
+        "sets up and reads its own TextEdit and Finder windows, partly through System Events",
+    ),
+    (
+        "crates/cerebellum/examples/verification_tab_probe.rs",
+        "osascript",
+        1,
+        "asks System Events to bring the browser it launched to the front",
+    ),
+];
+
 fn workspace() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -38,27 +120,39 @@ fn workspace() -> &'static Path {
         .expect("workspace root")
 }
 
-fn rust_files(directory: &Path, found: &mut Vec<PathBuf>) {
+fn files(directory: &Path, found: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(directory).expect("list sources") {
         let path = entry.expect("source entry").path();
         if path.is_dir() {
-            rust_files(&path, found);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            // Build output and installed packages are not in the repository.
+            if !path.ends_with("target") && !path.ends_with("node_modules") {
+                files(&path, found);
+            }
+        } else if !path.ends_with("tests/it/mail_events.rs") {
+            // This file names the symbols in order to look for them.
             found.push(path);
         }
     }
 }
 
+fn is_rust(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "rs")
+}
+
+fn relative(file: &Path) -> String {
+    let path = file.strip_prefix(workspace()).expect("workspace file");
+    path.to_string_lossy().replace('\\', "/")
+}
+
 /// Every file that names `symbol`, tests and examples included, with how
 /// often. Comment lines don't count.
 fn uses(symbol: &str) -> Vec<(String, usize)> {
-    let mut files = Vec::new();
-    rust_files(&workspace().join("crates"), &mut files);
-    assert!(files.len() > 500, "the scan missed most of the workspace");
-    let mut found: Vec<_> = files
+    let mut sources = Vec::new();
+    files(&workspace().join("crates"), &mut sources);
+    sources.retain(|file| is_rust(file));
+    assert!(sources.len() > 500, "the scan missed most of the workspace");
+    let mut found: Vec<_> = sources
         .iter()
-        // This file names the symbols in order to look for them.
-        .filter(|file| !file.ends_with("tests/it/mail_events.rs"))
         .filter_map(|file| {
             let source = std::fs::read_to_string(file).expect("read source");
             let lines: Vec<_> = source
@@ -70,10 +164,7 @@ fn uses(symbol: &str) -> Vec<(String, usize)> {
                 .iter()
                 .filter(|(_, token)| *token == symbol)
                 .count();
-            (count > 0).then(|| {
-                let path = file.strip_prefix(workspace()).expect("workspace file");
-                (path.to_string_lossy().replace('\\', "/"), count)
-            })
+            (count > 0).then(|| (relative(file), count))
         })
         .collect();
     found.sort();
@@ -93,7 +184,6 @@ fn code(path: &str) -> String {
 fn one_call_sends_mail_events_and_it_refuses_while_they_are_closed() {
     // The declaration and one call.
     assert_eq!(uses("AESendMessage"), [(SENDER.to_owned(), 2)]);
-    assert!(uses("AESend").is_empty());
     let code = code(SENDER);
     let send = function_body(&code, "pub(super) fn send<T>");
     let checked = send.find("if !events_open()").expect("the closed check");
@@ -101,6 +191,51 @@ fn one_call_sends_mail_events_and_it_refuses_while_they_are_closed() {
     let sent = send.find("AESendMessage(").expect("the event");
     assert!(checked < issued && issued < sent);
     assert!(code.contains("static EVENTS_OPEN: AtomicBool = AtomicBool::new(false);"));
+}
+
+/// How often each file has one of [`OTHER_ROUTES`], inside longer names, macros
+/// and text too. Only whole-line Rust comments don't count.
+fn other_routes(file: &Path) -> Vec<(&'static str, usize)> {
+    let bytes = std::fs::read(file).expect("read source");
+    let mut source = String::from_utf8_lossy(&bytes).into_owned();
+    if is_rust(file) {
+        let code = |line: &&str| !line.trim_start().starts_with("//");
+        source = source.lines().filter(code).collect::<Vec<_>>().join("\n");
+    }
+    OTHER_ROUTES
+        .iter()
+        .map(|name| (*name, source.matches(name).count()))
+        .filter(|(_, count)| *count > 0)
+        .collect()
+}
+
+#[test]
+fn nothing_else_uses_another_way_to_script_an_application() {
+    let mut scanned = Vec::new();
+    for directory in SCANNED {
+        let before = scanned.len();
+        files(&workspace().join(directory), &mut scanned);
+        assert!(scanned.len() > before, "{directory} has no files");
+    }
+    let mut found: Vec<_> = scanned
+        .iter()
+        .flat_map(|file| {
+            let path = relative(file);
+            other_routes(file)
+                .into_iter()
+                .map(move |(name, count)| (path.clone(), name, count))
+        })
+        .collect();
+    found.sort();
+    let mut allowed: Vec<_> = ALLOWED_ROUTES
+        .iter()
+        .map(|(path, name, count, reason)| {
+            assert!(!reason.is_empty(), "{path}");
+            ((*path).to_owned(), *name, *count)
+        })
+        .collect();
+    allowed.sort();
+    assert_eq!(found, allowed);
 }
 
 #[test]
