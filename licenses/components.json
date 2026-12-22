@@ -1,19 +1,5 @@
 [
   {
-    "name": "CortexKit Agent Tabs Chrome extension",
-    "version": "0.2.3",
-    "license": "MIT",
-    "source": "https://github.com/cortexkit/cerebellum/tree/main/extension",
-    "text_file": "cerebellum-MIT.txt"
-  },
-  {
-    "name": "Cerebellum built-in ability manifests and guides",
-    "version": "1.0.0",
-    "license": "MIT",
-    "source": "https://github.com/cortexkit/cerebellum/tree/main/crates/cerebellum-ability/src/package/builtin",
-    "text_file": "cerebellum-MIT.txt"
-  },
-  {
     "name": "Public Suffix List (ASCII snapshot)",
     "version": "snapshot 12848c7a5e9808d6c9a5c156e6cf1aae929fcab7",
     "license": "MPL-2.0",
