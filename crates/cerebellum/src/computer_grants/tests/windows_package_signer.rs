@@ -2,7 +2,7 @@
 
 use super::cards::{approve_settings_fixture_card, grants, SignerFixture};
 use super::*;
-use crate::computer_capability::windows_identity_card::package_card_name;
+use crate::computer_capability::windows_identity_card::{package_card_name, package_provenance};
 use cerebellum_computer::platform::windows_principal::{package_requirement, Principal};
 
 fn identity(designated_requirement: String, ad_hoc: bool) -> AppIdentity {
@@ -70,11 +70,33 @@ fn package_need(principal: &Principal, publisher: &str, display_name: &str) -> G
     };
     GrantNeed::App {
         bundle_identity: principal.to_string(),
-        display_name: package_card_name(display_name, family, publisher, false),
-        code: Arc::new(SignerFixture(identity(
-            package_requirement(principal, publisher).unwrap(),
-            false,
-        ))),
+        display_name: package_card_name(display_name, family),
+        code: Arc::new(PackageFixture {
+            signer: SignerFixture(identity(
+                package_requirement(principal, publisher).unwrap(),
+                false,
+            )),
+            provenance: package_provenance(family, publisher, false),
+        }),
+    }
+}
+
+struct PackageFixture {
+    signer: SignerFixture,
+    provenance: AppProvenance,
+}
+
+impl AppCode for PackageFixture {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        self.signer.identity()
+    }
+
+    fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+        self.signer.satisfies(requirement)
+    }
+
+    fn provenance(&self) -> AppProvenance {
+        self.provenance.clone()
     }
 }
 
@@ -100,9 +122,13 @@ async fn a_forged_display_name_selects_another_package_but_grants_it_nothing() {
 
     // The call that reached the other package asks about that package.
     let card = approve_settings_fixture_card(&service, &grants, &forged, &consent, ALLOW_30M).await;
+    assert_eq!(card["prompt"], "Allow access to Windows Calculator?");
     assert_eq!(
-        card["prompt"],
-        "Allow access to Windows Calculator (5319275A.WhatsAppDesktop, from the Microsoft Store)?"
+        card["facts"][0],
+        json!({
+            "label": "Publisher",
+            "value": "unknown, from the Microsoft Store. App: 5319275A.WhatsAppDesktop"
+        })
     );
     assert_eq!(card["scope"]["app"], messenger.to_string());
     // That answer covers no other package with the same display name.
@@ -120,7 +146,7 @@ async fn a_forged_display_name_selects_another_package_but_grants_it_nothing() {
 #[cfg(windows)]
 fn assert_name_resolves_to(package: &Principal, need: &GrantNeed) {
     use crate::computer_capability::windows_identity::{
-        app_identity, card_name, resolve_in_inventory,
+        app_identity, card_name, provenance, resolve_in_inventory,
     };
     use cerebellum_computer::platform::windows::identity::{
         packaged::SIGNATURE_KIND_STORE, IdentityInventory, LiveIdentity, PackagePublisher,
@@ -165,4 +191,5 @@ fn assert_name_resolves_to(package: &Principal, need: &GrantNeed) {
     }
     assert_eq!(app_identity(&live), code.identity());
     assert_eq!(card_name(&live), *display_name);
+    assert_eq!(provenance(&live), code.provenance());
 }

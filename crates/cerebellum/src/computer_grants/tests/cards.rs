@@ -644,7 +644,7 @@ async fn non_process_bound_app_cards_keep_their_pinned_bytes() {
         ),
         (
             "Windows signed with protected executable path",
-            "Editor (any program this publisher, Example, signs as editor.exe)",
+            "Editor",
             None,
             "Windows fixture signer",
             false,
@@ -679,11 +679,8 @@ async fn non_process_bound_app_cards_keep_their_pinned_bytes() {
                 "allow_always"
             );
         }
-        if case == "Windows signed with protected executable path" {
-            expected["options"][0]["label"] = json!(format!("Use {display} for 30 minutes"));
-            expected["prompt"] = json!(format!("Allow access to {display}?"));
-            expected["target"]["label"] = json!(display);
-        }
+        // The golden names a publisher, which this fixture can't read.
+        expected["facts"][0]["value"] = json!("unknown. App: com.example.Editor");
         let actual = &service.calls()[0].1;
         assert_eq!(
             serde_json::to_string(actual).unwrap(),
@@ -1563,4 +1560,52 @@ fn a_stripped_computer_danger_answer_never_mints_a_row() {
         .live_rows(None, grants.agent_grants().now_ms())
         .unwrap()
         .is_empty());
+}
+
+/// The line below the question stays whole and on one line, whatever the app
+/// is called and wherever it is started from.
+#[test]
+fn the_publisher_line_survives_a_long_name_and_a_hostile_path() {
+    struct Elsewhere(AppProvenance);
+    impl AppCode for Elsewhere {
+        fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+            SignedByFixtureTeam.identity()
+        }
+        fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+            SignedByFixtureTeam.satisfies(requirement)
+        }
+        fn provenance(&self) -> AppProvenance {
+            self.0.clone()
+        }
+    }
+    let card = |publisher: Option<&str>, identifier: &str| {
+        let need = GrantNeed::App {
+            bundle_identity: "com.example.Editor".into(),
+            display_name: "x".repeat(120),
+            code: Arc::new(Elsewhere(AppProvenance {
+                publisher: publisher.map(str::to_owned),
+                identifier: Some(identifier.to_owned()),
+            })),
+        };
+        let body = question_body(&need, &[ALLOW_30M, DENY], false, None);
+        assert_eq!(body["params"]["facts"][0]["label"], "Publisher");
+        let value = body["params"]["facts"][0]["value"].as_str().unwrap();
+        value.to_owned()
+    };
+    assert_eq!(
+        card(Some("Example, Inc."), "com.example.Editor"),
+        "Example, Inc. App: com.example.Editor"
+    );
+    assert_eq!(
+        card(None, r"C:\Tools\calc.exe"),
+        r"unknown. App: C:\Tools\calc.exe"
+    );
+    assert_eq!(
+        card(None, "/tmp/a\nPublisher: Apple\u{2028}\u{202e}\u{200b}b"),
+        "unknown. App: /tmp/a Publisher: Apple b"
+    );
+    assert_eq!(card(None, "\u{200b}"), "unknown. App: com.example.Editor");
+    let long = card(None, &format!("/tmp/{}/calc", "y".repeat(5000)));
+    assert!(long.starts_with("unknown. App: /tmp/y") && long.ends_with("/calc"));
+    assert!(long.chars().count() < 300, "{long}");
 }

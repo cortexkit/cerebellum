@@ -596,9 +596,20 @@ impl AppStateSource for MacAppStateSource {
         let timeout = std::time::Duration::from_secs(2);
         let signature = cerebellum_macos::bundle_code_signing_identity(&app.path, timeout)
             .map_err(|_| AppStateReadError::Unreadable)?;
-        let apple_anchored = matches!(
-            cerebellum_macos::bundle_code_satisfies_requirement(&app.path, "anchor apple", timeout),
-            Ok(cerebellum_macos::RequirementCheck::Satisfied)
+        let satisfies = |requirement: &str| {
+            matches!(
+                cerebellum_macos::bundle_code_satisfies_requirement(
+                    &app.path,
+                    requirement,
+                    timeout
+                ),
+                Ok(cerebellum_macos::RequirementCheck::Satisfied)
+            )
+        };
+        let apple_anchored = satisfies("anchor apple");
+        let publisher = crate::platform::apple_signer::publisher(
+            signature.leaf_common_name.as_deref(),
+            satisfies,
         );
         Ok(super::source::BundleSignature {
             signed: signature.signed,
@@ -606,6 +617,7 @@ impl AppStateSource for MacAppStateSource {
             team_id: signature.team_id,
             designated_requirement: signature.designated_requirement,
             apple_anchored,
+            publisher,
         })
     }
 

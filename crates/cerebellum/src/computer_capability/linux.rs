@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cerebellum_ability::label::{
-    app_description_or_identity, app_name_or_identity, clean_app_name,
-};
+use cerebellum_ability::label::{app_name_or_identity, clean_app_name};
 use cerebellum_computer::app_state::image::ImageUnavailable;
 use cerebellum_computer::app_state::source::{AppStateSource, ElementActionError, ElementHandle};
 use cerebellum_computer::audit::ComputerCapability;
@@ -694,7 +692,7 @@ impl LinuxSession {
         let driver = self.driver();
         let need = GrantNeed::App {
             bundle_identity: grant.bundle_identity.clone(),
-            display_name: app_description_or_identity(&display_name, &grant.bundle_identity),
+            display_name: app_name_or_identity(&display_name, &grant.bundle_identity),
             code: driver.app_code(&grant),
         };
         let admission = management
@@ -1526,18 +1524,46 @@ fn trace_atspi_daemon(enabled: bool, message: std::fmt::Arguments<'_>) {
     }
 }
 
-/// How the person sees a proven program: the name it registered, or its file
-/// name, and then what is known about the program. The program chose its name,
-/// so it is cut before the facts are joined to it: a long one would push away
-/// what the person decides on.
+/// What the person sees a proven program called: the name it registered, or
+/// its file name. What is known about the program is a line of its own on the
+/// card, see [`provenance`].
 fn describe_app(app: &VerifiedApp, registered: Option<&str>) -> String {
     let file_name = || {
         app.path
             .file_name()
             .and_then(|name| clean_app_name(&name.to_string_lossy()))
     };
-    let name = registered.and_then(clean_app_name).or_else(file_name);
-    app.display_name(name.as_deref())
+    registered
+        .and_then(clean_app_name)
+        .or_else(file_name)
+        .unwrap_or_else(|| app_name_or_identity(&app.subject, ""))
+}
+
+/// Who published a proven program, for its card. Only the package manager's
+/// record can say so. A program without a verified record is shown by its path,
+/// because the digest in its subject tells a person nothing.
+pub(crate) fn provenance(
+    subject: &str,
+    path: Option<&std::path::Path>,
+) -> crate::computer_grants::AppProvenance {
+    let package = cerebellum_linux::identity::is_package_subject(subject)
+        .then(|| subject.split_once(':'))
+        .flatten()
+        .map(|(manager, name)| {
+            let kind = match manager {
+                "dpkg" => "deb",
+                "rpm" => "RPM",
+                _ => "Snap",
+            };
+            format!("the installed {kind} package {name}")
+        });
+    crate::computer_grants::AppProvenance {
+        identifier: match &package {
+            Some(_) => None,
+            None => path.map(|path| path.to_string_lossy().into_owned()),
+        },
+        publisher: package,
+    }
 }
 
 fn is_accessibility_daemon(proof: &VerifiedApp) -> bool {
@@ -1564,6 +1590,10 @@ impl AppCode for LaunchPackageCode {
 
     fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
         Ok(self.0 == requirement)
+    }
+
+    fn provenance(&self) -> crate::computer_grants::AppProvenance {
+        provenance(&self.0, None)
     }
 }
 
@@ -3165,7 +3195,7 @@ mod tests {
     use subc_protocol::{Frame, FrameType};
 
     #[test]
-    fn a_long_name_is_cut_before_the_facts_about_the_program() {
+    fn a_program_is_shown_by_its_name_alone_and_its_record_apart() {
         let app = |subject: &str, file: &str| VerifiedApp {
             generation: ProcessGeneration {
                 pid: 1,
@@ -3179,18 +3209,32 @@ mod tests {
         };
         let cut = format!("{}…", "x".repeat(117));
         let long = "x".repeat(300);
+        let line = |app: &VerifiedApp| provenance(&app.subject, Some(&app.path)).fact(&app.subject);
         let unverified = app("sha256:00", "editor");
+        assert_eq!(describe_app(&unverified, Some(&long)), cut);
         assert_eq!(
-            describe_app(&unverified, Some(&long)),
-            unverified.display_name(Some(&cut))
+            describe_app(&unverified, Some("Files (dpkg:nautilus)")),
+            "Files dpkg:nautilus"
         );
-        assert!(
-            describe_app(&unverified, Some(&long)).starts_with(&format!("{cut} (/opt/editor; "))
-        );
-        assert_eq!(
-            describe_app(&app("dpkg:editor", "editor"), Some(&long)),
-            cut
-        );
+        assert_eq!(line(&unverified).value, "unknown. App: /opt/editor");
+        for (subject, value) in [
+            (
+                "dpkg:editor",
+                "the installed deb package editor. App: dpkg:editor",
+            ),
+            (
+                "rpm:editor",
+                "the installed RPM package editor. App: rpm:editor",
+            ),
+            (
+                "snap:editor",
+                "the installed Snap package editor. App: snap:editor",
+            ),
+        ] {
+            let packaged = app(subject, "editor");
+            assert_eq!(describe_app(&packaged, Some(&long)), cut);
+            assert_eq!(line(&packaged).value, value);
+        }
         // The file name stands in for a name that shows nothing, and is cut too.
         for registered in [None, Some("\u{200b}")] {
             assert_eq!(

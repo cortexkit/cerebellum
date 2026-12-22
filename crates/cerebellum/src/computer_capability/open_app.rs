@@ -5,8 +5,6 @@
 use super::*;
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable, ExpectedApp, GrantNeed};
 use crate::open_app_history::{AppKey, Observation, Outcome};
-#[cfg(windows)]
-use cerebellum_ability::label::app_description_or_identity;
 use cerebellum_ability::label::app_name_or_identity;
 use cerebellum_computer::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_computer::app_state::source::{OpenAppError, OpenAppRequest, OpenedApp};
@@ -79,6 +77,29 @@ impl AppCode for BundleCode {
             self.identity()?;
         }
         Ok(satisfies)
+    }
+
+    fn provenance(&self) -> crate::computer_grants::AppProvenance {
+        #[cfg(windows)]
+        let identifier = {
+            use cerebellum_computer::platform::windows_principal::Principal;
+            match self.app.bundle_identity.parse() {
+                Ok(Principal::Signed { program, .. }) => {
+                    Some(super::windows_identity::any_signed_program(&program))
+                }
+                _ => None,
+            }
+        };
+        #[cfg(not(windows))]
+        let identifier = None;
+        crate::computer_grants::AppProvenance {
+            publisher: self
+                .source
+                .bundle_signature(&self.app)
+                .ok()
+                .and_then(|signature| signature.publisher),
+            identifier,
+        }
     }
 }
 
@@ -231,16 +252,7 @@ where
         let history_key = AppKey::verified(&app.bundle_identity, &identity);
         let need = GrantNeed::App {
             bundle_identity: app.bundle_identity.clone(),
-            display_name: {
-                #[cfg(windows)]
-                {
-                    app_description_or_identity(&windows::consent_name(&app), &app.bundle_identity)
-                }
-                #[cfg(not(windows))]
-                {
-                    app_name_or_identity(&app.name, &app.bundle_identity)
-                }
-            },
+            display_name: app_name_or_identity(&app.name, &app.bundle_identity),
             code: code.clone(),
         };
         let admission = match context

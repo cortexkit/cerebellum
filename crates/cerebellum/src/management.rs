@@ -186,9 +186,9 @@ pub trait TargetResolver: Send + Sync {
         None
     }
 
-    /// [`Self::display_name`] ready to show: cleaned, and cut if it is long. A
-    /// platform that names facts the approval covers after the name, such as the
-    /// publisher, adds them here once the name is cut.
+    /// [`Self::display_name`] ready to show: cleaned, and cut if it is long. It
+    /// is the name alone. Facts such as the publisher have a line of their own
+    /// on the card, see [`AppCode::provenance`].
     fn shown_name(&self, grant: &ProcessGrant) -> Option<String> {
         self.display_name(grant)
             .and_then(|name| clean_app_name(&name))
@@ -304,6 +304,27 @@ impl AppCode for RunningCode {
         self.same_process()?;
         Ok(check == cerebellum_macos::RequirementCheck::Satisfied)
     }
+
+    fn provenance(&self) -> crate::computer_grants::AppProvenance {
+        use cerebellum_computer::platform::apple_signer;
+        let read = || {
+            let pid = self.grant.pid;
+            let satisfies = |requirement: &str| {
+                cerebellum_macos::code_satisfies_requirement(pid, requirement, CODE_SIGNING_BOUND)
+                    .is_ok_and(|check| check == cerebellum_macos::RequirementCheck::Satisfied)
+            };
+            let signature =
+                cerebellum_macos::code_signing_identity(pid, CODE_SIGNING_BOUND).ok()?;
+            let publisher =
+                apple_signer::publisher(signature.leaf_common_name.as_deref(), satisfies)?;
+            // Read last, so that all of the above was about this process.
+            self.same_process().ok().map(|()| publisher)
+        };
+        crate::computer_grants::AppProvenance {
+            publisher: read(),
+            identifier: None,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -341,6 +362,12 @@ impl AppCode for LinuxAppCode {
 
     fn satisfies(&self, designated_requirement: &str) -> Result<bool, AppIdentityUnreadable> {
         Ok(self.prove()?.subject == designated_requirement)
+    }
+
+    fn provenance(&self) -> crate::computer_grants::AppProvenance {
+        self.prove()
+            .map(|app| crate::computer_capability::linux::provenance(&app.subject, Some(&app.path)))
+            .unwrap_or_default()
     }
 }
 
