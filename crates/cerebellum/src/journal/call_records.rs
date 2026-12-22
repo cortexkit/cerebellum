@@ -67,6 +67,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType, Principal};
 
+use crate::private_content::Source;
+
 mod browser_resume;
 mod late;
 pub(crate) use browser_resume::{BrowserHold, BrowserResume};
@@ -556,6 +558,8 @@ struct RetainedReply {
     /// Length of the state text before recognised picture text was appended.
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     picture_text_original_len: Option<usize>,
+    /// Private content an ability call delivered. Its reply can repeat it.
+    ability_sources: Vec<Source>,
 }
 
 impl CachedReply {
@@ -565,6 +569,11 @@ impl CachedReply {
 
     pub(crate) fn outcome(&self) -> Option<&str> {
         self.0.outcome.as_deref()
+    }
+
+    /// The marks a repeated ability reply needs on the scope receiving it.
+    pub(crate) fn ability_sources(&self) -> &[Source] {
+        &self.0.ability_sources
     }
 
     pub(crate) fn permits_disclosure(&self) -> bool {
@@ -595,6 +604,7 @@ impl CachedReply {
             outcome,
             #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
             picture_text_original_len: None,
+            ability_sources: Vec::new(),
         });
     }
 
@@ -725,6 +735,7 @@ impl Settlement {
                 outcome: None,
                 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
                 picture_text_original_len: retention.flatten(),
+                ability_sources: Vec::new(),
             }))
         });
         let is_error = frame.header.ty == FrameType::Error;
@@ -1009,6 +1020,7 @@ type Key = (String, String);
 struct Entry {
     replay_tool: Option<ReplayTool>,
     ability_stamp: Option<crate::ability_grants::Stamp>,
+    ability_sources: Vec<Source>,
     browser_resume: Option<BrowserResume>,
     browser_hold: Option<BrowserHold>,
     resumed_result: bool,
@@ -1143,11 +1155,14 @@ pub(crate) fn validate_call_record_snapshot(bytes: &[u8]) -> Result<(), CallReco
 }
 
 impl CallRecords {
-    pub(crate) fn bind_ability_stamp(
+    /// Bind to a running ability call what a repeat of its reply needs: the
+    /// grant it was read under, and the private content it delivered.
+    pub(crate) fn bind_ability_reply(
         &self,
         principal: String,
         key: String,
-        stamp: crate::ability_grants::Stamp,
+        stamp: Option<crate::ability_grants::Stamp>,
+        sources: Vec<Source>,
     ) {
         if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
             if entry
@@ -1156,7 +1171,8 @@ impl CallRecords {
                 .is_some_and(ReplayTool::is_ability)
                 && entry.record.state == CallState::Started
             {
-                entry.ability_stamp = Some(stamp);
+                entry.ability_stamp = stamp;
+                entry.ability_sources = sources;
             }
         }
     }
@@ -1288,6 +1304,7 @@ impl CallRecords {
                 Entry {
                     replay_tool: None,
                     ability_stamp: None,
+                    ability_sources: Vec::new(),
                     browser_resume: None,
                     browser_hold: None,
                     resumed_result: false,
@@ -1644,6 +1661,7 @@ impl CallRecords {
         let entry = Entry {
             replay_tool,
             ability_stamp: None,
+            ability_sources: Vec::new(),
             browser_resume: None,
             browser_hold: None,
             resumed_result: false,
@@ -1729,6 +1747,7 @@ impl CallRecords {
                 let retained = Arc::make_mut(&mut reply.0);
                 retained.action = entry.replay_tool.as_ref().map(|tool| tool.action.clone());
                 retained.outcome = entry.record.outcome.clone();
+                retained.ability_sources = std::mem::take(&mut entry.ability_sources);
                 entry.reply = Some(reply);
                 entry.reply_bytes = size;
                 entry.cached_at = Some(Instant::now());

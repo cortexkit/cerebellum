@@ -23,6 +23,7 @@ use crate::{
     management_dispatch::ability_access::{
         listed_abilities, pick_refusal, resolve_local, resolve_package, ListView,
     },
+    private_content::{self, Source},
     AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
 };
 
@@ -164,21 +165,32 @@ pub(super) async fn handle(
         Err(Failure::Stopped) => return Ok(()),
         Err(Failure::Reply(reply)) => reply,
     };
-    if let (None, Some(stamp), Some(key)) = (
-        reply.get("outcome"),
-        audit.stamp,
-        crate::call_context::current_call_key(),
-    ) {
-        planes.calls.bind_ability_stamp(
+    let refused = reply.get("outcome").is_some();
+    // A built-in ability's successful reply is the store's own answer. Its
+    // refusals are fixed codes and texts, sent without one.
+    let store_answer = audit.native_answer && !refused;
+    if store_answer {
+        audit.progress.private_sources = vec![Source::DesktopApp];
+    }
+    if let Some(key) = crate::call_context::current_call_key() {
+        // A failed installed ability keeps its sources: its message is the
+        // guest's own text and can repeat what the guest read.
+        planes.calls.bind_ability_reply(
             crate::journal::call_records::principal_label(facts.principal.as_ref()),
             key,
-            stamp,
+            audit.stamp.filter(|_| !refused),
+            std::mem::take(&mut audit.progress.private_sources),
         );
     }
-    if reply.get("outcome").is_some() {
+    if refused {
         audit.progress.annotate_failure(&mut reply);
     }
     let h = &frame.header;
+    let address = (h.ver, h.channel, h.epoch, h.corr);
+    if store_answer {
+        return private_content::send_store_reply(planes, facts, writer, address, reply).await;
+    }
+    // An installed ability's marks were written when its invocation ended.
     crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
 }
 
@@ -339,6 +351,7 @@ impl Call<'_> {
                     .await?
             }
         };
+        let native = matches!(prepared, values::PreparedInput::Native(_));
         let guard = InvocationGuard::bind(
             store,
             &row,
@@ -353,6 +366,7 @@ impl Call<'_> {
                 .await?;
         values::check_output(package, action, &result, self.deadline)?;
         audit.stamp = Some(stamp);
+        audit.native_answer = native;
         Ok(
             json!({"ability": version.ability, "version": manifest["version"], "action": action, "result": result}),
         )
@@ -572,6 +586,8 @@ struct Audit {
     operation: Option<String>,
     progress: Progress,
     stamp: Option<Stamp>,
+    /// A built-in ability answered, straight from a personal store.
+    native_answer: bool,
 }
 
 impl Audit {
