@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 
 const HIGH_INTEGRITY_RID: u32 = 0x3000;
 
+/// `GetTickCount` moves in steps of about 16 ms, and Windows may set its
+/// last-input time a little after it sent out the event. Two steps cover both.
+/// A touch this soon after an event we know of can't be told from that event.
+const TICK_SLACK_MS: u32 = 32;
+
 /// The sink counters whose growth means Raw Input may have missed the person.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct GapCounters {
@@ -39,6 +44,39 @@ pub(super) fn foreground_gaps(own_integrity_rid: Option<u32>, counters: &GapCoun
     }
 }
 
+/// Whether Windows registered input that the watch didn't see.
+///
+/// The sink hears keyboards and mice only. Touch, pen and the touch keyboard
+/// may never reach it, but they move Windows' last-input time. That time must
+/// therefore be explained by the last event the sink recorded (`seen`), or by
+/// `accounted`: our own last post, which moves it too, or input already counted
+/// as missing. All values are on the `GetTickCount` clock, which wraps every
+/// 49.7 days, so their ages at `now` are compared; read `now` after the others.
+///
+/// The sink stamps an event when it receives it, never before Windows
+/// registered it, so an event it recorded explains the last-input time however
+/// late it was. An event still in the sink's queue looks unseen: ask again
+/// before believing it.
+pub(super) fn input_unseen(
+    last_input: Option<u32>,
+    seen: Option<u32>,
+    accounted: Option<u32>,
+    now: u32,
+) -> bool {
+    let Some(last_input) = last_input else {
+        // Without the time, a touch would stay unnoticed.
+        return true;
+    };
+    let age = now.wrapping_sub(last_input);
+    // Half the clock's range is far more than any real gap between inputs here,
+    // so it is a time ahead of `now`.
+    let age = if age < 1 << 31 { age } else { 0 };
+    let newer_than = |known: Option<u32>| {
+        known.is_none_or(|known| age.saturating_add(TICK_SLACK_MS) < now.wrapping_sub(known))
+    };
+    newer_than(seen) && newer_than(accounted)
+}
+
 /// A number that changes whenever Raw Input coverage may have a hole.
 ///
 /// Each part only grows, so any new gap changes the sum. Coverage then
@@ -46,14 +84,14 @@ pub(super) fn foreground_gaps(own_integrity_rid: Option<u32>, counters: &GapCoun
 pub(super) fn coverage_generation(
     own_integrity_rid: Option<u32>,
     counters: &GapCounters,
-    swallowed_foreign_input: u64,
+    unseen_input: u64,
 ) -> u64 {
     counters
         .read_failures
         .wrapping_add(counters.desktop_switches)
         .wrapping_add(counters.session_changes)
         .wrapping_add(foreground_gaps(own_integrity_rid, counters))
-        .wrapping_add(swallowed_foreign_input)
+        .wrapping_add(unseen_input)
 }
 
 /// Place a sink tick on the `Instant` timeline.
@@ -266,6 +304,84 @@ mod tests {
             read_coverage(&mut coverage, 1, 1, echo, None),
             Some((clock.at(1), None))
         );
+    }
+
+    #[test]
+    fn windows_touch_that_only_the_last_input_time_shows_is_unseen() {
+        // Last raw event at 1,000 ms, our last heartbeat at 2,000 ms.
+        assert!(input_unseen(Some(3_000), Some(1_000), Some(2_000), 3_500));
+        assert!(input_unseen(Some(3_000), Some(1_000), Some(2_000), 90_000));
+        // A tablet without a keyboard or mouse never gives a raw event.
+        assert!(input_unseen(Some(3_000), None, Some(2_000), 3_500));
+        // An unreadable last-input time can't rule a touch out.
+        assert!(input_unseen(None, Some(3_000), Some(3_000), 3_000));
+    }
+
+    #[test]
+    fn windows_key_press_and_mouse_move_are_seen_however_late_the_sink_ran() {
+        let own = Some(2_000);
+        // Windows registered the event at 3,000 ms.
+        for received in [3_000, 3_001, 3_040, 3_400] {
+            assert!(!input_unseen(Some(3_000), Some(received), own, 3_500));
+        }
+        // Both readings step by 16 ms, and Windows' own can be one step later.
+        assert!(!input_unseen(Some(3_016), Some(3_000), own, 3_500));
+        assert!(!input_unseen(Some(3_032), Some(3_000), own, 3_500));
+        assert!(input_unseen(Some(3_047), Some(3_000), own, 3_500));
+        // It is the same event for as long as nothing else happens.
+        assert!(!input_unseen(Some(3_000), Some(3_010), own, 90_000_000));
+    }
+
+    #[test]
+    fn windows_event_still_in_the_sinks_queue_is_seen_once_it_was_received() {
+        let own = Some(2_000);
+        assert!(input_unseen(Some(3_000), Some(1_000), own, 3_002));
+        assert!(!input_unseen(Some(3_000), Some(3_004), own, 3_005));
+    }
+
+    #[test]
+    fn windows_our_own_input_does_not_count_as_someone_elses() {
+        // We stamp before and after the post; Windows' time lies in between.
+        assert!(!input_unseen(Some(3_000), Some(1_000), Some(3_000), 3_500));
+        assert!(!input_unseen(Some(3_016), None, Some(3_000), 3_500));
+        // A touch after our own event is still found.
+        assert!(input_unseen(Some(3_200), Some(1_000), Some(3_000), 3_500));
+    }
+
+    #[test]
+    fn windows_last_input_comparison_survives_the_clock_wrapping() {
+        let before = u32::MAX - 99;
+        // Pressed just before the wrap, received after it.
+        assert!(!input_unseen(Some(before), Some(5), None, 400));
+        // Touched after the wrap, with every known event before it.
+        assert!(input_unseen(Some(200), Some(before), Some(before), 400));
+        assert!(!input_unseen(Some(before), Some(before), Some(before), 400));
+        // A time ahead of `now` is the newest input there can be.
+        assert!(input_unseen(Some(500), Some(100), Some(100), 400));
+    }
+
+    #[test]
+    fn windows_touch_restarts_coverage_so_only_an_action_from_an_older_read_stops() {
+        let clock = Clock {
+            origin: Instant::now(),
+        };
+        let mut coverage = Coverage::default();
+        let mut unseen = 0;
+        // Each reading asks about unseen input first, then sends its heartbeat.
+        let mut since = |last_input: u32, own: u32, now_ms: u32| {
+            unseen += u64::from(input_unseen(Some(last_input), None, Some(own), now_ms));
+            let generation = coverage_generation(MEDIUM, &GapCounters::default(), unseen);
+            let echo = clock.read(Clock::tick(now_ms.into()), now_ms.into());
+            read_coverage(&mut coverage, generation, generation, echo, None)
+                .expect("the heartbeat came back")
+                .0
+        };
+        assert_eq!(since(0, 0, 100), clock.at(100));
+        assert_eq!(since(100, 100, 1_000), clock.at(100));
+        // Touched at 1,500 ms: a read at 1,000 ms no longer has cover.
+        assert_eq!(since(1_500, 1_000, 2_000), clock.at(2_000));
+        // A read at 2,000 ms has it, and the action after it goes ahead.
+        assert_eq!(since(2_000, 2_000, 3_000), clock.at(2_000));
     }
 
     #[test]

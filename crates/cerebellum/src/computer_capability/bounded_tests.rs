@@ -313,6 +313,40 @@ fn process_exit_discharges_presses_routed_only_to_that_process() {
 }
 
 #[test]
+fn process_exit_leaves_a_session_wide_key_held_until_its_release_is_confirmed() {
+    let held = Arc::new(HeldInput::default());
+    let session = HeldPress::for_session(&grant(42, EDITOR), &chord()).unwrap();
+    let mut driver = UnreachableDriver {
+        release: Some(false),
+    };
+    let settled = held
+        .begin_send(session, Some(terminal()))
+        .settle(HeldStateDisposition::Unknown, |press| {
+            held_input::release_one(press, &mut driver)
+        });
+    assert!(matches!(settled, HeldState::Unknown));
+    held.discharge_exited(|_, _| false);
+    assert!(
+        held.unconfirmed(),
+        "the key is still down on the person's keyboard"
+    );
+
+    for (confirmed, still_held) in [(false, true), (true, false)] {
+        let pending = held.pending_release().unwrap().unwrap();
+        let mut driver = UnreachableDriver {
+            release: Some(confirmed),
+        };
+        assert_eq!(
+            held_input::release_pending(&held, pending, |press| {
+                held_input::release_one(press, &mut driver)
+            }),
+            confirmed
+        );
+        assert_eq!(held.unconfirmed(), still_held);
+    }
+}
+
+#[test]
 fn process_exit_leaves_global_held_input_quarantined() {
     let held = Arc::new(HeldInput::default());
     let drag = SyntheticAction::drag_pointer(
@@ -337,7 +371,7 @@ fn process_exit_leaves_global_held_input_quarantined() {
     ));
     assert!(
         !held_input::release_pending(&held, pending, |press| {
-            held_input::release_one(press, &mut UnreachableDriver)
+            held_input::release_one(press, &mut UnreachableDriver { release: None })
         }),
         "global input has no per-process release"
     );
@@ -481,7 +515,10 @@ fn an_element_press_after_the_stop_is_never_sent_and_is_journaled_as_stopped() {
 
 /// A driver whose every method is unreachable: releasing global input must
 /// not touch the platform at all.
-struct UnreachableDriver;
+struct UnreachableDriver {
+    /// Whether a paired release is confirmed; `None` when none may be asked for.
+    release: Option<bool>,
+}
 
 impl cerebellum_computer::platform::PlatformDriver for UnreachableDriver {
     fn capability_declarations(
@@ -542,7 +579,13 @@ impl cerebellum_computer::platform::PlatformDriver for UnreachableDriver {
         _: &ProcessGrant,
         _: &SyntheticAction,
     ) -> Result<u64, cerebellum_computer::platform::DriverError> {
-        unreachable!("global input must not be released per process")
+        match self.release {
+            Some(true) => Ok(1),
+            Some(false) => Err(cerebellum_computer::platform::DriverError::Unsupported(
+                "not confirmed",
+            )),
+            None => unreachable!("global input must not be released per process"),
+        }
     }
     fn query_focus(
         &mut self,

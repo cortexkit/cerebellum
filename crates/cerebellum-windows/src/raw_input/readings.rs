@@ -33,6 +33,9 @@ pub struct RawInputReadings {
     /// The tick of the newest keyboard or mouse packet that did not carry the
     /// private tag and was not the pending heartbeat's echo.
     pub last_untagged_tick: Option<u64>,
+    /// `GetTickCount` when the pump received that packet. Windows reports the
+    /// time of the last input on this clock, so the two can be compared.
+    pub last_untagged_ms: Option<u32>,
     /// `WM_INPUT` packets whose contents could not be read.
     pub read_failures: u64,
     pub desktop_switches: u64,
@@ -75,6 +78,8 @@ pub(super) fn sort_packet(extra: u32, marker_release: bool, private: u32, active
 
 pub(super) struct Atomics {
     last_untagged: AtomicU64,
+    /// One more than the `GetTickCount` value, so that 0 means "never".
+    last_untagged_ms: AtomicU64,
     echo_marker: AtomicU32,
     echo_tick: AtomicU64,
     read_failures: AtomicU64,
@@ -96,6 +101,7 @@ impl Atomics {
     pub(super) const fn new() -> Self {
         Self {
             last_untagged: AtomicU64::new(0),
+            last_untagged_ms: AtomicU64::new(0),
             echo_marker: AtomicU32::new(0),
             echo_tick: AtomicU64::new(0),
             read_failures: AtomicU64::new(0),
@@ -113,6 +119,7 @@ impl Atomics {
     pub(super) fn reset(&self) {
         for counter in [
             &self.last_untagged,
+            &self.last_untagged_ms,
             &self.echo_tick,
             &self.read_failures,
             &self.desktop_switches,
@@ -129,12 +136,16 @@ impl Atomics {
         self.echo_marker.store(0, Release);
     }
 
-    /// Record one sorted packet received at `tick`.
-    pub(super) fn record(&self, packet: Packet, tick: u64) {
+    /// Record one sorted packet received at `tick`, which is `ms` on the
+    /// `GetTickCount` clock.
+    pub(super) fn record(&self, packet: Packet, tick: u64, ms: u32) {
         match packet {
             Packet::Echo(marker) => self.store_echo(marker, tick),
-            // 0 means "never", so a tick of 0 is recorded one tick later.
-            Packet::Untagged => self.last_untagged.store(tick.max(1), Release),
+            Packet::Untagged => {
+                // 0 means "never", so a tick of 0 is recorded one tick later.
+                self.last_untagged.store(tick.max(1), Release);
+                self.last_untagged_ms.store(u64::from(ms) + 1, Release);
+            }
             Packet::Ours => {}
         }
     }
@@ -197,6 +208,11 @@ impl Atomics {
         (before == marker && after == marker).then_some(tick)
     }
 
+    pub(super) fn last_untagged_ms(&self) -> Option<u32> {
+        let stored = self.last_untagged_ms.load(Acquire).checked_sub(1)?;
+        u32::try_from(stored).ok()
+    }
+
     pub(super) fn snapshot(&self) -> RawInputReadings {
         let read = |counter: &AtomicU64| counter.load(Acquire);
         // Load the counters before the input tick. A caller that compares
@@ -204,6 +220,7 @@ impl Atomics {
         // that arrived before a counter it already saw.
         let mut readings = RawInputReadings {
             last_untagged_tick: None,
+            last_untagged_ms: self.last_untagged_ms(),
             read_failures: read(&self.read_failures),
             desktop_switches: read(&self.desktop_switches),
             session_changes: read(&self.session_changes),
@@ -248,9 +265,9 @@ mod tests {
     fn raw_input_echo_tick_pairs_only_with_the_marker_written_alongside_it() {
         let atomics = Atomics::new();
         assert_eq!(atomics.echo_tick(0), None);
-        atomics.record(Packet::Echo(5), 100);
+        atomics.record(Packet::Echo(5), 100, 1);
         assert_eq!(atomics.echo_tick(5), Some(100));
-        atomics.record(Packet::Echo(6), 200);
+        atomics.record(Packet::Echo(6), 200, 2);
         assert_eq!(atomics.echo_tick(5), None);
         assert_eq!(atomics.echo_tick(6), Some(200));
         // A writer interrupted between its stores leaves no marker to match.
@@ -264,12 +281,14 @@ mod tests {
     fn raw_input_readings_keep_untagged_ticks_and_count_every_gap_signal() {
         let atomics = Atomics::new();
         assert_eq!(atomics.snapshot(), RawInputReadings::default());
-        atomics.record(Packet::Ours, 10);
+        atomics.record(Packet::Ours, 10, 1);
         assert_eq!(atomics.snapshot().last_untagged_tick, None);
-        atomics.record(Packet::Untagged, 0);
+        assert_eq!(atomics.last_untagged_ms(), None);
+        atomics.record(Packet::Untagged, 0, 0);
         assert_eq!(atomics.snapshot().last_untagged_tick, Some(1));
-        atomics.record(Packet::Untagged, 20);
-        atomics.record(Packet::Echo(9), 30);
+        assert_eq!(atomics.last_untagged_ms(), Some(0));
+        atomics.record(Packet::Untagged, 20, u32::MAX);
+        atomics.record(Packet::Echo(9), 30, 3);
         atomics.record_read_failure();
         atomics.record_desktop_switch();
         atomics.record_session_change(WTS_SESSION_LOCK);
@@ -285,6 +304,7 @@ mod tests {
             atomics.snapshot(),
             RawInputReadings {
                 last_untagged_tick: Some(20),
+                last_untagged_ms: Some(u32::MAX),
                 read_failures: 1,
                 desktop_switches: 1,
                 session_changes: 3,

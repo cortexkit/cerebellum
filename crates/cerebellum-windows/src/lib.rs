@@ -136,7 +136,8 @@ mod program_names;
 mod raw_input;
 #[cfg(windows)]
 pub use raw_input::{
-    performance_counter, performance_frequency, RawInputKeys, RawInputReadings, RawInputSink,
+    last_raw_input_tick, performance_counter, performance_frequency, RawInputKeys,
+    RawInputReadings, RawInputSink,
 };
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]

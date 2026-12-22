@@ -1207,6 +1207,39 @@ async fn write_with_slow_post_write_focus(
 }
 
 #[tokio::test]
+async fn linux_semantic_action_that_was_sent_and_then_failed_may_have_happened() {
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Semantic Editor").await;
+    let (planes, _) = rig(SessionKind::Wayland, bus.selected.clone(), false);
+    let read = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Semantic Editor"}),
+        || {},
+    )
+    .await;
+    editor.effects.answers_failure.store(true, Ordering::SeqCst);
+    for (index, (action, arguments)) in [
+        (
+            "press_element",
+            json!({"element_id":element(&read, "Apply")}),
+        ),
+        (
+            "write_text",
+            json!({"element_id":element(&read, "Message"),"text":"sent","write_mode":"replace_value"}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = wire(&planes, action, arguments).await;
+        assert_eq!(editor.effects.posts.load(Ordering::SeqCst), index + 1);
+        assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
+        assert_eq!(reply["detail"]["dispatched"], true, "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn linux_semantic_write_is_indeterminate_when_readback_is_held() {
     let bus = TestAtspiBus::start().await;
     let editor = bus.app("Semantic Editor").await;
