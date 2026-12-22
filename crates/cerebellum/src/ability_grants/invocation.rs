@@ -183,7 +183,7 @@ impl InvocationGuard {
     /// Run a nonblocking issue step against a grant already checked by
     /// `check_grant`. Mutations under the process lock advance the stamp, so
     /// an unchanged stamp still identifies the row and reach we checked.
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     pub(crate) fn with_checked_grant<T>(
         &self,
         issue: impl FnOnce(&str) -> T,

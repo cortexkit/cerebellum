@@ -53,7 +53,8 @@ refuse_unless_hardened() {
 }
 
 # The check-placed-hardening.sh options for one binary, one per line, given
-# whether the build carries the app-commands key (yes or no).
+# whether the build carries an app-commands key, for Mail or for Photoshop
+# (yes or no).
 hardening_check_args() {
   ./scripts/release/signing-inputs.sh check-args "$1" "$2"
 }
@@ -107,9 +108,10 @@ if [ "$READERS_BOUND" = yes ]; then
   HELPERS=("$PIM_NAME" "$FDA_NAME")
 fi
 BINARIES=("$DEPLOYED_NAME" "$HOST_NAME" ${HELPERS[@]+"${HELPERS[@]}"})
-# Whether this build carries the Mail commands, which decides the module's
-# entitlements (scripts/release/signing-inputs.sh). Asked of release-build.sh,
-# which binds the key, so signing follows the build that ran.
+# Whether this build offers the Mail commands or Photoshop export, which
+# decides the module's entitlements (scripts/release/signing-inputs.sh). Asked
+# of release-build.sh, which binds the keys, so signing follows the build that
+# ran.
 APP_COMMANDS_BOUND="$(release_build --app-commands-bound)"
 
 # A dirty tree produces bytes that no commit describes: the rev the binary

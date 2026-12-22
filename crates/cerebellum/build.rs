@@ -68,46 +68,84 @@ fn bind_host_builtin_reviews() {
     );
 }
 
+/// The review keys of the abilities that send commands to another app: Mail,
+/// then Photoshop. Each comes with the value tests bind, which attests to no
+/// review, so a release build refuses it.
+const APP_COMMAND_KEYS: [(&str, &str); 2] = [
+    ("CEREBELLUM_APP_COMMANDS_REVIEW_REVISION", "app-commands-ci"),
+    (
+        "CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION",
+        "photoshop-export-ci",
+    ),
+];
+
+/// Which abilities with app commands this build offers. They share one worker,
+/// so its tests and the pretend-app fixture need only one of the keys.
+#[derive(Debug, PartialEq, Eq)]
+struct AppCommandReviews {
+    mail: bool,
+    photoshop: bool,
+    fixture: bool,
+}
+
 fn bind_app_commands_review() {
-    const KEY: &str = "CEREBELLUM_APP_COMMANDS_REVIEW_REVISION";
     println!("cargo:rustc-check-cfg=cfg(app_commands_reviewed)");
+    println!("cargo:rustc-check-cfg=cfg(photoshop_export_reviewed)");
+    println!("cargo:rustc-check-cfg=cfg(any_app_commands_reviewed)");
     println!("cargo:rustc-check-cfg=cfg(app_commands_test_support)");
     println!("cargo:rustc-check-cfg=cfg(mail_command_worker)");
-    let revision = std::env::var(KEY).unwrap_or_default();
-    let revision = revision.trim();
-    let release = std::env::var("PROFILE").as_deref() == Ok("release");
-    let fixture = app_commands_fixture(
-        revision,
+    let [mail, photoshop] = APP_COMMAND_KEYS.map(|(key, _)| std::env::var(key).unwrap_or_default());
+    let reviews = app_command_reviews(
+        [&mail, &photoshop],
         std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some(),
-        release,
+        std::env::var("PROFILE").as_deref() == Ok("release"),
     )
-    .unwrap_or_else(|message| panic!("{KEY}: {message}"));
-    if fixture {
+    .unwrap_or_else(|message| panic!("{message}"));
+    if reviews.fixture {
         println!("cargo:rustc-cfg=app_commands_test_support");
     }
-    // Integration tests run the same worker against fake Mail events on any host.
-    if fixture || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+    // Integration tests run the same worker against fake app events on any host.
+    if reviews.fixture || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-cfg=mail_command_worker");
     }
-    if !revision.is_empty() {
-        assert!(
-            revision != "app-commands-ci" || !release,
-            "{KEY}=app-commands-ci is for tests only and must not be used in a release build"
-        );
+    if reviews.mail {
         println!("cargo:rustc-cfg=app_commands_reviewed");
+    }
+    if reviews.photoshop {
+        println!("cargo:rustc-cfg=photoshop_export_reviewed");
+    }
+    if reviews.mail || reviews.photoshop {
+        println!("cargo:rustc-cfg=any_app_commands_reviewed");
     }
 }
 
-fn app_commands_fixture(
-    revision: &str,
+/// `revisions` holds the values of `APP_COMMAND_KEYS`, in that order.
+fn app_command_reviews(
+    revisions: [&str; 2],
     test_support: bool,
     release: bool,
-) -> Result<bool, &'static str> {
-    let fixture = test_support && !revision.trim().is_empty();
-    if fixture && release {
-        return Err("test-support cannot expose the app-commands fixture in a release build");
+) -> Result<AppCommandReviews, String> {
+    let revisions = revisions.map(str::trim);
+    if release {
+        for ((key, test_value), revision) in APP_COMMAND_KEYS.into_iter().zip(revisions) {
+            if test_support && !revision.is_empty() {
+                return Err(format!(
+                    "{key}: test-support cannot expose the app-commands fixture in a release build"
+                ));
+            }
+            if revision == test_value {
+                return Err(format!(
+                    "{key}={test_value} is for tests only and must not be used in a release build"
+                ));
+            }
+        }
     }
-    Ok(fixture)
+    let [mail, photoshop] = revisions.map(|revision| !revision.is_empty());
+    Ok(AppCommandReviews {
+        mail,
+        photoshop,
+        fixture: test_support && (mail || photoshop),
+    })
 }
 
 fn refuse_release_desk_probe() {
@@ -495,20 +533,77 @@ fn check_ability_package_host_review(
 
 #[cfg(test)]
 mod tests {
-    use super::app_commands_fixture;
     use super::check_ability_package_host_review as check;
+    use super::host_builtins::{HostReach, HOST_BUILTINS};
+    use super::{app_command_reviews, AppCommandReviews, APP_COMMAND_KEYS};
 
     #[test]
     fn app_commands_fixture_is_disabled_in_release() {
         for revision in ["app-commands-ci", " arbitrary-review-revision "] {
-            assert!(
-                app_commands_fixture(revision, true, true).is_err(),
-                "release allowed the fixture with revision {revision:?}"
-            );
-            assert_eq!(app_commands_fixture(revision, true, false), Ok(true));
-            assert_eq!(app_commands_fixture(revision, false, true), Ok(false));
+            for revisions in [[revision, ""], ["", revision], [revision, revision]] {
+                assert!(
+                    app_command_reviews(revisions, true, true).is_err(),
+                    "release allowed the fixture with revisions {revisions:?}"
+                );
+                assert!(app_command_reviews(revisions, true, false).unwrap().fixture);
+                assert!(
+                    !app_command_reviews(revisions, false, false)
+                        .unwrap()
+                        .fixture
+                );
+            }
         }
-        assert_eq!(app_commands_fixture(" \t", true, true), Ok(false));
+        for release in [false, true] {
+            let none = app_command_reviews([" \t", ""], true, release).unwrap();
+            assert!(!none.fixture && !none.mail && !none.photoshop);
+        }
+    }
+
+    #[test]
+    fn each_app_command_key_offers_only_its_own_ability() {
+        let review = " some-review/v1@0123abcd ";
+        for release in [false, true] {
+            for (mail, photoshop) in [(false, false), (true, false), (false, true), (true, true)] {
+                let value = |bound| if bound { review } else { "" };
+                assert_eq!(
+                    app_command_reviews([value(mail), value(photoshop)], false, release),
+                    Ok(AppCommandReviews {
+                        mail,
+                        photoshop,
+                        fixture: false
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_release_build_refuses_each_app_command_test_value() {
+        let review = "some-review/v1@0123abcd";
+        for revisions in [
+            ["app-commands-ci", ""],
+            ["app-commands-ci", review],
+            [" app-commands-ci ", ""],
+            ["", "photoshop-export-ci"],
+            [review, "photoshop-export-ci"],
+            ["", " photoshop-export-ci "],
+        ] {
+            assert!(
+                app_command_reviews(revisions, false, true).is_err(),
+                "release accepted {revisions:?}"
+            );
+            assert!(app_command_reviews(revisions, false, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn the_app_command_keys_are_those_of_the_built_ins_that_declare_commands() {
+        let declared: Vec<_> = HOST_BUILTINS
+            .iter()
+            .filter(|builtin| builtin.reach == HostReach::AppCommands)
+            .map(|builtin| builtin.review_key)
+            .collect();
+        assert_eq!(declared, APP_COMMAND_KEYS.map(|(key, _)| key));
     }
 
     #[test]

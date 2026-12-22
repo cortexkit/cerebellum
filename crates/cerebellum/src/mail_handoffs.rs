@@ -75,14 +75,14 @@ pub(crate) fn unconfirmed_rule_removal() -> Value {
 #[derive(Clone)]
 pub(crate) struct Signal(watch::Sender<bool>);
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 impl Default for Signal {
     fn default() -> Self {
         Self(watch::channel(false).0)
     }
 }
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 impl Signal {
     pub(crate) fn is_unknown(&self) -> bool {
         *self.0.borrow()
@@ -100,7 +100,7 @@ enum NativeCall {
     TimedOut,
     /// It returned with an answer or any other error.
     #[cfg_attr(
-        not(any(mail_command_worker, all(test, app_commands_reviewed))),
+        not(any(mail_command_worker, all(test, any_app_commands_reviewed))),
         allow(dead_code, reason = "only a build that can call Mail ends a call")
     )]
     Returned,
@@ -119,10 +119,10 @@ struct Entry {
 
 /// A token belongs to the blocking Apple Event sender, not the async task
 /// waiting for its reply. Dropping the async task cannot end the handoff.
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 pub(crate) struct Token(Arc<Entry>);
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 impl Token {
     /// End the handoff of a native call whose own result was a timeout.
     pub(crate) fn timed_out(self) {
@@ -130,7 +130,7 @@ impl Token {
     }
 }
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 impl Drop for Token {
     fn drop(&mut self) {
         self.0.call.send_if_modified(|call| {
@@ -153,7 +153,7 @@ impl Entry {
 pub(crate) struct Registry(Mutex<HashMap<String, Vec<Weak<Entry>>>>);
 
 impl Registry {
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     pub(crate) fn register(&self, agent: &str, signal: Signal, send: Option<SendHandoff>) -> Token {
         let entry = Arc::new(Entry {
             signal,

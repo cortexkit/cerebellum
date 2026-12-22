@@ -18,7 +18,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 pub(crate) use computer::computer_self_on;
 pub(crate) use computer::{computer_self, ComputerReader};
 pub(crate) use scope::{ComputerId, RecipientScope, ScopeError};

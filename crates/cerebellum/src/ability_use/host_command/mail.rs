@@ -6,7 +6,7 @@ pub mod desk;
 #[cfg(target_os = "macos")]
 mod native;
 mod send;
-#[cfg(any(app_commands_test_support, all(test, app_commands_reviewed)))]
+#[cfg(any(app_commands_test_support, all(test, any_app_commands_reviewed)))]
 pub(crate) mod tests;
 
 use std::time::Duration;
@@ -20,7 +20,7 @@ use crate::mail_handoffs::Token;
 use super::{Context, Outcome};
 pub(super) use authority::Bind;
 pub(super) use authority::Commit;
-#[cfg(all(test, app_commands_reviewed))]
+#[cfg(all(test, any_app_commands_reviewed))]
 pub(crate) use authority::TestChecks;
 pub(super) use send::Services as SendServices;
 
