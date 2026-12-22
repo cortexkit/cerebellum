@@ -1033,7 +1033,7 @@ fn an_unidentified_app_is_refused_when_either_of_its_names_says_alfonso() {
         let refusal = rig
             .plane
             .operator_lookup(&management, &head(OTHER_AGENT))
-            .process_refusal(&grant, Vec::new());
+            .process_refusal(&grant, Vec::new(), true);
         assert_eq!(refusal.is_some(), refused, "{running:?} {listed:?}");
         if let Some(reply) = refusal {
             assert_refused(&reply, "unidentified");
@@ -1384,6 +1384,49 @@ fn a_named_app_without_a_readable_process_is_checked_by_both_names() {
                 refused && listed.is_ok(),
                 "{target:?}: {running:?} {listed:?}"
             );
+        }
+    }
+}
+
+/// A known process whose program file or bundle identity can't be read is
+/// checked by its names, so a pointer action needs all of them.
+#[test]
+fn a_known_process_with_an_unread_name_list_stops_only_pointer_actions() {
+    for (executable, identity, listed, refused) in [
+        (None, HELPER, Err(ListedNameUnreadable), true),
+        (Some("Helper"), "", Err(ListedNameUnreadable), true),
+        (Some("Helper"), HELPER, Err(ListedNameUnreadable), false),
+        (None, HELPER, Ok(Some("Helper")), false),
+        // The process is known here, so a missing window says nothing.
+        (None, HELPER, Ok(None), false),
+    ] {
+        let case = format!("{executable:?} {identity:?} {listed:?}");
+        let mut names = TwoSources::new("Helper", listed);
+        names.identified = true;
+        let lookup = rig_with(&Arc::new(names), executable).lookup();
+        let mut grant = TwoSources::grant();
+        grant.bundle_identity = identity.into();
+        assert!(
+            lookup.process_refusal(&grant, Vec::new(), false).is_none(),
+            "{case}"
+        );
+        let mut refusals = vec![lookup.pointer_refusal(&grant, "the app under the pointer")];
+        if !identity.is_empty() {
+            refusals.push(lookup.frontmost_refusal());
+            refusals.push(lookup.named_refusal(HELPER, true));
+            assert!(lookup.named_refusal(HELPER, false).is_none(), "{case}");
+        }
+        for refusal in refusals {
+            assert_eq!(refusal.is_some(), refused, "{case}");
+            if let Some(reply) = refusal {
+                assert_refused(&reply, &case);
+                // It may be any app, so the remedy must not claim that this one
+                // confirms the person's actions.
+                assert!(
+                    reply["remedy"].as_str().unwrap().contains("Retry"),
+                    "{reply}"
+                );
+            }
         }
     }
 }
