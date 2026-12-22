@@ -280,8 +280,10 @@ async fn keyboard_defaults(bridge: &UserBrowserBridge, base: &str, coord: &Path)
             .find(|node| {
                 node["attributes"].as_array().is_some_and(|attributes| {
                     attributes
-                        .chunks_exact(2)
-                        .any(|pair| pair[0] == "id" && pair[1] == id)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .any(|[name, value]| name == "id" && value == id)
                 })
             })
             .unwrap()["backendNodeId"]
