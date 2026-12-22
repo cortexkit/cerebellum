@@ -27,8 +27,9 @@ pub struct Facts {
     pub every_port: Option<Value>,
 }
 
-/// The recipients of one outgoing message.
-pub struct Recipients {
+/// Who one outgoing message comes from and goes to.
+pub struct Envelope {
+    pub sender: Option<Value>,
     pub to: Option<Value>,
     pub cc: Option<Value>,
     pub bcc: Option<Value>,
@@ -51,7 +52,7 @@ pub fn held_back(unanswered_for: Duration, mail_worked: Option<Duration>) -> boo
     mail_worked.is_some_and(|worked| worked < unanswered_for / 20)
 }
 
-/// Everything except the recipients. A refusal never quotes an address or a
+/// Everything except the message's own addresses. A refusal never quotes an address or a
 /// server it didn't expect, since that could be a person's own.
 pub fn surroundings(facts: &Facts) -> Result<(), String> {
     if !facts.virtual_machine {
@@ -86,13 +87,18 @@ pub fn surroundings(facts: &Facts) -> Result<(), String> {
     }
 }
 
-pub fn may_send(facts: &Facts, recipients: &Recipients) -> Result<Permit, String> {
+pub fn may_send(facts: &Facts, envelope: &Envelope) -> Result<Permit, String> {
     surroundings(facts)?;
+    let sender = known(&envelope.sender, "the sender")?;
+    let address = decode::text(sender).ok_or_else(|| format!("the sender is {}", shape(sender)))?;
+    if !made_up(plain_address(&address)) {
+        return Err("the sender is outside example.com".into());
+    }
     let mut to_count = 0;
     for (field, list) in [
-        ("To", &recipients.to),
-        ("Cc", &recipients.cc),
-        ("Bcc", &recipients.bcc),
+        ("To", &envelope.to),
+        ("Cc", &envelope.cc),
+        ("Bcc", &envelope.bcc),
     ] {
         let list = known(list, &format!("the {field} recipients"))?;
         let addresses = decode::addresses(list)
@@ -122,6 +128,13 @@ fn ours(host: &Value) -> bool {
 
 fn our_port(port: &Value) -> bool {
     decode::int(port) == Some(SMTP_PORT)
+}
+
+/// The address of a sender that Mail shows with a name, as `Name <address>`.
+fn plain_address(sender: &str) -> &str {
+    let inside = sender.trim().strip_suffix('>');
+    let inside = inside.and_then(|rest| rest.rsplit_once('<'));
+    inside.map_or(sender.trim(), |(_, address)| address)
 }
 
 /// A plain address at example.com or a domain below it.
@@ -186,15 +199,16 @@ mod tests {
         }
     }
 
-    fn to(addresses: &[&str]) -> Recipients {
-        Recipients {
+    fn to(addresses: &[&str]) -> Envelope {
+        Envelope {
+            sender: text("Billing Example <billing@example.com>"),
             to: texts(addresses),
             cc: texts(&[]),
             bcc: texts(&[]),
         }
     }
 
-    fn refusal(change: impl FnOnce(&mut Facts, &mut Recipients)) -> String {
+    fn refusal(change: impl FnOnce(&mut Facts, &mut Envelope)) -> String {
         let (mut facts, mut recipients) = (good(), to(&["ada@example.com"]));
         assert!(may_send(&facts, &recipients).is_ok());
         change(&mut facts, &mut recipients);
@@ -263,13 +277,14 @@ mod tests {
 
     #[test]
     fn a_fact_that_cannot_be_read_is_a_refusal() {
-        type Change = fn(&mut Facts, &mut Recipients);
-        let changes: [Change; 8] = [
+        type Change = fn(&mut Facts, &mut Envelope);
+        let changes: [Change; 9] = [
             |facts, _| facts.account_ids = None,
             |facts, _| facts.account_host = None,
             |facts, _| facts.account_port = None,
             |facts, _| facts.every_host = None,
             |facts, _| facts.every_port = None,
+            |_, envelope| envelope.sender = None,
             |_, recipients| recipients.to = None,
             |_, recipients| recipients.cc = None,
             |_, recipients| recipients.bcc = None,
@@ -293,7 +308,7 @@ mod tests {
             "example.com",
             "",
         ] {
-            type Change = fn(&mut Recipients, Option<Value>);
+            type Change = fn(&mut Envelope, Option<Value>);
             let changes: [Change; 3] = [
                 |recipients, list| recipients.to = list,
                 |recipients, list| recipients.cc = list,
@@ -306,6 +321,27 @@ mod tests {
             }
         }
         assert!(may_send(&good(), &to(&["a@example.com", "b@Sub.Example.com"])).is_ok());
+    }
+
+    #[test]
+    fn a_sender_outside_example_com_is_refused_with_or_without_a_name() {
+        for sender in [
+            "me@private.test",
+            "Ada <me@private.test>",
+            "billing@example.com <me@private.test>",
+            "Ada <billing@example.com> x",
+            "",
+        ] {
+            let refused = refusal(|_, envelope| envelope.sender = text(sender));
+            assert_eq!(refused, "the sender is outside example.com", "{sender}");
+        }
+        let missing = refusal(|_, envelope| envelope.sender = Some(Value::Missing));
+        assert_eq!(missing, "the sender is a missing value");
+        for sender in ["billing@example.com", "Office <team@example.com>"] {
+            let mut envelope = to(&["ada@example.com"]);
+            envelope.sender = text(sender);
+            assert!(may_send(&good(), &envelope).is_ok(), "{sender}");
+        }
     }
 
     #[test]

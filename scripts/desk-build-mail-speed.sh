@@ -2,8 +2,8 @@
 # Build the kit that measures Apple Mail on a test Mac: the signed probe
 # (crates/cerebellum/examples/mail_inbox_probe.rs), the launcher that makes the
 # probe responsible for its own permission, the made-up mail server and the two
-# scripts that run them, for the speed of the inbox and for replies. Copy the
-# printed folder to the test Mac.
+# scripts that run them, for the speed of the inbox and for replies and texts. Copy
+# the printed folder to the test Mac.
 #
 # This only builds and signs. It starts no program of the kit and sends Mail
 # nothing, so it is safe on a Mac with private mail.
@@ -51,4 +51,6 @@ printf 'With the account that --keep-account leaves there, these need nobody, as
 printf 'as macOS has already allowed the probe in this same folder:\n'
 printf '  ./%s/run-mail-speed.sh --only filters\n' "$(basename -- "$desk_dir")"
 printf '  ./%s/run-mail-reply.sh\n' "$(basename -- "$desk_dir")"
+printf 'or only the ways of putting a text into a message (70 minutes at most):\n'
+printf '  ./%s/run-mail-reply.sh --only text\n' "$(basename -- "$desk_dir")"
 printf 'They refuse on a Mac that is not a virtual machine.\n'

@@ -53,6 +53,8 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   reply-clean                    close outgoing messages and empty the outbox
   reply CASE                     reply to the made-up mail of this case
   reply-outbox                   what happens to a message that waits
+  text CASE                      get a text into a message in one way
+  text-format-back               undo a change of Mail's format for messages
   quit-mail                      ask Mail to quit";
 
 pub enum Stop {
@@ -136,6 +138,8 @@ fn checked_run() -> Outcome<()> {
         ["reply-clean"] => Step::ReplyClean,
         ["reply", name] => Step::Reply(name),
         ["reply-outbox"] => Step::ReplyOutbox,
+        ["text", name] => Step::Text(name),
+        ["text-format-back"] => Step::TextFormatBack,
         ["quit-mail"] => Step::Quit,
         _ => return refuse(USAGE),
     };
@@ -167,6 +171,8 @@ fn checked_run() -> Outcome<()> {
         Step::ReplyClean => probe.clean_replies(),
         Step::Reply(name) => probe.reply_case(name),
         Step::ReplyOutbox => probe.reply_outbox(),
+        Step::Text(name) => probe.text_case(name),
+        Step::TextFormatBack => probe.put_format_back(),
         Step::Quit => probe.quit_mail(),
     }
 }
@@ -184,6 +190,8 @@ enum Step<'a> {
     ReplyClean,
     Reply(&'a str),
     ReplyOutbox,
+    Text(&'a str),
+    TextFormatBack,
     Quit,
 }
 

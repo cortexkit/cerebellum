@@ -502,10 +502,16 @@ fn assert_mailbox_mails(mails: &Desc, mailbox: &[u8; 4]) {
 
 #[cfg(feature = "desk-probe")]
 #[test]
-fn a_reply_is_made_without_a_window_and_only_to_the_sender() {
+fn a_reply_is_made_only_to_the_sender_and_opens_a_window_only_when_asked() {
     use reply_probe::{change_event, Change};
 
-    let reply = change_event(PID, Change::Reply(FIRST)).unwrap();
+    let reply = |window| {
+        let original = FIRST;
+        change_event(PID, Change::Reply { original, window }).unwrap()
+    };
+    let shown = reply(true).get(code(b"ropw")).unwrap();
+    assert_eq!(shown.as_bool(), Some(true));
+    let reply = reply(false);
     assert_event(&reply, b"emal", b"rpms");
     let original = direct_object(&reply);
     assert_eq!(
@@ -572,6 +578,117 @@ fn changes_to_an_outgoing_message_stay_on_its_id() {
     let empty = event(Change::EmptyOutbox);
     assert_event(&empty, b"core", b"delo");
     assert_mailbox_mails(&direct_object(&empty), b"oumb");
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn a_message_can_be_made_with_its_subject_and_text() {
+    use reply_probe::{change_event, Change};
+
+    for visible in [false, true] {
+        let make = change_event(
+            PID,
+            Change::MakeWith {
+                subject: "Invoice",
+                content: "Line ü\nLine €",
+                visible,
+            },
+        )
+        .unwrap();
+        assert_event(&make, b"core", b"crel");
+        let class = make.get(code(b"kocl")).unwrap();
+        assert_eq!(class.as_code(code(b"type")), Some(code(b"bcke")));
+        let properties = make.get(code(b"prdt")).unwrap();
+        for (key, value) in [(b"subj", "Invoice"), (b"ctnt", "Line ü\nLine €")] {
+            let found = properties.get(code(key)).unwrap().as_text();
+            assert_eq!(found.as_deref(), Some(value));
+        }
+        let shown = properties.get(code(b"pvis")).unwrap();
+        assert_eq!(shown.as_bool(), Some(visible));
+    }
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn text_elements_are_made_and_set_inside_one_messages_content() {
+    use reply_probe::{change_event, Change, Place, TextElement};
+
+    let text = "Line ü\nLine €";
+    for (element, class) in [
+        (TextElement::Paragraph, b"cpar"),
+        (TextElement::Word, b"cwor"),
+        (TextElement::Character, b"cha "),
+    ] {
+        for (place, position) in [(Place::Beginning, b"bgng"), (Place::End, b"end ")] {
+            let make = change_event(PID, Change::Insert(FIRST, element, place, text)).unwrap();
+            assert_event(&make, b"core", b"crel");
+            let made = make.get(code(b"kocl")).unwrap();
+            assert_eq!(made.as_code(code(b"type")), Some(code(class)));
+            let data = make.get(code(b"data")).unwrap();
+            assert_eq!(data.as_text().as_deref(), Some(text));
+            let insertion = make.get(code(b"insh")).unwrap();
+            assert_eq!(insertion.kind(), code(b"insl"));
+            assert_eq!(
+                insertion.get(code(b"kpos")).unwrap().as_code(code(b"enum")),
+                Some(code(position))
+            );
+            let container = insertion.get(code(b"kobj")).unwrap();
+            assert_message(&assert_property(&container, b"ctnt"), FIRST);
+        }
+        let set = change_event(PID, Change::SetFirst(FIRST, element, text)).unwrap();
+        let first = direct_object(&set);
+        assert_eq!(assert_selector(&first, class, b"indx").as_i32(), Some(1));
+        let every = change_event(PID, Change::SetEvery(FIRST, element, text)).unwrap();
+        let all = assert_all(&direct_object(&every), class);
+        for (set, content) in [(set, first.get(code(b"from")).unwrap()), (every, all)] {
+            assert_event(&set, b"core", b"setd");
+            assert_message(&assert_property(&content, b"ctnt"), FIRST);
+            let data = set.get(code(b"data")).unwrap();
+            assert_eq!(data.as_text().as_deref(), Some(text));
+        }
+    }
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn links_drafts_windows_and_the_format_have_their_own_events() {
+    use reply_probe::{change_event, Change, MessageFormat};
+
+    let link = "mailto:ada@example.com?body=%C3%BC";
+    for (change, class, kind) in [
+        (Change::MailTo(link), b"emal", b"emto"),
+        (Change::OpenLink(link), b"GURL", b"GURL"),
+    ] {
+        let event = change_event(PID, change).unwrap();
+        assert_event(&event, class, kind);
+        assert_eq!(direct_object(&event).as_text().as_deref(), Some(link));
+    }
+
+    let save = change_event(PID, Change::Save(SECOND)).unwrap();
+    assert_event(&save, b"core", b"save");
+    assert_message(&direct_object(&save), SECOND);
+
+    let close = change_event(PID, Change::CloseWindow(FIRST)).unwrap();
+    assert_event(&close, b"core", b"clos");
+    let window = direct_object(&close);
+    let id = assert_selector(&window, b"cwin", b"ID  ");
+    assert_eq!(id.as_i32(), Some(FIRST));
+    assert_eq!(window.get(code(b"from")).unwrap().kind(), code(b"null"));
+    // Without this, closing could ask the person or leave a draft.
+    let saving = close.get(code(b"savo")).unwrap();
+    assert_eq!(saving.as_code(code(b"enum")), Some(code(b"no  ")));
+
+    for (format, word) in [
+        (MessageFormat::Plain, b"dmpt"),
+        (MessageFormat::Rich, b"dmrt"),
+    ] {
+        let set = change_event(PID, Change::DefaultFormat(format)).unwrap();
+        assert_event(&set, b"core", b"setd");
+        let setting = assert_property(&direct_object(&set), b"demf");
+        assert_eq!(setting.kind(), code(b"null"));
+        let value = set.get(code(b"data")).unwrap();
+        assert_eq!(value.as_code(code(b"enum")), Some(code(word)));
+    }
 }
 
 #[cfg(feature = "desk-probe")]

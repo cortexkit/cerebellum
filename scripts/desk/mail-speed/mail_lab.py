@@ -6,7 +6,8 @@ that running server through a Unix socket: they fill the inbox, add one mail,
 move one out and back, give every mail a new number, or load the mails that Mail
 is asked to reply to. Every name and address is invented and belongs to
 example.com. The SMTP side stores what it gets in a local folder and never passes
-anything on. It can refuse a recipient, and it can be switched off and on.
+anything on. It can refuse a recipient, and it can be switched off and on. Drafts
+that Mail saves are also stored in a local folder.
 
 The server implements the IMAP commands that Mail and Python's imaplib use, not
 the whole standard. A command it refuses is written to its log by name, so a
@@ -25,6 +26,7 @@ import email.utils
 import functools
 import hashlib
 import hmac
+import html.parser
 import json
 import math
 import os
@@ -271,6 +273,55 @@ REPLY_MAILS = {
     "8b": {"Subject": "Invoice 1019"},
 }
 
+# The cases of `mail_inbox_probe text` in the order of the run, each with the mail
+# it answers or None when it starts a new message.
+TEXT_CASES = {
+    "product": None,
+    "product-draft": None,
+    "mailto": None,
+    "mailto-draft": None,
+    "geturl": None,
+    "geturl-draft": None,
+    "mailto-wait": None,
+    "reply-paragraph": {"Subject": "Invoice 2001"},
+    "reply-window-paragraph": {"Subject": "Invoice 2002"},
+    "reply-wait-paragraph": {"Subject": "Invoice 2003"},
+    "reply-window-wait-paragraph": {"Subject": "Invoice 2004"},
+    "reply-word": {"Subject": "Invoice 2005"},
+    "reply-window-word": {"Subject": "Invoice 2006"},
+    "reply-character": {"Subject": "Invoice 2007"},
+    "reply-window-character": {"Subject": "Invoice 2008"},
+    "reply-window-content": {"Subject": "Invoice 2009"},
+    "make-hidden": None,
+    "make-hidden-draft": None,
+    "make-visible": None,
+    "make-visible-draft": None,
+    "paragraph": None,
+    "paragraph-draft": None,
+    "word": None,
+    "word-draft": None,
+    "character": None,
+    "character-draft": None,
+    "set-paragraph": None,
+    "set-characters": None,
+    "replace-paragraph": None,
+    "replace-paragraph-draft": None,
+    "replace-characters": None,
+    "replace-characters-draft": None,
+    "replace-content": None,
+    "replace-content-draft": None,
+    "mailto-thread": {"Subject": "Invoice 2010"},
+    "mailto-thread-draft": {"Subject": "Invoice 2011"},
+    "geturl-thread": {"Subject": "Invoice 2012"},
+    "geturl-thread-draft": {"Subject": "Invoice 2013"},
+    "front-product": None,
+    "front-mailto": None,
+    "front-reply": {"Subject": "Invoice 2014"},
+    "plain-product": None,
+    "plain-product-draft": None,
+}
+TEXT_MAILS = {name: mail for name, mail in TEXT_CASES.items() if mail}
+
 
 def reply_message_id(name, seed):
     # The probe finds the mail of its case by this.
@@ -300,7 +351,7 @@ def reply_mail(name, seed, date):
         "MIME-Version": "1.0",
         "Content-Type": "text/plain; charset=utf-8",
     }
-    fields.update(REPLY_MAILS[name])
+    fields.update(REPLY_MAILS[name] if name in REPLY_MAILS else TEXT_MAILS[name])
     if not fields["Subject"].isascii():
         fields["Subject"] = email.header.Header(fields["Subject"], "utf-8").encode()
     head = "".join("%s: %s\r\n" % field for field in fields.items())
@@ -363,6 +414,113 @@ def describe_received(name, raw, envelope, state):
         "    the server's Sent folder has a copy with this Message-ID: %s" % yes(copy),
     ]
     return lines
+
+
+# ---------------------------------------------------------------------------
+# How a text arrived
+# ---------------------------------------------------------------------------
+
+
+def text_lines(name):
+    """The lines that the probe puts into the message of this case."""
+    return ("Thank you for the invoice.", "Second line with \u00fc and \u20ac.", answer_marker(name))
+
+
+class QuoteReader(html.parser.HTMLParser):
+    """Splits a page's text into what is inside a <blockquote> and what is not."""
+
+    INLINE = {"a", "b", "em", "font", "i", "span", "strong", "u"}
+    SKIPPED = {"head", "script", "style", "title"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.quotes = 0
+        self.skipped = 0
+        self.text = {True: [], False: []}
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in self.INLINE:
+            self._write("\n")
+        self.quotes += tag == "blockquote"
+        self.skipped += tag in self.SKIPPED
+
+    def handle_endtag(self, tag):
+        if tag not in self.INLINE:
+            self._write("\n")
+        self.quotes -= tag == "blockquote" and self.quotes > 0
+        self.skipped -= tag in self.SKIPPED and self.skipped > 0
+
+    def handle_data(self, data):
+        if not self.skipped:
+            self._write(data)
+
+    def _write(self, data):
+        self.text[self.quotes > 0].append(data)
+
+    def lines(self, quoted):
+        return {_flat(line) for line in "".join(self.text[quoted]).split("\n")}
+
+
+def _flat(line):
+    return " ".join(line.replace("\u00a0", " ").split())
+
+
+def split_plain(text):
+    """The lines behind a quote mark, and the others."""
+    quoted, normal = set(), set()
+    for line in text.splitlines():
+        line = _flat(line)
+        if line.startswith(">"):
+            quoted.add(_flat(line.lstrip("> ")))
+        else:
+            normal.add(line)
+    return quoted, normal
+
+
+def split_html(text):
+    reader = QuoteReader()
+    # A line break in the source is a space on the page.
+    reader.feed(re.sub(r"\r?\n", " ", text))
+    reader.close()
+    return reader.lines(True), reader.lines(False)
+
+
+def text_state(name, mail):
+    """For each text part of a mail: how many lines of the case's text it has as
+    normal text, how many as a quote, and how many are missing."""
+    found = []
+    for part in mail.walk():
+        kind = part.get_content_type()
+        if kind not in ("text/plain", "text/html"):
+            continue
+        data = part.get_payload(decode=True) or b""
+        try:
+            text = data.decode(part.get_content_charset("us-ascii"), "replace")
+        except LookupError:
+            text = data.decode("utf-8", "replace")
+        quoted, normal = split_plain(text) if kind == "text/plain" else split_html(text)
+        lines = text_lines(name)
+        state = {
+            "kind": kind,
+            "normal": sum(line in normal for line in lines),
+            "quoted": sum(line in quoted and line not in normal for line in lines),
+        }
+        state["missing"] = len(lines) - state["normal"] - state["quoted"]
+        found.append(state)
+    return found
+
+
+def text_verdict(states):
+    """Whether the text arrived, and whether the recipient sees it as a quote."""
+    if not states or all(state["normal"] + state["quoted"] == 0 for state in states):
+        return "no", "-"
+    arrived = "yes" if all(state["missing"] == 0 for state in states) else "partly"
+    quoting = [state["kind"] for state in states if state["quoted"]]
+    if not quoting:
+        return arrived, "no"
+    if len(quoting) == len(states):
+        return arrived, "yes"
+    return arrived, "HTML only" if quoting == ["text/html"] else "plain only"
 
 
 # ---------------------------------------------------------------------------
@@ -618,11 +776,11 @@ class Store:
         self.last_number = count
         self.mark()
 
-    def load_replies(self):
-        """Replace the inbox with the mails of REPLY_MAILS, the first one oldest."""
+    def load_replies(self, mails=REPLY_MAILS):
+        """Replace the inbox with the mails to reply to, the first one oldest."""
         self.load(0)
         now = int(time.time())
-        for age, name in zip(range(len(REPLY_MAILS), 0, -1), REPLY_MAILS):
+        for age, name in zip(range(len(mails), 0, -1), mails):
             date = now - age * 600
             raw = reply_mail(name, self.seed, date)
             self.boxes["INBOX"].put(Stored(raw=raw, date=date), self.version)
@@ -1296,6 +1454,8 @@ class ImapSession(socketserver.BaseRequestHandler):
         with self.store.lock:
             box = self._find(args[0])
             uid = box.put(Stored(raw=raw, date=when, flags=flags), self.store.changed())
+            if box.use == "\\Drafts":
+                self.server.keep_draft(uid, raw)
             return "[APPENDUID %d %d] stored" % (box.validity, uid)
 
     # -- searching
@@ -1505,11 +1665,13 @@ class Lab:
         self.log = os.path.join(folder, "server.log")
         self.store = Store(seed)
         self.sink = os.path.join(folder, "sent")
-        for path in (self.sink, os.path.join(folder, "envelopes")):
+        self.drafts = os.path.join(folder, "drafts")
+        for path in (self.sink, self.drafts, os.path.join(folder, "envelopes")):
             os.makedirs(path, mode=0o700, exist_ok=True)
         self.imap = Tcp((HOST, imap_port), ImapSession)
         self.imap.store = self.store
         self.imap.note = self.note
+        self.imap.keep_draft = self.keep_draft
         self.refused = set()
         self._open_smtp(smtp_port)
         self.socket_path = os.path.join(folder, "control")
@@ -1522,6 +1684,13 @@ class Lab:
         # Command names and reasons only. Nothing a mail contains is written.
         with open(self.log, "a", encoding="utf-8") as log:
             log.write(text + "\n")
+
+    def keep_draft(self, uid, raw):
+        # The probe watches this folder to learn when a draft has arrived.
+        path = os.path.join(self.drafts, "%08d" % uid)
+        with open(path + ".part", "wb") as file:
+            file.write(raw)
+        os.rename(path + ".part", path + ".eml")
 
     def _open_smtp(self, port):
         self.smtp = Tcp((HOST, port), SmtpSession)
@@ -1558,11 +1727,13 @@ class Lab:
             raise ValueError("unknown state")
 
     def clear_sent(self):
-        """Forget what was sent. Returns how many mails that were."""
+        """Forget what was sent and saved. Returns how many mails were sent."""
         mails = [name for name in os.listdir(self.sink) if name.endswith(".eml")]
         for name in mails:
             os.unlink(os.path.join(self.sink, name))
             os.unlink(envelope_path(self.sink, name[: -len(".eml")]))
+        for name in os.listdir(self.drafts):
+            os.unlink(os.path.join(self.drafts, name))
         self.store.mark()
         return len(mails)
 
@@ -1602,6 +1773,8 @@ class Lab:
                 self.store.renumber()
             elif command == "load-replies":
                 self.store.load_replies()
+            elif command == "load-texts":
+                self.store.load_replies(TEXT_MAILS)
             elif command == "smtp":
                 self.switch_smtp(request["state"], request.get("address"))
             elif command == "clear-sent":
@@ -1664,6 +1837,109 @@ def received(folder, name, wait=10):
     return lines
 
 
+# What the probe saw of one case, in the file `seen-NAME.json` of this folder.
+UNSEEN = {"title": "", "ended": "?", "why": "", "window_ms": None, "front": "?"}
+
+
+def _read_json(path, otherwise):
+    try:
+        with open(path, encoding="utf-8") as file:
+            return json.load(file)
+    except (OSError, ValueError):
+        return otherwise
+
+
+def threading_state(name, mail, seed):
+    """Whether In-Reply-To names the mail this case answers."""
+    value = mail.get("In-Reply-To")
+    if value is None:
+        return "no"
+    return "yes" if name in TEXT_MAILS and reply_message_id(name, seed) in value else "other"
+
+
+def text_result(folder, name, wait=10, seed=DEFAULT_SEED):
+    """Lines for the report about one case of the text measurement, and its row.
+
+    Mail files its copy only after the sending, so with a mail in the folder this
+    waits up to `wait` seconds for the copy.
+    """
+    seen = dict(UNSEEN, **_read_json(os.path.join(folder, "seen-%s.json" % name), {}))
+    row = dict(seen, name=name, arrived="no", quoted="-", thread="-")
+    drafts = sorted(e for e in os.listdir(os.path.join(folder, "drafts")) if e.endswith(".eml"))
+    sent = sorted(e for e in os.listdir(os.path.join(folder, "sent")) if e.endswith(".eml"))
+    end = time.monotonic() + (wait if sent else 0)
+    while True:
+        state = ask(folder, {"command": "after-reply", "name": name})
+        if state["sent"] or time.monotonic() >= end:
+            break
+        time.sleep(0.5)
+    lines = ["  the server received %d mails and %d drafts" % (len(sent), len(drafts))]
+    chosen = []
+    for number, entry in enumerate(sent, 1):
+        path = os.path.join(folder, "sent", entry)
+        envelope = _read_json(
+            envelope_path(os.path.join(folder, "sent"), entry[: -len(".eml")]),
+            {"sender": "?", "recipients": []},
+        )
+        chosen.append(("mail %d of %d" % (number, len(sent)), path, envelope))
+    if drafts and not sent:
+        # Mail may save several times. The last one is what the person finds.
+        path = os.path.join(folder, "drafts", drafts[-1])
+        chosen.append(("the last draft", path, {"sender": "a draft has none", "recipients": []}))
+    for label, path, envelope in chosen:
+        with open(path, "rb") as file:
+            raw = file.read()
+        mail = email.message_from_bytes(raw)
+        lines.append("  received by the server, %s:" % label)
+        lines += describe_received(name, raw, envelope, state)
+        states = text_state(name, mail)
+        lines += [
+            "    %s: %d lines of the text as normal text, %d as a quote, %d missing"
+            % (part["kind"], part["normal"], part["quoted"], part["missing"])
+            for part in states
+        ]
+        row["arrived"], row["quoted"] = text_verdict(states)
+        row["thread"] = threading_state(name, mail, seed)
+    if state["original"] is not None:
+        flags = " ".join(state["original"]) or "none"
+        lines.append("  on the server, the mail to answer has the flags: %s" % flags)
+    return lines, row
+
+
+def text_table(folder):
+    """The first screen of the report: one line for each case, done or not."""
+    columns = "%-28s %-7s %-10s %-11s %-9s %-10s %s"
+    lines = [
+        columns % ("form", "arrived", "as a quote", "In-Reply-To", "window ms", "took front", "note")
+    ]
+    titles = []
+    try:
+        # The run script keeps the name of a case here while the case runs.
+        with open(os.path.join(folder, "case-running"), encoding="utf-8") as file:
+            interrupted = file.read()
+    except OSError:
+        interrupted = None
+    for name in TEXT_CASES:
+        row = _read_json(os.path.join(folder, "row-%s.json" % name), None)
+        if row is None:
+            note = "interrupted" if name == interrupted else "not run"
+            lines.append(columns % (name, "-", "-", "-", "-", "-", note))
+            continue
+        window = "?" if row["window_ms"] is None else row["window_ms"] or "none"
+        note = row["ended"] + (": " + row["why"] if row["why"] else "")
+        cells = (name, row["arrived"], row["quoted"], row["thread"], window, row["front"], note)
+        lines.append((columns % cells).rstrip())
+        titles.append("  %s: %s" % (name, row["title"]))
+    lines += [
+        "",
+        "arrived: all lines of the text are in every text part of what the server got.",
+        "Names ending in -draft were saved and not sent; their line describes the draft.",
+        "took front: yes = Mail became the active app; on top = only its window came above the",
+        "others; already = Mail was in front before.",
+    ]
+    return lines + (["", "The forms:"] + titles if titles else [])
+
+
 def profile(imap_port=IMAP_PORT, smtp_port=SMTP_PORT):
     """The configuration profile that gives Mail the made-up account.
 
@@ -1724,6 +2000,12 @@ def main():
     commands.add_parser("renumber", help="give every mail in the inbox a new number")
     commands.add_parser("load-replies", help="replace the inbox with the mails to reply to")
     commands.add_parser("reply-names", help="print the names of these mails")
+    commands.add_parser("load-texts", help="replace the inbox with the mails the texts answer")
+    commands.add_parser("text-names", help="print the names of the text cases")
+    commands.add_parser("text-mails", help="print how many mails they answer")
+    text = commands.add_parser("text-result", help="describe what came of one text case")
+    text.add_argument("name", choices=tuple(TEXT_CASES))
+    commands.add_parser("text-table", help="print the table of all text cases")
     commands.add_parser("clear-sent", help="empty the folder of sent mails")
     smtp = commands.add_parser("smtp", help="switch the SMTP side, or refuse a recipient")
     smtp.add_argument("state", choices=("on", "off", "refuse", "accept"))
@@ -1752,6 +2034,21 @@ def main():
         return 0
     if args.command == "reply-names":
         print("\n".join(REPLY_MAILS))
+        return 0
+    if args.command == "text-names":
+        print("\n".join(TEXT_CASES))
+        return 0
+    if args.command == "text-mails":
+        print(len(TEXT_MAILS))
+        return 0
+    if args.command == "text-table":
+        print("\n".join(text_table(args.folder)))
+        return 0
+    if args.command == "text-result":
+        lines, row = text_result(args.folder, args.name)
+        with open(os.path.join(args.folder, "row-%s.json" % args.name), "w", encoding="utf-8") as file:
+            json.dump(row, file)
+        print("\n".join(lines))
         return 0
     if args.command == "received":
         print("\n".join(received(args.folder, args.name)))

@@ -6,6 +6,7 @@ Run: python3 scripts/desk/mail-speed/test_mail_lab.py
 
 import email
 import imaplib
+import json
 import pathlib
 import plistlib
 import re
@@ -24,6 +25,52 @@ import mail_lab  # noqa: E402
 from mail_lab import ADDRESS, PASSWORD, USER  # noqa: E402
 
 COUNT = 200
+
+# What Mail makes of a text that a program set as the content: a quote.
+QUOTED = (
+    "From: Billing Example <billing@example.com>\r\n"
+    "To: ada@example.com\r\n"
+    "Subject: Invoice for %(name)s\r\n"
+    "Message-ID: <quoted@example.com>\r\n"
+    "%(extra)s"
+    'Content-Type: multipart/alternative; boundary="edge"\r\n\r\n'
+    "--edge\r\n"
+    "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+    "> Thank you for the invoice.\r\n"
+    "> Second line with \u00fc and \u20ac.\r\n"
+    ">\r\n"
+    "> Answer for case %(name)s.\r\n\r\n"
+    "--edge\r\n"
+    "Content-Type: text/html; charset=utf-8\r\n\r\n"
+    "<html><head><title>Answer for case %(name)s.</title></head><body>"
+    '<div class="Apple-Mail-URLShareWrapperClass"><blockquote type="cite">'
+    "Thank you for the\r\ninvoice.<br>Second line with \u00fc and &euro;.<br><br>"
+    "Answer&nbsp;for case <b>%(name)s</b>.</blockquote></div></body></html>\r\n"
+    "--edge--\r\n"
+)
+# The same text as normal text above a mail that is really quoted.
+NORMAL = (
+    "From: Billing Example <billing@example.com>\r\n"
+    "To: ada@example.com\r\n"
+    "Subject: Re: Invoice\r\n"
+    "Message-ID: <normal@example.com>\r\n"
+    "%(extra)s"
+    'Content-Type: multipart/alternative; boundary="edge"\r\n\r\n'
+    "--edge\r\n"
+    "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+    "Thank you for the invoice.\r\n"
+    "Second line with \u00fc and \u20ac.\r\n\r\n"
+    "Answer for case %(name)s.\r\n\r\n"
+    "> Original text for case %(name)s.\r\n\r\n"
+    "--edge\r\n"
+    "Content-Type: text/html; charset=utf-8\r\n\r\n"
+    "<html><body><div>Thank you for the invoice.</div>"
+    "<div>Second line with \u00fc and \u20ac.</div><div><br></div>"
+    "<div>Answer for case %(name)s.</div>"
+    '<blockquote type="cite"><div>Original text for case %(name)s.</div></blockquote>'
+    "</body></html>\r\n"
+    "--edge--\r\n"
+)
 
 
 class LabTest(unittest.TestCase):
@@ -346,6 +393,68 @@ class LabTest(unittest.TestCase):
         self.send("8b", ["ada@example.com"], "Subject: Back\r\n\r\nText\r\n", port)
         self.assertEqual(self.steer("clear-sent"), {"removed": 1})
 
+    def seen(self, name, **values):
+        facts = dict({"title": "a way", "ended": "sent", "window_ms": 0, "front": "no"}, **values)
+        path = pathlib.Path(self.folder, "seen-%s.json" % name)
+        path.write_text(json.dumps(facts), encoding="utf-8")
+
+    def keep_row(self, name):
+        lines, row = mail_lab.text_result(self.folder, name, wait=0)
+        path = pathlib.Path(self.folder, "row-%s.json" % name)
+        path.write_text(json.dumps(row), encoding="utf-8")
+        return "\n".join(lines), row
+
+    def test_a_text_that_was_sent_becomes_a_row_of_the_table(self):
+        self.steer("load-texts")
+        self.assertEqual(self.steer("status")["inbox"], len(mail_lab.TEXT_MAILS))
+        self.seen("product", window_ms=120, front="on top")
+        self.send("product", ["ada@example.com"], QUOTED % {"name": "product", "extra": ""})
+        lines, row = self.keep_row("product")
+        self.assertIn("received 1 mails and 0 drafts", lines)
+        self.assertIn("text/plain: 0 lines of the text as normal text, 3 as a quote", lines)
+        self.assertIn("In-Reply-To: (no such header)", lines)
+        self.assertEqual((row["arrived"], row["quoted"], row["thread"]), ("yes", "yes", "no"))
+        self.steer("clear-sent")
+
+        name = "reply-paragraph"
+        extra = "In-Reply-To: %s\r\n" % mail_lab.reply_message_id(name, 7)
+        self.seen(name)
+        self.send(name, ["ada@example.com"], NORMAL % {"name": name, "extra": extra})
+        lines, row = self.keep_row(name)
+        self.assertIn("the mail to answer has the flags: none", lines)
+        self.assertEqual((row["arrived"], row["quoted"], row["thread"]), ("yes", "no", "yes"))
+        self.steer("clear-sent")
+
+        self.seen("word", ended="stopped", why="make the element: Reply(-1708)")
+        self.keep_row("word")
+        pathlib.Path(self.folder, "case-running").write_text("character", encoding="utf-8")
+        table = mail_lab.text_table(self.folder)
+        self.assertEqual(len([line for line in table if line.endswith("not run")]),
+                         len(mail_lab.TEXT_CASES) - 4)
+        rows = {line.split()[0]: line.split() for line in table if line}
+        self.assertEqual(rows["product"][1:], ["yes", "yes", "no", "120", "on", "top", "sent"])
+        self.assertEqual(rows["reply-paragraph"][1:], ["yes", "no", "yes", "none", "no", "sent"])
+        self.assertEqual(rows["word"][1:6], ["no", "-", "-", "none", "no"])
+        self.assertIn("Reply(-1708)", " ".join(rows["word"]))
+        self.assertEqual(rows["character"][-1], "interrupted")
+
+    def test_a_saved_draft_is_kept_for_the_probe_and_the_last_one_counts(self):
+        name = "product-draft"
+        self.seen(name, ended="saved")
+        client = self.client()
+        first = (QUOTED % {"name": name, "extra": ""}).encode()
+        last = (NORMAL % {"name": name, "extra": ""}).encode()
+        for raw in (first, last):
+            self.ok(client.append("Drafts", "(\\Draft)", time.time(), raw))
+        kept = sorted(pathlib.Path(self.folder, "drafts").iterdir())
+        self.assertEqual([path.read_bytes() for path in kept], [first, last])
+        lines, row = self.keep_row(name)
+        self.assertIn("received 0 mails and 2 drafts", lines)
+        self.assertIn("the last draft", lines)
+        self.assertEqual((row["arrived"], row["quoted"]), ("yes", "no"))
+        self.assertEqual(self.steer("clear-sent"), {"removed": 0})
+        self.assertEqual(list(pathlib.Path(self.folder, "drafts").iterdir()), [])
+
     def test_the_control_socket_reports_a_wrong_command(self):
         self.assertIn("unknown command", self.steer("other")["error"])
         with socket.socket(socket.AF_UNIX) as raw:
@@ -353,6 +462,41 @@ class LabTest(unittest.TestCase):
             raw.sendall(b"not json\n")
             self.assertIn(b"error", raw.recv(1000))
         self.assertEqual(self.steer("status")["inbox"], COUNT)
+
+
+class TextTest(unittest.TestCase):
+    def verdict(self, name, text):
+        mail = email.message_from_bytes(text.encode())
+        return mail_lab.text_verdict(mail_lab.text_state(name, mail))
+
+    def test_a_text_inside_a_quote_is_told_from_one_above_a_quote(self):
+        values = {"name": "product", "extra": ""}
+        self.assertEqual(self.verdict("product", QUOTED % values), ("yes", "yes"))
+        self.assertEqual(self.verdict("product", NORMAL % values), ("yes", "no"))
+
+    def test_a_quote_in_only_one_part_is_named(self):
+        values = {"name": "product", "extra": ""}
+        head, plain, page = (NORMAL % values).split("--edge\r\n")
+        quoted_page = (QUOTED % values).split("--edge\r\n")[2]
+        self.assertEqual(
+            self.verdict("product", "--edge\r\n".join((head, plain, quoted_page))),
+            ("yes", "HTML only"),
+        )
+        quoted_plain = (QUOTED % values).split("--edge\r\n")[1]
+        self.assertEqual(
+            self.verdict("product", "--edge\r\n".join((head, quoted_plain, page))),
+            ("yes", "plain only"),
+        )
+
+    def test_a_missing_text_is_not_a_quote(self):
+        head = "Subject: Hi\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+        self.assertEqual(self.verdict("product", head), ("no", "-"))
+        self.assertEqual(self.verdict("product", head + "Other text\r\n"), ("no", "-"))
+        some = head + "Thank you for the invoice.\r\n"
+        self.assertEqual(self.verdict("product", some), ("partly", "no"))
+        # The text of another case has the same first lines, but not the last.
+        other = NORMAL % {"name": "mailto", "extra": ""}
+        self.assertEqual(self.verdict("product", other), ("partly", "no"))
 
 
 class GeneratorTest(unittest.TestCase):
@@ -382,9 +526,9 @@ class GeneratorTest(unittest.TestCase):
         def mail(name):
             return email.message_from_bytes(mail_lab.reply_mail(name, 7, 1000000000))
 
-        ids = {mail(name)["Message-ID"] for name in mail_lab.REPLY_MAILS}
-        self.assertEqual(len(ids), len(mail_lab.REPLY_MAILS))
-        for name in mail_lab.REPLY_MAILS:
+        names = list(mail_lab.REPLY_MAILS) + list(mail_lab.TEXT_MAILS)
+        self.assertEqual(len({mail(name)["Message-ID"] for name in names}), len(names))
+        for name in names:
             self.assertIn(mail_lab.original_marker(name), mail(name).get_payload())
         self.assertIn("desk@example.com", mail("3a")["Reply-To"])
         self.assertIn("ada@example.com", mail("3a")["From"])
@@ -402,6 +546,7 @@ class GeneratorTest(unittest.TestCase):
             for number in range(1, 200)
         ]
         generated += [mail_lab.reply_mail(name, 7, 1000000000) for name in mail_lab.REPLY_MAILS]
+        generated += [mail_lab.reply_mail(name, 7, 1000000000) for name in mail_lab.TEXT_MAILS]
         for raw in generated:
             header = raw.split(b"\r\n\r\n", 1)[0]
             for address in re.findall(rb"@([\w.-]+)", header):
