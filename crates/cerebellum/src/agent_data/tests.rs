@@ -428,14 +428,15 @@ mod session_door_refusals {
     case!(response_too_large, Some(ParticipantFailed));
     case!(offset_out_of_range, Some(ParticipantFailed));
     case!(below_floor, Some(ParticipantFailed));
-    case!(cut_not_published, Some(ParticipantFailed));
     case!(cut_takeover_closed, Some(ParticipantFailed));
     case!(cut_range_not_local, Some(ParticipantFailed));
     case!(verify_failed, Some(DigestMismatch));
+    case!(cut_digest_mismatch, Some(DigestMismatch));
     case!(cut_item_missing, None);
     case!(unavailable, Some(CutNotReady));
     case!(lease_unavailable, Some(CutNotReady));
     case!(cut_import_pending, Some(CutNotReady));
+    case!(cut_not_published, Some(CutNotReady));
     case!(not_found, Some(CutNotReady));
     case!(unexpected_door_code, Some(CutNotReady));
 

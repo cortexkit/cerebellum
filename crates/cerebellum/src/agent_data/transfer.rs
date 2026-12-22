@@ -37,8 +37,8 @@ pub(super) fn read_refusal(op: Op, refusal: ErrorBody) -> ErrorBody {
     }
     let code = refusal.code.as_str();
     match code {
-        "verify_failed" => ErrorBody::with_digest_mismatch_detail(
-            DigestMismatchDetail::new("session_door:verify_failed"),
+        "verify_failed" | "cut_digest_mismatch" => ErrorBody::with_digest_mismatch_detail(
+            DigestMismatchDetail::new(format!("session_door:{code}")),
             "session door could not verify the marks cut",
         ),
         "invalid_request"
@@ -48,7 +48,6 @@ pub(super) fn read_refusal(op: Op, refusal: ErrorBody) -> ErrorBody {
         | "response_too_large"
         | "offset_out_of_range"
         | "below_floor"
-        | "cut_not_published"
         | "cut_takeover_closed"
         | "cut_range_not_local"
         | "cut_item_missing" => ErrorBody::with_participant_failed_detail(
@@ -56,9 +55,9 @@ pub(super) fn read_refusal(op: Op, refusal: ErrorBody) -> ErrorBody {
             "session door cannot serve the marks cut",
         ),
         // Everything else retries: the door's temporary refusals (unavailable,
-        // lease_unavailable, cut_import_pending), the not_found an older
-        // session door still returns for a missing cut, and codes newer than
-        // this list.
+        // lease_unavailable, cut_import_pending), a cut whose ID the door
+        // doesn't know yet (cut_not_published, or not_found from an older
+        // door), and codes newer than this list.
         _ => cut_not_ready(),
     }
 }
