@@ -31,7 +31,7 @@ const PACKAGED_REMEDY: &str = "Browser and Computer Use can't open packaged Wind
 /// How long open_app may report a partial installed list. The list is
 /// complete only once every Start-menu program has been verified in the
 /// background, which takes a while with many programs installed.
-const INSTALLED_LIST_BOUND: Duration = Duration::from_secs(90);
+pub(super) const INSTALLED_LIST_BOUND: Duration = Duration::from_secs(90);
 /// How long a newly opened app may take to pass or settle the package check.
 const PACKAGE_CHECK_BOUND: Duration = Duration::from_secs(45);
 /// How long a verified app may take to show an attributed window.
@@ -105,7 +105,7 @@ pub(super) async fn check(run: &mut Run) -> Result<()> {
 /// The package check's step trace across one check's attempts, each
 /// distinct step and detail once with how often it was seen.
 #[derive(Default)]
-struct TraceLines {
+pub(super) struct TraceLines {
     lines: Vec<(String, usize)>,
     more: usize,
     withheld: usize,
@@ -113,7 +113,7 @@ struct TraceLines {
 }
 
 impl TraceLines {
-    fn absorb(&mut self, run: &Run) {
+    pub(super) fn absorb(&mut self, run: &Run) {
         let (dropped, events) = run.trace.drain();
         self.dropped += dropped;
         for event in &events {
@@ -133,7 +133,7 @@ impl TraceLines {
         }
     }
 
-    fn write(self, run: &mut Run, heading: &str) -> io::Result<()> {
+    pub(super) fn write(self, run: &mut Run, heading: &str) -> io::Result<()> {
         run.line(format_args!(
             "  package trace: {heading} ({} distinct, {} more not shown, {} withheld, {} dropped by the buffer)",
             self.lines.len(),
@@ -149,13 +149,18 @@ impl TraceLines {
 }
 
 /// Serve one call and return its reply with the number of cards it raised.
-async fn served(run: &mut Run, probe: &Probe, name: &'static str, args: Value) -> (Value, usize) {
+pub(super) async fn served(
+    run: &mut Run,
+    probe: &Probe,
+    name: &'static str,
+    args: Value,
+) -> (Value, usize) {
     let reply = Box::pin(probe.reply(run, name, args, false)).await;
     let cards = std::mem::take(&mut *probe.route.cards().lock().unwrap()).len();
     (reply, cards)
 }
 
-fn reason(reply: &Value) -> &str {
+pub(super) fn reason(reply: &Value) -> &str {
     reply["reason"]
         .as_str()
         .or_else(|| reply["detail"]["reason"].as_str())
@@ -163,7 +168,7 @@ fn reason(reply: &Value) -> &str {
 }
 
 /// The refusal code of a failed package check, without the claimed name.
-fn code(error: &IdentityError) -> String {
+pub(super) fn code(error: &IdentityError) -> String {
     match error {
         IdentityError::Package { refusal, .. } => refusal.reason().to_owned(),
         other => format!("{other:?}"),

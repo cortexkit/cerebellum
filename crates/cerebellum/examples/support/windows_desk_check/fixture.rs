@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(super) mod attended;
+pub(super) mod lock;
 mod prompt;
 pub(super) use crate::private_directory::require_private_directory;
 pub(super) use prompt::title_bar;
@@ -210,9 +211,9 @@ pub(super) fn helper(mode: &str) -> i32 {
     }
     match mode {
         crate::input_cues::MODE => attended::helper(),
-        "--fixture" | "--fixture-cover" => {
-            i32::from(make_windows(mode == "--fixture-cover").is_err())
-        }
+        "--fixture" => i32::from(make_windows(&[FIRST, SECOND], false).is_err()),
+        "--fixture-cover" => i32::from(make_windows(&[COVER], false).is_err()),
+        lock::MODE => i32::from(make_windows(&[FIRST], true).is_err()),
         "--independent-input" => {
             let mut args = std::env::args().skip(2);
             let Some(number) = args.next().and_then(|arg| arg.parse::<u32>().ok()) else {
@@ -347,6 +348,9 @@ fn increment(window: Hwnd, property: &str) {
 }
 
 unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: isize) -> isize {
+    if let Some(result) = lock::observe(window, message, w) {
+        return result;
+    }
     if message == WM_NCDESTROY {
         for property in [BLOCK_POSTS, BLOCK_COMPLETED, STALL_COMPLETED] {
             // SAFETY: clean up our own properties on the window being destroyed.
@@ -419,7 +423,9 @@ unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: i
     0
 }
 
-fn make_windows(cover: bool) -> io::Result<()> {
+/// Show one fixture window per title. With `lock`, they count what the
+/// lock-screen phase checks.
+fn make_windows(titles: &[&str], lock: bool) -> io::Result<()> {
     let class = wide(CLASS);
     // SAFETY: all string pointers are terminated and live for the calls; the
     // null module name selects this executable, and the window proc is static.
@@ -440,7 +446,6 @@ fn make_windows(cover: bool) -> io::Result<()> {
         if RegisterClassW(&descriptor) == 0 {
             return Err(io::Error::last_os_error());
         }
-        let titles: &[_] = if cover { &[COVER] } else { &[FIRST, SECOND] };
         for &title in titles {
             let frame = CreateWindowExW(
                 0,
@@ -493,6 +498,9 @@ fn make_windows(cover: bool) -> io::Result<()> {
                 if control.is_null() {
                     return Err(io::Error::last_os_error());
                 }
+            }
+            if lock {
+                lock::start(frame)?;
             }
             ShowWindow(frame, 4); // SW_SHOWNOACTIVATE
         }

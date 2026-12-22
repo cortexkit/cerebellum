@@ -34,6 +34,7 @@ use crate::allowing_cingulate::AllowingCingulate;
 
 mod fixture;
 mod handoff;
+mod lock_screen;
 mod packaged;
 mod raw_input;
 mod rows;
@@ -308,6 +309,21 @@ impl Probe {
     /// Serve one computer call and return its reply without logging it. Its
     /// trace steps stay in `run.trace` and its cards in `route.cards()`.
     async fn reply(&self, run: &mut Run, name: &'static str, args: Value, stop: bool) -> Value {
+        let trace = run.trace.clone();
+        let (reply, image_phase) = self.serve(&trace, name, args, stop).await;
+        run.image_phase = image_phase;
+        reply
+    }
+
+    /// Serve one computer call without borrowing the run, so two calls can be
+    /// in flight at once.
+    async fn serve(
+        &self,
+        trace: &cerebellum_windows::desk_trace::Trace,
+        name: &'static str,
+        args: Value,
+        stop: bool,
+    ) -> (Value, Option<Duration>) {
         let identity = JournalIdentity {
             witness: cerebellum_core::dispatch_witness::DispatchWitness::armed(),
             principal: CALLER.into(),
@@ -329,8 +345,7 @@ impl Probe {
         // copied into this call, every row function and the runtime's
         // block_on frames. Boxing keeps only a pointer in those frames.
         let observe_image = name == "computer.read_state" && args["include_image"] == true;
-        let (reply, image_phase) = run
-            .trace
+        trace
             .scope(name, async {
                 if stop {
                     (
@@ -346,9 +361,7 @@ impl Probe {
                     }
                 }
             })
-            .await;
-        run.image_phase = image_phase;
-        reply
+            .await
     }
 }
 
@@ -366,6 +379,8 @@ enum Phase {
     Checklist,
     /// `--packaged-apps`: the packaged-app rows in `packaged.rs`.
     PackagedApps,
+    /// `--lock-screen`: the locked-session rows in `lock_screen.rs`.
+    LockScreen,
 }
 
 /// Poll the phase's checks through a multi-threaded runtime on a thread of
@@ -383,6 +398,7 @@ fn run_check(run: &mut Run, stack_bytes: usize, phase: Phase) -> Result<()> {
                 match phase {
                     Phase::Checklist => runtime.block_on(rows::check(run)),
                     Phase::PackagedApps => runtime.block_on(packaged::check(run)),
+                    Phase::LockScreen => runtime.block_on(lock_screen::check(run)),
                 }
                 .map_err(|error| error.to_string())
             })?;
@@ -406,6 +422,7 @@ fn run_approved() -> i32 {
     let (operator_handoff, phase) = match env::args().nth(1).as_deref() {
         Some("--operator-handoff") if only_argument => (true, Phase::Checklist),
         Some("--packaged-apps") if only_argument => (false, Phase::PackagedApps),
+        Some(crate::lock_order::FLAG) if only_argument => (false, Phase::LockScreen),
         Some("--raw-input-attended") if only_argument => {
             let Ok(mut run) = Run::prepare(false) else {
                 return 2;
@@ -428,6 +445,7 @@ fn run_approved() -> i32 {
         let phase_name = match phase {
             Phase::Checklist => "checklist",
             Phase::PackagedApps => "packaged-apps",
+            Phase::LockScreen => "lock-screen",
         };
         run.line(format_args!("Windows console desk check commit={COMMIT} phase={phase_name}; production Windows assembly with isolated journal storage"))?;
         if COMMIT.len() != 40 || !COMMIT.bytes().all(|b| b.is_ascii_hexdigit()) {
