@@ -7,6 +7,7 @@ use crate::ability_grants::{AppReach, MacosIdentity};
 
 fn reach() -> Reach {
     Reach {
+        mail_address: false,
         app_commands: vec![],
         apps: vec![],
         sites: vec![],
@@ -26,6 +27,7 @@ async fn ids_follow_reach_digest_order_and_preserve_full_array_positions() {
         linux: None,
     };
     let mut reach = Reach {
+        mail_address: false,
         app_commands: vec![],
         apps: vec![
             app(
@@ -122,6 +124,7 @@ async fn ids_follow_reach_digest_order_and_preserve_full_array_positions() {
 #[tokio::test]
 async fn every_choice_section_serializes_its_singular_item_noun() {
     let reach = Reach {
+        mail_address: false,
         app_commands: vec![],
         apps: vec![AppReach {
             title: "Editor".into(),
@@ -180,6 +183,7 @@ async fn every_choice_section_serializes_its_singular_item_noun() {
 #[tokio::test]
 async fn digest_hashes_only_canonical_card_picks() {
     let reach = Reach {
+        mail_address: false,
         sites: vec!["https://example.com".into()],
         ..reach()
     };
@@ -208,6 +212,7 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
         Token::Reminders,
     ];
     let reach = Reach {
+        mail_address: false,
         stores: tokens
             .iter()
             .rev()
@@ -266,6 +271,7 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
 #[tokio::test]
 async fn a_choice_detail_rides_on_its_option_and_is_absent_otherwise() {
     let reach = Reach {
+        mail_address: false,
         stores: vec![
             Token::Calendar.as_str().into(),
             Token::Messages.as_str().into(),
@@ -333,6 +339,7 @@ fn store_option_ids_fit_cingulates_grammar_and_are_pinned_to_source_bytes() {
 #[tokio::test]
 async fn duplicate_store_options_refuse_the_whole_offer() {
     let reach = Reach {
+        mail_address: false,
         stores: vec![Token::Calendar.as_str().into()],
         ..reach()
     };
@@ -368,6 +375,7 @@ async fn digest_ignores_the_display_only_item_noun() {
     use sha2::{Digest, Sha256};
 
     let reach = Reach {
+        mail_address: false,
         app_commands: vec![],
         apps: vec![AppReach {
             title: "Editor".into(),
@@ -423,6 +431,7 @@ async fn digest_ignores_the_display_only_item_noun() {
 #[tokio::test]
 async fn every_item_noun_matches_cingulates_grammar() {
     let reach = Reach {
+        mail_address: false,
         app_commands: vec![],
         apps: vec![AppReach {
             title: "Editor".into(),
@@ -481,6 +490,7 @@ async fn every_item_noun_matches_cingulates_grammar() {
 #[tokio::test]
 async fn a_covering_store_section_offers_all_first_preselected_exclusive_and_searchable() {
     let reach = Reach {
+        mail_address: false,
         stores: vec![
             Token::Messages.as_str().into(),
             Token::Calendar.as_str().into(),
@@ -550,6 +560,7 @@ async fn a_covering_store_section_offers_all_first_preselected_exclusive_and_sea
 #[tokio::test]
 async fn a_covering_store_section_never_offers_more_than_a_thousand_options() {
     let reach = Reach {
+        mail_address: false,
         stores: vec![Token::Messages.as_str().into()],
         ..reach()
     };
@@ -648,6 +659,7 @@ async fn a_store_section_lists_every_option_but_asks_for_at_most_the_bound_limit
         linux: None,
     };
     let reach = Reach {
+        mail_address: false,
         app_commands: vec![],
         apps: (0..70).map(|n| app(&format!("app{n:02}"))).collect(),
         sites: (0..70)
@@ -716,6 +728,7 @@ async fn a_store_section_lists_every_option_but_asks_for_at_most_the_bound_limit
 #[tokio::test]
 async fn without_defaults_clears_only_the_named_sections_and_rehashes_the_offer() {
     let reach = Reach {
+        mail_address: false,
         stores: vec![
             Token::Messages.as_str().into(),
             Token::Calendar.as_str().into(),
@@ -798,6 +811,7 @@ async fn every_built_in_turn_on_card_passes_the_approvals_decoder() {
     ] {
         let package = parse_builtin(builtin_manifest(token)).unwrap();
         let reach = Reach {
+            mail_address: false,
             stores: vec![token.as_str().into()],
             ..reach()
         };
@@ -848,6 +862,7 @@ async fn every_settings_label_and_detail_can_be_shown_and_unshowable_addresses_a
     let settings = async |token: Token, listed: Vec<ScopeChoice>| {
         build(
             &Reach {
+                mail_address: false,
                 stores: vec![token.as_str().into()],
                 ..reach()
             },
@@ -946,6 +961,7 @@ async fn an_address_in_no_contact_says_so_without_changing_any_label() {
     let offer = async |token: Token, surface| {
         let offer = build(
             &Reach {
+                mail_address: false,
                 stores: vec![token.as_str().into()],
                 ..reach()
             },
@@ -1003,6 +1019,7 @@ async fn long_repeated_names_stay_distinct_within_the_label_limit() {
         .collect();
     let offer = build(
         &Reach {
+            mail_address: false,
             stores: vec![Token::Mail.as_str().into()],
             ..reach()
         },

@@ -332,6 +332,7 @@ async fn failed_allow_uses_a_grant_written_while_the_card_was_open() {
         .reach_digest
         .clone_from(&version.reach_digest);
     management_row.picks = Picks {
+        mail_address: None,
         apps: vec![],
         sites: vec![],
         stores: [("cap/calendar.read@1".into(), vec!["b".into()])].into(),
@@ -853,6 +854,7 @@ async fn unanswered_and_settled_offers_expire_on_separate_clocks() {
 #[tokio::test]
 async fn an_exclusive_option_must_be_the_only_pick_in_its_section() {
     let reach = crate::ability_grants::Reach {
+        mail_address: false,
         app_commands: vec![],
         apps: vec![],
         sites: vec![],

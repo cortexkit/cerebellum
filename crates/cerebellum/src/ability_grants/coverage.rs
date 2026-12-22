@@ -67,6 +67,7 @@ impl GrantRow {
                 .app_commands
                 .iter()
                 .all(|command| self.reach.app_commands.contains(command))
+            && (self.reach.mail_address || !current.mail_address)
     }
 
     /// Return the old picks still offered by the new reach and fresh listings.
@@ -87,6 +88,7 @@ impl GrantRow {
             !ids.is_empty()
         });
         Picks {
+            mail_address: None,
             apps: apps.into_iter().map(|app| app.title).collect(),
             sites,
             stores,

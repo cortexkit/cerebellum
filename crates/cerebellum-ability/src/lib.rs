@@ -18,6 +18,7 @@ pub mod ical;
 pub mod ids;
 pub mod items;
 pub mod label;
+pub mod mail_address;
 pub mod mime;
 pub mod order;
 pub mod package;

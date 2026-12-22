@@ -34,6 +34,7 @@ pub(super) fn row(install: &Reconciler, agent: &str) -> (GrantRow, AbilityVersio
             reach_digest: version.reach_digest.clone(),
             acts_allowed: version.acts,
             picks: Picks {
+                mail_address: None,
                 sites: version.reach.sites.clone(),
                 apps: version
                     .reach

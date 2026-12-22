@@ -73,6 +73,7 @@ fn bind_site_guard(
         agent_id: "fixture-ability-agent".into(),
         ability: "@fixture/read-test".into(),
         reach: Reach {
+            mail_address: false,
             app_commands: vec![],
             apps: vec![],
             sites: vec![ORIGIN.into(), UNPICKED_SITE.into()],
@@ -81,6 +82,7 @@ fn bind_site_guard(
         reach_digest: "sha256:test".into(),
         acts_allowed: true,
         picks: Picks {
+            mail_address: None,
             apps: vec![],
             sites: vec![ORIGIN.into()],
             stores: Default::default(),

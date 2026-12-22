@@ -542,6 +542,7 @@ fn covering_grant(install: &std::sync::Arc<Reconciler>, agent: &str, name: &str)
         reach_digest: version.reach_digest.clone(),
         acts_allowed: version.acts,
         picks: Picks {
+            mail_address: None,
             sites: version.reach.sites.clone(),
             apps: version
                 .reach

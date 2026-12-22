@@ -498,6 +498,7 @@ async fn linux_app_reach_is_applied_and_refused_without_losing_a_saved_grant() {
         reach_digest: version.reach_digest,
         acts_allowed: version.acts,
         picks: Picks {
+            mail_address: None,
             apps: vec!["Zulu".into()],
             sites: vec![],
             stores: [("cap/calendar.read@1".into(), vec!["first".into()])].into(),

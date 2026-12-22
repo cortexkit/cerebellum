@@ -175,6 +175,7 @@ impl Fixture {
             granted_at_ms: 1,
             machine_uuid: None,
             picks: Picks {
+                mail_address: None,
                 apps: vec![],
                 sites: vec![],
                 stores: if ids.is_empty() {

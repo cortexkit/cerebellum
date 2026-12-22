@@ -221,6 +221,16 @@ mod tests {
         assert!(readable_formats().contains(&DurableFormat::new("agent-grants", 2)));
     }
 
+    /// The release before the first build that saves a permission for one mail
+    /// address must already read it, so going back one version keeps the store.
+    #[test]
+    fn the_ability_grant_reader_is_listed_at_version_3() {
+        assert!(readable_formats().contains(&DurableFormat::new("ability-grants", 3)));
+        let pin = std::fs::read(release_formats_path()).unwrap();
+        let pin: BTreeMap<String, u64> = serde_json::from_slice(&pin).unwrap();
+        assert_eq!(pin["ability-grants"], 3);
+    }
+
     #[test]
     fn restore_latency_is_listed_for_the_staging_floor_gate() {
         assert!(readable_formats().contains(&cerebellum_computer::dispatch::RESTORE_LATENCY_FORMAT));

@@ -368,12 +368,11 @@ impl Call<'_> {
         }
 
         let request = values::Arguments::parse(arguments)?;
-        if crate::ability::app_command_ability_hidden(
+        if crate::ability::hidden_builtin(
             self.planes.management.abilities.platform,
             request.ability,
         ) {
-            // An unreviewed command build is not an uninstall. Do not remove
-            // rows for the reserved built-in just because it is hidden here.
+            // Not an uninstall: resolving the name would remove its rows.
             return Err(self.unknown_ability(store, agent, false)?);
         }
         let (resolved, grant) = {
