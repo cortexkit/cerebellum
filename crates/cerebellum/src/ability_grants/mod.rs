@@ -197,6 +197,20 @@ impl AbilityGrants {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How many times the grant file was written, failed writes included.
+    #[cfg(test)]
+    pub(crate) fn save_count(&self) -> u64 {
+        self.storage
+            .saves
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Fail every later save just before the new file replaces the old one.
+    #[cfg(test)]
+    pub(crate) fn fail_saves(&mut self) {
+        self.storage.fault = Some(storage::Fault::Rename);
+    }
+
     pub(crate) fn in_memory() -> Self {
         Self {
             storage: Filesystem::in_memory(),
@@ -338,13 +352,41 @@ impl AbilityGrants {
         })
     }
 
+    /// Save the rows of one settings request in a single replacement of the
+    /// grant file, or save none of them. The rows name distinct pairs.
+    ///
+    /// `admit` runs under the store lock and may not reenter the store. It
+    /// receives whether each row's stamp is stale, in the order given.
+    /// `Ok(None)` means it declined or a stamp was stale: nothing was written.
+    pub(crate) fn commit_settings_grants(
+        &self,
+        grants: Vec<(GrantRow, Stamp)>,
+        admit: impl FnOnce(&[bool]) -> bool,
+    ) -> Result<Option<Vec<CommittedChange>>, StoreError> {
+        let mut state = self.lock()?;
+        let stored = self.load_locked(&mut state)?;
+        let stale: Vec<_> = grants
+            .iter()
+            .map(|(row, expected)| {
+                let pair = Pair::from(row);
+                // An ability still owed cleanup was removed after its stamp was taken.
+                state.removal_owed.contains_key(&pair.ability) || state.stamp(&pair) != *expected
+            })
+            .collect();
+        if !admit(&stale) || stale.contains(&true) {
+            return Ok(None);
+        }
+        let rows = grants.into_iter().map(|(row, _)| row).collect();
+        self.save_grants_locked(&mut state, stored, rows).map(Some)
+    }
+
     fn compare_and_write_locked(
         &self,
         state: &mut ProcessState,
-        mut row: GrantRow,
+        row: GrantRow,
         expected: Stamp,
     ) -> Result<Option<CommittedChange>, StoreError> {
-        let mut stored = self.load_locked(state)?;
+        let stored = self.load_locked(state)?;
         let pair = Pair::from(&row);
         if state.removal_owed.contains_key(&pair.ability) {
             return Err(StoreError::RemovalOwed);
@@ -352,19 +394,36 @@ impl AbilityGrants {
         if state.stamp(&pair) != expected {
             return Ok(None);
         }
-        row.machine_uuid.clone_from(&self.machine_uuid);
-        if self.machine_uuid.is_some() {
-            stored.insert(pair.clone(), row);
-            self.save_pair_locked(state, &pair, &stored)?;
-        } else {
-            state.rows.insert(pair.clone(), row);
+        let mut changes = self.save_grants_locked(state, stored, vec![row])?;
+        Ok(changes.pop())
+    }
+
+    /// Add rows whose stamps were already checked, in one write. The changes
+    /// are in the order of `rows`.
+    fn save_grants_locked(
+        &self,
+        state: &mut ProcessState,
+        mut stored: Rows,
+        mut rows: Vec<GrantRow>,
+    ) -> Result<Vec<CommittedChange>, StoreError> {
+        for row in &mut rows {
+            row.machine_uuid.clone_from(&self.machine_uuid);
         }
-        state.bump(pair.clone());
-        Ok(Some(CommittedChange::new(
-            pair,
-            AccessState::Granted,
-            false,
-        )))
+        let pairs: Vec<_> = rows.iter().map(Pair::from).collect();
+        let rows = pairs.iter().cloned().zip(rows);
+        if self.machine_uuid.is_some() {
+            stored.extend(rows);
+            self.save_pairs_locked(state, &pairs, &stored)?;
+        } else {
+            state.rows.extend(rows);
+        }
+        Ok(pairs
+            .into_iter()
+            .map(|pair| {
+                state.bump(pair.clone());
+                CommittedChange::new(pair, AccessState::Granted, false)
+            })
+            .collect())
     }
 
     /// An absent pair still gets a new generation to invalidate an outstanding
@@ -396,7 +455,7 @@ impl AbilityGrants {
                 .is_some_and(|row| row.machine_uuid == self.machine_uuid);
             if belongs_here {
                 stored.remove(&pair);
-                self.save_pair_locked(state, &pair, stored)?;
+                self.save_pairs_locked(state, std::slice::from_ref(&pair), stored)?;
             }
             belongs_here
         } else {
@@ -423,15 +482,15 @@ impl AbilityGrants {
         })
     }
 
-    fn save_pair_locked(
+    fn save_pairs_locked(
         &self,
         state: &mut ProcessState,
-        pair: &Pair,
+        pairs: &[Pair],
         rows: &Rows,
     ) -> Result<(), StoreError> {
         self.storage.save(rows).inspect_err(|_| {
             // The waiter rechecks the old authority; a failed write did not change it.
-            state.signal_invocations(|key| key == pair);
+            state.signal_invocations(|key| pairs.contains(key));
         })
     }
 }

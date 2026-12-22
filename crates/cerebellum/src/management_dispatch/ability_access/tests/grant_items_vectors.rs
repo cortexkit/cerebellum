@@ -175,10 +175,18 @@ async fn grant_items_samples_match_the_handler() {
     )
     .await;
     let declined = capture(desktop(), &three, |_| {}, Answer::Decline).await;
-    // Only Calendar picks the "live" calendar that disappears during the prompt.
-    let partial = capture(
+    // The "live" calendar disappears during the prompt. First only Calendar
+    // picks it, then Calendar and Reminders both do.
+    let changed = capture(
         desktop(),
         &[(CALENDAR, 0), (NOTES, 0), (REMINDERS, 1)],
+        |_| {},
+        Answer::ChangeThenAllow,
+    )
+    .await;
+    let several_changed = capture(
+        desktop(),
+        &[(CALENDAR, 0), (NOTES, 0), (REMINDERS, 0)],
         |_| {},
         Answer::ChangeThenAllow,
     )
@@ -196,7 +204,8 @@ async fn grant_items_samples_match_the_handler() {
         ("accepted", accepted),
         ("invalid-item", invalid),
         ("declined", declined),
-        ("partial", partial),
+        ("changed", changed),
+        ("several-changed", several_changed),
     ] {
         files.insert(format!("{name}.request.json"), exchange.request);
         if let Some(confirm) = exchange.confirm {

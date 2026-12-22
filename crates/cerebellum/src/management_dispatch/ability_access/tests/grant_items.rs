@@ -3,6 +3,7 @@
 
 use super::grant::{allow, check_reply, confirmation, recv};
 use super::*;
+use std::sync::atomic::AtomicBool;
 
 pub(super) const CALENDAR: &str = "@cortexkit/ability-calendar";
 /// A test package reaching two apps, so its choices never come from the
@@ -16,6 +17,14 @@ const NUMBERED: &str = "@example/ability-notes-";
 
 /// A fixture that also resolves [`NOTES`] and the [`NUMBERED`] packages.
 pub(super) fn fixture() -> Fixture {
+    fixture_with(|_, _| {})
+}
+
+/// The [`fixture`], calling `on_notes` with the route table and the manifest
+/// each time [`NOTES`] is resolved. It may close the route or edit the manifest.
+fn fixture_with(
+    on_notes: impl Fn(&crate::RouteBindings, &mut Value) + Send + Sync + 'static,
+) -> Fixture {
     let mut f = Fixture::new();
     let mut manifest: Value = serde_json::from_slice(builtin_manifest(Token::Calendar)).unwrap();
     manifest["reach"]["stores"] = json!([]);
@@ -23,6 +32,7 @@ pub(super) fn fixture() -> Fixture {
         {"title":"Editor", "linux":{"desktop_id":"org.example.editor.desktop"}},
         {"title":"Writer", "linux":{"desktop_id":"org.example.writer.desktop"}},
     ]);
+    let routes = Arc::clone(&f.planes.routes);
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .ability_access_fixture
@@ -35,6 +45,9 @@ pub(super) fn fixture() -> Fixture {
         let mut manifest = manifest.clone();
         manifest["name"] = json!(name);
         manifest["title"] = json!(title);
+        if name == NOTES {
+            on_notes(&routes, &mut manifest);
+        }
         Some(parse_builtin(&serde_json::to_vec(&manifest).unwrap()).unwrap())
     }));
     f
@@ -162,6 +175,7 @@ async fn a_batch_of_three_asks_once_and_commits_three() {
         row(REMINDERS).picks.stores[Token::Reminders.as_str()],
         ["other"]
     );
+    assert_eq!(f.store().save_count(), 1);
     assert_eq!(notices(&f), THREE.map(granted));
     assert_eq!(confirmations(&f).await, [json!("confirmed")]);
 }
@@ -226,15 +240,27 @@ async fn a_declined_batch_commits_nothing() {
     );
 }
 
+/// Assert that a batch refused after the confirmation left no trace.
+fn assert_nothing_saved(f: &Fixture, abilities: &[&str]) {
+    assert_eq!(rows(f, abilities), vec![false; abilities.len()]);
+    assert_eq!(f.store().save_count(), 0);
+    assert!(notices(f).is_empty());
+}
+
 #[tokio::test]
-async fn an_item_changed_after_the_prompt_refuses_alone() {
+async fn choices_changed_after_the_prompt_refuse_the_whole_batch() {
     let f = fixture();
-    // Only Calendar picks the "live" calendar, which disappears while the
-    // operator is asked. The items after it still commit.
-    let params = items(&f, &[(CALENDAR, 0), (NOTES, 0), (REMINDERS, 1)]).await;
+    // Only Calendar, the middle item, picks the "live" calendar, which
+    // disappears while the operator is asked.
+    let order = [NOTES, CALENDAR, REMINDERS];
+    let params = items(&f, &[(NOTES, 0), (CALENDAR, 0), (REMINDERS, 1)]).await;
     let (writer, mut outgoing) = mpsc::channel(8);
     start(&f, &writer, 7, &params).await;
-    let check = confirmation(&mut outgoing, SUMMARY).await;
+    let check = confirmation(
+        &mut outgoing,
+        "Turn on Notes, Calendar and Reminders for this Fonso",
+    )
+    .await;
     f.choices
         .lock()
         .unwrap()
@@ -242,14 +268,222 @@ async fn an_item_changed_after_the_prompt_refuses_alone() {
     allow(&f, check);
     assert_eq!(
         reply(&mut outgoing, 7).await,
-        json!({"result": {"items": [
-            {"ability": CALENDAR, "refusal": {"outcome": "ability_changed"}},
-            {"ability": NOTES, "state": "granted"},
-            {"ability": REMINDERS, "state": "granted"},
-        ]}})
+        json!({"outcome": "ability_changed", "detail": {"ability": CALENDAR}})
     );
-    assert_eq!(rows(&f, &THREE), [false, true, true]);
-    assert_eq!(notices(&f), [granted(NOTES), granted(REMINDERS)]);
+    assert_nothing_saved(&f, &order);
+    assert_eq!(confirmations(&f).await, [json!("confirmed")]);
+}
+
+#[tokio::test]
+async fn a_package_changed_after_the_prompt_refuses_the_whole_batch() {
+    for member in ["reach", "acts"] {
+        let changed = Arc::new(AtomicBool::new(false));
+        let f = fixture_with({
+            let changed = changed.clone();
+            move |_, manifest| {
+                if !changed.load(Ordering::SeqCst) {
+                } else if member == "reach" {
+                    manifest["reach"]["sites"] = json!(["https://example.com"]);
+                } else {
+                    manifest["operations"][0]["acts"] = json!(true);
+                }
+            }
+        });
+        let params = items(&f, &[(CALENDAR, 0), (NOTES, 0), (REMINDERS, 0)]).await;
+        let (writer, mut outgoing) = mpsc::channel(8);
+        start(&f, &writer, 7, &params).await;
+        let check = confirmation(&mut outgoing, SUMMARY).await;
+        changed.store(true, Ordering::SeqCst);
+        allow(&f, check);
+        assert_eq!(
+            reply(&mut outgoing, 7).await,
+            json!({"outcome": "ability_changed", "detail": {"ability": NOTES}}),
+            "{member}"
+        );
+        assert_nothing_saved(&f, &THREE);
+    }
+}
+
+#[tokio::test]
+async fn a_revoke_after_the_prompt_refuses_the_whole_batch() {
+    let f = fixture();
+    let params = items(&f, &[(CALENDAR, 0), (NOTES, 0), (REMINDERS, 0)]).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, &params).await;
+    let check = confirmation(&mut outgoing, SUMMARY).await;
+    revoke(&f, NOTES).await;
+    allow(&f, check);
+    assert_eq!(
+        reply(&mut outgoing, 7).await,
+        json!({"outcome": "ability_changed", "detail": {"ability": NOTES}})
+    );
+    assert_nothing_saved(&f, &THREE);
+}
+
+async fn revoke(f: &Fixture, ability: &str) {
+    assert_eq!(
+        call(
+            &f.planes,
+            REVOKE,
+            json!({"agent_id": AGENT, "ability": ability})
+        )
+        .await,
+        json!({"result": {"state": "none"}})
+    );
+}
+
+#[tokio::test]
+async fn several_changes_after_the_prompt_are_all_named_in_request_order() {
+    let f = fixture();
+    let params = items(&f, &[(CALENDAR, 0), (NOTES, 0), (REMINDERS, 1)]).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, &params).await;
+    let check = confirmation(&mut outgoing, SUMMARY).await;
+    // Calendar loses its choice, and Reminders' stamp goes stale.
+    f.choices
+        .lock()
+        .unwrap()
+        .retain(|choice| choice.id != "live");
+    revoke(&f, REMINDERS).await;
+    allow(&f, check);
+    assert_eq!(
+        reply(&mut outgoing, 7).await,
+        json!({"outcome": "ability_changed", "detail": {
+            "ability": CALENDAR, "abilities": [CALENDAR, REMINDERS],
+        }})
+    );
+    assert_nothing_saved(&f, &THREE);
+}
+
+#[tokio::test]
+async fn a_route_closed_during_the_recheck_saves_nothing() {
+    let confirmed = Arc::new(AtomicBool::new(false));
+    // The route closes while the middle item is rechecked.
+    let f = fixture_with({
+        let confirmed = confirmed.clone();
+        move |routes, _| {
+            if confirmed.load(Ordering::SeqCst) {
+                routes.remove(19, 1);
+            }
+        }
+    });
+    let params = items(&f, &[(CALENDAR, 0), (NOTES, 0), (REMINDERS, 0)]).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, &params).await;
+    let check = confirmation(&mut outgoing, SUMMARY).await;
+    confirmed.store(true, Ordering::SeqCst);
+    allow(&f, check);
+    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+        while f.planes.health.oldest_in_flight_instant().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(f.planes.routes.get(19, 1).is_none());
+    assert_nothing_saved(&f, &THREE);
+}
+
+#[tokio::test]
+async fn a_failed_save_keeps_the_earlier_grants_and_publishes_nothing() {
+    let mut f = fixture();
+    f.seed(true, &["other"]);
+    Arc::get_mut(
+        Arc::get_mut(&mut f.planes.management)
+            .unwrap()
+            .ability_grants
+            .as_mut()
+            .unwrap(),
+    )
+    .unwrap()
+    .fail_saves();
+    let path = f
+        .home
+        .path()
+        .join("cortexkit/cerebellum/journal")
+        .join(STORE_FILE);
+    let before = fs::read(&path).unwrap();
+    let saves = f.store().save_count();
+    let params = items(&f, &[(CALENDAR, 0), (NOTES, 0), (REMINDERS, 0)]).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, &params).await;
+    let check = confirmation(&mut outgoing, SUMMARY).await;
+    allow(&f, check);
+    assert_eq!(
+        reply(&mut outgoing, 7).await,
+        refusal("ability_grants_unavailable")
+    );
+    assert_eq!(f.store().save_count(), saves + 1);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let kept = f.store().snapshot(AGENT, CALENDAR).unwrap().row.unwrap();
+    assert_eq!(kept.picks.stores[Token::Calendar.as_str()], ["other"]);
+    assert_eq!(rows(&f, &THREE), [true, false, false]);
+    assert!(notices(&f).is_empty());
+}
+
+/// A batch mixing two built-in abilities with an installed one, whose grant
+/// also clears the marker an earlier update left.
+#[tokio::test]
+async fn an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_still_succeeds() {
+    use crate::ability_catalog::reconcile::tests::{
+        apply_card_version, fail_marker_writes, grant_store, mark_withdrawn, reports_queued, Home,
+        ROOT,
+    };
+
+    let home = Home::new();
+    let catalog = home.load();
+    apply_card_version(&catalog, 1, "1.0.0", "first", false).await;
+    let mut f = fixture();
+    f.planes.catalog = Some(home.consumer(&catalog));
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .ability_grants = Some(grant_store(&catalog).clone());
+    let order = [CALENDAR, ROOT, REMINDERS];
+    let picks = [(CALENDAR, 0), (ROOT, 0), (REMINDERS, 0)];
+    let summary = "Turn on Calendar, Package sample and Reminders for this Fonso";
+    let (writer, mut outgoing) = mpsc::channel(8);
+
+    let params = items(&f, &picks).await;
+    start(&f, &writer, 7, &params).await;
+    let check = confirmation(&mut outgoing, summary).await;
+    // The same version reinstalled is a different installation from the one the
+    // operator was asked about.
+    apply_card_version(&catalog, 2, "1.0.0", "second", false).await;
+    mark_withdrawn(&catalog, AGENT);
+    allow(&f, check);
+    assert_eq!(
+        reply(&mut outgoing, 7).await["detail"],
+        json!({"ability": ROOT})
+    );
+    assert_nothing_saved(&f, &order);
+    assert_eq!(reports_queued(&catalog), 0);
+    assert!(catalog.withdrawn(AGENT, ROOT).unwrap());
+
+    let granted_reply = json!({"result": {"items": order.map(|ability| {
+        json!({"ability": ability, "state": "granted"})
+    })}});
+    let params = items(&f, &picks).await;
+    start(&f, &writer, 8, &params).await;
+    let check = confirmation(&mut outgoing, summary).await;
+    allow(&f, check);
+    assert_eq!(reply(&mut outgoing, 8).await, granted_reply);
+    assert_eq!(rows(&f, &order), [true; 3]);
+    assert_eq!(notices(&f), order.map(granted));
+    assert_eq!(reports_queued(&catalog), 1);
+    assert!(!catalog.withdrawn(AGENT, ROOT).unwrap());
+
+    // The rows are saved before the marker, so a refusal here would tell the
+    // caller that nothing was saved.
+    mark_withdrawn(&catalog, AGENT);
+    fail_marker_writes(&catalog);
+    let params = items(&f, &picks).await;
+    start(&f, &writer, 9, &params).await;
+    let check = confirmation(&mut outgoing, summary).await;
+    allow(&f, check);
+    assert_eq!(reply(&mut outgoing, 9).await, granted_reply);
+    assert_eq!(rows(&f, &order), [true; 3]);
+    assert_eq!(notices(&f), order.map(granted));
+    assert!(catalog.withdrawn(AGENT, ROOT).unwrap());
 }
 
 #[tokio::test]
@@ -269,6 +503,7 @@ async fn sixteen_items_ask_once_with_a_count_and_commit_all() {
     for (result, name) in results.iter().zip(&names) {
         assert_eq!(*result, json!({"ability": name, "state": "granted"}));
     }
+    assert_eq!(f.store().save_count(), 1);
     assert_eq!(notices(&f).len(), 16);
     assert_eq!(confirmations(&f).await, [json!("confirmed")]);
 }
