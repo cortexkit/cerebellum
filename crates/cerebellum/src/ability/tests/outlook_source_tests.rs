@@ -420,7 +420,7 @@ async fn outlook_source_no_date_and_outlook_body_states_are_normalized() {
         item.1 = Fields::Mail(
             MailMessage {
                 body: Some("untrusted precomputed body".into()),
-                body_state: BodyState::NoPlainText,
+                body_state: BodyState::NoText,
                 ..Default::default()
             },
             body_read,

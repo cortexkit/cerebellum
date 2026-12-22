@@ -1,4 +1,5 @@
 use super::*;
+use subc_protocol::{call_mode::CallMode, RouteTarget};
 
 /// Accepted bind facts retained for the lifetime of a route.
 ///
@@ -207,10 +208,38 @@ pub(super) async fn handle_control_request(
             target,
             scope,
             // Cerebellum declares no versioned roles today.
-            role_versions: _,
+            role_versions,
             call_mode,
         } => {
             use cerebellum_core::identity::{PairedBind, PAIRED_DEVICE_CARRIER};
+            if scope.is_none() && wire::automations_discovery::is_basal(principal.as_ref()) {
+                if !matches!(&target, RouteTarget::ToolProvider { module_id } if module_id == "cerebellum")
+                    || !matches!(call_mode, None | Some(CallMode::Classic))
+                    || !admission_facts.as_ref().is_none_or(|facts| {
+                        facts.as_object().is_some_and(serde_json::Map::is_empty)
+                    })
+                    || role_versions.is_some()
+                    || consumer_capabilities.is_some()
+                {
+                    return send_principal_denied(
+                        writer,
+                        frame.header.ver,
+                        frame.header.corr,
+                        &principal,
+                    )
+                    .await;
+                }
+                // Install-time discovery has no conversation authority. Only the
+                // daemon's principal and target matter; bind identity is attribution.
+                let facts = AcceptedBindFacts::from_bind(&identity, principal, None, None, &target);
+                route_bindings.insert(route_channel, epoch, facts);
+                return send_control_response(
+                    &frame,
+                    writer,
+                    ModuleControlResponse::RouteBindAck {},
+                )
+                .await;
+            }
             let surface = RouteSurface::from_target(&target);
             // Only paired management routes distinguish an absent stamp from
             // an unreadable one. Keep the extra check off ordinary tool binds.
@@ -306,7 +335,7 @@ pub(super) async fn handle_control_request(
                 )
                 .await;
             }
-            // Basal needs verified flow delegation or a resolved codemode head.
+            // Scoped Basal needs verified flow delegation or a resolved codemode head.
             // Cingulate may bind only to
             // this module's management surface, where its calls are limited to
             // permissions.list/revoke before any grant lookup. Neither needs

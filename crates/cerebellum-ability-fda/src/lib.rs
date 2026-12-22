@@ -3,6 +3,8 @@
 
 //! Source discovery and read policy for the macOS Full Disk Access helper.
 
+#[cfg(feature = "desk-probe")]
+mod desk;
 pub mod manifest;
 
 use std::{
@@ -176,6 +178,8 @@ fn absent_or_refused(error: io::Error) -> Result<FoundStore> {
 }
 
 fn sql_error(error: SqliteError) -> ErrorCode {
+    #[cfg(feature = "desk-probe")]
+    desk::note_sql_failure(&error);
     match error.sqlite_error_code() {
         Some(
             SqliteErrorCode::DatabaseBusy
@@ -266,17 +270,8 @@ impl Store for FdaStore {
         deadline: Instant,
     ) -> Result<Value> {
         #[cfg(feature = "desk-probe")]
-        if token == Token::Mail && op == "desk.mailbox_counts" {
-            if !args.as_object().is_some_and(|args| args.is_empty()) {
-                return Err(FAILED);
-            }
-            let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
-            if scope.ids().len() != 1 {
-                return Err(FAILED);
-            }
-            return self.read(token, deadline, |_, reader| {
-                mail_index_count(reader, &scope)
-            });
+        if let Some(reply) = desk::call(self, token, op, args, scope, deadline) {
+            return reply;
         }
         let args = validate_args(token, op, args).map_err(|_| FAILED)?;
         let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
@@ -444,26 +439,6 @@ fn check_bound(reader: &SqliteReader, scope: &BoundScope) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "desk-probe")]
-fn mail_index_count(reader: &SqliteReader, scope: &BoundScope) -> Result<Value> {
-    check_bound(reader, scope)?;
-    let mailbox = scope.ids().first().ok_or(FAILED)?;
-    let mut count = None;
-    // Count all matching message rows in the local index, including deleted rows.
-    reader
-        .query(
-            "SELECT count(*) FROM main.messages m JOIN main.mailboxes b ON b.ROWID = m.mailbox
-         WHERE b.url = ?1 COLLATE BINARY",
-            [mailbox],
-            |row| {
-                count = Some(row.get::<_, u64>(0)?);
-                Ok(())
-            },
-        )
-        .map_err(sql_error)?;
-    Ok(serde_json::json!({"count": count.ok_or(FAILED)?}))
-}
-
 fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope) -> Result<Value> {
     const OP: &str = "messages.list";
     check_bound(reader, scope)?;
@@ -482,13 +457,24 @@ fn message_page(reader: &SqliteReader, args: &ValidatedArgs, scope: &BoundScope)
         Err(_) => return Err(FAILED),
     };
     let fetch = i64::try_from(limit + 1).map_err(|_| FAILED)?;
-    let params = (id, since, resumes, after_ms, after_id.as_deref(), fetch);
     let mut items = Vec::new();
     match token {
-        Token::Messages => reader.query(manifest::MESSAGES_PAGE_IN_CHAT, params, |row| {
-            items.push(Item::Message(chat_message(row)?));
-            Ok(())
-        }),
+        Token::Messages => reader.query(
+            manifest::MESSAGES_PAGE_IN_CHAT,
+            (
+                id,
+                since,
+                resumes,
+                after_ms,
+                after_id.as_deref(),
+                fetch,
+                manifest::MAX_BODY_BYTES,
+            ),
+            |row| {
+                items.push(Item::Message(chat_message(row)?));
+                Ok(())
+            },
+        ),
         Token::Mail => {
             let mut summaries: Vec<MailSummary> = Vec::new();
             let recipients = i64::try_from(cerebellum_ability::caps::ADDRESS_ENTRIES + 1)
@@ -589,6 +575,9 @@ fn chat_message(row: &SqliteRow<'_>) -> SqliteResult<Message> {
         let mut truncated = Vec::new();
         mark_cut(&mut truncated, "text", cut);
         (text, TextState::Ok, truncated)
+    } else if row.get::<_, bool>(7)? {
+        // The page query left out a body it could not read whole.
+        (None, TextState::Undecodable, Vec::new())
     } else {
         match row.get_ref(5)?.as_blob_or_null() {
             Ok(Some(body)) => {
@@ -597,7 +586,14 @@ fn chat_message(row: &SqliteRow<'_>) -> SqliteResult<Message> {
                     text_state,
                     truncated,
                 } = decode_attributed_body(body);
-                (text, text_state, truncated)
+                if text.as_deref() == Some("") {
+                    // A link preview or an iMessage app message has a body
+                    // with no text in it: report the message as having none,
+                    // not as an empty string that reads as text.
+                    (None, TextState::Absent, Vec::new())
+                } else {
+                    (text, text_state, truncated)
+                }
             }
             Ok(None) => (None, TextState::Absent, Vec::new()),
             Err(_) => (None, TextState::Undecodable, Vec::new()),
@@ -737,7 +733,7 @@ fn mail_body(
     rowid: i64,
 ) -> (Option<String>, BodyState, Vec<String>) {
     match load_mail_body(root, mailbox, rowid) {
-        Ok(Some(message)) => (
+        Ok(message) => (
             message.body,
             message.body_state,
             message
@@ -746,8 +742,46 @@ fn mail_body(
                 .filter(|name| name == "body")
                 .collect(),
         ),
-        Ok(None) => (None, BodyState::NotDownloaded, Vec::new()),
-        Err(()) => (None, BodyState::Undecodable, Vec::new()),
+        Err(miss) => (None, miss.state(), Vec::new()),
+    }
+}
+
+/// The step at which a body read stopped without a parsed message. Replies
+/// carry only the body state each step maps to; desk builds also report the
+/// step itself, so a not-downloaded or undecodable body can be traced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyMiss {
+    /// The mailbox URL does not name a safe account and mailbox path.
+    BadLocation,
+    MailboxDirMissing,
+    MailboxDirFailed,
+    EntriesFailed,
+    /// The mailbox directory holds no UUID-named store directory.
+    NoStoreDir,
+    TooManyStores,
+    /// At least one store exists, but none holds the row's full `.emlx` or
+    /// its `.partial.emlx`.
+    FileAbsent,
+    OpenFailed,
+    MultipleFull,
+    /// No store holds the full file and more than one holds a partial file.
+    MultiplePartial,
+    ReadFailed,
+    TooLarge,
+    FrameFailed,
+    MimeMalformed,
+    MimeTooDeep,
+    MimeTooManyParts,
+}
+
+impl BodyMiss {
+    fn state(self) -> BodyState {
+        match self {
+            Self::MailboxDirMissing | Self::NoStoreDir | Self::FileAbsent => {
+                BodyState::NotDownloaded
+            }
+            _ => BodyState::Undecodable,
+        }
     }
 }
 
@@ -755,41 +789,83 @@ fn load_mail_body(
     root: &StoreDirectory,
     mailbox: &str,
     rowid: i64,
-) -> std::result::Result<Option<cerebellum_ability::mime::Message>, ()> {
-    let location = manifest::EmlxLocation::from_row(mailbox, rowid).ok_or(())?;
+) -> std::result::Result<cerebellum_ability::mime::Message, BodyMiss> {
+    let location = manifest::EmlxLocation::from_row(mailbox, rowid).ok_or(BodyMiss::BadLocation)?;
     let mailbox = match root.open_directory(&location.mailbox_dir) {
         Ok(dir) => dir,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
-    };
-    // Enumerate only the exact mailbox, once. Probe only the row's full file
-    // in each UUID store; partial files cannot supply a downloaded body.
-    const MAX_STORES: usize = 128;
-    let entries = mailbox.entries().map_err(|_| ())?;
-    let paths = entries.iter().filter_map(|name| {
-        location
-            .files_in_store(name.to_str()?)
-            .map(|(full, _)| full)
-    });
-    let mut body = None;
-    for (count, full) in paths.enumerate() {
-        if count == MAX_STORES {
-            return Err(());
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(BodyMiss::MailboxDirMissing)
         }
-        let relative = full.strip_prefix(&location.mailbox_dir).map_err(|_| ())?;
-        match mailbox.open_file(relative) {
-            Ok(file) if body.is_none() => body = Some(file),
-            Ok(_) => return Err(()),
+        Err(_) => return Err(BodyMiss::MailboxDirFailed),
+    };
+    // Enumerate only the exact mailbox, once, and probe only the row's two
+    // file names in each UUID store. The full `.emlx` is preferred. Mail
+    // writes a `.partial.emlx` instead when it has downloaded the headers
+    // and text parts but left attachments on the server; its text/plain part
+    // is the real body, so it is read when no store holds the full file.
+    const MAX_STORES: usize = 128;
+    let entries = mailbox.entries().map_err(|_| BodyMiss::EntriesFailed)?;
+    let paths = entries
+        .iter()
+        .filter_map(|name| location.files_in_store(name.to_str()?));
+    let relative = |path: &Path| {
+        path.strip_prefix(&location.mailbox_dir)
+            .map(Path::to_path_buf)
+            .map_err(|_| BodyMiss::BadLocation)
+    };
+    let mut full = None;
+    let mut partial = None;
+    let mut partials = 0;
+    // A partial file that exists but cannot be opened matters only when no
+    // full file is found, so it does not refuse a body the full file holds.
+    let mut partial_failed = false;
+    let mut stores = 0;
+    for (full_path, partial_path) in paths {
+        if stores == MAX_STORES {
+            return Err(BodyMiss::TooManyStores);
+        }
+        stores += 1;
+        match mailbox.open_file(&relative(&full_path)?) {
+            Ok(file) if full.is_none() => full = Some(file),
+            Ok(_) => return Err(BodyMiss::MultipleFull),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(_) => return Err(()),
+            Err(_) => return Err(BodyMiss::OpenFailed),
+        }
+        match mailbox.open_file(&relative(&partial_path)?) {
+            Ok(file) => {
+                partials += 1;
+                if partial.is_none() {
+                    partial = Some(file);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => partial_failed = true,
         }
     }
-    let Some(body) = body else { return Ok(None) };
+    let body = match (full, partial) {
+        (Some(file), _) => file,
+        (None, _) if partial_failed => return Err(BodyMiss::OpenFailed),
+        (None, _) if partials > 1 => return Err(BodyMiss::MultiplePartial),
+        (None, Some(file)) => file,
+        (None, None) if stores == 0 => return Err(BodyMiss::NoStoreDir),
+        (None, None) => return Err(BodyMiss::FileAbsent),
+    };
     let mut bytes = Vec::new();
     body.take(emlx::MAX_EMLX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| ())?;
-    emlx::parse(&bytes).map(Some).map_err(|_| ())
+        .map_err(|_| BodyMiss::ReadFailed)?;
+    emlx::parse(&bytes).map_err(|error| {
+        use cerebellum_ability::mime::ParseError as Mime;
+        match error {
+            emlx::ParseError::InputTooLarge | emlx::ParseError::Mime(Mime::InputTooLarge) => {
+                BodyMiss::TooLarge
+            }
+            emlx::ParseError::InvalidFrame => BodyMiss::FrameFailed,
+            emlx::ParseError::Mime(Mime::Malformed) => BodyMiss::MimeMalformed,
+            emlx::ParseError::Mime(Mime::NestingTooDeep) => BodyMiss::MimeTooDeep,
+            emlx::ParseError::Mime(Mime::TooManyParts) => BodyMiss::MimeTooManyParts,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -835,7 +911,7 @@ mod tests {
         let address = "é".repeat(ENTRY_BYTES);
         reader
             .query(
-                "SELECT 'id', NULL, 0, ?1, ?2, NULL, 'chat'",
+                "SELECT 'id', NULL, 0, ?1, ?2, NULL, 'chat', 0",
                 (&address, &text),
                 |row| {
                     let message = chat_message(row)?;
@@ -1056,6 +1132,50 @@ mod tests {
         );
         helper.close();
     }
+
+    /// An installed helper never answers the desk diagnostics: without the
+    /// desk-probe feature each is refused like any other unknown operation.
+    #[test]
+    fn desk_diagnostics_are_answered_only_by_desk_builds() {
+        let fx = Fixture::new();
+        fx.database(MAIL_DB, Token::Mail)
+            .execute_batch(
+                "INSERT INTO mailboxes VALUES (1, 'imap://fixture/Inbox');
+                 INSERT INTO messages VALUES (1, 1, 0, NULL, NULL, 0, 0, 0);",
+            )
+            .unwrap();
+        fx.database(CHAT_DB, Token::Messages)
+            .execute_batch(BASE_CHAT)
+            .unwrap();
+        let mut helper = fx.start();
+        let mailbox = json!({"mailbox":["imap://fixture/Inbox"]});
+        for (token, op, args, scope) in [
+            (Token::Mail, "desk.mailbox_counts", json!({}), &mailbox),
+            (
+                Token::Mail,
+                "desk.mail_body_steps",
+                json!({"id":"1"}),
+                &mailbox,
+            ),
+            (
+                Token::Messages,
+                "desk.conversation_text_counts",
+                json!({}),
+                &json!({"conversation":["fixture"]}),
+            ),
+        ] {
+            let reply = helper.call(token, op, args, scope.clone());
+            if cfg!(feature = "desk-probe") {
+                assert_eq!(reply["type"], "result", "{op}: {reply}");
+            } else {
+                assert_eq!(reply, failure(), "{op}");
+            }
+        }
+        helper.close();
+    }
+
+    #[cfg(feature = "desk-probe")]
+    mod desk_diagnostics;
 
     #[test]
     fn hello_precedes_any_home_open_and_the_first_token_discovers_its_store() {
@@ -1504,14 +1624,26 @@ mod tests {
                 (2, 'decoded', 2000000000, 1, 2, NULL, NULL),
                 (3, 'broken', 1000000000, 0, 2, NULL, x'01'),
                 (4, 'zero', 0, NULL, NULL, NULL, NULL),
-                (5, 'other-chat', 2500000000, 0, 2, 'out of requested chat', NULL);
-             INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3), (1, 4), (2, 5);",
+                (5, 'other-chat', 2500000000, 0, 2, 'out of requested chat', NULL),
+                (6, 'balloon', 1500000000, 0, 2, NULL, NULL);
+             INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3), (1, 4), (2, 5), (1, 6);",
         )
         .unwrap();
         let archive = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+\x05hello\x86\x84\x02iI\x01\x05\x92\x84\x84\x84\x0cNSDictionary\x00\x94\x84\x01i\x00\x86\x86";
         chat.execute(
             "UPDATE message SET attributedBody = ?1 WHERE ROWID = 2",
             [archive.as_slice()],
+        )
+        .unwrap();
+        // A link preview or app message: the body's string is empty.
+        let at = archive
+            .windows(6)
+            .position(|bytes| bytes == b"\x05hello")
+            .unwrap();
+        let empty_body = [&archive[..at], b"\x00".as_slice(), &archive[at + 6..]].concat();
+        chat.execute(
+            "UPDATE message SET attributedBody = ?1 WHERE ROWID = 6",
+            [empty_body.as_slice()],
         )
         .unwrap();
         drop(chat);
@@ -1530,6 +1662,8 @@ mod tests {
                 scope.clone()
             ),
             json!({"items":[plain, decoded,
+                {"id":"balloon","conversation":"chat-a","sent_ms":978307201500_i64,"from_me":false,
+                 "sender":"Alpha","text":null,"text_state":"absent","truncated":[]},
                 {"id":"broken","conversation":"chat-a","sent_ms":978307201000_i64,"from_me":false,
                  "sender":"Alpha","text":null,"text_state":"undecodable","truncated":[]},
                 {"id":"zero","conversation":"chat-a","sent_ms":null,"from_me":null,
@@ -1570,6 +1704,82 @@ mod tests {
 
     fn stale() -> Value {
         json!({"type":"error","code":"ability_scope_stale"})
+    }
+
+    #[test]
+    fn a_message_too_large_to_read_is_undecodable_and_the_rest_of_its_page_reads() {
+        // The reader's SQLite refuses values and sort records over 256 KiB.
+        const OVER_LIMIT: usize = 256 * 1024 + 1;
+        let fx = Fixture::new();
+        let chat = fx.database(CHAT_DB, Token::Messages);
+        chat.execute_batch(
+            "INSERT INTO chat VALUES (1, 'c', NULL, 'fallback', 'SMS');
+             INSERT INTO message VALUES
+                (1, 'newest', 5000000000, 0, NULL, 'first', NULL),
+                (2, 'huge-body', 4000000000, 0, NULL, NULL, NULL),
+                (3, 'huge-text-body', 3000000000, 0, NULL, NULL, NULL),
+                (4, 'text-and-body', 2000000000, 1, NULL, NULL, NULL),
+                (5, 'decoded', 1000000000, 1, NULL, NULL, NULL),
+                (6, 'oldest', 500000000, 0, NULL, 'last', NULL);
+             INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6);",
+        )
+        .unwrap();
+        chat.execute(
+            "UPDATE message SET attributedBody = zeroblob(?1) WHERE ROWID = 2",
+            [OVER_LIMIT],
+        )
+        .unwrap();
+        // A body stored as text, which `length` cannot measure without reading.
+        chat.execute(
+            "UPDATE message SET attributedBody = ?1 WHERE ROWID = 3",
+            ["x".repeat(OVER_LIMIT)],
+        )
+        .unwrap();
+        // Each value fits on its own, but not both in one sort record.
+        let half = 150 * 1024;
+        chat.execute(
+            "UPDATE message SET text = ?1, attributedBody = zeroblob(?2) WHERE ROWID = 4",
+            ("y".repeat(half), half),
+        )
+        .unwrap();
+        let archive = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+\x05hello\x86\x84\x02iI\x01\x05\x92\x84\x84\x84\x0cNSDictionary\x00\x94\x84\x01i\x00\x86\x86";
+        chat.execute(
+            "UPDATE message SET attributedBody = ?1 WHERE ROWID = 5",
+            [archive.as_slice()],
+        )
+        .unwrap();
+        drop(chat);
+        let mut helper = fx.start();
+        let message = |id: &str, sent_ms: i64, from_me: bool, text: Value, state: &str| {
+            json!({"id":id,"conversation":"c","sent_ms":sent_ms,"from_me":from_me,
+                   "sender":null,"text":text,"text_state":state,"truncated":[]})
+        };
+        let mut cut = message(
+            "text-and-body",
+            978307202000,
+            true,
+            json!("y".repeat(FREE_TEXT_BYTES)),
+            "ok",
+        );
+        cut["truncated"] = json!(["text"]);
+        assert_eq!(
+            host_result(
+                &mut helper,
+                Token::Messages,
+                "messages.list",
+                json!({"conversation":"c"}),
+                json!({"conversation":["c"]})
+            ),
+            json!({"items":[
+                message("newest", 978307205000, false, json!("first"), "ok"),
+                message("huge-body", 978307204000, false, Value::Null, "undecodable"),
+                message("huge-text-body", 978307203000, false, Value::Null, "undecodable"),
+                cut,
+                message("decoded", 978307201000, true, json!("hello"), "ok"),
+                message("oldest", 978307200500, false, json!("last"), "ok"),
+            ]})
+        );
+        helper.close();
     }
 
     /// Follow `next_cursor` through a whole list and return each page's ids.
@@ -1893,7 +2103,7 @@ mod tests {
                 "2/Messages/2001.partial.emlx",
                 "ignore this partial",
             ),
-            (&account_a, "Messages/3.partial.emlx", "never read this"),
+            (&account_a, "Messages/3.partial.emlx", "partial body for 3"),
             (
                 &account_b,
                 "Messages/4.emlx",
@@ -1915,7 +2125,7 @@ mod tests {
         .unwrap();
         write_emlx(
             &account_a.join("Messages/8.emlx"),
-            "Content-Type: text/html\r\n\r\n<p>not plain</p>",
+            "Content-Type: text/html\r\n\r\n<p>HTML &amp; only</p>",
         );
 
         let mut helper = fx.start();
@@ -1957,18 +2167,29 @@ mod tests {
                 "from":null,"to":[],"cc":[],"subject":null,"read":false,"flagged":true,
                 "body":"body for B","body_state":"ok","truncated":[]}}})
         );
+        // Row 3 has only a partial file, which holds the downloaded text.
+        let partial = helper.call(
+            Token::Mail,
+            "messages.get",
+            json!({"id":"3"}),
+            scope.clone(),
+        );
+        assert_eq!(partial["value"]["item"]["body"], "partial body for 3");
+        assert_eq!(partial["value"]["item"]["body_state"], "ok");
+        // Row 8 has only an HTML part: its text comes back, marked as such.
+        let html = helper.call(
+            Token::Mail,
+            "messages.get",
+            json!({"id":"8"}),
+            scope.clone(),
+        );
+        assert_eq!(html["value"]["item"]["body"], "HTML & only");
+        assert_eq!(html["value"]["item"]["body_state"], "html");
         for (id, mailbox, date, state) in [
-            (
-                "3",
-                "imap://account-A/Inbox",
-                Some(1500000),
-                "not_downloaded",
-            ),
-            ("4", "imap://account-A/Inbox", None, "not_downloaded"),
+            ("4", "imap://account-A/Inbox", None::<i64>, "not_downloaded"),
             ("5", "imap://account-A/Inbox", None, "undecodable"),
             ("6", "imap://account-A/Inbox", None, "undecodable"),
             ("7", "imap://account-A/Inbox", None, "undecodable"),
-            ("8", "imap://account-A/Inbox", None, "no_plain_text"),
             ("9", "imap://account-A/%2E%2E", None, "undecodable"),
         ] {
             assert_eq!(
@@ -2013,6 +2234,80 @@ mod tests {
     fn write_emlx(file: &Path, rfc: &str) {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, format!("{}\n{rfc}<plist>not body</plist>", rfc.len())).unwrap();
+    }
+
+    /// A message as Mail stores it in a `.partial.emlx`: the attachment part
+    /// keeps its headers, with `X-Apple-Content-Length` naming the size left
+    /// on the server, and an empty body.
+    const PARTIAL_MESSAGE: &str = concat!(
+        "Subject: not the index subject\r\n",
+        "Content-Type: multipart/mixed; boundary=\"Apple-Mail=_fixture\"\r\n\r\n",
+        "--Apple-Mail=_fixture\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+        "partial caf=C3=A9 body\r\n",
+        "--Apple-Mail=_fixture\r\n",
+        "Content-Disposition: attachment; filename=report.pdf\r\n",
+        "Content-Type: application/pdf; name=\"report.pdf\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "X-Apple-Content-Length: 123456\r\n\r\n\r\n",
+        "--Apple-Mail=_fixture--\r\n",
+    );
+
+    #[test]
+    fn a_partial_emlx_supplies_the_body_only_when_no_store_has_the_full_file() {
+        let fx = Fixture::new();
+        fx.database(MAIL_DB, Token::Mail)
+            .execute_batch(
+                "INSERT INTO mailboxes VALUES (1, 'imap://account-A/Inbox');
+                 INSERT INTO messages SELECT value, 1, 0, NULL, NULL, 0, 0, 0
+                     FROM json_each('[1,2,3,4,5,6,7]');",
+            )
+            .unwrap();
+        let inbox = fx.home.join("Library/Mail/V10/account-A/Inbox.mbox");
+        let first = inbox.join("55555555-A000-4000-B000-000000000001/Data/Messages");
+        let second = inbox.join("55555555-A000-4000-B000-000000000002/Data/Messages");
+        let plain = |text: &str| format!("Content-Type: text/plain\r\n\r\n{text}");
+        // 1: only a partial file.
+        write_emlx(&first.join("1.partial.emlx"), PARTIAL_MESSAGE);
+        // 2: both files in one store, and 3: in different stores. The full
+        // file wins either way.
+        write_emlx(&first.join("2.emlx"), &plain("full body 2"));
+        write_emlx(&first.join("2.partial.emlx"), &plain("partial body 2"));
+        write_emlx(&second.join("3.emlx"), &plain("full body 3"));
+        write_emlx(&first.join("3.partial.emlx"), &plain("partial body 3"));
+        // 4: a partial file in each of two stores is ambiguous.
+        write_emlx(&first.join("4.partial.emlx"), &plain("partial body 4a"));
+        write_emlx(&second.join("4.partial.emlx"), &plain("partial body 4b"));
+        // 5: a symlinked partial file is never followed.
+        write_emlx(&second.join("target.emlx"), &plain("linked body"));
+        symlink(second.join("target.emlx"), first.join("5.partial.emlx")).unwrap();
+        // 6: a partial file over the size limit is refused.
+        fs::write(
+            first.join("6.partial.emlx"),
+            format!("{}\n{}", emlx::MAX_EMLX_BYTES, plain("too large")),
+        )
+        .unwrap();
+        // 7: an unopenable partial file does not refuse the full file.
+        write_emlx(&first.join("7.emlx"), &plain("full body 7"));
+        symlink(second.join("target.emlx"), first.join("7.partial.emlx")).unwrap();
+
+        let mut helper = fx.start();
+        let scope = json!({"mailbox":["imap://account-A/Inbox"]});
+        for (id, body, state) in [
+            ("1", Some("partial café body"), "ok"),
+            ("2", Some("full body 2"), "ok"),
+            ("3", Some("full body 3"), "ok"),
+            ("4", None, "undecodable"),
+            ("5", None, "undecodable"),
+            ("6", None, "undecodable"),
+            ("7", Some("full body 7"), "ok"),
+        ] {
+            let reply = helper.call(Token::Mail, "messages.get", json!({"id":id}), scope.clone());
+            assert_eq!(reply["value"]["item"]["body"], json!(body), "{id}: {reply}");
+            assert_eq!(reply["value"]["item"]["body_state"], state, "{id}: {reply}");
+        }
+        helper.close();
     }
 
     const BASE_CHAT: &str = "INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS');";

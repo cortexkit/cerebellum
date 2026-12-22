@@ -152,7 +152,7 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
 /// version a build could read (the commit being built, the index and the
 /// working tree) must keep the reviewed file mode and match the reviewed text
 /// apart from that one line; `readers_review_binding` decides what the line
-/// may look like.
+/// may look like and where it may sit.
 fn check_reviewed_release_script(commit: &str) -> Result<(), String> {
     let script = readers_review_binding::RELEASE_SCRIPT;
     let stale = |detail: &str| {

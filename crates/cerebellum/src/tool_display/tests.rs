@@ -979,6 +979,26 @@ async fn declarer_cache_rereads_an_answer_missing_the_binder_at_most_every_two_s
     assert_eq!(catalog.reads.load(Ordering::SeqCst), 3);
 }
 
+#[tokio::test(start_paused = true)]
+async fn automations_discovery_does_not_read_the_display_catalog() {
+    let planes = planes();
+    let catalog = CatalogDouble::new(&[]);
+    planes.routes.display.connect(catalog.clone());
+    let discovery = bind_scope_carrier(
+        &planes,
+        Principal::Reserved {
+            module_id: "basal".into(),
+        },
+        subc_protocol::RouteTarget::ToolProvider {
+            module_id: "cerebellum".into(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(discovery.header.ty, FrameType::Response);
+    assert_eq!(catalog.reads.load(Ordering::SeqCst), 0);
+}
+
 /// Occipital's restart on 17 Nov: another module's bind cached an answer read
 /// while the display module was away, and the display module bound a moment
 /// later. Its first bind must read the catalog again rather than wait out the
@@ -991,7 +1011,7 @@ async fn declarer_cache_restarted_display_module_is_admitted_on_its_first_bind()
     let other = bind_scope_carrier(
         &planes,
         Principal::Reserved {
-            module_id: "basal".into(),
+            module_id: "unlisted-vendor".into(),
         },
         subc_protocol::RouteTarget::ToolProvider {
             module_id: "cerebellum".into(),

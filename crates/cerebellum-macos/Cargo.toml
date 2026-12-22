@@ -74,6 +74,12 @@ path = "examples/disclaim_launch.rs"
 required-features = ["desk-probe"]
 
 [[example]]
+name = "desk_cover_window"
+path = "examples/desk_cover_window.rs"
+test = true
+required-features = ["computer-use", "desk-probe"]
+
+[[example]]
 name = "peer_identity"
 path = "examples/peer_identity.rs"
 required-features = ["desk-probe"]

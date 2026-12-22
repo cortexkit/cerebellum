@@ -6,7 +6,13 @@ use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+// The tests in this binary run in parallel. A shared clock reading could give
+// two of them the same folder, and then one copies onto the other's running
+// fixture (sharing violation), so each folder also takes its own number.
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
     child: Option<Child>,
@@ -33,8 +39,9 @@ fn image_mapping_child() {
 
 fn running_image() -> (Fixture, PathBuf) {
     let dir = PathBuf::from(r"\tmp").join(format!(
-        "cerebellum-image-mapping-{}-{}",
+        "cerebellum-image-mapping-{}-{}-{}",
         std::process::id(),
+        NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

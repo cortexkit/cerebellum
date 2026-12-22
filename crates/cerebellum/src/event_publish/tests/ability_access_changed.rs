@@ -4,7 +4,7 @@ use crate::ability_grants::{AbilityGrants, AccessState, GrantRow, Picks, Reach, 
 
 use super::*;
 
-const AGENT: &str = "agent_b1a9c546c33b84c9";
+const AGENT: &str = "agent_0000000000000a11";
 const ABILITY: &str = "@cortexkit/ability-calendar";
 
 fn grant_row(agent_id: &str) -> GrantRow {

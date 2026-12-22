@@ -378,7 +378,8 @@
               "body_state": {
                 "enum": [
                   "ok",
-                  "no_plain_text",
+                  "html",
+                  "no_text",
                   "not_downloaded",
                   "undecodable"
                 ],

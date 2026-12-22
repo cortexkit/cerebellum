@@ -531,14 +531,16 @@ mod tests {
             #[cfg(feature = "desk-probe")]
             last_owner_reply: None,
         };
-        let (timed_out, abandoned) = tokio::join!(
-            history.read(
-                &field,
-                Some(Instant::now() + std::time::Duration::from_millis(8))
-            ),
-            fixture.request(&field.peer, "GetRole"),
-        );
-        assert!(matches!(timed_out, Err(Error::Timeout)));
+        // Abandon the first read only after its request is on the queue. A
+        // short reply deadline would race the check before the send: on a
+        // slow runner the read timed out before sending anything.
+        let abandoned = tokio::select! {
+            biased;
+            request = fixture.request(&field.peer, "GetRole") => request,
+            reading = history.read(&field, None) => {
+                panic!("the unanswered read finished: {:?}", reading.map(|r| r.role))
+            }
+        };
 
         for sender in [":1.42", ":1.43"] {
             let answer = async {

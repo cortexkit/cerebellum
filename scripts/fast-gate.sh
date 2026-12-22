@@ -318,6 +318,7 @@ start_static_phase "test and script ck-* executions use ckdev names" \
 start_static_phase "only allowlisted .cortexkit paths are tracked" \
   bash -c 'scripts/check-cortexkit-layout.test.sh >/dev/null && scripts/check-cortexkit-layout.sh'
 start_static_phase "release manifest format ceilings" bash scripts/release/verify-assets.test.sh
+start_static_phase "Windows release CRT imports" python3 scripts/release/check-windows-crt.test.py
 # This proof builds format_versions, so it must not overlap another Cargo phase.
 run_serial_phase "format-floor gate proofs: scripts/lib/format-floor-gate.test.sh" scripts/lib/format-floor-gate.test.sh
 

@@ -397,6 +397,24 @@ fn read_identity(pid: u32) -> Result<CodeSigningIdentity, CodeSigningError> {
     identity_of_code(guest_for_pid(pid)?)
 }
 
+#[cfg(all(feature = "desk-probe", feature = "computer-use"))]
+pub(crate) fn process_signing_identifier(
+    pid: u32,
+    timeout: Duration,
+) -> Result<Option<String>, CodeSigningError> {
+    bounded(timeout, move || {
+        let code = guest_for_pid(pid)?;
+        let information = signing_information(&code)?;
+        // The identifier is a borrowed CFString and the dictionary owns it.
+        Ok(unsafe {
+            string_value(CFDictionaryGetValue(
+                information.get(),
+                kSecCodeInfoIdentifier,
+            ))
+        })
+    })
+}
+
 fn signing_information(code: &Owned) -> Result<Owned, CodeSigningError> {
     let mut information: CfDictionaryRef = std::ptr::null();
     // SAFETY: `code` is live; the output slot receives one owned dictionary.
