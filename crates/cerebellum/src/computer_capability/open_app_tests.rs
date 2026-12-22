@@ -764,6 +764,63 @@ async fn open_app_locked_screen_refuses_before_consent_or_launch() {
     assert!(desk.state().opens.is_empty());
 }
 
+/// Give the rig's plane one screen-lock state per reading.
+#[cfg(not(windows))]
+fn lock_after_readings(planes: &mut crate::Planes, states: Vec<Option<bool>>) {
+    let plane = planes.computer.as_mut().ok().and_then(Arc::get_mut);
+    let plane = plane.expect("the rig alone holds its plane");
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    plane.session_lock_for_test = Some(Arc::new(move || {
+        let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        states[index.min(states.len() - 1)]
+    }));
+}
+
+/// The screen locks between the person's answer and the launch: nothing is
+/// opened, and the reply says so.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn open_app_a_lock_after_consent_opens_nothing() {
+    let (mut planes, desk, _) = rig();
+    // Read when the call starts and again after the question.
+    lock_after_readings(&mut planes, vec![Some(false), Some(false), Some(true)]);
+    let (reply, questions) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
+    assert_eq!(reply["outcome"], "screen_locked", "{reply}");
+    assert_eq!(questions, 1);
+    assert!(desk.state().opens.is_empty());
+    assert!(
+        reply["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was done"),
+        "{reply}"
+    );
+}
+
+/// The screen locks while the opened app is still bringing up its window: the
+/// launch stands, and the reply says that the window may not be known.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn open_app_a_lock_while_it_opens_is_said_on_the_reply() {
+    let (mut planes, desk, _) = rig();
+    let opened = desk.clone();
+    let read = Arc::new(move || Some(!opened.state().opens.is_empty()));
+    let plane = planes.computer.as_mut().ok().and_then(Arc::get_mut);
+    plane
+        .expect("the rig alone holds its plane")
+        .session_lock_for_test = Some(read);
+    let (reply, _) = wire(&planes, "open_app", json!({"target":"Safari"})).await;
+    assert_eq!(reply["outcome"], "launched", "{reply}");
+    assert_eq!(desk.state().opens.len(), 1);
+    assert!(
+        reply["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("while the app was opening"),
+        "{reply}"
+    );
+}
+
 #[cfg(not(windows))]
 #[tokio::test]
 async fn open_app_partial_inventory_launches_a_unique_signer_approved_match() {

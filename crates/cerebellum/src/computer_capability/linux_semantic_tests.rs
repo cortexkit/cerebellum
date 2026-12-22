@@ -1308,6 +1308,46 @@ async fn linux_semantic_wait_reports_no_supported_session_after_same_bus_connect
     assert_wait_after_atspi_loss(AtspiLoss::Disconnected).await;
 }
 
+/// The person locks the screen while a wait polls the real accessibility bus.
+/// The element turns up only then, and the wait must neither report it nor run
+/// on to its timeout.
+#[tokio::test]
+async fn linux_semantic_wait_ends_when_the_screen_locks() {
+    for kind in [SessionKind::X11, SessionKind::Wayland] {
+        let bus = TestAtspiBus::start().await;
+        let editor = bus.app("Semantic Editor").await;
+        let (planes, desktop) = rig(kind, bus.selected.clone(), false);
+        wire_observing_consent(
+            &planes,
+            "read_state",
+            json!({"target":"Semantic Editor"}),
+            || {},
+        )
+        .await;
+        let baseline = editor.effects.polls.load(Ordering::SeqCst);
+        let lock = async {
+            poll_started(&editor.effects, baseline).await;
+            desktop.lock().await.as_mut().unwrap().locked = true;
+            editor.effects.ready.store(true, Ordering::SeqCst);
+        };
+        let (waited, ()) = tokio::join!(
+            wire(&planes, "wait", wait_args("Semantic Editor", 20_000)),
+            lock
+        );
+        assert_eq!(waited["outcome"], "screen_locked", "{waited}");
+        assert_eq!(waited["reason"], "screen_locked", "{waited}");
+        assert!(waited["attempts"].as_u64().unwrap() >= 1, "{waited}");
+        assert!(waited.get("evidence").is_none(), "{waited}");
+        assert!(
+            waited["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("this wait was running"),
+            "{waited}"
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum AtspiLoss {
     Replaced,

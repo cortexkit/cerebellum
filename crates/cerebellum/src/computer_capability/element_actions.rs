@@ -1812,22 +1812,26 @@ pub(crate) fn adopt(
 
 /// Whether a settle watches for the person's input while it polls.
 pub(crate) enum PersonWatch<'a> {
+    /// The settle always runs its course.
+    #[cfg(test)]
+    NotWatched,
+    /// The application is in front for this action. The closure is asked
+    /// before and after every read and answers `true` once the person has
+    /// acted; the settle then returns at once so the caller can restore.
+    Watched(&'a mut dyn FnMut() -> bool),
     /// The action did not bring the application to the front, so the
     /// person's input goes where they aim it and is left to the next person
     /// check. Each read keeps the ordinary read budget
     /// ([`ReadBounds::default`]): a shorter one returns partial trees from
     /// slow applications such as Finder, and a partial tree would show up as
     /// removed lines in the reply and become the next baseline.
-    NotWatched,
-    /// The application is in front for this action. The closure is asked
-    /// before and after every read and answers `true` once the person has
-    /// acted; the settle then returns at once so the caller can restore.
-    Watched(&'a mut dyn FnMut() -> bool),
-    /// Not in front, as [`Self::NotWatched`], but the call may be answered
-    /// while the settle runs. The closure is asked before and after every
-    /// read and answers `true` once the call has been stopped; the settle then
-    /// returns `None` without reading again, so an answered call's worker
-    /// does not keep its application marked busy.
+    ///
+    /// The call may be answered while the settle runs, or the screen may lock.
+    /// The closure is asked before and after every read and answers `true`
+    /// once either happened. The settle then returns `None` without reading
+    /// again or using the last read, so an answered call's worker does not
+    /// keep its application marked busy, and an interface the lock hides is
+    /// not taken for the action's effect.
     StopWhen(&'a dyn Fn() -> bool),
 }
 
@@ -1903,6 +1907,7 @@ pub(crate) fn settle_and_observe_view(
     let deadline = Instant::now() + bound;
     let watched = matches!(watch, PersonWatch::Watched(_));
     let mut person_acted = || match &mut watch {
+        #[cfg(test)]
         PersonWatch::NotWatched => false,
         PersonWatch::Watched(acted) => acted(),
         PersonWatch::StopWhen(stopped) => stopped(),
@@ -2420,7 +2425,7 @@ where
             let id = &parsed.element_ids[index];
             // Once the call has been answered, no later step starts: not its
             // press, and not the reads that would precede it.
-            if index > 0 && work.stopped() {
+            if index > 0 && work.must_end() {
                 reply = super::quarantine::stopped_before_dispatch_reply();
                 reply["stopped_at"] = json!(index + 1);
                 break;
@@ -2635,6 +2640,11 @@ where
                 later,
             )
             .await;
+        // Settled per press, so each step of a batch names its own end.
+        let work = super::quarantine::CallWork::current();
+        for reply in std::iter::once(&mut done.reply).chain(&mut done.later) {
+            work.settle_for_lock(ComputerCapability::PressElement, reply);
+        }
         admission.decorate(&mut done.reply);
         done
     }
@@ -2859,23 +2869,25 @@ where
                         input[field] = value.clone();
                     }
                 }
-                return super::web_replace::write_reply(
-                    Box::pin(self.serve_synthetic_prepared(
-                        capability,
-                        &input,
-                        super::ServeContext {
-                            cancel,
-                            identity,
-                            management,
-                            consent,
-                            grantee,
-                            clock,
-                            now_ms,
-                        },
-                        Some(replacement),
-                    ))
-                    .await,
-                );
+                let mut reply = Box::pin(self.serve_synthetic_prepared(
+                    capability,
+                    &input,
+                    super::ServeContext {
+                        cancel,
+                        identity,
+                        management,
+                        consent,
+                        grantee,
+                        clock,
+                        now_ms,
+                    },
+                    Some(replacement),
+                ))
+                .await;
+                // Before the keystroke evidence is folded into this row's
+                // fields, while the reply still says what was posted.
+                work.settle_for_lock(ComputerCapability::WriteText, &mut reply);
+                return super::web_replace::write_reply(reply);
             }
         }
         let foreground = match self
@@ -2989,7 +3001,7 @@ where
                     &grant,
                     settle,
                     sessions.zoom_expands_menus(&conversation_key, &grant, view.zoom.as_deref()),
-                    PersonWatch::NotWatched,
+                    PersonWatch::StopWhen(&|| work.screen_locked()),
                     None,
                     Some(&mut journal.effects),
                 );
@@ -3569,7 +3581,7 @@ where
             let observed = if reply["outcome"] == "completed" {
                 if let Some(toggle) = journal.toggle.as_mut() {
                     toggle.confirm(source.as_ref(), &grant, &handle, Duration::MAX, || {
-                        work.stopped()
+                        work.must_end()
                     });
                 }
                 let observed = settle_and_observe_view(
@@ -3583,7 +3595,7 @@ where
                         &grant,
                         view.zoom.as_deref(),
                     ),
-                    PersonWatch::NotWatched,
+                    PersonWatch::StopWhen(&|| work.screen_locked()),
                     Some(PressedElement {
                         element_id: &element_id,
                         handle: &handle,

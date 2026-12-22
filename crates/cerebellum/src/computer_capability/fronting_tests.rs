@@ -455,6 +455,7 @@ use cerebellum_computer::platform::{
 use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 
 mod background_pictures;
+mod screen_lock;
 
 const TARGET: u32 = 4242;
 const PREVIOUS: u32 = 100;
@@ -462,6 +463,12 @@ const THIRD: u32 = 300;
 const OUR_PID: i64 = 7;
 
 struct ScreenState {
+    /// The person locked the screen.
+    locked: bool,
+    /// Lock it once it has been read this many more times.
+    lock_after_readings: Option<usize>,
+    /// Lock it as soon as an application is brought forward.
+    lock_on_front: bool,
     pointer: pointer_tests::Script,
     now: u64,
     idle_ms: u64,
@@ -571,6 +578,9 @@ impl Screen {
         desk.state().frontmost = Some(PREVIOUS);
         Self {
             state: Arc::new(StdMutex::new(ScreenState {
+                locked: false,
+                lock_after_readings: None,
+                lock_on_front: false,
                 pointer: pointer_tests::Script::default(),
                 now: 0,
                 idle_ms: OBSERVED_DISPATCH_IDLE_MS + 500,
@@ -642,6 +652,7 @@ impl Screen {
             let mut state = self.state();
             state.log.push(format!("{who}:{pid}"));
             if pid == TARGET {
+                state.locked |= state.lock_on_front;
                 if let Some(delay) = state.front_delay_ms {
                     state.pending_front_at = Some(state.now + delay);
                     return true;
@@ -1308,7 +1319,13 @@ impl PlatformDriver for FakeDriver {
         })
     }
     fn session_locked(&self) -> Option<bool> {
-        Some(false)
+        let mut state = self.screen.state();
+        match state.lock_after_readings {
+            Some(0) => state.locked = true,
+            Some(left) => state.lock_after_readings = Some(left - 1),
+            None => {}
+        }
+        Some(state.locked)
     }
 }
 
