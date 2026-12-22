@@ -716,6 +716,41 @@ pub trait AppStateSource: Send + Sync {
         Err(ElementActionError::UnsupportedOnPlatform)
     }
 
+    /// Whether applications here have a macOS menu bar: the system's own Apple
+    /// menu comes first in it, menu items report their shortcut, and a menu can
+    /// be opened with a press on its title and closed again with
+    /// [`Self::cancel_menu`]. Everything that applies only to such a menu bar
+    /// asks this first, so other platforms make no extra reads for it.
+    fn has_macos_menu_bar(&self) -> bool {
+        false
+    }
+
+    /// The first of the element's children, read now; `Ok(None)` when it has
+    /// none.
+    fn first_child(
+        &self,
+        _element: &ElementHandle,
+    ) -> Result<Option<ElementHandle>, ElementActionError> {
+        Err(ElementActionError::UnsupportedOnPlatform)
+    }
+
+    /// The keyboard shortcut a menu item shows, or `None` when it cannot be
+    /// read.
+    fn menu_shortcut(&self, _item: &ElementHandle) -> Option<super::menu::MenuShortcut> {
+        None
+    }
+
+    /// Whether the menu under this title of the menu bar is open now. `None`
+    /// when it cannot be read.
+    fn menu_is_open(&self, _title: &ElementHandle) -> Option<bool> {
+        None
+    }
+
+    /// Ask an open menu to close without choosing anything in it.
+    fn cancel_menu(&self, _menu: &ElementHandle) -> Result<(), ElementActionError> {
+        Err(ElementActionError::UnsupportedOnPlatform)
+    }
+
     /// The element's live `AXEnabled`, read now rather than taken from an
     /// earlier read. `None` when it cannot be read, which a caller must treat
     /// as unknown, never as disabled.

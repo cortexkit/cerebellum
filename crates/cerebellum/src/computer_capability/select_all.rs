@@ -62,7 +62,7 @@ where
             }
             let mut seen = SeenMarks::read(source.as_ref(), &grant);
             seen.after_agent_input = true;
-            let element_id = match element_actions::adopt(&sessions, &identity.conversation_key, &grant, &focus.handle) {
+            let element_id = match element_actions::adopt(source.as_ref(), &sessions, &identity.conversation_key, &grant, &focus.handle) {
                 Ok(id) => id,
                 Err(reply) => return Some(keystrokes::refused_before_posting(reply)),
             };

@@ -100,7 +100,7 @@ A Fonso can also fill a sign-in form in its own browser from a login you saved i
 
 ### Choose background or foreground app use
 
-By default, Fonsos work in apps in the background, without bringing them to the front. Where an action needs the app in front (some shortcuts, or a picture of a covered window), the app comes forward briefly and your app comes back.
+By default, Fonsos work in apps in the background, without bringing them to the front. Where an action needs the app in front (some shortcuts, or a picture of a covered window), the app comes forward briefly and your app comes back. On macOS this includes many menu commands: you may see the app's menu open for a moment before the command runs.
 
 If you set `/computer_use/app_use` to `foreground`, Fonsos bring apps to the front and type into them. CortexKit asks you to confirm the change unless you already approved it in Settings. If you decline or don't answer, Fonsos keep working in the background.
 
@@ -185,7 +185,7 @@ No approval allows these:
   - macOS: Control-Command-Q, Shift-Command-Q, Option-Command-Esc, Shift-Command-Delete, and the same with Option and Shift added.
   - Windows: Windows+L, Ctrl+Alt+Delete, Ctrl+Alt+End and Windows+X, even with other modifier keys held.
   - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
-- **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep.
+- **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep. On macOS that covers the whole Apple menu in every app, and any menu item whose keyboard shortcut is one of the refused key combinations, in any language.
 - **Typing into password and payment card fields** in a browser, and into password fields in an app. A Fonso asks you to enter those yourself, or hands you the sign-in page.
 - **The CortexKit desktop app** on every platform, and iPhone Mirroring on macOS, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
 - **Pages that aren't web pages**, such as `file://` and `chrome://` addresses.
