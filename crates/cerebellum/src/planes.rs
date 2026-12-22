@@ -265,17 +265,20 @@ impl Planes {
             management.email_rules = crate::email_rules::Store::production();
             management.ability_grants = crate::ability_grants::AbilityGrants::production()
                 .ok()
-                .map(Arc::new);
-            #[cfg(organizer_changes_reviewed)]
-            if management
-                .ability_grants
-                .as_ref()
-                .is_some_and(|grants| grants.has_machine_identity())
-            {
-                management.ability_changes = cerebellum_core::platform_dirs::data_home()
-                    .as_deref()
-                    .map(crate::ability_changes::store::Store::open);
-            }
+                .map(|grants| {
+                    #[cfg(organizer_changes_reviewed)]
+                    let grants = {
+                        if grants.has_machine_identity() {
+                            management.ability_changes =
+                                cerebellum_core::platform_dirs::data_home()
+                                    .as_deref()
+                                    .map(crate::ability_changes::store::Store::open)
+                                    .map(Arc::new);
+                        }
+                        grants.with_organizer_changes(management.ability_changes.clone())
+                    };
+                    Arc::new(grants)
+                });
         }
         let management = Arc::new(match agent_grants {
             Some(grants) => management.with_agent_grants(grants),

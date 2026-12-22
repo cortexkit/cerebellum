@@ -543,7 +543,7 @@ pub struct ManagementPlane {
         dead_code,
         reason = "Organizer settings and change calls will use the startup store"
     )]
-    pub(crate) ability_changes: Option<crate::ability_changes::store::Store>,
+    pub(crate) ability_changes: Option<Arc<crate::ability_changes::store::Store>>,
     pub(crate) email_rules: crate::email_rules::Store,
     pub(crate) email_computer: OnceLock<crate::email_rules::ComputerReader>,
     #[cfg(any(test, app_commands_test_support))]

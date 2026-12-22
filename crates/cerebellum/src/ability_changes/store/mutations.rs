@@ -1,0 +1,286 @@
+use cerebellum_ability::changes::approval::{RuleKey, SaveExpectation};
+use cerebellum_ability::changes::target::GrantGeneration;
+use sha2::{Digest, Sha256};
+
+use super::{LockedStore, SaveError, StoreState};
+use crate::ability_changes::image::{Labels, OptIn, Rule, StoredAbility, StoredKey};
+use crate::ability_grants::GrantRow;
+
+#[cfg(test)]
+mod tests;
+
+const RULE_PREFIX: &str = "change-rule-";
+
+pub(crate) fn is_rule_id(id: &str) -> bool {
+    id.starts_with(RULE_PREFIX)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GrantMutation {
+    Replace,
+    Revoke,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum RuleSaveError {
+    StaleGrant,
+    AlreadyPresent,
+    Store(SaveError),
+}
+
+impl<Live: Fn() -> bool> LockedStore<'_, Live> {
+    /// `grant` must come from the live grant store (locked after the change
+    /// store for a commit), not from an offer or an invocation's saved copy.
+    pub(crate) fn live_opt_in(
+        &self,
+        grant: &GrantRow,
+    ) -> Result<Option<GrantGeneration>, SaveError> {
+        let pair = grant_pair(grant)?;
+        let digest = grant_digest(grant)?;
+        if self
+            .storage
+            .owed_withdrawals
+            .contains(&(pair.0.to_owned(), pair.1))
+        {
+            return Err(SaveError::Unavailable);
+        }
+        let Some(image) = self.image() else {
+            return if self.state() == StoreState::Fresh && (self.request_live)() {
+                Ok(None)
+            } else {
+                Err(SaveError::Unavailable)
+            };
+        };
+        Ok(image.opt_ins.iter().find_map(|row| {
+            (row.pair() == pair && row.grant_digest == digest)
+                .then_some(GrantGeneration(row.generation))
+        }))
+    }
+
+    /// Returns only rules bound to the live opt-in on this computer. Labels
+    /// are carried to the caller for display and never used to find a rule.
+    pub(crate) fn live_rules(
+        &self,
+        grant: &GrantRow,
+        computer: &str,
+    ) -> Result<Vec<&Rule>, SaveError> {
+        let Some(generation) = self.live_opt_in(grant)? else {
+            return Ok(Vec::new());
+        };
+        let pair = grant_pair(grant)?;
+        Ok(self
+            .image()
+            .ok_or(SaveError::Unavailable)?
+            .rules
+            .iter()
+            .filter(|row| {
+                row.key.pair() == pair
+                    && row.key.generation == generation.0
+                    && row.key.caller.computer == computer
+            })
+            .collect())
+    }
+
+    /// The caller has rechecked the grant stamps while holding both locks.
+    /// Replacements need a durable withdrawal before the grant write; a
+    /// revocation proceeds even if the old opt-in could not be removed from
+    /// disk, because removing the grant makes that opt-in unusable.
+    pub(crate) fn with_grant_mutation<T>(
+        &mut self,
+        pairs: &[(&str, StoredAbility)],
+        kind: GrantMutation,
+        void: impl FnOnce(),
+        commit_grants: impl FnOnce() -> T,
+    ) -> Result<T, SaveError> {
+        if !(self.request_live)() {
+            return Err(SaveError::Unavailable);
+        }
+        // A durable empty image already withdrew every pair, even if the
+        // format floor still prevents ordinary edits to the store.
+        if !std::mem::take(&mut self.emptied) {
+            let withdrawal = self.withdraw_grants(pairs, void);
+            if matches!(kind, GrantMutation::Replace) {
+                withdrawal?;
+            }
+        }
+        if !(self.request_live)() {
+            return Err(SaveError::Unavailable);
+        }
+        Ok(commit_grants())
+    }
+
+    /// One replacement for the whole batch. Remove dead rows too: a grant
+    /// with the same digest must not make an old opt-in live again.
+    fn withdraw_grants(
+        &mut self,
+        pairs: &[(&str, StoredAbility)],
+        void: impl FnOnce(),
+    ) -> Result<(), SaveError> {
+        for &(agent, ability) in pairs {
+            self.storage
+                .owed_withdrawals
+                .insert((agent.into(), ability));
+        }
+        void();
+        if self.state() != StoreState::Fresh {
+            let mut next = self.image().ok_or(SaveError::Unavailable)?.clone();
+            let count = next.opt_ins.len();
+            next.opt_ins.retain(|row| !pairs.contains(&row.pair()));
+            next.rules.retain(|row| !pairs.contains(&row.key.pair()));
+            if count != next.opt_ins.len() {
+                self.save(next)?;
+            }
+        }
+        for &(agent, ability) in pairs {
+            self.storage
+                .owed_withdrawals
+                .remove(&(agent.into(), ability));
+        }
+        Ok(())
+    }
+
+    /// Enable after the grant write is durable, using its saved rows (which
+    /// include the machine identity assigned by the grant store).
+    pub(crate) fn enable_grants(
+        &mut self,
+        grants: &[&GrantRow],
+        now_ms: u64,
+    ) -> Result<(), SaveError> {
+        if grants.is_empty() {
+            return Ok(());
+        }
+        let mut next = match self.state() {
+            StoreState::Fresh if (self.request_live)() => Default::default(),
+            _ => self.image().ok_or(SaveError::Unavailable)?.clone(),
+        };
+        for grant in grants {
+            let (agent_id, ability) = grant_pair(grant)?;
+            if next
+                .opt_ins
+                .iter()
+                .any(|row| row.pair() == (agent_id, ability))
+                || self
+                    .storage
+                    .owed_withdrawals
+                    .contains(&(agent_id.to_owned(), ability))
+            {
+                return Err(SaveError::Unavailable);
+            }
+            let grant_digest = grant_digest(grant)?;
+            let generation = self
+                .allocate_generation(now_ms)
+                .ok_or(SaveError::Unavailable)?;
+            next.opt_ins.push(OptIn {
+                agent_id: agent_id.into(),
+                ability,
+                generation,
+                grant_digest,
+            });
+        }
+        self.save(next)
+    }
+
+    /// A completed change may add the exact rule it was offered only under
+    /// the original generation, and only if nobody has saved that key since.
+    pub(crate) fn save_rule(
+        &mut self,
+        grant: &GrantRow,
+        computer: &str,
+        key: &RuleKey,
+        expect: SaveExpectation,
+        labels: Labels,
+        now_ms: u64,
+    ) -> Result<Rule, RuleSaveError> {
+        use RuleSaveError::{AlreadyPresent, StaleGrant, Store};
+        let SaveExpectation::Absent = expect;
+        let stored = StoredKey::from_rule_key(key)
+            .filter(StoredKey::valid)
+            .ok_or(StaleGrant)?;
+        if stored.pair() != grant_pair(grant).map_err(Store)?
+            || stored.caller.computer != computer
+            || self.live_opt_in(grant).map_err(Store)? != Some(key.generation())
+        {
+            return Err(StaleGrant);
+        }
+        let mut next = self.image().ok_or(Store(SaveError::Unavailable))?.clone();
+        if next.rules.iter().any(|row| row.key == stored) {
+            return Err(AlreadyPresent);
+        }
+        // Use the same durable high-water mark to ensure a deleted and
+        // recreated rule at the same key never gets its old version.
+        let version = self
+            .allocate_generation(now_ms)
+            .ok_or(Store(SaveError::Unavailable))?;
+        let id = random_rule_id(version).map_err(Store)?;
+        if next.rules.iter().any(|row| row.id == id) {
+            return Err(Store(SaveError::Unavailable));
+        }
+        let row = Rule {
+            id,
+            rule_version: version,
+            created_at_ms: now_ms,
+            key: stored,
+            labels,
+        };
+        next.rules.push(row.clone());
+        self.save(next).map_err(Store)?;
+        Ok(row)
+    }
+
+    /// Remove only the named row, never a later rule for the same key. The
+    /// callback captures affected attempts and handoffs before unlocking.
+    pub(crate) fn remove_rule(
+        &mut self,
+        id: &str,
+        withdraw: impl FnOnce(&Rule),
+    ) -> Result<bool, SaveError> {
+        if self.state() == StoreState::Fresh && (self.request_live)() {
+            return Ok(false);
+        }
+        let mut next = self.image().ok_or(SaveError::Unavailable)?.clone();
+        let Some(index) = next.rules.iter().position(|row| row.id == id) else {
+            return Ok(false);
+        };
+        let row = next.rules.remove(index);
+        withdraw(&row);
+        self.save(next)?;
+        Ok(true)
+    }
+}
+
+fn grant_pair(grant: &GrantRow) -> Result<(&str, StoredAbility), SaveError> {
+    let ability = StoredAbility::for_grant(&grant.ability).ok_or(SaveError::Unavailable)?;
+    Ok((&grant.agent_id, ability))
+}
+
+// Serialize an explicit binding rather than the whole grant row, so adding a
+// field to the grant file can't silently change what a saved opt-in means.
+// An older build doesn't clear opt-ins. If it recreates the same grant after
+// its clock was reset to the exact same millisecond, the rows are indistinguishable.
+fn grant_digest(grant: &GrantRow) -> Result<String, SaveError> {
+    let machine = grant
+        .machine_uuid
+        .as_deref()
+        .ok_or(SaveError::Unavailable)?;
+    let binding = serde_json::to_vec(&(
+        "cerebellum.organizer-grant.v1",
+        &grant.agent_id,
+        &grant.ability,
+        machine,
+        &grant.picks,
+        &grant.reach_digest,
+        grant.granted_at_ms,
+    ))
+    .map_err(|_| SaveError::Unavailable)?;
+    Ok(format!("sha256:{:x}", Sha256::digest(binding)))
+}
+
+fn random_rule_id(version: u64) -> Result<String, SaveError> {
+    let mut random = [0; 16];
+    getrandom::getrandom(&mut random).map_err(|_| SaveError::Unavailable)?;
+    let mut digest = Sha256::new();
+    digest.update(b"cerebellum.organizer-rule-id.v1");
+    digest.update(version.to_be_bytes());
+    digest.update(random);
+    Ok(format!("{RULE_PREFIX}{:x}", digest.finalize()))
+}
