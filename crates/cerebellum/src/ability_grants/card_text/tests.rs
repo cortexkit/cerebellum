@@ -111,6 +111,7 @@ fn store_labels_reserve_source_names_and_disambiguate_in_source_order() {
                 label: (*label).into(),
                 account: account.map(str::to_owned),
                 kind: None,
+                detail: None,
             })
             .collect::<Vec<_>>();
         store_options(&choices)

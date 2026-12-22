@@ -99,6 +99,7 @@ fn choice(id: &str) -> ScopeChoice {
         label: format!("Calendar {id}"),
         account: None,
         kind: None,
+        detail: None,
     }
 }
 
@@ -844,4 +845,59 @@ async fn unanswered_and_settled_offers_expire_on_separate_clocks() {
             .await,
         Err(FilingError::Desk(Ending::NoCard(NoCard::AbilityCardBusy)))
     ));
+}
+
+#[tokio::test]
+async fn an_exclusive_option_must_be_the_only_pick_in_its_section() {
+    let reach = crate::ability_grants::Reach {
+        apps: vec![],
+        sites: vec![],
+        stores: vec![Token::Messages.as_str().into()],
+    };
+    let choice = |id: &str, label: &str| ScopeChoice {
+        id: id.into(),
+        label: label.into(),
+        account: None,
+        kind: None,
+        detail: None,
+    };
+    let offered = card_picks::build(
+        &reach,
+        Platform::MacOs,
+        |_| None,
+        |_| {
+            ready(Ok(vec![
+                choice("p:bob", "Bob"),
+                choice("all", "All chats"),
+                choice("p:ada", "Ada"),
+            ]))
+        },
+    )
+    .await
+    .unwrap();
+    let section = &offered.card_picks.sections[0];
+    let [all, ada, bob] = [0, 1, 2].map(|index| section.options[index].id.clone());
+    assert_eq!(section.exclusive, std::slice::from_ref(&all));
+    let pick = |ids: &[&String]| {
+        let ids = ids.iter().map(|id| (*id).clone()).collect();
+        map_picks(&offered, &[("conversation".to_owned(), ids)].into())
+            .map(|picks| picks.stores[Token::Messages.as_str()].clone())
+    };
+    assert_eq!(pick(&[&all]), Ok(vec!["all".to_owned()]));
+    assert_eq!(
+        pick(&[&ada, &bob]),
+        Ok(vec!["p:ada".to_owned(), "p:bob".to_owned()])
+    );
+    for conflict in [vec![&all, &ada], vec![&bob, &all], vec![&ada, &all, &bob]] {
+        assert_eq!(pick(&conflict), Err(Settlement::ExclusiveConflict));
+    }
+    // An id the offer never made stays a plain refusal.
+    let unknown = "not-offered".to_owned();
+    assert_eq!(pick(&[&all, &unknown]), Err(Settlement::NotOffered));
+    // The turn-on card's refusal names the same reason as the grant's.
+    assert_eq!(
+        CallAnswer::Denied(Some(Settlement::ExclusiveConflict)).denial_reply(),
+        Some(json!({"outcome":"consent_denied","grant":"ability",
+            "detail":{"reason":"exclusive_conflict"}}))
+    );
 }

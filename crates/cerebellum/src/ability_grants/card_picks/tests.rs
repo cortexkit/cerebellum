@@ -138,6 +138,7 @@ async fn every_choice_section_serializes_its_singular_item_noun() {
                 label: "Work".into(),
                 kind: None,
                 account: None,
+                detail: None,
             }]))
         },
     )
@@ -206,6 +207,7 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
                 label: "Work".into(),
                 kind: None,
                 account: Some("Account".into()),
+                detail: None,
             }]))
         },
     )
@@ -268,6 +270,7 @@ async fn duplicate_store_options_refuse_the_whole_offer() {
         label: label.into(),
         account: None,
         kind: None,
+        detail: None,
     };
     let error = build(
         &reach,
@@ -315,6 +318,7 @@ async fn digest_ignores_the_display_only_item_noun() {
                 label: "Work".into(),
                 kind: None,
                 account: None,
+                detail: None,
             }]))
         },
     )
@@ -371,6 +375,7 @@ async fn every_item_noun_matches_cingulates_grammar() {
                 label: "Work".into(),
                 kind: None,
                 account: None,
+                detail: None,
             }]))
         },
     )
@@ -395,4 +400,108 @@ async fn every_item_noun_matches_cingulates_grammar() {
             "noun {noun:?} has no leading, trailing or doubled spaces",
         );
     }
+}
+
+#[tokio::test]
+async fn a_covering_store_section_offers_all_first_preselected_exclusive_and_searchable() {
+    let reach = Reach {
+        stores: vec![
+            Token::Messages.as_str().into(),
+            Token::Calendar.as_str().into(),
+        ],
+        ..reach()
+    };
+    let choice = |id: &str, label: &str, detail: Option<&str>| ScopeChoice {
+        id: id.into(),
+        label: label.into(),
+        kind: None,
+        account: None,
+        detail: detail.map(str::to_owned),
+    };
+    let offer = build(
+        &reach,
+        Platform::MacOs,
+        |_| None,
+        |token| {
+            ready(Ok(match token {
+                Token::Messages => vec![
+                    choice("p:zed", "zed", Some("+15550000001")),
+                    choice("h:+15550000002", "+15550000002", None),
+                    choice("all", "All chats", None),
+                    choice("p:ada", "Ada", Some("ada@example.com, (555) 123-4567")),
+                ],
+                _ => vec![choice("work", "Work", None)],
+            }))
+        },
+    )
+    .await
+    .unwrap();
+    let id = |source: &str| store_option_id(Token::Messages, source);
+    let section = |key: &str| {
+        json!(offer
+            .card_picks
+            .sections
+            .iter()
+            .find(|section| section.key == key)
+            .unwrap())
+    };
+    assert_eq!(
+        section("conversation"),
+        json!({
+            "key":"conversation", "kind":"ability.store.conversation",
+            "label":"Chats it may read", "min":0, "max":4, "item_noun":"conversation",
+            "default":[id("all")], "exclusive":[id("all")], "searchable":true,
+            "empty":"No chats yet.",
+            "options":[
+                {"id":id("all"), "label":"All chats"},
+                {"id":id("h:+15550000002"), "label":"+15550000002"},
+                {"id":id("p:ada"), "label":"Ada", "detail":"ada@example.com, (555) 123-4567"},
+                {"id":id("p:zed"), "label":"zed", "detail":"+15550000001"}
+            ]
+        })
+    );
+    // A container section carries none of the optional members.
+    let calendar = section("calendar");
+    for member in ["default", "exclusive", "searchable", "empty"] {
+        assert!(calendar.get(member).is_none(), "{member}");
+    }
+    assert!(calendar["options"][0].get("detail").is_none());
+}
+
+#[tokio::test]
+async fn a_covering_store_section_never_offers_more_than_a_thousand_options() {
+    let reach = Reach {
+        stores: vec![Token::Messages.as_str().into()],
+        ..reach()
+    };
+    let offer = build(
+        &reach,
+        Platform::MacOs,
+        |_| None,
+        |_| {
+            ready(Ok((0..1_500)
+                .map(|n| ScopeChoice {
+                    id: format!("h:{n:04}"),
+                    label: format!("{n:04}"),
+                    kind: None,
+                    account: None,
+                    detail: None,
+                })
+                .chain([ScopeChoice {
+                    id: "all".into(),
+                    label: "All chats".into(),
+                    kind: None,
+                    account: None,
+                    detail: None,
+                }])
+                .collect()))
+        },
+    )
+    .await
+    .unwrap();
+    let section = &offer.card_picks.sections[0];
+    assert_eq!(section.options.len(), MAX_SECTION_OPTIONS);
+    assert_eq!(section.max, MAX_SECTION_OPTIONS);
+    assert_eq!(section.options[0].label, "All chats");
+    assert_eq!(section.options[MAX_SECTION_OPTIONS - 1].label, "0998");
 }

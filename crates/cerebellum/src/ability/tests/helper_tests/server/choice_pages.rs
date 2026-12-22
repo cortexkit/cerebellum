@@ -109,6 +109,7 @@ fn choice(id: impl Into<String>, label: impl Into<String>, account: Option<Strin
         label: label.into(),
         kind: None,
         account,
+        detail: None,
     }
 }
 

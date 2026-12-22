@@ -220,6 +220,7 @@ impl ReadAccess for Access {
                 label: s.label,
                 account: s.account,
                 kind: (token == Token::Contacts).then_some(GroupKind::Account),
+                detail: None,
             })
             .collect())
     }

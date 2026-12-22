@@ -62,6 +62,45 @@ for example, “Choose at least one calendar first.” The Cingulate card's
 greyed Allow reads “Choose at least one calendar first.” The noun is display
 only and is not part of `picks_digest`.
 
+## Optional section and option members
+
+A section or option may carry these members. Each is absent unless it applies,
+so a reader that ignores them still works, and `picks_digest` covers them only
+when present.
+
+- Section `default` (array of option IDs): preselect these only when the
+  grant has no `picks` member for this section's key. An empty list in
+  `picks` means nothing is preselected.
+- Section `exclusive` (array of option IDs): an option that must be the only
+  pick in its own section; picks in other sections don't count. A grant or a
+  turn-on card answer that names one together with any other option of that
+  section is refused with `invalid_request` and
+  `detail.reason: "exclusive_conflict"` (the card's refusal is
+  `consent_denied` with the same reason).
+- Section `searchable: true`: the section can be long; filter `options`
+  locally by `label` and `detail`.
+- Section `empty` (string): show it when `options` has no person entries, for
+  Messages "No chats yet."
+- Option `detail` (string): a second line under the label.
+
+`options` are in display order. A section never offers more than 1,000
+options.
+
+## Messages
+
+Messages offers one section, `conversation` ("Chats it may read"), with
+"All chats" first (in `default` and `exclusive`), then one option per person
+the Mac has chats with, sorted by name: a Contacts card labelled with its name
+and with the card's matching phone numbers and email addresses in `detail`, or
+a number or address on no card, labelled with itself. The section is
+`searchable` and its `empty` text is "No chats yet.". `management/messages/`
+records, with synthetic people, a `choices` reply with 300 people, a grant of
+"All chats" (`grant.all`), a grant of three people (`grant.people`), the
+`exclusive_conflict` refusal of "All chats" picked with a person, and an
+old-reader control: `choices.old-reader` is the same reply without
+`default`, `exclusive`, `searchable`, `empty` and `detail`, and
+`grant.old-reader` is a grant of two people built from it, which succeeds.
+
 The parameter and pick refusals have request and reply files with the same
 stem. `missing_ability` gives `ability_unknown` when there was no grant and
 `ability_not_installed` when removal clears a saved grant. `retired_method`

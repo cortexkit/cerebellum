@@ -42,6 +42,7 @@ async fn entries_pin_the_reader_policy_shape_identity_and_counts() {
                 label: "label-secret".into(),
                 account: None,
                 kind: None,
+                detail: None,
             }],
             ..Default::default()
         },
@@ -134,6 +135,7 @@ async fn planted_content_and_private_container_ids_never_reach_entries() {
                         label: MARKER.into(),
                         account: None,
                         kind: (token == Token::Contacts).then_some(GroupKind::Group),
+                        detail: None,
                     }],
                     ..Default::default()
                 },

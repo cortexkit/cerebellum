@@ -24,6 +24,8 @@ struct Choice {
     kind: Option<GroupKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -53,6 +55,7 @@ pub(super) fn choice_page(
         mut label,
         kind,
         mut account,
+        mut detail,
     } in source()?
     {
         if validate_id("id", &id).is_err() {
@@ -66,11 +69,15 @@ pub(super) fn choice_page(
         if let Some(account) = &mut account {
             caps::cut_string(account, CHOICE_LABEL_BYTES);
         }
+        if let Some(detail) = &mut detail {
+            caps::cut_string(detail, CHOICE_LABEL_BYTES);
+        }
         choices.push(Choice {
             id,
             label,
             kind,
             account,
+            detail,
         });
     }
     choices.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));

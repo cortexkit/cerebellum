@@ -1,0 +1,1 @@
+{"method":"ability_access.grant","params":{"ability":"@cortexkit/ability-messages","agent_id":"settings-agent","picks":{"conversation":["se69e04177267f5cd5543155a","sa2a781c46d8fa9d4a7e0a4c1","sfc7c07787e32dfef7c0aa7ea"]},"reach_digest":"sha256:79aaa132ad47daf1b09c93663066b4d29d1f58d53edcdaf96f5859f44398a5fd"}}

@@ -1,3 +1,4 @@
+mod messages;
 mod paired_recordings;
 
 use super::*;
@@ -161,6 +162,7 @@ async fn parameter_and_pick_refusals_match_the_wire_samples() {
             label: format!("Calendar {id}"),
             account: None,
             kind: None,
+            detail: None,
         })
         .collect();
     sample(&f, "too_many_picks", "too_many_picks").await;
