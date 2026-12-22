@@ -1240,7 +1240,12 @@ async fn live_module_starts_with_a_start_lock_it_cannot_make_private() {
     let mut client = connect_client(&connection).await;
     managed_settings::record_phase("waiting for module registration in the catalog");
     wait_for_cerebellum_catalog(&mut client).await;
-    assert_eq!(private_state_failures(&mut client).await, 1);
+    let failures = private_state_failures(&mut client).await;
+    // An elevated user can have ways left to make the file private. Then health
+    // has nothing to report, so read the file itself for the number to expect.
+    let open = cortexkit_lease::verify_private(&lock).is_err();
+    assert!(open || given, "the setup must keep the lock from being private");
+    assert_eq!(failures, usize::from(open));
     drop(client);
     daemon.stop().await;
 }
