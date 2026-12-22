@@ -1,6 +1,8 @@
 // Separate test binary: re-executes itself with fenced homes for the embedded daemon.
 #![cfg(all(feature = "bridge-test-identities", any(target_os = "linux", windows)))]
 
+#[path = "bridge_peer_ci/discarded_tabs.rs"]
+mod discarded_tabs;
 #[path = "support/managed_settings.rs"]
 mod managed_settings;
 #[path = "bridge_peer_ci/navigation_guard.rs"]
@@ -56,6 +58,10 @@ async fn signed_listener_round_trips_with_real_extension() {
     println!("host_accepted epoch={epoch}; extension status round trip completed");
     if let Ok(url) = std::env::var("CK_BRIDGE_CI_TAB_RETURN_URL") {
         tab_return::returns_one_handed_tab(&bridge, &coord, &url, epoch).await;
+        return;
+    }
+    if let Ok(url) = std::env::var("CK_BRIDGE_CI_DISCARD_URL") {
+        discarded_tabs::keep_their_handles_and_claims(&bridge, &coord, &url, epoch).await;
         return;
     }
     // The guard fixture leaves rules armed after its delayed popup click. Run

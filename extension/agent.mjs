@@ -17,6 +17,9 @@ import { notInGroup } from "./tabs.mjs";
 // How long a read waits for a discarded tab's page. It is part of the time
 // cerebellum waits for the plan's attachment, so it stays well below that.
 const DISCARDED_LOAD_MS = 2500;
+// How long Chrome may take to begin a load from the tab's history. It took
+// under 50 ms in Chrome 159.
+const HISTORY_LOAD_MS = 250;
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
 
@@ -495,15 +498,37 @@ export class Agent {
   // Chrome does that on its own only when the person opens the tab. A read
   // loads it in the background. Input needs an earlier read of the same page,
   // so it never does; that read can't have happened.
+  //
+  // The page comes from the tab's history, as when the person opens the tab,
+  // so it may be the copy in Chrome's cache. tabs.reload would ask before it
+  // sends a form again, and Chrome brings the tab forward for that question.
+  // It is only used where the history can't load the page. With its
+  // WebContentsDiscard feature, Chrome 159 keeps an empty frame in a discarded
+  // tab. Asked to load such a tab from its history, it loads nothing, and the
+  // tab then stays empty even after it comes forward, so don't ask.
   async loadDiscarded(state, tab) {
     if (!tab?.discarded || state.plan.interaction_epoch !== undefined) return;
     const until = performance.now() + DISCARDED_LOAD_MS;
-    await bounded(this.chrome.tabs.reload(state.tabId), "attach", DISCARDED_LOAD_MS);
+    const poll = async (waiting, end) => {
+      do {
+        await new Promise(resolve => setTimeout(resolve, 25));
+        tab = await this.guard(state);
+      } while (waiting() && performance.now() < end);
+    };
+    const ask = answer => bounded(answer, "attach", DISCARDED_LOAD_MS / 3);
+    const send = (method, params) => ask(this.chrome.debugger.sendCommand({ tabId: state.tabId }, method, params));
+    const frames = await ask(this.chrome.webNavigation.getAllFrames({ tabId: state.tabId })).catch(() => null);
+    const history = frames?.length === 0 && await send("Page.getNavigationHistory", {}).catch(() => null);
+    const entry = history && history.entries?.[history.currentIndex];
+    // The person may have opened the tab meanwhile, which loads it too.
+    tab = await this.guard(state);
+    if (tab.discarded && entry && entry.url === tab.url) {
+      await send("Page.navigateToHistoryEntry", { entryId: entry.id }).catch(() => {});
+      await poll(() => tab.discarded, performance.now() + HISTORY_LOAD_MS);
+    }
+    if (tab.discarded) await bounded(this.chrome.tabs.reload(state.tabId), "attach", Math.max(1, until - performance.now()));
     // A page still loading at the end is read as it is, like any other.
-    do {
-      await new Promise(resolve => setTimeout(resolve, 25));
-      tab = await this.guard(state);
-    } while ((tab.discarded || tab.status !== "complete") && performance.now() < until);
+    if (tab.discarded || tab.status !== "complete") await poll(() => tab.discarded || tab.status !== "complete", until);
   }
 
   async prepare(route, command, epoch) {
@@ -522,10 +547,10 @@ export class Agent {
         const { tabId, record } = await this.tabs.resolve(plan.tab);
         state.tabId = tabId;
         state.tabRecord = record;
-        await this.loadDiscarded(state, await this.guard(state));
+        await this.guard(state);
         if (this.pendingAttaches.size) throw new Refusal("debugger_busy", "wait for debugger cleanup, then read again");
         state.attachSettled = false;
-        // Attach is not dispatch: no Page, Runtime or Input commands run here.
+        // Attach is not dispatch: none of the plan's commands run here.
         // A late attach completion still detaches even after timeout/cancellation.
         probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "attach_start" });
         const pending = this.attach(state).then(async () => {
@@ -547,7 +572,7 @@ export class Agent {
           if (error instanceof Refusal && error.reason !== "attach_deadline") throw error;
           throw attachRefusal(error);
         }
-        await this.guard(state);
+        await this.loadDiscarded(state, await this.guard(state));
       }
       return state;
     } catch (error) {
