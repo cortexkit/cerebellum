@@ -1247,6 +1247,8 @@ pub struct BundleSignature {
     pub team_id: Option<String>,
     pub designated_requirement: Option<String>,
     pub apple_anchored: bool,
+    /// The publisher named by the checked signature, if it names one.
+    pub publisher: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

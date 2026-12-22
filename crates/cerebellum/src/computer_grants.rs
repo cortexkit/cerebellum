@@ -593,6 +593,12 @@ pub trait AppCode: Send + Sync {
     /// earlier: `Ok(false)` when it was read and does not.
     fn satisfies(&self, designated_requirement: &str) -> Result<bool, AppIdentityUnreadable>;
 
+    /// Who published the application and where it comes from, for its card. An
+    /// unknown publisher when that can't be read.
+    fn provenance(&self) -> AppProvenance {
+        AppProvenance::default()
+    }
+
     /// The exact running process an approval can cover when it cannot outlive
     /// the app. No binding means ordinary signer-based grant policy applies.
     #[cfg(any(windows, test))]
@@ -644,6 +650,12 @@ impl AppCode for SignedByFixtureTeam {
     fn satisfies(&self, designated_requirement: &str) -> Result<bool, AppIdentityUnreadable> {
         Ok(designated_requirement == self.identity()?.designated_requirement)
     }
+    fn provenance(&self) -> AppProvenance {
+        AppProvenance {
+            publisher: Some("Fixture Publisher".into()),
+            identifier: None,
+        }
+    }
 }
 
 /// Which grant a call needs.
@@ -653,7 +665,9 @@ pub enum GrantNeed {
     App {
         bundle_identity: String,
         /// What the person sees the application called: its running name, or
-        /// the bundle identity when no name could be read.
+        /// the bundle identity when no name could be read. The application
+        /// chooses its name, so this is always the cleaned one, without
+        /// anything added to it.
         display_name: String,
         /// The code of the process the call resolved, which a grant is
         /// recorded against and checked against.
@@ -2885,13 +2899,20 @@ fn question_body_for_scope(
         vec![]
     };
     match need {
-        GrantNeed::App { .. } => {
+        GrantNeed::App {
+            bundle_identity,
+            code,
+            ..
+        } => {
+            facts.push(code.provenance().fact(bundle_identity));
             facts.push(Fact::new("Covers", "Reading and acting inside this app."));
         }
         GrantNeed::Takeover => {
             const WHOLE_SCREEN: &str = "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen.";
             #[cfg(not(takeover_timed_approval_reviewed))]
             let covers = WHOLE_SCREEN.to_owned();
+            #[cfg(takeover_timed_approval_reviewed)]
+            facts.extend(timed_takeover.map(timed_takeover::Question::provenance));
             #[cfg(takeover_timed_approval_reviewed)]
             let covers = timed_takeover
                 .map(timed_takeover::Question::disclosure)
@@ -2931,7 +2952,7 @@ fn question_body_for_scope(
 /// process that still satisfies the signing identity read at ask time, so the
 /// signer is named too: `team_id` as an "always" record stores it, or
 /// `apple_anchored: true` for Apple's own applications, which have no Team ID.
-/// The display name stays in the card's label.
+/// The display name stays in the card's label, and the publisher in a fact.
 /// A takeover grant hands over the machine's real pointer and keyboard.
 fn grant_scope(need: &GrantNeed, identity: Option<&AppIdentity>) -> crate::consent_card::Scope {
     use crate::consent_card::Scope;
@@ -3204,10 +3225,13 @@ pub(crate) mod tests;
 
 mod agent_enforcement;
 mod cards;
+pub use cards::AppProvenance;
 #[cfg(any(windows, test))]
 pub(crate) mod process_approval;
 #[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;
+#[cfg(takeover_timed_approval_reviewed)]
+pub(crate) use timed_takeover::TimedApp;
 
 /// While a newly raised card is being added to the in-memory pending map,
 /// a concurrent answer drain must not mistake it for a record lost on restart.

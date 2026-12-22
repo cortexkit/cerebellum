@@ -133,7 +133,7 @@ Where the platforms differ:
 - **Desktop apps on Linux (X11)** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work and can bring a background app forward; returning to the previous window is conditional. Mouse takeover can move, click, drag and scroll with your approval. Clicking, scrolling or pressing at a screen position, and pictures of the whole screen, aren't available.
 - **Desktop apps on Linux (Wayland)** can read an app's contents, press, write into fields, list and open apps, and wait. Wayland doesn't let a program confirm where typed keys or pointer movements land, so typing, shortcuts and mouse takeover are refused, and pictures of windows aren't available.
 - **The Fonso's cursor and preview**, which show where a Fonso is working, are shown on macOS only.
-- **Locked screen.** Desktop actions are refused while the screen is locked, and an action that is running when you lock it stops. The Fonso's own browser keeps working.
+- **Locked screen.** Desktop actions are refused while the screen is locked, and an action that is running when you lock it stops. The Fonso's own browser keeps working. On Linux, this works with the desktop's own screen lock: GNOME, Plasma and others that report the lock to the system. Simple lockers such as i3lock or slock usually don't report it, so a Fonso can still read apps, press buttons and write into fields while one of them is showing.
 
 ## Security
 
@@ -249,7 +249,7 @@ Hidden former setting. `ck health cerebellum` reports an action as stuck after i
 
 ### `/computer_use/app_approval`
 
-**App approval.** With `each_app` (the default), each new app asks. With `signed_apps`, an attended Fonso can use an app signed by a developer team or the system without asking. The permission is listed for that Fonso and you can withdraw it. Unsigned and ad-hoc-signed apps still ask, and Fonsos still can't use the Alfonso app, iPhone Mirroring or approval windows. Applies to the next call.
+**App approval.** With `each_app` (the default), each new app asks. The card names the app and, on a line of its own, its publisher and identifier. The app chooses its name, but not that line. An unknown publisher is shown as unknown. With `signed_apps`, an attended Fonso can use an app signed by a developer team or the system without asking. The permission is listed for that Fonso and you can withdraw it. Unsigned and ad-hoc-signed apps still ask, and Fonsos still can't use the Alfonso app, iPhone Mirroring or approval windows. Applies to the next call.
 
 ### `/computer_use/takeover_approval`
 
@@ -347,7 +347,7 @@ When Cerebellum refuses to stage a catalog ability, the module's health report s
 
 - **A macOS permission is missing.** Desktop actions on macOS need Accessibility (called Device Control and Data Access from macOS 27), Screen Recording and Input Monitoring for `ck-cerebellum`. Grant the one named in System Settings > Privacy & Security, then restart the module: permissions are read only when it starts. If you already granted it, restart the module.
 - **A Mail read failed.** The Mail reader needs its store files to be readable. Those files may not be readable while Mail is closed, so open Mail and try again.
-- **The screen is locked.** Desktop actions are refused while the screen is locked. Unlock it and try again, or have the Fonso use the site's web version in its own browser, which works while the screen is locked.
+- **The screen is locked.** Desktop actions are refused while the screen is locked. Unlock it and try again, or have the Fonso use the site's web version in its own browser, which works while the screen is locked. On Linux, only the desktop's own screen lock is recognised, not simple lockers such as i3lock or slock.
 - **No usable desktop session on Linux.** Desktop actions need an active desktop session that can be checked; use one.
 - **Typing, shortcuts or mouse takeover refused on Wayland.** Wayland doesn't allow them; the Fonso can still read, press and write into fields.
 - **Windows isn't signed in.** On Windows, the Fonso's browser can't start unless CortexKit runs in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.

@@ -2,7 +2,40 @@
 
 use super::*;
 use crate::agent_grants::{GrantHolder, GrantSubject};
-use crate::consent_card::ConsentOption;
+use crate::consent_card::{ConsentOption, Fact};
+use cerebellum_ability::label::{clean_app_identifier, clean_publisher};
+
+/// What an app's card says about it that the app can't choose for itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppProvenance {
+    /// Who published the app, taken from a verified signature or package
+    /// record only. `None` is shown as unknown.
+    pub publisher: Option<String>,
+    /// Which program it is. `None` shows the identity the grant is kept under.
+    pub identifier: Option<String>,
+}
+
+impl AppProvenance {
+    /// The line for the card. It stands apart from the app's name, so a name
+    /// can neither imitate it nor push it out of sight. The publisher comes
+    /// first, because a program can be started from any path it likes.
+    pub(crate) fn fact(&self, identity: &str) -> Fact {
+        let publisher = self
+            .publisher
+            .as_deref()
+            .and_then(clean_publisher)
+            .unwrap_or_else(|| "unknown".into());
+        let app = self
+            .identifier
+            .as_deref()
+            .and_then(clean_app_identifier)
+            .or_else(|| clean_app_identifier(identity))
+            .unwrap_or_else(|| "unknown".into());
+        // Names such as "Example, Inc." already end with a full stop.
+        let publisher = publisher.trim_end_matches('.');
+        Fact::new("Publisher", format!("{publisher}. App: {app}"))
+    }
+}
 
 impl ComputerGrants {
     pub(crate) fn offered_choices(

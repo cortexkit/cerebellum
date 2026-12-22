@@ -723,7 +723,10 @@ where
             .require_takeover_dispatch_for_process(
                 request.action_scope(),
                 &target,
-                management.application_name(&target),
+                crate::computer_grants::TimedApp {
+                    name: management.application_name(&target),
+                    code: self.app_code(management, &target),
+                },
                 &consent,
                 &cancel,
                 clock,
@@ -821,6 +824,19 @@ where
         };
         self.operator_app_refused(grantee, claimed).await;
         refusal
+    }
+
+    #[cfg(takeover_timed_approval_reviewed)]
+    fn app_code(
+        &self,
+        management: &ManagementPlane,
+        target: &ProcessGrant,
+    ) -> Arc<dyn crate::computer_grants::AppCode> {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.linux_session.as_ref() {
+            return session.driver().app_code(target);
+        }
+        management.target_resolver().app_code(target)
     }
 
     fn pointer_guard(

@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # Fetch the public lists before the signing tool checks the release key.
+#
+# The tool refuses a list whose number is below MINIMUM_RELEASE_LIST_NUMBER in
+# crates/cerebellum-bridge-protocol/src/peer_trust.rs. A build machine remembers
+# no earlier list, so it can't notice by itself that all addresses serve an old one.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -8,6 +12,11 @@ if [[ $# -ne 2 ]]; then
 fi
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/../lib/fail-closed-exit.sh"
+
+# The list inside the program must reach the same number: a computer without a
+# stored list starts from it.
+bash "$here/peer-signing.sh" release "$1" check-bundled-list
+
 scratch=$(mktemp -d)
 trap 'fail_closed_exit rm -rf -- "$scratch"' EXIT
 

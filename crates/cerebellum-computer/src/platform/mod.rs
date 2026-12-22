@@ -44,6 +44,9 @@ mod passive_permissions;
 #[cfg(any(target_os = "macos", test))]
 mod display_name;
 
+#[cfg(any(target_os = "macos", test))]
+pub mod apple_signer;
+
 #[cfg(target_os = "macos")]
 pub use macos::{
     MacOs26PlatformDriver, PrivateEnvelopeStartupProbe, StartupProbeInput, MACOS_MAJOR_VERSION,

@@ -49,6 +49,10 @@ if [[ $1 == trust-root ]]; then
   exit 0
 fi
 printf '%s\n' "$1" >> "$FETCH_FIXTURE/commands"
+if [[ $1 == check-bundled-list && $# -eq 1 ]]; then
+  [[ $FETCH_SCENARIO != old-program ]] || exit 24
+  exit 0
+fi
 [[ $1 == newest-key-list && $# -eq 3 ]]
 [[ $(< "$3") == models.cortexkit.io ]]
 if [[ $FETCH_SCENARIO == refused ]]; then exit 23; fi
@@ -59,6 +63,8 @@ export PATH="$scratch:$PATH"
 
 run_fetch() {
   local check=$1 scenario=$2 expected_status=$3 actual_status=0
+  local hosts=$'cortexkit.io\nmodels.cortexkit.io\nrdv.cortexkit.io'
+  [[ $scenario != old-program ]] || hosts=
   shift 3
   : > "$scratch/hosts"
   : > "$scratch/commands"
@@ -66,7 +72,7 @@ run_fetch() {
   FETCH_SCENARIO="$scenario" bash "$here/fetch-key-list.sh" "$scratch/peer-trailer" "$scratch/selected.json" \
     > "$scratch/log" 2>&1 || actual_status=$?
   if [[ $actual_status != "$expected_status" ]] ||
-     [[ $(< "$scratch/hosts") != $'cortexkit.io\nmodels.cortexkit.io\nrdv.cortexkit.io' ]] ||
+     [[ $(< "$scratch/hosts") != "$hosts" ]] ||
      ! "$@" || compgen -G "$TMPDIR/*" >/dev/null; then
     printf 'not ok: %s (got status %s, expected %s)\n%s\n' \
       "$check" "$actual_status" "$expected_status" "$(< "$scratch/log")" >&2
@@ -76,12 +82,12 @@ run_fetch() {
 }
 
 only_the_200_response() {
-  [[ $(< "$scratch/commands") == newest-key-list && $(< "$scratch/selected.json") == models.cortexkit.io ]] &&
+  [[ $(< "$scratch/commands") == $'check-bundled-list\nnewest-key-list' && $(< "$scratch/selected.json") == models.cortexkit.io ]] &&
     [[ $(< "$scratch/log") == *'HTTP 302'* && $(< "$scratch/log") == *'rdv.cortexkit.io'* ]]
 }
 
 no_selection() {
-  [[ ! -s "$scratch/commands" && ! -e "$scratch/selected.json" && $(< "$scratch/log") == *'no key list could be downloaded'* ]]
+  [[ $(< "$scratch/commands") == check-bundled-list && ! -e "$scratch/selected.json" && $(< "$scratch/log") == *'no key list could be downloaded'* ]]
 }
 
 no_oversized_selection() {
@@ -89,11 +95,16 @@ no_oversized_selection() {
 }
 
 selection_refusal() {
-  [[ $(< "$scratch/commands") == newest-key-list && ! -e "$scratch/selected.json" ]]
+  [[ $(< "$scratch/commands") == $'check-bundled-list\nnewest-key-list' && ! -e "$scratch/selected.json" ]]
+}
+
+no_download() {
+  [[ $(< "$scratch/commands") == check-bundled-list && ! -e "$scratch/selected.json" ]]
 }
 
 run_fetch 'only_http_200_and_complete_downloads_reach_the_selector' mixed 0 only_the_200_response
 run_fetch 'all_unavailable_downloads_fail_before_selection' missing 1 no_selection
 run_fetch 'an_oversized_response_is_not_a_candidate' oversized 1 no_oversized_selection
 run_fetch 'selector_refusal_fails_the_fetch' refused 23 selection_refusal
+run_fetch 'a_program_with_an_old_built_in_list_stops_the_release' old-program 24 no_download
 finished=1

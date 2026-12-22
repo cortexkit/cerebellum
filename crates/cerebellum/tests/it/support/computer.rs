@@ -939,6 +939,7 @@ impl Desk {
                 team_id: Some(FIXTURE_TEAM.into()),
                 designated_requirement: Some(team_identity(FIXTURE_TEAM).designated_requirement),
                 apple_anchored: false,
+                publisher: Some("Fixture Publisher".into()),
             }),
             opens: Vec::new(),
             running_instances: Vec::new(),

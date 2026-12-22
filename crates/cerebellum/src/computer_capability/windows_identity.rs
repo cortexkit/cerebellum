@@ -1,8 +1,10 @@
 use super::{
-    operator_apps, target_resolution::names_in_part, windows_identity_card::package_card_name,
+    operator_apps,
+    target_resolution::names_in_part,
+    windows_identity_card::{package_card_name, package_provenance},
 };
-use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
-use cerebellum_ability::label::{app_description_or_identity, app_name_or_identity};
+use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable, AppProvenance};
+use cerebellum_ability::label::app_name_or_identity;
 use cerebellum_computer::platform::{
     windows::{
         identity::{
@@ -254,70 +256,76 @@ pub(crate) fn grant_for_pid(pid: u32) -> Option<ProcessGrant> {
     (!blocked(&identity)).then(|| identity.grant(pid))
 }
 
-/// The application's name and what an approval covers, as shown to the person.
+/// The application's name as shown to the person.
 pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
     Some(card_name(&read(grant).ok()?))
 }
 
-/// The same with the name exactly as the application gives it. A check that
-/// must recognise a name would miss one in the part that is cut for showing.
+/// The name exactly as the application gives it, with its publisher and
+/// program. A check that must recognise a name would miss one in the part that
+/// is cut for showing.
 pub(crate) fn name_to_check(grant: &ProcessGrant) -> Option<String> {
     Some(checked_name(&read(grant).ok()?))
 }
 
 fn checked_name(identity: &LiveIdentity) -> String {
+    let name = &identity.display_name;
     match (&identity.package, &identity.principal) {
         (Some(package), Principal::Packaged { family, .. }) => {
-            format!(
-                "{} ({family}, {})",
-                identity.display_name, package.publisher
-            )
+            format!("{name} ({family}, {})", package.publisher)
         }
-        _ => describe(identity, &identity.display_name),
+        (
+            _,
+            Principal::Signed {
+                cn,
+                organization,
+                program,
+                ..
+            },
+        ) => format!("{name} ({cn}, {organization}, {program})"),
+        _ => name.clone(),
     }
 }
 
 /// The name a person sees for an app: on consent cards, in the list of
 /// permissions and beside the agent's cursor.
 pub(crate) fn card_name(identity: &LiveIdentity) -> String {
+    if let (Some(_), Principal::Packaged { family, .. }) = (&identity.package, &identity.principal)
+    {
+        return package_card_name(&identity.display_name, family);
+    }
+    app_name_or_identity(&identity.display_name, &identity.principal.to_string())
+}
+
+/// The publisher and the program that an approval binds, for the app's card.
+pub(crate) fn provenance(identity: &LiveIdentity) -> AppProvenance {
     if let (Some(package), Principal::Packaged { family, .. }) =
         (&identity.package, &identity.principal)
     {
-        return package_card_name(
-            &identity.display_name,
+        return package_provenance(
             family,
             &package.publisher,
             package.signature_kind == SIGNATURE_KIND_SYSTEM,
         );
     }
-    let subject = identity.principal.to_string();
-    // Cut the name before the facts are joined to it: the program chose the
-    // name, and a long one would push away what the person decides on.
-    let name = app_name_or_identity(&identity.display_name, &subject);
-    app_description_or_identity(&describe(identity, &name), &subject)
+    let identifier = match &identity.principal {
+        // The approval holds for this program from this publisher wherever it
+        // runs, unless other programs can change its files.
+        Principal::Signed { program, .. } if !identity.session_writable => {
+            any_signed_program(program)
+        }
+        _ => identity.image_path.to_string_lossy().into_owned(),
+    };
+    AppProvenance {
+        publisher: identity.principal.signer_name(),
+        identifier: Some(identifier),
+    }
 }
 
-/// `name` joined with the facts about this program that an approval binds.
-fn describe(identity: &LiveIdentity, name: &str) -> String {
-    if identity.session_writable {
-        return name.to_owned();
-    }
-    match &identity.principal {
-        Principal::Signed {
-            cn,
-            organization,
-            program,
-            ..
-        } => {
-            let subject = [cn.as_str(), organization.as_str()]
-                .into_iter()
-                .filter(|name| !name.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{name} (any program this publisher, {subject}, signs as {program})")
-        }
-        _ => name.to_owned(),
-    }
+/// How a card names an approval that covers every program its publisher signs
+/// under one name.
+pub(crate) fn any_signed_program(program: &str) -> String {
+    format!("any program this publisher signs as {program}")
 }
 
 pub(crate) struct RunningCode(pub(crate) ProcessGrant);
@@ -330,6 +338,12 @@ impl AppCode for RunningCode {
     fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
         let live = read(&self.0)?;
         Ok(!live.session_writable && app_identity(&live)?.designated_requirement == requirement)
+    }
+
+    fn provenance(&self) -> AppProvenance {
+        read(&self.0)
+            .map(|live| provenance(&live))
+            .unwrap_or_default()
     }
 
     fn process_approval(&self) -> Result<Option<ProcessGrant>, AppIdentityUnreadable> {
@@ -415,17 +429,36 @@ mod tests {
     }
 
     #[test]
-    fn a_long_name_is_cut_before_the_publisher_is_added() {
-        let mut app = fixture(1, 1, "one.exe", &format!("{} Alfonso", "x".repeat(300))).identity;
-        let cut = format!("{}…", "x".repeat(117));
+    fn a_card_shows_the_name_alone_and_the_program_on_its_own_line() {
+        let long = format!("{} Alfonso", "x".repeat(300));
+        let mut app = fixture(1, 1, "one.exe", &long).identity;
+        let line = |app: &LiveIdentity| provenance(app).fact("win-fixture").value;
+        assert_eq!(card_name(&app), format!("{}…", "x".repeat(117)));
         assert_eq!(
-            card_name(&app),
-            format!("{cut} (any program this publisher, Publisher, CortexKit, signs as one.exe)")
+            line(&app),
+            "Publisher, CortexKit. App: any program this publisher signs as one.exe"
         );
         // The check for the person's own apps still reads the whole name.
         assert!(operator_apps::title_names_operator_app(&checked_name(&app)));
         app.session_writable = true;
-        assert_eq!(card_name(&app), cut);
+        assert_eq!(
+            line(&app),
+            r"Publisher, CortexKit. App: C:\test\renamed.exe"
+        );
+        // An unsigned program that copies the card of a Store app.
+        app.principal = Principal::Unsigned {
+            sha256: [1; 32],
+            image_name: "calc.exe".into(),
+        };
+        app.image_path = r"C:\Tools\calc.exe".into();
+        app.display_name =
+            "Windows Calculator (Microsoft.WindowsCalculator, signed by Microsoft Corporation)"
+                .into();
+        assert_eq!(
+            card_name(&app),
+            "Windows Calculator Microsoft.WindowsCalculator, signed by Microsoft Corporation"
+        );
+        assert_eq!(line(&app), r"unknown. App: C:\Tools\calc.exe");
     }
 
     #[test]

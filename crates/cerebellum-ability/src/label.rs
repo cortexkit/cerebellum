@@ -19,6 +19,9 @@ pub const MAX_LABEL_BYTES: usize = 200;
 /// whole card refused.
 pub const MAX_APP_NAME_BYTES: usize = 120;
 
+/// The longest identifier or path of an application put on a card.
+pub const MAX_APP_IDENTIFIER_BYTES: usize = 240;
+
 /// What an application is called when neither its name nor its identity shows
 /// anything, so that a card never asks about a blank.
 pub const UNNAMED_APP: &str = "an app without a readable name";
@@ -83,6 +86,23 @@ pub fn is_address_label(text: &str) -> bool {
     is_label(text) && !text.contains(|c: char| is_invisible(c) || (c.is_whitespace() && c != ' '))
 }
 
+/// Whether `c` is a bracket of any script: every Unicode character classed as
+/// opening or closing punctuation, except the quotation marks among them.
+fn is_bracket(c: char) -> bool {
+    matches!(c,
+        '(' | ')' | '[' | ']' | '{' | '}'
+        | '\u{0F3A}'..='\u{0F3D}' | '\u{169B}'..='\u{169C}' | '\u{2045}'..='\u{2046}'
+        | '\u{207D}'..='\u{207E}' | '\u{208D}'..='\u{208E}' | '\u{2308}'..='\u{230B}'
+        | '\u{2329}'..='\u{232A}' | '\u{2768}'..='\u{2775}' | '\u{27C5}'..='\u{27C6}'
+        | '\u{27E6}'..='\u{27EF}' | '\u{2983}'..='\u{2998}' | '\u{29D8}'..='\u{29DB}'
+        | '\u{29FC}'..='\u{29FD}' | '\u{2E22}'..='\u{2E29}' | '\u{2E55}'..='\u{2E5C}'
+        | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301B}' | '\u{FD3E}'..='\u{FD3F}'
+        | '\u{FE17}'..='\u{FE18}' | '\u{FE35}'..='\u{FE44}' | '\u{FE47}'..='\u{FE48}'
+        | '\u{FE59}'..='\u{FE5E}' | '\u{FF08}'..='\u{FF09}' | '\u{FF3B}' | '\u{FF3D}'
+        | '\u{FF5B}' | '\u{FF5D}' | '\u{FF5F}'..='\u{FF60}' | '\u{FF62}'..='\u{FF63}'
+    )
+}
+
 /// `text` as a label, or `None` when nothing readable is left. A text that is
 /// already a label is returned unchanged. Otherwise line breaks, control
 /// characters and runs of white space become one space, and a long text is cut
@@ -104,25 +124,50 @@ fn one_line(text: &str) -> String {
 }
 
 /// The name an application chose for itself, safe to show to a person or put
-/// in a reply: one line of at most [`MAX_APP_NAME_BYTES`], without control,
-/// invisible or text-direction characters. A name that was cut ends with "…",
-/// which counts towards the limit. `None` when nothing visible is left, so a
-/// caller can go on to the next name it has.
+/// in a reply: one line of at most [`MAX_APP_NAME_BYTES`], without brackets and
+/// without control, invisible or text-direction characters. A name that was cut
+/// ends with "…", which counts towards the limit. `None` when nothing visible is
+/// left, so a caller can go on to the next name it has.
 ///
 /// Letters of every script stay, right-to-left ones included; only the
-/// characters that could reorder or hide the text around the name go. Clean
-/// the bare name before adding anything to it, such as its publisher: the
-/// length limit would cut words added first.
+/// characters that could reorder or hide the text around the name go. Brackets
+/// go because words in brackets behind a name read like a remark about the
+/// application by someone else, such as "(signed by Microsoft Corporation)".
 ///
 /// This is for showing only. A check that must recognise a name reads the
 /// name as the application gave it.
 pub fn clean_app_name(name: &str) -> Option<String> {
-    clean_app_description(name).map(|line| {
-        if line.len() <= MAX_APP_NAME_BYTES {
-            return line;
-        }
-        format!("{}…", cut_label(&line, MAX_APP_NAME_BYTES - "…".len()))
-    })
+    clean_app_description(&name.replace(is_bracket, " ")).map(cut_app_name)
+}
+
+fn cut_app_name(line: String) -> String {
+    if line.len() <= MAX_APP_NAME_BYTES {
+        return line;
+    }
+    format!("{}…", cut_label(&line, MAX_APP_NAME_BYTES - "…".len()))
+}
+
+/// The name of an application's publisher, cleaned and cut like
+/// [`clean_app_name`]. It keeps its brackets, because it comes from a checked
+/// signature or package record and not from the application.
+pub fn clean_publisher(name: &str) -> Option<String> {
+    clean_app_description(name).map(cut_app_name)
+}
+
+/// The identifier or path of an application as one visible line of at most
+/// [`MAX_APP_IDENTIFIER_BYTES`]. A long one loses its middle, because both ends
+/// tell the person something: where a program is, and its file name.
+pub fn clean_app_identifier(identifier: &str) -> Option<String> {
+    let line = clean_app_description(identifier)?;
+    if line.len() <= MAX_APP_IDENTIFIER_BYTES {
+        return Some(line);
+    }
+    let half = (MAX_APP_IDENTIFIER_BYTES - "…".len()) / 2;
+    let mut tail = line.len() - half;
+    while !line.is_char_boundary(tail) {
+        tail += 1;
+    }
+    Some(format!("{}…{}", cut_label(&line, half), &line[tail..]))
 }
 
 /// [`clean_app_name`], or the application's identity when nothing visible is
@@ -133,17 +178,8 @@ pub fn app_name_or_identity(name: &str, identity: &str) -> String {
         .unwrap_or_else(|| UNNAMED_APP.to_owned())
 }
 
-/// The same for a description that already joins the application's name, itself
-/// from [`clean_app_name`], with facts about it, such as who published it. It is
-/// cleaned the same way but never cut, because the facts at its end are what
-/// the person decides on.
-pub fn app_description_or_identity(description: &str, identity: &str) -> String {
-    clean_app_description(description)
-        .or_else(|| clean_app_description(identity))
-        .unwrap_or_else(|| UNNAMED_APP.to_owned())
-}
-
-/// The description itself, or `None` when nothing visible is left of it.
+/// `description` as one visible line, or `None` when nothing visible is left.
+/// It is never cut.
 pub fn clean_app_description(description: &str) -> Option<String> {
     let visible: String = description.chars().filter(|c| !is_invisible(*c)).collect();
     Some(one_line(&visible)).filter(|line| !line.is_empty())
@@ -279,6 +315,17 @@ mod tests {
             ("\u{202b}الملاحظات\u{202c}", Some("الملاحظات")),
             ("\u{200f}פתקים שלי\u{200f}", Some("פתקים שלי")),
             ("Ünï · 音楽", Some("Ünï · 音楽")),
+            // Brackets go, and the words that stood in them stay apart.
+            (
+                "Windows Calculator (Microsoft.WindowsCalculator, signed by Microsoft)",
+                Some("Windows Calculator Microsoft.WindowsCalculator, signed by Microsoft"),
+            ),
+            ("Editor[Beta]{x}", Some("Editor Beta x")),
+            (
+                "Editor\u{FF08}Beta\u{FF09}\u{2768}x\u{2769}",
+                Some("Editor Beta x"),
+            ),
+            ("()", None),
             ("\u{200b}", None),
             ("\u{3164}\u{2800}", None),
             (" \u{202e}\n\u{0} ", None),
@@ -313,20 +360,29 @@ mod tests {
             app_name_or_identity("", "com.example\n.x"),
             "com.example .x"
         );
-        assert_eq!(app_description_or_identity("\u{200b}", identity), identity);
         for hidden in ["", "\u{200b}", "\u{202e}\n"] {
             let unnamed = "an app without a readable name";
             assert_eq!(app_name_or_identity("\u{200b}", hidden), unnamed);
-            assert_eq!(app_description_or_identity(hidden, hidden), unnamed);
         }
-        let facts = format!(
-            "Editor\u{202e} (published by {})",
-            "Someone ".repeat(40).trim()
-        );
+    }
+
+    #[test]
+    fn a_publisher_and_an_identifier_stay_one_short_visible_line() {
         assert_eq!(
-            app_description_or_identity(&facts, identity),
-            facts.replace('\u{202e}', "")
+            clean_publisher("Contoso\n(UK)\u{202e} Ltd").as_deref(),
+            Some("Contoso (UK) Ltd")
         );
+        assert_eq!(clean_publisher("\u{200b}"), None);
+        assert!(clean_publisher(&"é".repeat(300)).unwrap().len() <= MAX_APP_NAME_BYTES);
+        assert_eq!(
+            clean_app_identifier("C:\\Tools\\a\u{2028}b\u{200b}.exe").as_deref(),
+            Some("C:\\Tools\\a b.exe")
+        );
+        let long = format!("/start/{}/end.exe", "é".repeat(300));
+        let shown = clean_app_identifier(&long).unwrap();
+        assert!(shown.len() <= MAX_APP_IDENTIFIER_BYTES, "{shown}");
+        assert!(shown.starts_with("/start/") && shown.ends_with("/end.exe"));
+        assert!(shown.contains('…'));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use super::*;
 use crate::agent_grants::GrantHolder;
 use crate::cingulate_client::{answer_time::THIRTY_MINUTES_MS, live_call::SessionKey};
-use crate::consent_card::{Scope, Target, TargetKind};
+use crate::consent_card::{Fact, Scope, Target, TargetKind};
 use crate::scope_watch::ScopeKey;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::clock::{MonoInstant, MonotonicClock};
@@ -73,12 +73,29 @@ impl ApprovalKey {
     }
 }
 
+/// The app that a timed takeover card asks about: its cleaned name, and its
+/// code for the publisher line.
+pub(crate) struct TimedApp {
+    pub(crate) name: String,
+    pub(crate) code: Arc<dyn AppCode>,
+}
+
+#[cfg(test)]
+impl From<&str> for TimedApp {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            code: Arc::new(SignedByFixtureTeam),
+        }
+    }
+}
+
 pub(super) struct Question {
     key: ApprovalKey,
     id: String,
     conversation: String,
     scope: SessionKey,
-    app: String,
+    app: TimedApp,
     previous_granted_at_ms: Option<u64>,
 }
 
@@ -97,11 +114,11 @@ impl Question {
 
     pub(super) fn card_fields(&self) -> (String, String, Target, Scope) {
         (
-            format!("Allow mouse control in {} for 30 minutes", self.app),
-            format!("Allow use of your mouse in {} for 30 minutes?", self.app),
+            format!("Allow mouse control in {} for 30 minutes", self.app()),
+            format!("Allow use of your mouse in {} for 30 minutes?", self.app()),
             Target {
                 kind: TargetKind::App,
-                label: self.app.clone(),
+                label: self.app().to_owned(),
             },
             Scope::new()
                 .with("app", self.key.bundle.as_str())
@@ -114,12 +131,16 @@ impl Question {
         // Cingulate displays the requester separately from these card facts.
         format!(
             "This covers the use of your mouse in {app} for the next 30 minutes. {app} may come to the front during that time.",
-            app = self.app,
+            app = self.app(),
         )
     }
 
+    pub(super) fn provenance(&self) -> Fact {
+        self.app.code.provenance().fact(&self.key.bundle)
+    }
+
     pub(super) fn app(&self) -> &str {
-        &self.app
+        &self.app.name
     }
 }
 
@@ -231,7 +252,7 @@ impl ComputerGrants {
         self: &Arc<Self>,
         action: TakeoverAction,
         target: &ProcessGrant,
-        display_name: String,
+        app: TimedApp,
         context: &ConsentContext,
         cancel: &CancelHandle,
         clock: &impl MonotonicClock,
@@ -287,7 +308,7 @@ impl ComputerGrants {
                     id: entry.id.clone(),
                     scope,
                     conversation: context.caller.conversation_key.clone(),
-                    app: display_name,
+                    app,
                     previous_granted_at_ms: entry
                         .wall_window
                         .as_ref()
