@@ -172,7 +172,7 @@ fn evidence<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
 
 #[test]
 fn wording_is_bounded_for_the_wire_and_mainstream_display() {
-    assert_eq!(WORDING.len(), 7);
+    assert_eq!(WORDING.len(), 8);
     for wording in WORDING {
         assert!(
             (1..=200).contains(&wording.summary.chars().count()),
@@ -189,6 +189,23 @@ fn wording_is_bounded_for_the_wire_and_mainstream_display() {
             assert!(!step.chars().any(char::is_control), "{}", wording.id);
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_names_the_unsafe_permission_folder_but_not_a_read_only_one() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fixture.write("journal/ability-grants.json", br#"{"format":1,"rows":[]}"#);
+    let journal = fixture.path("journal");
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.absent(PERMISSIONS_UNTRUSTED, Mode::Quick);
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o775)).unwrap();
+    let found = fixture.only(PERMISSIONS_UNTRUSTED, Mode::Quick);
+    assert_eq!(found.severity(), Severity::Warning);
+    assert_eq!(found.fix().class(), FixClass::None);
+    assert_eq!(evidence(&found, "path"), data_path(journal).value());
 }
 
 #[test]

@@ -615,7 +615,7 @@ impl FileRegistryStore {
 
 impl RegistryStore for FileRegistryStore {
     fn load(&self) -> Result<Vec<RaisedCard>, String> {
-        let bytes = match std::fs::read(&self.path) {
+        let bytes = match crate::permission_files::read(&self.path) {
             Ok(bytes) => bytes,
             // Never written: no card has been raised on this machine.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -639,6 +639,7 @@ impl RegistryStore for FileRegistryStore {
     fn save(&self, cards: &[RaisedCard]) -> Result<(), String> {
         use std::io::Write;
 
+        crate::permission_files::check(&self.path).map_err(|error| error.to_string())?;
         // The format floor is raised here, before the first write, not at
         // startup: until a card is raised no file in this format exists, so
         // rolling back to a build without it stays a plain binary swap. Once

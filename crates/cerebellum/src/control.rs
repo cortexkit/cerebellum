@@ -920,7 +920,9 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             json!(crate::terminal_arbiter::restore_preparation::expired_internal()),
         );
     }
-    if let Some(detail) = grant_store_detail {
+    if crate::permission_files::degraded() {
+        degrade_health(&mut report, crate::permission_files::HEALTH_MESSAGE);
+    } else if let Some(detail) = grant_store_detail {
         degrade_health(&mut report, detail);
     }
     event_publish::gauges().annotate_health(&mut report);
