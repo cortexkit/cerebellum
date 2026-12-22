@@ -1,5 +1,6 @@
 import { AgentGroups, recordedGroups } from "./agent-groups.mjs";
-import { Refusal } from "./errors.mjs";
+import { bounded, Refusal } from "./errors.mjs";
+import { webOrigin } from "./navigation-guard.mjs";
 
 // The names are singular because versions that kept one group used them. The
 // record of several groups stays under the same names so that such a version,
@@ -36,8 +37,8 @@ const validLoad = load => Number.isInteger(load) && load >= 0 && load < LOADS;
 const loadPrefix = load => `t-${HANDLE_ALPHABET[load >> 5]}${HANDLE_ALPHABET[load & 31]}`;
 // A handle whose load number or record cannot be stored is never minted: a
 // handle without a durable record could later be minted again for another tab.
-const handleStorageFailed = () => new Refusal("extension_error", "the extension could not record tab handles in Chrome storage; reload it in chrome://extensions");
-export const notInGroup = () => new Refusal("tab_not_in_agent_group", "hand the tab over using the extension");
+const handleStorageFailed = () => new Refusal("extension_error", "the Alfonso extension could not record tab handles in Chrome storage; reload it in chrome://extensions");
+export const notInGroup = () => new Refusal("tab_not_in_agent_group", "hand the tab over using the Alfonso extension");
 
 export class AgentTabs {
   constructor(chrome, onWithdraw = () => {}, onAdopt = async () => {}) {
@@ -634,8 +635,23 @@ export class AgentTabs {
     return { tabId, record, ...record };
   }
 
-  // Each eligible member, checked once here: its handle, its kind and, for
-  // this extension's own use only, its Chrome tab id. The id never leaves the
+  // The host of a tab's page, with a port that isn't the scheme's default. It
+  // is null for a page without a host and undefined if that can't be told. The
+  // rest of the address can hold private data, so it goes no further than here.
+  async siteOf({ id, url }) {
+    if (url) return webOrigin(url)?.host ?? null;
+    // Without the "tabs" permission Chrome leaves the address out for a blank
+    // page or one of its own, and for a site the person closed to this extension.
+    // Only the frame list tells these apart, and it must not name that site.
+    let frames;
+    try { frames = await bounded(this.chrome.webNavigation.getAllFrames({ tabId: id }), "dispatch"); }
+    catch { return undefined; }
+    const page = frames?.find(frame => frame.frameId === 0)?.url;
+    return page && !webOrigin(page) ? null : undefined;
+  }
+
+  // Each eligible member, checked once here: its handle, its kind, its site and,
+  // for this extension's own use only, its Chrome tab id. The id never leaves the
   // extension; a later action that names a handle checks membership again.
   async list() {
     await this.ready;
@@ -643,8 +659,8 @@ export class AgentTabs {
     const result = [];
     for (const [tabId, record] of [...this.tabs]) {
       try {
-        await this.eligible(tabId, record);
-        result.push({ tab: record.handle, kind: record.kind, tabId });
+        const tab = await this.eligible(tabId, record);
+        result.push({ tab: record.handle, kind: record.kind, tabId, site: await this.siteOf(tab) });
       } catch { /* Withdrawn tabs must not contribute even a handle. */ }
     }
     return result.filter(({ tabId, tab }) => this.tabs.get(tabId)?.handle === tab);

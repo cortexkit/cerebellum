@@ -870,7 +870,7 @@ mod tests {
         (
             "browser.use/v1",
             [
-                "572758f673bc9d986f3a00b57dc06d410c4d5f145e59f5fe9d7a01dbc998b147",
+                "d8394144f67b08918385c46f8b1bfd9b960388ae7496dfdf562084fbe210f9af",
                 "b4cbaccc52a7367754918b1d93f438a32692afaca9fbd94bd92e5c0b55ffa506",
                 "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
             ],
@@ -1039,7 +1039,7 @@ mod tests {
                 let bytes = serde_json::to_vec(&json!({"name":definition.name,"description":definition.description,"input_schema":definition.input_schema})).unwrap();
                 let frozen = match definition.name.as_str() {
                     "browser_use" => {
-                        "45da64bd108efd985473cc101b1638644743977045c58126f3759ea9969243ef"
+                        "b33bd66d4e6e6c990f74f77e2c6cc13a2bd88614f5113717cf51d160b6ebfaa5"
                     }
                     "computer_use" if !pointer_fronting => {
                         "76491f4fde457660f1697f85a3eddc3df244b6008c3ed0751afb2dad8da28b11"

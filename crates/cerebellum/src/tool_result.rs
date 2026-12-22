@@ -1922,7 +1922,7 @@ mod tests {
             ]
         }));
         let connected_text = texts(&connected).join("\n");
-        assert!(connected_text.contains("The Chrome extension is connected."));
+        assert!(connected_text.contains("The Alfonso extension in Chrome is connected."));
         assert!(connected_text.contains("Available tab tab-1 is claimed."));
         assert!(connected_text.contains("Available tab tab-2 is not claimed."));
         assert!(!connected_text.contains("epoch"), "{connected_text}");
@@ -1934,11 +1934,39 @@ mod tests {
             json!({"tab":"tab-1","claim":"claimed_by_this_route"})
         );
 
+        let sites = decoded(json!({
+            "browser":"user",
+            "outcome":"ok",
+            "connected":true,
+            "tabs":[
+                {"tab":"tab-1","claim":"claimed_by_this_route","interaction_epoch":7,"site":"localhost:3000"},
+                {"tab":"tab-2","claim":"unclaimed_handed","interaction_epoch":2,"site":"github.com"},
+                {"tab":"tab-3","claim":"unclaimed_handed","interaction_epoch":0,"site":null}
+            ]
+        }));
+        let sites_text = texts(&sites).join("\n");
+        for line in [
+            "Available tab tab-1 is on localhost:3000. You claimed it.",
+            "Available tab tab-2 is on github.com. The person handed it over and no Fonso uses it.",
+            "Available tab tab-3 shows a page without a site. The person handed it over and no Fonso uses it.",
+        ] {
+            assert!(sites_text.lines().any(|shown| shown == line), "{sites_text}");
+        }
+        assert!(model_view_problems_for_action(&sites, "status").is_empty());
+        assert_eq!(
+            sites["structuredContent"]["tabs"],
+            json!([
+                {"tab":"tab-1","claim":"claimed_by_this_route","site":"localhost:3000"},
+                {"tab":"tab-2","claim":"unclaimed_handed","site":"github.com"},
+                {"tab":"tab-3","claim":"unclaimed_handed","site":null}
+            ])
+        );
+
         let no_tabs = decoded(json!({
             "browser":"user","outcome":"ok","connected":false,"tabs":[]
         }));
         let no_tabs_text = texts(&no_tabs).join("\n");
-        assert!(no_tabs_text.contains("The Chrome extension is not connected."));
+        assert!(no_tabs_text.contains("The Alfonso extension in Chrome is not connected."));
         assert!(no_tabs_text.contains("move a tab into the Fonso group"));
         assert!(no_tabs_text.contains("toolbar button"));
         assert!(!no_tabs_text.contains("Done."));
@@ -2023,7 +2051,7 @@ mod tests {
                     "Refused.",
                     "Read again.",
                     "Reason: state changed by person.",
-                    "Signal: unrecognized (the extension sent a code outside the known vocabulary).",
+                    "Signal: unrecognized (the Alfonso extension sent a code outside the known vocabulary).",
                 ],
             ),
             (
@@ -2036,7 +2064,7 @@ mod tests {
                     DISPATCHED_REMEDY,
                     "Input was dispatched to the person's browser.",
                     "Reason: state changed by person.",
-                    "Signal: unknown (the extension did not say what moved the interaction epoch).",
+                    "Signal: unknown (the Alfonso extension did not say what moved the interaction epoch).",
                 ],
             ),
             (

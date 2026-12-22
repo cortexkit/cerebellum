@@ -253,6 +253,8 @@ struct TabIdentity {
     claimed: bool,
     handed: bool,
     interaction_epoch: u64,
+    #[serde(default)]
+    site: tab_site::TabSite,
 }
 
 #[derive(Deserialize)]
@@ -2732,7 +2734,7 @@ async fn serve_inner(
     let target = bridge.target();
     if matches!(action, "launch" | "import_login" | "capture_login") {
         let mut reply = refusal("unsupported_action");
-        reply["remedy"] = json!("Load the extension, then use open_tab or claim_tab; login and launch tools apply only to browser:own.");
+        reply["remedy"] = json!("Load the Alfonso extension in Chrome, then use open_tab or claim_tab; login and launch tools apply only to browser:own.");
         return Err(static_refusal(reply));
     }
     if action == "revoke_access" {
@@ -2784,7 +2786,7 @@ async fn serve_inner(
             ));
         }
         let mut reply = refusal("not_connected");
-        reply["remedy"] = json!("Load the Chrome extension and connect its native host, then use open_tab or claim_tab.");
+        reply["remedy"] = json!("Load the Alfonso extension in Chrome and connect its native host, then use open_tab or claim_tab.");
         return Err(static_refusal(reply));
     };
     target.synchronize(connection);
@@ -2839,9 +2841,9 @@ async fn serve_inner(
                     .claims
                     .entry(tab.tab.clone())
                     .or_insert_with(|| Arc::new(route));
-                visible.push(json!({"tab":tab.tab,"claim":"claimed_by_this_route","interaction_epoch":tab.interaction_epoch}));
+                visible.push(tab.site.name_in(json!({"tab":tab.tab,"claim":"claimed_by_this_route","interaction_epoch":tab.interaction_epoch})));
             } else if tab.handed {
-                visible.push(json!({"tab":tab.tab,"claim":"unclaimed_handed","interaction_epoch":tab.interaction_epoch}));
+                visible.push(tab.site.name_in(json!({"tab":tab.tab,"claim":"unclaimed_handed","interaction_epoch":tab.interaction_epoch})));
             }
         }
         return Ok(provider_metadata(
@@ -4525,6 +4527,7 @@ mod screenshot;
 mod scroll;
 use scroll::{device_pixels_per_css_pixel, scroll};
 mod settle;
+mod tab_site;
 mod typing;
 mod unconfirmed_read;
 mod website_offer;

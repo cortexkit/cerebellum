@@ -78,7 +78,7 @@ export function debuggerError(error) {
 }
 
 export function validatePlan(plan) {
-  if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard"]) || plan.version !== 2) throw new Refusal("invalid_plan", "update cerebellum and the extension together");
+  if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard"]) || plan.version !== 2) throw new Refusal("invalid_plan", "update cerebellum and the Alfonso extension together");
   const fields = {
     status: ["version", "action"], close: ["version", "action"],
     open_tab: ["version", "action", "url", "opener_tab"], claim_tab: ["version", "action", "tab"],
@@ -780,7 +780,7 @@ export class Agent {
         if (this.tabs.tabs.get(tab.tabId)?.handle !== tab.tab) continue;
         const owner = this.claims.get(tab.tabId);
         if (owner && owner !== state.route || !owner && tab.kind !== "handed") continue;
-        visible.push({ tab: tab.tab, claimed: owner === state.route, handed: tab.kind === "handed", interaction_epoch: this.epochs.record(tab.tabId).epoch });
+        visible.push({ tab: tab.tab, claimed: owner === state.route, handed: tab.kind === "handed", interaction_epoch: this.epochs.record(tab.tabId).epoch, ...(tab.site !== undefined && { site: tab.site }) });
       }
       return { tabs: visible, connection_epoch: state.epoch };
     }
@@ -812,7 +812,7 @@ export class Agent {
       if (this.tabs.tabs.get(tab.tabId) !== tab.record || tab.record.handle !== p.tab) throw notInGroup();
       const owner = this.claims.get(tab.tabId);
       if (owner && owner !== state.route) throw new Refusal("tab_claimed_by_other_route");
-      if (!owner && tab.kind !== "handed") throw new Refusal("tab_not_handed", "hand the tab over using the extension");
+      if (!owner && tab.kind !== "handed") throw new Refusal("tab_not_handed", "hand the tab over using the Alfonso extension");
       this.alive(state);
       this.claim(tab.tabId, state.route);
       this.noteUse(state.route, tab.tabId, tab.record);

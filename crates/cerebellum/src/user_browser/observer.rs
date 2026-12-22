@@ -24,7 +24,7 @@ impl Problem {
             Self::DocumentChanged => "The tab's frame documents changed during observation.",
             Self::FrameListUnavailable => "Chrome did not supply a usable frame list.",
             Self::HistoryGap => "The observer could not account for all recorded input.",
-            Self::HostAccessUnavailable => "The extension could not access a live frame.",
+            Self::HostAccessUnavailable => "The Alfonso extension could not access a live frame.",
             Self::NoReceiver => "Chrome found no interaction observer in a live frame.",
             Self::ObserverReplaced => {
                 "The observer instance changed instead of continuing the saved observation."
@@ -34,7 +34,9 @@ impl Problem {
             Self::SampleTimeout => {
                 "A live frame's interaction observer did not answer before the deadline."
             }
-            Self::Unknown => "The extension did not confirm continuous interaction observation.",
+            Self::Unknown => {
+                "The Alfonso extension did not confirm continuous interaction observation."
+            }
         }
     }
 }
@@ -42,7 +44,7 @@ impl Problem {
 pub(super) fn unavailable(problem: Option<Problem>) -> Value {
     let mut reply = refusal("observer_unavailable");
     let why = problem.unwrap_or(Problem::Unknown).explanation();
-    reply["remedy"] = json!(format!("{why} Take a fresh read before sending input. If the observer still cannot answer, check the extension's site access or reload the page."));
+    reply["remedy"] = json!(format!("{why} Take a fresh read before sending input. If the observer still cannot answer, check the Alfonso extension's site access or reload the page."));
     reply
 }
 

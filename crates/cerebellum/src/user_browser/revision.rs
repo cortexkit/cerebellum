@@ -31,8 +31,8 @@ pub(super) const MINIMUM_EXTENSION_REVISION: u64 = 4;
 /// The oldest revision that handles native option selection in an isolated world.
 pub(super) const NATIVE_SELECT_MIN_REVISION: u64 = 8;
 
-const EXTENSION_OUTDATED_REMEDY: &str = "The CortexKit Chrome extension is out of date. Ask the person to reload it in chrome://extensions, then retry.";
-const EXTENSION_NEWER_REMEDY: &str = "The CortexKit Chrome extension is newer than this cerebellum. Ask the person to load the extension copy installed with this cerebellum and reload it in chrome://extensions, or update cerebellum, then retry.";
+const EXTENSION_OUTDATED_REMEDY: &str = "The Alfonso extension in Chrome is out of date. Ask the person to reload it in chrome://extensions, then retry.";
+const EXTENSION_NEWER_REMEDY: &str = "The Alfonso extension in Chrome is newer than this cerebellum. Ask the person to load the extension copy installed with this cerebellum and reload it in chrome://extensions, or update cerebellum, then retry.";
 
 pub(super) async fn require_revision(context: &Context<'_>, required: u64) -> Result<(), Value> {
     // The operation that follows is bound to this same bridge connection. A

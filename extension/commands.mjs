@@ -23,7 +23,7 @@ export const TYPE_CLEAR_STATE_METHOD = "Extension.typeClearState";
 export const PREPARE_TYPE_CLEAR_METHOD = "Extension.prepareTypeClear";
 
 export function classifyCommand(command) {
-  if (!command || typeof command.method !== "string" || !command.params || typeof command.params !== "object" || Array.isArray(command.params)) throw new Refusal("invalid_command", "update cerebellum and the extension together");
+  if (!command || typeof command.method !== "string" || !command.params || typeof command.params !== "object" || Array.isArray(command.params)) throw new Refusal("invalid_command", "update cerebellum and the Alfonso extension together");
   if (command.method === "Extension.wait") {
     if (Object.keys(command.params).length !== 1 || !Number.isSafeInteger(command.params.ms) || command.params.ms < 0 || command.params.ms > 2000) throw new Refusal("invalid_command", "provide integer ms from 0 to 2000");
     return "wait";

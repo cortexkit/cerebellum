@@ -5,7 +5,7 @@ Your Fonso, the AI partner you work with in Alfonso, can use a separate browser,
 ## What it does
 
 - **Gives each Fonso a browser of its own.** It starts your installed Chrome with a separate profile for each Fonso, so a sign-in you set up there stays there and never mixes with your own browsing. The Fonso can open pages, read them, take screenshots, scroll, click and type.
-- **Works in your own Chrome when you ask it to.** With the CortexKit Chrome extension installed, you hand a tab to a Fonso and take it back. The Fonso sees only the tabs you hand over and the tabs it opens itself.
+- **Works in your own Chrome when you ask it to.** With the Alfonso extension installed in Chrome, you hand a tab to a Fonso and take it back. The Fonso sees only the tabs you hand over and the tabs it opens itself.
 - **Uses desktop apps.** It reads an app's window through the system's accessibility interface and acts on it: pressing buttons and menu items, writing into fields, typing, sending key shortcuts, opening apps and waiting for something to appear. Most of this happens without bringing the app to the front.
 - **Takes over the mouse when you allow it.** For the few things that need the real pointer, a Fonso can move, click, drag and scroll where the platform supports it (see below). Once it sees you touch the mouse or keyboard, it sends nothing further.
 - **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and a Fonso can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
@@ -41,7 +41,7 @@ The Fonso's browser closes automatically after a period of inactivity (see `/bro
 
 ### Hand a tab in your own Chrome to a Fonso
 
-1. Install the CortexKit Chrome extension (below).
+1. Install the Alfonso extension in Chrome (below).
 2. In Chrome, click the extension's toolbar button, **Hand this tab to a Fonso / take it back**, or right-click the page and choose **Hand tab to a Fonso / take it back**. The tab stays in its window and joins that window's blue tab group named **Fonso**. You can also drag a tab into such a group.
 3. If an existing approval does not cover the site and action, the Fonso asks for permission. Approving a site in your Chrome does not approve it in the Fonso's own browser, or vice versa.
 
@@ -51,9 +51,9 @@ You can also ask the Fonso to return one tab you handed over and keep working in
 
 If you click or type in a shared tab, your Fonso must read the page again before acting.
 
-### Install the Chrome extension
+### Install the Alfonso extension
 
-The extension works with Google Chrome only. It isn't in the Chrome Web Store yet, so you load it as an unpacked extension. Each release for a platform where "Your Chrome" is available (see the platform table below) includes it as `ck-cerebellum-extension-<platform>.zip`.
+The Alfonso extension works with Google Chrome only. It isn't in the Chrome Web Store yet, so you load it as an unpacked extension. Each release for a platform where "Your Chrome" is available (see the platform table below) includes it as `ck-cerebellum-extension-<platform>.zip`.
 
 1. Unzip the extension into a folder you will keep.
 2. Register the connection between Chrome and CortexKit by running `ck-cerebellum-native-host --register` (see Commands).
@@ -197,7 +197,7 @@ Other user accounts on the same computer can't reach a Fonso's own browser, your
 Programs running under your own account are a different matter:
 
 - **On macOS**, they are kept out of the Fonso's own browser and out of Browser and Computer Use itself.
-- **On Windows and Linux**, they can't be kept out. Any program running as you can read the sign-ins saved in a Fonso's own browser, pretend to be the CortexKit Chrome extension, and interfere with what a Fonso is doing on screen. Browser and Computer Use makes this harder, but no program can fully protect itself from another program running in the same account. On Windows, such a program can also take over some background threads that Windows and its libraries start inside Chrome and inside Browser and Computer Use.
+- **On Windows and Linux**, they can't be kept out. Any program running as you can read the sign-ins saved in a Fonso's own browser, pretend to be the Alfonso extension, and interfere with what a Fonso is doing on screen. Browser and Computer Use makes this harder, but no program can fully protect itself from another program running in the same account. On Windows, such a program can also take over some background threads that Windows and its libraries start inside Chrome and inside Browser and Computer Use.
 
 This includes a Fonso's own shell commands, which run as you. On Windows and Linux, treat anything a Fonso can run as able to reach the sign-ins in its own browser. The real protection is running those commands in a sandbox, which CortexKit is building.
 
@@ -320,7 +320,7 @@ Browser and Computer Use adds no `ck` subcommand. Its programs have a few option
 
 - `ck-cerebellum --version` prints the program's name, its version, and the source revision it was built from.
 - `ck-cerebellum --manifest` prints what the module announces to CortexKit, without starting it.
-- `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Chrome extension needs. It ships only on platforms where "Your Chrome" is available. It prints nothing when it succeeds. On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
+- `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Alfonso extension needs. It ships only on platforms where "Your Chrome" is available. It prints nothing when it succeeds. On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
 - `ck-cerebellum-native-host --version` prints the native host's version.
 
 ## Troubleshooting
@@ -353,7 +353,7 @@ When Cerebellum refuses to stage a catalog ability, the module's health report s
 - **Windows isn't signed in.** On Windows, the Fonso's browser can't start unless CortexKit runs in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.
 - **The Fonso's browser is off.** Choose **Automatic** under **Fonso browser** and restart Browser and Computer Use. Until the restart, browser status and Fonso actions use the earlier mode.
 - **Chrome not found or not verified.** Only Google Chrome Stable is supported. If only Beta or Unstable is installed, browser status is `not_installed` only when every Stable source was checked and confirmed absent. An unreadable Stable source gives `unverified` even if Beta or Unstable is present. `unsupported` means the build doesn't support the Fonso browser, not that Chrome is missing. Checking browser status does not start Chrome.
-- **The extension isn't connected.** Load the CortexKit Chrome extension, run `ck-cerebellum-native-host --register`, and make sure Chrome is running.
+- **The extension isn't connected.** Load the Alfonso extension in Chrome, run `ck-cerebellum-native-host --register`, and make sure Chrome is running.
 - **The extension is out of date, or newer than the module.** Install the extension copy that came with your installed version, then click its reload button in `chrome://extensions`. If the extension is newer, you can update CortexKit instead.
 - **A shortcut was refused for an app in the background.** Apps in the background don't reliably receive shortcut keys. The Fonso can use the equivalent button or menu item, or ask for a mouse-and-keyboard takeover.
 - **An automation was refused.** A flow can't ask anyone for approval. Give the approval it needs beforehand, as a lasting approval for the Fonso that owns the flow.

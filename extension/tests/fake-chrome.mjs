@@ -13,6 +13,14 @@ export function deferred() {
   return { promise, resolve, reject };
 }
 
+// This extension has no "tabs" permission, so Chrome tells it a tab's address
+// only if a host permission covers the page, which none does for blank pages,
+// files and Chrome's own pages.
+function withheldAddress(tab) {
+  if (!/^https?:/.test(tab.url ?? "")) delete tab.url;
+  return tab;
+}
+
 export function fakeChrome({ documentAgeMs } = {}) {
   const calls = [];
   const tabData = new Map([[1, { id: 1, windowId: 3, groupId: -1, active: true }], [2, { id: 2, windowId: 3, groupId: -1, active: false }]]);
@@ -111,7 +119,7 @@ export function fakeChrome({ documentAgeMs } = {}) {
     tabs: {
       onUpdated: new Event(), onMoved: new Event(), onRemoved: new Event(), onReplaced: new Event(), onActivated: new Event(), onCreated: new Event(),
       onAttached: new Event(), onDetached: new Event(),
-      async get(id) { calls.push(["get", id]); if (!tabData.has(id)) throw new Error("closed"); return { ...tabData.get(id) }; },
+      async get(id) { calls.push(["get", id]); if (!tabData.has(id)) throw new Error("closed"); return withheldAddress({ ...tabData.get(id) }); },
       async query(query) {
         if (query.active === true && query.lastFocusedWindow === true) return [...tabData.values()].filter(tab => tab.active).map(({ id, windowId }) => ({ id, windowId }));
         if (Object.keys(query).length === 0) return [...tabData.values()].map(tab => ({ ...tab }));

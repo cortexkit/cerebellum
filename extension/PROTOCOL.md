@@ -130,7 +130,7 @@ The result tables below omit `extension_revision`.
 
 | action | fields besides version/action | result |
 | --- | --- | --- |
-| `status` | none | `{tabs:[{tab, claimed, handed, interaction_epoch}], connection_epoch}` |
+| `status` | none | `{tabs:[{tab, claimed, handed, interaction_epoch, site?:string or null}], connection_epoch}` |
 | `open_tab` | optional `url` (HTTP(S), default `about:blank`), optional `opener_tab` (claimed handle from this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `claim_tab` | required `tab` (unclaimed handed handle, or already claimed by this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `release_tab` | required nonempty `tab` (handed handle claimed by this route) | `{tab, connection_epoch}` |
@@ -153,7 +153,12 @@ close keeps its group and gets a new handle, or leaves custody if none can be
 stored. Lookup is by exact match only.
 Revision 34 and earlier minted UUIDs. Status lists only this route's
 claims and unclaimed handed tabs, not another route's claims or unclaimed
-agent-opened tabs. Closing drops old handles and ungroups both the route's handed
+agent-opened tabs. From revision 39, `site` is the host of the tab's page as
+Chrome spells it, with the port if it isn't the default one, such as `github.com`
+or `localhost:3000`. It is null for a page without a host (blank, `file:`,
+Chrome's own pages). It is left out if Chrome withholds the address, as for a
+site the person closed to the extension. No other part of an address is sent.
+Closing drops old handles and ungroups both the route's handed
 tabs and its agent-opened tabs. Goodbye ungroups only the agent-opened ones; handed
 tabs stay grouped, unclaimed and with their handles. No close path closes Chrome or
 a tab.

@@ -1,4 +1,4 @@
-# Alfonso, the CortexKit Chrome extension (development copy)
+# The Alfonso extension for Chrome (development copy)
 
 An unpacked, plain-ES-module Manifest V3 extension for the **user** browser target,
 where a Fonso, your AI partner in Alfonso, works in your own Chrome.

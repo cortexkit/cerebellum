@@ -197,7 +197,7 @@ for (const rejected of [false, true]) test(`native settle gives no popup details
   assert.equal(refusal.input_dispatched, true);
   if (rejected) {
     assert.deepEqual(JSON.parse(refusal.reason), {
-      reason: "tab_not_in_agent_group", remedy: "hand the tab over using the extension",
+      reason: "tab_not_in_agent_group", remedy: "hand the tab over using the Alfonso extension",
       input_dispatched: true, extension_revision: EXTENSION_REVISION,
     });
     assert.ok(f.tabs.custodyGeneration > custodyBefore, "the rejected poll invalidated custody");
