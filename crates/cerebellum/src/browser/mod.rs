@@ -1244,7 +1244,7 @@ impl LateEvent {
                 "Only http and https pages can be opened here. Call navigate with a full address such as https://example.com."
             }
             Self::AuthorizationDenied { .. } => {
-                "The person hasn't approved this action on this site. Call open_grant with the arguments in detail.grant_request, then call again."
+                "After the action was sent, the page needed a permission the person hasn't given. The action may have worked, so don't repeat it. Take a snapshot: it shows the page, or names the site to call open_grant for."
             }
         }
     }
@@ -6985,7 +6985,7 @@ mod tests {
                 LateEvent::AuthorizationDenied {
                     reason: "no_grant".to_string(),
                 },
-                "The person hasn't approved this action on this site. Call open_grant with the arguments in detail.grant_request, then call again.",
+                "After the action was sent, the page needed a permission the person hasn't given. The action may have worked, so don't repeat it. Take a snapshot: it shows the page, or names the site to call open_grant for.",
             ),
         ];
 
