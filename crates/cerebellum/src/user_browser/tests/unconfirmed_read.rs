@@ -1,0 +1,488 @@
+use super::*;
+
+type OnDouble = Box<dyn FnOnce(&mut DoubleState) + Send>;
+type OnRead = Box<dyn FnOnce() + Send>;
+
+/// What the scripted extension does once a click has been released.
+#[derive(Default)]
+pub(super) struct AfterClick {
+    /// Replace the child frame's document. The extension then reports a new
+    /// observer baseline in the click's own reply.
+    pub(super) child_replaced: bool,
+    /// Refuse the click's plan with this reason although its input was sent.
+    pub(super) refusal: Option<&'static str>,
+    /// How long the extension takes to answer a plan that sent input.
+    pub(super) reply_delay: Duration,
+    /// Runs after the click's reply has been handed to the bridge.
+    then: Option<OnDouble>,
+    /// Runs after this many document reads since the click have been answered,
+    /// before the caller sees the last answer.
+    pub(super) on_document_read: Option<(usize, OnRead)>,
+}
+
+fn releases_mouse(commands: &[Value]) -> bool {
+    commands
+        .iter()
+        .any(|step| step["params"]["type"] == "mouseReleased")
+}
+
+impl AfterClick {
+    pub(super) fn replace_child(
+        &mut self,
+        commands: &[Value],
+        child_loader: &mut u64,
+        continuity: &mut u64,
+    ) {
+        if self.child_replaced && releases_mouse(commands) {
+            self.child_replaced = false;
+            *child_loader += 1;
+            *continuity += 1;
+        }
+    }
+
+    pub(super) fn refuse(&self, state: &DoubleState) -> MessageBody {
+        MessageBody::Refused {
+            reason: stamp_revision(state, json!({"reason":self.refusal})).to_string(),
+            input_dispatched: true,
+            detached: true,
+        }
+    }
+
+    pub(super) fn run(state: &mut DoubleState, plan: &Value) {
+        let Some(commands) = plan["commands"].as_array() else {
+            return;
+        };
+        if releases_mouse(commands) {
+            if let Some(then) = state.after_click.then.take() {
+                then(state);
+            }
+        }
+        let clicked = state.inputs.iter().any(|input| input == CLICK[0]);
+        if clicked
+            && commands
+                .iter()
+                .any(|step| step["method"] == "Page.getFrameTree")
+        {
+            if let Some((reads, act)) = state.after_click.on_document_read.take() {
+                if reads == 1 {
+                    act();
+                } else {
+                    state.after_click.on_document_read = Some((reads - 1, act));
+                }
+            }
+        }
+    }
+}
+
+const CLICK: [&str; 2] = ["Input.dispatchMouseEvent", "Input.dispatchMouseEvent"];
+const PAGE_REMEDY: &str = "The page below was read after the action. Check it before deciding what to do next. Don't repeat the action unless the page shows that it had no effect.";
+
+/// The whole reply to a click whose child frame was replaced, when it carries
+/// no page.
+fn without_page() -> Value {
+    json!({
+        "browser":"user", "outcome":"outcome_unknown", "reason":"observer_unavailable",
+        "input_dispatched":true,
+        "remedy":format!(
+            "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next. {}",
+            observer::unavailable(Some(serde_json::from_value(json!("baseline_changed")).unwrap()))["remedy"].as_str().unwrap()
+        ),
+        "state_text":"Sent, but not confirmed. Read the state before you try again; trying again may do it twice.\n",
+    })
+}
+
+/// The test page without its password field, which would add a request for
+/// the person to every reply.
+fn page_without_sign_in() -> Value {
+    let mut page = ax();
+    page["nodes"][0]["childIds"] = json!(["button", "text", "foreign"]);
+    page["nodes"].as_array_mut().unwrap().remove(3);
+    page
+}
+
+/// A claimed tab, its snapshot and the click on "Go". Page captures are
+/// counted from here on.
+async fn ready(fixture: &Fixture) -> (String, Value, Value) {
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .ax_override
+        .get_or_insert_with(page_without_sign_in);
+    let tab = fixture.claim(1).await;
+    let (page, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    assert_eq!(page["outcome"], "ok", "{page}");
+    let request = click(&tab, &page, &reference(&page, "Go"));
+    fixture.state.lock().unwrap().captures.clear();
+    (tab, page, request)
+}
+
+/// One press and one release, and afterwards only commands a snapshot uses.
+fn assert_only_reads_followed_the_click(fixture: &Fixture) {
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.inputs, CLICK);
+    let sent = state
+        .commands
+        .iter()
+        .rposition(|plan| {
+            plan["commands"]
+                .as_array()
+                .is_some_and(|steps| releases_mouse(steps))
+        })
+        .unwrap();
+    for plan in &state.commands[sent + 1..] {
+        assert!(!mutating_plan(plan), "{plan}");
+    }
+}
+
+fn main_captures(fixture: &Fixture) -> usize {
+    let state = fixture.state.lock().unwrap();
+    state.captures.iter().filter(|id| *id == "main").count()
+}
+
+fn assert_page(reply: &Value) {
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["input_dispatched"], true, "{reply}");
+    assert_eq!(reply["remedy"], PAGE_REMEDY, "{reply}");
+    assert!(reply["snapshot_id"].is_string(), "{reply}");
+    assert!(
+        reply["state_text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Sent, but not confirmed (see the page below).\n"),
+        "{reply}"
+    );
+    crate::browser::validate_user_browser_result("click", reply).unwrap();
+}
+
+#[tokio::test]
+async fn a_replaced_child_frame_leaves_a_page_with_usable_refs_in_the_unconfirmed_reply() {
+    for refusal in [None, Some("observer_unavailable")] {
+        let fixture = Fixture::new();
+        let (tab, page, request) = ready(&fixture).await;
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.after_click.child_replaced = true;
+            state.after_click.refusal = refusal;
+        }
+        let (reply, cards) = fixture.call(1, request.clone(), "deny").await;
+        assert!(cards.is_empty(), "{cards:?}");
+        assert_eq!(reply["reason"], "observer_unavailable", "{reply}");
+        assert_page(&reply);
+        // The observer that saw the earlier outline is gone, so this is the
+        // page itself and not a list of changes.
+        assert_eq!(reply["state_report"], "snapshot", "{reply}");
+        assert!(reply["state_text"]
+            .as_str()
+            .unwrap()
+            .contains("\nCurrent state:\n"));
+        assert!(reply.to_string().contains("Child message"), "{reply}");
+        assert_eq!(main_captures(&fixture), 1);
+        assert_only_reads_followed_the_click(&fixture);
+        if refusal.is_none() {
+            let bytes = |value: &Value| serde_json::to_vec(value).unwrap().len();
+            println!(
+                "reply without page {} bytes, with page {} bytes",
+                bytes(&without_page()),
+                bytes(&reply)
+            );
+        }
+
+        // Refs from the page the click was chosen on stay refused.
+        fixture.state.lock().unwrap().after_click.refusal = None;
+        for old in [request, click(&tab, &reply, &reference(&page, "Child go"))] {
+            let (refused, _) = fixture.call(1, old, "deny").await;
+            assert_eq!(refused["outcome"], "refused", "{refused}");
+            assert_eq!(refused["input_dispatched"], false, "{refused}");
+        }
+        assert_eq!(fixture.state.lock().unwrap().inputs, CLICK);
+
+        let next = click(&tab, &reply, &reference(&reply, "Go"));
+        let (clicked, _) = fixture.call(1, next, "deny").await;
+        assert_eq!(clicked["outcome"], "ok", "{clicked}");
+        assert_eq!(fixture.state.lock().unwrap().inputs.len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn a_click_plan_that_fails_after_sending_reports_what_changed_under_the_same_observer() {
+    let fixture = Fixture::new();
+    let (tab, page, request) = ready(&fixture).await;
+    {
+        let mut after = page_without_sign_in();
+        after["nodes"][2]["name"]["value"] = json!("Reply");
+        let mut state = fixture.state.lock().unwrap();
+        state.after_click.refusal = Some("input_release_unconfirmed");
+        state.ax_override = Some(after);
+    }
+    let (reply, _) = fixture.call(1, request, "deny").await;
+    assert_eq!(reply["reason"], "input_release_unconfirmed", "{reply}");
+    assert_page(&reply);
+    assert_eq!(reply["state_report"], "diff", "{reply}");
+    assert!(reply["state_text"].as_str().unwrap().contains("Reply"));
+    assert_eq!(main_captures(&fixture), 1);
+    assert_only_reads_followed_the_click(&fixture);
+
+    fixture.state.lock().unwrap().after_click.refusal = None;
+    let next = click(&tab, &reply, &reference(&page, "Go"));
+    let (clicked, _) = fixture.call(1, next, "deny").await;
+    assert_eq!(clicked["outcome"], "ok", "{clicked}");
+}
+
+#[tokio::test]
+async fn a_replaced_top_page_is_read_once() {
+    let fixture = Fixture::new();
+    let (tab, _, request) = ready(&fixture).await;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.landing_before_read = Some((1, "https://example.com/next".into()));
+        state.observer_missing_after_click = 1;
+    }
+    let (reply, _) = fixture.call(1, request, "deny").await;
+    assert_page(&reply);
+    assert_eq!(reply["state_report"], "replacement", "{reply}");
+    assert_eq!(main_captures(&fixture), 1);
+    assert_only_reads_followed_the_click(&fixture);
+    let (clicked, _) = fixture
+        .call(1, click(&tab, &reply, &reference(&reply, "Go")), "deny")
+        .await;
+    assert_eq!(clicked["outcome"], "ok", "{clicked}");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_click_is_not_followed_by_a_read_the_call_may_not_make() {
+    #[derive(Clone, Copy, Debug)]
+    enum Stop {
+        PersonUsedTheTab,
+        TabLeftTheGroup,
+        TabReleased,
+        TabClosed,
+        Cancelled,
+    }
+    for stop in [
+        Stop::PersonUsedTheTab,
+        Stop::TabLeftTheGroup,
+        Stop::TabReleased,
+        Stop::TabClosed,
+        Stop::Cancelled,
+    ] {
+        let fixture = Fixture::new();
+        let (tab, _, request) = ready(&fixture).await;
+        let planes = Arc::clone(&fixture.planes);
+        let call = (1, 1, fixture.corr.load(Ordering::Relaxed));
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.after_click.child_replaced = true;
+            if matches!(stop, Stop::Cancelled) {
+                let cancel = move || planes.cancellations.get(call).unwrap().cancel();
+                state.after_click.on_document_read = Some((1, Box::new(cancel)));
+            }
+            state.after_click.then = Some(Box::new(move |state| match stop {
+                Stop::PersonUsedTheTab => state.tabs.get_mut(&tab).unwrap().interaction += 1,
+                Stop::TabLeftTheGroup => state.tabs.get_mut(&tab).unwrap().group = false,
+                Stop::TabReleased => state.tabs.get_mut(&tab).unwrap().owner = None,
+                Stop::TabClosed => {
+                    state.tabs.remove(&tab);
+                }
+                Stop::Cancelled => {}
+            }));
+        }
+        let (reply, _) = fixture.call(1, request, "deny").await;
+        assert_eq!(reply, without_page(), "{stop:?}");
+        assert_eq!(main_captures(&fixture), 0, "{stop:?}");
+        assert_only_reads_followed_the_click(&fixture);
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_load_a_person_and_a_new_connection_leave_the_reply_without_a_page() {
+    let fixture = Fixture::new();
+    let (_, _, request) = ready(&fixture).await;
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .attempted_navigation_after_click = Some(action_replies::BlockedNavigation::ReportOrigin(
+        "https://unapproved.example".into(),
+    ));
+    let (blocked, _) = fixture.call(1, request, "deny").await;
+    assert_eq!(blocked["reason"], "navigation_blocked", "{blocked}");
+    assert_eq!(blocked["outcome"], "outcome_unknown", "{blocked}");
+    assert!(blocked.get("snapshot_id").is_none(), "{blocked}");
+    assert_eq!(main_captures(&fixture), 0);
+    assert_only_reads_followed_the_click(&fixture);
+
+    let fixture = Fixture::new();
+    let (tab, page, _) = ready(&fixture).await;
+    fixture.state.lock().unwrap().human_after_input = true;
+    let typing = json!({"browser":"user","action":"type","tab":tab,"ref":reference(&page,"Message"),"text":"hello"});
+    let (reply, _) = fixture.call(1, typing, "allow_30m").await;
+    assert_eq!(reply["reason"], "state_changed_by_person", "{reply}");
+    assert_eq!(reply["remedy"], "The requested text was not sent. Focus or caret input may have taken effect. Take a fresh read before deciding whether to retry typing.");
+    assert!(reply.get("state_text").is_none(), "{reply}");
+    assert_eq!(main_captures(&fixture), 0);
+    assert_eq!(fixture.state.lock().unwrap().inputs, ["DOM.focus"]);
+
+    let fixture = Fixture::new();
+    let (_, _, request) = ready(&fixture).await;
+    let (bridge, epoch) = (fixture.planes.user_browser.clone(), fixture.epoch);
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.after_click.child_replaced = true;
+        state.after_click.then = Some(Box::new(move |_| bridge.disconnect_for_policy_test(epoch)));
+    }
+    let (reply, _) = fixture.call(1, request, "deny").await;
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert!(reply.get("snapshot_id").is_none(), "{reply}");
+    assert_eq!(main_captures(&fixture), 0);
+    assert_only_reads_followed_the_click(&fixture);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_click_near_the_end_of_its_call_is_not_followed_by_a_read() {
+    let fixture = Fixture::new();
+    let (_, _, request) = ready(&fixture).await;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.after_click.child_replaced = true;
+        state.after_click.reply_delay = Duration::from_millis(5_600);
+    }
+    tokio::time::pause();
+    let started = fixture.start_arbitrated_with_limit(request, Duration::from_secs(6));
+    let reply = clocked_reply(started, 8).await;
+    assert_eq!(reply, without_page());
+    assert_eq!(main_captures(&fixture), 0);
+    assert_only_reads_followed_the_click(&fixture);
+}
+
+#[tokio::test]
+async fn an_uncovered_landing_adds_none_of_its_content() {
+    // The top page moved to a site this call has no approval for.
+    let fixture = Fixture::new();
+    let (_, _, request) = ready(&fixture).await;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.landing_before_read = Some((1, frame_privacy::CHILD_URL.into()));
+        state.observer_missing_after_click = 1;
+    }
+    let (reply, cards) = fixture.call(1, request, "allow_30m").await;
+    assert!(cards.is_empty(), "{cards:?}");
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert!(reply.get("snapshot_id").is_none(), "{reply}");
+    assert!(!reply.to_string().contains("ungranted.example"), "{reply}");
+    assert!(!reply.to_string().contains("button Go"), "{reply}");
+    assert_eq!(main_captures(&fixture), 0);
+    assert_only_reads_followed_the_click(&fixture);
+
+    // Only the new child document is on such a site: it is masked.
+    let fixture = Fixture::new();
+    let (_, _, request) = ready(&fixture).await;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.after_click.child_replaced = true;
+        state.after_click.then = Some(Box::new(|state| {
+            state.child_url_override = Some(frame_privacy::CHILD_URL.into());
+        }));
+    }
+    let (reply, cards) = fixture.call(1, request, "allow_30m").await;
+    assert!(cards.is_empty(), "{cards:?}");
+    assert_page(&reply);
+    assert!(reply["state_text"]
+        .as_str()
+        .unwrap()
+        .contains("[Embedded content from ungranted.example — not approved]"));
+    assert!(!reply.to_string().contains("Child message"), "{reply}");
+    assert!(!reply.to_string().contains("/secret"), "{reply}");
+    assert_eq!(fixture.state.lock().unwrap().captures, ["main"]);
+}
+
+#[tokio::test]
+async fn a_page_read_that_never_answers_is_stopped_and_leaves_nothing_behind() {
+    check_stopped_read(true).await;
+}
+
+#[tokio::test]
+async fn a_slow_page_read_is_stopped_and_leaves_nothing_behind() {
+    check_stopped_read(false).await;
+}
+
+async fn check_stopped_read(hangs: bool) {
+    let fixture = Fixture::new();
+    let (tab, _, request) = ready(&fixture).await;
+    let snapshots = || {
+        let target = fixture.planes.user_browser.target();
+        let state = target.state();
+        assert_eq!(state.snapshots.len(), state.snapshot_order.len());
+        state.snapshot_order.clone()
+    };
+    let before = snapshots();
+    let clicked_at = Arc::new(Mutex::new(None));
+    {
+        let clicked_at = Arc::clone(&clicked_at);
+        let mut state = fixture.state.lock().unwrap();
+        state.after_click.child_replaced = true;
+        state.after_click.then = Some(Box::new(move |state| {
+            *clicked_at.lock().unwrap() = Some(tokio::time::Instant::now());
+            if hangs {
+                state.hang_method = Some("Accessibility.getFullAXTree");
+            } else {
+                state.plan_delay = Duration::from_millis(700);
+            }
+        }));
+    }
+    tokio::time::pause();
+    let reply = clocked_reply(fixture.start_arbitrated(request), 8).await;
+    let elapsed = clicked_at.lock().unwrap().unwrap().elapsed();
+    assert!(
+        elapsed <= super::super::unconfirmed_read::LIMIT + Duration::from_millis(100),
+        "{elapsed:?}"
+    );
+    assert_eq!(reply, without_page());
+    assert_eq!(snapshots(), before, "a stopped read publishes nothing");
+    assert_only_reads_followed_the_click(&fixture);
+    {
+        let mut state = fixture.state.lock().unwrap();
+        assert_eq!(state.cancels, 1, "the open read was told to detach");
+        state.hang_method = None;
+        state.plan_delay = Duration::ZERO;
+    }
+    // Nothing of the read still holds the tab.
+    let next = clocked_reply(fixture.start_arbitrated(snapshot_args(&tab)), 8).await;
+    assert_eq!(next["outcome"], "ok", "{next}");
+}
+
+#[tokio::test]
+async fn typing_that_never_sent_its_text_keeps_its_own_remedy_with_the_page() {
+    let fixture = Fixture::new();
+    let (tab, page, _) = ready(&fixture).await;
+    // The page swaps a child frame's document when the field takes focus.
+    fixture.state.lock().unwrap().page_reaction = Some(PageReaction::ChildNavigation);
+    let typing = json!({"browser":"user","action":"type","tab":tab,"ref":reference(&page,"Message"),"text":"hello"});
+    let (reply, _) = fixture.call(1, typing, "allow_30m").await;
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["remedy"], "The requested text was not sent. Focus or caret input may have taken effect. Check the page below before deciding whether to retry typing.");
+    assert!(
+        reply["state_text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Current state:\n"),
+        "{reply}"
+    );
+    assert_eq!(main_captures(&fixture), 1);
+    assert_eq!(fixture.state.lock().unwrap().inputs, ["DOM.focus"]);
+
+    let fixture = type_field_fixture("text", "");
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.ax_override = Some(page_without_sign_in());
+        state.typed_value.clear();
+        state.type_editor_document = Some("old offscreen text".into());
+    }
+    let (tab, page, _) = ready(&fixture).await;
+    let typing = json!({"browser":"user","action":"type","tab":tab,"ref":reference(&page,"Message"),"text":"new","clear_first":true});
+    let (reply, _) = fixture.call(1, typing, "allow_30m").await;
+    assert_eq!(reply["reason"], "type_clear_not_ready", "{reply}");
+    assert_eq!(reply["remedy"], "Could not confirm the field was cleared. The requested text was not sent. The clear keys may already have removed text. Ask the person to select all and delete in separate steps, then type without clear_first.");
+    assert!(reply["snapshot_id"].is_string(), "{reply}");
+    assert_eq!(main_captures(&fixture), 1);
+}

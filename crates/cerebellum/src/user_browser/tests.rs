@@ -5,6 +5,7 @@ mod press_key;
 mod prompts;
 mod release_tab;
 mod tool_call;
+mod unconfirmed_read;
 use click_regressions::click;
 use tool_call::tool_frame;
 #[test]
@@ -123,6 +124,7 @@ pub(crate) struct DoubleState {
     observer_missing_after_click: usize,
     /// The top document's connected address after its text has been read.
     main_peer_after_capture: Option<Option<&'static str>>,
+    after_click: unconfirmed_read::AfterClick,
     screenshot_metrics: Option<Value>,
     pub(crate) tabs: BTreeMap<String, DoubleTab>,
     pub(crate) commands: Vec<Value>,
@@ -494,6 +496,7 @@ impl Fixture {
                             },
                         });
                         let body = match result {
+                            Ok(_) if input && state.after_click.refusal.is_some() => state.after_click.refuse(&state),
                              Ok(_) if input && action_replies::blocked_by_policy(&state, &command) =>
                                  action_replies::blocked_reply(&state),
                             Ok(_) if input && state.observer_unavailable && state.observer_refusal_after_click => MessageBody::Refused {
@@ -535,7 +538,9 @@ impl Fixture {
                         }
                         if !hanging {
                             let bridge = bridge.clone();
-                            let delay = if cdp {
+                            let delay = if input && !state.after_click.reply_delay.is_zero() {
+                                state.after_click.reply_delay
+                            } else if cdp {
                                 state.plan_delay
                             } else {
                                 Duration::ZERO
@@ -564,6 +569,7 @@ impl Fixture {
                                 });
                             }
                         }
+                        unconfirmed_read::AfterClick::run(&mut state, &command);
                         if input && state.human_after_input
                             || state.human_after_char_plan
                                 && command["commands"].as_array().is_some_and(|commands| {
@@ -843,7 +849,7 @@ fn execute(
     {
         state.child_loader += 1;
     }
-    let child_loader = if state.frame_change.document_changed() {
+    let child_loader = if state.child_loader > 0 {
         format!("foreign-loader-{}", state.child_loader)
     } else {
         "foreign-loader".into()
@@ -1326,6 +1332,11 @@ fn execute(
             .unwrap()
             .remove("web_navigation_frame_id");
     }
+    state.after_click.replace_child(
+        commands,
+        &mut state.child_loader,
+        &mut state.observer_continuity,
+    );
     if state.observer_loss_after_click
         && commands.iter().any(|step| {
             step["method"] == "Input.dispatchMouseEvent"

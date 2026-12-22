@@ -8,6 +8,7 @@ pub(crate) enum Line {
     AppChanged,
     NoEffect,
     Unconfirmed,
+    UnconfirmedPage,
     MaybeSent,
     PageChanged,
     PageUnchanged,
@@ -24,6 +25,7 @@ impl Line {
             Self::AppChanged => "Done: the app changed (see below).",
             Self::NoEffect => "Sent, but no change was seen. Read the state before you try again.",
             Self::Unconfirmed => "Sent, but not confirmed. Read the state before you try again; trying again may do it twice.",
+            Self::UnconfirmedPage => "Sent, but not confirmed (see the page below).",
             Self::MaybeSent => "Maybe sent: the app didn't answer. Read the state before you try again; trying again may do it twice.",
             Self::PageChanged => "Sent; the page changed (see below).",
             Self::PageUnchanged => "Sent; no change on the page yet. Read the page before you try again.",
@@ -54,3 +56,6 @@ impl Line {
         reply["state_text"] = Value::String(format!("{}\n{body}", self.text()));
     }
 }
+
+// The page report keeps room for `PageUnchanged`, whichever line it gets.
+const _: () = assert!(Line::UnconfirmedPage.bytes() <= Line::PageUnchanged.bytes());

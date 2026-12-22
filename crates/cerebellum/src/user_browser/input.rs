@@ -49,6 +49,39 @@ fn append_typing_steps(steps: &mut Vec<Value>, text: &str) {
     }
 }
 
+/// What one input call has done so far. `input_inner` can fail at any await,
+/// so this lives with its caller, which words the reply and reads the page.
+#[derive(Default)]
+struct Attempt {
+    text_attempted: bool,
+    clear_attempted: bool,
+    /// The approvals this call acts under, once it holds all of them.
+    access: Option<Access>,
+    /// The page went quiet after the last input plan.
+    settled: bool,
+    /// The input replaced the top page with one that has no observer yet.
+    page_replaced: bool,
+}
+
+struct Access {
+    once: InvocationGrant,
+    destinations: BTreeMap<String, InvocationGrant>,
+}
+
+/// A reply for input that did not end as `ok`, before any page is added.
+struct Unconfirmed {
+    reply: Value,
+    /// The remedy to use instead when the reply carries the page.
+    remedy_with_page: String,
+    /// Typing replies whose text was never sent start without a result line,
+    /// because their remedy already says what was and wasn't sent.
+    result_line: bool,
+}
+
+const PAGE_READ_REMEDY: &str = "The page below was read after the action. Check it before deciding what to do next. Don't repeat the action unless the page shows that it had no effect.";
+const CARET_UNCONFIRMED: &str = "Sent, but not confirmed. The caret keys may have gone elsewhere. The requested text was not sent.";
+const KEYS_UNCONFIRMED: &str = "Sent, but not confirmed. Keyboard input may have gone elsewhere.";
+
 pub(super) async fn input(
     context: &Context<'_>,
     tab: &str,
@@ -56,46 +89,122 @@ pub(super) async fn input(
     args: &Value,
     current: &Document,
 ) -> Result<Value, Value> {
-    let mut text_attempted = false;
-    let mut clear_attempted = false;
-    let result = input_inner(
-        context,
-        tab,
-        action,
-        args,
-        current,
-        &mut text_attempted,
-        &mut clear_attempted,
-    )
-    .await;
-    result.map_err(|mut reply| {
-        if reply["reason"] == "type_clear_not_ready" && reply["input_dispatched"] == false {
-            reply["remedy"] = json!(crate::browser_type::CLEAR_NOT_SENT_REMEDY);
-            return reply;
-        }
-        if reply["reason"] == "type_clear_not_ready" || clear_attempted && !text_attempted && !navigation_guard::is_blocked(&reply) {
-            if reply["input_dispatched"] == true {
-                reply["outcome"] = json!("outcome_unknown");
-                reply["effect_status"] = json!("effect_indeterminate");
-            }
-            let clear = if clear_attempted { "The clear keys may already have removed text. " } else { "" };
-            reply["remedy"] = json!(format!("Could not confirm the field was cleared. The requested text was not sent. {clear}Take a fresh read and ask the person to select all and delete in separate steps, then type without clear_first."));
-        } else if action == "type" && !text_attempted && reply["input_dispatched"] == true
-            && !navigation_guard::is_blocked(&reply)
-            && !(reply["reason"] == "type_focus_not_ready" && reply["outcome"] == "outcome_unknown")
+    let mut attempt = Attempt::default();
+    let result = input_inner(context, tab, action, args, current, &mut attempt).await;
+    let reply = match result {
+        Ok(reply) => return Ok(reply),
+        Err(reply) => reply,
+    };
+    let Unconfirmed {
+        mut reply,
+        remedy_with_page,
+        result_line,
+    } = word_failure(action, reply, &attempt);
+    if reply["outcome"] != "outcome_unknown" || reply["input_dispatched"] != true {
+        return Err(reply);
+    }
+    let page = match &attempt.access {
+        // A link opened in a new tab names that tab in its refusal. Its
+        // failure happened there, so the clicked page cannot show the result.
+        Some(access)
+            if !person_or_guard_stopped(&reply)
+                && reply.get("tab").is_none_or(|named| named == tab) =>
         {
-            // Focus and caret events can affect the page, but they do not send
-            // the requested text. Do not discourage a retry as if insertion ran.
-            reply["outcome"] = json!("outcome_unknown");
-            reply["remedy"] = json!("The requested text was not sent. Focus or caret input may have taken effect. Take a fresh read before deciding whether to retry typing.");
-        } else {
-            reply = dispatched_outcome(reply);
-            if reply["outcome"] == "outcome_unknown" && reply["input_dispatched"] == true {
-                Line::Unconfirmed.prepend(&mut reply);
-            }
+            Box::pin(unconfirmed_read::read(
+                context,
+                tab,
+                current,
+                &access.once,
+                &access.destinations,
+            ))
+            .await
         }
-        reply
-    })
+        _ => settle::Read::NotReady,
+    };
+    let settled = attempt.settled && !matches!(page, settle::Read::NotReady);
+    let line = if let settle::Read::Page { page, .. } = &page {
+        settle::add_to_reply(&mut reply, Some(page), settled, false);
+        reply["remedy"] = json!(remedy_with_page);
+        prompts::add(&mut reply, page["needs_person"].clone());
+        Line::UnconfirmedPage
+    } else {
+        if attempt.page_replaced {
+            settle::add_to_reply(&mut reply, None, settled, false);
+        }
+        Line::Unconfirmed
+    };
+    if result_line {
+        line.prepend(&mut reply);
+    }
+    Err(reply)
+}
+
+/// The person used the page, or the navigation guard stopped its load. What
+/// the page shows then is not the result of this action.
+fn person_or_guard_stopped(reply: &Value) -> bool {
+    reply["reason"] == "state_changed_by_person" || navigation_guard::is_blocked(reply)
+}
+
+fn word_failure(action: &str, mut reply: Value, attempt: &Attempt) -> Unconfirmed {
+    let &Attempt {
+        text_attempted,
+        clear_attempted,
+        ..
+    } = attempt;
+    let mut remedy_with_page = PAGE_READ_REMEDY.to_owned();
+    let mut result_line = false;
+    if reply["reason"] == "type_clear_not_ready" && reply["input_dispatched"] == false {
+        reply["remedy"] = json!(crate::browser_type::CLEAR_NOT_SENT_REMEDY);
+    } else if reply["reason"] == "type_clear_not_ready"
+        || clear_attempted && !text_attempted && !navigation_guard::is_blocked(&reply)
+    {
+        if reply["input_dispatched"] == true {
+            reply["outcome"] = json!("outcome_unknown");
+            reply["effect_status"] = json!("effect_indeterminate");
+        }
+        let clear = if clear_attempted {
+            "The clear keys may already have removed text. "
+        } else {
+            ""
+        };
+        let state = format!(
+            "Could not confirm the field was cleared. The requested text was not sent. {clear}"
+        );
+        let retry =
+            "the person to select all and delete in separate steps, then type without clear_first.";
+        reply["remedy"] = json!(format!("{state}Take a fresh read and ask {retry}"));
+        remedy_with_page = format!("{state}Ask {retry}");
+    } else if action == "type"
+        && !text_attempted
+        && reply["input_dispatched"] == true
+        && !navigation_guard::is_blocked(&reply)
+        && !(reply["reason"] == "type_focus_not_ready" && reply["outcome"] == "outcome_unknown")
+    {
+        // Focus and caret events can affect the page, but they do not send
+        // the requested text. Do not discourage a retry as if insertion ran.
+        reply["outcome"] = json!("outcome_unknown");
+        let state = "The requested text was not sent. Focus or caret input may have taken effect.";
+        reply["remedy"] = json!(format!(
+            "{state} Take a fresh read before deciding whether to retry typing."
+        ));
+        remedy_with_page =
+            format!("{state} Check the page below before deciding whether to retry typing.");
+    } else {
+        reply = dispatched_outcome(reply);
+        result_line = true;
+        if reply["reason"] == "type_focus_not_ready" {
+            remedy_with_page = if action == "type" && !text_attempted {
+                format!("{CARET_UNCONFIRMED} Check the page below before retrying.")
+            } else {
+                format!("{KEYS_UNCONFIRMED} {PAGE_READ_REMEDY}")
+            };
+        }
+    }
+    Unconfirmed {
+        reply,
+        remedy_with_page,
+        result_line,
+    }
 }
 
 async fn input_inner(
@@ -104,8 +213,7 @@ async fn input_inner(
     action: &str,
     args: &Value,
     current: &Document,
-    text_attempted: &mut bool,
-    clear_attempted: &mut bool,
+    attempt: &mut Attempt,
 ) -> Result<Value, Value> {
     let key = context.key;
     let keyboard = action == "type" || key.is_some();
@@ -443,11 +551,18 @@ async fn input_inner(
             destination_grants.insert(destination.clone(), grant);
         }
     }
+    let Access {
+        once,
+        destinations: destination_grants,
+    } = &*attempt.access.insert(Access {
+        once,
+        destinations: destination_grants,
+    });
     let policy = || {
         context.navigation_policy(
             severity,
             &hazards,
-            std::iter::once(&once).chain(destination_grants.values()),
+            std::iter::once(once).chain(destination_grants.values()),
         )
     };
     // Resolve explicit new-tab links as a background open instead of letting
@@ -462,7 +577,7 @@ async fn input_inner(
                 severity,
                 &hazards,
                 destination_grants.get(&destination),
-            ) && !context.granted(&destination, severity, &hazards, Some(&once))
+            ) && !context.granted(&destination, severity, &hazards, Some(once))
             {
                 return Err(refusal("grant_revoked"));
             }
@@ -507,7 +622,7 @@ async fn input_inner(
                 // when Chrome cannot yet install a document observer.
                 state.unobserved_blank.insert(opened.tab.clone());
             }
-            let grant = destination_grants.get(&destination).unwrap_or(&once);
+            let grant = destination_grants.get(&destination).unwrap_or(once);
             let navigated = async {
                 let blank = context.document(&opened.tab).await?;
                 navigate_with_policy(
@@ -526,7 +641,7 @@ async fn input_inner(
                 reply
             })?;
             let mut reply = json!({"browser":"user","outcome":"ok","tab":opened.tab,"connection_epoch":context.connection,"interaction_epoch":navigated["interaction_epoch"],"input_dispatched":false});
-            if let Some(person) = prompts::probe(context, tab, current, Some(&once)).await {
+            if let Some(person) = prompts::probe(context, tab, current, Some(once)).await {
                 prompts::add(&mut reply, person);
             }
             return Ok(reply);
@@ -639,18 +754,17 @@ async fn input_inner(
     let mut after_focus = false;
     let mut selected = None;
     let mut clear_kind = None;
-    let mut settled = false;
     let mut steps = steps.into_iter().peekable();
     while let Some(mut step) = steps.next() {
         let just_focused = std::mem::take(&mut after_focus);
-        if !context.granted_with_peer(&input_origin, severity, &hazards, Some(&once), peer)
+        if !context.granted_with_peer(&input_origin, severity, &hazards, Some(once), peer)
             || destinations.iter().flatten().any(|destination| {
                 !context.granted(
                     destination,
                     severity,
                     &hazards,
                     destination_grants.get(destination),
-                ) && !context.granted(destination, severity, &hazards, Some(&once))
+                ) && !context.granted(destination, severity, &hazards, Some(once))
             })
         {
             let mut reply = refusal("grant_revoked");
@@ -824,9 +938,9 @@ async fn input_inner(
                 Some(&policy()),
             )
             .await;
-        *text_attempted |= inserts_text
+        attempt.text_attempted |= inserts_text
             && !matches!(&outcome, Err(reply) if matches!(reply["reason"].as_str(), Some("type_focus_not_ready" | "type_clear_not_ready")) && reply["input_dispatched"] == false);
-        *clear_attempted |=
+        attempt.clear_attempted |=
             clears && !matches!(&outcome, Err(reply) if reply["input_dispatched"] == false);
         match outcome {
             Ok(result) => {
@@ -871,7 +985,7 @@ async fn input_inner(
                     }
                 }
                 dispatched = true;
-                settled = result.navigation_settled;
+                attempt.settled = result.navigation_settled;
                 after_focus = is_focus;
                 popup |= result.popup;
                 download = result.download.or(download);
@@ -889,11 +1003,15 @@ async fn input_inner(
                     // This plan sent keyboard input, but its focus readback
                     // could not confirm the intended recipient.
                     reply["outcome"] = json!("outcome_unknown");
-                    reply["remedy"] = json!(if action == "type" && !*text_attempted {
-                        "Sent, but not confirmed. The caret keys may have gone elsewhere. The requested text was not sent. Take a fresh read before retrying."
+                    reply["remedy"] = if action == "type" && !attempt.text_attempted {
+                        json!(format!(
+                            "{CARET_UNCONFIRMED} Take a fresh read before retrying."
+                        ))
                     } else {
-                        "Sent, but not confirmed. Keyboard input may have gone elsewhere. Do not repeat this action; take a fresh read."
-                    });
+                        json!(format!(
+                            "{KEYS_UNCONFIRMED} Do not repeat this action; take a fresh read."
+                        ))
+                    };
                 }
                 return Err(prior_input(reply, dispatched));
             }
@@ -906,27 +1024,16 @@ async fn input_inner(
         reply
     })?;
     if let Err(refusal) = landed.check_observer(None) {
-        let mut reply = prior_input(refusal, dispatched);
-        if dispatched && landed.committed.loader_id != current.committed.loader_id {
-            Box::pin(settle::readback(
-                context,
-                tab,
-                current,
-                &once,
-                &destination_grants,
-                settled,
-                &mut reply,
-            ))
-            .await;
-        }
-        return Err(reply);
+        attempt.page_replaced =
+            dispatched && landed.committed.loader_id != current.committed.loader_id;
+        return Err(prior_input(refusal, dispatched));
     }
     let landing_allowed = |origin: &str, peer| {
         context.granted_with_peer(
             origin,
             Severity::new(1, false, false),
             &BTreeSet::new(),
-            Some(&once),
+            Some(once),
             peer,
         ) || context.granted_with_peer(
             origin,
@@ -994,7 +1101,7 @@ async fn input_inner(
                     &download_origin,
                     severity,
                     &hazards,
-                    destination_grants.get(&download_origin).or(Some(&once)),
+                    destination_grants.get(&download_origin).or(Some(once)),
                 )
         });
         reply["remedy"] = json!(if attributed {
@@ -1008,9 +1115,9 @@ async fn input_inner(
             context,
             tab,
             current,
-            &once,
-            &destination_grants,
-            settled,
+            once,
+            destination_grants,
+            attempt.settled,
             &mut reply,
         ))
         .await;
