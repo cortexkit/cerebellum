@@ -147,44 +147,71 @@ pub fn app_option(identity: AppIdentity<'_>, installed_name: Option<&str>) -> St
     }
 }
 
-pub fn store_options(choices: &[ScopeChoice]) -> Vec<String> {
-    fn counts<'a>(labels: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+pub fn store_options(token: Token, choices: &[ScopeChoice]) -> Vec<String> {
+    fn counts<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> HashMap<K, usize> {
         let mut counts = HashMap::new();
-        for label in labels {
-            *counts.entry(label).or_default() += 1;
+        for key in keys {
+            *counts.entry(key).or_default() += 1;
         }
         counts
     }
 
-    let source = counts(choices.iter().map(|choice| choice.label.as_str()));
+    // Messages shows the address below the name, so matching names don't need
+    // a suffix unless the address line also matches.
+    let details: Vec<_> = choices
+        .iter()
+        .map(|choice| {
+            (token == Token::Messages)
+                .then_some(choice.detail.as_deref())
+                .flatten()
+                .filter(|detail| !detail.is_empty())
+        })
+        .collect();
+    let source = counts(
+        choices
+            .iter()
+            .zip(&details)
+            .map(|(choice, &detail)| (choice.label.as_str(), detail)),
+    );
     let qualified: Vec<_> = choices
         .iter()
-        .map(|choice| match choice.account.as_deref() {
-            Some(account) if !account.is_empty() && source[choice.label.as_str()] > 1 => {
+        .zip(&details)
+        .map(|(choice, &detail)| match choice.account.as_deref() {
+            Some(account)
+                if !account.is_empty() && source[&(choice.label.as_str(), detail)] > 1 =>
+            {
                 format!("{} · {account}", choice.label)
             }
             _ => choice.label.clone(),
         })
         .collect();
-    let step_one = counts(qualified.iter().map(String::as_str));
-    let mut used = HashSet::new();
+    let step_one = counts(
+        qualified
+            .iter()
+            .zip(&details)
+            .map(|(label, &detail)| (label.as_str(), detail)),
+    );
+    let mut used = HashMap::<_, HashSet<_>>::new();
     let mut next_suffix = HashMap::new();
     choices
         .iter()
         .zip(&qualified)
-        .map(|(choice, base)| {
+        .zip(details.iter().copied())
+        .map(|((choice, base), detail)| {
+            let used = used.entry(detail).or_default();
+            let key = (base.as_str(), detail);
             // A label does not collide with its own source or step-one label.
-            let another_source = source.get(base.as_str()).copied().unwrap_or(0)
-                > usize::from(choice.label == *base);
-            let label = if another_source || step_one[base.as_str()] > 1 || used.contains(base) {
-                let suffix = next_suffix.entry(base).or_insert(1);
+            let another_source =
+                source.get(&key).copied().unwrap_or(0) > usize::from(choice.label == *base);
+            let label = if another_source || step_one[&key] > 1 || used.contains(base) {
+                let suffix = next_suffix.entry(key).or_insert(1);
                 loop {
                     let candidate = format!("{base} · {suffix}");
                     *suffix += 1;
                     // This suffix is not the choice's own source label: a
                     // qualified base starts with the entire source label.
-                    if !source.contains_key(candidate.as_str())
-                        && !step_one.contains_key(candidate.as_str())
+                    if !source.contains_key(&(candidate.as_str(), detail))
+                        && !step_one.contains_key(&(candidate.as_str(), detail))
                         && !used.contains(&candidate)
                     {
                         break candidate;

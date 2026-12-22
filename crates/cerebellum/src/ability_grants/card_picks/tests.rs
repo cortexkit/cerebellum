@@ -473,10 +473,11 @@ async fn a_covering_store_section_offers_all_first_preselected_exclusive_and_sea
         |token| {
             ready(Ok(match token {
                 Token::Messages => vec![
-                    choice("p:zed", "zed", Some("+15550000001")),
+                    choice("h:+15550000001", "zed", Some("+15550000001")),
                     choice("h:+15550000002", "+15550000002", None),
                     choice("all", "All chats", None),
-                    choice("p:ada", "Ada", Some("ada@example.com, (555) 123-4567")),
+                    choice("h:ada@example.com", "Ada", Some("ada@example.com")),
+                    choice("h:+15551234567", "Ada", Some("+15551234567")),
                 ],
                 _ => vec![choice("work", "Work", None)],
             }))
@@ -497,14 +498,15 @@ async fn a_covering_store_section_offers_all_first_preselected_exclusive_and_sea
         section("conversation"),
         json!({
             "key":"conversation", "kind":"ability.store.conversation",
-            "label":"Chats it may read", "min":0, "max":4, "item_noun":"conversation",
+            "label":"Chats it may read", "min":0, "max":5, "item_noun":"conversation",
             "default":[id("all")], "exclusive":[id("all")], "searchable":true,
             "empty":"No chats yet.",
             "options":[
                 {"id":id("all"), "label":"All chats"},
                 {"id":id("h:+15550000002"), "label":"+15550000002"},
-                {"id":id("p:ada"), "label":"Ada", "detail":"ada@example.com, (555) 123-4567"},
-                {"id":id("p:zed"), "label":"zed", "detail":"+15550000001"}
+                {"id":id("h:+15551234567"), "label":"Ada", "detail":"+15551234567"},
+                {"id":id("h:ada@example.com"), "label":"Ada", "detail":"ada@example.com"},
+                {"id":id("h:+15550000001"), "label":"zed", "detail":"+15550000001"}
             ]
         })
     );

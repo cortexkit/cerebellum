@@ -59,12 +59,12 @@ pub(crate) fn tables(token: Token) -> Option<&'static [Table]> {
 /// Contacts, read only to name the people the person has chats with:
 /// `AddressBook-v22.abcddb`, the Core Data store the Contacts app keeps in
 /// `~/Library/Application Support/AddressBook/` and in each account folder
-/// `Sources/<id>/` below it. A card's id and name parts, and its phone numbers
-/// and email addresses, are the only values read. Phone and email rows point at
+/// `Sources/<id>/` below it. Only a card's name parts, phone numbers and email
+/// addresses are read. Phone and email rows point at
 /// their card's `Z_PK` through `ZOWNER`. Source: the schema as read by
 /// github.com/nbramia/LifeOS scripts/apple_data_export.py.
 pub(crate) const CONTACTS: &[Table] = &[
-    table!(ZABCDRECORD: Z_PK, ZUNIQUEID, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION),
+    table!(ZABCDRECORD: Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION),
     table!(ZABCDPHONENUMBER: ZOWNER, ZFULLNUMBER),
     table!(ZABCDEMAILADDRESS: ZOWNER, ZADDRESS),
 ];
@@ -76,11 +76,11 @@ pub(crate) const CONTACTS_DATABASE: &str = "AddressBook-v22.abcddb";
 /// not a person (a group) never own an address, so the join leaves them out.
 /// ?1 is one more than the most rows the reader accepts.
 pub(crate) const CONTACT_ADDRESSES: &str =
-    "SELECT r.ZUNIQUEID, r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, v.address, r.Z_PK
+    "SELECT r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, v.address
     FROM (SELECT ZOWNER AS owner, ZFULLNUMBER AS address FROM main.ZABCDPHONENUMBER
         UNION ALL SELECT ZOWNER, ZADDRESS FROM main.ZABCDEMAILADDRESS) v
     JOIN main.ZABCDRECORD r ON r.Z_PK = v.owner
-    WHERE v.address IS NOT NULL AND r.ZUNIQUEID IS NOT NULL
+    WHERE v.address IS NOT NULL
     LIMIT ?1";
 
 pub(crate) fn recognizes(reader: &SqliteReader, token: Token) -> SqliteResult<bool> {

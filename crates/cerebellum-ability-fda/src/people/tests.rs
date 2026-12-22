@@ -1,16 +1,17 @@
 use super::*;
 use cerebellum_ability::{tokens::ScopeCheck, Token};
 
-fn card(uid: &str, name: Option<&str>, addresses: &[&str]) -> Card {
-    Card {
-        uid: uid.into(),
-        name: name.map(str::to_owned),
-        addresses: addresses
-            .iter()
-            .map(|address| (*address).to_owned())
-            .collect(),
-        ambiguous: false,
+fn names(entries: &[(&str, &[&str])]) -> ContactNames {
+    let mut names = ContactNames::new();
+    for (name, addresses) in entries {
+        for address in *addresses {
+            let owners = names.entry(Address::parse(address)).or_default();
+            if !name.is_empty() {
+                owners.insert((*name).into());
+            }
+        }
     }
+    names
 }
 
 fn participant(handle: &str, last_date: Option<i64>) -> Participant {
@@ -42,23 +43,20 @@ fn offered(choices: &[ScopeChoice]) -> Vec<(&str, &str, Option<&str>)> {
         .collect()
 }
 
-/// Whether a card holding `written` groups and authorizes the chat with
-/// `handle`, checked through both the pick list and the read-time rule.
+/// A Contacts label and the read-time rule must agree on address matching.
 fn card_matches(written: &str, handle: &str) -> bool {
-    let cards = [card("A:ABPerson", Some("Ada"), &[written])];
-    let listed = choices(&cards, vec![participant(handle, None)]);
-    let grouped = listed.iter().any(|choice| choice.id == "p:A:ABPerson");
-    let rule = Rule::resolve(&ids(&["p:A:ABPerson"]), &cards).unwrap();
+    let listed = choices(
+        &names(&[("Ada", &[written])]),
+        vec![participant(handle, None)],
+    );
+    let grouped = listed[1].label == "Ada";
+    let rule = Rule::resolve(&ids(&[&format!("h:{written}")])).unwrap();
     let covered = rule.covering(&handles(&[handle])).is_some();
     assert_eq!(grouped, covered, "{written} vs {handle}");
     if !grouped {
         // A handle no card matches is offered by itself.
-        assert!(
-            listed
-                .iter()
-                .any(|choice| choice.id == format!("h:{handle}")),
-            "{handle}"
-        );
+        assert_eq!(listed[1].label, Address::parse(handle).canonical());
+        assert!(listed[1].detail.is_none());
     }
     grouped
 }
@@ -121,41 +119,40 @@ fn no_country_trunk_prefix_or_extension_is_inferred() {
 
 #[test]
 fn a_local_number_on_a_card_authorizes_neither_country_s_number() {
-    let cards = [card("L:ABPerson", Some("Local"), &["5551234567"])];
+    let names = names(&[("Local", &["5551234567"])]);
     let participants = vec![
         participant("+15551234567", None),
         participant("+445551234567", None),
     ];
     assert_eq!(
-        offered(&choices(&cards, participants)),
+        offered(&choices(&names, participants)),
         [
             ("all", "All chats", None),
             ("h:+15551234567", "+15551234567", None),
             ("h:+445551234567", "+445551234567", None),
         ]
     );
-    let rule = Rule::resolve(&ids(&["p:L:ABPerson"]), &cards).unwrap();
+    let rule = Rule::resolve(&ids(&["h:5551234567"])).unwrap();
     for handle in ["+15551234567", "+445551234567"] {
         assert_eq!(rule.covering(&handles(&[handle])), None, "{handle}");
     }
 }
 
 #[test]
-fn a_card_groups_all_its_participant_addresses_into_one_person() {
-    let cards = [
-        card(
-            "A:ABPerson",
-            Some("Ada Lovelace"),
+fn each_distinct_participant_address_is_one_choice_even_on_the_same_card() {
+    let names = names(&[
+        (
+            "Ada Lovelace",
             &["+1 (555) 123-4567", "ada@example.com", "+1 555 000 0000"],
         ),
-        card("B:ABPerson", Some("Bob"), &["+44 7700 900123"]),
-        // A card with no participant address is no one to pick.
-        card("C:ABPerson", Some("Nobody"), &["+1 555 999 9999"]),
-    ];
+        ("Bob", &["+44 7700 900123"]),
+        ("Nobody", &["+1 555 999 9999"]),
+    ]);
     let choices = choices(
-        &cards,
+        &names,
         vec![
             participant("+15551234567", Some(10)),
+            participant("+1 (555) 123-4567", Some(30)),
             participant("ADA@example.com", Some(20)),
             participant("+447700900123", None),
         ],
@@ -164,25 +161,22 @@ fn a_card_groups_all_its_participant_addresses_into_one_person() {
         offered(&choices),
         [
             ("all", "All chats", None),
-            (
-                "p:A:ABPerson",
-                "Ada Lovelace",
-                Some("+1 (555) 123-4567, ada@example.com")
-            ),
-            ("p:B:ABPerson", "Bob", Some("+44 7700 900123")),
+            ("h:+15551234567", "Ada Lovelace", Some("+15551234567")),
+            ("h:ada@example.com", "Ada Lovelace", Some("ada@example.com")),
+            ("h:+447700900123", "Bob", Some("+447700900123")),
         ]
     );
 }
 
 #[test]
-fn unmatched_participants_are_people_labelled_by_their_handle() {
-    let cards = [
-        card("A:ABPerson", Some("Ada"), &["+15551234567"]),
+fn unmatched_participants_are_labelled_by_their_address() {
+    let names = names(&[
+        ("Ada", &["+15551234567"]),
         // A card without a name is labelled by its matching address.
-        card("N:ABPerson", None, &["nameless@example.com"]),
-    ];
+        ("", &["nameless@example.com"]),
+    ]);
     let choices = choices(
-        &cards,
+        &names,
         vec![
             participant("+15551234567", None),
             participant("+15550001111", None),
@@ -195,9 +189,9 @@ fn unmatched_participants_are_people_labelled_by_their_handle() {
         [
             ("all", "All chats", None),
             ("h:+15550001111", "+15550001111", None),
-            ("p:A:ABPerson", "Ada", Some("+15551234567")),
+            ("h:+15551234567", "Ada", Some("+15551234567")),
             (
-                "p:N:ABPerson",
+                "h:nameless@example.com",
                 "nameless@example.com",
                 Some("nameless@example.com")
             ),
@@ -207,15 +201,15 @@ fn unmatched_participants_are_people_labelled_by_their_handle() {
 }
 
 #[test]
-fn copies_of_one_card_in_two_accounts_are_offered_once() {
-    let cards = [
-        card("Z:ABPerson", Some("Ada"), &["+1 555 123 4567"]),
-        card("A:ABPerson", Some("Ada"), &["+1 (555) 123-4567"]),
-        // Same name, different chats: a different person.
-        card("M:ABPerson", Some("Ada"), &["ada@example.com"]),
-    ];
+fn repeated_names_are_deduplicated_and_shared_addresses_name_each_contact() {
+    let names = names(&[
+        ("Bea", &["+1 555 123 4567"]),
+        ("Ada", &["+1 555 123 4567"]),
+        ("Ada", &["+1 (555) 123-4567"]),
+        ("Ada", &["ada@example.com"]),
+    ]);
     let choices = choices(
-        &cards,
+        &names,
         vec![
             participant("+15551234567", None),
             participant("ada@example.com", None),
@@ -225,58 +219,54 @@ fn copies_of_one_card_in_two_accounts_are_offered_once() {
         offered(&choices),
         [
             ("all", "All chats", None),
-            (
-                "p:A:ABPerson",
-                "Ada",
-                Some("+1 (555) 123-4567, +1 555 123 4567")
-            ),
-            ("p:M:ABPerson", "Ada", Some("ada@example.com")),
+            ("h:ada@example.com", "Ada", Some("ada@example.com")),
+            ("h:+15551234567", "Ada, Bea", Some("+15551234567")),
         ]
     );
 }
 
 #[test]
-fn an_ambiguous_card_id_is_neither_offered_nor_resolved() {
-    let mut twice = card("D:ABPerson", Some("Dup"), &["+15551234567"]);
-    twice.ambiguous = true;
-    let cards = [twice];
+fn joined_names_are_capped_but_an_unshowable_address_is_not_offered() {
+    let first = "a".repeat(800);
+    let last = "é".repeat(200);
+    let names = names(&[(&first, &["+15551234567"]), (&last, &["+15551234567"])]);
+    let too_long = "é".repeat(513);
+    let choices = choices(
+        &names,
+        vec![
+            participant("+15551234567", None),
+            participant(&too_long, None),
+        ],
+    );
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[1].detail.as_deref(), Some("+15551234567"));
+    assert_eq!(choices[1].label, format!("{first}, {}", "é".repeat(111)));
     assert_eq!(
-        offered(&choices(&cards, vec![participant("+15551234567", None)])),
-        [
-            ("all", "All chats", None),
-            ("h:+15551234567", "+15551234567", None),
-        ]
+        caps::serialized_string_bytes(&choices[1].label),
+        CHOICE_LABEL_BYTES
     );
-    assert!(matches!(
-        Rule::resolve(&ids(&["p:D:ABPerson"]), &cards),
-        Err(Unresolved::Stale)
-    ));
-    // Two cards under one id are just as ambiguous.
-    let cards = [
-        card("D:ABPerson", Some("Dup"), &["+15551234567"]),
-        card("D:ABPerson", Some("Other"), &["+445551234567"]),
-    ];
-    assert!(matches!(
-        Rule::resolve(&ids(&["p:D:ABPerson"]), &cards),
-        Err(Unresolved::Stale)
-    ));
 }
 
 #[test]
-fn more_than_the_cap_keeps_the_most_recently_active_people() {
+fn more_than_the_cap_keeps_the_most_recently_active_distinct_addresses() {
     let participants = (0..1_200)
         .map(|n| participant(&format!("person{n:04}@example.com"), Some(n)))
-        .chain([participant("never@example.com", None)])
+        .chain([
+            participant("never@example.com", None),
+            participant("Person0000@Example.com", Some(1_200)),
+            participant("Person1199@Example.com", None),
+        ])
         .collect();
-    let choices = choices(&[], participants);
+    let choices = choices(&ContactNames::new(), participants);
     assert_eq!(choices.len(), 1_000);
     assert_eq!(choices[0].id, ALL_CHATS);
     let kept: BTreeSet<_> = choices[1..].iter().map(|c| c.label.as_str()).collect();
     assert_eq!(kept.len(), MAX_PEOPLE);
-    // The 999 latest (201 to 1199) are kept; older and undated ones are not.
-    assert!(kept.contains("person0201@example.com"));
+    // Recent aliases count once, with the most recent date for the address.
+    assert!(kept.contains("person0000@example.com"));
+    assert!(kept.contains("person0202@example.com"));
     assert!(kept.contains("person1199@example.com"));
-    assert!(!kept.contains("person0200@example.com"));
+    assert!(!kept.contains("person0201@example.com"));
     assert!(!kept.contains("never@example.com"));
     // What is kept is offered by name.
     assert!(choices[1..]
@@ -285,24 +275,14 @@ fn more_than_the_cap_keeps_the_most_recently_active_people() {
 }
 
 #[test]
-fn chosen_people_cover_their_chats_and_groups_only_when_everyone_else_is_chosen() {
-    let cards = [
-        card(
-            "A:ABPerson",
-            Some("Ada"),
-            &["+1 (555) 123-4567", "ada@example.com"],
-        ),
-        card("B:ABPerson", Some("Bob"), &["+44 7700 900123"]),
-    ];
-    let rule = Rule::resolve(&ids(&["p:A:ABPerson", "h:+15550001111"]), &cards).unwrap();
+fn chosen_addresses_cover_their_chats_and_groups_only_when_each_address_is_chosen() {
+    let rule = Rule::resolve(&ids(&["h:+15551234567", "h:+15550001111"])).unwrap();
     let covering = |participants: &[&str]| rule.covering(&handles(participants));
-    // One-to-one chats with a chosen person, by any of the card's addresses,
-    // including a chat that did not exist when the person was picked.
-    assert_eq!(covering(&["+15551234567"]).as_deref(), Some("p:A:ABPerson"));
     assert_eq!(
-        covering(&["ada@example.com"]).as_deref(),
-        Some("p:A:ABPerson")
+        covering(&["+1 (555) 123-4567"]).as_deref(),
+        Some("h:+15551234567")
     );
+    assert_eq!(covering(&["ada@example.com"]), None);
     assert_eq!(
         covering(&["+15550001111"]).as_deref(),
         Some("h:+15550001111")
@@ -320,7 +300,7 @@ fn chosen_people_cover_their_chats_and_groups_only_when_everyone_else_is_chosen(
     assert_eq!(covering(&["+447700900123"]), None);
     assert_eq!(covering(&[]), None);
 
-    let all = Rule::resolve(&ids(&["all"]), &[]).unwrap();
+    let all = Rule::resolve(&ids(&["all"])).unwrap();
     assert_eq!(all.covering(&handles(&[])).as_deref(), Some("all"));
     assert_eq!(
         all.covering(&handles(&["+447700900123"])).as_deref(),
@@ -330,21 +310,18 @@ fn chosen_people_cover_their_chats_and_groups_only_when_everyone_else_is_chosen(
 
 #[test]
 fn bound_picks_that_do_not_resolve_are_refused() {
-    let cards = [card("A:ABPerson", Some("Ada"), &["+15551234567"])];
     for (picks, refusal) in [
         (&["p:Gone:ABPerson"][..], Unresolved::Stale),
+        (&["h:+15551234567", "p:A:ABPerson"][..], Unresolved::Stale),
         (&["chat-guid"][..], Unresolved::Stale),
         (&["all", "p:A:ABPerson"][..], Unresolved::Mixed),
         (&["all", "h:+15551234567"][..], Unresolved::Mixed),
     ] {
         assert!(
-            matches!(Rule::resolve(&ids(picks), &cards), Err(ref e) if *e == refusal),
+            matches!(Rule::resolve(&ids(picks)), Err(ref e) if *e == refusal),
             "{picks:?}"
         );
     }
-    assert!(!needs_cards(&ids(&["all", "p:A:ABPerson"])));
-    assert!(!needs_cards(&ids(&["h:+15551234567"])));
-    assert!(needs_cards(&ids(&["p:A:ABPerson"])));
 }
 
 #[test]

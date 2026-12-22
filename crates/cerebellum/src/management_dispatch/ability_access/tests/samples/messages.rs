@@ -1,6 +1,6 @@
 //! Messages picks for Desktop and the phone, recorded through the real
-//! management handler with synthetic people: a choices reply with a large
-//! searchable section, a grant of "All chats", a grant of three people, the
+//! management handler with synthetic addresses: a choices reply with a large
+//! searchable section, a grant of "All chats", a grant of three addresses, the
 //! `exclusive_conflict` refusal, and an old-reader control (the choices reply
 //! without the optional members, and a grant built from it).
 //!
@@ -15,8 +15,8 @@ use std::path::PathBuf;
 const MESSAGES: &str = "@cortexkit/ability-messages";
 const RECORD: &str = "CEREBELLUM_RECORD_ABILITY_SAMPLES";
 
-const GIVEN: [&str; 12] = [
-    "Ada", "Bea", "Cyd", "Dev", "Eli", "Fay", "Gus", "Hal", "Ivy", "Jon", "Kit", "Lou",
+const GIVEN: [&str; 10] = [
+    "Ada", "Bea", "Cyd", "Dev", "Eli", "Fay", "Gus", "Hal", "Ivy", "Jon",
 ];
 const FAMILY: [&str; 20] = [
     "Abbott", "Baker", "Carter", "Diaz", "Evans", "Fischer", "Garcia", "Hughes", "Ito", "Jensen",
@@ -24,10 +24,9 @@ const FAMILY: [&str; 20] = [
     "Tanaka",
 ];
 
-/// What the Messages reader lists for a synthetic Mac: "All chats", 240
-/// Contacts people with their participant numbers and addresses, and 60
-/// participants on no card, labelled by number or address.
-fn people() -> Vec<ScopeChoice> {
+/// A synthetic Messages offer: "All chats", 240 addresses labelled by Contacts,
+/// and 60 addresses on no card, labelled by address.
+fn addresses() -> Vec<ScopeChoice> {
     let choice = |id: String, label: String, detail: Option<String>| ScopeChoice {
         id,
         label,
@@ -40,21 +39,17 @@ fn people() -> Vec<ScopeChoice> {
         .iter()
         .flat_map(|family| GIVEN.iter().map(move |given| (*given, *family)));
     for (n, (given, family)) in names.enumerate() {
-        let phone = format!("+1 (555) 010-{n:04}");
-        let detail = if n % 3 == 0 {
-            format!(
-                "{phone}, {}.{}@example.com",
+        let label = format!("{given} {family}");
+        let phone = format!("+1555011{n:04}");
+        choices.push(choice(format!("h:{phone}"), label.clone(), Some(phone)));
+        if n % 5 == 0 {
+            let email = format!(
+                "{}.{}@example.com",
                 given.to_lowercase(),
                 family.to_lowercase()
-            )
-        } else {
-            phone
-        };
-        choices.push(choice(
-            format!("p:{n:08X}-0000-4000-8000-000000000000:ABPerson"),
-            format!("{given} {family}"),
-            Some(detail),
-        ));
+            );
+            choices.push(choice(format!("h:{email}"), label, Some(email)));
+        }
     }
     for n in 0..40 {
         let number = format!("+1555010{n:04}");
@@ -124,9 +119,9 @@ fn saved_picks(f: &Fixture) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn messages_people_picks_match_the_recorded_samples() {
+async fn messages_address_picks_match_the_recorded_samples() {
     let record = Recorder(std::env::var_os(RECORD).map(PathBuf::from));
-    let f = Fixture::on(Platform::MacOs, people());
+    let f = Fixture::on(Platform::MacOs, addresses());
     let (writer, mut outgoing) = mpsc::channel(8);
 
     let choices = serde_json::to_vec(
@@ -161,6 +156,14 @@ async fn messages_people_picks_match_the_recorded_samples() {
             .unwrap_or_else(|| panic!("{label} not offered"))["id"]
             .clone()
     };
+    assert_eq!(
+        options
+            .iter()
+            .filter(|option| option["label"] == "Ada Abbott")
+            .map(|option| option["detail"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["+15550110000", "ada.abbott@example.com"]
+    );
     let three = [
         id_of("Ada Abbott"),
         id_of("+15550100007"),
@@ -195,8 +198,8 @@ async fn messages_people_picks_match_the_recorded_samples() {
             json!(three),
             vec![
                 "h:+15550100007",
+                "h:+15550110000",
                 "h:friend019@example.org",
-                "p:00000000-0000-4000-8000-000000000000:ABPerson",
             ],
         ),
     ] {
@@ -251,16 +254,15 @@ async fn messages_people_picks_match_the_recorded_samples() {
 }
 
 /// A Messages grant saved by an earlier macOS build picked chats. Its chat ids
-/// here are literally `all` and a current person id, yet it grants nothing:
+/// here are literally `all` and a current address id, yet it grants nothing:
 /// the section comes back explicitly empty with no "All chats" default, and an
 /// option id from an offer made before the change is not offered. "All chats"
 /// is preselected only when no grant is saved, as the first sample shows.
 #[tokio::test]
 async fn an_earlier_messages_grant_must_be_picked_again_and_matches_the_recorded_samples() {
     let record = Recorder(std::env::var_os(RECORD).map(PathBuf::from));
-    let f = Fixture::on(Platform::MacOs, people());
-    let person = "p:00000000-0000-4000-8000-000000000000:ABPerson";
-    f.set_earlier_macos_grant(Token::Messages, &["all", person]);
+    let f = Fixture::on(Platform::MacOs, addresses());
+    f.set_earlier_macos_grant(Token::Messages, &["all", "h:+15550110000"]);
     let earlier = f.saved_row(MESSAGES);
     let (writer, mut outgoing) = mpsc::channel(8);
     let send = |body: Vec<u8>| {
@@ -394,39 +396,39 @@ fn save_messages(f: &Fixture, ability: &str, stores: Vec<String>, ids: &[&str]) 
 }
 
 /// A saved grant never starts from the "All chats" default, whether it is
-/// current, covers or not, or names people who are no longer listed. Its
+/// current, covers or not, or names addresses that are no longer listed. Its
 /// section lists exactly the saved picks still offered, or is explicitly empty.
 #[tokio::test]
 async fn a_saved_messages_grant_never_defaults_to_all_chats_and_keeps_what_survives() {
     let record = Recorder(std::env::var_os(RECORD).map(PathBuf::from));
-    let f = Fixture::on(Platform::MacOs, people());
+    let f = Fixture::on(Platform::MacOs, addresses());
     let (writer, mut outgoing) = mpsc::channel(8);
     let messages = vec![Token::Messages.as_str().to_owned()];
-    let ada = "p:00000000-0000-4000-8000-000000000000:ABPerson";
-    let bea = "p:00000001-0000-4000-8000-000000000000:ABPerson";
+    let ada = "h:+15550110000";
+    let bea = "h:+15550110001";
 
-    // One saved person is still listed and one never was: exactly the
-    // listed one comes back, and nothing is preselected.
+    // One address is still listed and an old card pick is never offered:
+    // exactly the address comes back, and nothing else is preselected.
     save_messages(&f, MESSAGES, messages.clone(), &[ada, "p:gone"]);
     send_choices(&f, &writer).await;
     let reply: Value = serde_json::from_slice(&response(&mut outgoing).await).unwrap();
     let section = &reply["result"]["sections"][0];
-    let id_of = |label: &str| {
+    let id_of = |address: &str| {
         section["options"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|option| option["label"] == label)
+            .find(|option| option["detail"] == address)
             .unwrap()["id"]
             .clone()
     };
     assert!(section.get("default").is_none());
     assert_eq!(
         reply["result"]["picks"],
-        json!({"conversation": [id_of("Ada Abbott")]})
+        json!({"conversation": [id_of("+15550110000")]})
     );
 
-    // Every saved person disappears: the section is explicitly empty, with
+    // Every saved address disappears: the section is explicitly empty, with
     // "All chats" still offered but not preselected.
     save_messages(&f, MESSAGES, messages.clone(), &[ada, bea]);
     f.choices
@@ -458,7 +460,7 @@ async fn a_saved_messages_grant_never_defaults_to_all_chats_and_keeps_what_survi
     // a pick for it: no default, and the pick is not carried over, since the
     // row never reached the scope.
     save_messages(&f, MESSAGES, vec![], &[ada]);
-    *f.choices.lock().unwrap() = people();
+    *f.choices.lock().unwrap() = addresses();
     send_choices(&f, &writer).await;
     let reply: Value = serde_json::from_slice(&response(&mut outgoing).await).unwrap();
     assert!(reply["result"]["sections"][0].get("default").is_none());
@@ -485,12 +487,12 @@ async fn a_saved_messages_grant_never_defaults_to_all_chats_and_keeps_what_survi
 
 /// A package reaching an app and Messages, with a saved grant that reached
 /// Messages but not the app: the grant no longer covers, yet its surviving
-/// people come back exactly, the app section is not picked, and "All chats"
+/// addresses come back exactly, the app section is not picked, and "All chats"
 /// is not preselected.
 #[tokio::test]
-async fn a_non_covering_messages_grant_keeps_its_surviving_people_without_a_default() {
+async fn a_non_covering_messages_grant_keeps_its_surviving_addresses_without_a_default() {
     const CHATS: &str = "@example/ability-chats";
-    let mut f = Fixture::on(Platform::MacOs, people());
+    let mut f = Fixture::on(Platform::MacOs, addresses());
     let mut manifest: Value = serde_json::from_slice(builtin_manifest(Token::Messages)).unwrap();
     manifest["name"] = json!(CHATS);
     manifest["reach"]["apps"] =
@@ -501,7 +503,7 @@ async fn a_non_covering_messages_grant_keeps_its_surviving_people_without_a_defa
         .resolve = Some(Box::new(move |name| {
         (name == CHATS).then(|| parse_builtin(&serde_json::to_vec(&manifest).unwrap()).unwrap())
     }));
-    let ada = "p:00000000-0000-4000-8000-000000000000:ABPerson";
+    let ada = "h:+15550110000";
     save_messages(
         &f,
         CHATS,
@@ -537,7 +539,7 @@ async fn a_non_covering_messages_grant_keeps_its_surviving_people_without_a_defa
             .as_array()
             .unwrap()
             .iter()
-            .find(|option| option["label"] == "Ada Abbott")
+            .find(|option| option["detail"] == "+15550110000")
             .unwrap()["id"];
         assert_eq!(reply["result"]["picks"], json!({"conversation": [ada_id]}));
     }

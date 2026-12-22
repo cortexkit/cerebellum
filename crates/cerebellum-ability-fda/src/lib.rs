@@ -34,7 +34,7 @@ use cerebellum_macos::ability_store::{
     SqliteError, SqliteErrorCode, SqlitePreflight, SqlitePreflightError, SqliteReader,
     SqliteResult, SqliteRow, StoreDirectory,
 };
-use people::{Card, Participant, Rule, Unresolved};
+use people::{ContactNames, Participant, Rule, Unresolved};
 use serde_json::Value;
 
 const FAILED: ErrorCode = ErrorCode::AbilitySourceFailed;
@@ -166,21 +166,14 @@ impl FdaStore {
         })
     }
 
-    /// Every Contacts card with a phone number or email address, from the
-    /// AddressBook root store and each account's store under `Sources`. A
-    /// store that is missing, can't be opened safely or has an unknown format
-    /// adds no cards, so its people show up by number or address instead. A
-    /// store that is busy past the deadline fails the request as a timeout.
-    fn contact_cards(&mut self, deadline: Instant) -> Result<Vec<Card>> {
-        if self.home.is_none() {
-            match StoreDirectory::home() {
-                Ok(home) => self.home = Some(home),
-                Err(_) => return Ok(Vec::new()),
-            }
-        }
-        let home = self.home.as_ref().expect("home anchor initialized");
-        let Ok(book) = home.open_directory(Path::new(CONTACTS_ROOT)) else {
-            return Ok(Vec::new());
+    /// Optional labels from the AddressBook root and its account stores.
+    fn contact_names(&self, deadline: Instant) -> ContactNames {
+        let Some(book) = self
+            .home
+            .as_ref()
+            .and_then(|home| home.open_directory(Path::new(CONTACTS_ROOT)).ok())
+        else {
+            return ContactNames::new();
         };
         let mut stores = vec![PathBuf::from(manifest::CONTACTS_DATABASE)];
         let mut sources: Vec<_> = book
@@ -202,28 +195,32 @@ impl FdaStore {
                 .join(name)
                 .join(manifest::CONTACTS_DATABASE)
         }));
-        let mut cards: BTreeMap<String, Card> = BTreeMap::new();
-        // The store and Z_PK of the record each card id was first read from.
-        let mut records: HashMap<String, (usize, Option<i64>)> = HashMap::new();
-        for (index, store) in stores.into_iter().enumerate() {
+        let mut names = ContactNames::new();
+        for store in stores {
+            if Instant::now() >= deadline {
+                break;
+            }
             let Ok(preflight) = SqlitePreflight::read(&book, &store) else {
                 continue;
             };
-            let reader = match preflight.open_read_only(deadline).map_err(sql_error) {
-                Ok(reader) => reader,
-                Err(ErrorCode::AbilitySourceTimeout) => {
-                    return Err(ErrorCode::AbilitySourceTimeout)
-                }
-                Err(_) => continue,
+            let Ok(reader) = preflight.open_read_only(deadline) else {
+                continue;
             };
-            in_snapshot(&reader, || {
+            // An unreadable store adds no labels; don't use rows from a
+            // snapshot that could not be read in full.
+            let Ok(snapshot) = in_snapshot(&reader, || {
                 if !manifest::recognizes_tables(&reader, manifest::CONTACTS).map_err(sql_error)? {
-                    return Ok(());
+                    return Ok(ContactNames::new());
                 }
-                read_cards(&reader, index, &mut cards, &mut records)
-            })?;
+                read_contact_names(&reader)
+            }) else {
+                continue;
+            };
+            for (address, owners) in snapshot {
+                names.entry(address).or_default().extend(owners);
+            }
         }
-        Ok(cards.into_values().collect())
+        names
     }
 }
 
@@ -231,52 +228,31 @@ const CONTACTS_ROOT: &str = "Library/Application Support/AddressBook";
 /// The most account stores read, beyond the root store.
 const MAX_CONTACT_SOURCES: usize = 64;
 
-/// Add one Contacts store's cards. An id that names more than one record, in
-/// this store or across stores, marks its card ambiguous instead of merging
-/// the records' addresses.
-fn read_cards(
-    reader: &SqliteReader,
-    store: usize,
-    cards: &mut BTreeMap<String, Card>,
-    records: &mut HashMap<String, (usize, Option<i64>)>,
-) -> Result<()> {
+fn read_contact_names(reader: &SqliteReader) -> Result<ContactNames> {
     // A value that is not text names nothing the reader can match.
     fn text<'a>(row: &'a SqliteRow<'_>, index: usize) -> SqliteResult<Option<&'a str>> {
         Ok(row.get_ref(index)?.as_str().ok())
     }
     let mut rows = 0;
+    let mut names = ContactNames::new();
     reader
         .query(manifest::CONTACT_ADDRESSES, [row_limit()], |row| {
             rows += 1;
-            let uid = text(row, 0)?.filter(|uid| !uid.is_empty());
-            let address = text(row, 4)?.filter(|address| address.len() <= ENTRY_BYTES);
-            let (Some(uid), Some(address)) = (uid, address) else {
+            let Some(address) = text(row, 3)?.filter(|address| address.len() <= MAX_ID_BYTES)
+            else {
                 return Ok(());
             };
-            // A key that is not an integer can't tell records apart.
-            let record = (store, row.get_ref(5)?.as_i64().ok());
-            let first = *records.entry(uid.to_owned()).or_insert(record);
-            let card = cards.entry(uid.to_owned()).or_insert_with(|| Card {
-                uid: uid.to_owned(),
-                ..Card::default()
-            });
-            if first != record || record.1.is_none() {
-                card.ambiguous = true;
+            let owners = names.entry(people::Address::parse(address)).or_default();
+            if let Some(name) = people::card_name(text(row, 0)?, text(row, 1)?, text(row, 2)?) {
+                owners.insert(caps::string_prefix(&name, CHOICE_LABEL_BYTES).to_owned());
             }
-            if card.name.is_none() {
-                let [first, last, organization] =
-                    [1, 2, 3].map(|index| text(row, index).ok().flatten());
-                card.name = people::card_name(first, last, organization)
-                    .map(|name| caps::string_prefix(&name, ENTRY_BYTES).to_owned());
-            }
-            card.addresses.push(address.to_owned());
             Ok(())
         })
         .map_err(sql_error)?;
     if rows > MAX_LISTED_ROWS {
         return Err(FAILED);
     }
-    Ok(())
+    Ok(names)
 }
 
 enum Probe {
@@ -358,27 +334,32 @@ impl Store for FdaStore {
     }
 
     fn choices(&mut self, token: Token, deadline: Instant) -> Result<Vec<ScopeChoice>> {
-        let cards = match token {
-            Token::Messages => self.contact_cards(deadline)?,
-            _ => Vec::new(),
-        };
-        self.read(token, deadline, |_, reader| match token {
-            Token::Messages => Ok(people::choices(&cards, participants(reader)?)),
-            Token::Mail => mailboxes(reader, None)?
-                .into_iter()
-                .map(|id| {
-                    let (label, account) = manifest::mailbox_label(&id).ok_or(FAILED)?;
-                    Ok(ScopeChoice {
-                        id,
-                        label,
-                        account: Some(account),
-                        kind: None,
-                        detail: None,
+        match token {
+            Token::Messages => {
+                let participants = self.read(token, deadline, |_, reader| participants(reader))?;
+                // Contacts only supplies labels. Leave time to send the
+                // choices by address even if a Contacts read times out.
+                let now = Instant::now();
+                let names = self.contact_names(now + deadline.saturating_duration_since(now) / 2);
+                Ok(people::choices(&names, participants))
+            }
+            Token::Mail => self.read(token, deadline, |_, reader| {
+                mailboxes(reader, None)?
+                    .into_iter()
+                    .map(|id| {
+                        let (label, account) = manifest::mailbox_label(&id).ok_or(FAILED)?;
+                        Ok(ScopeChoice {
+                            id,
+                            label,
+                            account: Some(account),
+                            kind: None,
+                            detail: None,
+                        })
                     })
-                })
-                .collect(),
+                    .collect()
+            }),
             _ => Err(FAILED),
-        })
+        }
     }
 
     fn call(
@@ -396,18 +377,10 @@ impl Store for FdaStore {
         let args = validate_args(token, op, args).map_err(|_| FAILED)?;
         let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
         if token == Token::Messages {
-            // Resolve the picked people before chat.db opens: one SQLite
-            // reader may be open at a time.
-            let cards = if people::needs_cards(scope.ids()) {
-                self.contact_cards(deadline)?
-            } else {
-                Vec::new()
-            };
-            let rule =
-                Rule::resolve(scope.ids(), &cards).map_err(|unresolved| match unresolved {
-                    Unresolved::Stale => ErrorCode::AbilityScopeStale,
-                    Unresolved::Mixed => FAILED,
-                })?;
+            let rule = Rule::resolve(scope.ids()).map_err(|unresolved| match unresolved {
+                Unresolved::Stale => ErrorCode::AbilityScopeStale,
+                Unresolved::Mixed => FAILED,
+            })?;
             return self.read(token, deadline, |_, reader| match op {
                 "conversations.list" => conversation_page(reader, &args, &scope, &rule),
                 "messages.list" => chat_message_page(reader, &args, &scope, &rule),
@@ -2068,8 +2041,146 @@ mod tests {
         }
     }
 
+    fn address_pick_fixture() -> (Fixture, Connection) {
+        let fx = Fixture::new();
+        fx.database(CHAT_DB, Token::Messages)
+            .execute_batch(
+                "INSERT INTO chat VALUES (1, 'approved', NULL, 'f', 'SMS'),
+                    (2, 'extra', NULL, 'f', 'SMS'), (3, 'group', NULL, 'f', 'iMessage');
+                 INSERT INTO handle VALUES (1, '+15551234567'), (2, '+15550001111');
+                 INSERT INTO chat_handle_join VALUES (1, 1), (2, 2), (3, 1), (3, 2);
+                 INSERT INTO message VALUES (1, 'approved-message', 1000000000, 0, 1, 'one', NULL),
+                    (2, 'extra-message', 2000000000, 0, 2, 'two', NULL),
+                    (3, 'group-message', 3000000000, 0, 1, 'three', NULL);
+                 INSERT INTO chat_message_join VALUES (1, 1), (2, 2), (3, 3);",
+            )
+            .unwrap();
+        let file = fx.home.join(CONTACTS_ROOT_DB);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let book = Connection::open(file).unwrap();
+        book.execute_batch(
+            "CREATE TABLE ZABCDRECORD (Z_PK INTEGER PRIMARY KEY, ZUNIQUEID, ZFIRSTNAME,
+                ZLASTNAME, ZORGANIZATION);
+             CREATE TABLE ZABCDPHONENUMBER (ZOWNER, ZFULLNUMBER);
+             CREATE TABLE ZABCDEMAILADDRESS (ZOWNER, ZADDRESS);
+             INSERT INTO ZABCDRECORD VALUES (1, 'A:ABPerson', 'Ada', NULL, NULL);
+             INSERT INTO ZABCDPHONENUMBER VALUES (1, '+1 (555) 123-4567');",
+        )
+        .unwrap();
+        (fx, book)
+    }
+
+    fn message_choices(helper: &mut Session) -> Vec<Value> {
+        helper.request(json!({"method":"choices","token":Token::Messages,"key":"conversation"}))
+            ["value"]["choices"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn read_picked_chat(helper: &mut Session, pick: &Value, conversation: &str) -> Value {
+        helper.call(
+            Token::Messages,
+            "messages.list",
+            json!({"conversation":conversation}),
+            json!({"conversation":[pick]}),
+        )
+    }
+
     #[test]
-    fn messages_picks_are_contacts_people_resolved_again_on_every_read() {
+    fn address_pick_does_not_expand_after_a_contact_adds_a_number() {
+        let (fx, book) = address_pick_fixture();
+        let mut helper = fx.start();
+        let picked = message_choices(&mut helper)
+            .into_iter()
+            .find(|choice| choice["label"] == "Ada")
+            .unwrap();
+        book.execute_batch(
+            "INSERT INTO ZABCDPHONENUMBER VALUES (1, '+15550001111');
+             UPDATE ZABCDRECORD SET ZFIRSTNAME = 'Ada Lovelace' WHERE Z_PK = 1;",
+        )
+        .unwrap();
+        let id = &picked["id"];
+        assert_eq!(
+            read_picked_chat(&mut helper, id, "approved")["value"]["items"][0]["id"],
+            "approved-message"
+        );
+        assert_eq!(
+            ["extra", "group"].map(|chat| read_picked_chat(&mut helper, id, chat)),
+            ["extra", "group"].map(|_| json!({"type":"error","code":"ability_item_not_found"})),
+            "both chats include the unchosen number"
+        );
+        assert_eq!(
+            &message_choices(&mut helper)[1..],
+            [
+                json!({"id":"h:+15550001111","label":"Ada Lovelace","detail":"+15550001111"}),
+                json!({"id":id,"label":"Ada Lovelace","detail":"+15551234567"})
+            ]
+        );
+        helper.close();
+    }
+
+    #[test]
+    fn address_pick_shared_by_two_cards_names_both_but_covers_one_address() {
+        let (fx, book) = address_pick_fixture();
+        book.execute_batch(
+            "INSERT INTO ZABCDRECORD VALUES (2, 'B:ABPerson', 'Bea', NULL, NULL);
+             INSERT INTO ZABCDPHONENUMBER VALUES (2, '+15551234567'), (2, '+15550001111');",
+        )
+        .unwrap();
+        let mut helper = fx.start();
+        let choices = message_choices(&mut helper);
+        assert_eq!(
+            &choices[1..],
+            [
+                json!({"id":"h:+15550001111","label":"Bea","detail":"+15550001111"}),
+                json!({"id":"h:+15551234567","label":"Ada, Bea","detail":"+15551234567"})
+            ]
+        );
+        let id = &choices[2]["id"];
+        assert_eq!(
+            read_picked_chat(&mut helper, id, "approved")["value"]["items"][0]["id"],
+            "approved-message"
+        );
+        assert_eq!(
+            read_picked_chat(&mut helper, id, "extra"),
+            json!({"type":"error","code":"ability_item_not_found"})
+        );
+        helper.close();
+    }
+
+    #[test]
+    fn address_pick_works_after_contacts_disappears() {
+        let (fx, book) = address_pick_fixture();
+        let mut helper = fx.start();
+        let picked = message_choices(&mut helper)
+            .into_iter()
+            .find(|choice| choice["label"] == "Ada")
+            .unwrap();
+        drop(book);
+        fs::remove_file(fx.home.join(CONTACTS_ROOT_DB)).unwrap();
+        let id = &picked["id"];
+        assert_eq!(
+            read_picked_chat(&mut helper, id, "approved")["value"]["items"][0]["id"],
+            "approved-message"
+        );
+        assert!(message_choices(&mut helper).contains(&json!({"id":id,"label":"+15551234567"})));
+        helper.close();
+    }
+
+    #[test]
+    fn address_pick_refuses_a_legacy_card_id_even_if_the_card_still_exists() {
+        let (fx, _book) = address_pick_fixture();
+        let mut helper = fx.start();
+        assert_eq!(
+            read_picked_chat(&mut helper, &json!("p:A:ABPerson"), "approved"),
+            stale()
+        );
+        helper.close();
+    }
+
+    #[test]
+    fn messages_address_picks_cover_chats_and_only_messages_from_chosen_senders() {
         let fx = Fixture::new();
         let chat = fx.database(CHAT_DB, Token::Messages);
         chat.execute_batch(
@@ -2090,12 +2201,12 @@ mod tests {
                 (3, 6), (3, 7), (3, 8);",
         )
         .unwrap();
-        // Ada is in the root store. Bob is in an account's store, next to a
-        // group record that owns no address and an id two records share.
+        // Ada is in the root store, next to a group that owns no address.
+        // Bob and Eve are in an account's store.
         fx.contacts(CONTACTS_ROOT_DB)
             .execute_batch(
-                "INSERT INTO ZABCDRECORD VALUES (1, 'A:ABPerson', 'Ada', 'Lovelace', NULL),
-                    (2, 'G:ABGroup', NULL, NULL, 'Not a person');
+                "INSERT INTO ZABCDRECORD VALUES (1, 'Ada', 'Lovelace', NULL),
+                    (2, NULL, NULL, 'Not a person');
                  INSERT INTO ZABCDPHONENUMBER VALUES (1, '+1 (555) 123-4567');
                  INSERT INTO ZABCDEMAILADDRESS VALUES (1, 'ada@example.com');",
             )
@@ -2103,23 +2214,21 @@ mod tests {
         let bob_book = fx.contacts(CONTACTS_SOURCE_DB);
         bob_book
             .execute_batch(
-                "INSERT INTO ZABCDRECORD VALUES (7, 'B:ABPerson', 'Bob', NULL, NULL),
-                    (8, 'D:ABPerson', 'Eve', NULL, NULL), (9, 'D:ABPerson', 'Not Eve', NULL, NULL);
+                "INSERT INTO ZABCDRECORD VALUES (7, 'Bob', NULL, NULL), (8, 'Eve', NULL, NULL);
                  INSERT INTO ZABCDEMAILADDRESS VALUES (7, 'Bob@Example.com');
-                 INSERT INTO ZABCDPHONENUMBER VALUES (8, '+15550009999'), (9, '+15550008888');",
+                 INSERT INTO ZABCDPHONENUMBER VALUES (8, '+15550009999');",
             )
             .unwrap();
         let mut helper = fx.start();
-        // The card whose id two records share is not offered; its number is.
         assert_eq!(
             helper
                 .request(json!({"method":"choices","token":Token::Messages,"key":"conversation"})),
             json!({"type":"result","value":{"choices":[
                 {"id":"all","label":"All chats"},
-                {"id":"h:+15550009999","label":"+15550009999"},
-                {"id":"p:A:ABPerson","label":"Ada Lovelace",
-                 "detail":"+1 (555) 123-4567, ada@example.com"},
-                {"id":"p:B:ABPerson","label":"Bob","detail":"Bob@Example.com"}
+                {"id":"h:+15550009999","label":"Eve","detail":"+15550009999"},
+                {"id":"h:+15551234567","label":"Ada Lovelace","detail":"+15551234567"},
+                {"id":"h:ada@example.com","label":"Ada Lovelace","detail":"ada@example.com"},
+                {"id":"h:bob@example.com","label":"Bob","detail":"bob@example.com"}
             ]}})
         );
 
@@ -2152,24 +2261,27 @@ mod tests {
                 .collect()
         };
         let pair = |id: &str, scope: &str| (id.to_owned(), scope.to_owned());
-        let both = json!(["p:A:ABPerson", "p:B:ABPerson"]);
-        // One-to-one chats by any of a card's addresses, and the group whose
+        let ada_phone = "h:+15551234567";
+        let ada_email = "h:ada@example.com";
+        let bob = "h:bob@example.com";
+        let picks = json!([ada_phone, ada_email, bob]);
+        // One-to-one chats with picked addresses, and the group whose
         // other participants were all picked; not the group with Eve. Eve's
         // later message in the group she left does not date it.
         assert_eq!(
-            listed(&mut helper, both.clone()),
+            listed(&mut helper, picks.clone()),
             [
-                pair("ada-mail", "p:A:ABPerson"),
-                pair("ada-bob", "p:A:ABPerson"),
-                pair("one-bob", "p:B:ABPerson"),
-                pair("one-ada", "p:A:ABPerson"),
+                pair("ada-mail", ada_email),
+                pair("ada-bob", ada_phone),
+                pair("one-bob", bob),
+                pair("one-ada", ada_phone),
             ]
         );
         let group = helper.call(
             Token::Messages,
             "conversations.list",
             json!({}),
-            json!({"conversation":both}),
+            json!({"conversation":picks}),
         );
         assert_eq!(group["value"]["items"][1]["id"], "ada-bob");
         assert_eq!(
@@ -2177,18 +2289,15 @@ mod tests {
             978307203000_i64
         );
         assert_eq!(
-            listed(&mut helper, json!(["p:A:ABPerson"])),
-            [
-                pair("ada-mail", "p:A:ABPerson"),
-                pair("one-ada", "p:A:ABPerson")
-            ]
+            listed(&mut helper, json!([ada_phone])),
+            [pair("one-ada", ada_phone)]
         );
         let all = listed(&mut helper, json!(["all"]));
         assert_eq!(all.len(), 5);
         assert_eq!(all[0], pair("ada-bob", "all"));
 
         // A chat outside the picks is unreadable by its id.
-        let scope = json!({"conversation":both});
+        let scope = json!({"conversation":picks});
         assert_eq!(
             helper.call(
                 Token::Messages,
@@ -2221,7 +2330,7 @@ mod tests {
         assert_eq!(
             group_messages(
                 &mut helper,
-                json!({"conversation":["p:A:ABPerson","p:B:ABPerson","h:+15550009999"]})
+                json!({"conversation":[ada_phone, bob, "h:+15550009999"]})
             ),
             ["from-eve", "m3", "mine"]
         );
@@ -2230,44 +2339,23 @@ mod tests {
             ["unknown", "from-eve", "m3", "mine"]
         );
 
-        // A pick of the id two records share, or of "All chats" with anyone
-        // else, is refused.
-        for (picks, refusal) in [
-            (json!(["p:D:ABPerson"]), stale()),
-            (json!(["all", "p:A:ABPerson"]), failure()),
-        ] {
-            assert_eq!(
-                helper.call(
-                    Token::Messages,
-                    "messages.list",
-                    json!({"conversation":"one-ada"}),
-                    json!({"conversation":picks})
-                ),
-                refusal
-            );
-        }
-
-        // A new chat with a picked person is readable without picking again.
-        chat.execute_batch(
-            "INSERT INTO chat VALUES (6, 'new-ada', NULL, 'f', 'SMS');
-             INSERT INTO chat_handle_join VALUES (6, 1);",
-        )
-        .unwrap();
-        assert!(listed(&mut helper, both.clone()).contains(&pair("new-ada", "p:A:ABPerson")));
-
-        // A picked card that is gone makes the picks stale.
-        bob_book
-            .execute_batch("DELETE FROM ZABCDEMAILADDRESS; DELETE FROM ZABCDRECORD;")
-            .unwrap();
         assert_eq!(
             helper.call(
                 Token::Messages,
                 "messages.list",
                 json!({"conversation":"one-ada"}),
-                scope
+                json!({"conversation":["all", ada_phone]})
             ),
-            stale()
+            failure()
         );
+
+        // A new chat with a picked address is readable without picking again.
+        chat.execute_batch(
+            "INSERT INTO chat VALUES (6, 'new-ada', NULL, 'f', 'SMS');
+             INSERT INTO chat_handle_join VALUES (6, 1);",
+        )
+        .unwrap();
+        assert!(listed(&mut helper, picks).contains(&pair("new-ada", ada_phone)));
         helper.close();
     }
 
