@@ -134,6 +134,14 @@ pub struct CommittedChange {
     pub row_removed: bool,
 }
 
+/// The live rows of some abilities for every agent on this computer.
+pub(crate) struct RowsForAbilities {
+    pub(crate) rows: Vec<GrantRow>,
+    /// The file has such a row that can't be told apart from another
+    /// computer's, because this computer's id is unknown. It isn't in `rows`.
+    pub(crate) may_miss_rows: bool,
+}
+
 pub(crate) enum GrantCommit {
     Saved(CommittedChange),
     Stale,
@@ -282,13 +290,14 @@ impl AbilityGrants {
         let mut state = self.lock()?;
         let stored = self.load_locked(&mut state)?;
         Ok(self
-            .address_rows(&state, &stored)
+            .current_rows(&state, &stored)
             .values()
             .find(|row| row.agent_id != agent_id && self.owns_mail_address(row, address))
             .map(|row| row.agent_id.clone()))
     }
 
-    fn address_rows<'a>(&self, state: &'a ProcessState, stored: &'a Rows) -> &'a Rows {
+    /// The stored rows, or without a machine identity the rows kept in memory.
+    fn current_rows<'a>(&self, state: &'a ProcessState, stored: &'a Rows) -> &'a Rows {
         if self.machine_uuid.is_some() {
             stored
         } else {
@@ -321,6 +330,28 @@ impl AbilityGrants {
             .filter(|row| row.agent_id == agent_id && self.row_is_usable(&state, row))
             .cloned()
             .collect())
+    }
+
+    /// Rows for every agent on this machine whose ability is `wanted`, all from
+    /// one read of the store.
+    pub(crate) fn rows_for_abilities(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<RowsForAbilities, StoreError> {
+        let mut state = self.lock()?;
+        let stored = self.load_locked(&mut state)?;
+        let rows = self
+            .current_rows(&state, &stored)
+            .values()
+            .filter(|row| wanted(&row.ability) && self.row_is_usable(&state, row))
+            .cloned()
+            .collect();
+        let may_miss_rows =
+            self.machine_uuid.is_none() && stored.values().any(|row| wanted(&row.ability));
+        Ok(RowsForAbilities {
+            rows,
+            may_miss_rows,
+        })
     }
 
     /// Save a validated Allow or grant if the pair and ability have not changed.
@@ -424,7 +455,7 @@ impl AbilityGrants {
         for (pair, row) in pairs.iter().zip(&rows) {
             if let Some(address) = row.picks.mail_address.as_deref() {
                 let owner = self
-                    .address_rows(state, &stored)
+                    .current_rows(state, &stored)
                     .iter()
                     .filter(|(pair, _)| !pairs.contains(pair))
                     .chain(pairs.iter().zip(&rows).filter(|(other, _)| *other != pair))

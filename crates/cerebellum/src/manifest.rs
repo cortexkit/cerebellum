@@ -149,6 +149,7 @@ fn management_surface() -> ProviderRole {
             (crate::management_dispatch::ability_access::GET, "Read whether an agent's grant covers the current version of one ability."),
             (crate::management_dispatch::ability_access::LIST, "List the installed built-in abilities and their grant states for an agent."),
             (crate::management_dispatch::ability_access::GUIDES, "Read the guide for each ability turned on for an agent: built-in guide text, or an installed guide's catalog path and digest."),
+            (crate::management_dispatch::ability_access::AUTOMATIONS, "List the automations that belong to abilities turned on here, for every agent. Prefrontal core only."),
             (
                 crate::management::WOULD_ASK,
                 "Check standing per-agent grants for flow installation without asking or touching targets. Prefrontal core only.",
@@ -1293,6 +1294,7 @@ mod tests {
             "ability_access.get",
             "ability_access.list",
             "ability_access.guides",
+            "ability_access.automations",
             crate::management::WOULD_ASK,
             crate::management::OPEN_TARGET,
             crate::management::LIST_APP_GRANTS,
