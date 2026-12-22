@@ -1,8 +1,8 @@
 //! The `card_picks` rules of the Approvals service's decoder (Approvals
 //! 0.65.0, `cingulate-decode/src/card_picks.rs`), copied by hand because its
-//! crate is not a dependency here. The decoder accepts closed objects only and
-//! refuses the whole card over one bad member, so the scripted service checks
-//! every card it is sent against these rules.
+//! crate is not a dependency here. The decoder refuses the whole card when an
+//! object has a member it does not know or a value breaks a rule, so the
+//! scripted service checks every card it is sent against these rules.
 
 use serde_json::{Map, Value};
 

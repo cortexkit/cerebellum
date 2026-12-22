@@ -10,8 +10,8 @@
 //! - An address with `@` is an email address, compared without ASCII case.
 //! - A phone number is `+` (only as its first character) and ASCII digits,
 //!   once the presentation separators are removed: spaces, hyphens, periods,
-//!   parentheses and bidirectional text marks. Every digit is kept, trunk
-//!   zeros and a leading `00` included, and no country is inferred, so
+//!   parentheses and bidirectional text marks. Every digit is kept,
+//!   a leading `0` or `00` included, and no country is inferred, so
 //!   `(555) 123-4567` matches only a handle `5551234567`, never
 //!   `+15551234567`. A card should hold the number as Messages stores it.
 //! - Anything else, such as a number with an extension or `*`, `#`, `,` or

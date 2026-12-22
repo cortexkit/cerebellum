@@ -712,7 +712,7 @@ impl Decoding {
 }
 
 /// Counts for the chat `id` names. The reasons cover the messages
-/// `messages.list` returns under the bound pick; `joined`, `orphans` and
+/// `messages.list` returns under the call's pick; `joined`, `orphans` and
 /// `recoverable` count the whole chat. A chat the pick does not cover is refused.
 fn conversation_text(reader: &SqliteReader, scope: &BoundScope, id: &str) -> Result<Value> {
     let rule = messages_rule(scope)?;
