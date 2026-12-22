@@ -434,6 +434,7 @@ dependencies = [
  "cerebellum-linux",
  "cerebellum-windows",
  "cortexkit-paths",
+ "cortexkit-trust",
  "ed25519-dalek",
  "serde",
  "serde_json",
@@ -1043,6 +1044,23 @@ dependencies = [
  "sha2",
  "subc-os",
  "tokio",
+]
+
+[[package]]
+name = "cortexkit-trust"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74da4eda00bddfdc2a1e418bd0dc4a59503c81a2fae51227576730552ff625cf"
+dependencies = [
+ "cortexkit-lease",
+ "ed25519-dalek",
+ "fs2",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

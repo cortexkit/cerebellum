@@ -228,9 +228,12 @@ async fn exercise_stalled_verifier_waves() {
             pause.wait();
             Some(held.into())
         };
-        Ok(PeerEvidence::Test {
-            _retained: retained,
-        })
+        Ok((
+            PeerEvidence::Test {
+                _retained: retained,
+            },
+            Withdrawal::never(),
+        ))
     });
     let _listener = BridgeListener::bind_at(
         bridge.clone(),
@@ -308,7 +311,7 @@ async fn stalled_parent_check_shares_verifier_capacity_and_cannot_admit_after_ti
             peer_entered.send(()).unwrap();
             peer_pause.wait();
         }
-        Ok(PeerEvidence::Test { _retained: None })
+        Ok((PeerEvidence::Test { _retained: None }, Withdrawal::never()))
     });
     let parent_check = Arc::new(move |evidence, parent| {
         if parent_calls.fetch_add(1, Ordering::SeqCst) != 0 {
@@ -395,7 +398,7 @@ fn subc_eof_finishes_teardown_and_runtime_drop_with_a_stalled_verifier() {
                     entered_tx.lock().unwrap().take().unwrap().send(()).unwrap();
                     pause.wait();
                     let _ = verified_tx.send(());
-                    Ok(PeerEvidence::Test { _retained: None })
+                    Ok((PeerEvidence::Test { _retained: None }, Withdrawal::never()))
                 }),
                 Arc::new(check_legacy_parent),
             )
@@ -462,4 +465,46 @@ fn subc_eof_finishes_teardown_and_runtime_drop_with_a_stalled_verifier() {
     release.0.release();
     verified_rx.recv_timeout(HANG_GUARD).unwrap();
     module.join().unwrap();
+}
+
+/// One host has a session and another one is verified but hasn't sent its hello.
+/// Both are connected, so a withdrawn key ends both, and without a refusal.
+#[tokio::test]
+async fn a_withdrawn_key_closes_the_session_and_a_host_that_is_still_joining() {
+    use crate::user_browser_bridge::ConnectionGauges;
+    use tokio::sync::watch;
+
+    static GAUGES: ConnectionGauges = ConnectionGauges::new();
+    let directory = PrivateDirectory::new();
+    let path = directory.socket_path();
+    let bridge = UserBrowserBridge::with_gauges_for_test(&GAUGES);
+    let (withdraw, signal) = watch::channel(false);
+    let (entered, mut verified) = mpsc::unbounded_channel();
+    let _listener = BridgeListener::bind_at(
+        bridge.clone(),
+        path.clone(),
+        Arc::new(move |_| {
+            entered.send(()).unwrap();
+            Ok((
+                PeerEvidence::Test { _retained: None },
+                Withdrawal::signalled_by(signal.clone()),
+            ))
+        }),
+        Arc::new(check_legacy_parent),
+    )
+    .unwrap();
+    let (mut session, epoch) = accepted(&path).await;
+    let mut joining = connect(&path).await;
+    for _ in 0..2 {
+        timeout(HANG_GUARD, verified.recv()).await.unwrap().unwrap();
+    }
+    assert_eq!(bridge.connected_epoch(), Some(epoch));
+
+    withdraw.send_replace(true);
+    assert_closed(&mut session, HANG_GUARD).await;
+    assert_closed(&mut joining, HANG_GUARD).await;
+    assert_eq!(bridge.connected_epoch(), None);
+    let mut health = serde_json::Map::new();
+    GAUGES.insert_into(&mut health);
+    assert_eq!(health["userBrowserLastDisconnectReason"], "peer_unverified");
 }

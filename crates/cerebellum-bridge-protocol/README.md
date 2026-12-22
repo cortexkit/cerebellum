@@ -1,34 +1,71 @@
-# Peer image trailers
+# Bridge peer checks
 
-Linux and Windows bridge callers use `peer_trailer::verify` on the executable
-handle they already opened for the peer. They supply the expected role and the
-target triple of their own build. Verification is blocking; the caller owns
-the deadline and process liveness checks. The signed release version does not
-have to match the caller's version.
+On Linux and Windows, Browser and Computer Use and its Chrome native host prove to
+each other that they are the released programs. Each one checks the program file of
+the other on every connection:
 
-Build the packaging tool with
+1. The peer runs from the install folder: beside the checking program, under its
+   fixed name, and that folder can't be changed by another account
+   (`install_place`). This stops a signed copy that runs from another folder. It
+   doesn't stop a library that somebody puts into the install folder itself.
+2. The file ends in a `CKPEER02` trailer that names its signing key
+   (`peer_trailer_v2`). The key must be active or retired in the newest CortexKit
+   key list on this computer, and the signature, role, target and image digest must
+   match (`peer_trust`).
+
+The list is signed by CortexKit's root key and kept in the `trust` folder of the
+CortexKit data folder. Neither program fetches or writes a list. While a peer is
+connected, each side reads the list again about once a minute. It closes the
+connection when the key was withdrawn or the list became unusable.
+
+`production_root` returns the root key. It doesn't exist yet, so every peer is
+refused with `local_state_unusable`, and releases can't be signed.
+
+Verification blocks. The caller owns the deadline and the checks that the process
+is alive. The signed version isn't compared with the caller's.
+
+## Signing tool
+
+Build it with
 `cargo build --locked --release -p cerebellum-bridge-protocol --bin peer-trailer`.
-It does not select enabled platforms or release assets. Its commands are:
 
-| Command | Inputs and effect |
+| Command | What it does |
 | --- | --- |
-| `preflight` | Checks `CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY` for a valid Ed25519 public key and rejects the repository test key, regardless of hex case. |
-| `sign PATH ROLE TRIPLE VERSION` | Checks the bound public key against `BRIDGE_PEER_SIGNING_FINGERPRINT` and the Ed25519 PKCS#8 PEM private key read from stdin, then appends in place. Apply this after any other byte-changing steps. |
-| `verify PATH ROLE TRIPLE` | Checks the bound public key against the fingerprint and verifies the trailer and image. Uses the supplied asset triple, not the triple of the runner. |
-| `assert-unsigned PATH` | Refuses a terminal trailer marker, including one that does not describe a valid trailer. |
+| `trust-root` | Prints which root key the tool trusts: `production`, or `throwaway` in a test build. |
+| `check-key --key-list FILE KEY_ID` | Checks that the key is active in the list. |
+| `check-private-key --key-list FILE KEY_ID` | Also checks that the private key on stdin belongs to that ID. |
+| `sign --key-list FILE KEY_ID PATH ROLE TRIPLE VERSION` | Does both checks, then adds the trailer in place. |
+| `verify --key-list FILE PATH ROLE TRIPLE` | Checks a signed file as an installed peer would. |
+| `assert-unsigned PATH` | Refuses a file that ends in the magic of a trailer, even a damaged one. |
 
-Release roles are `cerebellum` and `host`. The fingerprint is the lowercase hex
-SHA-256 of the **32 decoded public-key bytes**, not of the hex text. The signer
-does not read the private key from its arguments or environment. Sign and verify
-do not accept the repository test public key.
+The private key is an Ed25519 key in PKCS#8 PEM form. `FILE` must be signed by the
+root key. The tool remembers it in the key list store of the computer it runs on and
+refuses an older one from then on. Roles are `cerebellum` and `host`.
 
-For CI fixtures only, `sign --test-key PATH ROLE TRIPLE VERSION` requires
-`CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY` to select the repository's public RFC 8032
-test key. It uses the corresponding known test private key, with no stdin or
-fingerprint input, and also permits the `test-parent` role.
+Sign after every other step that changes the file. Only Windows Authenticode signing
+may follow. The tool refuses a Windows program whose sections reach past the end of
+the file, because Windows could load the trailer as a part of the program.
 
-`tests/fixtures/peer-trailer-v1.json` pins the complete image trailers for the
-RFC 8032 key. The payloads were encoded from the byte layout and signed with
-OpenSSL 3's Ed25519 implementation independently of this crate. The signing
-tool test compares every output byte, and the verifier test reads those same
-checked-in bytes as input.
+## Releasing
+
+Set the repository variable `CORTEXKIT_KEY_LIST` to the current signed key list
+**before** every release and every promotion. The build runners have no other source
+for it, and they can't tell that it is stale. With a stale list, a withdrawn key
+still looks active: the release would be signed, and computers with a newer list
+would refuse it.
+
+The scripts call the tool through `scripts/release/peer-signing.sh`. A release needs
+a tool that trusts the production root. A rehearsal makes its own root, list and key
+and needs a tool built with `--features bridge-test-identities`. The programs in a
+rehearsal are ordinary release builds, so they refuse each other.
+
+## Test builds
+
+`bridge-test-identities` replaces the production root by a test root whose private
+key is in this repository. Such a build reads its key list only from the folder
+named by `CK_BRIDGE_TEST_DATA_DIR`, and expects the programs under the names
+`ckdev-cerebellum` and `ckdev-cerebellum-native-host`. The feature doesn't compile
+in a release build (`trust_root/release_guard.rs`).
+
+`tests/fixtures/peer-trailer-v2.json` holds files from an independent implementation
+of the format.

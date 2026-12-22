@@ -1,32 +1,43 @@
+//! Signs the released Linux and Windows programs and checks the result.
+
 #![forbid(unsafe_code)]
 
-use cerebellum_bridge_protocol::peer_trailer::{
-    self, is_test_peer_key, parse_public_key, public_key_fingerprint, PeerRole,
-};
+use cerebellum_bridge_protocol::peer_trailer_v2::{self, PeerRole};
+use cerebellum_bridge_protocol::{key_list_data_dir, peer_trust};
+use cortexkit_trust::{FileStore, KeyListState, Purpose, TrustRoot, VerifiedKeyList};
 use ed25519_dalek::{pkcs8::DecodePrivateKey, SigningKey, VerifyingKey};
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs::File,
-    io::{self, Read},
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::Path,
     process::ExitCode,
+    time::Duration,
 };
 use zeroize::Zeroizing;
 
-const PUBLIC_KEY_ENV: &str = "CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY";
-const FINGERPRINT_ENV: &str = "BRIDGE_PEER_SIGNING_FINGERPRINT";
-const MAX_PEM_LEN: usize = 4096;
-const USAGE: &str = "usage: peer-trailer preflight | sign [--test-key] PATH ROLE TRIPLE VERSION | verify PATH ROLE TRIPLE | assert-unsigned PATH";
+#[cfg(feature = "bridge-test-identities")]
+#[path = "peer-trailer/rehearsal.rs"]
+mod rehearsal;
+#[cfg(all(test, feature = "bridge-test-identities"))]
+#[path = "peer-trailer/tests.rs"]
+mod tests;
 
-// RFC 8032's public test seed. Never used without the explicit test-key flag.
-const TEST_SEED: [u8; 32] = [
-    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
-    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
-];
+const MAX_PEM_LEN: usize = 4096;
+const USAGE: &str = "usage: peer-trailer trust-root | check-key --key-list FILE KEY_ID | check-private-key --key-list FILE KEY_ID | sign --key-list FILE KEY_ID PATH ROLE TRIPLE VERSION | verify --key-list FILE PATH ROLE TRIPLE | assert-unsigned PATH";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    match run(&args) {
+    #[cfg(feature = "bridge-test-identities")]
+    if let Some(result) = rehearsal::run(&args) {
+        return finish(result);
+    }
+    finish(run(&args, &root(), io::stdin().lock(), io::stdout()))
+}
+
+fn finish(result: io::Result<()>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("peer-trailer: {error}");
@@ -35,39 +46,73 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &[OsString]) -> io::Result<()> {
-    match args {
-        [cmd] if cmd == "preflight" => release_public_key().map(|_| ()),
-        [cmd, path, role, target, version] if cmd == "sign" => {
-            let role = parse_release_role(role)?;
-            let public_key = pinned_release_key()?;
-            let signing_key = read_private_key(io::stdin().lock())?;
-            sign(path, role, target, version, &public_key, &signing_key)
-        }
-        [cmd, flag, path, role, target, version] if cmd == "sign" && flag == "--test-key" => {
-            let public_key = bound_public_key()?;
-            if !is_test_peer_key(&public_key) {
-                return Err(input_error(
-                    "--test-key requires the repository test public key",
-                ));
-            }
-            let signing_key = SigningKey::from_bytes(&TEST_SEED);
-            sign(
-                path,
-                field(role)?.parse()?,
-                target,
-                version,
-                &public_key,
-                &signing_key,
+/// A key list, and with it every signing key, counts only under this root.
+struct Root {
+    /// The release scripts compare this word, so that a tool that trusts another
+    /// root can't sign or check a release.
+    name: &'static str,
+    key: io::Result<TrustRoot>,
+}
+
+#[cfg(not(feature = "bridge-test-identities"))]
+fn root() -> Root {
+    Root {
+        name: "production",
+        key: cerebellum_bridge_protocol::production_root().ok_or_else(|| {
+            io::Error::other(
+                "this build has no CortexKit root key, so Linux and Windows releases can't be signed or checked",
             )
+        }),
+    }
+}
+
+#[cfg(feature = "bridge-test-identities")]
+fn root() -> Root {
+    Root {
+        name: "throwaway",
+        key: rehearsal::root(),
+    }
+}
+
+fn run(args: &[OsString], root: &Root, stdin: impl Read, mut stdout: impl Write) -> io::Result<()> {
+    let [cmd, args @ ..] = args else {
+        return Err(input_error(USAGE));
+    };
+    match (cmd.to_str(), args) {
+        (Some("trust-root"), []) => writeln!(stdout, "{}", root.name),
+        (Some("check-key"), [flag, list, key_id]) if flag == "--key-list" => {
+            active_key(&read_list(root, list)?, field(key_id)?).map(drop)
         }
-        [cmd, path, role, target] if cmd == "verify" => {
+        (Some("check-private-key"), [flag, list, key_id]) if flag == "--key-list" => {
+            signing_key(root, list, field(key_id)?, stdin).map(drop)
+        }
+        (Some("sign"), [flag, list, key_id, path, role, target, version])
+            if flag == "--key-list" =>
+        {
             let role = parse_release_role(role)?;
-            let key = pinned_release_key()?;
-            peer_trailer::verify(&mut File::open(path)?, &key, role, field(target)?)
+            let key_id = field(key_id)?;
+            let key = signing_key(root, list, key_id, stdin)?;
+            let mut image = File::options().read(true).write(true).open(path)?;
+            peer_trailer_v2::append(
+                &mut image,
+                &key,
+                key_id,
+                role,
+                field(target)?,
+                field(version)?,
+            )
+            .map_err(io::Error::other)
         }
-        [cmd, path] if cmd == "assert-unsigned" => {
-            if peer_trailer::has_trailer_marker(&mut File::open(path)?)? {
+        (Some("verify"), [flag, list, path, role, target]) if flag == "--key-list" => {
+            let role = parse_release_role(role)?;
+            let list = read_list(root, list)?;
+            peer_trailer_v2::verify(&mut File::open(path)?, role, field(target)?, |key_id| {
+                peer_trust::installed_peer_key(&list, key_id)
+            })?;
+            Ok(())
+        }
+        (Some("assert-unsigned"), [path]) => {
+            if peer_trailer_v2::has_trailer_marker(&mut File::open(path)?)? {
                 return Err(input_error("image ends in peer trailer magic"));
             }
             Ok(())
@@ -76,53 +121,54 @@ fn run(args: &[OsString]) -> io::Result<()> {
     }
 }
 
-fn sign(
-    path: &OsStr,
-    role: PeerRole,
-    target: &OsStr,
-    version: &OsStr,
-    public_key: &VerifyingKey,
-    signing_key: &SigningKey,
-) -> io::Result<()> {
-    if signing_key.verifying_key().as_bytes() != public_key.as_bytes() {
+/// Check the list in `file` and remember it in this computer's key list store, so
+/// that an older list is refused from then on. On a new build runner the store is
+/// empty, and nothing here can tell whether `file` is the newest list.
+fn read_list(root: &Root, file: &OsStr) -> io::Result<VerifiedKeyList> {
+    let root = root
+        .key
+        .as_ref()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let list = fs::read(Path::new(file))
+        .map_err(|_| input_error("could not read the file with the signed key list"))?;
+    let refused = |error: &dyn std::fmt::Display| {
+        io::Error::other(format!("the signed key list is refused: {error}"))
+    };
+    let data_dir = key_list_data_dir()?;
+    fs::create_dir_all(&data_dir)?;
+    let store = FileStore::new(data_dir, root.clone(), Duration::from_secs(5))
+        .map_err(|error| refused(&error))?;
+    let mut state =
+        KeyListState::open(root.clone(), store, &[]).map_err(|error| refused(&error))?;
+    state.accept(&list).map_err(|error| refused(&error))?;
+    let current = state.current().map_err(|error| refused(&error))?;
+    current
+        .cloned()
+        .ok_or_else(|| input_error("the signed key list is refused"))
+}
+
+/// Only an active key signs something new. A retired one still vouches for
+/// programs that are already installed.
+fn active_key(list: &VerifiedKeyList, key_id: &str) -> io::Result<VerifyingKey> {
+    list.for_new(&Purpose::PeerCheck, key_id).map_err(|error| {
+        io::Error::other(format!(
+            "the signing key isn't active in the key list: {error}"
+        ))
+    })
+}
+
+fn signing_key(
+    root: &Root,
+    list: &OsStr,
+    key_id: &str,
+    stdin: impl Read,
+) -> io::Result<SigningKey> {
+    let listed = active_key(&read_list(root, list)?, key_id)?;
+    let key = read_private_key(stdin)?;
+    if key.verifying_key() != listed {
         return Err(input_error(
-            "private key does not match the bound public key",
+            "the private key doesn't belong to this ID in the key list",
         ));
-    }
-    let mut image = File::options().read(true).write(true).open(path)?;
-    peer_trailer::append(
-        &mut image,
-        signing_key,
-        role,
-        field(target)?,
-        field(version)?,
-    )
-}
-
-fn bound_public_key() -> io::Result<VerifyingKey> {
-    let encoded = env::var(PUBLIC_KEY_ENV)
-        .map_err(|_| input_error("missing CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY"))?;
-    parse_public_key(&encoded)
-        .ok_or_else(|| input_error("invalid CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY"))
-}
-
-fn release_public_key() -> io::Result<VerifyingKey> {
-    let key = bound_public_key()?;
-    if is_test_peer_key(&key) {
-        return Err(input_error("repository test key is forbidden for releases"));
-    }
-    Ok(key)
-}
-
-fn pinned_release_key() -> io::Result<VerifyingKey> {
-    let key = release_public_key()?;
-    let pin = env::var(FINGERPRINT_ENV)
-        .map_err(|_| input_error("missing BRIDGE_PEER_SIGNING_FINGERPRINT"))?;
-    if pin.is_empty() {
-        return Err(input_error("missing BRIDGE_PEER_SIGNING_FINGERPRINT"));
-    }
-    if public_key_fingerprint(&key) != pin {
-        return Err(input_error("public key fingerprint does not match the pin"));
     }
     Ok(key)
 }

@@ -29,10 +29,11 @@ DIAGNOSTICS = "CK_BRIDGE_CI_HOST_DIAGNOSTICS"
 
 def scan_release(image):
     contents = image.read_bytes()
-    for marker in (DIAGNOSTICS, "windows-stdio.json", "parent-refusal.json", "handshake-failure.json"):
+    for marker in (DIAGNOSTICS, "windows-stdio.json", "parent-refusal.json", "handshake-failure.json",
+                   "bridge-test-root", "CK_BRIDGE_TEST_DATA_DIR"):
         assert marker.encode() not in contents, f"release host contains {marker}"
         assert marker.encode("utf-16-le") not in contents, f"release host contains {marker}"
-    print("Non-fixture release host excludes the browser diagnostics path and filenames.", flush=True)
+    print("Non-fixture release host excludes the browser diagnostics and the test root key.", flush=True)
 
 
 def check_extension_key(extension):
@@ -1059,6 +1060,16 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
             assert_windows_stdio(root / "windows-stdio.json", pid)
 
 
+def private_folder(path):
+    """The two programs accept each other only from one folder that no other account can change."""
+    path.mkdir(mode=0o700)
+    if WINDOWS:
+        user = f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
+        subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F"],
+                       check=True, timeout=30)
+    return path
+
+
 def fixture(browser, method, signer, host_image, listener_image, extension, root, *, tab_return_only=False):
     from navigation_site import navigation_site
 
@@ -1110,7 +1121,8 @@ fixture.bridge.refuse = (entry, error) => {
         directory.mkdir()
     env = {key: value for key, value in os.environ.items() if not key.startswith("LD_")}
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(cfg), CHROME_CONFIG_HOME=str(cfg),
-               LOCALAPPDATA=str(appdata), CK_BRIDGE_CI_COORD=str(root))
+               LOCALAPPDATA=str(appdata), CK_BRIDGE_CI_COORD=str(root),
+               CK_BRIDGE_TEST_DATA_DIR=str(root / "key-list"))
     if WINDOWS:
         profile = root / "chrome-profile"
         target = "x86_64-pc-windows-msvc"
@@ -1125,13 +1137,14 @@ fixture.bridge.refuse = (entry, error) => {
         manifest_dir = cfg / ("google-chrome" if method == "cdp" else "chromium") / "NativeMessagingHosts"
 
     suffix = ".exe" if WINDOWS else ""
-    host = root / f"ck-cerebellum-native-host{suffix}"
-    listener = root / f"signed-listener{suffix}"
+    install = private_folder(root / "install")
+    host = install / f"ckdev-cerebellum-native-host{suffix}"
+    listener = install / f"ckdev-cerebellum{suffix}"
+    subprocess.run([signer, "test-key-list", env["CK_BRIDGE_TEST_DATA_DIR"]], env=env, check=True, timeout=30)
     for source, destination, role in ((host_image, host, "host"),
                                       (listener_image, listener, "cerebellum")):
         shutil.copy2(source, destination)
-        subprocess.run([signer, "sign", "--test-key", destination, role, target, "ci"],
-                       env=env, check=True, timeout=30)
+        subprocess.run([signer, "test-sign", destination, role, target], env=env, check=True, timeout=30)
 
     browser_env = dict(env, CK_BRIDGE_TEST_CHECKPOINT=str(root / "host-step"))
     browser_env[DIAGNOSTICS] = str(root)

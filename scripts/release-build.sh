@@ -548,12 +548,8 @@ done
 linux_review=${CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION:-}
 windows_review=${CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION:-}
 
-# The verifier checks the decoded Ed25519 key, including the test-key ban.
-# Refuse Cargo path dependencies outside this checkout before compiling the tool.
+# Refuse Cargo path dependencies outside this checkout before compiling anything.
 scripts/check-repo-path-deps.sh
-if [[ -n $linux_review || -n $windows_review || -n ${CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY:-} ]]; then
-  cargo run --locked --target-dir "$cargo_target_dir" -q -p cerebellum-bridge-protocol --bin peer-trailer -- preflight
-fi
 if $preflight_only; then
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   finished=1
@@ -574,13 +570,9 @@ case "$target" in
   *-windows-*) [[ -z $windows_review ]] || build_host=true; unset CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION ;;
   *-apple-darwin)
     build_host=true
-    unset CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION
-    unset CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY ;;
+    unset CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION ;;
   *) unset CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION ;;
 esac
-if ! $build_host; then
-  unset CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY
-fi
 
 suffix=
 if [[ "$target" == *-windows-* ]]; then suffix=.exe; fi

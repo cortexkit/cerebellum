@@ -1,3 +1,4 @@
+use super::withdrawal::Withdrawal;
 use super::*;
 use cerebellum_bridge_protocol::{
     checked_length, decode_body, encode, Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION,
@@ -8,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub(super) async fn serve_session(
     bridge: UserBrowserBridge,
     mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    mut withdrawal: Withdrawal,
 ) {
     let (epoch, mut outgoing, mut closed) = match bridge.connect() {
         Ok(connection) => connection,
@@ -21,17 +23,20 @@ pub(super) async fn serve_session(
         epoch,
         reason: DisconnectReason::Shutdown,
     };
-    if let Err(error) = write_frame(
-        &mut stream,
-        &Frame::HostAccepted {
-            protocol: PROTOCOL_VERSION,
-            epoch,
+    let accepted = Frame::HostAccepted {
+        protocol: PROTOCOL_VERSION,
+        epoch,
+    };
+    tokio::select! {
+        biased;
+        _ = withdrawal.withdrawn() => {
+            connection.reason = DisconnectReason::PeerUnverified;
+            return;
+        }
+        written = write_frame(&mut stream, &accepted) => if let Err(error) = written {
+            connection.reason = write_end_reason(&error);
+            return;
         },
-    )
-    .await
-    {
-        connection.reason = write_end_reason(&error);
-        return;
     }
     let (mut reader, mut writer) = tokio::io::split(stream);
     let receiving = bridge.clone();
@@ -72,6 +77,7 @@ pub(super) async fn serve_session(
     };
     tokio::select! {
         _ = wait_closed(&mut closed) => {},
+        _ = withdrawal.withdrawn() => connection.reason = DisconnectReason::PeerUnverified,
         reason = writing => connection.reason = reason,
     }
 }

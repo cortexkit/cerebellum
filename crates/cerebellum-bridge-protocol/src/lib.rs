@@ -27,11 +27,16 @@ use std::io::{self, Read, Write};
 
 mod attestation;
 mod gate;
+#[cfg(any(target_os = "linux", windows))]
+mod install_place;
 #[cfg(target_os = "linux")]
 pub mod linux;
 mod paths;
-pub mod peer_trailer;
 pub mod peer_trailer_v2;
+pub mod peer_trust;
+#[cfg(any(test, feature = "bridge-test-identities"))]
+pub mod test_identities;
+mod trust_root;
 #[cfg(windows)]
 pub mod windows;
 
@@ -39,8 +44,9 @@ pub use attestation::{
     AttestationV1, HostParentAttestation, LinuxBrowser, LinuxPackage, LinuxPackageManager,
     ParentAttestation, PlatformParentAttestation, WindowsProcess,
 };
-pub use gate::classify_bridge_gate;
+pub use gate::bridge_enabled;
 pub use paths::{linux_socket_path, windows_pipe_name};
+pub use trust_root::{key_list_data_dir, production_root};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;

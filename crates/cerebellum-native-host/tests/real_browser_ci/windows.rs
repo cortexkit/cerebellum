@@ -1,8 +1,7 @@
 use super::*;
 use cerebellum_bridge_protocol::windows;
 use cerebellum_windows::{
-    measure_image_check, process_parents, retain_process_handle_for_image, trace_image_checks,
-    ImageCheckTrace,
+    process_parents, retain_process_handle_for_image, trace_image_checks, ImageCheckTrace,
 };
 use std::ffi::OsString;
 use std::io::Write;
@@ -48,7 +47,7 @@ fn run_probe(root: &Path) {
         std::process::id(),
     );
     let (step1, evidence) = time_parent_check("step 1 parent", || {
-        windows::attest_parent(&native_parent_key())
+        windows::attest_parent(&PeerTrust::for_build(|| ()))
     });
     fs::write(root.join("elapsed-nanos"), step1.as_nanos().to_string()).unwrap();
     match evidence {
@@ -108,12 +107,6 @@ fn time_parent_check<T>(label: &str, check: impl FnOnce() -> T) -> (Duration, T)
     let outside = elapsed.saturating_sub(accounted);
     println!("  accounted by top-level phases: {accounted:?}; outside phases: {outside:?}");
     (elapsed, result)
-}
-
-fn native_parent_key() -> windows::VerifyingKey {
-    measure_image_check("fixture public key parse", || {
-        parse_public_key(NATIVE_PARENT_KEY).unwrap()
-    })
 }
 
 struct Browser(Running);

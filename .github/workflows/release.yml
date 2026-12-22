@@ -20,8 +20,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # SHA-256 of the raw Ed25519 public key, checked at signing and promotion.
-  BRIDGE_PEER_SIGNING_FINGERPRINT: "8651c569c921d918fc96f5300152304bf6e2c0746b1bcd9ce543498b900fb5fa"
+  # The signing key's ID in CortexKit's signed key list, where it must be active.
+  BRIDGE_PEER_KEY_ID: "cerebellum-peer-1"
   # Oldest core that installs the message bus; review this floor with the release.
   REQUIRES_CORE: "0.24.8"
 
@@ -84,7 +84,6 @@ jobs:
     timeout-minutes: 10
     outputs:
       open_platforms: ${{ steps.inputs.outputs.open_platforms }}
-      key: ${{ steps.inputs.outputs.key }}
       regular_matrix: ${{ steps.inputs.outputs.regular_matrix }}
       signed_matrix: ${{ steps.inputs.outputs.signed_matrix }}
       signing_required: ${{ steps.inputs.outputs.signing_required }}
@@ -103,7 +102,6 @@ jobs:
           REHEARSAL: ${{ inputs.rehearsal }}
           CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION: ${{ github.event_name == 'push' && vars.CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION || '' }}
           CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION: ${{ github.event_name == 'push' && vars.CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION || '' }}
-          CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY: ${{ github.event_name == 'push' && vars.CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY || '' }}
         shell: bash
         run: |
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
@@ -114,15 +112,7 @@ jobs:
               unbound) ;;
               *) echo '::error::Unknown release rehearsal'; exit 1 ;;
             esac
-            if [[ "$REHEARSAL" != unbound ]]; then
-              # Validate a disposable public key here. Each open entry generates its own pair.
-              der=$(openssl genpkey -algorithm ED25519 | openssl pkey -pubout -outform DER | od -An -v -tx1)
-              der=${der//[[:space:]]/}
-              CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY=${der:24}
-            fi
           fi
-          # The hosted runner can fetch public dependencies for the preflight's
-          # peer-trailer check in its fresh Cargo home.
           source scripts/release/clean-env.sh
           release_build --preflight
           open=$(jq -nc \
@@ -130,7 +120,6 @@ jobs:
             --arg windows "$CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION" \
             '{linux: $linux, windows: $windows} | with_entries(select(.value != ""))')
           signing_required=false
-          key=''
           signed='{"include":[]}'
           matrix=$(bash scripts/release/verify-assets.sh --matrix)
           regular=$matrix
@@ -140,23 +129,17 @@ jobs:
               exit 1
             fi
             signing_required=true
-            key=$CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY
-            fingerprint=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(bytes.fromhex(sys.argv[1])).hexdigest())' "$key")
-            if [[ ! "$BRIDGE_PEER_SIGNING_FINGERPRINT" =~ ^[a-f0-9]{64}$ || "$fingerprint" != "$BRIDGE_PEER_SIGNING_FINGERPRINT" ]]; then
-              echo '::error::BRIDGE_PEER_SIGNING_FINGERPRINT is missing or does not match the bridge public key'
-              exit 1
-            fi
             signed=$(jq -c --argjson open "$open" '.include |= map(select(.os as $os | $open | has($os)))' <<< "$matrix")
             regular=$(jq -c --argjson open "$open" '.include |= map(select(.os as $os | $open | has($os) | not))' <<< "$matrix")
           fi
-          printf '%s\n' "open_platforms=$open" "key=$key" "signing_required=$signing_required" \
+          printf '%s\n' "open_platforms=$open" "signing_required=$signing_required" \
             "regular_matrix=$regular" "signed_matrix=$signed" >> "$GITHUB_OUTPUT"
 
   signing-preflight:
     if: needs.preflight.outputs.signing_required == 'true'
-    needs: preflight
+    needs: [verify, preflight]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     environment: release-signing
     permissions:
       actions: read
@@ -175,30 +158,47 @@ jobs:
             echo '::error::Missing or unconfigured release-signing environment (requires CEREBELLUM_RELEASE_SIGNING_READY=1 and only the v* tag policy)'
             exit 1
           fi
-      - name: Validate the signing key before any target builds
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+      # A new runner has no key list of its own. This step is the only one that
+      # knows where the list comes from. The list is signed, so the variable needs
+      # no protection, but nothing here can tell whether it is the newest one. With
+      # a stale variable, a withdrawn key still looks active: the release would be
+      # signed, and computers with a newer list would refuse it. So update
+      # CORTEXKIT_KEY_LIST before every release.
+      - name: Write CortexKit's signed key list
+        if: needs.preflight.outputs.signing_required == 'true'
         env:
-          CEREBELLUM_RELEASE_SIGNING_KEY_PEM: ${{ secrets.CEREBELLUM_RELEASE_SIGNING_KEY_PEM }}
-          BOUND_PUBLIC_KEY: ${{ needs.preflight.outputs.key }}
+          KEY_LIST: ${{ vars.CORTEXKIT_KEY_LIST }}
         shell: bash
         run: |
+          if [[ -z "$KEY_LIST" ]]; then
+            echo '::error::The repository variable CORTEXKIT_KEY_LIST is empty. Set it to the current signed CortexKit key list.'
+            exit 1
+          fi
+          printf '%s' "$KEY_LIST" > "$RUNNER_TEMP/key-list.json"
+          printf 'PEER_KEY_LIST=%s/key-list.json\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Build the signing tool
+        run: cargo build --locked --release -p cerebellum-bridge-protocol --bin peer-trailer
+      - name: Require an active listed signing key before any target builds
+        env:
+          CEREBELLUM_RELEASE_SIGNING_KEY_PEM: ${{ secrets.CEREBELLUM_RELEASE_SIGNING_KEY_PEM }}
+        shell: bash
+        run: |
+          signing=(bash scripts/release/peer-signing.sh release target/release/peer-trailer)
+          "${signing[@]}" check-key --key-list "$PEER_KEY_LIST" "$BRIDGE_PEER_KEY_ID"
           : "${CEREBELLUM_RELEASE_SIGNING_KEY_PEM:?Missing signing secret CEREBELLUM_RELEASE_SIGNING_KEY_PEM}"
           pem=$CEREBELLUM_RELEASE_SIGNING_KEY_PEM
           unset CEREBELLUM_RELEASE_SIGNING_KEY_PEM
           while IFS= read -r line; do [[ -z "$line" ]] || printf '::add-mask::%s\n' "$line"; done <<< "$pem"
-          pem=${pem%$'\n'}
-          if [[ ${#pem} -ge 4096 || "$pem" != $'-----BEGIN PRIVATE KEY-----\n'*$'\n-----END PRIVATE KEY-----' ]] ||
-            ! der=$(printf '%s\n' "$pem" | openssl pkey -pubout -outform DER | od -An -v -tx1); then
-            echo '::error::CEREBELLUM_RELEASE_SIGNING_KEY_PEM must contain a PKCS#8 Ed25519 private key in PEM'
-            exit 1
-          fi
+          printf '%s\n' "$pem" | "${signing[@]}" check-private-key --key-list "$PEER_KEY_LIST" "$BRIDGE_PEER_KEY_ID"
           unset pem
-          der=${der//[[:space:]]/}
-          expected=$(tr 'A-F' 'a-f' <<< "$BOUND_PUBLIC_KEY")
-          if [[ "$der" != "302a300506032b6570032100$expected" ]]; then
-            echo '::error::Signing key does not derive the bound Ed25519 public key'
-            exit 1
-          fi
-          printf 'Validated signing key fingerprint: %s\n' "$BRIDGE_PEER_SIGNING_FINGERPRINT"
+          printf 'The signing key is active in the key list: %s\n' "$BRIDGE_PEER_KEY_ID"
 
   build:
     name: Build ${{ matrix.platform }}
@@ -218,7 +218,6 @@ jobs:
       HOST_VERSION: ${{ needs.verify.outputs.host_version }}
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
       BRIDGE_REVIEW: ${{ fromJSON(needs.preflight.outputs.open_platforms)[matrix.os] }}
-      BRIDGE_PUBLIC_KEY: ${{ fromJSON(needs.preflight.outputs.open_platforms)[matrix.os] && needs.preflight.outputs.key || '' }}
     steps: &build-steps
       - uses: actions/checkout@v5
         with:
@@ -283,22 +282,6 @@ jobs:
             exit 1
           fi
 
-      - name: Prepare the open-platform key
-        if: runner.os != 'macOS'
-        shell: bash
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$BRIDGE_REVIEW" ]]; then
-            umask 077
-            ephemeral="$RUNNER_TEMP/bridge-rehearsal.pem"
-            openssl genpkey -algorithm ED25519 -out "$ephemeral"
-            der=$(openssl pkey -in "$ephemeral" -pubout -outform DER | od -An -v -tx1)
-            der=${der//[[:space:]]/}
-            [[ "$der" =~ ^302a300506032b6570032100[0-9a-f]{64}$ ]]
-            public=${der:24}
-            pin=$(printf '%s' "$public" | python -c 'import hashlib,sys; print(hashlib.sha256(bytes.fromhex(sys.stdin.read())).hexdigest())')
-            printf '%s\n' "BRIDGE_PUBLIC_KEY=$public" "BRIDGE_PEER_SIGNING_FINGERPRINT=$pin" >> "$GITHUB_ENV"
-          fi
-
       # Use the hosted runner's network for fresh, locked dependency downloads.
       # No private checkout credential belongs in the public release build.
       - name: Build attested release binaries
@@ -310,7 +293,6 @@ jobs:
               Windows) export CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION="$BRIDGE_REVIEW" ;;
               *) echo '::error::Bridge release inputs cannot be bound on macOS'; exit 1 ;;
             esac
-            export CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY="$BRIDGE_PUBLIC_KEY"
           fi
           release_tmp=$(mktemp -d)
           release_binaries="$release_tmp/release"
@@ -320,51 +302,94 @@ jobs:
           printf 'RELEASE_TOOLS_TARGET=%s/tools-target\nRELEASE_BINARIES=%s\n' \
             "$release_tmp" "$release_binaries" >> "$GITHUB_ENV"
 
-      - name: Build the open-platform trailer tool
+      # A rehearsal signs with throwaway keys, which only a test build of the tool
+      # accepts. peer-signing.sh refuses that build in a release, and the release
+      # build of the tool in a rehearsal. The packaged programs are release builds
+      # either way: after a rehearsal they refuse each other.
+      - name: Build the trailer tool
         if: runner.os != 'macOS'
         shell: bash
         run: |
+          mode=release
+          features=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$BRIDGE_REVIEW" ]]; then
+            mode=rehearsal
+            features=(--features bridge-test-identities)
+          fi
           CARGO_BUILD_BUILD_DIR="$RELEASE_TOOLS_TARGET" \
             cargo build --locked --release --target-dir "$RELEASE_TOOLS_TARGET" \
-              -p cerebellum-bridge-protocol --bin peer-trailer
+              -p cerebellum-bridge-protocol --bin peer-trailer "${features[@]}"
           suffix=
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
-          printf 'PEER_TRAILER=%s/release/peer-trailer%s\n' "$RELEASE_TOOLS_TARGET" "$suffix" >> "$GITHUB_ENV"
+          printf '%s\n' "PEER_TRAILER=$RELEASE_TOOLS_TARGET/release/peer-trailer$suffix" "PEER_MODE=$mode" >> "$GITHUB_ENV"
 
-      - name: Sign reviewed Linux or Windows executables
+      # A new runner has no key list of its own. This step is the only one that
+      # knows where the list comes from. The list is signed, so the variable needs
+      # no protection, but nothing here can tell whether it is the newest one. With
+      # a stale variable, a withdrawn key still looks active: the release would be
+      # signed, and computers with a newer list would refuse it. So update
+      # CORTEXKIT_KEY_LIST before every release.
+      - name: Write CortexKit's signed key list
         if: github.event_name == 'push' && env.BRIDGE_REVIEW != ''
         env:
-          SIGNING_READY: ${{ vars.CEREBELLUM_RELEASE_SIGNING_READY }}
-          CEREBELLUM_RELEASE_SIGNING_KEY_PEM: ${{ secrets.CEREBELLUM_RELEASE_SIGNING_KEY_PEM }}
-          CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY: ${{ env.BRIDGE_PUBLIC_KEY }}
+          KEY_LIST: ${{ vars.CORTEXKIT_KEY_LIST }}
         shell: bash
         run: |
-          [[ "$SIGNING_READY" == 1 ]] || { echo '::error::Missing CEREBELLUM_RELEASE_SIGNING_READY in release-signing'; exit 1; }
-          : "${CEREBELLUM_RELEASE_SIGNING_KEY_PEM:?Missing signing secret CEREBELLUM_RELEASE_SIGNING_KEY_PEM}"
-          pem=$CEREBELLUM_RELEASE_SIGNING_KEY_PEM
+          if [[ -z "$KEY_LIST" ]]; then
+            echo '::error::The repository variable CORTEXKIT_KEY_LIST is empty. Set it to the current signed CortexKit key list.'
+            exit 1
+          fi
+          printf '%s' "$KEY_LIST" > "$RUNNER_TEMP/key-list.json"
+          printf 'PEER_KEY_LIST=%s/key-list.json\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Make a throwaway root, signing key and key list for the rehearsal
+        if: github.event_name == 'workflow_dispatch' && env.BRIDGE_REVIEW != ''
+        shell: bash
+        run: |
+          umask 077
+          rehearsal="$RUNNER_TEMP/peer-rehearsal"
+          mkdir -- "$rehearsal"
+          openssl genpkey -algorithm ED25519 -out "$rehearsal/root.pem"
+          openssl pkey -in "$rehearsal/root.pem" -pubout -out "$rehearsal/root.pub"
+          openssl genpkey -algorithm ED25519 -out "$rehearsal/key.pem"
+          "$PEER_TRAILER" rehearsal-key-list "$BRIDGE_PEER_KEY_ID" "$rehearsal/root.pem" "$rehearsal/key.pem" > "$rehearsal/key-list.json"
+          rm -f "$rehearsal/root.pem"
+          printf '%s\n' "CK_BRIDGE_REHEARSAL_ROOT=$rehearsal/root.pub" "CK_BRIDGE_TEST_DATA_DIR=$rehearsal/data" \
+            "PEER_KEY_LIST=$rehearsal/key-list.json" >> "$GITHUB_ENV"
+
+      # Sign the finished files: any later change would break the signature. Only
+      # Authenticode signing, which this workflow doesn't do, may come after it.
+      - name: Sign the Linux or Windows executables
+        if: runner.os != 'macOS' && env.BRIDGE_REVIEW != ''
+        env:
+          SIGNING_READY: ${{ vars.CEREBELLUM_RELEASE_SIGNING_READY }}
+          CEREBELLUM_RELEASE_SIGNING_KEY_PEM: ${{ github.event_name == 'push' && secrets.CEREBELLUM_RELEASE_SIGNING_KEY_PEM || '' }}
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$SIGNING_READY" == 1 ]] || { echo '::error::Missing CEREBELLUM_RELEASE_SIGNING_READY in release-signing'; exit 1; }
+            : "${CEREBELLUM_RELEASE_SIGNING_KEY_PEM:?Missing signing secret CEREBELLUM_RELEASE_SIGNING_KEY_PEM}"
+            mode=release
+            pem=$CEREBELLUM_RELEASE_SIGNING_KEY_PEM
+          else
+            mode=rehearsal
+            pem=$(< "$RUNNER_TEMP/peer-rehearsal/key.pem")
+          fi
           unset CEREBELLUM_RELEASE_SIGNING_KEY_PEM
           while IFS= read -r line; do [[ -z "$line" ]] || printf '::add-mask::%s\n' "$line"; done <<< "$pem"
           suffix=
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
-          printf '%s\n' "$pem" | "$PEER_TRAILER" sign "$RELEASE_BINARIES/ck-cerebellum$suffix" cerebellum "$TARGET" "$RELEASE_VERSION"
-          printf '%s\n' "$pem" | "$PEER_TRAILER" sign "$RELEASE_BINARIES/ck-cerebellum-native-host$suffix" host "$TARGET" "$RELEASE_VERSION"
+          for signed in ck-cerebellum:cerebellum ck-cerebellum-native-host:host; do
+            printf '%s\n' "$pem" | bash scripts/release/peer-signing.sh "$mode" "$PEER_TRAILER" \
+              sign --key-list "$PEER_KEY_LIST" "$BRIDGE_PEER_KEY_ID" \
+              "$RELEASE_BINARIES/${signed%%:*}$suffix" "${signed#*:}" "$TARGET" "$RELEASE_VERSION"
+          done
           unset pem
 
-      - name: Sign rehearsal executables with the disposable key
-        if: github.event_name == 'workflow_dispatch' && env.BRIDGE_REVIEW != ''
-        shell: bash
-        run: |
-          export CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY="$BRIDGE_PUBLIC_KEY"
-          ephemeral="$RUNNER_TEMP/bridge-rehearsal.pem"
-          suffix=
-          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
-          "$PEER_TRAILER" sign "$RELEASE_BINARIES/ck-cerebellum$suffix" cerebellum "$TARGET" "$RELEASE_VERSION" < "$ephemeral"
-          "$PEER_TRAILER" sign "$RELEASE_BINARIES/ck-cerebellum-native-host$suffix" host "$TARGET" "$RELEASE_VERSION" < "$ephemeral"
-
-      - name: Remove the disposable key
+      - name: Remove the throwaway keys
         if: ${{ always() && github.event_name == 'workflow_dispatch' && env.BRIDGE_REVIEW != '' }}
         shell: bash
-        run: rm -f "$RUNNER_TEMP/bridge-rehearsal.pem"
+        run: rm -f "$RUNNER_TEMP/peer-rehearsal/root.pem" "$RUNNER_TEMP/peer-rehearsal/key.pem"
 
       - name: Import Developer ID certificate
         if: runner.os == 'macOS' && github.event_name == 'push'
@@ -486,8 +511,10 @@ jobs:
       - name: Verify archived files and write checksums
         shell: bash
         run: |
-          export CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY="$BRIDGE_PUBLIC_KEY"
           cd assets
+          if [[ "$RUNNER_OS" != macOS ]]; then
+            signing=(bash ../scripts/release/peer-signing.sh "$PEER_MODE" "$PEER_TRAILER")
+          fi
           for archive in *.zip; do
             wrapper=$(mktemp -d "$RUNNER_TEMP/cerebellum-release.XXXXXX")
             if [[ "$RUNNER_OS" == Windows ]]; then
@@ -520,14 +547,14 @@ jobs:
                   bash ../scripts/check-placed-hardening.sh "${reviewed[@]}" "$image"
                 fi
               elif [[ -n "$BRIDGE_REVIEW" ]]; then
+                "${signing[@]}" verify --key-list "$PEER_KEY_LIST" "$image" "$role" "$TARGET"
                 if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+                  # The programs must check each other well within their deadline.
                   python -c 'import subprocess, sys; subprocess.run(sys.argv[1:], check=True, timeout=0.5)' \
-                    "$PEER_TRAILER" verify "$image" "$role" "$TARGET"
-                else
-                  "$PEER_TRAILER" verify "$image" "$role" "$TARGET"
+                    "$PEER_TRAILER" verify --key-list "$PEER_KEY_LIST" "$image" "$role" "$TARGET"
                 fi
               else
-                "$PEER_TRAILER" assert-unsigned "$image"
+                "${signing[@]}" assert-unsigned "$image"
               fi
               if [[ "$role" == helper ]]; then
                 if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
@@ -556,10 +583,12 @@ jobs:
             rm -r "$wrapper"
           done
 
-      - name: Record the disposable public key for independent rehearsal checks
+      - name: Record the throwaway root and key list for independent rehearsal checks
         if: github.event_name == 'workflow_dispatch' && env.BRIDGE_REVIEW != ''
         shell: bash
-        run: printf '%s\n' "$BRIDGE_PUBLIC_KEY" > assets/bridge-public-key.txt
+        run: |
+          python -c 'import json, sys; print(json.dumps({"root": open(sys.argv[1]).read(), "key_list": open(sys.argv[2]).read()}))' \
+            "$CK_BRIDGE_REHEARSAL_ROOT" "$PEER_KEY_LIST" > assets/bridge-rehearsal-keys.json
 
       - uses: actions/upload-artifact@v4
         with:
@@ -600,7 +629,6 @@ jobs:
           RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
           HOST_VERSION: ${{ needs.verify.outputs.host_version }}
           OPEN_PLATFORMS: ${{ needs.preflight.outputs.open_platforms }}
-          BRIDGE_PUBLIC_KEY: ${{ needs.preflight.outputs.key }}
         shell: bash
         run: |
           shopt -s nullglob dotglob
@@ -612,11 +640,10 @@ jobs:
             for item in "$dir"/*; do
               name=${item##*/}
               [[ -f "$item" && ! -L "$item" && ! -e "candidate/assets/$name" ]]
-              if [[ "$name" == bridge-public-key.txt && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-                public=$(< "$item")
-                [[ "$public" =~ ^[0-9a-f]{64}$ ]]
+              if [[ "$name" == bridge-rehearsal-keys.json && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+                keys=$(jq -ce 'select(keys == ["key_list", "root"] and all(.[]; type == "string"))' "$item")
                 jq -e --arg os "${platform%%-*}" 'has($os)' <<< "$OPEN_PLATFORMS" >/dev/null
-                rehearsal_keys=$(jq -c --arg platform "$platform" --arg public "$public" '.[$platform] = $public' <<< "$rehearsal_keys")
+                rehearsal_keys=$(jq -c --arg platform "$platform" --argjson keys "$keys" '.[$platform] = $keys' <<< "$rehearsal_keys")
                 continue
               fi
               [[ "$name" == *-"$platform".zip || "$name" == *-"$platform".zip.sha256 ]]
@@ -634,10 +661,10 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then exempt=true; fi
           jq -n --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
             --arg source_revision "$RELEASE_COMMIT" --arg tag "$GITHUB_REF_NAME" \
-            --arg public_key "$BRIDGE_PUBLIC_KEY" --argjson exempt "$exempt" \
+            --arg signing_key_id "$BRIDGE_PEER_KEY_ID" --argjson exempt "$exempt" \
             --argjson open_platforms "$OPEN_PLATFORMS" --argjson inventory "$inventory" \
             --argjson executables "$executables" --argjson rehearsal_keys "$rehearsal_keys" \
-            '{$run_id, $run_attempt, $source_revision, $tag, $public_key, $exempt, $open_platforms, $inventory, $executables, $rehearsal_keys}' \
+            '{$run_id, $run_attempt, $source_revision, $tag, $signing_key_id, $exempt, $open_platforms, $inventory, $executables, $rehearsal_keys}' \
             > candidate/candidate-manifest.json
           jq '{run_id, source_revision, open_platforms, inventory}' candidate/candidate-manifest.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

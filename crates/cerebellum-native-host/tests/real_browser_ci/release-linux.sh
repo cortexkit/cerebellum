@@ -8,7 +8,9 @@ fi
 
 coord=$(mktemp -d /tmp/ckbridge-ci.XXXXXXXX)
 export CK_BRIDGE_CI_COORD="$coord"
-export CK_BRIDGE_CI_SERVER="$coord/ck-cerebellum"
+# The daemon and the host accept each other only from one folder, under these names.
+export CK_BRIDGE_CI_SERVER="$coord/install/ckdev-cerebellum"
+mkdir -m 0700 "$coord/install"
 daemon_pid=
 cleanup() {
   touch "$coord/stop"
@@ -19,7 +21,11 @@ trap cleanup EXIT
 artifact=$(dirname "$0")/cargo-executable.py
 fixture=$(dirname "$0")/extension-session.py
 python3 "$(dirname "$0")/extension-session.test.py"
-CK_IMAGE_TEST_TRAILER=$(cargo build --locked --release -p cerebellum-bridge-protocol \
+# These tests need the test root key, which ordinary test runs don't contain. One
+# of them checks its own process for loader variables, and Cargo sets one.
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='env -u LD_LIBRARY_PATH' \
+  cargo test --locked --release -p cerebellum-bridge-protocol --features bridge-test-identities
+CK_IMAGE_TEST_TRAILER=$(cargo build --locked --release -p cerebellum-bridge-protocol --features bridge-test-identities \
   --bin peer-trailer --message-format=json | python3 "$artifact" peer-trailer)
 export CK_IMAGE_TEST_TRAILER
 plain_host=$(cargo build --locked --release -p cerebellum-native-host --no-default-features \
@@ -33,7 +39,8 @@ cargo test --locked --release -p cerebellum --features bridge-test-identities \
 daemon=$(python3 "$artifact" bridge_peer_ci < "$coord/cargo.json")
 server=$(python3 "$artifact" ck-cerebellum < "$coord/cargo.json")
 cp "$server" "$CK_BRIDGE_CI_SERVER"
-"$CK_IMAGE_TEST_TRAILER" sign --test-key "$CK_BRIDGE_CI_SERVER" cerebellum x86_64-unknown-linux-gnu ci
+"$CK_IMAGE_TEST_TRAILER" test-sign "$CK_BRIDGE_CI_SERVER" cerebellum x86_64-unknown-linux-gnu
+"$CK_IMAGE_TEST_TRAILER" test-key-list "$coord/data"
 "$daemon" --exact scratch_subc_serves_the_signed_bridge --nocapture &
 daemon_pid=$!
 filter=()

@@ -1,8 +1,6 @@
-use cerebellum_bridge_protocol::{
-    peer_trailer::{self, parse_public_key, PeerRole},
-    peer_trailer_v2::{
-        append, verify, KeyId, LookupRefusal, Refusal, SignError, Truncate, VerifyError,
-    },
+use cerebellum_bridge_protocol::peer_trailer_v2::{
+    append, has_trailer_marker, verify, KeyId, LookupRefusal, PeerRole, Refusal, SignError,
+    Truncate, VerifyError,
 };
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;
@@ -21,6 +19,15 @@ const WINDOWS: &str = "x86_64-pc-windows-msvc";
 const WINDOWS_ARM: &str = "aarch64-pc-windows-msvc";
 const DOMAIN: &[u8] = b"cortexkit-peer-check/v2\0";
 const KEY_ID: &str = "signer-1";
+
+/// A `CKPEER01` trailer as an earlier release wrote it. That format was signed by
+/// OpenSSL here, and no code in this repository can write it any more.
+const OLD_TRAILER: &str = "0a6365726562656c6c756d17616172636836342d70632d77696e646f77732d6d7376630b34322e302e302d72632e311bc86310ea6a6cc3ed10d90f492268d062d1565d126a7e565ae0d1a8c4d253301ab0fe457b50b3af8af78e8df68db282f8d74441626666df8cd1efff1130aa57a75619256dc37a2db4ac31bba775076b98f9e11212c0a7dd3c24a945c4c3c8004f000000434b504545523031";
+
+fn with_old_trailer(mut image: Vec<u8>) -> Vec<u8> {
+    image.extend(unhex(OLD_TRAILER));
+    image
+}
 
 /// Public test keys, copied from the signed key list named `roles` in the other
 /// implementation's `fleet-keys-v1-vectors.json`. That file isn't in this
@@ -66,9 +73,9 @@ fn independently_signed_examples_give_the_expected_verdicts() {
             case.role.parse().unwrap(),
             &case.target,
             |key_id| match key_id.as_str() {
-                "peer-1" => Ok(parse_public_key(PEER_1).unwrap()),
+                "peer-1" => Ok(public_key(PEER_1)),
                 "peer-2" => Err(LookupRefusal::CompromisedKey),
-                "peer-3" => Ok(parse_public_key(PEER_3).unwrap()),
+                "peer-3" => Ok(public_key(PEER_3)),
                 _ => Err(LookupRefusal::UnknownKey),
             },
         );
@@ -92,6 +99,10 @@ fn independently_signed_examples_give_the_expected_verdicts() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+fn public_key(hex: &str) -> VerifyingKey {
+    VerifyingKey::from_bytes(&unhex(hex).try_into().unwrap()).unwrap()
+}
+
 fn unhex(hex: &str) -> Vec<u8> {
     assert!(hex.len().is_multiple_of(2));
     (0..hex.len())
@@ -101,8 +112,8 @@ fn unhex(hex: &str) -> Vec<u8> {
 }
 
 // A minimal PE32+ image: DOS header, PE signature, COFF header, optional header
-// with sixteen data directories, one section header and the section's data. The
-// field positions are written out so that they don't depend on the parser.
+// with sixteen data directories, one section header without data, and more bytes.
+// The field positions are written out so that they don't depend on the parser.
 const PE_AT: usize = 64;
 const OPTIONAL_LEN_AT: usize = PE_AT + 20;
 const OPTIONAL_AT: usize = PE_AT + 24;
@@ -112,7 +123,7 @@ const SECURITY_AT: usize = OPTIONAL_AT + 144;
 const HEADERS_END: usize = OPTIONAL_AT + 240;
 const SECTION_AT: usize = HEADERS_END + 40;
 
-fn pe_image(section_len: usize) -> Vec<u8> {
+fn pe_image(extra_len: usize) -> Vec<u8> {
     let mut image = vec![0; SECTION_AT];
     image[..2].copy_from_slice(b"MZ");
     put_u32(&mut image, 60, PE_AT as u32);
@@ -124,9 +135,7 @@ fn pe_image(section_len: usize) -> Vec<u8> {
     put_u32(&mut image, CHECKSUM_AT, 0x1234_5678);
     put_u32(&mut image, DIRECTORY_COUNT_AT, 16);
     image[HEADERS_END..HEADERS_END + 5].copy_from_slice(b".text");
-    put_u32(&mut image, HEADERS_END + 16, section_len as u32);
-    put_u32(&mut image, HEADERS_END + 20, SECTION_AT as u32);
-    image.extend((0..section_len).map(|index| index as u8 | 1));
+    image.extend((0..extra_len).map(|index| index as u8 | 1));
     image
 }
 
@@ -231,8 +240,8 @@ fn assert_refused_early(bytes: &[u8], target: &str, refusal: Refusal, case: &str
 #[test]
 fn signer_writes_the_documented_bytes_for_every_target_and_padding() {
     let mut paddings = BTreeSet::new();
-    for section_len in 32..40 {
-        let image = pe_image(section_len);
+    for extra_len in 32..40 {
+        let image = pe_image(extra_len);
         for target in [WINDOWS, WINDOWS_ARM, LINUX] {
             let fields = [KEY_ID, "host", target, "1.0"].map(str::as_bytes);
             let mut padded = image.clone();
@@ -392,8 +401,8 @@ fn a_left_out_field_inside_the_payload_is_refused() {
 #[test]
 fn an_unpadded_windows_file_is_missing_or_malformed_by_its_magic() {
     let mut unaligned = 0;
-    for section_len in 32..40 {
-        let image = pe_image(section_len);
+    for extra_len in 32..40 {
+        let image = pe_image(extra_len);
         let fields = [KEY_ID, "host", WINDOWS, "1.0"].map(str::as_bytes);
         let bytes = with_trailer(&image, &payload(fields, windows_digest(&image)));
         if bytes.len().is_multiple_of(8) {
@@ -403,14 +412,8 @@ fn an_unpadded_windows_file_is_missing_or_malformed_by_its_magic() {
             assert_refused_early(&bytes, WINDOWS, Refusal::TrailerMalformed, "unpadded");
         }
 
-        let mut legacy = Cursor::new(image);
-        peer_trailer::append(&mut legacy, &key(), PeerRole::Host, WINDOWS, "1.0").unwrap();
-        assert_refused_early(
-            legacy.get_ref(),
-            WINDOWS,
-            Refusal::TrailerMissing,
-            "CKPEER01",
-        );
+        let old = with_old_trailer(image);
+        assert_refused_early(&old, WINDOWS, Refusal::TrailerMissing, "CKPEER01");
     }
     assert_eq!(unaligned, 7);
 }
@@ -724,9 +727,9 @@ fn signer_refuses_unsuitable_images_and_leaves_them_unchanged() {
         error
     };
     let v2 = signed(pe_image(40), WINDOWS);
-    let mut v1 = Cursor::new(pe_image(40));
-    peer_trailer::append(&mut v1, &key(), PeerRole::Host, WINDOWS, "1.0").unwrap();
-    for bytes in [&v2, v1.get_ref()] {
+    let v1 = with_old_trailer(pe_image(40));
+    for bytes in [&v2, &v1] {
+        assert!(has_trailer_marker(&mut Cursor::new(bytes)).unwrap());
         for target in [WINDOWS, LINUX] {
             assert!(matches!(refuse(bytes, target), SignError::AlreadySigned));
         }
@@ -754,6 +757,70 @@ fn signer_refuses_unsuitable_images_and_leaves_them_unchanged() {
     for bytes in [b"".as_slice(), b"\x7fELF", &pe32, &half_entry] {
         assert!(matches!(refuse(bytes, WINDOWS), SignError::NotPe32Plus));
     }
+}
+
+#[test]
+fn signer_refuses_a_section_that_reaches_past_the_file() {
+    let sign = |image: &[u8]| {
+        let mut signed = Cursor::new(image.to_vec());
+        let result = append(&mut signed, &key(), KEY_ID, PeerRole::Host, WINDOWS, "1.0");
+        if result.is_err() {
+            assert_eq!(signed.into_inner(), image);
+        } else {
+            assert_accepted(signed.get_ref(), WINDOWS);
+        }
+        result
+    };
+    let mut image = pe_image(0);
+    image.resize(1024, 0);
+    let with_section = |len: usize, start: u32, size: u32| {
+        let mut image = image[..len].to_vec();
+        put_u32(&mut image, HEADERS_END + 16, size);
+        put_u32(&mut image, HEADERS_END + 20, start);
+        sign(&image)
+    };
+    for (len, start, size, fits) in [
+        (1024, 512, 512, true),
+        (1024, 0, 1024, true),
+        (1024, 512, 1, true),
+        (1024, 300, 213, true),
+        // Without data, the position means nothing.
+        (1024, u32::MAX, 0, true),
+        (1024, 512, 513, false),
+        (1024, 513, 512, false),
+        // Windows maps whole sectors, so it would map one byte after this file.
+        (1023, 512, 511, false),
+        (1023, 0, 512, true),
+        // In 32-bit arithmetic these ends would wrap to a small number.
+        (1024, u32::MAX - 511, 1024, false),
+        (1024, 1024, u32::MAX - 511, false),
+        (1024, u32::MAX, u32::MAX, false),
+    ] {
+        let result = with_section(len, start, size);
+        let expected = if fits {
+            result.is_ok()
+        } else {
+            matches!(result, Err(SignError::SectionPastEnd))
+        };
+        assert!(expected, "{len} {start} {size}: {result:?}");
+    }
+
+    // Seventeen section headers fit behind the optional header, and no more.
+    for (count, fits) in [(17u16, true), (18, false), (u16::MAX, false)] {
+        let mut image = image.clone();
+        image[HEADERS_END..].fill(0);
+        image[PE_AT + 6..PE_AT + 8].copy_from_slice(&count.to_le_bytes());
+        assert_eq!(sign(&image).is_ok(), fits, "{count} sections");
+    }
+}
+
+/// This test program is a real one, written by the linker.
+#[cfg(windows)]
+#[test]
+fn a_linked_windows_program_can_be_signed() {
+    let mut image = Cursor::new(fs::read(std::env::current_exe().unwrap()).unwrap());
+    append(&mut image, &key(), KEY_ID, PeerRole::Host, WINDOWS, "1.0").unwrap();
+    assert_accepted(image.get_ref(), WINDOWS);
 }
 
 #[test]

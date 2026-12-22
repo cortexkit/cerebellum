@@ -554,8 +554,10 @@ fn linux_bridge_fixture_spawn(words: &[Token], command: usize) -> bool {
         Some("image") => {
             token_positions(words, "Command::new(image)").eq([command])
                 && token_positions(words, "fixture_command").count() == 3
-                && token_positions(words, ".connect(").count() == 5
-                && token_positions(words, "fixture.connect(&fixture.host, true)").count() == 3
+                && token_positions(words, ".connect(").count() == 11
+                && token_positions(words, "fixture.connect(&fixture.host, true)").count() == 8
+                && has(r#"let copy = copy_into(&fixture.host, "elsewhere");
+                    let mut elsewhere = fixture.connect(&copy, true);"#)
                 && has("fixture.connect(&fixture.host, false)")
                 && has(r#"
                     fn fixture_command(image: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -579,42 +581,28 @@ fn linux_bridge_fixture_spawn(words: &[Token], command: usize) -> bool {
                         let mut peer = fixture.connect(image, true);
                 "#)
                 && has(r#"
-                    let unsigned = root.0.join("unsigned");
+                    let unsigned = folder.join(HOST_NAME);
                     fs::copy(std::env::current_exe().unwrap(), &unsigned).unwrap();
                     let parent = copy_and_sign(&unsigned, "test-parent", "parent");
                     let host = copy_and_sign(&unsigned, "host", "host");
-                    let invalid = root.0.join("invalid");
-                    fs::copy(&host, &invalid).unwrap();
+                    let invalid = copy_into(&host, "invalid");
                 "#)
-                && has("Self { root, parent, host, unsigned, invalid, }")
+                && has("let fixture = Self { root, parent, host, unsigned, invalid, };")
                 && has(r#"
-                    fn copy_and_sign(unsigned: &Path, role: &str, filename: &str) -> PathBuf {
-                        let destination = unsigned.with_file_name(filename);
-                        fs::copy(unsigned, &destination).unwrap();
+                    fn copy_and_sign(unsigned: &Path, role: &str, folder: &str) -> PathBuf {
+                        let destination = copy_into(unsigned, folder);
                 "#)
                 && has(r#"
-                    assert!(result.status.success(), "signing fixture failed: {result:?}");
+                    sign_image(&destination, TEST_SIGNER, role.parse().unwrap(), target).unwrap();
                     destination
                     }
                 "#)
-        }
-        // peer-trailer signs the fixture copies with the test key and exits;
-        // it is a release-signing CLI, not a browser. The fixture-specific
-        // override is for build servers that store it separately.
-        Some("signer") => {
-            token_positions(words, r#"Command::new(signer).args(["sign", "--test-key"]).arg(&destination)"#)
-                .eq([command])
-                && token_positions(words, "signer").count() == 2
-                && token_positions(&words[..command], r#"
-                    let signer = std::env::var_os("CK_BRIDGE_FIXTURE_SIGNER")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| {
-                            std::env::current_exe().unwrap().ancestors()
-                                .map(|directory| directory.join("peer-trailer"))
-                                .find(|candidate| candidate.is_file())
-                                .expect("build peer-trailer in the same profile or set CK_BRIDGE_FIXTURE_SIGNER")
-                        });
-                "#).next().is_some()
+                && has(r#"
+                    let destination = folder.join(HOST_NAME);
+                    fs::copy(unsigned, &destination).unwrap();
+                    destination
+                    }
+                "#)
         }
         _ => false,
     }
@@ -1233,7 +1221,7 @@ fn only_the_reviewed_linux_bridge_fixture_spawns_are_allowed() {
     );
     assert_eq!(
         violations("cerebellum/tests/unreviewed.rs", source).len(),
-        2
+        1
     );
 
     for (old, new) in [
@@ -1251,18 +1239,13 @@ fn only_the_reviewed_linux_bridge_fixture_spawns_are_allowed() {
             ".env(\"CK_FIXTURE_CLIENT\", image)",
             ".env(\"CK_FIXTURE_CLIENT\", browser)",
         ),
-        (".join(\"peer-trailer\")", ".join(\"chrome\")"),
         (
-            "var_os(\"CK_BRIDGE_FIXTURE_SIGNER\")",
-            "var_os(\"BROWSER\")",
+            "copy_into(&fixture.host, \"elsewhere\")",
+            "copy_into(&browser, \"elsewhere\")",
         ),
         (
-            "let result = Command::new(signer)",
-            "let signer = browser; let result = Command::new(signer)",
-        ),
-        (
-            "let result = Command::new(signer)",
-            "Command::new(signer).spawn(); let result = Command::new(signer)",
+            "fs::copy(unsigned, &destination)",
+            "fs::copy(browser, &destination)",
         ),
     ] {
         let planted = source.replace(old, new);

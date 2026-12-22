@@ -1,5 +1,7 @@
 use super::*;
-use cerebellum_bridge_protocol::peer_trailer::TEST_PEER_PUBLIC_KEY_HEX;
+use cerebellum_bridge_protocol::test_identities::{
+    install_default_key_list, sign_image, DATA_DIR_ENV, TEST_SIGNER,
+};
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -23,7 +25,7 @@ fn spawn_host_from_signed_test_parent() {
 }
 
 #[test]
-#[ignore = "requires the open CI gate and a peer-trailer binary beside the host"]
+#[ignore = "requires the open CI gate and no LD_* variables"]
 fn linux_host_stalled_step_1_exits_without_connecting() {
     let fixture = Fixture::new();
     fixture.run(Some(STEP_1), STEP_1, None);
@@ -31,7 +33,7 @@ fn linux_host_stalled_step_1_exits_without_connecting() {
 }
 
 #[test]
-#[ignore = "requires the open CI gate and a peer-trailer binary beside the host"]
+#[ignore = "requires the open CI gate and no LD_* variables"]
 fn linux_host_stalled_step_2_exits_without_a_hello() {
     let fixture = Fixture::new();
     fixture.run(Some(STEP_2), STEP_2, Some(&fixture.endpoint));
@@ -39,7 +41,7 @@ fn linux_host_stalled_step_2_exits_without_a_hello() {
 }
 
 #[test]
-#[ignore = "requires the open CI gate and a peer-trailer binary beside the host"]
+#[ignore = "requires the open CI gate and no LD_* variables"]
 fn linux_host_refuses_insecure_modes_and_relative_overrides_before_connecting() {
     let fixture = Fixture::new();
     let directory = fixture.endpoint.parent().unwrap();
@@ -100,20 +102,9 @@ impl Fixture {
             ("aarch64", true) => "aarch64-unknown-linux-musl",
             _ => panic!("no bridge test target triple for this host"),
         };
-        let signed = Command::new(host_binary().with_file_name("peer-trailer"))
-            .args(["sign", "--test-key"])
-            .arg(&signed_parent)
-            .args(["test-parent", target, env!("CARGO_PKG_VERSION")])
-            .env(
-                "CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY",
-                TEST_PEER_PUBLIC_KEY_HEX,
-            )
-            .output()
-            .expect("build cerebellum-bridge-protocol's peer-trailer binary in the same profile");
-        assert!(
-            signed.status.success(),
-            "could not sign fixture: {signed:?}"
-        );
+        let role = "test-parent".parse().unwrap();
+        sign_image(&signed_parent, TEST_SIGNER, role, target).unwrap();
+        install_default_key_list(&scratch.path().join("keys")).unwrap();
 
         Self {
             scratch,
@@ -135,6 +126,7 @@ impl Fixture {
             .current_dir(root)
             .env("HOME", root)
             .env("XDG_DATA_HOME", root)
+            .env(DATA_DIR_ENV, root.join("keys"))
             .env("CK_BRIDGE_TEST_CHECKPOINT", &checkpoint)
             .stdout(Stdio::null());
         match pause {

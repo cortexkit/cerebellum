@@ -23,12 +23,17 @@ const DIRECTORY_COUNT: usize = 108;
 const SECURITY_ENTRY: usize = 144;
 /// The security directory is the fifth data directory.
 const MIN_DIRECTORIES: u32 = 5;
+const SECTION_HEADER_LEN: usize = 40;
+/// Windows maps section data in units of this many file bytes.
+const SECTOR_LEN: u64 = 512;
 /// The part of the optional header up to the end of the security entry.
 const OPTIONAL_PREFIX_LEN: usize = SECURITY_ENTRY + 8;
 
 pub(super) struct Headers {
-    /// The end of the optional header. No trailer may begin before it.
+    /// The end of the optional header, where the section table starts. No trailer
+    /// may begin before it.
     pub end: u64,
+    section_count: u16,
     /// The two fields that Authenticode signing rewrites, in file order.
     pub rewritten_by_signing: [Range<u64>; 2],
     /// `None` when the image has no certificate table.
@@ -91,9 +96,31 @@ pub(super) fn read_headers(
     let security_entry = optional + SECURITY_ENTRY as u64;
     Ok(Some(Headers {
         end,
+        section_count: u16::from_le_bytes([pe[6], pe[7]]),
         rewritten_by_signing: [checksum..checksum + 4, security_entry..security_entry + 8],
         certificate_table,
     }))
+}
+
+impl Headers {
+    /// Whether the section table and all section data lie before `file_len`.
+    /// Otherwise Windows could map bytes that are added to the file later, such as
+    /// the trailer or a certificate, into the running program.
+    pub fn sections_fit(&self, image: &mut (impl Read + Seek), file_len: u64) -> io::Result<bool> {
+        let table_len = u64::from(self.section_count) * SECTION_HEADER_LEN as u64;
+        if self.end + table_len > file_len {
+            return Ok(false);
+        }
+        for offset in (self.end..self.end + table_len).step_by(SECTION_HEADER_LEN) {
+            let header: [u8; SECTION_HEADER_LEN] = read_at(image, offset)?;
+            let size = u64::from(u32_at(&header, 16));
+            let start = u64::from(u32_at(&header, 20));
+            if size != 0 && (start + size).next_multiple_of(SECTOR_LEN) > file_len {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Every caller passes a fixed block and a constant offset inside it.

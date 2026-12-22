@@ -18,7 +18,6 @@ pub use cerebellum_windows::{
     retain_process_handle_for_image, ImageReadError, OpenedProcessImage, ProcessHandleError,
     RetainedProcessHandle,
 };
-pub use ed25519_dalek::VerifyingKey;
 
 mod identity;
 pub use identity::{

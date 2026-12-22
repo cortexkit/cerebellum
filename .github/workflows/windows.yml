@@ -239,7 +239,7 @@ jobs:
           if ($refusals.Count -ne 1) { throw 'Expected one disallowed-methods error at the fixture call' }
           exit 0
 
-  # The six handoff configurations rebuild the library for each set of keys.
+  # The four handoff configurations rebuild the library for each set of keys.
   # They check which calls the module admits without connecting to Chrome,
   # so they can run alongside the tests that launch the browser.
   windows-handoff:
@@ -264,11 +264,10 @@ jobs:
           }
 
       # The native messaging tests use the bridge directly. Exercise the tool's
-      # own gate too, with a disposable public key and no test bridge features.
+      # own gate too, without test bridge features.
       - name: Check Chrome handoff through browser_use
         env:
           CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION: windows-user-browser-review-test
-          CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY: 4c12342204a41aba4f3db1b0bed4cf61d843a6dd0888cfc406aa231e74a2f966
         run: |
           $cases = @(
             'windows_withheld::tests::windows_user_browser_flat_admission_matches_build_reviews_and_key',
@@ -297,12 +296,6 @@ jobs:
           $env:CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION = $null
           Test-Handoff agent-only
           $env:CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION = 'ci-unreviewed'
-          Test-Handoff agent-only
-          $env:CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION = 'windows-user-browser-review-test'
-          # This is the right length but does not encode an Ed25519 point.
-          $env:CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY = '0200000000000000000000000000000000000000000000000000000000000000'
-          Test-Handoff agent-only
-          $env:CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY = $null
           Test-Handoff agent-only
 
   # Packaged apps (Settings, Calculator) on the hosted runners. These run as

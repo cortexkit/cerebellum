@@ -242,11 +242,9 @@ mod tests {
     }
 
     fn bridge_build_reviewed() -> bool {
-        cerebellum_bridge_protocol::classify_bridge_gate(
-            option_env!("CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION"),
-            option_env!("CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY"),
-        )
-        .is_some()
+        cerebellum_bridge_protocol::bridge_enabled(option_env!(
+            "CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION"
+        ))
     }
 
     #[cfg(windows_agent_browser_reviewed)]

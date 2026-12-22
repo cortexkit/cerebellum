@@ -1,9 +1,12 @@
 #[cfg(test)]
 use super::session::read_frame;
 use super::session::{read_bounded_frame, refuse, serve_session};
+use super::withdrawal::Withdrawal;
 use super::{Reason, UserBrowserBridge, HOST_HELLO_DEADLINE};
 #[cfg(target_os = "linux")]
 use cerebellum_bridge_protocol::linux;
+#[cfg(any(target_os = "linux", windows))]
+use cerebellum_bridge_protocol::peer_trust::PeerTrust;
 #[cfg(windows)]
 use cerebellum_bridge_protocol::windows;
 #[cfg(any(target_os = "macos", all(unix, test)))]
@@ -44,7 +47,7 @@ pub(super) enum PeerEvidence {
 
 #[cfg(test)]
 pub(super) type VerifyPeer =
-    Arc<dyn Fn(PeerIdentity) -> Result<PeerEvidence, Reason> + Send + Sync>;
+    Arc<dyn Fn(PeerIdentity) -> Result<(PeerEvidence, Withdrawal), Reason> + Send + Sync>;
 #[cfg(test)]
 pub(super) type CheckParent =
     Arc<dyn Fn(PeerEvidence, HostParentAttestation) -> Result<(), Reason> + Send + Sync>;
@@ -55,12 +58,12 @@ pub(super) enum Admission {
     MacOs,
     #[cfg(target_os = "linux")]
     Linux {
-        key: linux::VerifyingKey,
+        trust: PeerTrust,
         workers: blocking::VerificationWorkers,
     },
     #[cfg(windows)]
     Windows {
-        key: windows::VerifyingKey,
+        trust: PeerTrust,
         workers: blocking::VerificationWorkers,
     },
     #[cfg(test)]
@@ -92,7 +95,7 @@ pub(super) async fn admit(
     admission: Admission,
 ) {
     match authenticate(&mut stream, identity, admission).await {
-        Ok(()) => serve_session(bridge, stream).await,
+        Ok(withdrawal) => serve_session(bridge, stream, withdrawal).await,
         Err(Rejection::Refuse(reason)) => refuse(&mut stream, reason).await,
         Err(Rejection::Close) => (),
     }
@@ -102,9 +105,24 @@ async fn authenticate(
     stream: &mut (impl AsyncRead + Unpin),
     identity: Result<PeerIdentity, Reason>,
     admission: Admission,
-) -> Result<(), Rejection> {
+) -> Result<Withdrawal, Rejection> {
     // Reject a different user before opening or verifying the peer's executable.
-    let evidence = admission.verify_peer(identity?).await?;
+    let (evidence, mut withdrawal) = admission.verify_peer(identity?).await?;
+    // The peer counts as connected from here on: if its key is withdrawn before
+    // the session starts, the connection just closes.
+    tokio::select! {
+        biased;
+        _ = withdrawal.withdrawn() => return Err(Rejection::Close),
+        admitted = check_hello(stream, evidence, admission) => admitted?,
+    }
+    Ok(withdrawal)
+}
+
+async fn check_hello(
+    stream: &mut (impl AsyncRead + Unpin),
+    evidence: PeerEvidence,
+    admission: Admission,
+) -> Result<(), Rejection> {
     #[cfg(windows)]
     let limit = WINDOWS_HELLO_LIMIT;
     #[cfg(not(windows))]
@@ -129,17 +147,17 @@ async fn authenticate(
 
 impl Admission {
     #[cfg(target_os = "linux")]
-    pub(super) fn linux(key: linux::VerifyingKey, bridge: &UserBrowserBridge) -> Self {
+    pub(super) fn linux(trust: PeerTrust, bridge: &UserBrowserBridge) -> Self {
         Self::Linux {
-            key,
+            trust,
             workers: blocking::VerificationWorkers::new(bridge.0.gauges),
         }
     }
 
     #[cfg(windows)]
-    pub(super) fn windows(key: windows::VerifyingKey, bridge: &UserBrowserBridge) -> Self {
+    pub(super) fn windows(trust: PeerTrust, bridge: &UserBrowserBridge) -> Self {
         Self::Windows {
-            key,
+            trust,
             workers: blocking::VerificationWorkers::new(bridge.0.gauges),
         }
     }
@@ -154,15 +172,19 @@ impl Admission {
         }
     }
 
-    async fn verify_peer(&self, identity: PeerIdentity) -> Result<PeerEvidence, Rejection> {
+    async fn verify_peer(
+        &self,
+        identity: PeerIdentity,
+    ) -> Result<(PeerEvidence, Withdrawal), Rejection> {
         match self {
             #[cfg(target_os = "macos")]
             Self::MacOs => tokio::task::spawn_blocking(move || verify_signed_host(identity))
                 .await
                 .map_err(|_| Rejection::Close)?
+                .map(|evidence| (evidence, Withdrawal::never()))
                 .map_err(Into::into),
             #[cfg(target_os = "linux")]
-            Self::Linux { key, workers } => {
+            Self::Linux { trust, workers } => {
                 #[cfg(not(test))]
                 let PeerIdentity::Linux(identity) = identity;
                 #[cfg(test)]
@@ -170,20 +192,22 @@ impl Admission {
                 else {
                     return Err(Reason::UnsignedPeer.into());
                 };
-                let key = *key;
+                let trust = trust.clone();
                 workers
                     .run(Reason::UnsignedPeer, move || {
-                        super::linux::verify_host(identity, &key).map(PeerEvidence::Linux)
+                        super::linux::verify_host(identity, &trust)
+                            .map(|(host, open)| (PeerEvidence::Linux(host), open.into()))
                     })
                     .await
             }
             #[cfg(windows)]
-            Self::Windows { key, workers } => {
+            Self::Windows { trust, workers } => {
                 let PeerIdentity::Windows(identity) = identity;
-                let key = *key;
+                let trust = trust.clone();
                 workers
                     .run(Reason::UnsignedPeer, move || {
-                        super::windows::verify_host(identity, &key).map(PeerEvidence::Windows)
+                        super::windows::verify_host(identity, &trust)
+                            .map(|(host, open)| (PeerEvidence::Windows(host), open.into()))
                     })
                     .await
             }
@@ -210,7 +234,7 @@ impl Admission {
             #[cfg(target_os = "macos")]
             Self::MacOs => check_legacy_parent(evidence, parent).map_err(Into::into),
             #[cfg(target_os = "linux")]
-            Self::Linux { key, workers } => {
+            Self::Linux { trust, workers } => {
                 #[cfg(not(test))]
                 let PeerEvidence::Linux(evidence) = evidence;
                 #[cfg(test)]
@@ -218,15 +242,15 @@ impl Admission {
                 else {
                     return Err(Reason::ParentAttestationInvalid.into());
                 };
-                let key = *key;
+                let trust = trust.clone();
                 workers
                     .run(Reason::ParentAttestationInvalid, move || {
-                        super::linux::check_parent(evidence, &parent, &key)
+                        super::linux::check_parent(evidence, &parent, &trust)
                     })
                     .await
             }
             #[cfg(windows)]
-            Self::Windows { key, workers } => {
+            Self::Windows { trust, workers } => {
                 #[cfg(not(test))]
                 let PeerEvidence::Windows(evidence) = evidence;
                 #[cfg(test)]
@@ -234,10 +258,10 @@ impl Admission {
                 else {
                     return Err(Reason::ParentAttestationInvalid.into());
                 };
-                let key = *key;
+                let trust = trust.clone();
                 workers
                     .run(Reason::ParentAttestationInvalid, move || {
-                        super::windows::check_parent(evidence, &parent, &key)
+                        super::windows::check_parent(evidence, &parent, &trust)
                     })
                     .await
             }

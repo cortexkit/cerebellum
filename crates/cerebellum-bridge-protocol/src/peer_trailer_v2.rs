@@ -1,10 +1,9 @@
 //! `CKPEER02` peer trailers: a signed statement at the end of a program image
 //! that names the key which signed it.
 //!
-//! Nothing uses this module yet. The bridge, the native host and the release
-//! still use the `CKPEER01` trailers of [`crate::peer_trailer`], which don't say
-//! who signed. The two formats never verify as each other: they differ in magic
-//! and in the text that precedes the signed payload.
+//! The bridge and the native host check each other's trailer on every connection
+//! (see [`crate::peer_trust`]), and the release signs both programs with it. The
+//! older `CKPEER01` trailers didn't say who signed. They count as no trailer.
 //!
 //! ```text
 //! Linux:   image || payload || signature (64) || payload_len (u32 LE) || "CKPEER02"
@@ -25,7 +24,6 @@
 //! layout, a check, the order of checks or a refusal reason needs a new magic or
 //! an agreed change on both sides.
 
-use crate::peer_trailer::PeerRole;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::{
@@ -58,6 +56,42 @@ const TABLE_SIZES: std::ops::RangeInclusive<u64> = 8..=1024 * 1024;
 /// The targets whose images are PE files. Any other target, including other
 /// Windows targets, uses the plain layout and digest.
 const WINDOWS_TARGETS: [&str; 2] = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"];
+
+/// What the signed program is. Its peer names the role it expects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerRole {
+    Cerebellum,
+    Host,
+    /// Stands in for Chrome in tests. Every build can read this role, but only
+    /// test builds ever expect it.
+    TestParent,
+}
+
+impl PeerRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cerebellum => "cerebellum",
+            Self::Host => "host",
+            Self::TestParent => "test-parent",
+        }
+    }
+}
+
+impl std::str::FromStr for PeerRole {
+    type Err = io::Error;
+
+    fn from_str(value: &str) -> io::Result<Self> {
+        match value {
+            "cerebellum" => Ok(Self::Cerebellum),
+            "host" => Ok(Self::Host),
+            "test-parent" => Ok(Self::TestParent),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown peer role",
+            )),
+        }
+    }
+}
 
 /// A key ID that matches the fleet key list's grammar,
 /// `[a-z0-9][a-z0-9._:-]{0,63}`.
@@ -161,6 +195,18 @@ impl std::error::Error for VerifyError {
             Self::Refused(_) => None,
             Self::Read(error) => Some(error),
         }
+    }
+}
+
+/// The peer checks around the trailer report I/O errors. This conversion keeps
+/// the fixed refusal word, or the fixed text for a failed read, as the message.
+impl From<VerifyError> for io::Error {
+    fn from(error: VerifyError) -> Self {
+        let kind = match &error {
+            VerifyError::Refused(_) => io::ErrorKind::InvalidData,
+            VerifyError::Read(error) => error.kind(),
+        };
+        Self::new(kind, error)
     }
 }
 
@@ -415,6 +461,9 @@ pub enum SignError {
     NotPe32Plus,
     /// Authenticode ran before the peer trailer was added.
     HasCertificateTable,
+    /// The section table or the data of a section doesn't fit in the file, so
+    /// Windows could load the trailer as a part of the program.
+    SectionPastEnd,
     /// The verifier refused the finished image.
     SelfCheck(Refusal),
     Io(io::Error),
@@ -431,6 +480,9 @@ impl fmt::Display for SignError {
             Self::NotPe32Plus => f.write_str("image for a Windows target isn't a valid PE32+ file"),
             Self::HasCertificateTable => {
                 f.write_str("image already has a certificate table; add the peer trailer first")
+            }
+            Self::SectionPastEnd => {
+                f.write_str("a section of the image reaches past the end of the file")
             }
             Self::SelfCheck(refusal) => write!(f, "the signed image doesn't verify: {refusal}"),
             Self::Io(_) => f.write_str("could not read or write the image"),
@@ -491,6 +543,9 @@ pub fn append(
                 SignError::HasCertificateTable
             });
         }
+        if !headers.sections_fit(image, image_len)? {
+            return Err(SignError::SectionPastEnd);
+        }
         left_out = headers.rewritten_by_signing;
         let fields_len = 4 + key_id.0.len() + role.as_str().len() + target.len() + version.len();
         let unpadded_end = image_len + (fields_len + DIGEST_LEN + OVERHEAD) as u64;
@@ -546,6 +601,13 @@ fn write_and_check(
         VerifyError::Refused(refusal) => SignError::SelfCheck(refusal),
         VerifyError::Read(error) => SignError::Io(error),
     })
+}
+
+/// Whether the file ends in the magic of either trailer format, even if the rest
+/// of that trailer is damaged.
+pub fn has_trailer_marker(image: &mut (impl Read + Seek)) -> io::Result<bool> {
+    let end = image.seek(SeekFrom::End(0))?;
+    ends_in_trailer_magic(image, end)
 }
 
 fn ends_in_trailer_magic(image: &mut (impl Read + Seek), end: u64) -> io::Result<bool> {

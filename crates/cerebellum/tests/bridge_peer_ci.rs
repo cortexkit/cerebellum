@@ -324,11 +324,16 @@ async fn scratch_subc_serves_the_signed_bridge() {
         "CK_BRIDGE_TEST_CHECKPOINT".into(),
         coord.join("server-step"),
     );
-    let signed_image = PathBuf::from(
+    module_env.insert(
+        cerebellum_bridge_protocol::test_identities::DATA_DIR_ENV.into(),
+        coord.join("data"),
+    );
+    // Start the signed daemon where it is: the host that the tests put beside it
+    // accepts it only from there.
+    let binary = PathBuf::from(
         std::env::var_os("CK_BRIDGE_CI_SERVER").expect("signed release daemon image"),
     );
-    assert_eq!(signed_image.parent(), Some(coord.as_path()));
-    let binary = support::daemon_binary("ckdev-bridge-ci", signed_image);
+    assert_eq!(binary.parent(), Some(coord.join("install").as_path()));
     let daemon_path = home.join("subc.jsonc");
     fs::write(
         &daemon_path,

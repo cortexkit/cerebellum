@@ -1,5 +1,4 @@
 use super::*;
-use cerebellum_bridge_protocol::peer_trailer::TEST_PEER_PUBLIC_KEY_HEX;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
@@ -32,7 +31,7 @@ impl Scratch {
         bind_with(
             UserBrowserBridge::new(),
             Some(OPEN_REVISION),
-            Some(TEST_PEER_PUBLIC_KEY_HEX),
+            PeerTrust::for_build(|| ()),
             linux::probe_kernel,
             || Ok((self.socket(), SocketPermissions::Private)),
         )
@@ -48,16 +47,11 @@ impl Drop for Scratch {
 
 #[test]
 fn unbound_gate_refuses_before_kernel_probe_or_endpoint_resolution() {
-    for (revision, key) in [
-        (None, Some(TEST_PEER_PUBLIC_KEY_HEX)),
-        (Some(""), Some(TEST_PEER_PUBLIC_KEY_HEX)),
-        (Some(OPEN_REVISION), None),
-        (Some(OPEN_REVISION), Some("invalid")),
-    ] {
+    for revision in [None, Some("")] {
         let result = bind_with(
             UserBrowserBridge::new(),
             revision,
-            key,
+            PeerTrust::for_build(|| ()),
             || panic!("an unbound gate must not probe"),
             || panic!("an unbound gate must not resolve the endpoint"),
         );
@@ -66,7 +60,7 @@ fn unbound_gate_refuses_before_kernel_probe_or_endpoint_resolution() {
             && error.to_string() == "native messaging is not enabled in this build")
         );
     }
-    if classify_bridge_gate(REVISION, PUBLIC_KEY).is_none() {
+    if !bridge_enabled(REVISION) {
         let result = super::super::BridgeListener::bind(UserBrowserBridge::new());
         assert!(
             matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported
@@ -81,7 +75,7 @@ fn unsupported_kernel_leaves_no_endpoint_and_preserves_the_floor_message() {
     let result = bind_with(
         UserBrowserBridge::new(),
         Some(OPEN_REVISION),
-        Some(TEST_PEER_PUBLIC_KEY_HEX),
+        PeerTrust::for_build(|| ()),
         || {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -135,7 +129,7 @@ async fn permissive_listener_requires_the_fixture_to_supply_a_0755_directory() {
         bind_with(
             UserBrowserBridge::new(),
             Some(OPEN_REVISION),
-            Some(TEST_PEER_PUBLIC_KEY_HEX),
+            PeerTrust::for_build(|| ()),
             linux::probe_kernel,
             || Ok((scratch.socket(), SocketPermissions::Permissive)),
         )

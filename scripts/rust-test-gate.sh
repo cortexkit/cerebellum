@@ -275,6 +275,7 @@ start_parallel_phase "ability reader rehearsal checks" bash scripts/desk-build-a
 start_parallel_phase "Linux release glibc floor" bash scripts/release/check-glibc.test.sh
 start_parallel_phase "Windows release CRT imports" python3 scripts/release/check-windows-crt.test.py
 start_parallel_phase "release manifest format ceilings" bash scripts/release/verify-assets.test.sh
+start_parallel_phase "peer signing tool choice" bash scripts/release/peer-signing.test.sh
 wait_parallel_phases
 
 # Mach-O linking and ad-hoc signing require macOS. Keep this phase separate

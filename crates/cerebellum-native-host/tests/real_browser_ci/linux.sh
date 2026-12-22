@@ -28,11 +28,6 @@ if [[ $ID == ubuntu ]]; then
   chrome_path_stat
 fi
 
-artifact=$(dirname "$0")/cargo-executable.py
-CK_IMAGE_TEST_TRAILER=$(cargo build --locked --release -p cerebellum-bridge-protocol \
-  --bin peer-trailer --message-format=json | python3 "$artifact" peer-trailer)
-export CK_IMAGE_TEST_TRAILER
-
 test_command=(cargo test --locked --release -p cerebellum-native-host --features bridge-test-identities
   --test real_browser_ci)
 unprotected_test=linux::refusals::ubuntu_unprotected_opt_is_refused

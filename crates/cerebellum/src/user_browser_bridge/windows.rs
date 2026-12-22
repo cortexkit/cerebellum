@@ -1,9 +1,10 @@
 use super::admission::{admit, Admission, PeerIdentity};
 use super::{Reason, UserBrowserBridge};
+use cerebellum_bridge_protocol::peer_trust::{OpenPeer, PeerTrust};
 use cerebellum_bridge_protocol::windows::{
-    self, current_user_sid, PeerObservationError, VerifiedHost, VerifyingKey,
+    self, current_user_sid, PeerObservationError, VerifiedHost,
 };
-use cerebellum_bridge_protocol::{classify_bridge_gate, windows_pipe_name, HostParentAttestation};
+use cerebellum_bridge_protocol::{bridge_enabled, windows_pipe_name, HostParentAttestation};
 use cerebellum_windows::{create_named_pipe_instance, system_time_100ns};
 use std::future::Future;
 use std::io;
@@ -19,29 +20,32 @@ mod test_hooks;
 mod tests;
 
 const REVISION: Option<&str> = option_env!("CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION");
-const PUBLIC_KEY: Option<&str> = option_env!("CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY");
 const PEER_LIMIT: usize = 8;
 
-pub(super) fn verified_build_key() -> Option<VerifyingKey> {
-    classify_bridge_gate(REVISION, PUBLIC_KEY)
+pub(super) fn build_enabled() -> bool {
+    bridge_enabled(REVISION)
 }
 
 pub(super) fn bind(bridge: UserBrowserBridge) -> io::Result<PipeListener> {
-    bind_with(bridge, verified_build_key(), endpoint)
+    let trust = PeerTrust::for_build(|| {
+        subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
+    });
+    bind_with(bridge, build_enabled(), trust, endpoint)
 }
 
 fn bind_with(
     bridge: UserBrowserBridge,
-    key: Option<VerifyingKey>,
+    enabled: bool,
+    trust: PeerTrust,
     endpoint: impl FnOnce() -> io::Result<PipeEndpoint>,
 ) -> io::Result<PipeListener> {
-    let key = key.ok_or_else(|| {
-        io::Error::new(
+    if !enabled {
+        return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "native messaging is not enabled in this build",
-        )
-    })?;
-    let admission = Admission::windows(key, &bridge);
+        ));
+    }
+    let admission = Admission::windows(trust, &bridge);
     PipeListener::bind(bridge, endpoint()?, admission)
 }
 
@@ -167,20 +171,22 @@ fn observe_peer(stream: &NamedPipeServer, connected_at: u64) -> Result<PeerIdent
 
 pub(super) fn verify_host(
     identity: windows::PeerIdentity,
-    key: &VerifyingKey,
-) -> Result<VerifiedHost, Reason> {
+    trust: &PeerTrust,
+) -> Result<(VerifiedHost, OpenPeer), Reason> {
     #[cfg(feature = "bridge-test-identities")]
     test_hooks::checkpoint("step-3").map_err(|_| Reason::UnsignedPeer)?;
-    identity.verify_host(key).map_err(|_| Reason::UnsignedPeer)
+    identity
+        .verify_host(trust)
+        .map_err(|_| Reason::UnsignedPeer)
 }
 
 pub(super) fn check_parent(
     host: VerifiedHost,
     parent: &HostParentAttestation,
-    key: &VerifyingKey,
+    trust: &PeerTrust,
 ) -> Result<(), Reason> {
     #[cfg(feature = "bridge-test-identities")]
     test_hooks::checkpoint("step-3-parent").map_err(|_| Reason::ParentAttestationInvalid)?;
-    host.recheck_parent(parent, key)
+    host.recheck_parent(parent, trust)
         .map_err(|_| Reason::ParentAttestationInvalid)
 }

@@ -1,6 +1,7 @@
 use crate::relay::{establish_session, relay};
-use cerebellum_bridge_protocol::linux::{attest_parent, observe_peer, VerifyingKey};
-use cerebellum_bridge_protocol::{classify_bridge_gate, linux_socket_path};
+use cerebellum_bridge_protocol::linux::{attest_parent, observe_peer};
+use cerebellum_bridge_protocol::linux_socket_path;
+use cerebellum_bridge_protocol::peer_trust::PeerTrust;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -17,20 +18,14 @@ mod tests;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 
-pub(super) fn build_key() -> io::Result<VerifyingKey> {
-    classify_bridge_gate(
-        option_env!("CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION"),
-        option_env!("CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY"),
-    )
-    .ok_or_else(crate::unbound_gate)
-}
-
-pub(super) fn run(key: VerifyingKey) -> io::Result<()> {
+pub(super) fn run() -> io::Result<()> {
     let origin = crate::extension_origin(std::env::args_os())?;
+    let trust = PeerTrust::for_build(|| ());
+    let parent_trust = trust.clone();
     let (parent, connection) = check_on_worker(move || {
         #[cfg(feature = "bridge-test-identities")]
         test_hooks::checkpoint("step-1")?;
-        let parent = attest_parent(&key);
+        let parent = attest_parent(&parent_trust);
         #[cfg(feature = "bridge-test-identities")]
         let parent = parent.inspect_err(crate::ci_diagnostics::parent_refusal);
         let parent = parent?;
@@ -42,6 +37,8 @@ pub(super) fn run(key: VerifyingKey) -> io::Result<()> {
     })?;
 
     let attestation = parent.attestation().clone();
+    // The server counts as connected until the relay has ended.
+    let mut server = None;
     let session = establish_session(
         origin,
         || Ok(attestation),
@@ -55,20 +52,25 @@ pub(super) fn run(key: VerifyingKey) -> io::Result<()> {
             connection.open()
         },
         |socket| {
-            let socket = socket.try_clone()?;
-            check_on_worker(move || {
+            let peer_socket = socket.try_clone()?;
+            let open = check_on_worker(move || {
                 #[cfg(feature = "bridge-test-identities")]
                 test_hooks::checkpoint("step-2")?;
-                let peer = observe_peer(&socket).map_err(io::Error::other)?;
-                drop(socket);
-                peer.verify_cerebellum(&key)
-            })
+                let peer = observe_peer(&peer_socket).map_err(io::Error::other)?;
+                drop(peer_socket);
+                peer.verify_cerebellum(&trust)
+            })?;
+            crate::close_when_withdrawn(&open, socket)?;
+            server = Some(open);
+            Ok(())
         },
     );
     #[cfg(feature = "bridge-test-identities")]
     let session = session.inspect_err(crate::ci_diagnostics::handshake_failure);
     let (socket, epoch) = session?;
-    relay(socket, epoch, io::stdin(), &mut io::stdout().lock()).into_result()
+    let end = relay(socket, epoch, io::stdin(), &mut io::stdout().lock());
+    drop(server);
+    end.into_result()
 }
 
 fn socket_path() -> io::Result<PathBuf> {

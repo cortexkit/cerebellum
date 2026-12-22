@@ -784,6 +784,7 @@ fn every_disconnect_reason_has_its_own_word() {
         DisconnectReason::ReplyUndeliverable,
         DisconnectReason::CancelDeadline,
         DisconnectReason::Shutdown,
+        DisconnectReason::PeerUnverified,
     ];
     let words: Vec<_> = reasons.iter().map(|reason| reason.word()).collect();
     assert_eq!(words, DISCONNECT_REASONS);
@@ -847,7 +848,11 @@ async fn relay_body_limit_refuses_one_byte_over_and_keeps_the_native_port_usable
 
     let bridge = UserBrowserBridge::new();
     let (mut native, server) = tokio::io::duplex(8192);
-    let session = tokio::spawn(session::serve_session(bridge.clone(), server));
+    let session = tokio::spawn(session::serve_session(
+        bridge.clone(),
+        server,
+        withdrawal::Withdrawal::never(),
+    ));
     let Frame::HostAccepted { epoch, .. } = session::read_frame(&mut native).await.unwrap() else {
         panic!("expected a connected native port");
     };

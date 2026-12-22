@@ -1,7 +1,7 @@
 use super::*;
 use crate::user_browser_bridge::admission::{PeerEvidence, WINDOWS_HELLO_LIMIT};
 use crate::user_browser_bridge::session::{read_frame, write_frame};
-use cerebellum_bridge_protocol::peer_trailer::{parse_public_key, TEST_PEER_PUBLIC_KEY_HEX};
+use crate::user_browser_bridge::withdrawal::Withdrawal;
 use cerebellum_bridge_protocol::{
     AttestationV1, Frame, PlatformParentAttestation, WindowsProcess, EXTENSION_ORIGIN,
     PROTOCOL_VERSION,
@@ -85,7 +85,7 @@ fn largest_windows_host_hello_fits_with_fourfold_headroom() {
 
 fn injected() -> Admission {
     Admission::injected(
-        Arc::new(|PeerIdentity::Windows(_)| Ok(PeerEvidence::Test {})),
+        Arc::new(|PeerIdentity::Windows(_)| Ok((PeerEvidence::Test {}, Withdrawal::never()))),
         Arc::new(|_, parent| {
             if parent == attestation() {
                 Ok(())
@@ -107,7 +107,8 @@ async fn reply(client: &mut NamedPipeClient) -> Frame {
 fn unbound_gate_never_builds_endpoint() {
     let result = bind_with(
         UserBrowserBridge::new(),
-        classify_bridge_gate(None, None),
+        false,
+        PeerTrust::for_build(|| ()),
         || panic!("unbound gate must not resolve or create the endpoint"),
     );
     let Err(error) = result else {
@@ -265,9 +266,8 @@ async fn unsigned_client_is_refused_before_sending_hello() {
     let bridge = UserBrowserBridge::new();
     let endpoint = fixture_endpoint();
     let name = endpoint.name.clone();
-    let key = parse_public_key(TEST_PEER_PUBLIC_KEY_HEX).unwrap();
-    let _listener =
-        PipeListener::bind(bridge.clone(), endpoint, Admission::windows(key, &bridge)).unwrap();
+    let admission = Admission::windows(PeerTrust::for_build(|| ()), &bridge);
+    let _listener = PipeListener::bind(bridge.clone(), endpoint, admission).unwrap();
     let mut client = open(&name).unwrap();
     assert_eq!(
         reply(&mut client).await,

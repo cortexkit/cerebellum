@@ -1,4 +1,5 @@
 use super::*;
+use cerebellum_bridge_protocol::test_identities::DATA_DIR_ENV;
 use cerebellum_bridge_protocol::{Frame, EXTENSION_ORIGIN, PROTOCOL_VERSION};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::process::Stdio;
@@ -23,7 +24,7 @@ fn launch_release_host() {
     crate::linux::diagnostics::report("release fixture parent", std::process::id());
     let started = Instant::now();
     let mut child = Running(
-        Command::new(root.join(format!("host{}", std::env::consts::EXE_SUFFIX)))
+        Command::new(std::env::var_os("CK_BRIDGE_CI_HOST").unwrap())
             .arg(EXTENSION_ORIGIN)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -89,13 +90,26 @@ enum Image {
 struct Session {
     scratch: Scratch,
     parent: PathBuf,
+    host: PathBuf,
+}
+
+/// The folder in which the browser job has put the signed daemon and key list.
+fn coord() -> PathBuf {
+    std::env::var_os("CK_BRIDGE_CI_COORD")
+        .expect("start the scratch Subc daemon first")
+        .into()
 }
 
 impl Session {
     fn new(image: Image, sign_parent: bool) -> Self {
         let scratch = Scratch::new();
         let suffix = std::env::consts::EXE_SUFFIX;
-        let host = scratch.join(&format!("host{suffix}"));
+        // The host and the daemon accept each other only from one folder.
+        let host = coord()
+            .join("install")
+            .join(format!("ckdev-cerebellum-native-host{suffix}"));
+        // The tests run one after another, so an earlier session has ended.
+        let _ = fs::remove_file(&host);
         let release = Path::new(env!("CARGO_BIN_EXE_ck-cerebellum-native-host"));
         match image {
             Image::Unsigned => {
@@ -125,7 +139,11 @@ impl Session {
         } else {
             fs::copy(&test, &parent).unwrap();
         }
-        Self { scratch, parent }
+        Self {
+            scratch,
+            parent,
+            host,
+        }
     }
 
     fn start(&self, endpoint: &str) -> Running {
@@ -136,6 +154,8 @@ impl Session {
                 &self.scratch.0,
             ))
             .env(ENDPOINT_ENV, endpoint)
+            .env(DATA_DIR_ENV, coord().join("data"))
+            .env("CK_BRIDGE_CI_HOST", &self.host)
             .env("CK_BRIDGE_CI_PARENT_ROOT", &self.scratch.0)
             .env("CK_BRIDGE_TEST_CHECKPOINT", self.scratch.join("host-step"))
             .env_remove("CK_BRIDGE_TEST_PAUSE")
@@ -184,9 +204,7 @@ impl Session {
 #[test]
 #[ignore = "requires the real-browser job's scratch Subc daemon and signed release build"]
 fn signed_release_processes_hold_authentication_boundaries() {
-    let root = PathBuf::from(
-        std::env::var_os("CK_BRIDGE_CI_COORD").expect("start the scratch Subc daemon first"),
-    );
+    let root = coord();
     let endpoint = wait_for("signed release listener", || {
         let endpoint = fs::read_to_string(root.join("endpoint")).ok()?;
         (!endpoint.is_empty()).then_some(endpoint)
@@ -281,7 +299,7 @@ fn signed_release_processes_hold_authentication_boundaries() {
 }
 
 #[test]
-#[ignore = "requires the real-browser job's gate-open native host"]
+#[ignore = "requires the real-browser job's folders and gate-open native host"]
 fn signed_release_host_sends_no_hello_to_a_squatter() {
     let session = Session::new(Image::Signed, true);
     let endpoint = Squatter::bind(&session.scratch);
