@@ -11,6 +11,7 @@ bridge-test-identities = []
 
 [dependencies]
 cortexkit-paths = { version = "=0.1.2", default-features = false }
+cortexkit-trust = { version = "=0.1.0", features = ["file-store"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["pkcs8", "pem", "zeroize"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }

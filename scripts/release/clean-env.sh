@@ -31,9 +31,6 @@ readonly ATTESTATIONS=(
   CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION
   # Windows agent browser, independent of Chrome handoff.
   CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
-  # Public bridge signing key, unbound until the release workflow signs with
-  # the vault key so no build trusts a signature nothing produced.
-  CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY
   CEREBELLUM_APP_STATE_REVIEW_REVISION
   CEREBELLUM_ELEMENT_ADDRESSED_REVIEW_REVISION
   CEREBELLUM_TAKEOVER_DISPATCH_REVIEW_REVISION

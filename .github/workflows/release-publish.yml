@@ -112,6 +112,24 @@ jobs:
               -p cerebellum-bridge-protocol --bin peer-trailer
           printf 'PEER_TRAILER=%s/release/peer-trailer\n' "$verifier_target" >> "$GITHUB_ENV"
 
+      # A new runner has no key list of its own. This step is the only one that
+      # knows where the list comes from. The list is signed, so the variable needs
+      # no protection, but nothing here can tell whether it is the newest one. With
+      # a stale variable, a withdrawn key still counts: the release would be
+      # published, and computers with a newer list would refuse it. So update
+      # CORTEXKIT_KEY_LIST before every promotion.
+      - name: Write CortexKit's signed key list
+        env:
+          KEY_LIST: ${{ vars.CORTEXKIT_KEY_LIST }}
+        shell: bash
+        run: |
+          if [[ -z "$KEY_LIST" ]]; then
+            echo '::error::The repository variable CORTEXKIT_KEY_LIST is empty. Set it to the current signed CortexKit key list.'
+            exit 1
+          fi
+          printf '%s' "$KEY_LIST" > "$RUNNER_TEMP/key-list.json"
+          printf 'PEER_KEY_LIST=%s/key-list.json\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - uses: actions/download-artifact@v4
         with:
           name: release-candidate-${{ steps.run.outputs.attempt }}
@@ -150,14 +168,7 @@ jobs:
             echo '::error::Candidate hash or executable metadata differs from the authorized inventory'
             exit 1
           fi
-          pin=$(sed -nE 's/^  BRIDGE_PEER_SIGNING_FINGERPRINT: "([0-9a-f]{64})"$/\1/p' trusted/.github/workflows/release.yml)
-          if [[ ! "$pin" =~ ^[0-9a-f]{64}$ ]]; then
-            echo '::error::Missing or invalid BRIDGE_PEER_SIGNING_FINGERPRINT in the trusted release workflow'
-            exit 1
-          fi
-          key=$(jq -er '.public_key | select(type == "string" and test("^[A-Fa-f0-9]{64}$"))' "$manifest")
-          CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY="$key" BRIDGE_PEER_SIGNING_FINGERPRINT="$pin" \
-            bash "$checker" --verify-trailers "$assets" "$open" "$PEER_TRAILER"
+          bash "$checker" --verify-trailers "$assets" "$open" "$PEER_TRAILER" "$PEER_KEY_LIST"
 
       - name: Stage the authorized bytes as a draft
         env:

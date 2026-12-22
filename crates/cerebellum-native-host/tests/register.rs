@@ -217,12 +217,7 @@ fn registration_with_an_unbound_gate_prints_the_neutral_message_and_exits_two() 
     let revision = option_env!("CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION");
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let revision = None;
-    if cerebellum_bridge_protocol::classify_bridge_gate(
-        revision,
-        option_env!("CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY"),
-    )
-    .is_some()
-    {
+    if cerebellum_bridge_protocol::bridge_enabled(revision) {
         assert!(cerebellum_native_host::check_build_gate().is_ok());
         return;
     }

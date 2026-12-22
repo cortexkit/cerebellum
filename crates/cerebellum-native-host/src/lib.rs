@@ -35,24 +35,38 @@ mod windows_check;
 /// Check whether this build can enable the native-messaging bridge.
 pub fn check_build_gate() -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    linux::build_key()?;
+    let enabled = cerebellum_bridge_protocol::bridge_enabled(option_env!(
+        "CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION"
+    ));
     #[cfg(windows)]
-    windows::build_key()?;
+    let enabled = cerebellum_bridge_protocol::bridge_enabled(option_env!(
+        "CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION"
+    ));
+    #[cfg(target_os = "macos")]
+    let enabled = true;
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    cerebellum_bridge_protocol::classify_bridge_gate(
-        None,
-        option_env!("CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY"),
-    )
-    .ok_or_else(unbound_gate)?;
+    let enabled = false;
+    if !enabled {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native messaging is not enabled in this build",
+        ));
+    }
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn unbound_gate() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "native messaging is not enabled in this build",
-    )
+/// Close the connection in both directions once the server's signing key is
+/// withdrawn. The relay then ends as if the server had closed it.
+#[cfg(any(target_os = "linux", windows))]
+fn close_when_withdrawn(
+    server: &cerebellum_bridge_protocol::peer_trust::OpenPeer,
+    connection: &impl transport::Transport,
+) -> io::Result<()> {
+    let connection = connection.try_clone()?;
+    server.on_withdrawn(move || {
+        let _ = connection.disconnect();
+    });
+    Ok(())
 }
 
 fn extension_origin(mut args: impl Iterator<Item = OsString>) -> io::Result<String> {
@@ -64,7 +78,8 @@ fn extension_origin(mut args: impl Iterator<Item = OsString>) -> io::Result<Stri
 pub fn run() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        linux::run(linux::build_key()?)
+        check_build_gate()?;
+        linux::run()
     }
     #[cfg(target_os = "macos")]
     {
@@ -72,7 +87,8 @@ pub fn run() -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        windows::run(windows::build_key()?)
+        check_build_gate()?;
+        windows::run()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {

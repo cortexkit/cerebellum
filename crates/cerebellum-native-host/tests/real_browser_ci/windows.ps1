@@ -76,10 +76,6 @@ function Find-CargoExecutable($Messages, [string] $Name) {
 }
 
 try {
-    $artifacts = cargo build --locked --release -p cerebellum-bridge-protocol --bin peer-trailer --message-format=json
-    if ($LASTEXITCODE -ne 0) { throw "Could not build peer-trailer (exit $LASTEXITCODE)." }
-    $env:CK_IMAGE_TEST_TRAILER = Find-CargoExecutable $artifacts 'peer-trailer'
-
     if (!$ReleaseTests) {
     $csc = Join-Path ([Environment]::SystemDirectory) '..\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     $env:CK_IMAGE_TEST_WINDOWS_LAUNCHER = Join-Path $scratch 'parent-fixture.exe'
@@ -97,6 +93,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Windows pipe reading tests failed (exit $LASTEXITCODE)." }
     return
     }
+
+    # These tests need the test root key, which ordinary test runs don't contain.
+    cargo test --locked --release -p cerebellum-bridge-protocol --features bridge-test-identities
+    if ($LASTEXITCODE -ne 0) { throw "Peer trust tests failed (exit $LASTEXITCODE)." }
+    $artifacts = cargo build --locked --release -p cerebellum-bridge-protocol --features bridge-test-identities `
+        --bin peer-trailer --message-format=json
+    if ($LASTEXITCODE -ne 0) { throw "Could not build peer-trailer (exit $LASTEXITCODE)." }
+    $env:CK_IMAGE_TEST_TRAILER = Find-CargoExecutable $artifacts 'peer-trailer'
 
     Set-FixtureChrome
     $artifacts = cargo build --locked --release -p cerebellum-native-host --no-default-features `
@@ -118,10 +122,18 @@ try {
     $testExe = Find-CargoExecutable $artifacts 'bridge_peer_ci'
     $server = Find-CargoExecutable $artifacts 'ck-cerebellum'
     $env:CK_BRIDGE_CI_COORD = $scratch
-    $env:CK_BRIDGE_CI_SERVER = Join-Path $scratch 'ck-cerebellum.exe'
+    # The daemon and the host accept each other only from one folder, under these
+    # names, and only if no other account can write to it.
+    $install = Join-Path $scratch 'install'
+    $null = New-Item -ItemType Directory -Path $install
+    icacls $install /inheritance:r /grant:r "*$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value):(OI)(CI)F"
+    if ($LASTEXITCODE -ne 0) { throw "Could not protect the install folder (exit $LASTEXITCODE)." }
+    $env:CK_BRIDGE_CI_SERVER = Join-Path $install 'ckdev-cerebellum.exe'
     Copy-Item -LiteralPath $server -Destination $env:CK_BRIDGE_CI_SERVER
-    & $env:CK_IMAGE_TEST_TRAILER sign --test-key $env:CK_BRIDGE_CI_SERVER cerebellum x86_64-pc-windows-msvc ci
+    & $env:CK_IMAGE_TEST_TRAILER test-sign $env:CK_BRIDGE_CI_SERVER cerebellum x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw "Could not sign the release daemon fixture (exit $LASTEXITCODE)." }
+    & $env:CK_IMAGE_TEST_TRAILER test-key-list (Join-Path $scratch 'data')
+    if ($LASTEXITCODE -ne 0) { throw "Could not store the test key list (exit $LASTEXITCODE)." }
 
     cargo test --locked --release -p cerebellum --lib user_browser_bridge::windows::tests::
     if ($LASTEXITCODE -ne 0) { throw "Windows bridge pipe tests failed (exit $LASTEXITCODE)." }

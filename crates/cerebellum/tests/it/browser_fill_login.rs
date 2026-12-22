@@ -2805,11 +2805,9 @@ async fn browser_use_fill_login_refuses_the_persons_browser() {
         .unwrap();
         let reply = rx.recv().await.unwrap();
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
-        let bridge_reviewed = cerebellum_bridge_protocol::classify_bridge_gate(
-            option_env!("CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION"),
-            option_env!("CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY"),
-        )
-        .is_some();
+        let bridge_reviewed = cerebellum_bridge_protocol::bridge_enabled(option_env!(
+            "CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION"
+        ));
         if !cfg!(windows_agent_browser_reviewed) {
             assert_eq!(reply.header.ty, FrameType::Error, "{body}");
             assert_eq!(body["code"], "tool_disabled", "{body}");

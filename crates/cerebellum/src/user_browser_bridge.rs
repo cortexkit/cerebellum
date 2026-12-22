@@ -212,8 +212,10 @@ impl Connection {
 /// - `cancel_deadline`: cleanup of a failed or cancelled action got no usable
 ///   detach acknowledgement in time (missing, late, or contradicting input
 ///   already reported as dispatched);
-/// - `shutdown`: the module stopped the bridge.
-pub const DISCONNECT_REASONS: [&str; 8] = [
+/// - `shutdown`: the module stopped the bridge;
+/// - `peer_unverified`: the host's signing key was withdrawn while it was
+///   connected, or the list of signing keys became unusable (Linux and Windows).
+pub const DISCONNECT_REASONS: [&str; 9] = [
     "peer_closed",
     "read_error",
     "protocol_error",
@@ -222,6 +224,7 @@ pub const DISCONNECT_REASONS: [&str; 8] = [
     "reply_undeliverable",
     "cancel_deadline",
     "shutdown",
+    "peer_unverified",
 ];
 
 /// Why a user-browser connection ended; see [`DISCONNECT_REASONS`].
@@ -235,6 +238,11 @@ pub enum DisconnectReason {
     ReplyUndeliverable,
     CancelDeadline,
     Shutdown,
+    #[cfg_attr(
+        not(any(target_os = "linux", windows, test)),
+        allow(dead_code, reason = "only peers with a listed signing key can lose it")
+    )]
+    PeerUnverified,
 }
 
 impl DisconnectReason {
@@ -1255,10 +1263,12 @@ mod session;
 mod socket;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(target_os = "macos", target_os = "linux", windows, all(unix, test)))]
+mod withdrawal;
 
 #[cfg(windows)]
 pub(super) fn windows_build_admits() -> bool {
-    windows::verified_build_key().is_some()
+    windows::build_enabled()
 }
 
 #[cfg(test)]

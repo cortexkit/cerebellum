@@ -125,8 +125,10 @@ PY
     archives_dir=${2:?missing asset directory}
     open=${3:?missing open platforms object}
     verifier=${4:?missing peer-trailer path}
+    key_list=${5:?missing file with the signed key list}
+    signing="$(dirname "$0")/peer-signing.sh"
     matrix=$(bash "$0" --matrix)
-    python3 - "$archives_dir" "$open" "$verifier" "$matrix" <<'PY'
+    python3 - "$archives_dir" "$open" "$verifier" "$matrix" "$key_list" "$signing" <<'PY'
 import json
 import shutil
 import subprocess
@@ -135,7 +137,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-assets, open_platforms, verifier, matrix = sys.argv[1:]
+assets, open_platforms, verifier, matrix, key_list, signing = sys.argv[1:]
 open_platforms = json.loads(open_platforms)
 for entry in json.loads(matrix)["include"]:
     platform, os, target = (entry[key] for key in ("platform", "os", "target"))
@@ -154,8 +156,12 @@ for entry in json.loads(matrix)["include"]:
             image = Path(tmp) / name
             with package.open(name) as src, image.open("wb") as dst:
                 shutil.copyfileobj(src, dst)
-            args = ["verify", image, role, target] if os in open_platforms else ["assert-unsigned", image]
-            subprocess.run([verifier, *args], check=True)
+            if os in open_platforms:
+                args = ["verify", "--key-list", key_list, image, role, target]
+            else:
+                args = ["assert-unsigned", image]
+            # Promotion always checks a release, so a rehearsal's root never counts.
+            subprocess.run(["bash", signing, "release", verifier, *args], check=True)
 PY
     exit ;;
 esac

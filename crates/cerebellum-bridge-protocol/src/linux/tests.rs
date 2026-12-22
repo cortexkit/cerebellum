@@ -200,48 +200,39 @@ fn post_hello_requires_all_native_parent_fields_to_match() {
 
 #[test]
 fn signed_test_parent_is_admitted_only_with_the_test_feature_and_role() {
-    use ed25519_dalek::SigningKey;
-    use std::fs::{self, OpenOptions};
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::peer_trailer_v2;
+    use crate::test_identities::{install_default_key_list, key, TEST_SIGNER};
+    use std::fs;
 
-    fn image_with_trailer(signer: &SigningKey, role: PeerRole) -> File {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = Path::new("/tmp").join(format!(
-            "cerebellum-bridge-image-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = OpenOptions::new()
+    let scratch = Scratch::new("parent");
+    install_default_key_list(&scratch.0).unwrap();
+    let trust = PeerTrust::for_test(
+        scratch.0.clone(),
+        scratch.0.clone(),
+        std::time::Duration::from_secs(60),
+    );
+    let image_with_trailer = |signer: &str, role: PeerRole| {
+        let path = scratch.0.join("image");
+        let mut file = File::options()
             .read(true)
             .write(true)
             .create_new(true)
-            .mode(0o600)
             .open(&path)
             .unwrap();
         fs::remove_file(path).unwrap();
-        peer_trailer::append(&mut file, signer, role, TARGET, "1.0.0").unwrap();
+        peer_trailer_v2::append(&mut file, &key(signer), signer, role, TARGET, "1.0.0").unwrap();
         file
-    }
+    };
 
-    let key = peer_trailer::parse_public_key(peer_trailer::TEST_PEER_PUBLIC_KEY_HEX).unwrap();
-    let seed = [
-        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
-        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
-        0x7f, 0x60,
-    ];
-    let test_signer = SigningKey::from_bytes(&seed);
-    assert_eq!(test_signer.verifying_key(), key);
-    let other_signer = SigningKey::from_bytes(&[1; 32]);
     let pid = std::process::id();
     let mut candidate = ParentProcess {
         pid,
         pidfd: PidFd::open_process(pid).unwrap(),
         start_ticks: 1234,
-        image: image_with_trailer(&test_signer, PeerRole::TestParent),
+        image: image_with_trailer(TEST_SIGNER, PeerRole::TestParent),
         path: "/not/a/packaged/browser".into(),
     };
-    let result = candidate.attest(&key, 2000);
+    let result = candidate.attest(&trust, 2000);
     #[cfg(feature = "bridge-test-identities")]
     assert_eq!(
         result.unwrap(),
@@ -254,11 +245,59 @@ fn signed_test_parent_is_admitted_only_with_the_test_feature_and_role() {
     #[cfg(not(feature = "bridge-test-identities"))]
     assert!(result.is_err());
 
-    candidate.image = image_with_trailer(&test_signer, PeerRole::Host);
-    assert!(candidate.attest(&key, 2000).is_err());
-    candidate.image = image_with_trailer(&other_signer, PeerRole::TestParent);
-    assert!(candidate.attest(&key, 2000).is_err());
-    assert!(candidate
-        .attest(&other_signer.verifying_key(), 2000)
-        .is_err());
+    candidate.image = image_with_trailer(TEST_SIGNER, PeerRole::Host);
+    assert!(candidate.attest(&trust, 2000).is_err());
+    candidate.image = image_with_trailer("unlisted", PeerRole::TestParent);
+    assert!(candidate.attest(&trust, 2000).is_err());
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = PathBuf::from(format!("/tmp/ck-linux-{label}-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An update puts a new file at the install path while the old program still runs.
+/// The kernel then marks the old program's path as deleted, and Chrome's next start
+/// of the host runs the new file.
+#[test]
+fn only_the_file_at_the_install_path_may_run() {
+    use std::fs;
+    let scratch = Scratch::new("place");
+    let installed = scratch.0.join("host");
+    let old = File::create_new(&installed).unwrap();
+    let identity = |file: &File| {
+        let metadata = file.metadata().unwrap();
+        (metadata.dev(), metadata.ino())
+    };
+    assert!(require_installed(&installed, &installed, identity(&old)).is_ok());
+
+    // A second name for the same file, in another folder.
+    let elsewhere = Scratch::new("elsewhere");
+    let copy = elsewhere.0.join("host");
+    fs::hard_link(&installed, &copy).unwrap();
+    assert!(require_installed(&installed, &copy, identity(&old)).is_err());
+
+    let staged = scratch.0.join("staged");
+    let new = File::create_new(&staged).unwrap();
+    fs::rename(&staged, &installed).unwrap();
+    let mut deleted = installed.clone().into_os_string();
+    deleted.push(" (deleted)");
+    assert!(require_installed(&installed, Path::new(&deleted), identity(&old)).is_err());
+    assert!(require_installed(&installed, &installed, identity(&old)).is_err());
+    assert!(require_installed(&installed, &installed, identity(&new)).is_ok());
 }

@@ -1,5 +1,8 @@
 use super::*;
 use crate::user_browser_bridge::socket::read_frame;
+use cerebellum_bridge_protocol::test_identities::{
+    install_key_list, sign_image, KeyState, TEST_SIGNER,
+};
 use cerebellum_bridge_protocol::{Frame, EXTENSION_ORIGIN, PROTOCOL_VERSION};
 use cerebellum_linux::bridge::{read_parent_pid, ProcessStat};
 use rustix::net::{
@@ -16,6 +19,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const FIXTURE: &str = "user_browser_bridge::linux::tests::process::fixture_process";
 const LIMIT: Duration = Duration::from_millis(2500);
+/// The name under which test builds expect the native host in the install folder.
+const HOST_NAME: &str = "ckdev-cerebellum-native-host";
 
 #[test]
 #[ignore = "entry point for signed subprocess fixtures"]
@@ -61,17 +66,19 @@ fn fixture_process() {
 }
 
 #[tokio::test]
-#[ignore = "requires an open CI gate and the peer-trailer binary in the same profile"]
+#[ignore = "starts signed copies of this program, which must not inherit LD_* variables"]
 async fn linux_listener_signed_peers_enforce_image_and_hello_order() {
     let fixture = Fixture::new();
-    let _listener = fixture.bind();
     for image in [&fixture.unsigned, &fixture.parent, &fixture.invalid] {
+        // Each of them runs from its listener's install folder.
+        let _listener = fixture.bind(image);
         let mut peer = fixture.connect(image, true);
         // An unsigned, wrong-role or invalid-trailer image is refused with no hello at all.
         peer.refused("unsigned_peer").await;
         peer.finish();
     }
 
+    let _listener = fixture.bind(&fixture.host);
     for (reason, field, value) in [
         ("protocol_mismatch", "/protocol", json!(2)),
         (
@@ -222,20 +229,8 @@ fn fixture_command(image: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-fn copy_and_sign(unsigned: &Path, role: &str, filename: &str) -> PathBuf {
-    let destination = unsigned.with_file_name(filename);
-    fs::copy(unsigned, &destination).unwrap();
-    // Build servers may place each executable in a separate artifact directory.
-    let signer = std::env::var_os("CK_BRIDGE_FIXTURE_SIGNER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::current_exe()
-                .unwrap()
-                .ancestors()
-                .map(|directory| directory.join("peer-trailer"))
-                .find(|candidate| candidate.is_file())
-                .expect("build peer-trailer in the same profile or set CK_BRIDGE_FIXTURE_SIGNER")
-        });
+fn copy_and_sign(unsigned: &Path, role: &str, folder: &str) -> PathBuf {
+    let destination = copy_into(unsigned, folder);
     let target = match (std::env::consts::ARCH, cfg!(target_env = "musl")) {
         ("x86_64", false) => "x86_64-unknown-linux-gnu",
         ("aarch64", false) => "aarch64-unknown-linux-gnu",
@@ -243,28 +238,24 @@ fn copy_and_sign(unsigned: &Path, role: &str, filename: &str) -> PathBuf {
         ("aarch64", true) => "aarch64-unknown-linux-musl",
         _ => panic!("no bridge fixture target triple for this host"),
     };
-    let result = Command::new(signer)
-        .args(["sign", "--test-key"])
-        .arg(&destination)
-        .args([role, target, env!("CARGO_PKG_VERSION")])
-        .env(
-            "CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY",
-            TEST_PEER_PUBLIC_KEY_HEX,
-        )
-        .output()
-        .expect("build peer-trailer in the same profile as this test");
-    assert!(
-        result.status.success(),
-        "signing fixture failed: {result:?}"
-    );
+    sign_image(&destination, TEST_SIGNER, role.parse().unwrap(), target).unwrap();
+    destination
+}
+
+/// Put a copy of this program into a new folder, under the host's fixed name.
+fn copy_into(unsigned: &Path, folder: &str) -> PathBuf {
+    let folder = unsigned.ancestors().nth(2).unwrap().join(folder);
+    fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
+    let destination = folder.join(HOST_NAME);
+    fs::copy(unsigned, &destination).unwrap();
     destination
 }
 
 #[tokio::test]
-#[ignore = "requires an open CI gate and the peer-trailer binary in the same profile"]
+#[ignore = "starts signed copies of this program, which must not inherit LD_* variables"]
 async fn linux_listener_refuses_exited_peer_while_its_passed_socket_stays_open() {
     let fixture = Fixture::new();
-    let _listener = fixture.bind();
+    let _listener = fixture.bind(&fixture.host);
 
     // These tests use a current-thread runtime; the synchronous fixture waits
     // for both subprocesses to exit before letting the listener accept.
@@ -284,6 +275,59 @@ async fn linux_listener_refuses_exited_peer_while_its_passed_socket_stays_open()
     live.finish();
 }
 
+#[tokio::test]
+#[ignore = "starts signed copies of this program, which must not inherit LD_* variables"]
+async fn linux_listener_accepts_only_the_host_file_that_is_installed_now() {
+    let fixture = Fixture::new();
+    let _listener = fixture.bind(&fixture.host);
+    let copy = copy_into(&fixture.host, "elsewhere");
+    let mut elsewhere = fixture.connect(&copy, true);
+    elsewhere.refused("unsigned_peer").await;
+    elsewhere.finish();
+
+    // An update replaces the file while the old host runs. The listener doesn't
+    // look at the peer before this test waits for its reply.
+    let mut old = fixture.connect(&fixture.host, true);
+    fs::rename(copy, &fixture.host).unwrap();
+    old.refused("unsigned_peer").await;
+    old.finish();
+
+    // Chrome then starts the new file.
+    let mut new = fixture.connect(&fixture.host, true);
+    new.send(new.hello()).await;
+    assert!(matches!(new.reply().await, Frame::HostAccepted { .. }));
+    new.finish();
+}
+
+#[tokio::test]
+#[ignore = "starts signed copies of this program, which must not inherit LD_* variables"]
+async fn linux_listener_closes_every_connected_host_of_a_compromised_signer() {
+    let fixture = Fixture::new();
+    let bridge = UserBrowserBridge::new();
+    let _listener = fixture.bind_bridge(bridge.clone(), &fixture.host);
+    let mut session = fixture.connect(&fixture.host, true);
+    session.send(session.hello()).await;
+    assert!(matches!(session.reply().await, Frame::HostAccepted { .. }));
+    // This host has been verified too, and the listener waits for its hello.
+    let mut waiting = fixture.connect(&fixture.host, true);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(bridge.connected_epoch().is_some());
+
+    fixture.list(2, KeyState::Compromised);
+    for peer in [&mut session, &mut waiting] {
+        let mut byte = [0];
+        let read = tokio::time::timeout(LIMIT, peer.stream.read(&mut byte)).await;
+        assert_eq!(read.expect("the connection stayed open").unwrap(), 0);
+    }
+    assert_eq!(bridge.connected_epoch(), None);
+    session.finish();
+    waiting.finish();
+
+    let mut later = fixture.connect(&fixture.host, true);
+    later.refused("unsigned_peer").await;
+    later.finish();
+}
+
 struct Fixture {
     root: Scratch,
     parent: PathBuf,
@@ -294,17 +338,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let key = classify_bridge_gate(REVISION, PUBLIC_KEY).expect("build with the open CI gate");
-        assert!(cerebellum_bridge_protocol::peer_trailer::is_test_peer_key(
-            &key
-        ));
         let root = Scratch::new();
-        let unsigned = root.0.join("unsigned");
+        let folder = root.0.join("unsigned");
+        fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
+        let unsigned = folder.join(HOST_NAME);
         fs::copy(std::env::current_exe().unwrap(), &unsigned).unwrap();
         let parent = copy_and_sign(&unsigned, "test-parent", "parent");
         let host = copy_and_sign(&unsigned, "host", "host");
-        let invalid = root.0.join("invalid");
-        fs::copy(&host, &invalid).unwrap();
+        let invalid = copy_into(&host, "invalid");
         let mut image = fs::File::options()
             .read(true)
             .write(true)
@@ -315,20 +356,36 @@ impl Fixture {
         image.read_exact(&mut byte).unwrap();
         image.seek(SeekFrom::Current(-1)).unwrap();
         image.write_all(&[byte[0] ^ 1]).unwrap();
-        Self {
+        let fixture = Self {
             root,
             parent,
             host,
             unsigned,
             invalid,
-        }
+        };
+        fixture.list(1, KeyState::Active);
+        fixture
     }
 
-    fn bind(&self) -> SocketListener {
+    fn list(&self, seq: u64, state: KeyState) {
+        install_key_list(&self.root.0.join("data"), seq, &[(TEST_SIGNER, state)]).unwrap();
+    }
+
+    /// Listen for hosts that run from the folder of `installed`.
+    fn bind(&self, installed: &Path) -> SocketListener {
+        self.bind_bridge(UserBrowserBridge::new(), installed)
+    }
+
+    fn bind_bridge(&self, bridge: UserBrowserBridge, installed: &Path) -> SocketListener {
+        let trust = PeerTrust::for_test(
+            self.root.0.join("data"),
+            installed.parent().unwrap().to_owned(),
+            Duration::from_millis(100),
+        );
         bind_with(
-            UserBrowserBridge::new(),
-            REVISION,
-            PUBLIC_KEY,
+            bridge,
+            Some(OPEN_REVISION),
+            trust,
             linux::probe_kernel,
             || Ok((self.root.socket(), SocketPermissions::Private)),
         )
