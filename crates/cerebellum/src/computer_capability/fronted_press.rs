@@ -170,6 +170,7 @@ where
     held: &'a super::super::held_input::HeldInput,
     cancel: &'a CancelHandle,
     gate: &'a BadgeGate,
+    work: &'a super::super::quarantine::CallWork,
     expand_menus: bool,
     later: Option<LaterSteps>,
     parts: Option<ObligationParts>,
@@ -440,6 +441,10 @@ where
         // host mutably while the pressed step is held.
         let steps = self.steps;
         let pressed = &steps[step];
+        // A lock ends the settle too: what the hidden interface shows is not
+        // the press's effect. It is not the person's input, though, so only
+        // `acted` says how the settle ended.
+        let work = self.work;
         let mut acted = false;
         let mut effects = std::mem::take(&mut self.journals[step].effects);
         let bound = Duration::from_millis(bound_ms);
@@ -447,7 +452,7 @@ where
         if let Some(mut toggle) = self.journals[step].toggle.take() {
             toggle.confirm(source, grant, &pressed.handle, bound, || {
                 acted = acted || person_acted(self);
-                acted
+                acted || work.screen_locked()
             });
             self.journals[step].toggle = Some(toggle);
         }
@@ -460,7 +465,7 @@ where
             expand_menus,
             PersonWatch::Watched(&mut || {
                 acted = acted || person_acted(self);
-                acted
+                acted || work.screen_locked()
             }),
             Some(PressedElement {
                 element_id: &pressed.element_id,
@@ -693,6 +698,7 @@ where
                 held: &held,
                 cancel: &cancel,
                 gate: &gate,
+                work: &work,
                 expand_menus,
                 later,
                 parts: Some(parts),

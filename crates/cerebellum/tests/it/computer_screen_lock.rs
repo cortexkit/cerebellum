@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cerebellum::cingulate_client::ScriptedAnswer;
+use cerebellum::computer_capability::image_freshness::{ImageFreshnessSource, WindowVisibility};
 use cerebellum::computer_capability::{
     servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
 };
@@ -30,12 +31,13 @@ use cerebellum_computer::platform::{
     AttendancePreconditionResult, CapabilityAdvertisementContext, CapabilityDeclaration,
     DispatchResult, DriverError, EffectObservationRequest, EffectObservationResult, EffectStatus,
     ElementResolutionRequest, ElementResolutionResult, FocusQueryRequest, FocusQueryResult,
-    FrontingSnapshot, GlobalDispatchRequest, InputObservationRequest, InputObservationResult,
-    InputObserverLiveness, PlatformDriver, ProcessGrant, SemanticDispatchRequest,
-    SyntheticDispatchRequest, TargetResolution,
+    FrontingSnapshot, GlobalDispatchRequest, GlobalScrollGuard, HeldStateDisposition,
+    InputObservationRequest, InputObservationResult, InputObserverLiveness, PlatformDriver,
+    ProcessEventRefusal, ProcessGrant, SemanticDispatchRequest, SequencePostFailure,
+    SyntheticAction, SyntheticDispatchRequest, TargetResolution,
 };
 use cerebellum_core::clock::FakeClock;
-use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
+use cerebellum_core::journal::{InMemoryJournalStorage, LifecycleState, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
     audit, caller, focused_text_desk, grant, identity, relayed, Desk, InjectedCode,
@@ -45,15 +47,30 @@ use support::computer::{
 /// What the platform reports about the screen, shared by every driver the
 /// plane builds so a test can lock the screen between two reads of it.
 #[derive(Clone)]
-struct LockState(Arc<Mutex<Option<bool>>>);
+struct LockState(Arc<Mutex<(Option<bool>, Option<usize>)>>);
 
 impl LockState {
     fn new(state: Option<bool>) -> Self {
-        Self(Arc::new(Mutex::new(state)))
+        Self(Arc::new(Mutex::new((state, None))))
     }
 
     fn set(&self, state: Option<bool>) {
-        *self.0.lock().unwrap() = state;
+        *self.0.lock().unwrap() = (state, None);
+    }
+
+    /// Lock the screen once it has been read `readings` more times.
+    fn lock_after(&self, readings: usize) {
+        self.0.lock().unwrap().1 = Some(readings);
+    }
+
+    fn read(&self) -> Option<bool> {
+        let mut state = self.0.lock().unwrap();
+        match state.1 {
+            Some(0) => *state = (Some(true), None),
+            Some(left) => state.1 = Some(left - 1),
+            None => {}
+        }
+        state.0
     }
 }
 
@@ -64,6 +81,58 @@ impl LockState {
 struct LockDriver {
     lock: LockState,
     posted: Arc<Mutex<Vec<&'static str>>>,
+    sequence: Arc<Mutex<Sequence>>,
+}
+
+/// A stand-in for a native event sequence: it asks for a stop before every
+/// post, as the native ones do, and releases what it holds when it stops.
+#[derive(Default)]
+struct Sequence {
+    /// Lock the screen once this many posts were made.
+    lock_after_posts: Option<u64>,
+    posts: u64,
+    releases: u64,
+}
+
+impl LockDriver {
+    /// Post `events` presses or wheel steps, each press with its release.
+    fn post(
+        &self,
+        events: u64,
+        held: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<DispatchResult, DriverError> {
+        let mut pressed = false;
+        let steps = if held { events * 2 } else { events };
+        for step in 0..steps {
+            if cancelled() {
+                let mut sequence = self.sequence.lock().unwrap();
+                sequence.releases += u64::from(pressed);
+                return Err(DriverError::SyntheticDispatchFailed(SequencePostFailure {
+                    posts_returned: step,
+                    refusal: ProcessEventRefusal::Cancelled,
+                    held_state: if pressed {
+                        HeldStateDisposition::Released { posts_returned: 1 }
+                    } else {
+                        HeldStateDisposition::NoneHeld
+                    },
+                }));
+            }
+            let mut sequence = self.sequence.lock().unwrap();
+            sequence.posts += 1;
+            pressed = held && !pressed;
+            if sequence.lock_after_posts == Some(sequence.posts) {
+                self.lock.set(Some(true));
+            }
+        }
+        Ok(DispatchResult {
+            accepted_by_platform: true,
+            effect_status: EffectStatus::EffectIndeterminate,
+            unreadable_subtrees: 0,
+            delivery_posts_returned: steps,
+            delivery_generation_verifications: steps + 1,
+        })
+    }
 }
 
 impl PlatformDriver for LockDriver {
@@ -96,25 +165,26 @@ impl PlatformDriver for LockDriver {
     }
     fn dispatch_per_pid(
         &mut self,
-        _request: SyntheticDispatchRequest,
-        _cancelled: &dyn Fn() -> bool,
+        request: SyntheticDispatchRequest,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
         self.posted.lock().unwrap().push("per_pid");
-        Ok(DispatchResult {
-            accepted_by_platform: true,
-            effect_status: EffectStatus::EffectIndeterminate,
-            unreadable_subtrees: 0,
-            delivery_posts_returned: 1,
-            delivery_generation_verifications: 2,
-        })
+        let presses = match &request.action {
+            SyntheticAction::TypeText { text } => text.chars().count() as u64,
+            _ => 1,
+        };
+        self.post(presses, true, cancelled)
+    }
+    fn accept_global_scroll_guard(&mut self, _guard: GlobalScrollGuard) -> bool {
+        true
     }
     fn dispatch_global(
         &mut self,
         _request: GlobalDispatchRequest,
-        _cancelled: &dyn Fn() -> bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
         self.posted.lock().unwrap().push("global");
-        Err(DriverError::Unsupported("test posts nothing globally"))
+        self.post(3, false, cancelled)
     }
     fn query_focus(
         &mut self,
@@ -166,7 +236,7 @@ impl PlatformDriver for LockDriver {
         })
     }
     fn session_locked(&self) -> Option<bool> {
-        *self.lock.0.lock().unwrap()
+        self.lock.read()
     }
 }
 
@@ -197,6 +267,7 @@ type Plane = ComputerPlane<
 struct Rig {
     lock: LockState,
     posted: Arc<Mutex<Vec<&'static str>>>,
+    sequence: Arc<Mutex<Sequence>>,
     resolves: Arc<AtomicUsize>,
     desk: Desk,
     plane: Plane,
@@ -209,9 +280,11 @@ fn rig(lock: Option<bool>) -> Rig {
     let lock = LockState::new(lock);
     let posted = Arc::new(Mutex::new(Vec::new()));
     let desk = focused_text_desk();
+    let sequence = Arc::<Mutex<Sequence>>::default();
     let driver = LockDriver {
         lock: lock.clone(),
         posted: Arc::clone(&posted),
+        sequence: Arc::clone(&sequence),
     };
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
         audit(),
@@ -228,6 +301,7 @@ fn rig(lock: Option<bool>) -> Rig {
     Rig {
         lock,
         posted,
+        sequence,
         resolves,
         desk,
         plane,
@@ -236,6 +310,23 @@ fn rig(lock: Option<bool>) -> Rig {
 }
 
 async fn serve(rig: &Rig, name: &str, arguments: &Value, consent: ConsentContext) -> Value {
+    serve_capturing(
+        rig,
+        name,
+        arguments,
+        consent,
+        InMemoryCaptureBackend::default(),
+    )
+    .await
+}
+
+async fn serve_capturing(
+    rig: &Rig,
+    name: &str,
+    arguments: &Value,
+    consent: ConsentContext,
+    backend: InMemoryCaptureBackend,
+) -> Value {
     let clock = FakeClock::new();
     let reply = rig
         .plane
@@ -251,7 +342,7 @@ async fn serve(rig: &Rig, name: &str, arguments: &Value, consent: ConsentContext
                 clock: &clock,
                 now_ms: 10,
             },
-            |_| InMemoryCaptureBackend::default(),
+            |_| backend,
         )
         .await
         .unwrap_or_else(|error| panic!("{name} replied outside its row: {error:?}"));
@@ -653,5 +744,311 @@ async fn an_unreadable_lock_state_proceeds_and_is_disclosed() {
                 assert!(reply.get("screen_lock_state").is_none(), "{reply}");
             }
         }
+    }
+}
+
+/// Serve one call while the screen starts unlocked, and check that every
+/// journal row it opened was closed.
+async fn serve_recorded(rig: &Rig, name: &str, arguments: &Value) -> Value {
+    let before = rig.plane.journal_entry_count().await;
+    let carrier = ScriptedCarrier::answering(&["computer_30m"]);
+    let reply = serve(rig, name, arguments, relayed(&carrier)).await;
+    for sequence in before..rig.plane.journal_entry_count().await {
+        assert!(
+            matches!(
+                rig.plane.obligation_lifecycle(sequence).await,
+                Some(LifecycleState::Finalized | LifecycleState::Rejected)
+            ),
+            "{name}: row {sequence} was left open"
+        );
+    }
+    reply
+}
+
+/// Read the desk's window into the session and return its text field's id.
+fn seen_field(rig: &Rig) -> String {
+    let raw = rig
+        .desk
+        .read_app_state(&grant(), ReadBounds::default())
+        .expect("the desk reads");
+    rig.management
+        .app_state_sessions()
+        .observe(&identity().conversation_key, &grant(), &raw)
+        .roots[0]
+        .children[0]
+        .element_id
+        .clone()
+        .expect("the text field is numbered")
+}
+
+/// Let the desk's text field be pressed and written.
+fn offer_press(desk: &Desk) {
+    let mut state = desk.state();
+    let field = state.elements.get_mut(&2).expect("the text field");
+    field.facts.actions.push("AXPress".into());
+    field.facts.value_settable = true;
+}
+
+/// The screen locks between two posts of a typed text, a shortcut and a
+/// scroll. The rest is never posted, a held key is released, and the reply
+/// says that some input may have arrived rather than that nothing happened.
+#[tokio::test]
+async fn a_lock_between_posts_stops_the_sequence_and_says_input_was_sent() {
+    for (name, arguments, lock_after, releases) in [
+        (
+            "computer.type",
+            json!({"target": TARGET_BUNDLE_ID, "text": "abcdef"}),
+            4,
+            0,
+        ),
+        (
+            "computer.keys",
+            json!({"target": TARGET_BUNDLE_ID, "keys": ["control", "j"]}),
+            1,
+            1,
+        ),
+        (
+            "computer.takeover_scroll",
+            json!({"target": TARGET_BUNDLE_ID, "axis": "vertical", "amount_lines": 3}),
+            2,
+            0,
+        ),
+    ] {
+        let rig = rig(Some(false));
+        prepare_scroll_recipient(&rig.desk);
+        support::computer::grant_app(&rig.management).await;
+        rig.sequence.lock().unwrap().lock_after_posts = Some(lock_after);
+
+        let reply = serve_recorded(&rig, name, &arguments).await;
+
+        assert_screen_locked(name, &reply);
+        {
+            let sequence = rig.sequence.lock().unwrap();
+            assert_eq!(sequence.posts, lock_after, "{name} posted after the lock");
+            assert_eq!(sequence.releases, releases, "{name}");
+        }
+        assert_eq!(reply["posts_returned"], lock_after, "{name}: {reply}");
+        assert_ne!(reply["effect_status"], "not_dispatched", "{name}: {reply}");
+        let remedy = reply["remedy"].as_str().unwrap();
+        assert!(
+            remedy.contains("may already have reached"),
+            "{name}: {reply}"
+        );
+        assert!(!remedy.contains("nothing was done"), "{name}: {reply}");
+        assert_eq!(
+            remedy.contains("was released"),
+            releases > 0,
+            "{name}: {reply}"
+        );
+    }
+}
+
+/// The screen locks after the call was admitted and before its first input,
+/// while the module still reads focus or waits for its journal row. Nothing
+/// is sent, and the reply says so.
+#[tokio::test]
+async fn a_lock_before_the_first_input_sends_nothing_and_says_so() {
+    for name in [
+        "computer.type",
+        "computer.press_element",
+        "computer.write_text",
+    ] {
+        let rig = rig(Some(false));
+        support::computer::grant_app(&rig.management).await;
+        offer_press(&rig.desk);
+        let field = seen_field(&rig);
+        // The one reading that admits the call is still unlocked.
+        rig.lock.lock_after(1);
+        let arguments = match name {
+            "computer.type" => json!({"target": TARGET_BUNDLE_ID, "text": "hi"}),
+            "computer.press_element" => json!({"element_id": field}),
+            _ => json!({"element_id": field, "text": "hi", "write_mode": "replace_value"}),
+        };
+
+        let reply = serve_recorded(&rig, name, &arguments).await;
+
+        assert_screen_locked(name, &reply);
+        assert!(
+            reply["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("nothing was done"),
+            "{name}: {reply}"
+        );
+        assert_eq!(rig.sequence.lock().unwrap().posts, 0, "{name} posted");
+        let desk = rig.desk.state();
+        assert!(desk.presses.is_empty(), "{name} pressed");
+        assert!(desk.writes.is_empty(), "{name} wrote");
+    }
+}
+
+/// The screen locks right after a press or a key press landed. The action
+/// itself stands, but the interface the lock hides is not reported as its
+/// effect, and does not become what later replies are compared with.
+#[tokio::test]
+async fn a_hidden_interface_is_not_reported_as_an_actions_effect() {
+    for name in ["computer.press_element", "computer.keys"] {
+        let rig = rig(Some(false));
+        support::computer::grant_app(&rig.management).await;
+        let field = seen_field(&rig);
+        let hide = {
+            let (lock, desk) = (rig.lock.clone(), rig.desk.clone());
+            move || {
+                lock.set(Some(true));
+                desk.state().roots.clear();
+            }
+        };
+        let arguments = if name == "computer.keys" {
+            // The first read of the application after the posts.
+            rig.desk.state().on_app_read = Some(support::computer::DeskHook(Arc::new(hide)));
+            json!({"target": TARGET_BUNDLE_ID, "keys": ["j"]})
+        } else {
+            offer_press(&rig.desk);
+            rig.desk.state().on_press = Some(support::computer::DeskHook(Arc::new(hide)));
+            json!({"element_id": field})
+        };
+
+        let reply = serve_recorded(&rig, name, &arguments).await;
+
+        let expected = if name == "computer.keys" {
+            "delivery_unconfirmed"
+        } else {
+            "completed"
+        };
+        assert_eq!(reply["outcome"], expected, "{name}: {reply}");
+        let text = reply["state_text"].as_str().unwrap();
+        assert!(text.contains("The screen locked while"), "{name}: {reply}");
+        assert!(!text.contains("Removed element"), "{name}: {reply}");
+        let kept = rig
+            .management
+            .app_state_sessions()
+            .latest(&identity().conversation_key, &grant())
+            .expect("the read before the action is kept");
+        assert_eq!(kept.roots.len(), 1, "{name}: the hidden tree was adopted");
+    }
+}
+
+/// The screen locks while an application is read. Its interface then reads
+/// as empty, which is refused by name rather than shown as an application
+/// with no window, and is not kept as this conversation's last read.
+#[tokio::test]
+async fn a_state_read_taken_across_a_lock_is_thrown_away() {
+    let rig = rig(Some(false));
+    support::computer::grant_app(&rig.management).await;
+    let (lock, desk) = (rig.lock.clone(), rig.desk.clone());
+    rig.desk.state().on_app_read = Some(support::computer::DeskHook(Arc::new(move || {
+        lock.set(Some(true));
+        desk.state().roots.clear();
+    })));
+
+    let reply = serve_recorded(
+        &rig,
+        "computer.read_state",
+        &json!({"target": TARGET_BUNDLE_ID}),
+    )
+    .await;
+
+    assert_screen_locked("computer.read_state", &reply);
+    assert!(reply.get("state_text").is_none(), "{reply}");
+    assert!(rig
+        .management
+        .app_state_sessions()
+        .latest(&identity().conversation_key, &grant())
+        .is_none());
+}
+
+/// A list of applications read across the lock is recorded and withheld.
+#[tokio::test]
+async fn a_list_of_applications_read_across_a_lock_is_withheld() {
+    let rig = rig(Some(false));
+    rig.desk.state().running = Some(Vec::new());
+    let journal_before = rig.plane.journal_entry_count().await;
+    rig.lock.lock_after(1);
+
+    let reply = serve_recorded(&rig, "computer.list_apps", &json!({})).await;
+
+    assert_screen_locked("computer.list_apps", &reply);
+    assert!(reply.get("apps").is_none(), "{reply}");
+    assert!(rig.plane.journal_entry_count().await > journal_before);
+}
+
+/// A batch of presses stops at the step the lock came before, and its reply
+/// keeps the step that was made.
+#[tokio::test]
+async fn a_batch_of_presses_stops_at_the_step_after_a_lock() {
+    let rig = rig(Some(false));
+    support::computer::grant_app(&rig.management).await;
+    let field = seen_field(&rig);
+    offer_press(&rig.desk);
+    let lock = rig.lock.clone();
+    rig.desk.state().on_press = Some(support::computer::DeskHook(Arc::new(move || {
+        lock.set(Some(true));
+    })));
+
+    let reply = serve_recorded(
+        &rig,
+        "computer.press_element",
+        &json!({"element_ids": [field, field]}),
+    )
+    .await;
+
+    assert_screen_locked("computer.press_element", &reply);
+    assert_eq!(rig.desk.state().presses, [2], "{reply}");
+    assert_eq!(reply["steps"][0]["outcome"], "completed", "{reply}");
+    assert_eq!(reply["stopped_at"], 2, "{reply}");
+    let remedy = reply["remedy"].as_str().unwrap();
+    assert!(remedy.contains("after 1 step was done"), "{reply}");
+    assert!(!remedy.contains("nothing was done"), "{reply}");
+}
+
+/// A visible window whose visibility is read before the picture is taken and
+/// again afterwards; the screen locks at one of the two readings.
+struct LockingFreshness {
+    lock: LockState,
+    lock_at: usize,
+    readings: AtomicUsize,
+}
+
+impl ImageFreshnessSource for LockingFreshness {
+    fn inspect(&self, _: &ProcessGrant, _: Option<&str>) -> (bool, WindowVisibility) {
+        if self.readings.fetch_add(1, Ordering::SeqCst) + 1 == self.lock_at {
+            self.lock.set(Some(true));
+        }
+        (false, WindowVisibility::FullyVisible)
+    }
+}
+
+/// The screen locks while a window's picture is taken. The text read before
+/// it stands; the picture is withheld and the reply says why.
+#[tokio::test]
+async fn a_picture_taken_across_a_lock_is_withheld_and_the_text_stands() {
+    for lock_at in [1, 2] {
+        let mut rig = rig(Some(false));
+        rig.plane = rig
+            .plane
+            .with_image_freshness_source(Arc::new(LockingFreshness {
+                lock: rig.lock.clone(),
+                lock_at,
+                readings: AtomicUsize::new(0),
+            }));
+        support::computer::grant_app(&rig.management).await;
+        let backend =
+            super::computer_read_state::capturing(super::computer_read_state::jpeg(1250, 750, 64));
+
+        let reply = serve_capturing(
+            &rig,
+            "computer.read_state",
+            &json!({"target": TARGET_BUNDLE_ID, "include_image": true}),
+            ConsentContext::without_carrier(caller()),
+            backend,
+        )
+        .await;
+
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        assert!(reply.get("image").is_none(), "locked at {lock_at}: {reply}");
+        assert!(reply["image_unavailable"]["reason"].is_string(), "{reply}");
+        let text = reply["state_text"].as_str().unwrap();
+        assert!(text.contains("Fixture"), "{reply}");
+        assert!(text.contains("The screen locked while"), "{reply}");
     }
 }

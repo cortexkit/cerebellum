@@ -1086,7 +1086,9 @@ fn carries_content(reply: &Value) -> bool {
 /// - `invalid_request` {field, reason}: `computer_capability/mod.rs`
 ///   `invalid_read_state_request`, `element_actions.rs` and `takeover.rs`
 ///   `invalid`; `field` is the caller's argument name, `reason` a fixed code.
-/// - `screen_locked`: `mod.rs` `screen_locked_reply`, fixed text.
+/// - `screen_locked`: `mod.rs` `screen_locked_reply` and, for a call the lock
+///   stopped part-way, `screen_lock.rs`; fixed text, at most with the names of
+///   the keys the caller asked for.
 /// - `audit_unavailable` {remedy}: `mod.rs` `read_audit_unavailable_reply` and
 ///   the list_apps refusal, `open_app.rs` after a launch; fixed text.
 /// - `permission_missing`: `permissions.rs` `refusal`; the permission and its

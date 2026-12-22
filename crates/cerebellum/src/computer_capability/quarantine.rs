@@ -25,6 +25,7 @@ use cerebellum_computer::dispatch::MutationGate;
 use cerebellum_computer::platform::ProcessGrant;
 use serde_json::{json, Value};
 
+use super::screen_lock::ScreenWatch;
 use crate::blocking_permits::CallPermits;
 use crate::terminal_arbiter::{capture_watch_generation, WatchGeneration};
 use crate::{CancelHandle, TerminalArbiter, TerminalCause};
@@ -223,6 +224,8 @@ pub(crate) struct CallWork {
     cancel: CancelHandle,
     gate: Arc<dyn MutationGate>,
     process_check: Option<Arc<super::ability_reach::ProcessCheck>>,
+    /// The screen lock as this call's gates and reads see it.
+    screen: ScreenWatch,
     started: Instant,
     envelope_deadline: Option<Instant>,
     budget: Duration,
@@ -246,6 +249,7 @@ impl CallWork {
         Self {
             gate: Arc::new(ArbiterGate(terminal.clone())),
             process_check: None,
+            screen: ScreenWatch::default(),
             terminal,
             cancel: CancelHandle::pending(),
             started: Instant::now(),
@@ -289,6 +293,35 @@ impl CallWork {
         self
     }
 
+    /// Close this call's gates once `screen` finds the screen locked.
+    pub(super) fn with_screen(mut self, screen: ScreenWatch) -> Self {
+        self.screen = screen;
+        self
+    }
+
+    /// Whether the screen is locked, or was at an earlier check of this call.
+    /// What was read across a lock is not used: a locked session can hide
+    /// every application's interface, so it reads as though nothing is there.
+    pub(super) fn screen_locked(&self) -> bool {
+        self.screen.locked()
+    }
+
+    /// Say in `reply` that the screen locked during this call, if it did; see
+    /// [`super::screen_lock::settle_reply`].
+    pub(super) fn settle_for_lock(
+        &self,
+        capability: cerebellum_computer::audit::ComputerCapability,
+        reply: &mut Value,
+    ) {
+        super::screen_lock::settle_reply(capability, &self.screen, reply);
+    }
+
+    /// Whether work between two steps must end: the call was answered, or the
+    /// screen locked.
+    pub(super) fn must_end(&self) -> bool {
+        self.stopped() || self.screen_locked()
+    }
+
     pub(crate) fn gate(&self) -> Arc<dyn MutationGate> {
         self.ability_gate(None)
     }
@@ -298,7 +331,7 @@ impl CallWork {
     }
 
     fn ability_gate(&self, target: Option<&ProcessGrant>) -> Arc<dyn MutationGate> {
-        let gate = Arc::clone(&self.gate);
+        let gate = self.screen.guard(Arc::clone(&self.gate));
         match &self.process_check {
             Some(check) => Arc::new(super::ability_reach::ProcessGate(
                 gate,
@@ -325,7 +358,7 @@ impl CallWork {
     // Fronting calls begin_mutation before starting the blocking worker.
     // The worker checks the process before it brings the window forward.
     pub(super) fn begin_fronting_work(&self) -> bool {
-        self.gate.begin_mutation()
+        !self.screen_locked() && self.gate.begin_mutation()
     }
 
     pub(super) fn process_live(&self, process: &ProcessGrant) -> bool {

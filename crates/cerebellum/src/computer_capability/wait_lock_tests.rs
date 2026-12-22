@@ -1,0 +1,90 @@
+//! A wait on the production plane whose screen locks between two readings.
+
+use super::*;
+use cerebellum_computer::capture::InMemoryCaptureBackend;
+use cerebellum_core::clock::FakeClock;
+
+#[allow(dead_code)]
+mod support {
+    use crate as cerebellum;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/it/support/computer.rs"
+    ));
+}
+
+async fn wait_with_locks(states: Vec<Option<bool>>, timeout_ms: u64) -> (Value, u64) {
+    let plane: ComputerPlane<InMemoryCaptureBackend, _, _, _> =
+        ComputerPlane::with_result_schema_enforcement(
+            support::audit(),
+            ResultSchemaEnforcement::Withhold,
+        )
+        .with_permission_liveness(permissions::live_for_test())
+        .with_session_locks_for_test(states);
+    let management = support::granted_management().await;
+    let clock = FakeClock::new();
+    let before = plane.journal_entry_count().await;
+    let reply = plane
+        .serve(
+            servable("computer.wait").unwrap(),
+            &json!({
+                "app": support::TARGET_BUNDLE_ID,
+                "predicate": "element_absent Identifier=ready",
+                "timeout_ms": timeout_ms,
+            }),
+            ServeContext {
+                cancel: crate::CancelHandle::for_uninterruptible_probe(),
+                grantee: support::GRANTEE,
+                identity: support::identity(),
+                management: &management,
+                consent: support::no_relay(),
+                clock: &clock,
+                now_ms: 10,
+            },
+            |_| InMemoryCaptureBackend::default(),
+        )
+        .await
+        .unwrap();
+    for sequence in before..plane.journal_entry_count().await {
+        assert_eq!(
+            plane.obligation_lifecycle(sequence).await,
+            Some(cerebellum_core::journal::LifecycleState::Finalized)
+        );
+    }
+    (reply, plane.journal_entry_count().await - before)
+}
+
+/// The first reading admits the call and the next ones are taken around the
+/// wait's reads of the application. A wait whose screen locks ends at once,
+/// is recorded, and says that it had been waiting.
+#[tokio::test]
+async fn a_wait_ends_when_the_screen_locks_between_or_during_its_reads() {
+    let unlocked = Some(false);
+    for (states, attempts) in [
+        (vec![unlocked, Some(true)], 0),
+        (vec![unlocked, unlocked, Some(true)], 1),
+        (vec![unlocked, unlocked, unlocked, Some(true)], 1),
+    ] {
+        let (reply, rows) = wait_with_locks(states, 20_000).await;
+        assert_eq!(reply["outcome"], "screen_locked", "{reply}");
+        assert_eq!(reply["attempts"], attempts, "{reply}");
+        assert!(
+            reply["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("this wait was running"),
+            "{reply}"
+        );
+        assert!(reply.get("evidence").is_none(), "{reply}");
+        assert_eq!(rows, 1, "the wait is on record");
+    }
+}
+
+/// A state that cannot be read does not end the wait, as it does not refuse a
+/// call that starts. The reply says that the lock state was unknown.
+#[tokio::test]
+async fn a_wait_goes_on_while_the_lock_state_is_unknown() {
+    let (reply, _) = wait_with_locks(vec![None], 0).await;
+    assert_ne!(reply["outcome"], "screen_locked", "{reply}");
+    assert_eq!(reply["screen_lock_state"], "unknown", "{reply}");
+}

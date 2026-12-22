@@ -92,15 +92,17 @@ where
                 if !work.process_live(&grant) { return None; }
                 let _scope =
                     cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);
+                let lock_work = work.clone();
                 Some(token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
                     #[cfg(all(test, windows))]
                     if let Some(source) = windows_app_state {
-                        let mut poller = cerebellum_computer::platform::windows::app_state::WindowsAppStatePoller::new(source, grant.clone());
+                        let mut poller = cerebellum_computer::platform::windows::app_state::WindowsAppStatePoller::new(source, grant.clone(), Box::new(move || lock_work.screen_locked()));
                         return wait_until_predicate(&mut poller, predicate, timeout_ms, &|| cancel.is_cancelled());
                     }
                     let mut poller = PlatformPredicatePoller::new(
                         NativeComputerPlatformDriver::default(),
                         grant.clone(),
+                        Box::new(move || lock_work.screen_locked()),
                     );
                     wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
                         cancel.is_cancelled()

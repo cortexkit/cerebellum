@@ -247,7 +247,7 @@ fn planes(storage: InMemoryJournalStorage, source: Arc<Shell>, route: Route) -> 
     })
     .with_permission_liveness(startup)
     .with_app_state_source(source);
-    computer.session_lock_for_test = Some(Some(false));
+    computer.session_lock_for_test = Some(Arc::new(|| Some(false)));
     assert!(!computer.uses_linux_semantics());
     planes.computer = Ok(Arc::new(computer));
     planes.computer_admitted = Arc::new(

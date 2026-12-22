@@ -98,6 +98,8 @@ use crate::terminal_arbiter::note_late_fronting_journal_failure;
 mod action_effects;
 mod audit_thread;
 mod wait;
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+mod wait_lock_tests;
 mod wait_reply;
 use wait::parse_wait_request;
 #[cfg(test)]
@@ -181,6 +183,7 @@ pub(crate) fn preview_diagnostics() -> serde_json::Value {
 #[cfg(test)]
 mod preview_wire_tests;
 mod quarantine;
+mod screen_lock;
 pub(crate) use quarantine::park_clock;
 #[cfg(test)]
 mod bounded_tests;
@@ -663,7 +666,7 @@ where
     /// loop must not refuse or disclose according to whether the developer's
     /// screen happens to be locked while they run.
     #[cfg(test)]
-    session_lock_for_test: Option<Option<bool>>,
+    session_lock_for_test: Option<screen_lock::LockReader>,
     #[cfg(all(test, target_os = "windows"))]
     pub(crate) wire_dispatch_for_test: bool,
     #[cfg(all(test, windows))]
@@ -814,8 +817,21 @@ where
     /// Serve as though the screen-lock reading were `state`, whatever the
     /// machine running the frame-loop test reports.
     #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
-    pub(crate) fn with_session_lock_for_test(mut self, state: Option<bool>) -> Self {
-        self.session_lock_for_test = Some(state);
+    pub(crate) fn with_session_lock_for_test(self, state: Option<bool>) -> Self {
+        self.with_session_locks_for_test(vec![state])
+    }
+
+    /// As [`Self::with_session_lock_for_test`], with a state per reading: each
+    /// one answers with the next of `states`, and the last one stays. A test
+    /// locks the screen between two steps of a running call this way.
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+    pub(crate) fn with_session_locks_for_test(mut self, states: Vec<Option<bool>>) -> Self {
+        assert!(!states.is_empty(), "a reading needs a state");
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        self.session_lock_for_test = Some(Arc::new(move || {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            states[index.min(states.len() - 1)]
+        }));
         self
     }
 
@@ -1184,6 +1200,7 @@ where
             .strip_prefix("computer.")
             .and_then(crate::budgets::computer)
             .map_or(crate::budgets::MAX_ACTION_WORK_MS, |budget| budget.work_ms);
+        let screen = screen_lock::ScreenWatch::new(self.session_lock_reader());
         let work = quarantine::CallWork::new(
             terminal,
             std::time::Duration::from_millis(budget),
@@ -1191,6 +1208,7 @@ where
             Some(Arc::new(permits)),
         )
         .with_cancel(context.cancel.clone())
+        .with_screen(screen.clone())
         .for_expected_app(&context);
         let disclosures = work.clone();
         let _lane = admitted.lane;
@@ -1347,6 +1365,10 @@ where
                 ),
             )
             .await;
+        // The screen may have locked after the check above. The gate and the
+        // reads stopped at their next step; the reply says that, and what had
+        // been sent by then.
+        screen_lock::settle_reply(capability.capability(), &screen, &mut reply);
         // A target that named a running application only in part was taken
         // to mean the one application it fits; the reply names it, so the
         // caller can tell if that was not the application it meant.
@@ -1428,11 +1450,18 @@ where
 
     /// Whether the screen is locked now, read fresh from the platform driver.
     fn session_locked(&self) -> Option<bool> {
+        self.session_lock_reader()()
+    }
+
+    /// The same reading for a call's own workers, which outlive the borrow of
+    /// this plane.
+    fn session_lock_reader(&self) -> screen_lock::LockReader {
         #[cfg(test)]
-        if let Some(state) = self.session_lock_for_test {
-            return state;
+        if let Some(read) = &self.session_lock_for_test {
+            return read.clone();
         }
-        (self.make_synthetic_driver)().session_locked()
+        let make_driver = self.make_synthetic_driver.clone();
+        Arc::new(move || make_driver().session_locked())
     }
 
     /// The refusal for a call whose wait for the person's answer ended with
@@ -2259,7 +2288,9 @@ where
                 // Once the call has been answered, its reply is out and this
                 // worker only keeps the application marked busy: stop polling
                 // and reading at the next check rather than finishing either.
-                let stopped = || observe_work.stopped();
+                // Nor on a locked screen, whose hidden interface would read as
+                // the action's effect.
+                let stopped = || observe_work.must_end();
                 let mut reversed = false;
                 // Polled up to the row's effect deadline rather than read once:
                 // an application renders typed text some time after the posts
@@ -2439,6 +2470,9 @@ where
             self.filter_ability_apps(context.management, picks, running, installed)
                 .await;
         }
+        // Asked before the list is used, and answered once the read is on
+        // record.
+        let locked = quarantine::CallWork::current().screen_locked();
         let audit = self.audit.clone();
         let identity = context.identity;
         let summary = match &listed {
@@ -2450,6 +2484,9 @@ where
         let journaled = audit_thread::list_apps(audit, identity, summary).await;
         if journaled.is_err() {
             return json!({"outcome":"audit_unavailable","remedy":"the module could not record the listing, so it withheld it; retry shortly"});
+        }
+        if locked {
+            return screen_locked_reply();
         }
         match listed {
             Ok((mut running, installed)) => {

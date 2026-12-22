@@ -1869,8 +1869,13 @@ where
     match tokio::task::spawn_blocking(move || {
         let _ax = work.bound_ax();
         let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);
+        let lock_work = work.clone();
         token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
-            let mut poller = PlatformPredicatePoller::new(session.driver(), grant.clone());
+            let mut poller = PlatformPredicatePoller::new(
+                session.driver(),
+                grant.clone(),
+                Box::new(move || lock_work.screen_locked()),
+            );
             wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
                 cancel.is_cancelled()
             })
@@ -1881,10 +1886,7 @@ where
         Ok(Ok(result)) => {
             let terminal_reason = match &result.evidence {
                 cerebellum_computer::dispatch::WaitEvidence::Indeterminate { reason, .. }
-                    if matches!(
-                        reason.as_str(),
-                        "stale_reference" | "no_supported_session" | "screen_locked"
-                    ) =>
+                    if matches!(reason.as_str(), "stale_reference" | "no_supported_session") =>
                 {
                     Some(reason.clone())
                 }
@@ -2831,7 +2833,17 @@ impl PlatformDriver for LinuxDriver {
         &mut self,
         request: AccessibilityElementReadRequest,
     ) -> Result<AccessibilityElementReadResult, DriverError> {
-        self.source().scoped_read(request)
+        let source = self.source();
+        source.scoped_read(request).map_err(|error| {
+            // A read that finished checked the session before and after
+            // itself. One that failed part-way, such as at its deadline, may
+            // have failed because the screen locked, so ask before its own
+            // error is given as the reason.
+            match semantic::Session::current(&*self.session) {
+                Err("screen_locked") => DriverError::StartupRefused("screen_locked"),
+                _ => error,
+            }
+        })
     }
 
     fn resolve_element(
