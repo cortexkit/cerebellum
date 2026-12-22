@@ -1,4 +1,5 @@
-//! The opaque cursors of `messages.list` and `mail_address_new`.
+//! The opaque cursor of `messages.list`, and the permission that this one and
+//! the cursor of `mail_address_new` belong to.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,9 @@ use super::page::Position;
 
 /// Far above the size of any cursor made here.
 const MAX_CURSOR_BYTES: usize = 1024;
+
+/// SHA-256 as unpadded base64.
+pub(super) const GRANT_DIGEST_BYTES: usize = 43;
 
 /// Names one saved permission without revealing it. Saving an address again,
 /// even the same one, is a new permission with another digest.
@@ -22,6 +26,11 @@ impl GrantDigest {
             serde_json::to_vec(&("mail-address-grant-v1", agent_id, address, granted_at_ms))
                 .expect("text and a number serialize");
         Self(URL_SAFE_NO_PAD.encode(Sha256::digest(grant)))
+    }
+
+    /// The digest's text, which has [`GRANT_DIGEST_BYTES`].
+    pub(super) fn bytes(&self) -> &[u8] {
+        self.0.as_bytes()
     }
 }
 
@@ -51,22 +60,4 @@ pub(super) fn decode(grant: &GrantDigest, cursor: &str) -> Option<Position> {
     let bytes = URL_SAFE_NO_PAD.decode(cursor).ok()?;
     let cursor: ListCursor = serde_json::from_slice(&bytes).ok()?;
     (cursor.grant == *grant).then_some(cursor.after)
-}
-
-const NOTICE_VERSION: u8 = 1;
-
-/// The cursor of `mail_address_new` until new mail is counted: only the
-/// permission it belongs to.
-#[derive(Serialize)]
-struct NoticeCursor<'a> {
-    version: u8,
-    grant: &'a GrantDigest,
-}
-
-pub(super) fn encode_notice(grant: &GrantDigest) -> String {
-    let cursor = NoticeCursor {
-        version: NOTICE_VERSION,
-        grant,
-    };
-    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).expect("a cursor serializes"))
 }

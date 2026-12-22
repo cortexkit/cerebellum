@@ -74,7 +74,11 @@ impl Inbox {
         Self {
             worker: MailWorker::start(mail.clone()).unwrap(),
             mail,
-            limits: Limits { page, scan },
+            limits: Limits {
+                page,
+                scan,
+                ..Limits::default()
+            },
             grant: grant(),
             call_end: None,
         }

@@ -238,7 +238,7 @@ async fn the_catalog_row_is_for_automations_only_and_needs_no_fonso() {
 }
 
 #[tokio::test]
-async fn an_automation_gets_the_address_a_cursor_and_no_count_yet() {
+async fn the_first_check_gives_the_address_a_cursor_and_a_count_of_zero() {
     let Some(rig) = automation().await else {
         return;
     };
@@ -251,7 +251,7 @@ async fn an_automation_gets_the_address_a_cursor_and_no_count_yet() {
     );
     // The person's permission is enough: no approval card and no other grant.
     assert_eq!(rig.f.service.opens(), 0);
-    assert_eq!(rig.mail.questions(), [Question::State]);
+    assert_eq!(rig.mail.questions(), [Question::State, Question::Page]);
     let journal = rig.journaled().await;
     assert_eq!(journal.len(), 1);
     assert_eq!(journal[0]["event"], NAME);
@@ -262,6 +262,39 @@ async fn an_automation_gets_the_address_a_cursor_and_no_count_yet() {
 
     let again = rig.ask(json!({"cursor": cursor}), None).await;
     assert_eq!(again, reply);
+}
+
+#[tokio::test]
+async fn new_mail_is_counted_once_and_a_cursor_from_another_permission_starts_over() {
+    let Some(rig) = automation().await else {
+        return;
+    };
+    let first = rig.ask(json!({}), None).await;
+    let now = (crate::wall_clock_ms() / 1_000) as i64;
+    let arrived = |number, address| Message::new("account-a", number, now - 60, address);
+    rig.mail.replace(vec![
+        arrived(11, ADDRESS),
+        arrived(12, NEW_ADDRESS),
+        arrived(13, ADDRESS),
+    ]);
+    let two = rig.ask(json!({"cursor": first["cursor"]}), None).await;
+    assert_eq!((&two["count"], &two["more"]), (&json!(2), &json!(false)));
+    assert!(two.get("reset").is_none());
+    let next = json!({"cursor": two["cursor"]});
+    let none = rig.ask(next.clone(), None).await;
+    assert_eq!(none["count"], 0);
+    let journal = rig.journaled().await;
+    assert_eq!(journal[1]["count"], 2);
+    let export = rig.f.planes.browser.journal_export_for_test().await;
+    assert!(!export.contains(two["cursor"].as_str().unwrap()));
+
+    change(&rig.grants(), Some(NEW_ADDRESS));
+    let reset = rig.ask(next, None).await;
+    assert_eq!(
+        reset,
+        json!({"address": NEW_ADDRESS, "cursor": reset["cursor"], "count": 0,
+            "more": false, "reset": true})
+    );
 }
 
 #[tokio::test]
@@ -526,32 +559,35 @@ async fn a_check_has_ten_seconds_and_a_silent_mail_ends_it_with_a_timeout() {
     let Some(rig) = automation().await else {
         return;
     };
-    let held = rig.mail.hold_next(Question::State);
-    let asked = std::time::Instant::now();
-    let (_, deadline) = tokio::join!(rig.ask(json!({}), None), async {
-        let (_, deadline) = tokio::time::timeout(HANG_GUARD, held.started)
-            .await
-            .unwrap()
-            .unwrap();
-        held.release.send(()).unwrap();
-        deadline
-    });
-    let time = deadline - asked;
-    let ten = std::time::Duration::from_secs(10);
-    assert!(deadline <= std::time::Instant::now() + ten);
-    assert!(time > std::time::Duration::from_secs(9), "{time:?}");
-
-    // The same check with less time left, so that this doesn't wait 10 seconds.
-    let held = rig.mail.hold_next(Question::State);
+    let body = json!({"name": NAME, "arguments": {}});
     let frame = Frame::build(
         FrameType::Request,
         crate::control_flags(),
         FLOW,
         1,
         8,
-        b"{}".to_vec(),
+        serde_json::to_vec(&body).unwrap(),
     )
     .unwrap();
+    assert_eq!(crate::wire::route_limits(&frame, &rig.f.planes).0, 10_000);
+
+    // One question gets less than that, so that several fit into a check.
+    let held = rig.mail.hold_next(Question::State);
+    let asked = std::time::Instant::now();
+    let (_, (started, deadline)) = tokio::join!(rig.ask(json!({}), None), async {
+        let (_, deadline) = tokio::time::timeout(HANG_GUARD, held.started)
+            .await
+            .unwrap()
+            .unwrap();
+        let started = std::time::Instant::now();
+        held.release.send(()).unwrap();
+        (started, deadline)
+    });
+    let four = std::time::Duration::from_secs(4);
+    assert!(deadline >= asked + four && deadline <= started + four);
+
+    // The same check with less time left, so that this doesn't wait 10 seconds.
+    let held = rig.mail.hold_next(Question::State);
     let (writer, mut outgoing) = mpsc::channel(1);
     let facts = rig.f.planes.routes.get(FLOW, 1).unwrap();
     let end = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -590,6 +626,7 @@ async fn an_invalid_input_is_refused_without_repeating_it() {
         .ask(json!({"cursor": "x".repeat(16 * 1024)}), None)
         .await;
     assert_eq!(longest["count"], 0, "{longest}");
+    assert_eq!(longest["reset"], true);
 }
 
 #[tokio::test]

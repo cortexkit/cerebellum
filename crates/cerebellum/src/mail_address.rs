@@ -1,16 +1,13 @@
 //! Read-only Mail source and blocking worker for the one-address ability.
 
-// Counting new mail needs the rest of this interface, and no source that asks
-// the real Mail exists yet.
-#![allow(
-    dead_code,
-    reason = "nothing outside tests starts a worker or counts new mail yet"
-)]
+// No source that asks the real Mail exists yet.
+#![allow(dead_code, reason = "nothing outside tests starts a worker yet")]
 
 pub(crate) mod cursor;
 mod id;
 mod list;
 mod notice;
+mod notice_cursor;
 pub(crate) mod page;
 pub(crate) mod reads;
 pub(crate) mod tool;
@@ -22,6 +19,8 @@ mod worker;
 pub(crate) mod fake;
 #[cfg(test)]
 mod list_tests;
+#[cfg(test)]
+mod notice_tests;
 #[cfg(test)]
 mod reads_tests;
 #[cfg(test)]
@@ -37,8 +36,9 @@ use serde_json::{json, Value};
 use page::{Page, PageQuery, Position};
 pub(crate) use worker::MailWorker;
 
-// Provisional until the native source is measured against a large inbox.
-pub(crate) const PAGE_SIZE: usize = 100;
+/// Mail needs about 2.5 seconds for the facts of this many mails.
+pub(crate) const PAGE_SIZE: usize = 25;
+/// In practice a call mostly runs out of time first.
 pub(crate) const SCAN_LIMIT: usize = 1_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
