@@ -1,0 +1,53 @@
+[
+  {
+    "request": {
+      "method": "permissions.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    },
+    "response": {
+      "grants": [
+        {
+          "agent_id": "settings-agent",
+          "email_scope": {
+            "account": {
+              "address": "Alias@example.org",
+              "mail_account_id": "a"
+            },
+            "computer": "11111111111111111111111111111111",
+            "from": [
+              "Alias@example.org"
+            ],
+            "method": "apple_mail",
+            "recipients": {
+              "kind": "exact",
+              "value": "right@example.net"
+            }
+          },
+          "granted_at_ms": 1000000,
+          "holder": {
+            "agent_id": "settings-agent",
+            "kind": "agent"
+          },
+          "id": "email_rule_00000000000000000000000000000001",
+          "module": "cerebellum",
+          "scope": "email_send",
+          "scope_label": "Send email from this account",
+          "subject_label": "Send email"
+        }
+      ]
+    }
+  },
+  {
+    "request": {
+      "method": "permissions.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    },
+    "response": {
+      "grants": []
+    }
+  }
+]

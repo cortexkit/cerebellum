@@ -33,6 +33,10 @@ fn rig_for(fake: &Fake, preview_once: bool) -> Fixture {
 }
 
 async fn add(f: &Fixture, effect: Effect) -> String {
+    add_for(f, effect, &RecipientScope::Anyone {}).await
+}
+
+async fn add_for(f: &Fixture, effect: Effect, recipients: &RecipientScope) -> String {
     f.planes
         .management
         .email_rules
@@ -44,7 +48,7 @@ async fn add(f: &Fixture, effect: Effect) -> String {
                     mail_account_id: "private-account-id".into(),
                     addresses: vec!["From@EXAMPLE.net".into()],
                 }],
-                recipients: &RecipientScope::Anyone {},
+                recipients,
                 effect,
                 replaces: None,
             },

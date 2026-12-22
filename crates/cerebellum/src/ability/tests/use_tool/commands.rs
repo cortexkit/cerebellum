@@ -510,3 +510,50 @@ async fn denied_turn_on_and_failed_spawn_are_audited_once_by_the_handler() {
     assert_eq!(audited[0]["outcome"], "internal_error");
     no_card_or_read(&f);
 }
+
+/// Sending or drafting an email reads nothing from a personal store, so it
+/// marks nobody. It also leaves alone the mark of an earlier store read.
+#[tokio::test]
+async fn mail_commands_neither_mark_nor_clear_a_personal_read() {
+    let mut f = rig();
+    with_adapter(
+        &mut f,
+        Arc::new(|_, args| {
+            let outcome = match args {
+                cerebellum_ability::app_command::CommandArgs::MailCreateDraft(_) => {
+                    Outcome::Created
+                }
+                cerebellum_ability::app_command::CommandArgs::MailSend(_) => Outcome::Sent,
+            };
+            Box::pin(async move { outcome })
+        }),
+    );
+    seed(&f);
+    f.seed_picks(AGENT, Token::Mail, &["first"]);
+    let run = async |turn: &str| {
+        for (action, status) in [("create_draft", "created"), ("send", "sent")] {
+            let key = format!("{turn}-{action}");
+            // The second request repeats the key, so it gets the first reply again.
+            for _ in 0..2 {
+                let (_, reply) = wire_call(&f, command(action, INPUT, "", Some(&key))).await;
+                assert_eq!(reply["result"]["status"], status, "{reply}");
+            }
+        }
+    };
+    run("before").await;
+    assert_eq!(f.marks("ability-head"), json!([]));
+
+    let (_, read) = f
+        .call(
+            CHANNEL,
+            "@cortexkit/ability-mail",
+            "mailboxes.list",
+            json!({}),
+            None,
+        )
+        .await;
+    assert_eq!(read["result"], json!({"items": []}), "{read}");
+    assert_eq!(f.marks("ability-head"), json!(["desktop_app"]));
+    run("after").await;
+    assert_eq!(f.marks("ability-head"), json!(["desktop_app"]));
+}

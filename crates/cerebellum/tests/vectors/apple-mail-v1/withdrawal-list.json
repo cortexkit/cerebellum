@@ -1,0 +1,202 @@
+[
+  {
+    "request": {
+      "method": "ability_access.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    },
+    "response": {
+      "result": {
+        "abilities": [
+          {
+            "ability": "@cortexkit/ability-calendar",
+            "acts": false,
+            "durable": false,
+            "namespace": "calendar",
+            "operations": [
+              "calendars.list",
+              "events.list",
+              "events.get"
+            ],
+            "state": "none",
+            "title": "Calendar",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-contacts",
+            "acts": false,
+            "durable": false,
+            "namespace": "contacts",
+            "operations": [
+              "groups.list",
+              "contacts.list",
+              "contacts.get"
+            ],
+            "state": "none",
+            "title": "Contacts",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-mail",
+            "acts": false,
+            "durable": false,
+            "namespace": "mail",
+            "operations": [
+              "mailboxes.list",
+              "messages.list",
+              "messages.get"
+            ],
+            "state": "none",
+            "title": "Mail",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-mail-drafts",
+            "acts": true,
+            "durable": false,
+            "message": "Access is off. Apple Mail may still finish an email or draft that was already handed to it.",
+            "namespace": "mail_drafts",
+            "operations": [
+              "create_draft",
+              "send"
+            ],
+            "state": "none",
+            "title": "Apple Mail commands",
+            "version": "1.0.0",
+            "withdrawal": "unconfirmed"
+          },
+          {
+            "ability": "@cortexkit/ability-messages",
+            "acts": false,
+            "durable": false,
+            "namespace": "messages",
+            "operations": [
+              "conversations.list",
+              "messages.list"
+            ],
+            "state": "none",
+            "title": "Messages",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-reminders",
+            "acts": false,
+            "durable": false,
+            "namespace": "reminders",
+            "operations": [
+              "lists.list",
+              "reminders.list",
+              "reminders.get"
+            ],
+            "state": "none",
+            "title": "Reminders",
+            "version": "1.0.0"
+          }
+        ],
+        "grant_items": {
+          "max": 16
+        }
+      }
+    }
+  },
+  {
+    "request": {
+      "method": "ability_access.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    },
+    "response": {
+      "result": {
+        "abilities": [
+          {
+            "ability": "@cortexkit/ability-calendar",
+            "acts": false,
+            "durable": false,
+            "namespace": "calendar",
+            "operations": [
+              "calendars.list",
+              "events.list",
+              "events.get"
+            ],
+            "state": "none",
+            "title": "Calendar",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-contacts",
+            "acts": false,
+            "durable": false,
+            "namespace": "contacts",
+            "operations": [
+              "groups.list",
+              "contacts.list",
+              "contacts.get"
+            ],
+            "state": "none",
+            "title": "Contacts",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-mail",
+            "acts": false,
+            "durable": false,
+            "namespace": "mail",
+            "operations": [
+              "mailboxes.list",
+              "messages.list",
+              "messages.get"
+            ],
+            "state": "none",
+            "title": "Mail",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-mail-drafts",
+            "acts": true,
+            "durable": false,
+            "namespace": "mail_drafts",
+            "operations": [
+              "create_draft",
+              "send"
+            ],
+            "state": "none",
+            "title": "Apple Mail commands",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-messages",
+            "acts": false,
+            "durable": false,
+            "namespace": "messages",
+            "operations": [
+              "conversations.list",
+              "messages.list"
+            ],
+            "state": "none",
+            "title": "Messages",
+            "version": "1.0.0"
+          },
+          {
+            "ability": "@cortexkit/ability-reminders",
+            "acts": false,
+            "durable": false,
+            "namespace": "reminders",
+            "operations": [
+              "lists.list",
+              "reminders.list",
+              "reminders.get"
+            ],
+            "state": "none",
+            "title": "Reminders",
+            "version": "1.0.0"
+          }
+        ],
+        "grant_items": {
+          "max": 16
+        }
+      }
+    }
+  }
+]

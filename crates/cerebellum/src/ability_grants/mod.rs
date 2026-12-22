@@ -152,7 +152,8 @@ struct ProcessState {
     removal_owed: BTreeMap<String, BTreeSet<String>>,
     /// Pairs whose "off" notice is still owed because their withdrawal hasn't
     /// been confirmed, with the generation of the latest one. This is evidence
-    /// for notices, not for authority or for confirming durability.
+    /// for notices, not for authority or for confirming durability. It is lost
+    /// when the process ends, and the notice with it.
     unconfirmed_revokes: BTreeMap<Pair, u64>,
     offers: turn_on::Offers,
     invocations: BTreeMap<Pair, Vec<Weak<tokio::sync::Notify>>>,
@@ -202,7 +203,8 @@ impl ProcessState {
 }
 
 /// The lock serializes reading the current file, comparing stamps and committing
-/// mutations. Keep one store per process. No event transport runs under the lock.
+/// mutations. Keep one store per process. No event transport runs under the lock;
+/// only the "off" notice of a Mail withdrawal is queued there, without waiting.
 pub struct AbilityGrants {
     storage: Filesystem,
     machine_uuid: Option<String>,

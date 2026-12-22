@@ -525,9 +525,9 @@ fn the_latest_withdrawal_owes_the_off_notice_until_it_is_claimed_or_access_is_gr
         save(&store, row());
         let first = revoke().expect("the row was removed");
         let repeat = revoke().expect("the notice is still owed");
-        assert_eq!(store.claim_notice(first.clone()).unwrap(), None);
+        assert_eq!(published(&store, first.clone()), None);
         assert_eq!(
-            store.claim_notice(repeat.clone()).unwrap(),
+            published(&store, repeat.clone()),
             Some(CommittedChange::new(
                 Pair::new(AGENT, ABILITY),
                 AccessState::None,
@@ -535,16 +535,62 @@ fn the_latest_withdrawal_owes_the_off_notice_until_it_is_claimed_or_access_is_gr
             ))
         );
         for spent in [first, repeat] {
-            assert_eq!(store.claim_notice(spent).unwrap(), None);
+            assert_eq!(published(&store, spent), None);
         }
         assert!(revoke().is_none(), "the notice was already published");
 
         save(&store, row());
         let withdrawn = revoke().unwrap();
         save(&store, row());
-        assert_eq!(store.claim_notice(withdrawn).unwrap(), None);
+        assert_eq!(published(&store, withdrawn), None);
         assert!(revoke().is_some());
     }
+}
+
+fn published(store: &AbilityGrants, owed: super::removal::OwedNotice) -> Option<CommittedChange> {
+    let mut published = None;
+    store
+        .publish_notice(owed, |change| published = Some(change))
+        .unwrap();
+    published
+}
+
+#[test]
+fn a_newer_grant_cannot_queue_its_notice_before_the_off_notice() {
+    let home = DataHome::new();
+    let store = home.store(Some(MACHINE));
+    save(&store, row());
+    let (owed, ()) = store
+        .revoke_named_then(
+            AGENT,
+            ABILITY,
+            || Ok::<_, std::convert::Infallible>(Some(())),
+            |_| Default::default(),
+            |_| {},
+            || (),
+        )
+        .unwrap();
+    let queue = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        store
+            .publish_notice(owed.unwrap(), |change| {
+                let (granted, done) = std::sync::mpsc::channel();
+                let (store, queue) = (&store, &queue);
+                scope.spawn(move || {
+                    save(store, row());
+                    queue.lock().unwrap().push(AccessState::Granted);
+                    let _ = granted.send(());
+                });
+                // Give the grant time to overtake if nothing holds it back.
+                let _ = done.recv_timeout(std::time::Duration::from_millis(200));
+                queue.lock().unwrap().push(change.state);
+            })
+            .unwrap();
+    });
+    assert_eq!(
+        queue.into_inner().unwrap(),
+        [AccessState::None, AccessState::Granted]
+    );
 }
 
 #[test]

@@ -505,6 +505,24 @@ fn a_macos_file_keeps_private_messages_names_beside_a_command_permission() {
 }
 
 #[test]
+fn an_installation_record_saves_a_row_exactly_as_the_grant_file_does() {
+    let mut both = messages_row(&["all"]);
+    both.reach.app_commands = super::app_commands::command_row().reach.app_commands;
+    for platform in ALL_PLATFORMS {
+        for row in [messages_row(&["all"]), both.clone()] {
+            let rows = Rows::from([((&row).into(), row.clone())]);
+            let grant_file = rows_json(&encode(&rows, platform)).remove(0);
+            let effect = CatalogRowEffect::Narrow(Box::new(row));
+            let mut saved = effect.saved_form(platform);
+            let record = serde_json::to_value(&saved).unwrap();
+            assert_eq!(record, json!({"Narrow": grant_file}), "{platform:?}");
+            saved.load(platform).unwrap();
+            assert_eq!(saved, effect);
+        }
+    }
+}
+
+#[test]
 fn saving_borrows_every_row_whose_names_do_not_change() {
     use crate::ability_grants::scope_keys::saved_form;
     use std::borrow::Cow;

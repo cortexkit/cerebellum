@@ -188,7 +188,7 @@ pub(crate) async fn handle(
             })
             .or_else(|error| match error {
                 StoreError::HandoffOutstanding => {
-                    Ok(crate::mail_handoffs::unconfirmed_withdrawal())
+                    Ok(crate::mail_handoffs::unconfirmed_rule_removal())
                 }
                 other => Err(other),
             })
@@ -217,7 +217,8 @@ pub(crate) enum StoreError {
     Agent(crate::agent_grants::AgentGrantStoreError),
     EmailRules,
     /// The rule is gone, but a Send it allowed is still being handed to Apple
-    /// Mail. A durable revoke request must stay outstanding.
+    /// Mail, or that call has just timed out. A durable revoke request must
+    /// stay outstanding.
     HandoffOutstanding,
 }
 
@@ -244,7 +245,7 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     let rules = planes
         .management
         .email_rules
-        .list(agent)
+        .list_for_permissions(agent)
         .await
         .map_err(|_| StoreError::EmailRules)?;
     let mut grants: Vec<_> = rows
@@ -328,7 +329,14 @@ pub(crate) async fn revoke(
             })?;
         let outcome = match removal {
             email_rules::Removal::Removed => RevokeOutcome::Revoked,
-            email_rules::Removal::NotFound => RevokeOutcome::NotFound,
+            // Only the revoke feed passes a request time. It delivers a request
+            // again until it is confirmed, so it is told what the request did.
+            email_rules::Removal::RemovedEarlier if requested_at_ms.is_some() => {
+                RevokeOutcome::Revoked
+            }
+            email_rules::Removal::RemovedEarlier | email_rules::Removal::NotFound => {
+                RevokeOutcome::NotFound
+            }
             email_rules::Removal::KeptDenial => RevokeOutcome::CheckRequired,
         };
         return Ok((outcome, false));

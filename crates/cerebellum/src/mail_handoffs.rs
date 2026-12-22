@@ -8,6 +8,11 @@
 //! still held then, the withdrawal is saved and refuses new calls, but nothing
 //! may report it as complete, because that event can still go out.
 //!
+//! A native call that times out has returned, but Mail may still act on the
+//! event it was given. Each withdrawal that was waiting for that call is
+//! reported as unconfirmed once. A later one finds nothing left to wait for and
+//! is confirmed.
+//!
 //! The events that build the unsaved message hold no token. They recheck the
 //! ability grant before each write instead, and the message is deleted when the
 //! grant is gone, so a withdrawal doesn't wait for them.
@@ -35,13 +40,15 @@ const _: () = {
     assert!(SEND_TIMEOUT.as_millis() + 100 <= WAIT.as_millis());
 };
 
-/// The settings reply for a withdrawal that is saved but not settled.
+/// The settings reply for an ability withdrawal that is saved but not settled.
 pub(crate) fn unconfirmed_withdrawal() -> Value {
-    json!({
-        "outcome": "save_unconfirmed",
-        "message": "Access is off. Apple Mail may still finish an email or draft that was already handed to it.",
-    })
+    json!({"outcome": "save_unconfirmed", "message": ACCESS_IS_OFF})
 }
+
+/// Said by an unsettled ability withdrawal, and beside the Mail row for as long
+/// as the call is outstanding, so an app opened later shows the same sentence.
+pub(crate) const ACCESS_IS_OFF: &str =
+    "Access is off. Apple Mail may still finish an email or draft that was already handed to it.";
 
 /// The settings reply for a saved rule that is not settled. The person added a
 /// "Don't allow" rule or narrowed an Allow, so some access may still be on.
@@ -49,6 +56,16 @@ pub(crate) fn unconfirmed_rule() -> Value {
     json!({
         "outcome": "save_unconfirmed",
         "message": "The rule is saved. Apple Mail may still finish an email or draft that was already handed to it.",
+    })
+}
+
+/// The `permissions.revoke` reply for a removed rule that is not settled.
+/// Another rule may still allow the same email, so it doesn't say that access
+/// is off.
+pub(crate) fn unconfirmed_rule_removal() -> Value {
+    json!({
+        "outcome": "save_unconfirmed",
+        "message": "The rule is removed. Apple Mail may still finish an email or draft that was already handed to it.",
     })
 }
 
@@ -76,12 +93,28 @@ impl Signal {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeCall {
+    Outstanding,
+    /// It gave up waiting for Mail's answer.
+    TimedOut,
+    /// It returned with an answer or any other error.
+    #[cfg_attr(
+        not(any(mail_command_worker, all(test, app_commands_reviewed))),
+        allow(dead_code, reason = "only a build that can call Mail ends a call")
+    )]
+    Returned,
+}
+
 struct Entry {
     signal: Signal,
-    /// Set only when the native call has returned.
-    returned: watch::Sender<bool>,
+    /// Leaves `Outstanding` only when the native call has returned.
+    call: watch::Sender<NativeCall>,
     /// What a Send is allowed to do. Saving a draft has no rule scope.
     send: Option<SendHandoff>,
+    /// Allow rules this Send relies on that were removed while it is
+    /// outstanding. Permissions lists them until the call has returned.
+    removed: Mutex<Vec<Rule>>,
 }
 
 /// A token belongs to the blocking Apple Event sender, not the async task
@@ -90,9 +123,29 @@ struct Entry {
 pub(crate) struct Token(Arc<Entry>);
 
 #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+impl Token {
+    /// End the handoff of a native call whose own result was a timeout.
+    pub(crate) fn timed_out(self) {
+        self.0.call.send_replace(NativeCall::TimedOut);
+    }
+}
+
+#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
 impl Drop for Token {
     fn drop(&mut self) {
-        self.0.returned.send_replace(true);
+        self.0.call.send_if_modified(|call| {
+            let outstanding = *call == NativeCall::Outstanding;
+            if outstanding {
+                *call = NativeCall::Returned;
+            }
+            outstanding
+        });
+    }
+}
+
+impl Entry {
+    fn outstanding(&self) -> bool {
+        *self.call.borrow() == NativeCall::Outstanding
     }
 }
 
@@ -104,8 +157,9 @@ impl Registry {
     pub(crate) fn register(&self, agent: &str, signal: Signal, send: Option<SendHandoff>) -> Token {
         let entry = Arc::new(Entry {
             signal,
-            returned: watch::channel(false).0,
+            call: watch::channel(NativeCall::Outstanding).0,
             send,
+            removed: Mutex::default(),
         });
         let mut agents = self.0.lock().unwrap_or_else(|error| error.into_inner());
         agents.retain(|_, entries| {
@@ -123,6 +177,11 @@ impl Registry {
         self.snapshot(Some(agent), |_| true)
     }
 
+    /// Whether a Save or Send for this agent hasn't returned yet.
+    pub(crate) fn outstanding(&self, agent: &str) -> bool {
+        !self.for_agent(agent).entries.is_empty()
+    }
+
     pub(crate) fn for_allow(&self, rule_id: &str) -> Drain {
         self.snapshot(None, |entry| {
             entry
@@ -130,6 +189,31 @@ impl Registry {
                 .as_ref()
                 .is_some_and(|send| send.relies_on(rule_id))
         })
+    }
+
+    /// Keep a removed rule for [`Self::removed_rules`] until every outstanding
+    /// Send that relies on it has returned. Returns whether there is one. The
+    /// rule authorizes nothing: sends are only checked against stored rules.
+    pub(crate) fn keep_listed(&self, rule: &Rule) -> bool {
+        let sends = self.for_allow(&rule.rule_id).entries;
+        for send in &sends {
+            let mut removed = send.removed.lock().unwrap_or_else(|e| e.into_inner());
+            removed.push(rule.clone());
+        }
+        !sends.is_empty()
+    }
+
+    /// The removed rules that an outstanding Send relies on. Several Sends can
+    /// name the same rule.
+    pub(crate) fn removed_rules(&self) -> Vec<Rule> {
+        let sends = self.snapshot(None, |_| true).entries;
+        let removed = |send: &Arc<Entry>| {
+            send.removed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+        sends.iter().flat_map(removed).collect()
     }
 
     pub(crate) fn for_rule_save(
@@ -164,7 +248,8 @@ impl Registry {
             .filter(|(id, _)| agent.is_none_or(|agent| *id == agent))
             .flat_map(|(_, entries)| entries)
             .filter_map(Weak::upgrade)
-            .filter(|entry| matches(entry))
+            // Another withdrawal's wait can keep the entry of an ended call.
+            .filter(|entry| entry.outstanding() && matches(entry))
             .collect();
         Drain {
             entries,
@@ -176,10 +261,11 @@ impl Registry {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an unsettled withdrawal must not be confirmed"]
 pub(crate) enum Settlement {
-    /// Every captured native call has returned.
+    /// Every captured native call has returned, none of them by timing out.
     Settled,
-    /// The wait ran out with a native call still outstanding. Its event can
-    /// still reach Mail, so the withdrawal cannot be reported as complete.
+    /// The wait ran out with a native call still outstanding, or a captured
+    /// call timed out. Mail may still act on that event, so this withdrawal
+    /// cannot be reported as complete.
     Unsettled,
 }
 
@@ -188,21 +274,28 @@ pub(crate) struct Drain {
     cutoff: Instant,
 }
 
-async fn all_returned(entries: Vec<Arc<Entry>>) {
+/// Whether any of the calls timed out, once all of them have returned.
+async fn any_timed_out(entries: Vec<Arc<Entry>>) -> bool {
+    let mut timed_out = false;
     for entry in entries {
-        let _ = entry
-            .returned
+        timed_out |= entry
+            .call
             .subscribe()
-            .wait_for(|returned| *returned)
-            .await;
+            .wait_for(|call| *call != NativeCall::Outstanding)
+            .await
+            .is_ok_and(|call| *call == NativeCall::TimedOut);
     }
+    timed_out
 }
 
 impl Drain {
     /// Resolves once every captured call has returned, however long that
     /// takes. `None` when nothing was captured.
     pub(crate) fn returned(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
-        (!self.entries.is_empty()).then(|| all_returned(self.entries.clone()))
+        let ended = (!self.entries.is_empty()).then(|| any_timed_out(self.entries.clone()))?;
+        Some(async move {
+            ended.await;
+        })
     }
 
     /// Wait up to the cutoff. When it passes, each affected agent's call is
@@ -212,15 +305,42 @@ impl Drain {
         if self.entries.is_empty() {
             return Settlement::Settled;
         }
-        let returned = all_returned(self.entries.clone());
-        if tokio::time::timeout_at(self.cutoff, returned).await.is_ok() {
-            return Settlement::Settled;
+        let ended = any_timed_out(self.entries.clone());
+        match tokio::time::timeout_at(self.cutoff, ended).await {
+            Ok(false) => return Settlement::Settled,
+            Ok(true) => return Settlement::Unsettled,
+            Err(_) => {}
         }
         for entry in &self.entries {
-            if !*entry.returned.borrow() {
+            if entry.outstanding() {
                 entry.signal.0.send_replace(true);
             }
         }
         Settlement::Unsettled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Approvals drops a message that breaks one of these rules, and the
+    /// person then sees none.
+    #[test]
+    fn every_unconfirmed_message_is_one_that_approvals_passes_on() {
+        let bidirectional = |c: char| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        for reply in [
+            unconfirmed_rule_removal(),
+            unconfirmed_withdrawal(),
+            unconfirmed_rule(),
+        ] {
+            let message = reply["message"].as_str().unwrap();
+            assert!((1..=200).contains(&message.chars().count()), "{message}");
+            assert_eq!(message.trim(), message);
+            let refused = |c: char| {
+                c.is_control() || bidirectional(c) || matches!(c, '\u{2028}' | '\u{2029}')
+            };
+            assert!(!message.contains(refused), "{message}");
+        }
     }
 }

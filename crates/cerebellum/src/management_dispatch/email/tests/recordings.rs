@@ -5,7 +5,7 @@ fn exchange(method: &str, params: &Value, response: Value) -> Value {
     json!({"request":{"method":method,"params":params},"response":response})
 }
 
-async fn permissions_list(f: &Setup, params: &Value) -> Value {
+pub(super) async fn permissions_list(f: &Setup, params: &Value) -> Value {
     f.planes
         .routes
         .insert(CHANNEL, EPOCH, reserved("cingulate"));

@@ -214,8 +214,7 @@ async fn an_unsettled_send_is_reported_uncertain_but_never_confirms_the_revoke()
         assert_audit(&f, "uncertain", None).await;
 
         release.send(()).unwrap();
-        let confirmation = crate::grant_revokes::mail_test_feed::revoke(&f.planes, &allow).await;
-        assert_eq!(confirmation["outcome"], "not_found");
+        revoke_allow_from_feed(&f, &allow).await;
         writes(&fake, 1, 0);
         tokio::time::resume();
     }
@@ -262,6 +261,101 @@ async fn an_ability_withdrawal_stays_unconfirmed_until_the_unsent_event_call_ret
         revoke_mail_ability(&f, AGENT, CHANNEL + 1).await;
         assert_eq!(access_changes(&f), Vec::<Value>::new());
     }
+}
+
+/// Pause as [`pause_before_event`] does. Once released, the event call ends by
+/// timing out.
+fn pause_before_timeout(step: Step) -> Paused {
+    let (mut fake, entered, release) = pause_before_event(step);
+    fake.hook = Some(Arc::new(move |actual| {
+        (actual == step).then_some(Change::TimedOut)
+    }));
+    (fake, entered, release)
+}
+
+#[tokio::test]
+async fn an_ability_withdrawal_that_waited_on_a_timed_out_call_is_unconfirmed_once() {
+    for (action, event) in [("create_draft", Save), ("send", Send)] {
+        let (fake, entered, release) = pause_before_timeout(event);
+        let f = rig_for(&fake, false);
+        add(&f, Effect::Allow).await;
+        let mut outgoing = start_command(&f, action).await;
+        tokio::time::timeout(HANG_GUARD, entered.notified())
+            .await
+            .unwrap();
+        let waiting = withdraw_mail_ability(&f, AGENT, CHANNEL + 1);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), waiting.as_mut())
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert_eq!(waiting.await, unconfirmed(), "{action}");
+        assert_eq!(
+            receive(&mut outgoing).await.1["result"]["status"],
+            "uncertain"
+        );
+        revoke_mail_ability(&f, AGENT, CHANNEL + 1).await;
+        assert_eq!(wait_for_access_change(&f).await, [off_notice()]);
+    }
+}
+
+#[tokio::test]
+async fn a_feed_revoke_that_waited_on_a_timed_out_send_is_confirmed_on_the_next_pass() {
+    let (fake, entered, release) = pause_before_timeout(Send);
+    let f = rig_for(&fake, false);
+    let allow = add(&f, Effect::Allow).await;
+    let (_writer, mut outgoing) = start(&f, SEND).await;
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .unwrap();
+    let first = crate::grant_revokes::mail_test_feed::deliver(&f.planes, &allow);
+    tokio::pin!(first);
+    assert!(poll_once(first.as_mut()).await.is_pending());
+    release.send(()).unwrap();
+    assert_eq!(first.await, None, "a timeout was confirmed as a return");
+    assert_eq!(
+        receive(&mut outgoing).await.1["result"]["status"],
+        "uncertain"
+    );
+    revoke_allow_from_feed(&f, &allow).await;
+}
+
+#[tokio::test]
+async fn a_rule_removed_by_the_feed_stays_listed_but_covers_no_new_send() {
+    let (fake, entered, release) = pause_before_event(Send);
+    let f = rig_for(&fake, false);
+    let allow = add(&f, Effect::Allow).await;
+    let rules = &f.planes.management.email_rules;
+    let before = rules.list_for_permissions(Some(AGENT)).await.unwrap();
+    assert_eq!(before.len(), 1);
+    let (_writer, mut outgoing) = start(&f, SEND).await;
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .unwrap();
+    let first = crate::grant_revokes::mail_test_feed::deliver(&f.planes, &allow).await;
+    assert_eq!(first, None);
+    assert_eq!(
+        rules.list_for_permissions(Some(AGENT)).await.unwrap(),
+        before
+    );
+    assert!(rules.list(Some(AGENT)).await.unwrap().is_empty());
+
+    // The same email again has to be approved, which this rig can't ask for.
+    let second = command("send", SEND, "", Some("send-after-removal"));
+    let reply = exchange(&f, raw(CHANNEL, 8, second)).await.1;
+    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+    assert!(!fake.steps().contains(&Send));
+
+    release.send(()).unwrap();
+    revoke_allow_from_feed(&f, &allow).await;
+    assert_eq!(rules.list_for_permissions(Some(AGENT)).await.unwrap(), []);
+    assert_eq!(
+        receive(&mut outgoing).await.1["result"]["status"],
+        "uncertain"
+    );
+    writes(&fake, 1, 0);
 }
 
 #[tokio::test]
@@ -325,6 +419,39 @@ async fn an_unconfirmed_off_notice_is_published_when_the_call_returns_without_a_
     release.send(()).unwrap();
     assert_eq!(wait_for_access_change(&f).await, [off_notice()]);
     // The notice is spent, so repeating the withdrawal publishes nothing.
+    revoke_mail_ability(&f, AGENT, CHANNEL + 1).await;
+    assert_eq!(access_changes(&f), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn an_off_notice_that_finds_the_queue_full_is_lost_but_the_withdrawal_is_confirmed() {
+    let (fake, entered, release) = pause_before_event(Send);
+    let f = rig_for(&fake, false);
+    add(&f, Effect::Allow).await;
+    let _outgoing = start_command(&f, "send").await;
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        withdraw_mail_ability(&f, AGENT, CHANNEL + 1).await,
+        unconfirmed()
+    );
+    let filler = crate::ability_grants::CommittedChange {
+        agent_id: "filler".into(),
+        ability: MAIL_DRAFTS.into(),
+        state: crate::ability_grants::AccessState::Granted,
+        row_removed: false,
+    };
+    while f
+        .planes
+        .calls
+        .events
+        .ability_access_batch(std::slice::from_ref(&filler))
+    {}
+    release.send(()).unwrap();
+    revoke_mail_ability(&f, AGENT, CHANNEL + 1).await;
+    assert!(!access_changes(&f).contains(&off_notice()));
+    // The lost notice is not queued again once there is room.
     revoke_mail_ability(&f, AGENT, CHANNEL + 1).await;
     assert_eq!(access_changes(&f), Vec::<Value>::new());
 }
@@ -425,6 +552,45 @@ async fn a_matching_block_waits_for_a_send_approved_once() {
     release.send(()).unwrap();
     tokio::time::timeout(HANG_GUARD, block).await.unwrap();
     assert!(fake.steps().contains(&Send));
+    assert_eq!(receive(&mut outgoing).await.1["result"]["status"], "sent");
+}
+
+#[tokio::test]
+async fn a_block_waits_for_any_one_recipient_whatever_the_letter_case_of_its_domain() {
+    const TO: &str = r#"{"from":"From@example.net","to":["first@example.org","Other@Example.COM"],"subject":"Subject","body":"Body"}"#;
+    let (fake, paused, release) = pause_before_event(Send);
+    let f = rig_for(&fake, false);
+    add(&f, Effect::Allow).await;
+    let (_writer, mut outgoing) = start(&f, TO).await;
+    tokio::time::timeout(HANG_GUARD, paused.notified())
+        .await
+        .unwrap();
+
+    let mut waiting = Vec::new();
+    for (kind, value, matches) in [
+        ("exact", "first@EXAMPLE.org", true),
+        ("exact", "Other@example.com", true),
+        ("domain", "EXAMPLE.com", true),
+        // The part before the @ keeps its letter case, as for the send itself.
+        ("exact", "other@example.com", false),
+        ("domain", "example.net", false),
+    ] {
+        let recipients = RecipientScope::parse(kind, Some(value)).unwrap();
+        let f = &f;
+        let mut block = Box::pin(async move { add_for(f, Effect::Block, &recipients).await });
+        assert_eq!(
+            poll_once(block.as_mut()).await.is_pending(),
+            matches,
+            "{kind} {value}"
+        );
+        if matches {
+            waiting.push(block);
+        }
+    }
+    release.send(()).unwrap();
+    for block in waiting {
+        tokio::time::timeout(HANG_GUARD, block).await.unwrap();
+    }
     assert_eq!(receive(&mut outgoing).await.1["result"]["status"], "sent");
 }
 
@@ -568,6 +734,18 @@ async fn revoke_mail_ability(f: &Fixture, agent: &str, channel: u16) {
 }
 
 async fn withdraw_mail_ability(f: &Fixture, agent: &str, channel: u16) -> Value {
+    let params = json!({"agent_id": agent, "ability": MAIL_DRAFTS});
+    let reply = settings_call(f, channel, "ability_access.revoke", params).await;
+    assert!(f
+        .store()
+        .snapshot(agent, MAIL_DRAFTS)
+        .unwrap()
+        .row
+        .is_none());
+    reply
+}
+
+async fn settings_call(f: &Fixture, channel: u16, method: &str, params: Value) -> Value {
     use subc_protocol::{peer::OperatorApp, BindIdentity, Principal, RouteTarget};
 
     let mut facts = crate::AcceptedBindFacts::from_bind(
@@ -586,22 +764,74 @@ async fn withdraw_mail_ability(f: &Fixture, agent: &str, channel: u16) -> Value 
         raw(
             channel,
             7,
-            serde_json::to_vec(&json!({
-                "method": "ability_access.revoke",
-                "params": {"agent_id": agent, "ability": MAIL_DRAFTS},
-            }))
-            .unwrap(),
+            serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
         ),
     )
     .await;
     assert_eq!(kind, FrameType::Response);
-    assert!(f
-        .store()
-        .snapshot(agent, MAIL_DRAFTS)
-        .unwrap()
-        .row
-        .is_none());
     reply
+}
+
+/// The `ability_access.list` rows and the Mail Drafts `ability_access.get`
+/// result for one agent.
+async fn read_access(f: &Fixture, agent: &str) -> (Vec<Value>, Value) {
+    let params = json!({"agent_id": agent});
+    let list = settings_call(f, CHANNEL + 1, "ability_access.list", params).await;
+    let params = json!({"agent_id": agent, "ability": MAIL_DRAFTS});
+    let get = settings_call(f, CHANNEL + 1, "ability_access.get", params).await;
+    let rows = list["result"]["abilities"].as_array().unwrap().clone();
+    (rows, get["result"].clone())
+}
+
+#[tokio::test]
+async fn list_and_get_mark_the_mail_row_only_between_a_withdrawal_and_the_end_of_the_call() {
+    for (action, event) in [("create_draft", Save), ("send", Send)] {
+        let (fake, entered, release) = pause_before_event(event);
+        let f = rig_for(&fake, false);
+        add(&f, Effect::Allow).await;
+        let _outgoing = start_command(&f, action).await;
+        tokio::time::timeout(HANG_GUARD, entered.notified())
+            .await
+            .unwrap();
+        // While access is on, an outstanding call is not a withdrawal.
+        let granted = read_access(&f, AGENT).await;
+        assert_eq!(granted.1, json!({"state": "granted"}));
+        assert!(!json!(granted.0).to_string().contains("withdrawal"));
+        let other = read_access(&f, "another-fonso").await;
+
+        assert_eq!(
+            withdraw_mail_ability(&f, AGENT, CHANNEL + 1).await,
+            unconfirmed()
+        );
+        let (rows, get) = read_access(&f, AGENT).await;
+        let message = unconfirmed()["message"].clone();
+        assert_eq!(
+            get,
+            json!({"state": "none", "withdrawal": "unconfirmed", "message": message})
+        );
+        // The other agent has no grants either, so only the mark may differ.
+        let unmarked: Vec<_> = rows
+            .into_iter()
+            .map(|mut row| {
+                let mark = ["withdrawal", "message"]
+                    .map(|member| row.as_object_mut().unwrap().remove(member));
+                let expected = if row["ability"] == MAIL_DRAFTS {
+                    [Some(json!("unconfirmed")), Some(message.clone())]
+                } else {
+                    [None, None]
+                };
+                assert_eq!(mark, expected, "{row}");
+                row
+            })
+            .collect();
+        assert_eq!(unmarked, other.0);
+        assert_eq!(read_access(&f, "another-fonso").await, other);
+
+        release.send(()).unwrap();
+        // The waiting withdrawal is confirmed once the call has ended.
+        revoke_mail_ability(&f, AGENT, CHANNEL + 1).await;
+        assert_eq!(read_access(&f, AGENT).await, other, "{action}");
+    }
 }
 
 #[tokio::test]

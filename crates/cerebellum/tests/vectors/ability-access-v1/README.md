@@ -53,7 +53,11 @@ readers are unaffected. `list.unavailable` is recorded on Linux with the key
 set (`reach_unenforceable` only occurs on Linux, and `ability_host_unavailable`
 would mask the other codes when the key is unset); `list.unavailable-host` is
 recorded with the key unset.
-`get` still returns only `state` in its result.
+`get` returns only `state` in its result. The one exception, in both `get` and
+`list`, is Mail Drafts: while Apple Mail may still finish a draft or email
+handed to it before access was turned off, its row also has
+`withdrawal: "unconfirmed"` and a `message` for the person beside
+`state: "none"`. See `../apple-mail-v1/withdrawal-list.json`.
 
 Each section in a successful `choices` reply includes `item_noun`, a lowercase
 singular noun with no article. Use it to name a list that still needs a choice,
@@ -150,4 +154,6 @@ records a confirmation withdrawn while `grant` is still live;
 
 `ability-turn-on.json` is the Cingulate card request, not a management call.
 `ability_access_changed.json` shows the grant and revoke event notices, with
-their message IDs masked.
+their message IDs masked. A notice is a hint that can get lost: Cerebellum
+doesn't send it again after a full queue, an unreachable bus or a restart. Read
+`list` or `get` for the state.

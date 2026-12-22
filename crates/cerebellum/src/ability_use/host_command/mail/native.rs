@@ -127,7 +127,12 @@ impl Adapter for Native {
         let process = self.process(time)?;
         let mut refused = None;
         let result = time.native(|window| {
-            process.save(target, window, || record_refusal(issue(), &mut refused))
+            end_with_result(|handoff| {
+                process.save(target, window, || {
+                    *handoff = Some(record_refusal(issue(), &mut refused)?);
+                    Ok(())
+                })
+            })
         });
         refused.map_or(result, Err)
     }
@@ -142,9 +147,14 @@ impl Adapter for Native {
         let mut refused = None;
         let result = time.native(|window| {
             let refused = &mut refused;
-            process.send(target, window, move || {
-                let issue = record_refusal(prepare(), refused)?;
-                Ok(move || record_refusal(issue(), refused))
+            end_with_result(|handoff| {
+                process.send(target, window, move || {
+                    let issue = record_refusal(prepare(), refused)?;
+                    Ok(move || {
+                        *handoff = Some(record_refusal(issue(), refused)?);
+                        Ok(())
+                    })
+                })
             })
         });
         refused.map_or(result, Err)
@@ -160,6 +170,22 @@ impl Adapter for Native {
         let process = self.process(time)?;
         time.native(|window| process.delete(target, window))
     }
+}
+
+/// Keep the handoff of a Save or Send until its native call has returned, and
+/// end it with that call's own result. Only the call's transport status says
+/// that it timed out. A timeout reported inside Mail's reply is an answer.
+fn end_with_result<T>(
+    call: impl FnOnce(&mut Option<super::Token>) -> Result<T, NativeError>,
+) -> Result<T, NativeError> {
+    // errAETimeout: no reply arrived in time. Mail keeps the event.
+    const TIMED_OUT: NativeError = NativeError::Transport(-1712);
+    let mut handoff = None;
+    let result = call(&mut handoff);
+    if let (Some(handoff), Err(TIMED_OUT)) = (handoff, &result) {
+        handoff.timed_out();
+    }
+    result
 }
 
 fn record_refusal<T>(
@@ -201,6 +227,34 @@ mod tests {
         ));
         assert!(matches!(adapter.make(&mut window), Err(MailError::Failed)));
         assert_eq!(window.spent, Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn only_a_native_timeout_leaves_a_waiting_withdrawal_unconfirmed_once() {
+        use crate::mail_handoffs::{Registry, Settlement, Signal};
+
+        for (result, expected) in [
+            (Err(NativeError::Transport(-1712)), Settlement::Unsettled),
+            (Err(NativeError::Reply(-1712)), Settlement::Settled),
+            (Err(NativeError::Transport(-600)), Settlement::Settled),
+            (Err(NativeError::ObjectGone), Settlement::Settled),
+            (Ok(()), Settlement::Settled),
+        ] {
+            let registry = Registry::default();
+            let mut waiting = None;
+            let returned = end_with_result(|handoff| {
+                *handoff = Some(registry.register("agent", Signal::default(), None));
+                waiting = Some(registry.for_agent("agent"));
+                result
+            });
+            assert_eq!(returned, result);
+            assert_eq!(waiting.unwrap().wait().await, expected, "{result:?}");
+            assert_eq!(
+                registry.for_agent("agent").wait().await,
+                Settlement::Settled,
+                "{result:?}"
+            );
+        }
     }
 
     #[test]

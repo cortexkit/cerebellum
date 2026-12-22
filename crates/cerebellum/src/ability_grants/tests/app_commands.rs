@@ -153,6 +153,9 @@ fn legacy_grant_bytes_and_floor_stay_unchanged_until_a_command_grant() {
     assert_eq!(read_floors(&floor).unwrap()["ability-grants"], 2);
 }
 
+/// An early Mail build could have saved a command row in a format 1 file. Such
+/// a file is refused rather than converted: every computer that ran one was
+/// checked, and none had saved such a row.
 #[test]
 fn version_one_with_a_command_row_is_malformed_even_for_a_legacy_row_lookup() {
     let home = DataHome::new();
@@ -423,7 +426,10 @@ fn an_owed_off_notice_is_not_published_once_an_unconfirmed_batch_is_visible() {
         drop(unsynced);
         let on = store.snapshot(AGENT, &command.ability).unwrap().row;
         assert_eq!(on.is_some(), visible);
-        let notice = store.claim_notice(owed.unwrap()).unwrap();
-        assert_eq!(notice.is_some(), !visible);
+        let mut notices = Vec::new();
+        store
+            .publish_notice(owed.unwrap(), |change| notices.push(change))
+            .unwrap();
+        assert_eq!(notices.is_empty(), visible);
     }
 }
