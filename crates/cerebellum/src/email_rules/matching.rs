@@ -14,7 +14,10 @@ pub(crate) struct SendScope<'a> {
     pub(crate) recipients: &'a [String],
 }
 
-pub(crate) struct CoveredSend {
+/// The scope of one Send at its last permission check. A Block that matches it
+/// governs the Send even if the person approved it once, so every Send carries
+/// a scope; `allows` is empty when an approval, not a rule, let it go ahead.
+pub(crate) struct SendHandoff {
     computer: ComputerId,
     mail_account_id: String,
     sender: String,
@@ -22,7 +25,22 @@ pub(crate) struct CoveredSend {
     allows: Vec<String>,
 }
 
-impl CoveredSend {
+impl SendHandoff {
+    #[cfg(all(test, app_commands_reviewed))]
+    pub(crate) fn for_test(rule: &Rule, allows: &[&str]) -> Self {
+        Self {
+            computer: rule.computer.clone(),
+            mail_account_id: rule.account.mail_account_id.clone(),
+            sender: rule.account.address.clone(),
+            recipients: vec!["right@example.net".into()],
+            allows: allows.iter().map(|id| (*id).into()).collect(),
+        }
+    }
+
+    pub(crate) fn covered(&self) -> bool {
+        !self.allows.is_empty()
+    }
+
     pub(crate) fn relies_on(&self, rule_id: &str) -> bool {
         self.allows.iter().any(|id| id == rule_id)
     }
@@ -293,7 +311,7 @@ impl Store {
         if Instant::now() >= cutoff {
             return Err(Refusal::Expired);
         }
-        if state.recovery.is_some() {
+        if state.recovery.is_some() || store(owner).storage.must_rewrite() {
             return Err(Refusal::RulesUnavailable);
         }
         let memory = state.memory.clone();
@@ -390,9 +408,9 @@ impl CommitRules<'_> {
         scope: SendScope<'_>,
         marked: &MarkedRules,
         current_self: Option<&ComputerId>,
-    ) -> Result<Option<CoveredSend>, Refusal> {
+    ) -> Result<SendHandoff, Refusal> {
         let allows = self.live_allows(scope, &marked.computer, current_self)?;
-        match &marked.path {
+        let allows = match &marked.path {
             MarkedPath::Covered(before) => {
                 let allows: Vec<_> = allows
                     .into_iter()
@@ -401,25 +419,25 @@ impl CommitRules<'_> {
                 if allows.is_empty() {
                     return Err(Refusal::Withdrawn);
                 }
-                Ok(Some(CoveredSend {
-                    computer: marked.computer.clone(),
-                    mail_account_id: scope.mail_account_id.into(),
-                    sender: scope.sender.into(),
-                    recipients: scope.recipients.to_vec(),
-                    allows,
-                }))
+                allows
             }
             MarkedPath::Consumed { id, state } => {
                 let pending = self.pending_review(scope, &marked.computer, id)?;
-                if pending.state.same_channel(state)
-                    && *pending.state.borrow() == ReviewState::Consumed
+                if !pending.state.same_channel(state)
+                    || *pending.state.borrow() != ReviewState::Consumed
                 {
-                    Ok(None)
-                } else {
-                    Err(Refusal::Withdrawn)
+                    return Err(Refusal::Withdrawn);
                 }
+                Vec::new()
             }
-        }
+        };
+        Ok(SendHandoff {
+            computer: marked.computer.clone(),
+            mail_account_id: scope.mail_account_id.into(),
+            sender: scope.sender.into(),
+            recipients: scope.recipients.to_vec(),
+            allows,
+        })
     }
 
     fn live_allows(

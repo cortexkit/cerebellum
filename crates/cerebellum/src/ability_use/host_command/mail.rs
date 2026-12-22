@@ -366,7 +366,7 @@ impl<A: Adapter> Work<A> {
 
     fn construct(&mut self, context: &Context, sender: &Sender) -> Result<Vec<Account>, Refusal> {
         context.check_pre_make()?;
-        self.make_and_set(sender, || context.check_running())?;
+        self.make_and_set(sender, || context.check_before_write())?;
         context.check_running()?;
         self.read_back(sender)?;
         context.check_running()?;
@@ -376,8 +376,9 @@ impl<A: Adapter> Work<A> {
     fn make_and_set(
         &mut self,
         sender: &Sender,
-        check_running: impl Fn() -> Result<(), Refusal>,
+        check_before_write: impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
+        check_before_write()?;
         if self
             .budget
             .available(A::DELETE_TIMEOUT + DELETE_START_MARGIN)
@@ -409,7 +410,7 @@ impl<A: Adapter> Work<A> {
         )
         .chain([Set::SignatureNone]);
         for field in fields {
-            check_running()?;
+            check_before_write()?;
             let target = self.message.as_mut().expect("constructed message");
             self.budget
                 .event(A::DELETE_TIMEOUT + DELETE_START_MARGIN, |time| {
@@ -544,9 +545,15 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
     }
     .await;
     // Keep ownership of the one message while the arbiter can detach its route.
-    let worker = tokio::task::spawn_blocking(move || match save {
-        Ok((sender, mark)) => work.save(&sender, mark),
-        Err(refusal) => work.cleanup(refusal),
+    // The context also keeps the agent's call counted as running until the
+    // native work ends, even if the call has already answered `uncertain`.
+    let worker_context = Arc::clone(&context);
+    let worker = tokio::task::spawn_blocking(move || {
+        let _context = worker_context;
+        match save {
+            Ok((sender, mark)) => work.save(&sender, mark),
+            Err(refusal) => work.cleanup(refusal),
+        }
     });
     let result = tokio::select! {
         biased;

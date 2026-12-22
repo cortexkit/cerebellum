@@ -6,7 +6,7 @@ use std::sync::{
 use tokio::time::{timeout_at, Instant};
 
 use crate::{
-    email_rules::matching::CoveredSend, mail_handoffs::Token, terminal_arbiter::MutationDenied,
+    email_rules::matching::SendHandoff, mail_handoffs::Token, terminal_arbiter::MutationDenied,
     AcceptedBindFacts, RouteBindings, TerminalArbiter, TerminalCause,
 };
 
@@ -54,6 +54,15 @@ impl Context {
             return Err(Refusal::new("withdrawn"));
         }
         Ok(())
+    }
+
+    /// Also refuse once the ability is off, so building a message stops at the
+    /// next event after a withdrawal.
+    pub(super) fn check_before_write(&self) -> Result<(), Refusal> {
+        self.check_running()?;
+        self.guard
+            .check_grant()
+            .map_err(|_| Refusal::new("withdrawn"))
     }
 
     pub(super) fn check_running(&self) -> Result<(), Refusal> {
@@ -201,7 +210,7 @@ impl IssueCommit {
     pub(super) fn issue(
         self,
         cutoff: Instant,
-        covered: Option<CoveredSend>,
+        send: Option<SendHandoff>,
     ) -> Result<Token, Refusal> {
         self.0
             .guard
@@ -211,7 +220,7 @@ impl IssueCommit {
                 Ok(self
                     .0
                     .handoffs
-                    .register(agent, self.0.handoff.clone(), covered))
+                    .register(agent, self.0.handoff.clone(), send))
             })
             .map_err(|_| Refusal::new("withdrawn"))?
     }

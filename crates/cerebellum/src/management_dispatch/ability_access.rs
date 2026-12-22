@@ -25,6 +25,7 @@ use crate::ability_grants::{
     turn_on::AbilityVersion,
     AccessState, GrantRow, NamedResolution, StoreError,
 };
+use crate::mail_handoffs::Settlement;
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface, TerminalArbiter};
 
 pub(crate) use listing::{listed_abilities, ListView};
@@ -513,7 +514,7 @@ async fn dispatch(
                     .for_agent(params.agent_id)
             })
         };
-        let (state, drain) = {
+        let (owed, drain) = {
             let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
             if let Some(catalog) = catalog.filter(|catalog| catalog.installed(params.ability)) {
                 let (change, drain) =
@@ -524,7 +525,7 @@ async fn dispatch(
                         catalog.revoked(params.agent_id, params.ability)?;
                     }
                 }
-                (AccessState::None, drain)
+                (None, drain)
             } else {
                 store.revoke_named_then(
                     params.agent_id,
@@ -537,9 +538,29 @@ async fn dispatch(
             }
         };
         if let Some(drain) = drain {
-            drain.wait().await;
+            // A repeat withdrawal may never come, and this request may end
+            // during its wait, so the notice also has its own unbounded wait.
+            // It only publishes the notice; it confirms nothing.
+            if let (Some(owed), Some(returned)) = (&owed, drain.returned()) {
+                let (store, owed) = (Arc::clone(store), owed.clone());
+                let calls = Arc::clone(&planes.calls);
+                tokio::spawn(async move {
+                    returned.await;
+                    if let Ok(Some(change)) = store.claim_notice(owed) {
+                        calls.events.ability_access_changed(change);
+                    }
+                });
+            }
+            if drain.wait().await == Settlement::Unsettled {
+                return Ok(Some(crate::mail_handoffs::unconfirmed_reply()));
+            }
         }
-        return Ok(Some(json!({"result": {"state": state.as_str()}})));
+        if let Some(owed) = owed {
+            store.claim_notice(owed)?.into_iter().for_each(publish);
+        }
+        return Ok(Some(
+            json!({"result": {"state": AccessState::None.as_str()}}),
+        ));
     }
 
     if crate::ability::app_command_ability_hidden(

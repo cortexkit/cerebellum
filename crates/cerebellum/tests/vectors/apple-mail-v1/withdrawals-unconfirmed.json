@@ -1,0 +1,52 @@
+[
+  {
+    "request": {
+      "method": "permissions.revoke",
+      "params": {
+        "id": "email_rule_00000000000000000000000000000001"
+      }
+    },
+    "response": {
+      "message": "Access is off. Apple Mail may still finish an email or draft that was already handed to it.",
+      "outcome": "save_unconfirmed"
+    }
+  },
+  {
+    "request": {
+      "method": "email_rules.add",
+      "params": {
+        "accounts": [
+          {
+            "addresses": [
+              "Alias@example.org"
+            ],
+            "mail_account_id": "a"
+          }
+        ],
+        "agent_id": "settings-agent",
+        "effect": "block",
+        "recipients": {
+          "kind": "exact",
+          "value": "right@example.net"
+        }
+      }
+    },
+    "response": {
+      "message": "Access is off. Apple Mail may still finish an email or draft that was already handed to it.",
+      "outcome": "save_unconfirmed"
+    }
+  },
+  {
+    "request": {
+      "method": "ability_access.revoke",
+      "params": {
+        "ability": "@cortexkit/ability-mail-drafts",
+        "agent_id": "settings-agent"
+      }
+    },
+    "response": {
+      "message": "Access is off. Apple Mail may still finish an email or draft that was already handed to it.",
+      "outcome": "save_unconfirmed"
+    }
+  }
+]

@@ -10,7 +10,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time::Instant};
 
-use crate::{email_rules, permissions, Planes};
+use crate::{
+    email_rules,
+    mail_handoffs::{Drain, Settlement},
+    permissions, Planes,
+};
 
 mod transport;
 #[cfg(not(test))]
@@ -231,6 +235,15 @@ async fn run(transport: impl Transport, planes: Planes, gauges: &Gauges) {
     }
 }
 
+/// Ending the read with an error keeps the event unacknowledged, so the server
+/// delivers it again.
+async fn settled(drain: Drain) -> BusResult<()> {
+    match drain.wait().await {
+        Settlement::Settled => Ok(()),
+        Settlement::Unsettled => Err(()),
+    }
+}
+
 async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> BusResult<()> {
     let store = planes.management.agent_grants();
     let handoffs = &planes.management.email_rules.handoffs;
@@ -239,7 +252,8 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
     if store.revoke_drain.draining() && bounded(reader.empty()).await? {
         // Starting the revoke drain closes admission for covered Send calls.
         // Reopen admission only after the already-admitted sends have settled.
-        handoffs.covered().wait().await;
+        // If one hasn't, keep admission closed and check again after the backoff.
+        settled(handoffs.covered()).await?;
         store.revoke_drain.finish();
         gauges.drained.fetch_add(1, Relaxed);
     }
@@ -256,8 +270,9 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
     let Some(event) = delivery.revoke() else {
         gauges.invalid.fetch_add(1, Relaxed);
         store.revoke_drain.unapplied();
-        // A malformed delivery cannot identify which agent lost access.
-        handoffs.covered().wait().await;
+        // A malformed delivery cannot identify which agent lost access. Leave it
+        // to be delivered again while any covered send is still outstanding.
+        settled(handoffs.covered()).await?;
         // Terminate to make progress on valid records, but don't reopen the
         // gate: the malformed record could have revoked a remembered grant.
         return bounded(delivery.term()).await;

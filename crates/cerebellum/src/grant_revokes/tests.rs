@@ -327,6 +327,62 @@ async fn planes_with_email_rule(
     (planes, rule)
 }
 
+#[cfg(app_commands_reviewed)]
+#[tokio::test(start_paused = true)]
+async fn an_outstanding_covered_send_keeps_the_startup_drain_and_a_malformed_delivery_open() {
+    use crate::{email_rules::matching::SendHandoff, mail_handoffs::Signal};
+
+    for malformed in [false, true] {
+        let (planes, rule) =
+            planes_with_email_rule(crate::email_rules::Effect::Allow, Default::default()).await;
+        let handoffs = &planes.management.email_rules.handoffs;
+        let outstanding = handoffs.register(
+            "agent",
+            Signal::default(),
+            Some(SendHandoff::for_test(&rule, &[&rule.rule_id])),
+        );
+        let drain = &planes.management.agent_grants().revoke_drain;
+        let mut bus = FakeBus::default();
+        let gauges = Gauges::default();
+        if malformed {
+            bus.0.lock().unwrap().body = Some(b"{not a revoke".to_vec());
+        } else {
+            drain.begin();
+        }
+        // Every pass waits again; none may treat its cutoff as settled.
+        for _ in 0..2 {
+            let pass = read_one(&mut bus, &planes, &gauges);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), pass).await,
+                Ok(Err(())),
+                "the feed went on over an outstanding Send"
+            );
+            assert!(!drain.ready());
+            assert_eq!(gauges.drained.load(Relaxed), 0);
+            let state = bus.0.lock().unwrap();
+            assert!(state.calls.is_empty());
+            assert_eq!(state.body.is_some(), malformed);
+        }
+        drop(outstanding);
+        if malformed {
+            read_one(&mut bus, &planes, &gauges).await.unwrap();
+            assert_eq!(bus.0.lock().unwrap().calls, ["term"]);
+            assert!(
+                !drain.ready(),
+                "a malformed revoke keeps covered sends shut"
+            );
+        } else {
+            // The feed then waits for the next event, which never comes.
+            let next = read_one(&mut bus, &planes, &gauges);
+            assert!(tokio::time::timeout(Duration::from_secs(1), next)
+                .await
+                .is_err());
+            assert!(drain.ready());
+            assert_eq!(gauges.drained.load(Relaxed), 1);
+        }
+    }
+}
+
 /// The sample event addressed to `grant_id` in this module, with `check` set
 /// to the given JSON value, or removed when it is `None`.
 fn revoke_event(sample: &[u8], grant_id: &str, check: Option<Value>) -> Vec<u8> {

@@ -50,7 +50,7 @@ fn published_preview_vectors_are_unchanged() {
     }
 }
 
-fn filed(f: &Fixture) -> Value {
+pub(super) fn filed(f: &Fixture) -> Value {
     f.service
         .calls()
         .into_iter()
@@ -59,7 +59,7 @@ fn filed(f: &Fixture) -> Value {
         .1
 }
 
-fn requester_approve(card: &Value, surface: &str) -> Value {
+pub(super) fn requester_approve(card: &Value, surface: &str) -> Value {
     let vectors = vector(ONCE, surface);
     let mut record = vectors["new_reader"]["requester_get"]["reply"]["result"].clone();
     assert_eq!(record["state"], "answered");
@@ -71,7 +71,7 @@ fn requester_approve(card: &Value, surface: &str) -> Value {
     record
 }
 
-fn scripted_file(f: &Fixture) -> (oneshot::Receiver<()>, oneshot::Sender<Value>) {
+pub(super) fn scripted_file(f: &Fixture) -> (oneshot::Receiver<()>, oneshot::Sender<Value>) {
     let v = vector(ONCE, "local-desktop.json");
     f.service.then(
         REQUEST,

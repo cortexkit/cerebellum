@@ -184,6 +184,10 @@ pub(crate) async fn handle(
                     json!({"outcome":outcome})
                 }
             })
+            .or_else(|error| match error {
+                StoreError::HandoffOutstanding => Ok(crate::mail_handoffs::unconfirmed_reply()),
+                other => Err(other),
+            })
     };
     match result {
         Ok(reply) => crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await,
@@ -208,6 +212,9 @@ pub(crate) async fn handle(
 pub(crate) enum StoreError {
     Agent(crate::agent_grants::AgentGrantStoreError),
     EmailRules,
+    /// The rule is gone, but a Send it allowed is still being handed to Apple
+    /// Mail. A durable revoke request must stay outstanding.
+    HandoffOutstanding,
 }
 
 impl StoreError {
@@ -218,6 +225,9 @@ impl StoreError {
                 store.store_error_detail(error)
             ),
             Self::EmailRules => "the email rule store is unavailable".into(),
+            Self::HandoffOutstanding => {
+                "a withdrawn send is still being handed to Apple Mail".into()
+            }
         }
     }
 }
@@ -308,7 +318,10 @@ pub(crate) async fn revoke(
             .email_rules
             .revoke_checked(id, check)
             .await
-            .map_err(|_| StoreError::EmailRules)?;
+            .map_err(|error| match error {
+                email_rules::Error::HandoffOutstanding => StoreError::HandoffOutstanding,
+                _ => StoreError::EmailRules,
+            })?;
         let outcome = match removal {
             email_rules::Removal::Removed => RevokeOutcome::Revoked,
             email_rules::Removal::NotFound => RevokeOutcome::NotFound,

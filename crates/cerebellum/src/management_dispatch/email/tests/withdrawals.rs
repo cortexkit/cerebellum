@@ -1,0 +1,109 @@
+use super::*;
+use crate::{
+    email_rules::matching::SendHandoff,
+    mail_handoffs::{Signal, Token},
+    test_support::mail_vectors,
+};
+
+impl Setup {
+    /// Keep one Send outstanding, as if its Apple Event call never returned.
+    fn outstanding_send(&self, rule: &email_rules::Rule, allows: &[&str]) -> Token {
+        self.planes.management.email_rules.handoffs.register(
+            AGENT,
+            Signal::default(),
+            Some(SendHandoff::for_test(rule, allows)),
+        )
+    }
+
+    async fn revoke_rule(&self, id: &str) -> Value {
+        self.planes
+            .routes
+            .insert(CHANNEL, EPOCH, reserved("cingulate"));
+        let reply = self
+            .call(crate::permissions::REVOKE, json!({"id":id}))
+            .await;
+        self.planes.routes.insert(CHANNEL, EPOCH, desktop());
+        reply
+    }
+}
+
+fn unconfirmed() -> Value {
+    json!({
+        "outcome":"save_unconfirmed",
+        "message":"Access is off. Apple Mail may still finish an email or draft that was already handed to it."
+    })
+}
+
+fn exchange(method: &str, params: &Value, response: &Value) -> Value {
+    json!({"request":{"method":method,"params":params},"response":response})
+}
+
+async fn allow(f: &Setup) -> email_rules::Rule {
+    let (writer, mut outgoing) = mpsc::channel(8);
+    f.start(&writer, RULES_ADD, add("allow")).await;
+    f.approve(confirmation(&mut outgoing).await);
+    serde_json::from_value(reply(&mut outgoing).await["result"]["rules"][0].clone()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_withdrawals_are_unconfirmed_while_a_mail_call_is_outstanding() {
+    let mut samples = Vec::new();
+
+    let f = Setup::new(Some(true), true);
+    let rule = allow(&f).await;
+    let outstanding = f.outstanding_send(&rule, &[&rule.rule_id]);
+    let response = f.revoke_rule(&rule.rule_id).await;
+    assert_eq!(response, unconfirmed());
+    assert!(f.rows().await.is_empty(), "the withdrawal was not saved");
+    // Asking again does not turn the outstanding call into a confirmation.
+    assert_eq!(f.revoke_rule(&rule.rule_id).await, unconfirmed());
+    drop(outstanding);
+    assert_eq!(
+        f.revoke_rule(&rule.rule_id).await,
+        json!({"outcome":"not_found"})
+    );
+    samples.push(exchange(
+        crate::permissions::REVOKE,
+        &json!({"id":"email_rule_00000000000000000000000000000001"}),
+        &response,
+    ));
+
+    // A Block matches a Send whether or not an Allow covered it.
+    for covered in [true, false] {
+        let f = Setup::new(Some(true), true);
+        let rule = allow(&f).await;
+        let ids = [rule.rule_id.as_str()];
+        let outstanding = f.outstanding_send(&rule, if covered { &ids } else { &[] });
+        let response = f.call(RULES_ADD, add("block")).await;
+        assert_eq!(response, unconfirmed());
+        assert_eq!(f.rows().await.len(), 2, "the Block was not saved");
+        drop(outstanding);
+        let saved = f.call(RULES_ADD, add("block")).await;
+        assert_eq!(saved["result"]["rules"][0]["effect"], "block");
+        if covered {
+            samples.push(exchange(RULES_ADD, &add("block"), &response));
+        }
+    }
+
+    // Replacing an Allow with a narrower one withdraws the old one.
+    let f = Setup::new(Some(true), true);
+    let rule = allow(&f).await;
+    let _outstanding = f.outstanding_send(&rule, &[&rule.rule_id]);
+    let mut narrower = add("allow");
+    narrower["recipients"]["value"] = json!("other@example.net");
+    narrower["replaces"] = json!(rule.rule_id);
+    let (writer, mut outgoing) = mpsc::channel(8);
+    f.start(&writer, RULES_ADD, narrower).await;
+    f.approve(confirmation(&mut outgoing).await);
+    assert_eq!(reply(&mut outgoing).await, unconfirmed());
+    let rows = f.rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0].rule_id, rule.rule_id);
+
+    let params = json!({"agent_id":AGENT,"ability":crate::ability::MAIL_DRAFTS});
+    let response = f.call(ability_access::REVOKE, params.clone()).await;
+    assert_eq!(response, unconfirmed());
+    samples.push(exchange(ability_access::REVOKE, &params, &response));
+
+    mail_vectors::recording("withdrawals-unconfirmed.json", &json!(samples));
+}

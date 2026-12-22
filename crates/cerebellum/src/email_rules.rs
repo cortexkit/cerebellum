@@ -7,6 +7,8 @@ use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use crate::mail_handoffs::{Drain, Settlement};
+
 mod computer;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 pub(crate) mod matching;
@@ -50,6 +52,13 @@ fn random_id(prefix: &str) -> Result<String, Error> {
         write!(id, "{byte:02x}").expect("writing to String cannot fail");
     }
     Ok(id)
+}
+
+async fn settle(drain: Drain) -> Result<(), Error> {
+    match drain.wait().await {
+        Settlement::Settled => Ok(()),
+        Settlement::Unsettled => Err(Error::HandoffOutstanding),
+    }
 }
 
 /// Whether a rule lets an agent send or blocks it.
@@ -140,6 +149,9 @@ pub(crate) enum Error {
     Unavailable,
     RuleUnknown,
     Stopped,
+    /// The change is saved and refuses new sends, but a Send it withdraws is
+    /// still being handed to Apple Mail.
+    HandoffOutstanding,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,7 +231,7 @@ impl Store {
     pub(crate) fn isolated_disk(path: std::path::PathBuf) -> Self {
         use cerebellum_core::format_floor::{FormatFloor, FORMAT_FLOOR_FILE};
         let floor = FormatFloor::at(path.with_file_name(FORMAT_FLOOR_FILE));
-        Self::new(Storage::Filesystem { path, floor })
+        Self::new(Storage::at(path, floor))
     }
 
     pub(crate) async fn list(&self, agent: Option<&str>) -> Result<Vec<Rule>, Error> {
@@ -347,7 +359,7 @@ impl Store {
             &created,
         );
         drop(state);
-        drain.wait().await;
+        settle(drain).await?;
         Ok(created)
     }
 
@@ -366,11 +378,12 @@ impl Store {
                 // Only a directory sync lets us confirm that absence.
                 self.storage.sync_present_store()?;
             }
-            // A concurrent revoke may have removed the Allow but not yet
-            // finished waiting for the Send it covered.
+            // An earlier revoke may have removed the Allow while the Send it
+            // covered was still being handed over. That Send may still be
+            // outstanding, so the rule's absence alone confirms nothing.
             let drain = self.handoffs.for_allow(id);
             drop(state);
-            drain.wait().await;
+            settle(drain).await?;
             return Ok(Removal::NotFound);
         };
         if rows[index].effect == Effect::Block && check != DenialCheck::Device {
@@ -391,7 +404,7 @@ impl Store {
         let drain = (removed.effect == Effect::Allow).then(|| self.handoffs.for_allow(id));
         drop(state);
         if let Some(drain) = drain {
-            drain.wait().await;
+            settle(drain).await?;
         }
         Ok(Removal::Removed)
     }

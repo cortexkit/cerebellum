@@ -34,6 +34,15 @@ struct Lookup<T, E> {
     changes: Vec<CommittedChange>,
 }
 
+/// The "off" notice of a withdrawal that is saved but may still be waiting for
+/// Mail. Publish it through [`AbilityGrants::claim_notice`] once it settles.
+#[derive(Clone)]
+#[must_use = "the withdrawal's notice has not been published"]
+pub(crate) struct OwedNotice {
+    change: CommittedChange,
+    generation: u64,
+}
+
 struct Removal {
     pending_agents: BTreeSet<String>,
     changes: Vec<CommittedChange>,
@@ -71,19 +80,42 @@ impl AbilityGrants {
         ability: &str,
         resolve: impl FnOnce() -> Result<Option<T>, E>,
         invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
-        publish: impl FnMut(CommittedChange),
+        mut publish: impl FnMut(CommittedChange),
     ) -> Result<AccessState, StoreError> {
-        self.revoke_named_then(
+        let (owed, ()) = self.revoke_named_then(
             agent_id,
             ability,
             resolve,
             invalidate_offers,
-            publish,
+            &mut publish,
             || (),
-        )
-        .map(|(state, ())| state)
+        )?;
+        if let Some(change) = owed.map(|owed| self.claim_notice(owed)).transpose()? {
+            change.into_iter().for_each(publish);
+        }
+        Ok(AccessState::None)
     }
 
+    /// Take the notice if this withdrawal still owes it. `None` means it was
+    /// published already, a later withdrawal owes it now, or access was granted
+    /// again.
+    pub(crate) fn claim_notice(
+        &self,
+        owed: OwedNotice,
+    ) -> Result<Option<CommittedChange>, StoreError> {
+        let mut state = self.lock()?;
+        let pair = Pair::new(&owed.change.agent_id, &owed.change.ability);
+        if state.unconfirmed_revokes.get(&pair) != Some(&owed.generation) {
+            return Ok(None);
+        }
+        state.unconfirmed_revokes.remove(&pair);
+        Ok(Some(owed.change))
+    }
+
+    /// Withdraw a named ability, capturing the work it has to wait for before
+    /// the lock is released. The returned notice is not published yet. Rows
+    /// dropped because their package is gone are published here: a missing
+    /// ability cannot have work in progress.
     pub(crate) fn revoke_named_then<T, E, D>(
         &self,
         agent_id: &str,
@@ -92,7 +124,7 @@ impl AbilityGrants {
         invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
         publish: impl FnMut(CommittedChange),
         capture: impl FnOnce() -> D,
-    ) -> Result<(AccessState, D), StoreError> {
+    ) -> Result<(Option<OwedNotice>, D), StoreError> {
         let (changes, revoked) = {
             let mut state = self.lock()?;
             let pair = Pair::new(agent_id, ability);
@@ -101,19 +133,27 @@ impl AbilityGrants {
                 if self.machine_uuid.is_some() && lookup.changes.is_empty() {
                     self.storage.confirm_survivor(&lookup.stored)?;
                 }
-                Ok(None)
+                if self.machine_uuid.is_none() && lookup.stored.contains_key(&pair) {
+                    Err(StoreError::MachineUnknown)
+                } else {
+                    Ok(None)
+                }
             } else {
-                self.revoke_locked(&mut state, &mut lookup.stored, pair)
+                self.revoke_locked(&mut state, &mut lookup.stored, pair.clone())
             };
-            (lookup.changes, revoked.map(|change| (change, capture())))
+            let revoked = revoked.map(|change| {
+                let owed = change
+                    .filter(|change| change.row_removed)
+                    .map(|change| OwedNotice {
+                        change,
+                        generation: state.owe_notice(pair),
+                    });
+                (owed, capture())
+            });
+            (lookup.changes, revoked)
         };
-        let mut publish = publish;
-        changes.into_iter().for_each(&mut publish);
-        let (revoked, drain) = revoked?;
-        if let Some(change) = revoked.filter(|change| change.row_removed) {
-            publish(change);
-        }
-        Ok((AccessState::None, drain))
+        changes.into_iter().for_each(publish);
+        revoked
     }
 
     fn lookup_locked<T, E>(
@@ -194,7 +234,7 @@ impl AbilityGrants {
             if removed.is_empty() {
                 if state
                     .unconfirmed_revokes
-                    .iter()
+                    .keys()
                     .any(|pair| pair.ability == ability)
                 {
                     self.storage.confirm_survivor(stored)?;
@@ -203,13 +243,13 @@ impl AbilityGrants {
                 if matches!(error, ReplaceError::AfterRename(_)) {
                     for pair in removed {
                         state.bump(pair.clone());
-                        state.unconfirmed_revokes.insert(pair);
+                        state.owe_notice(pair);
                     }
                 }
                 return Err(error.into());
             }
             // Only report known removals once the surviving absence is durable.
-            state.unconfirmed_revokes.retain(|pair| {
+            state.unconfirmed_revokes.retain(|pair, _| {
                 if pair.ability != ability {
                     return true;
                 }

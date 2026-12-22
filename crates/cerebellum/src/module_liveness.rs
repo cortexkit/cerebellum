@@ -16,16 +16,28 @@ pub(crate) fn lock_path(data_home: &Path) -> PathBuf {
         .join(LOCK_FILE)
 }
 
-pub(crate) struct ModuleLivenessGuard {
+struct ModuleLivenessGuard {
     _file: File,
 }
 
-/// Take the module's process-lifetime lock without waiting.
+/// Take the module's process-lifetime lock without waiting, and keep it until
+/// the process exits.
 ///
-/// This runs before the runtime opens a durable store. The guard is then kept
-/// until the process exits. A doctor fix takes the same lock for its whole apply,
-/// so startup and a fix can never overlap.
-pub(crate) fn acquire(data_home: &Path) -> Result<ModuleLivenessGuard, ModuleError> {
+/// This runs before the runtime opens a durable store. A doctor fix takes the
+/// same lock for its whole apply, so startup and a fix can never overlap.
+///
+/// The lock must not end with the caller. When the daemon connection is lost,
+/// the module returns first and the runtime is dropped afterwards, which waits
+/// for blocking work already running. An Apple Event being handed to Mail is
+/// such work, and only this process knows about it. If the lock ended first, a
+/// replacement could start with no record of that event and confirm a
+/// withdrawal while it was still going out.
+pub(crate) fn hold_until_exit(data_home: &Path) -> Result<(), ModuleError> {
+    std::mem::forget(acquire(data_home)?);
+    Ok(())
+}
+
+fn acquire(data_home: &Path) -> Result<ModuleLivenessGuard, ModuleError> {
     let path = lock_path(data_home);
     let root = path.parent().expect("the module lock has a parent");
     cerebellum_core::private_fs::create_dir_all(root).map_err(|error| {
@@ -91,6 +103,29 @@ mod tests {
         acquire(&fixture.0).unwrap();
     }
 
+    #[test]
+    fn the_startup_lock_outlives_the_runtime_and_its_blocking_work() {
+        let fixture = Fixture::new();
+        let data_home = fixture.0.clone();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (release, paused) = std::sync::mpsc::channel::<()>();
+        runtime.block_on(async move {
+            hold_until_exit(&data_home).unwrap();
+            tokio::task::spawn_blocking(move || {
+                paused
+                    .recv_timeout(crate::test_support::HANG_GUARD)
+                    .unwrap();
+            });
+        });
+        assert!(
+            acquire(&fixture.0).is_err(),
+            "a replacement could start while the old Mail thread was running"
+        );
+        release.send(()).unwrap();
+        drop(runtime);
+        assert!(acquire(&fixture.0).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn process_exit_releases_the_startup_lock() {
@@ -103,7 +138,7 @@ mod tests {
             Fixture::new()
         };
         if std::env::var_os(CHILD).is_some() {
-            let _guard = acquire(&fixture.0).unwrap();
+            hold_until_exit(&fixture.0).unwrap();
             println!("LOCK_READY");
             std::io::stdout().flush().unwrap();
             let mut byte = [0];

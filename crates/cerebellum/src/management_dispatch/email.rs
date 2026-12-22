@@ -227,6 +227,9 @@ impl From<email_rules::Error> for Failure {
             email_rules::Error::Unavailable => Self::code("rules_unavailable"),
             email_rules::Error::RuleUnknown => Self::code("rule_unknown"),
             email_rules::Error::Stopped => Self::Stopped,
+            email_rules::Error::HandoffOutstanding => {
+                Self::Reply(crate::mail_handoffs::unconfirmed_reply())
+            }
         }
     }
 }
