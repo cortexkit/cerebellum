@@ -2,13 +2,14 @@
 
 use std::time::{Duration, Instant};
 
-use cerebellum_ability::mail_address::{Content, FullMailItem, Mail, MailItem};
+use cerebellum_ability::mail_address::{Content, FullMailItem, Mail};
 use serde_json::{json, Value};
 
 use super::{
-    page::{Direction, Entry, PageQuery},
-    visible::{details, is_visible, read, ReadError, Visible},
-    Details, FullMail, MailWorker, SourceError, State, PAGE_SIZE,
+    cursor::GrantDigest,
+    list::list,
+    visible::{read, ReadError, Visible},
+    Details, FullMail, MailWorker, SourceError, State, PAGE_SIZE, SCAN_LIMIT,
 };
 
 /// How long one question to Mail may take, waiting for the worker included.
@@ -45,96 +46,80 @@ impl Request {
 
     /// The operation's result. The caller checks the permission before this
     /// and again before the result leaves.
-    pub(crate) async fn run(
-        self,
-        worker: &MailWorker,
-        address: &str,
-        call_end: Option<Instant>,
-    ) -> Result<Value, ReadError> {
-        let time = Time(call_end);
+    pub(crate) async fn run(self, reader: &Reader<'_>) -> Result<Value, ReadError> {
         match self {
-            Self::List {
-                cursor: Some(_), ..
-            } => Err(ReadError::InvalidCursor),
-            Self::List {
-                cursor: None,
-                limit,
-            } => {
-                check_state(worker, time).await?;
-                let items = first_page(worker, address, limit, time).await?;
-                Ok(json!({"items": items}))
-            }
+            Self::List { cursor, limit } => list(reader, cursor.as_deref(), limit).await,
             Self::Get { id } => {
-                check_state(worker, time).await?;
-                let found = read(worker, address, &id, time.next_question()).await?;
+                reader.check_state().await?;
+                let deadline = reader.next_question();
+                let found = read(reader.worker, reader.address, &id, deadline).await?;
                 Ok(json!({"item": full_item(found)}))
             }
         }
     }
 }
 
+/// How many mails a call looks at, whether or not they match.
 #[derive(Clone, Copy)]
-struct Time(Option<Instant>);
+pub(crate) struct Limits {
+    /// In one question to Mail.
+    pub page: usize,
+    /// In the whole call.
+    pub scan: usize,
+}
 
-impl Time {
-    fn next_question(self) -> Instant {
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            page: PAGE_SIZE,
+            scan: SCAN_LIMIT,
+        }
+    }
+}
+
+/// The mail one call may read, and how long and how far it may look.
+pub(crate) struct Reader<'a> {
+    pub worker: &'a MailWorker,
+    pub address: &'a str,
+    /// The permission that names `address`.
+    pub grant: GrantDigest,
+    pub call_end: Option<Instant>,
+    pub limits: Limits,
+}
+
+impl Reader<'_> {
+    fn last_question_end(&self) -> Option<Instant> {
+        self.call_end
+            .map(|end| end.checked_sub(REPLY_RESERVE).unwrap_or(end))
+    }
+
+    /// The deadline of a question asked now.
+    pub(super) fn next_question(&self) -> Instant {
         let limit = Instant::now() + QUESTION_LIMIT;
-        self.0.map_or(limit, |end| {
-            limit.min(end.checked_sub(REPLY_RESERVE).unwrap_or(end))
-        })
+        self.last_question_end().map_or(limit, |end| limit.min(end))
+    }
+
+    /// Whether this many questions can each take their full time. A question
+    /// that runs out of time fails the whole call, so a call that already has
+    /// something to answer asks only then.
+    pub(super) fn has_time_for(&self, questions: u32) -> bool {
+        self.last_question_end()
+            .is_none_or(|end| Instant::now() + QUESTION_LIMIT * questions <= end)
+    }
+
+    /// The state question sends Mail nothing. Asking it first keeps a read from
+    /// causing the macOS question whether this program may control Mail.
+    pub(super) async fn check_state(&self) -> Result<(), SourceError> {
+        match self.worker.state(self.next_question()).await? {
+            State::Ready | State::Unknown => Ok(()),
+            State::NotRunning => Err(SourceError::NotRunning),
+            State::Refused => Err(SourceError::OsStatus(-1743)),
+            State::NotAskedYet => Err(SourceError::OsStatus(-1744)),
+        }
     }
 }
 
-/// The state question sends Mail nothing. Asking it first keeps a read from
-/// causing the macOS question whether this program may control Mail.
-async fn check_state(worker: &MailWorker, time: Time) -> Result<(), SourceError> {
-    match worker.state(time.next_question()).await? {
-        State::Ready | State::Unknown => Ok(()),
-        State::NotRunning => Err(SourceError::NotRunning),
-        State::Refused => Err(SourceError::OsStatus(-1743)),
-        State::NotAskedYet => Err(SourceError::OsStatus(-1744)),
-    }
-}
-
-/// The newest visible mails among those on the source's first page.
-///
-/// Older matches behind that page, or more than `limit` of them, aren't
-/// reported in any way yet: continuing a list with a cursor isn't built.
-async fn first_page(
-    worker: &MailWorker,
-    address: &str,
-    limit: usize,
-    time: Time,
-) -> Result<Vec<MailItem>, SourceError> {
-    let query = PageQuery {
-        direction: Direction::NewestFirst,
-        oldest_second: None,
-        newest_second: None,
-        after: None,
-        limit: PAGE_SIZE,
-    };
-    let page = worker.page(query, time.next_question()).await?;
-    let keys: Vec<_> = page
-        .entries()
-        .iter()
-        .filter_map(|entry| match entry {
-            Entry::Readable(mail) if is_visible(mail, address) => Some(mail.key.clone()),
-            _ => None,
-        })
-        .take(limit)
-        .collect();
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let found = details(worker, address, &keys, time.next_question()).await?;
-    Ok(found
-        .into_iter()
-        .flatten()
-        .map(|found| mail(found.id, found.mail).into())
-        .collect())
-}
-
-fn mail(id: String, details: Details) -> Mail {
+pub(super) fn mail(id: String, details: Details) -> Mail {
     Mail {
         id,
         received_second: details.mail.key.received_second,
