@@ -334,32 +334,30 @@ impl Store for FdaStore {
     }
 
     fn choices(&mut self, token: Token, deadline: Instant) -> Result<Vec<ScopeChoice>> {
-        match token {
-            Token::Messages => {
-                let participants = self.read(token, deadline, |_, reader| participants(reader))?;
-                // Contacts only supplies labels. Leave time to send the
-                // choices by address even if a Contacts read times out.
-                let now = Instant::now();
-                let names = self.contact_names(now + deadline.saturating_duration_since(now) / 2);
-                Ok(people::choices(&names, participants))
-            }
-            Token::Mail => self.read(token, deadline, |_, reader| {
-                mailboxes(reader, None)?
-                    .into_iter()
-                    .map(|id| {
-                        let (label, account) = manifest::mailbox_label(&id).ok_or(FAILED)?;
-                        Ok(ScopeChoice {
-                            id,
-                            label,
-                            account: Some(account),
-                            kind: None,
-                            detail: None,
-                        })
-                    })
-                    .collect()
-            }),
-            _ => Err(FAILED),
+        if token == Token::Messages {
+            let participants = self.read(token, deadline, |_, reader| participants(reader))?;
+            // Contacts only supplies labels. Leave time to send the choices by
+            // address even if a Contacts read times out.
+            let now = Instant::now();
+            let names = self.contact_names(now + deadline.saturating_duration_since(now) / 2);
+            return Ok(people::choices(&names, participants));
         }
+        self.read(token, deadline, |_, reader| match token {
+            Token::Mail => mailboxes(reader, None)?
+                .into_iter()
+                .map(|id| {
+                    let (label, account) = manifest::mailbox_label(&id).ok_or(FAILED)?;
+                    Ok(ScopeChoice {
+                        id,
+                        label,
+                        account: Some(account),
+                        kind: None,
+                        detail: None,
+                    })
+                })
+                .collect(),
+            _ => Err(FAILED),
+        })
     }
 
     fn call(
@@ -377,10 +375,7 @@ impl Store for FdaStore {
         let args = validate_args(token, op, args).map_err(|_| FAILED)?;
         let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
         if token == Token::Messages {
-            let rule = Rule::resolve(scope.ids()).map_err(|unresolved| match unresolved {
-                Unresolved::Stale => ErrorCode::AbilityScopeStale,
-                Unresolved::Mixed => FAILED,
-            })?;
+            let rule = messages_rule(&scope)?;
             return self.read(token, deadline, |_, reader| match op {
                 "conversations.list" => conversation_page(reader, &args, &scope, &rule),
                 "messages.list" => chat_message_page(reader, &args, &scope, &rule),
@@ -431,6 +426,14 @@ impl Chat {
         }
         rule.covering(&self.members)
     }
+}
+
+/// The chats and senders a Messages scope's saved picks reach.
+fn messages_rule(scope: &BoundScope) -> Result<Rule> {
+    Rule::resolve(scope.ids()).map_err(|unresolved| match unresolved {
+        Unresolved::Stale => ErrorCode::AbilityScopeStale,
+        Unresolved::Mixed => FAILED,
+    })
 }
 
 /// The most rows one Messages or Contacts listing reads before refusing the
@@ -620,14 +623,9 @@ fn visible_messages(reader: &SqliteReader, chat_rowid: i64, rule: &Rule) -> Resu
     Ok(Some(manifest::visible_condition(Some(&picked))))
 }
 
-/// A chat outside the bound picks reads as an unknown one.
-fn chat_message_page(
-    reader: &SqliteReader,
-    args: &ValidatedArgs,
-    scope: &BoundScope,
-    rule: &Rule,
-) -> Result<Value> {
-    let id = args.as_json()["conversation"].as_str().ok_or(FAILED)?;
+/// The one chat `id` names and the pick that covers it. A chat outside the
+/// bound picks reads as an unknown one.
+fn covered_chat(reader: &SqliteReader, id: &str, rule: &Rule) -> Result<(Chat, String)> {
     let mut found = chats(reader, Some(id))?;
     let chat = match found.len() {
         0 => return Err(NOT_FOUND),
@@ -635,6 +633,17 @@ fn chat_message_page(
         _ => return Err(FAILED),
     };
     let covering = chat.covering(rule).ok_or(NOT_FOUND)?;
+    Ok((chat, covering))
+}
+
+fn chat_message_page(
+    reader: &SqliteReader,
+    args: &ValidatedArgs,
+    scope: &BoundScope,
+    rule: &Rule,
+) -> Result<Value> {
+    let id = args.as_json()["conversation"].as_str().ok_or(FAILED)?;
+    let (chat, covering) = covered_chat(reader, id, rule)?;
     let visible = visible_messages(reader, chat.rowid, rule)?.unwrap_or_default();
     message_page(reader, args, scope, Some((chat.rowid, &covering, &visible)))
 }
@@ -1440,8 +1449,8 @@ mod tests {
             (
                 Token::Messages,
                 "desk.conversation_text_counts",
-                json!({}),
-                &json!({"conversation":["fixture"]}),
+                json!({"conversation":"fixture"}),
+                &json!({"conversation":["all"]}),
             ),
         ] {
             let reply = helper.call(token, op, args, scope.clone());

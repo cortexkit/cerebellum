@@ -25,8 +25,8 @@ use cerebellum_macos::ability_store::{
 use serde_json::{json, Map, Value};
 
 use super::{
-    check_bound, highest_version, load_mail_body, manifest, sql_error, BodyMiss, FdaStore, Result,
-    FAILED, NOT_FOUND,
+    check_bound, covered_chat, highest_version, load_mail_body, manifest, messages_rule, sql_error,
+    visible_messages, BodyMiss, FdaStore, Result, FAILED, NOT_FOUND,
 };
 
 /// Counts a mailbox's message rows in the Envelope Index, deleted rows included.
@@ -78,6 +78,7 @@ fn run(
     deadline: Instant,
 ) -> Result<Value> {
     let args = args.as_object().ok_or(FAILED)?;
+    let mut chat = "";
     let rowid = match op {
         Op::MailBody => {
             let id = args.get("id").and_then(Value::as_str).ok_or(FAILED)?;
@@ -91,8 +92,18 @@ fn run(
             }
             rowid
         }
-        Op::MailboxCounts | Op::ConversationText if args.is_empty() => 0,
-        _ => return Err(FAILED),
+        // A Messages pick is an address or "All chats", so the call names the
+        // chat, as messages.list does.
+        Op::ConversationText => {
+            chat = args
+                .get("conversation")
+                .and_then(Value::as_str)
+                .filter(|_| args.len() == 1)
+                .ok_or(FAILED)?;
+            0
+        }
+        Op::MailboxCounts if args.is_empty() => 0,
+        Op::MailboxCounts => return Err(FAILED),
     };
     let scope = validate_scope(token, scope).map_err(|_| FAILED)?;
     if scope.ids().len() != 1 {
@@ -103,7 +114,7 @@ fn run(
         Op::ConversationText => {
             LAST_SQL_FAILURE.with(|last| last.set(None));
             let read = store.read(token, deadline, |_, reader| {
-                conversation_text(reader, &scope)
+                conversation_text(reader, &scope, chat)
             });
             // A read that SQLite refused answers with the fixed name of the
             // refusal, so the desk check can say why the conversation was
@@ -700,9 +711,13 @@ impl Decoding {
     }
 }
 
-fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value> {
-    check_bound(reader, scope)?;
-    let chat = scope.ids().first().ok_or(FAILED)?;
+/// Counts for the chat `id` names. The reasons cover the messages
+/// `messages.list` returns under the bound pick; `joined`, `orphans` and
+/// `recoverable` count the whole chat. A chat the pick does not cover is refused.
+fn conversation_text(reader: &SqliteReader, scope: &BoundScope, id: &str) -> Result<Value> {
+    let rule = messages_rule(scope)?;
+    let chat = covered_chat(reader, id, &rule)?.0.rowid;
+    let visible = visible_messages(reader, chat, &rule)?.unwrap_or_default();
     let columns = table_columns(reader, "message")?;
     let mut absent_columns = 0;
     let explaining = EXPLAINING_COLUMNS.map(|name| {
@@ -768,7 +783,7 @@ fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value>
         FROM main.chat c
         JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
         JOIN main.message m ON m.ROWID = cm.message_id
-        WHERE c.guid = ?1 COLLATE BINARY
+        WHERE c.ROWID = ?1 {visible}
         ORDER BY sort_ms IS NULL, sort_ms DESC, m.guid COLLATE BINARY
         LIMIT {EXAMINED_MESSAGES}"
     );
@@ -793,7 +808,7 @@ fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value>
             "SELECT count(*), count(*) - count(m.ROWID) FROM main.chat c
             JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
             LEFT JOIN main.message m ON m.ROWID = cm.message_id
-            WHERE c.guid = ?1 COLLATE BINARY",
+            WHERE c.ROWID = ?1",
             [chat],
             |row| {
                 joined = row.get(0)?;
@@ -813,7 +828,7 @@ fn conversation_text(reader: &SqliteReader, scope: &BoundScope) -> Result<Value>
             .query(
                 "SELECT count(*) FROM main.chat c
                 JOIN main.chat_recoverable_message_join r ON r.chat_id = c.ROWID
-                WHERE c.guid = ?1 COLLATE BINARY",
+                WHERE c.ROWID = ?1",
                 [chat],
                 |row| {
                     count = row.get(0)?;

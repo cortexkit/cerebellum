@@ -247,7 +247,10 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
 #[tokio::test]
 async fn a_choice_detail_rides_on_its_option_and_is_absent_otherwise() {
     let reach = Reach {
-        stores: vec![Token::Calendar.as_str().into(), Token::Messages.as_str().into()],
+        stores: vec![
+            Token::Calendar.as_str().into(),
+            Token::Messages.as_str().into(),
+        ],
         ..reach()
     };
     let offer = build(
