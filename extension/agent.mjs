@@ -8,6 +8,7 @@ import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frame
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
 import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, frameRangeDownFocus, isCharInput, isMarkedInput, isNeutralEditorKey, isRangeDownKey, requirePaintedFrame } from "./input-frame.mjs";
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
+import { isErrorPage } from "./error-page.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
 import { navigationGuardBusy, PopupNavigationRules } from "./popup-navigation-rules.mjs";
@@ -487,7 +488,7 @@ export class Agent {
       await this.chrome.debugger.attach(target, "1.3");
       return;
     } catch (error) {
-      if (attachFailureKind(error) !== "another_debugger") throw error;
+      if (attachFailureKind(error) !== "another_debugger") throw await this.attachRejection(state, error);
       // detach only affects this extension's session, but it must never take
       // an attachment away from another live plan of ours on the same tab.
       if ([...this.active].some(other => other !== state && other.tabId === state.tabId && other.attached)) throw attachRefusal(error, "active_plan");
@@ -496,8 +497,21 @@ export class Agent {
       // A successful detach proves the busy session belonged to this extension.
       // Membership and cancellation may have changed while Chrome answered.
       await this.guard(state);
-      await this.chrome.debugger.attach(target, "1.3");
+      try { await this.chrome.debugger.attach(target, "1.3"); }
+      catch (retryError) { throw await this.attachRejection(state, retryError); }
     }
+  }
+
+  // Chrome rejects the attach if any document in the tab belongs to the
+  // browser or to another extension at that moment. When the tab itself shows
+  // a website, that is a passing state: Chrome was still replacing the previous
+  // page, or another extension has a frame open in the website.
+  async attachRejection(state, error) {
+    const kind = attachFailureKind(error);
+    if (kind !== "browser_page" && kind !== "extension_page") return error;
+    const { url } = await this.chrome.tabs.get(state.tabId).catch(() => ({}));
+    if (!/^https?:/.test(url)) return attachRefusal(error, "restricted_page");
+    return attachRefusal(error, kind === "browser_page" ? "page_changing" : "extension_frame");
   }
 
   async detach(state) {
@@ -880,11 +894,14 @@ export class Agent {
     if (Number.isSafeInteger(state.plan.interaction_epoch)) {
       await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
     } else {
-      // Only an openerless agent-created blank tab may navigate without observation:
-      // HTTP host permissions alone do not guarantee script access there.
+      // Two documents can be left without observation. An openerless
+      // agent-created blank tab: HTTP host permissions alone do not guarantee
+      // script access there. And Chrome's error page: no observer can run on
+      // it and it holds nothing of the person's, so requiring one would keep
+      // the tab from ever leaving it.
       const tree = await bounded(this.chrome.debugger.sendCommand(target, "Page.getFrameTree", {}), "reply");
       await this.guard(state);
-      if (this.blankNavigations.get(state.tabId) !== state.route || this.tabs.tabs.get(state.tabId)?.kind !== "opened" || tree.frameTree?.frame?.url !== "about:blank") throw observerUnavailable();
+      if (!isErrorPage(tree.frameTree?.frame) && (this.blankNavigations.get(state.tabId) !== state.route || this.tabs.tabs.get(state.tabId)?.kind !== "opened" || tree.frameTree?.frame?.url !== "about:blank")) throw observerUnavailable();
     }
     await this.guard(state);
     if (Number.isSafeInteger(state.plan.interaction_epoch) && state.plan.observer_continuity !== this.epochs.record(state.tabId).continuity) throw observerUnavailable();
@@ -893,6 +910,7 @@ export class Agent {
   async runCommands(state) {
     const results = [];
     let frameMappings;
+    let errorPage;
     let previousCapture;
     if (state.plan.commands.some(command => command.frame_id || ["Page.getFrameTree", "DOM.getNodeForLocation", FRAME_RECTS_METHOD].includes(command.method))) {
       state.frames = new Frames(this.chrome, state, () => this.guard(state), this.peers);
@@ -1118,6 +1136,7 @@ export class Agent {
           const observed = await state.frames.read();
           result = { frameTree: observed.tree, frame_coverage_complete: observed.coverageComplete };
           frameMappings = observed.mappings;
+          errorPage = isErrorPage(observed.tree.frame) && (this.epochs.record(state.tabId).loadBlocked ? "blocked" : "not_loaded");
         } else if (command.method === "DOM.getNodeForLocation") {
           const { mappings } = await state.frames.read();
           result = await new FrameGeometry(state.frames, mappings).hit({ x: command.params.x, y: command.params.y }, scope?.frame);
@@ -1216,6 +1235,7 @@ export class Agent {
     const cause = this.epochs.record(state.tabId).cause;
     if (cause) result.interaction_cause = cause;
     if (frameMappings) result.frame_mappings = frameMappings;
+    if (errorPage) result.error_page = errorPage;
     if (state.download) result.download = state.download;
     if (state.downloadObservation) result.download_observation = state.downloadObservation;
     if (this.popupFlags.delete(state.tabId)) result.popup_activated_briefly = true;

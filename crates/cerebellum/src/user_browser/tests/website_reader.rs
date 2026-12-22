@@ -2284,7 +2284,8 @@ async fn navigation_policy_drops_expired_public_authority_but_keeps_an_always_si
             })
             .unwrap()["navigation_guard"];
         assert_eq!(policy.get("public_sites").is_some(), public_allowed);
-        assert_eq!(policy["domains"], json!(["example.com"]));
+        assert_eq!(policy["load"]["domains"], json!(["example.com"]));
+        assert_eq!(policy["load"]["public_sites"] == true, public_allowed);
         state.commands.clear();
         uptime.suspend_ms(30 * MINUTE);
     }

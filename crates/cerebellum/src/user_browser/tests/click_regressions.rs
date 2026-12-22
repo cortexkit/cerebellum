@@ -164,7 +164,7 @@ async fn outdated_extension_refuses_before_focus_or_physical_input() {
 }
 
 #[tokio::test]
-async fn guarded_navigation_dispatches_from_revision_35_through_current_revision() {
+async fn guarded_navigation_dispatches_from_the_revision_that_splits_page_loads() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     for found in [
@@ -182,10 +182,11 @@ async fn guarded_navigation_dispatches_from_revision_35_through_current_revision
         Some(32),
         Some(33),
         Some(34),
-        Some(EXTENSION_REVISION + 1),
-        None,
         Some(35),
         Some(36),
+        Some(EXTENSION_REVISION + 1),
+        None,
+        Some(37),
     ] {
         fixture.state.lock().unwrap().extension_revision = Some(found);
         let before = sent(&fixture, "cdp").len();
@@ -196,13 +197,13 @@ async fn guarded_navigation_dispatches_from_revision_35_through_current_revision
             "cdp",
             json!({
                 "tab": tab,
-                "navigation_guard": {"origins":["https://example.com"],"domains":[],"settle":{"ms":0,"quiet_ms":1},"fail_closed_on_cancel":true,"guard_popups":true},
+                "navigation_guard": {"load":{"origins":["https://example.com"],"domains":[]},"action":{"origins":["https://example.com"],"domains":[]},"settle":{"ms":0,"quiet_ms":1},"fail_closed_on_cancel":true,"guard_popups":true},
                 "commands": [{"method":"Page.navigate","params":{"url":"https://example.com/other"}}]
             }),
             None,
         )
         .await;
-        if matches!(found, Some(35 | 36)) {
+        if found == Some(37) {
             assert!(
                 reply.is_ok(),
                 "revision {found:?} must reach Dispatch: {reply:?}"
@@ -227,7 +228,7 @@ async fn guarded_navigation_dispatches_from_revision_35_through_current_revision
             json!(found),
             "{reply}"
         );
-        assert_eq!(reply["detail"]["required_revision"], 35, "{reply}");
+        assert_eq!(reply["detail"]["required_revision"], 37, "{reply}");
         assert_eq!(reply["input_dispatched"], false, "{reply}");
         assert!(
             reply["remedy"].as_str().unwrap().contains("reload"),

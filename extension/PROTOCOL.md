@@ -83,7 +83,10 @@ second hidden queue.
 
 Attach rejections retain the `debugger_busy` machine code for compatibility;
 their `remedy` distinguishes another debugger, a missing tab, a restricted page,
-and an unknown Chrome rejection. An unknown rejection quotes at most 200
+an error page and an unknown Chrome rejection. Chrome also rejects the attach if
+any document in the tab is a browser page or belongs to another extension. If the
+tab itself shows an HTTP(S) page by then, that is a passing state
+(`page_changing`, `extension_frame`), and the remedy is to retry shortly. An unknown rejection quotes at most 200
 characters of Chrome's message. The attach deadline remains `attach_deadline`,
 and its remedy names the 5-second deadline rather than suggesting DevTools is
 open. Refusal JSON also carries `attach_failure` (`rejection` or `deadline`) and
@@ -115,7 +118,7 @@ Native option selection requires revision 8; other operations still accept revis
 unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
 asking the person to reload the extension in `chrome://extensions`. Guarded plans
-require revision 35 at Attach, before Dispatch; `release_tab` requires revision
+require revision 37 at Attach, before Dispatch; `release_tab` requires revision
 36. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes; a test compares them. The manifest
@@ -130,7 +133,7 @@ The result tables below omit `extension_revision`.
 | `claim_tab` | required `tab` (unclaimed handed handle, or already claimed by this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `release_tab` | required nonempty `tab` (handed handle claimed by this route) | `{tab, connection_epoch}` |
 | `close` | none | `{connection_epoch}` |
-| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean}` |
+| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean, error_page?:"blocked" or "not_loaded"}` |
 
 `tab` is a short handle, never a Chrome tab id: `t-`, two characters naming the
 extension load and six random characters, all lowercase base32 (`a`-`z`,
@@ -184,9 +187,19 @@ binding error may retry once after reconfirming access and the same document;
 this shares a two-injection budget with a fresh read's missing-receiver repair.
 Input checks never reinstall or rebase a snapshot. Only an
 agent-created `about:blank` tab without an opener may make its explicit first navigation without
-observation: HTTP host permissions alone do not guarantee injection there. Both sides verify that
-exception, and navigation success waits for confirmed observation on the landing
+observation: HTTP host permissions alone do not guarantee injection there. Since revision 37 any
+claimed tab showing Chrome's error page may also navigate without observation. Chrome never lets
+an extension run in an error page, so an observer could not appear, and the page holds nothing of
+the person's. Both sides verify each exception, and navigation success waits for confirmed observation on the landing
 document. A handed or already-loaded HTTP tab has no such exception.
+
+The extension recognizes an error page by the frame's `unreachableUrl` in
+`Page.getFrameTree`. A reply that read the frame tree then carries
+`error_page`: `blocked` if Chrome stopped the page's request while the guard's
+rules were installed, otherwise `not_loaded` (also after a worker restart, which
+forgets the cause). A child frame showing an error page is left out of the
+observer sample, so it does not make the rest of the tab unreadable. A child
+whose navigation was only cancelled keeps its document and is still sampled.
 
 Each command is `{method:<string>, params:<object>}` with an optional complete
 scope `{frame_id:<CDP string id>, loader_id:<CDP loader id>, session_id:<owner>}`.
@@ -325,7 +338,7 @@ that frame and returns `{result:{value:<boolean>}}` without sending any input.
 Only a focused document whose active element in the node's root is that exact
 node can confirm focus. The caller cannot supply a world, object ID or function.
 
-Guarded plans require `extension_revision:32` on `attached`. Older or missing
+Guarded plans require `extension_revision:37` on `attached`. Older or missing
 revisions are refused as `extension_outdated` and newer revisions as
 `extension_newer`, in both cases before `Dispatch` with `input_dispatched:false`.
 A guarded `char`, `Input.insertText`, or key-down includes the intended node as
@@ -377,11 +390,23 @@ and observes its load status and requests until quiet or the deadline. It does
 not send input or establish a new interaction baseline.
 
 For input and navigation plans, the adapter sends `navigation_guard` with
-`origins` and `domains` arrays, a `settle:{ms,quiet_ms}` bound,
+two levels, `load` and `action`, a `settle:{ms,quiet_ms}` bound,
 `fail_closed_on_cancel:true` and `guard_popups:true` so an older extension
 cannot dispatch a plan with weaker protection, and optionally
 `public_sites:{rules,excluded_suffixes}`. The latter supplies the adapter's
 pinned public suffix rules and excluded DNS suffixes for an AllSites grant.
+Each level is `{origins,domains,public_sites?:true}`; `public_sites:true` applies
+the plan's one shared list to that level.
+
+The request method picks the level. `GET` and `HEAD` need only `load`: the
+destinations a `navigate` could open on its own. Every other method, and a
+missing or unknown one, needs `action`: the destinations approved for the
+action's own severity and hazards, since such a request can carry out the action
+there. Each redirect hop is a new request judged by the method Chrome reports for
+it, so a 307 or 308 keeps the stricter level while a 302 or 303 that turns a POST
+into a GET uses `load`. The session rules for popups make the same split with
+request method conditions.
+
 The extension enables request-stage CDP `Fetch` for `Document` on that tab
 and its iframe targets before dispatch. Each redirect hop is checked
 independently. On cancellation the guard fails paused requests it has not
@@ -424,7 +449,10 @@ A block raised before a settle poll or focus refusal still stops the plan.
 When a block is reported, only if the route holds the tab's claim and the tab
 is still handed over in the Agent group does the refusal include its HTTP(S)
 `origin` (never its path) or use `granted_navigation_blocked` for a covered
-destination Chrome blocked.
+destination Chrome blocked. A named `navigation_blocked` refusal also carries
+`approval`, the level the destination lacked: `load` or `action`. Chrome's
+navigation error has no method, so a rule block at a destination approved only
+for `load` reports `action`, and one at an unapproved destination reports `load`.
 
 `Extension.frameRects` takes `params:{frames,hidden}`. `frames` lists the
 expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved

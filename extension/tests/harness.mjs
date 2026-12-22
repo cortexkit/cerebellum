@@ -8,6 +8,12 @@ export const route = { channel: 2, epoch: 1 };
 export const read = { method: "Accessibility.getFullAXTree", params: {} };
 export const press = { method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 10, y: 20, button: "left", clickCount: 1 } };
 export const release = { method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: 10, y: 20, button: "left", clickCount: 1 } };
+// A plan's navigation_guard. Most tests need no difference between loading a
+// page and acting on it, so both levels allow the same sites unless given.
+export function guardPolicy({ origins = ["https://example.com"], domains = [], public_sites, load, action, settle = { ms: 250, quiet_ms: 60 } } = {}) {
+  const same = { origins, domains, ...(public_sites ? { public_sites: true } : {}) };
+  return { load: load ?? same, action: action ?? same, ...(public_sites ? { public_sites } : {}), settle, fail_closed_on_cancel: true, guard_popups: true };
+}
 export async function setup(options) {
   const chrome = fakeChrome(options);
   let agent;

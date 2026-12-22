@@ -4,10 +4,10 @@ import { publicSiteRules } from "../dnr-grants.mjs";
 import { navigationMatcher, webOrigin } from "../navigation-guard.mjs";
 import { BrowserEvents } from "../events.mjs";
 import { PopupNavigationRules } from "../popup-navigation-rules.mjs";
-import { route, setup as setupExtension, turn } from "./harness.mjs";
+import { guardPolicy, route, setup as setupExtension, turn } from "./harness.mjs";
 import { deferred } from "./fake-chrome.mjs";
 
-const policy = { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 }, fail_closed_on_cancel: true, guard_popups: true };
+const policy = guardPolicy();
 
 async function setup() {
   const f = await setupExtension();
@@ -37,7 +37,7 @@ test("the same policy reuses its scope; a different one waits for Chrome to remo
   const second = await rules.reserve(2, { ...policy, settle: { ms: 10, quiet_ms: 1 } });
   assert.equal(first, second);
   const wait = deferred();
-  const different = rules.reserve(2, { ...policy, origins: [...policy.origins, "https://different.example"] }, changed => {
+  const different = rules.reserve(2, guardPolicy({ origins: ["https://example.com", "https://different.example"] }), changed => {
     wait.resolve();
     return changed;
   });
@@ -297,9 +297,9 @@ test("pre-request popup rules are installed before input and cover settle", asyn
     if (rulesDuringInput && !rulesDuringSettle) rulesDuringSettle = await dnr.getSessionRules();
     return get(id);
   };
-  await f.run({ ...f.input(epoch), navigation_guard: {
-    ...policy, origins: [...policy.origins, "http://127.0.0.1:8080", "https://*.example.net"],
-  } });
+  await f.run({ ...f.input(epoch), navigation_guard: guardPolicy({
+    origins: ["https://example.com", "http://127.0.0.1:8080", "https://*.example.net"],
+  }) });
   const condition = { initiatorDomains: ["127.0.0.1", "example.com"], resourceTypes: ["main_frame", "sub_frame"], excludedTabIds: [1, 3] };
   assert.deepEqual(rulesDuringInput, [
     { id: 1, priority: 1, action: { type: "block" }, condition },
@@ -328,10 +328,10 @@ test("Chrome domain keys omit the DNS root dot without changing exact grants", a
   const { chrome } = await setup();
   const origin = "https://intranet.example.";
   chrome.webNavigation.getAllFrames = async () => [{ frameId: 0, url: `${origin}/root` }];
-  const scope = await new PopupNavigationRules(chrome).reserve(2, {
-    ...policy, origins: [origin], domains: ["trusted.example."],
+  const scope = await new PopupNavigationRules(chrome).reserve(2, guardPolicy({
+    origins: [origin], domains: ["trusted.example."],
     public_sites: { rules: "test", excluded_suffixes: ["local.test."] },
-  });
+  }));
   t.after(() => scope.close());
   await scope.arm();
   await scope.include("intranet.example");
@@ -405,7 +405,7 @@ test("a taken-back popup remains guarded but its blocked navigation is private",
     }
     return send(target, method, params);
   };
-  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: { ...policy, origins: [...policy.origins, origin] } }), error => {
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: guardPolicy({ origins: ["https://example.com", origin] }) }), error => {
     assert.equal(error.reason, "navigation_blocked");
     assert.equal(error.detail.input_dispatched, true);
     assert.equal(Object.hasOwn(error.detail, "origin"), false);
@@ -482,7 +482,7 @@ test("a granted document host joins the popup scope before its request continues
     if (method === "Fetch.continueRequest" && params.requestId === "new-document") continuedWith = await f.chrome.declarativeNetRequest.getSessionRules();
     return send(target, method, params);
   };
-  await f.run({ ...f.input(epoch), navigation_guard: { ...policy, domains: ["granted.example"] } });
+  await f.run({ ...f.input(epoch), navigation_guard: guardPolicy({ domains: ["granted.example"] }) });
   assert.deepEqual(continuedWith.find(rule => rule.action.type === "block").condition.initiatorDomains, ["example.com", "granted.example", "sub.granted.example"]);
   assert.deepEqual(await f.chrome.declarativeNetRequest.getSessionRules(), []);
 });
@@ -506,14 +506,13 @@ test("if Chrome declines a scope update the paused document is failed and existi
     }
     return send(target, method, params);
   };
-  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: { ...policy, domains: ["granted.example"] } }), { reason: "cdp_error" });
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: guardPolicy({ domains: ["granted.example"] }) }), { reason: "cdp_error" });
   assert.deepEqual(f.chrome.calls.filter(call => call[3]?.requestId === "uncovered-initiator").map(call => call[2]), ["Fetch.failRequest"]);
   assert.deepEqual(await dnr.getSessionRules(), []);
 });
 
 test("the grant matcher uses exact origins, HTTPS domain boundaries and listed public names", () => {
   const allows = url => navigationMatcher({
-    ...policy,
     origins: ["http://127.0.0.1:8080"],
     domains: ["approved.example"],
     public_sites: { rules: "com\nco.uk\ngithub.io\n*.ck\n!www.ck\n", excluded_suffixes: ["local", "localhost", "corp"] },
@@ -528,9 +527,9 @@ test("the grant matcher uses exact origins, HTTPS domain boundaries and listed p
 
 test("a predicted link can redirect to a domain-granted HTTPS host", async () => {
   const { chrome } = await setup();
-  const scope = await new PopupNavigationRules(chrome).reserve(2, {
-    ...policy, origins: [...policy.origins, "https://login.example.net"], domains: ["example.net"],
-  });
+  const scope = await new PopupNavigationRules(chrome).reserve(2, guardPolicy({
+    origins: ["https://example.com", "https://login.example.net"], domains: ["example.net"],
+  }));
   try {
     await scope.arm();
     const rules = await chrome.declarativeNetRequest.getSessionRules();
@@ -581,9 +580,9 @@ test("an unsupported public-site regex refuses before rule installation or input
   const f = await setup();
   const epoch = (await f.fresh()).interaction_epoch;
   f.chrome.declarativeNetRequest.isRegexSupported = async () => ({ isSupported: false });
-  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: {
-    ...policy, public_sites: { rules: "com\n", excluded_suffixes: [] },
-  } }), { reason: "cdp_error" });
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: guardPolicy({
+    public_sites: { rules: "com\n", excluded_suffixes: [] },
+  }) }), { reason: "cdp_error" });
   assert.ok(!f.chrome.calls.some(call => call[2] === "Input.dispatchMouseEvent"));
   assert.deepEqual(await f.chrome.declarativeNetRequest.getSessionRules(), []);
 });
@@ -599,7 +598,7 @@ test("a client-blocked granted navigation does not ask for another grant", async
     }
     return send(target, method, params);
   };
-  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: { ...policy, domains: ["example.net"] } }),
+  await assert.rejects(f.run({ ...f.input(epoch), navigation_guard: guardPolicy({ domains: ["example.net"] }) }),
     error => error.reason === "granted_navigation_blocked" && error.detail.origin === "https://login.example.net"
       && error.detail.remedy.includes("hand the tab over") && error.detail.input_dispatched === true);
 });

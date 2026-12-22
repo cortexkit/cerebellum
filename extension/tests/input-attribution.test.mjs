@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { deferred } from "./fake-chrome.mjs";
-import { press, release, setup } from "./harness.mjs";
+import { guardPolicy, press, release, setup } from "./harness.mjs";
 import { sentinel } from "./sentinel-fixture.mjs";
 import { BrowserEvents } from "../events.mjs";
 
@@ -74,7 +74,7 @@ test("the agent's press at the rounded clock edge does not change the epoch", as
   const { f, epoch } = await mouse({ sameTick: true, observe: false });
   t.after(() => f.agent.popupNavigationRules.active?.close());
   const plan = clickPlan(f, epoch, "left", 10, 1);
-  plan.navigation_guard = { origins: ["https://example.com"], domains: [], settle: { ms: 0, quiet_ms: 1 }, fail_closed_on_cancel: true, guard_popups: true };
+  plan.navigation_guard = guardPolicy({ settle: { ms: 0, quiet_ms: 1 } });
   assert.equal((await f.run(plan)).interaction_epoch, epoch);
 });
 
@@ -266,7 +266,7 @@ async function typing(commands, observed, { field = { localName: "textarea" }, b
     }
     return result;
   };
-  const navigation_guard = { origins: ["https://example.com"], domains: [], settle: { ms: 250, quiet_ms: 60 }, fail_closed_on_cancel: true, guard_popups: true };
+  const navigation_guard = guardPolicy();
   return { f, epoch, run: () => f.run({ ...f.cdp(commands), interaction_epoch: epoch, ...(bound && { navigation_guard }) }) };
 }
 

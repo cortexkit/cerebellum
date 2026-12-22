@@ -83,7 +83,7 @@ function refusal(reply, reason) {
   assert.equal(reply.detached, true);
   const body = JSON.parse(reply.reason);
   assert.equal(body.reason, reason);
-  assert.equal(body.extension_revision, 36);
+  assert.equal(body.extension_revision, EXTENSION_REVISION);
   if (reason === "tab_release_unconfirmed") assert.match(body.remedy, /call status/);
   if (reason === "tab_release_refused") assert.equal("remedy" in body, false);
 }
@@ -142,7 +142,7 @@ for (const timing of ["before acknowledgement", "after acknowledgement"]) {
     if (timing === "before acknowledgement") chrome.tabs.ungroup = async id => { await ungroup(id); f.observeGroup(-1, id); };
     chrome.calls.length = 0;
     const call = f.begin(f.release);
-    assert.deepEqual(await attached(call), { type: "attached", extension_revision: 36 });
+    assert.deepEqual(await attached(call), { type: "attached", extension_revision: EXTENSION_REVISION });
     assert.deepEqual(ungroupCalls(chrome), []);
     call.dispatch();
     assert.deepEqual(await call.terminal(), {
@@ -185,7 +185,7 @@ for (const timing of ["during ungroup", "during postcondition lookup"]) {
         chrome.tabs.get = async tabId => { chrome.tabs.get = get; removeGroup(); return get(tabId); };
       }
     };
-    assert.deepEqual(await f.result(f.release), { tab: f.release.tab, connection_epoch: connectionEpoch, extension_revision: 36 });
+    assert.deepEqual(await f.result(f.release), { tab: f.release.tab, connection_epoch: connectionEpoch, extension_revision: EXTENSION_REVISION });
     assert.deepEqual(ungroupCalls(chrome), [["ungroup", target]]);
     assert.equal(tabs.group, null);
     assert.equal((await chrome.storage.session.get("agentGroup")).agentGroup, null);

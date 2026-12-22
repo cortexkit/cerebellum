@@ -108,6 +108,33 @@ test("restricted page attach rejections say the page cannot be automated", async
   }
 });
 
+test("an attach rejected while the tab shows a website says to retry, not to use another page", async () => {
+  for (const [message, reason, remedy] of [
+    ["Cannot access a chrome:// URL", "page_changing", /still changing pages\. Wait a few seconds, then retry\.$/],
+    ["Cannot access a chrome-extension:// URL of different extension", "extension_frame", /another extension has a frame open.*Wait a few seconds, then retry\./],
+  ]) {
+    const f = await setup();
+    f.chrome.tabData.get(2).url = "https://app.example/";
+    const { attach } = f.chrome.debugger;
+    f.chrome.debugger.attach = async () => { throw new Error(message); };
+    await assert.rejects(f.fresh(), error => {
+      assert.equal(error.reason, "debugger_busy");
+      assert.equal(error.detail.attach_reason, reason);
+      assert.match(error.detail.remedy, remedy);
+      assert.doesNotMatch(error.detail.remedy, /regular web page/);
+      return true;
+    });
+    f.chrome.debugger.attach = attach;
+    await f.fresh();
+  }
+});
+
+test("an attach rejected by an error page names a way out", async () => {
+  const f = await setup();
+  f.chrome.debugger.attach = async () => { throw new Error('Cannot access contents of url "chrome-error://chromewebdata/". Extension manifest must request permission to access this host.'); };
+  await assert.rejects(f.fresh(), error => error.detail.attach_reason === "error_page" && /open_tab/.test(error.detail.remedy));
+});
+
 test("an unknown attach rejection quotes only a bounded Chrome message", async () => {
   const f = await setup();
   f.chrome.debugger.attach = async () => { throw new Error(`Unexpected Chrome failure\n${"x".repeat(400)}`); };

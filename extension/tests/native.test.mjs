@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { NativeBridge, byteLength, chunks, CHUNK_BYTES, MAX_MESSAGE_BYTES } from "../native.mjs";
 import { EXTENSION_REVISION } from "../revision.mjs";
 import { BrowserEvents } from "../events.mjs";
-import { setup, route, read, release, turn } from "./harness.mjs";
+import { guardPolicy, setup, route, read, release, turn } from "./harness.mjs";
 import { deferred } from "./fake-chrome.mjs";
 import { readFileSync } from "node:fs";
 
@@ -82,10 +82,7 @@ test("native refused replies hide a popup destination if it leaves custody durin
     exposed.groupId = -1; // Chrome need not deliver a membership event before the reply.
     return detach(target);
   };
-  f.attach(1, { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: {
-    origins: ["https://example.com", new URL(privateUrl).origin], domains: [], settle: { ms: 250, quiet_ms: 60 },
-    fail_closed_on_cancel: true, guard_popups: true,
-  } });
+  f.attach(1, { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: guardPolicy({ origins: ["https://example.com", new URL(privateUrl).origin] }) });
   await waitBody(f.port, "attached", 1);
   f.send(1, { type: "dispatch" });
   const refusal = await waitBody(f.port, "refused", 1);
@@ -118,10 +115,7 @@ test("native refused replies hide a popup destination after it leaves and rejoin
     }
     return send(target, method, params);
   };
-  f.attach(1, { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: {
-    origins: ["https://example.com", "https://private.example"], domains: [], settle: { ms: 250, quiet_ms: 60 },
-    fail_closed_on_cancel: true, guard_popups: true,
-  } });
+  f.attach(1, { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: guardPolicy({ origins: ["https://example.com", "https://private.example"] }) });
   await waitBody(f.port, "attached", 1);
   f.send(1, { type: "dispatch" });
   const refusal = await waitBody(f.port, "refused", 1);
@@ -148,10 +142,7 @@ test("native refused replies hide a popup destination after a withdrawal seen on
     }
     return send(target, method, params);
   };
-  f.attach(1, { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: {
-    origins: ["https://example.com", "https://private.example"], domains: [], settle: { ms: 250, quiet_ms: 60 },
-    fail_closed_on_cancel: true, guard_popups: true,
-  } });
+  f.attach(1, { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: guardPolicy({ origins: ["https://example.com", "https://private.example"] }) });
   await waitBody(f.port, "attached", 1);
   // Both the rule inventory and the live query see the tab outside the group,
   // but no membership event updates its handover record.
@@ -198,10 +189,7 @@ for (const rejected of [false, true]) test(`native settle gives no popup details
     if (rejected) throw new Error("No tab with id: 2");
     return { ...tab, groupId: -1, status: "complete" };
   };
-  f.attach(1, { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: {
-    origins: ["https://example.com", "https://private.example"], domains: [], settle: { ms: 250, quiet_ms: 60 },
-    fail_closed_on_cancel: true, guard_popups: true,
-  } });
+  f.attach(1, { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: guardPolicy({ origins: ["https://example.com", "https://private.example"] }) });
   await waitBody(f.port, "attached", 1);
   f.send(1, { type: "dispatch" });
   const refusal = await waitBody(f.port, "refused", 1);
@@ -230,10 +218,7 @@ for (const breakInCustody of ["reuse inventory", "group update hint"]) {
     const popup = await f.tabs.join(7, "handed");
     await f.run({ version: 2, action: "claim_tab", tab: popup.handle });
     const { interaction_epoch } = await f.fresh();
-    const command = { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: {
-      origins: ["https://example.com", "https://private.example"], domains: [], settle: { ms: 250, quiet_ms: 60 },
-      fail_closed_on_cancel: true, guard_popups: true,
-    } };
+    const command = { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: guardPolicy({ origins: ["https://example.com", "https://private.example"] }) };
     let inventories = 0;
     const groupId = f.tabs.group.id;
     if (breakInCustody === "reuse inventory") {

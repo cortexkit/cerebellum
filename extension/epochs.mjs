@@ -1,4 +1,5 @@
 import { bounded, Refusal } from "./errors.mjs";
+import { isErrorDocument } from "./error-page.mjs";
 import { diagnosticErrorMessage, diagnosticReason, probeDiagnosticsEnabled, probeReadDiagnostic } from "./read-diagnostics.mjs";
 
 const observerProblems = new Map(Object.entries({
@@ -50,7 +51,7 @@ export class InteractionEpochs {
   }
 
   record(tabId) {
-    if (!this.records.has(tabId)) this.records.set(tabId, { epoch: 0, continuity: 0, documents: new Map(), lastInputStamps: new Map(), available: false, coverageLost: false, installAttempts: new Map(), navigationGeneration: 0, confirmedDocuments: new Map(), cause: undefined });
+    if (!this.records.has(tabId)) this.records.set(tabId, { epoch: 0, continuity: 0, documents: new Map(), lastInputStamps: new Map(), available: false, coverageLost: false, installAttempts: new Map(), navigationGeneration: 0, confirmedDocuments: new Map(), errorDocuments: new Map(), loadBlocked: false, cause: undefined });
     return this.records.get(tabId);
   }
 
@@ -289,6 +290,8 @@ export class InteractionEpochs {
       await this.tabs.eligible(tabId, member);
       requireMember();
       const request = timeout => bounded(this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "sample" }, frame.documentId ? { documentId: frame.documentId } : { frameId: frame.frameId }), "dispatch", timeout);
+      const errorDocument = () => !!frame.documentId && record.errorDocuments.get(frame.frameId) === frame.documentId;
+      if (errorDocument()) continue;
       const saved = record.documents.get(frame.frameId);
       let observation;
       try { observation = await request(); }
@@ -317,7 +320,11 @@ export class InteractionEpochs {
           // Only a new read may repair a missing receiver and establish a new
           // baseline. Input never reinstalls an observer.
           if (!recover || !["no_receiver", "port_closed"].includes(reason)) throw observerUnavailable(record.observerProblem);
-          if (!await this.install(tabId, frame.frameId, frame.documentId, true, member)) throw observerUnavailable(record.observerProblem);
+          if (!await this.install(tabId, frame.frameId, frame.documentId, true, member)) {
+            if (!errorDocument()) throw observerUnavailable(record.observerProblem);
+            record.documents.delete(frame.frameId);
+            continue;
+          }
           await this.tabs.eligible(tabId, member);
           requireMember();
           try { observation = await request(); }
@@ -386,6 +393,12 @@ export class InteractionEpochs {
         // permissions. An initial blank tab has no HTTP host to confirm; a blank
         // child may inherit its live parent's access. Never prompt here.
         let frame;
+        // Chrome's error page in a child frame has no page or input to
+        // observe, and never will. Record it so its frame does not make the
+        // rest of the tab unreadable.
+        const noteErrorDocument = error => {
+          if (frameId !== 0 && documentId && isErrorDocument(frame, error)) record.errorDocuments.set(frameId, documentId);
+        };
         let allowed = false;
         let documentKind = "other";
         try {
@@ -405,6 +418,7 @@ export class InteractionEpochs {
           if (["http:", "https:"].includes(url.protocol)) allowed = await bounded(this.chrome.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] }), "dispatch");
         } catch { /* Unknown host access cannot authorize injection. */ }
         probeReadDiagnostic("observer_access", { tabId, frameId, documentKind, allowed, attempt: attempts.count });
+        noteErrorDocument();
         if (!allowed) { markUnavailable(record, "host_access_unavailable"); return false; }
         await this.tabs.eligible(tabId, member);
         if (this.records.get(tabId) !== record || record.installAttempts.get(slot) !== attempts) return false;
@@ -417,6 +431,7 @@ export class InteractionEpochs {
           attempts.installed = true;
           return true;
         } catch (error) {
+          noteErrorDocument(error);
           if (record.installAttempts.get(slot) === attempts) markUnavailable(record, problemForMessage(diagnosticReason(error)));
           // A late injection may finish after withdrawal's first disable. This
           // release-only cleanup targets that document and reads no page state.

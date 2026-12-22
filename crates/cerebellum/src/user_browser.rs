@@ -294,6 +294,8 @@ struct PlanReply {
     observer_available: bool,
     #[serde(default)]
     observer_problem: Option<observer::Problem>,
+    #[serde(default)]
+    error_page: Option<error_page::Cause>,
     observer_continuity: u64,
     connection_epoch: u64,
     #[serde(default)]
@@ -1468,6 +1470,7 @@ struct Plan {
     interaction_cause: Option<String>,
     observer_available: bool,
     observer_problem: Option<observer::Problem>,
+    error_page: Option<error_page::Cause>,
     observer_continuity: u64,
     popup: bool,
     download: Option<DownloadStarted>,
@@ -1531,8 +1534,12 @@ async fn plan(
     if let Some(epoch) = interaction {
         command["interaction_epoch"] = json!(epoch);
     }
-    let (raw, input_acknowledged) =
-        invoke(bridge, route, cancel, "cdp", command, Some(connection)).await?;
+    let (raw, input_acknowledged) = invoke(bridge, route, cancel, "cdp", command, Some(connection))
+        .await
+        .map_err(|reply| match navigation_policy {
+            Some(policy) => policy.explain_block(reply),
+            None => reply,
+        })?;
     // The extension prepares and sends native selection in one step. If the
     // step fails, only its final reply can confirm that no input was sent.
     let mut dispatched = input_acknowledged != Some(false)
@@ -1597,6 +1604,7 @@ async fn plan(
         interaction_cause,
         observer_available: reply.observer_available,
         observer_problem: reply.observer_problem,
+        error_page: reply.error_page,
         observer_continuity: reply.observer_continuity,
         popup: reply.popup_activated_briefly,
         download: reply.download,
@@ -1663,12 +1671,18 @@ struct Document {
     interaction_cause: Option<String>,
     observer_available: bool,
     observer_problem: Option<observer::Problem>,
+    error_page: Option<error_page::ErrorPage>,
     observer_continuity: u64,
     unreadable_frames: BTreeMap<String, FrameReadFailure>,
 }
 
 impl Document {
+    /// An error page has no observer and never will, so say what the tab shows
+    /// instead of suggesting another read of it.
     fn check_observer(&self, continuity: Option<u64>) -> Result<(), Value> {
+        if let Some(error_page) = &self.error_page {
+            return Err(error_page.refusal());
+        }
         observer::require(
             self.observer_available,
             self.observer_continuity,
@@ -1728,6 +1742,7 @@ async fn document(
         interaction_cause: plan.interaction_cause,
         observer_available: plan.observer_available,
         observer_problem: plan.observer_problem,
+        error_page: error_page::ErrorPage::from_tree(&plan.results[1], plan.error_page),
         observer_continuity: plan.observer_continuity,
         unreadable_frames,
     })
@@ -2672,7 +2687,7 @@ impl Context<'_> {
         loop {
             let observed = self.document(tab).await?;
             let now = tokio::time::Instant::now();
-            if observed.observer_available || now >= bound {
+            if observed.observer_available || observed.error_page.is_some() || now >= bound {
                 return Ok(observed);
             }
             tokio::time::sleep(OBSERVER_POLL.min(bound - now)).await;
@@ -3006,7 +3021,8 @@ async fn serve_inner(
     let created_blank = action == "navigate"
         && current.committed.url == "about:blank"
         && target.state().unobserved_blank.contains(tab);
-    if !created_blank {
+    let leaves_error_page = action == "navigate" && current.error_page.is_some();
+    if !created_blank && !leaves_error_page {
         current.check_observer(None).map_err(static_refusal)?;
     }
     if matches!(action, "snapshot" | "screenshot" | "navigate") {
@@ -3119,22 +3135,26 @@ async fn navigate_with_policy(
     // An openerless agent-created blank document may not have an observer
     // before an HTTP document commits. Only explicit initial navigation may lack
     // observation; reference input and handed tabs never receive this exception.
-    if !created_blank {
+    // Chrome's error page can never have one, in any tab, so navigation may
+    // leave it too. The extension checks both exceptions again on the live tab.
+    let unobserved =
+        created_blank || (current.error_page.is_some() && observed.error_page.is_some());
+    if !unobserved {
         current.check_observer(None)?;
         observed.check_observer(Some(current.observer_continuity))?;
     }
-    if !created_blank
+    if !unobserved
         && (current.committed != observed.committed || current.interaction != observed.interaction)
     {
         return Err(read_again(false));
     }
-    if !created_blank {
+    if !unobserved {
         bind_observer_continuity(observed.observer_continuity);
     }
     let navigation = context
         .cdp_with_navigation_policy(
             tab,
-            (!created_blank).then_some(observed.interaction),
+            (!unobserved).then_some(observed.interaction),
             vec![command("Page.navigate", json!({"url":args["url"]}))],
             Some(&policy),
         )
@@ -3161,6 +3181,9 @@ async fn navigate_with_policy(
             if landed.observer_available {
                 break landed;
             }
+            if let Some(error_page) = &landed.error_page {
+                return Err(error_page.refusal());
+            }
             let limit = observer_deadline
                 .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(5));
             // The landing document has committed, so the navigation took
@@ -3173,15 +3196,29 @@ async fn navigate_with_policy(
     };
     let landing = origin(&landed.committed.url)?;
     let peer = context.peer_scope(&landing, landed.root_network());
+    let load = authorization::Action::Navigate.floor();
+    // `once` is the approval for the requested site. A redirect can end on
+    // another site the person approved separately, so look for that site's own
+    // approval instead of asking whether the first one also covers it.
+    let requested = landing == once.origin;
     if !context.granted_with_peer(
         &landing,
-        Severity::new(1, false, false),
+        load,
         &BTreeSet::new(),
-        Some(once),
+        requested.then_some(once),
         peer,
     ) {
-        return Err(peer.refusal());
+        return Err(context.landing_refusal(&landing, peer));
     }
+    let landing_grant;
+    let once = if requested {
+        once
+    } else {
+        landing_grant = context
+            .authorize_with_peer(&landing, load, BTreeSet::new(), peer)
+            .await?;
+        &landing_grant
+    };
     let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"connection_epoch":context.connection,"interaction_epoch":landed.interaction,"input_dispatched":false});
     // Plans carry command results, not the Page/Network event stream
     // the own-browser Tracker uses to establish network quiet.
@@ -4447,6 +4484,7 @@ fn declared_severity(args: &Value) -> Result<Severity, Value> {
 mod agent_enforcement;
 mod document_peers;
 use document_peers::PeerScope;
+mod error_page;
 pub(crate) mod functions;
 use revision::{
     extension_revision_mismatch, MINIMUM_EXTENSION_REVISION, NATIVE_SELECT_MIN_REVISION,

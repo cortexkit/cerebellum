@@ -47,6 +47,10 @@
 // Revision 35 mints short tab handles (`t-` and six base32 characters)
 // instead of UUIDs.
 // Revision 36 returns one claimed handed tab without closing it.
+// Revision 37 lets a click's page load reach a site approved only for reading,
+// while other request methods still need the click's approval there. It also
+// names the approval a blocked navigation lacked, and lets a tab leave
+// Chrome's error page.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 36;
+export const EXTENSION_REVISION = 37;

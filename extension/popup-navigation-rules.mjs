@@ -1,5 +1,6 @@
 import { Refusal } from "./errors.mjs";
 import { domainAllow, EXACT_GRANT_PRIORITY, publicSiteRules } from "./dnr-grants.mjs";
+import { policyLevel } from "./navigation-guard.mjs";
 
 const unavailable = () => new Refusal("cdp_error", "reload the CortexKit extension in chrome://extensions and read again");
 export const navigationGuardBusy = () => new Refusal("navigation_guard_busy",
@@ -37,6 +38,20 @@ function exactOrigins(origins) {
   // URL parsing alone does not reject every Chrome URL-filter operator. An origin
   // containing one cannot be interpolated as an exact match.
   return [...new Set(origins)].filter(origin => !/[|*^]/.test(origin) && webOrigin(origin) === origin);
+}
+
+const PAGE_LOAD_METHODS = ["get", "head"];
+
+// A popup has no debugger to read its request's method, so the rules must
+// apply the same split: GET and HEAD follow the policy's load level, every
+// other method its action level.
+function methodCondition(load, action) {
+  if (load && action) return {};
+  return load ? { requestMethods: PAGE_LOAD_METHODS } : { excludedRequestMethods: PAGE_LOAD_METHODS };
+}
+
+function byMethod(load, action) {
+  return [...new Set([...load, ...action])].map(value => [value, methodCondition(load.includes(value), action.includes(value))]);
 }
 
 function dnrCondition(condition) {
@@ -94,9 +109,9 @@ export class PopupNavigationRules {
   async reserve(tabId, policy, wait = async () => { throw navigationGuardBusy(); }, groupId) {
     // Settle timing doesn't change the restriction applied to requests. Sort
     // the grants so an equivalent plan does not wait behind its own rules.
-    const key = JSON.stringify([tabId, groupId, exactOrigins(policy.origins).sort(),
-      [...new Set(policy.domains)].sort(), policy.public_sites?.rules,
-      [...new Set(policy.public_sites?.excluded_suffixes)].sort()]);
+    const key = JSON.stringify([tabId, groupId, ...["load", "action"].map(name => policyLevel(policy, name)).flatMap(level => [
+      exactOrigins(level.origins).sort(), [...new Set(level.domains)].sort(), !!level.public_sites,
+    ]), policy.public_sites?.rules, [...new Set(policy.public_sites?.excluded_suffixes)].sort()]);
     while (this.active) {
       const current = this.active;
       if (current.key === key && !current.leased && !current.closed && !current.failed) {
@@ -131,12 +146,14 @@ class Scope {
     this.leased = true;
     this.changed = Promise.withResolvers();
     this.until = 0;
-    this.origins = exactOrigins(policy.origins);
-    this.domains = [...new Set(policy.domains)];
-    this.publicSites = policy.public_sites;
+    const { load, action } = policy;
+    this.origins = byMethod(exactOrigins(load.origins), exactOrigins(action.origins));
+    this.domains = byMethod(load.domains, action.domains);
+    this.publicSites = (load.public_sites || action.public_sites) && policy.public_sites;
+    this.publicMethods = methodCondition(load.public_sites, action.public_sites);
     // A granted popup can immediately initiate a new navigation without a
     // debugger attached to its tab. Guard its host before the opener can run.
-    this.hosts = new Set([...this.origins.map(webHost), ...this.domains.map(dnrHost)]);
+    this.hosts = new Set([...this.origins.map(([origin]) => webHost(origin)), ...this.domains.map(([domain]) => dnrHost(domain))]);
     this.ids = [];
     this.pending = owner.ready;
   }
@@ -179,10 +196,15 @@ class Scope {
       ]);
       const { templates, initiators } = this.publicSites ? publicSiteRules(this.publicSites) : { templates: [], initiators: [] };
       for (const host of initiators) this.hosts.add(dnrHost(host));
-      if (this.domains.length) templates.push(domainAllow(this.domains));
-      this.allowsAndExceptions = [...templates, ...this.origins.map(origin => ({
+      for (const rule of templates) rule.condition = { ...rule.condition, ...this.publicMethods };
+      const domains = Map.groupBy(this.domains, ([, methods]) => JSON.stringify(methods));
+      for (const group of domains.values()) {
+        const rule = domainAllow(group.map(([domain]) => domain));
+        templates.push({ ...rule, condition: { ...rule.condition, ...group[0][1] } });
+      }
+      this.allowsAndExceptions = [...templates, ...this.origins.map(([origin, methods]) => ({
         priority: EXACT_GRANT_PRIORITY, action: { type: "allow" },
-        condition: { urlFilter: `|${origin}/`, isUrlFilterCaseSensitive: true },
+        condition: { urlFilter: `|${origin}/`, isUrlFilterCaseSensitive: true, ...methods },
       }))];
       const count = this.allowsAndExceptions.length + 1;
       const limit = api.MAX_NUMBER_OF_SESSION_RULES;

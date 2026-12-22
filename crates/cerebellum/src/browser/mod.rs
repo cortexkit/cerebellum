@@ -5141,7 +5141,14 @@ pub(crate) fn user_browser_result_schema(action: &str) -> Value {
                 // A committed navigation whose landing page has no
                 // interaction observer yet says so instead of refusing.
                 "observer_available":boolean_schema(),
-                "detail":{"anyOf":[invalid_request_detail_result_schema(), closed_object(json!({"decision":string_schema()}), &["decision"]), closed_object(json!({"attempted_origin":string_schema()}), &["attempted_origin"]),
+                "detail":{"anyOf":[invalid_request_detail_result_schema(), closed_object(json!({"decision":string_schema()}), &["decision"]),
+                      // A blocked navigation or landing site names the site and,
+                      // when an approval would allow it, what to ask for.
+                      closed_object(json!({
+                          "attempted_origin":string_schema(),
+                          "required":closed_object(json!({"tier":integer_schema(),"credential":boolean_schema(),"financial":boolean_schema()}), &["tier","credential","financial"]),
+                          "grant_request":closed_object(json!({"origins":{"type":"array","items":string_schema()},"severity_tier":integer_schema(),"hazards":{"type":"array","items":enum_schema(&HazardClass::ALL.map(HazardClass::as_str))}}), &["origins","severity_tier","hazards"]),
+                      }), &["attempted_origin"]),
                     // Classification refusals expose only changed field names,
                     // never their previous or current DOM-derived values.
                     // The names are the compared record's own field names,

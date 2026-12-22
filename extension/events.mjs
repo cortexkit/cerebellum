@@ -1,3 +1,5 @@
+import { BLOCKED_BY_CLIENT } from "./error-page.mjs";
+
 export class BrowserEvents {
   constructor(chrome, tabs, epochs, agent, handoverFailed = (_tabId, error) => console.error("Agent handover failed", error)) {
     this.chrome = chrome;
@@ -141,6 +143,7 @@ export class BrowserEvents {
     this.chrome.webNavigation.onCommitted.addListener(info => {
       if (!this.tabs.tabs.has(info.tabId)) return;
       this.agent.noteClickCommit(info);
+      if (info.frameId === 0) this.epochs.record(info.tabId).loadBlocked = false;
       const navigation = this.agent.navigation.get(info.tabId);
       if (navigation?.started && navigation.state.epoch === this.agent.connectionEpoch && navigation.deadline >= Date.now() && navigation.frameId === info.frameId) this.agent.navigation.delete(info.tabId);
       // A commit invalidates document continuity, not proof of a person's input.
@@ -149,6 +152,12 @@ export class BrowserEvents {
     });
     this.chrome.webNavigation.onErrorOccurred.addListener(info => {
       if (this.agent.navigation.get(info.tabId)?.frameId === info.frameId) this.agent.navigation.delete(info.tabId);
+      // Remembered so a later read of the error page can say why it is there.
+      // A cancelled navigation leaves the page as it was. Outside the time our
+      // rules are installed, something else blocked the person's own page.
+      if (info.frameId === 0 && info.error !== "net::ERR_ABORTED" && this.tabs.tabs.has(info.tabId)) {
+        this.epochs.record(info.tabId).loadBlocked = info.error === BLOCKED_BY_CLIENT && !!this.agent.popupNavigationRules.active;
+      }
     });
     this.chrome.runtime.onMessage.addListener((message, sender) => {
       if (message?.kind === "agent-interaction") void this.epochs.observe(message, sender).catch(() => {});
