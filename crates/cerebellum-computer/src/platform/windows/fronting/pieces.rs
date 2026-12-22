@@ -513,7 +513,7 @@ impl Sequence {
         events.push(MARKER);
         let counts = observer.counts();
         recipient(target, bound.deadline).map_err(failure)?;
-        if observer.person() {
+        if observer.person() || observer.touched() {
             return Err(failure("person_active"));
         }
         if (bound.cancelled)()

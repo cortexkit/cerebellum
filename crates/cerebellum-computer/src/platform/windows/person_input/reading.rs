@@ -5,6 +5,7 @@
 //! person-input watch reports, so every host can test the decisions.
 
 use super::super::windows_input_coverage::Coverage;
+use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 const HIGH_INTEGRITY_RID: u32 = 0x3000;
@@ -77,6 +78,109 @@ pub(super) fn input_unseen(
     newer_than(seen) && newer_than(accounted)
 }
 
+/// The readings that [`input_unseen`] compares, all in `GetTickCount` time.
+pub(super) trait InputTimes {
+    /// When Windows last registered input.
+    fn last_input(&self) -> Option<u32>;
+    /// When the sink last recorded input that isn't ours.
+    fn last_seen(&self) -> Option<u32>;
+    fn now(&self) -> u32;
+}
+
+/// Input from someone else that Raw Input didn't deliver.
+pub(super) struct UnseenInput {
+    /// Input that the routing hook swallowed.
+    swallowed: AtomicU64,
+    /// Input that only Windows' last-input time shows: from a touch screen, a
+    /// pen, or any other device the sink isn't registered for.
+    touches: AtomicU64,
+    /// Input up to this `GetTickCount` time needs no explanation: this process
+    /// sent it, or it is counted already. Stored plus one; 0 means "never".
+    accounted: AtomicU64,
+}
+
+impl UnseenInput {
+    pub(super) const fn new() -> Self {
+        Self {
+            swallowed: AtomicU64::new(0),
+            touches: AtomicU64::new(0),
+            accounted: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn note_swallowed(&self) {
+        self.swallowed.fetch_add(1, AcqRel);
+    }
+
+    /// Everything counted so far.
+    pub(super) fn count(&self) -> u64 {
+        self.swallowed
+            .load(Acquire)
+            .wrapping_add(self.touches.load(Acquire))
+    }
+
+    /// The touches among them. The hook also swallows the echo of our own
+    /// heartbeat when another program took our tag off it, so what it swallowed
+    /// doesn't show that someone else did anything.
+    pub(super) fn touches(&self) -> u64 {
+        self.touches.load(Acquire)
+    }
+
+    pub(super) fn account_until(&self, tick: u32) {
+        self.accounted.store(u64::from(tick) + 1, Release);
+    }
+
+    /// Count a touch if Windows has registered input that neither the sink
+    /// recorded nor this process sent. `wait` lets some time pass for the sink
+    /// to catch up, and is false once it has had enough.
+    pub(super) fn look(&self, times: &impl InputTimes, mut wait: impl FnMut() -> bool) {
+        loop {
+            let accounted = self.accounted.load(Acquire);
+            let last = times.last_input();
+            let seen = times.last_seen();
+            let accounted_ms = accounted.checked_sub(1).map(|tick| tick as u32);
+            // Read the current tick last, so that no reading lies ahead of it.
+            if !input_unseen(last, seen, accounted_ms, times.now()) {
+                return;
+            }
+            if last.is_none() || !wait() {
+                self.touches.fetch_add(1, AcqRel);
+                if let Some(last) = last {
+                    // Count it once. A failed exchange means that we have posted
+                    // since, which accounts for more than this.
+                    let _ = self.accounted.compare_exchange(
+                        accounted,
+                        u64::from(last) + 1,
+                        AcqRel,
+                        Acquire,
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    /// Send our own input. It moves Windows' last-input time, so a touch that
+    /// came before it has to be found now.
+    pub(super) fn post_own(&self, times: &impl InputTimes, post: impl FnOnce() -> usize) -> usize {
+        self.look(times, || false);
+        self.account_for_post(times, post)
+    }
+
+    /// A touch that ends while `post` runs is hidden by it. One that lasts
+    /// longer moves the last-input time again and is found by the next look.
+    pub(super) fn account_for_post(
+        &self,
+        times: &impl InputTimes,
+        post: impl FnOnce() -> usize,
+    ) -> usize {
+        self.account_until(times.now());
+        let posted = post();
+        self.account_until(times.now());
+        posted
+    }
+}
+
 /// A number that changes whenever Raw Input coverage may have a hole.
 ///
 /// Each part only grows, so any new gap changes the sum. Coverage then
@@ -147,6 +251,7 @@ pub(super) fn read_coverage(
 mod tests {
     use super::*;
     use crate::app_state::person::{person_change, PersonChange, Reading, SeenMarks};
+    use std::cell::Cell;
 
     const FREQUENCY: u64 = 10_000_000;
     const MEDIUM: Option<u32> = Some(0x2000);
@@ -382,6 +487,150 @@ mod tests {
         assert_eq!(since(1_500, 1_000, 2_000), clock.at(2_000));
         // A read at 2,000 ms has it, and the action after it goes ahead.
         assert_eq!(since(2_000, 2_000, 3_000), clock.at(2_000));
+    }
+
+    /// A desk with a keyboard, a mouse and a touch screen.
+    #[derive(Default)]
+    struct Desk {
+        now: Cell<u32>,
+        last_input: Cell<u32>,
+        last_seen: Cell<u32>,
+    }
+
+    impl InputTimes for Desk {
+        fn last_input(&self) -> Option<u32> {
+            Some(self.last_input.get())
+        }
+        fn last_seen(&self) -> Option<u32> {
+            Some(self.last_seen.get())
+        }
+        fn now(&self) -> u32 {
+            self.now.get()
+        }
+    }
+
+    impl Desk {
+        fn pass(&self, ms: u32) {
+            self.now.set(self.now.get() + ms);
+        }
+        /// Input that Windows registers now and the sink doesn't hear.
+        fn touch(&self) {
+            self.last_input.set(self.now.get());
+        }
+    }
+
+    /// Type three pieces as the bracket does, with `at` run at each step, and
+    /// return how many were sent before a touch stopped the sequence.
+    fn pieces_sent(unseen: &UnseenInput, at: impl Fn(&Desk, &str)) -> usize {
+        let desk = Desk::default();
+        desk.now.set(10_000);
+        unseen.account_until(10_000);
+        desk.touch();
+        desk.pass(1_000);
+        at(&desk, "before the sequence");
+        unseen.look(&desk, || false);
+        let start = unseen.touches();
+        for (sent, piece) in ["first", "second", "third"].iter().enumerate() {
+            at(&desk, &format!("before the {piece} piece"));
+            desk.pass(40);
+            unseen.look(&desk, || false);
+            if unseen.touches() != start {
+                return sent;
+            }
+            unseen.post_own(&desk, || {
+                // Our own events move the last-input time like anyone's.
+                desk.pass(5);
+                desk.touch();
+                at(&desk, &format!("during the {piece} piece"));
+                desk.pass(5);
+                desk.touch();
+                128
+            });
+            desk.pass(40);
+            at(&desk, &format!("after the {piece} piece"));
+        }
+        3
+    }
+
+    #[test]
+    fn windows_our_own_pieces_never_stop_their_sequence() {
+        let unseen = UnseenInput::new();
+        assert_eq!(pieces_sent(&unseen, |_, _| {}), 3);
+        assert_eq!(unseen.count(), 0);
+        // The echo of our heartbeat came back without its tag.
+        let sent = pieces_sent(&unseen, |_, step| {
+            if step == "before the second piece" {
+                unseen.note_swallowed();
+            }
+        });
+        assert_eq!((sent, unseen.count()), (3, 1));
+        // A mouse move reached the sink. The hook reports it as the person.
+        let sent = pieces_sent(&UnseenInput::new(), |desk, step| {
+            if step == "before the second piece" {
+                desk.touch();
+                desk.last_seen.set(desk.now());
+            }
+        });
+        assert_eq!(sent, 3);
+    }
+
+    #[test]
+    fn windows_touch_stops_the_sequence_before_its_next_piece() {
+        for (touched, sent) in [
+            // The checks before the sequence deal with an earlier touch.
+            ("before the sequence", 3),
+            ("before the first piece", 0),
+            ("before the second piece", 1),
+            ("after the first piece", 1),
+            ("after the second piece", 2),
+            // Nothing is left to stop.
+            ("after the third piece", 3),
+        ] {
+            let stopped = pieces_sent(&UnseenInput::new(), |desk, step| {
+                if step == touched {
+                    desk.touch();
+                }
+            });
+            assert_eq!(stopped, sent, "touched {touched}");
+        }
+    }
+
+    #[test]
+    fn windows_touch_that_began_during_a_piece_stops_the_next_one() {
+        let finger_down = Cell::new(false);
+        let sent = pieces_sent(&UnseenInput::new(), |desk, step| {
+            match step {
+                "during the first piece" => finger_down.set(true),
+                // The finger lifts, which is input of its own.
+                "after the first piece" if finger_down.get() => desk.touch(),
+                _ => {}
+            }
+        });
+        assert_eq!(sent, 1);
+    }
+
+    #[test]
+    fn windows_sink_gets_its_time_to_catch_up_before_a_touch_is_counted() {
+        let (unseen, desk) = (UnseenInput::new(), Desk::default());
+        unseen.account_until(0);
+        desk.pass(5_000);
+        desk.touch();
+        let mut waits = 0;
+        unseen.look(&desk, || {
+            waits += 1;
+            desk.pass(1);
+            if waits == 3 {
+                desk.last_seen.set(desk.now());
+            }
+            true
+        });
+        assert_eq!((waits, unseen.count()), (3, 0));
+        desk.pass(1_000);
+        desk.touch();
+        for _ in 0..2 {
+            unseen.look(&desk, || false);
+        }
+        assert_eq!(unseen.touches(), 1, "one touch counts once");
     }
 
     #[test]
