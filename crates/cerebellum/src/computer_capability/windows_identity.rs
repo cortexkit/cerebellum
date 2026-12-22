@@ -1,10 +1,11 @@
 use super::{
     operator_apps,
     target_resolution::names_in_part,
-    windows_identity_card::{package_card_name, package_provenance},
+    windows_identity_card::{
+        package_card_name, package_provenance, program_card_name, program_provenance,
+    },
 };
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable, AppProvenance};
-use cerebellum_ability::label::app_name_or_identity;
 use cerebellum_computer::platform::{
     windows::{
         identity::{
@@ -294,7 +295,7 @@ pub(crate) fn card_name(identity: &LiveIdentity) -> String {
     {
         return package_card_name(&identity.display_name, family);
     }
-    app_name_or_identity(&identity.display_name, &identity.principal.to_string())
+    program_card_name(&identity.display_name, &identity.principal)
 }
 
 /// The publisher and the program that an approval binds, for the app's card.
@@ -308,24 +309,11 @@ pub(crate) fn provenance(identity: &LiveIdentity) -> AppProvenance {
             package.signature_kind == SIGNATURE_KIND_SYSTEM,
         );
     }
-    let identifier = match &identity.principal {
-        // The approval holds for this program from this publisher wherever it
-        // runs, unless other programs can change its files.
-        Principal::Signed { program, .. } if !identity.session_writable => {
-            any_signed_program(program)
-        }
-        _ => identity.image_path.to_string_lossy().into_owned(),
-    };
-    AppProvenance {
-        publisher: identity.principal.signer_name(),
-        identifier: Some(identifier),
-    }
-}
-
-/// How a card names an approval that covers every program its publisher signs
-/// under one name.
-pub(crate) fn any_signed_program(program: &str) -> String {
-    format!("any program this publisher signs as {program}")
+    program_provenance(
+        &identity.principal,
+        Some(&identity.image_path.to_string_lossy()),
+        identity.session_writable,
+    )
 }
 
 pub(crate) struct RunningCode(pub(crate) ProcessGrant);
