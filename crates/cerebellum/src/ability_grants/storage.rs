@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -192,7 +191,7 @@ impl Filesystem {
         if self.fault == Some(Fault::Read) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        fs::read(self.path.as_ref().ok_or(io::ErrorKind::NotFound)?)
+        crate::permission_files::read(self.path.as_ref().ok_or(io::ErrorKind::NotFound)?)
     }
 
     fn path(&self) -> io::Result<&Path> {
@@ -206,6 +205,7 @@ impl Filesystem {
     /// before the floor that makes that build refuse to start.
     fn replace(&self, rows: &Rows, bytes: &[u8]) -> Result<(), ReplaceError> {
         let path = self.path().map_err(ReplaceError::BeforeRename)?;
+        crate::permission_files::check(path).map_err(ReplaceError::BeforeRename)?;
         let format = Self::format(rows);
         if format != FIRST_STORE_VERSION {
             self.floor

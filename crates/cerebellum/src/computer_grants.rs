@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -301,14 +301,8 @@ impl FilesystemGrantStorage {
 
 impl GrantStorage for FilesystemGrantStorage {
     fn load(&self) -> Result<GrantStoreState, GrantStoreError> {
-        let mut bytes = Vec::new();
-        match File::open(&self.path) {
-            Ok(mut file) => {
-                file.read_to_end(&mut bytes)
-                    .map_err(|error| GrantStoreError::Unreadable {
-                        detail: error.to_string(),
-                    })?;
-            }
+        let bytes = match crate::permission_files::read(&self.path) {
+            Ok(bytes) => bytes,
             // Never written: no "always" answer has been given on this machine.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(GrantStoreState::default())
@@ -318,7 +312,7 @@ impl GrantStorage for FilesystemGrantStorage {
                     detail: error.to_string(),
                 })
             }
-        }
+        };
         Self::decode_snapshot(&bytes)
     }
 
@@ -326,6 +320,7 @@ impl GrantStorage for FilesystemGrantStorage {
         let failed = |error: std::io::Error| GrantStoreError::WriteFailed {
             detail: error.to_string(),
         };
+        crate::permission_files::check(&self.path).map_err(failed)?;
         // Before anything is written: a store in this format on disk with no
         // floor naming it would let staging pass a build that cannot read it.
         self.floor

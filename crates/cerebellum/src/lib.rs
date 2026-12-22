@@ -162,6 +162,7 @@ pub mod network;
 mod open_app_history;
 pub mod outlook_guard;
 mod permission_cards;
+mod permission_files;
 mod permission_scope;
 mod permission_setup;
 mod permissions;
@@ -4478,6 +4479,7 @@ fn record_private_state_tightening() {
         let failures = cerebellum_core::private_fs::tighten_data_tree(&root);
         PRIVATE_STATE_TIGHTEN_FAILURES
             .fetch_add(failures as u64, std::sync::atomic::Ordering::Relaxed);
+        permission_files::start(root);
     }
 }
 

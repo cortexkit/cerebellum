@@ -46,6 +46,8 @@ const _: () = assert!(
 pub mod ability_store;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub mod apple_mail;
+#[cfg(all(target_os = "macos", feature = "file-acl"))]
+pub mod file_acl;
 // Pure Rust, so its tests run on every host.
 pub mod ax_budget;
 // The accessibility traversal is compiled for unit tests on every host, so its

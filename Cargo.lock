@@ -471,9 +471,11 @@ dependencies = [
 name = "cerebellum-core"
 version = "0.1.0"
 dependencies = [
+ "cerebellum-macos",
  "cerebellum-windows",
  "cortexkit-lease",
  "cortexkit-store-types",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
