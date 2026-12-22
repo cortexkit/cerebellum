@@ -1,6 +1,29 @@
 use super::*;
 use cerebellum_core::format_floor::read_floors;
 
+// Set on the blocking writer thread by the snapshot hook, consumed on that
+// same thread just before replacement. Never intercept a marker or another store.
+type Interrupt = (PathBuf, std::sync::mpsc::Sender<()>);
+thread_local! {
+    static INTERRUPT: std::cell::Cell<Option<Interrupt>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn rename_target<'a>(temporary: &Path, path: &'a Path) -> &'a Path {
+    let Some((expected, reached)) = INTERRUPT.take() else {
+        return path;
+    };
+    assert_eq!(path, expected);
+    let floor = path.with_file_name("format-floor.json");
+    let incoming: Value = serde_json::from_slice(&fs::read(temporary).unwrap()).unwrap();
+    assert_eq!(incoming["version"], 4);
+    assert_eq!(incoming["sessions"][0]["ref"], "new-head");
+    assert_eq!(read_floors(&floor).unwrap()[PRIVATE_CONTENT_FORMAT.name], 4);
+    reached.send(()).unwrap();
+    // Renaming a file onto its directory fails on all three platforms. Leave
+    // the temp file for write_atomically's normal error cleanup.
+    path.parent().unwrap()
+}
+
 const NOW: u64 = 20;
 const V3: &str = r#"{"version":3,"heads":{"legacy":{"desktop_app":{"at_ms":5,"agent_id":"a"}}},"runs":{},"agents":{"a":["signed_in_site"]}}"#;
 pub(super) const EMPTY_V4: &str = r#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#;
@@ -411,6 +434,116 @@ async fn unsupported_floor_file_version_is_a_separate_write_refusal() {
 }
 
 #[tokio::test]
+async fn imports_alone_keep_empty_and_v2_stores_at_v3_until_an_exact_write() {
+    let v2 = r#"{"version":2,"heads":{"legacy":{"desktop_app":5}},"runs":{}}"#;
+    for seed in [None, Some(v2)] {
+        let scratch = Scratch::new();
+        if let Some(raw) = seed {
+            fs::write(scratch.marks(), raw).unwrap();
+        }
+        let store = scratch.open();
+        assert!(
+            store
+                .import_agent("a", &[Source::SignedInSite].into())
+                .await
+        );
+        let mut expected = json!({
+            "version":3,"heads":{},"runs":{},"agents":{"a":["signed_in_site"]}
+        });
+        if seed.is_some() {
+            expected["heads"] = json!({"legacy":{"desktop_app":5}});
+        }
+        let saved =
+            || serde_json::from_slice::<Value>(&fs::read(scratch.marks()).unwrap()).unwrap();
+        let floor = || read_floors(&scratch.floor()).unwrap()[PRIVATE_CONTENT_FORMAT.name];
+        assert_eq!(saved(), expected);
+        assert_eq!(floor(), 3);
+
+        let mut stamp = crate::private_content_marks_tests::head_stamp("first-exact", "a");
+        stamp.scope_epoch = 0;
+        store
+            .mark_exact_at(&stamp, Retention::Head, Source::DesktopApp, NOW)
+            .await;
+        expected["version"] = json!(4);
+        expected["sessions"] = json!([{
+            "owner":"prefrontal","ref":"first-exact","scope_epoch":0,"retention":"head",
+            "marks":{"desktop_app":{"at_ms":NOW,"agent_id":"a"}},"vetoes":[]
+        }]);
+        assert_eq!(saved(), expected);
+        assert_eq!(floor(), 4);
+    }
+}
+
+#[test]
+fn lower_version_serializer_projects_typed_marks_without_inventing_categories() {
+    use super::format::SessionMarks;
+
+    let key = |scope_ref: &str, scope_epoch| SessionKey {
+        owner: "prefrontal".into(),
+        scope_ref: scope_ref.into(),
+        scope_epoch,
+    };
+    let mut document = Document::empty();
+    document.sessions.runs.insert(
+        key("opaque:/✦", 0),
+        SessionMarks {
+            marks: [(Source::DesktopApp, Mark::Legacy(NOW))].into(),
+            ..SessionMarks::default()
+        },
+    );
+    let mut expected = json!({
+        "version":2,"heads":{},"runs":{"opaque:/✦":{"desktop_app":NOW}}
+    });
+    let bytes = format::write_document(&document).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+
+    // The test chooses the legacy version directly. Production selection
+    // promotes any snapshot containing these exact rows before serializing it.
+    document.version = 3;
+    document.sessions.heads.insert(
+        key("parent", 7),
+        SessionMarks {
+            vetoes: [(Some("a".into()), Mark::new(NOW, Some("a")))].into(),
+            ..SessionMarks::default()
+        },
+    );
+    document.sessions.heads.insert(
+        key("known", 1),
+        SessionMarks {
+            marks: [(Source::PersonBrowser, Mark::new(NOW, Some("a")))].into(),
+            ..SessionMarks::default()
+        },
+    );
+    expected["version"] = json!(3);
+    expected["heads"] = json!({
+        "known":{"person_browser":{"at_ms":NOW,"agent_id":"a"}},
+        "parent":{"unattributed":{"at_ms":NOW,"agent_id":"a"}}
+    });
+    let bytes = format::write_document(&document).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+
+    document
+        .sessions
+        .heads
+        .get_mut(&key("parent", 7))
+        .unwrap()
+        .vetoes
+        .insert(Some("b".into()), Mark::new(NOW + 1, Some("b")));
+    expected["heads"]["parent"]["unattributed"] = json!(NOW + 1);
+    let bytes = format::write_document(&document).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+
+    let scratch = Scratch::new();
+    fs::write(scratch.marks(), bytes).unwrap();
+    let reopened = scratch.open();
+    assert_eq!(reopened.health(), "loaded");
+    assert_eq!(
+        reopened.export_agent_at("c", NOW + RETENTION_MS),
+        [Source::Unattributed].into()
+    );
+}
+
+#[tokio::test]
 async fn a_v4_document_or_physical_floor_keeps_imports_at_v4() {
     let floor = br#"{"version":1,"floors":{"private-content-marks":4}}"#;
     for (seed, physical_floor) in [(None, true), (Some(V3), true), (Some(EMPTY_V4), false)] {
@@ -466,4 +599,158 @@ async fn a_failed_floor_raise_leaves_the_existing_v4_marks_untouched() {
     assert_eq!(store.health(), "unreadable");
     assert!(!scratch.floor().exists());
     assert_eq!(fs::read_to_string(scratch.marks()).unwrap(), raw);
+}
+
+#[tokio::test]
+async fn a_failed_floor_raise_blocks_the_first_v4_replacement_of_a_legacy_file() {
+    let scratch = Scratch::new();
+    let floor = br#"{"version":1,"floors":{"private-content-marks":3}}"#;
+    fs::write(scratch.marks(), V3).unwrap();
+    fs::write(scratch.floor(), floor).unwrap();
+    let store = scratch.open();
+    assert_eq!(store.health(), "loaded");
+    assert!(
+        store
+            .import_agent("b", &[Source::SignedInSite].into())
+            .await
+    );
+    let before = fs::read(scratch.marks()).unwrap();
+    // The writer has already checked floor 3. Only a raise needs the lock.
+    let lock = scratch.0.join(".format-floor.json.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let stamp = crate::private_content_marks_tests::head_stamp("first-exact", "a");
+    store
+        .mark_exact_at(&stamp, Retention::Head, Source::DesktopApp, NOW)
+        .await;
+    assert_eq!(store.health(), "unreadable");
+    assert_eq!(store.answer(&["unrelated"], NOW)["sources"], json!(SOURCES));
+    assert_eq!(fs::read(scratch.floor()).unwrap(), floor);
+    assert_eq!(fs::read(scratch.marks()).unwrap(), before);
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.document.version, 3);
+    assert_eq!(state.persisted.version, 3);
+}
+
+/// Return the real files as they stood at shutdown, before exercising repair.
+async fn first_exact_save(legacy: bool, interrupt: bool) -> Value {
+    let scratch = Scratch::new();
+    if legacy {
+        fs::write(scratch.marks(), V3).unwrap();
+        fs::write(
+            scratch.floor(),
+            br#"{"version":1,"floors":{"private-content-marks":3}}"#,
+        )
+        .unwrap();
+    }
+    let store = scratch.open();
+    let (reached, observed) = std::sync::mpsc::channel();
+    if interrupt {
+        let target = scratch.marks();
+        *store.after_write_snapshot.lock().unwrap() = Some(Arc::new(move || {
+            INTERRUPT.set(Some((target.clone(), reached.clone())));
+        }));
+    }
+    let stamp = crate::private_content_marks_tests::head_stamp("new-head", "b");
+    store
+        .mark_exact_at(&stamp, Retention::Head, Source::DesktopApp, NOW)
+        .await;
+    let marker = scratch.0.join(MARKER_NAME);
+    if interrupt {
+        observed
+            .try_recv()
+            .expect("attempted replacement after raising the floor");
+        assert_eq!(store.health(), "unreadable");
+        assert_eq!(store.answer(&["unrelated"], NOW)["sources"], json!(SOURCES));
+        if legacy {
+            assert_eq!(fs::read(scratch.marks()).unwrap(), V3.as_bytes());
+        } else {
+            assert!(!scratch.marks().try_exists().unwrap());
+        }
+    } else {
+        assert_eq!(store.health(), "loaded");
+        let saved: Value = serde_json::from_slice(&fs::read(scratch.marks()).unwrap()).unwrap();
+        assert_eq!(saved["version"], 4);
+        assert_eq!(saved["sessions"][0]["ref"], "new-head");
+        assert_eq!(
+            saved["sessions"][0]["marks"]["desktop_app"]["agent_id"],
+            "b"
+        );
+    }
+    store.shut_down_cleanly_at(NOW);
+    drop(store);
+    assert_eq!(marker.try_exists().unwrap(), interrupt);
+    assert_eq!(
+        read_floors(&scratch.floor()).unwrap()[PRIVATE_CONTENT_FORMAT.name],
+        4
+    );
+    for entry in fs::read_dir(&scratch.0).unwrap() {
+        assert_ne!(
+            entry.unwrap().path().extension(),
+            Some(std::ffi::OsStr::new("tmp"))
+        );
+    }
+    let saved_floor = fs::read(scratch.floor()).unwrap();
+    let snapshot = json!({
+        "marks": scratch.marks().try_exists().unwrap().then(|| fs::read(scratch.marks()).unwrap()),
+        "floor": saved_floor,
+        "marker": interrupt.then(|| fs::read(marker).unwrap()),
+    });
+    if interrupt {
+        let restarted = scratch.open();
+        assert_eq!(
+            restarted.state.lock().unwrap().inherited_until_ms,
+            NOW + RETENTION_MS
+        );
+        assert_eq!(
+            restarted.answer(&["unrelated"], NOW)["sources"],
+            json!(SOURCES)
+        );
+        assert!(
+            restarted
+                .import_agent("c", &[Source::PersonBrowser].into())
+                .await
+        );
+        let repaired: Value = serde_json::from_slice(&fs::read(scratch.marks()).unwrap()).unwrap();
+        assert_eq!(repaired["version"], 4);
+        assert_eq!(repaired["sessions"], json!([]));
+        assert_eq!(repaired["agents"]["c"], json!(["person_browser"]));
+        let expected = if legacy {
+            serde_json::from_str::<Value>(V3).unwrap()["heads"].clone()
+        } else {
+            json!({})
+        };
+        assert_eq!(repaired["heads"], expected);
+        assert_eq!(fs::read(scratch.floor()).unwrap(), saved_floor);
+        assert_eq!(
+            restarted.answer(&["unrelated"], NOW + RETENTION_MS - 1)["sources"],
+            json!(SOURCES)
+        );
+        assert_eq!(
+            restarted.answer(&["unrelated"], NOW + RETENTION_MS)["sources"],
+            json!([])
+        );
+    }
+    snapshot
+}
+
+#[tokio::test]
+async fn failed_first_exact_rename_keeps_the_raised_floor_and_recovers_on_import() {
+    for legacy in [true, false] {
+        first_exact_save(legacy, true).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "export synthetic first-save bytes for both earlier readers"]
+async fn export_first_save_handoff() {
+    let cases = json!({
+        "committed": first_exact_save(false, false).await,
+        "upgraded": first_exact_save(true, false).await,
+        "interrupted": first_exact_save(true, true).await,
+        "missing": first_exact_save(false, true).await,
+    });
+    let path = std::env::var_os("CK_MARKS_WRITER_OUTPUT").expect("set a new output file path");
+    let out = fs::File::create_new(path).unwrap();
+    serde_json::to_writer(out, &cases).unwrap();
 }

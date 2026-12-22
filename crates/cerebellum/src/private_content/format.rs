@@ -7,7 +7,9 @@ use std::marker::PhantomData;
 use serde::de::{self, value::MapAccessDeserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{merge_mark, Document, Mark, Retention, Source, PRIVATE_CONTENT_FORMAT, RETENTION_MS};
+use super::{merge_mark, Document, Mark, Retention, Source, RETENTION_MS};
+
+pub(super) const EXACT_SESSION_VERSION: u64 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct SessionKey {
@@ -30,6 +32,10 @@ pub(super) struct Sessions {
 }
 
 impl Sessions {
+    pub(super) fn is_empty(&self) -> bool {
+        self.heads.is_empty() && self.runs.is_empty()
+    }
+
     pub(super) fn merge(&mut self, other: &Self) {
         for (ours, theirs) in [
             (&mut self.heads, &other.heads),
@@ -251,7 +257,7 @@ fn into_sources(sources: StrictSources) -> BTreeMap<Source, Mark> {
 
 pub(super) fn read_v4(bytes: &[u8]) -> serde_json::Result<Document> {
     let Object(input) = serde_json::from_slice::<Object<V4Input>>(bytes)?;
-    if input.version != PRIVATE_CONTENT_FORMAT.version {
+    if input.version != EXACT_SESSION_VERSION {
         return Err(de::Error::custom(
             "expected private-content marks version 4",
         ));
@@ -364,8 +370,8 @@ impl Serialize for VetoRows<'_> {
 }
 
 pub(super) fn write_document(document: &Document) -> serde_json::Result<Vec<u8>> {
-    if document.version < PRIVATE_CONTENT_FORMAT.version {
-        if document.sessions.heads.is_empty() && document.sessions.runs.is_empty() {
+    if document.version < EXACT_SESSION_VERSION {
+        if document.sessions.is_empty() {
             return serde_json::to_vec(document);
         }
         // Only the bytes project to bare refs. Both the live records and the

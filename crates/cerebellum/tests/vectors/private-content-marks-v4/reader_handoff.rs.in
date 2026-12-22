@@ -1,0 +1,130 @@
+//! Compile this test against each earlier reader, not the writer that made the files.
+use super::*;
+use std::fs;
+
+const START: u64 = 100;
+const END: u64 = START + 86_400_000;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    marks: Option<Vec<u8>>,
+    floor: Vec<u8>,
+    marker: Option<Vec<u8>>,
+}
+
+fn saved_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("could not read {}: {e}", path.display()),
+    }
+}
+
+#[tokio::test]
+async fn actual_writer_handoff() {
+    let expected: u64 = std::env::var("CK_MARKS_READER_VERSION")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(matches!(expected, 3 | 4));
+    assert_eq!(private_content::PRIVATE_CONTENT_FORMAT.version, expected);
+    let mut cases: std::collections::BTreeMap<String, Snapshot> =
+        serde_json::from_slice(include_bytes!("private_content_handoff.json")).unwrap();
+    assert_eq!(cases.len(), 4);
+    let all = json!(["person_browser", "desktop_app", "signed_in_site"]);
+    for (name, version, legacy) in [
+        ("committed", Some(4), false),
+        ("upgraded", Some(4), true),
+        ("interrupted", Some(3), true),
+        ("missing", None, false),
+    ] {
+        let input = cases.remove(name).unwrap();
+        let scratch = Scratch::new();
+        let path = scratch.path();
+        let floor = path.with_file_name("format-floor.json");
+        let interrupted = version != Some(4);
+        assert_eq!(input.marker.is_some(), interrupted, "{name}");
+        let before: Option<Value> = input
+            .marks
+            .as_deref()
+            .map(|bytes| serde_json::from_slice(bytes).unwrap());
+        assert_eq!(before.as_ref().and_then(|v| v["version"].as_u64()), version);
+        if let Some(bytes) = &input.marks {
+            fs::write(&path, bytes).unwrap();
+        }
+        fs::write(&floor, &input.floor).unwrap();
+        if let Some(bytes) = &input.marker {
+            fs::write(marker(&scratch), bytes).unwrap();
+        }
+        let actual_floor =
+            cerebellum_core::format_floor::read_floors(&floor).unwrap()["private-content-marks"];
+        assert_eq!(actual_floor, 4);
+        // The historical binary must not be staged even where its store can
+        // read earlier bytes. Exercise the direct store separately below.
+        assert_eq!(
+            private_content::PRIVATE_CONTENT_FORMAT
+                .refuse_newer(actual_floor)
+                .is_err(),
+            expected == 3
+        );
+        let store = Arc::new(PrivateContent::open_at(path.clone(), START));
+        store.set_write_deadline(HANG_GUARD);
+        assert_eq!(saved_bytes(&path), input.marks, "{name} rewritten on open");
+        assert_eq!(fs::read(&floor).unwrap(), input.floor);
+        let refused = expected == 3 && !interrupted;
+        if interrupted || refused {
+            assert_eq!(store.answer(&["unrelated"], END - 1)["sources"], all);
+        }
+        let result = store
+            .import_agent("probe", &[Source::SignedInSite].into())
+            .await;
+        assert_eq!(result, !refused, "{name}");
+        assert_eq!(
+            fs::read(&floor).unwrap(),
+            input.floor,
+            "{name} floor changed"
+        );
+        if refused {
+            assert_eq!(store.health(), "unreadable");
+            assert_eq!(store.answer(&["unrelated"], END)["sources"], all);
+            assert_eq!(saved_bytes(&path), input.marks);
+            continue;
+        }
+        assert_eq!(store.answer(&["unrelated"], END)["sources"], json!([]));
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], expected, "{name}");
+        assert_eq!(saved["agents"]["probe"], json!(["signed_in_site"]));
+        assert_eq!(saved["runs"], json!({}));
+        if legacy {
+            let original = before.as_ref().unwrap();
+            assert_eq!(saved["heads"], original["heads"]);
+            assert_eq!(saved["heads"]["legacy"]["desktop_app"]["agent_id"], "a");
+            assert_eq!(saved["agents"]["a"], json!(["signed_in_site"]));
+        } else {
+            assert_eq!(saved["heads"], json!({}));
+        }
+        if expected == 3 {
+            assert!(saved.get("sessions").is_none());
+        } else if interrupted {
+            assert_eq!(saved["sessions"], json!([]));
+        } else {
+            assert_eq!(saved["sessions"], before.as_ref().unwrap()["sessions"]);
+            assert_eq!(saved["sessions"][0]["ref"], "new-head");
+            assert_eq!(
+                saved["sessions"][0]["marks"]["desktop_app"]["agent_id"],
+                "b"
+            );
+        }
+        store.shut_down_cleanly_at(END);
+        drop(store);
+        let reopened = PrivateContent::open_at(path, END + 1);
+        assert_eq!(reopened.health(), "loaded");
+        assert_eq!(
+            reopened.answer(&["unrelated"], END + 1)["sources"],
+            json!([])
+        );
+        assert_eq!(fs::read(&floor).unwrap(), input.floor);
+    }
+    assert!(cases.is_empty());
+}
