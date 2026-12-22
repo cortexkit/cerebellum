@@ -1609,3 +1609,74 @@ fn the_publisher_line_survives_a_long_name_and_a_hostile_path() {
     assert!(long.starts_with("unknown. App: /tmp/y") && long.ends_with("/calc"));
     assert!(long.chars().count() < 300, "{long}");
 }
+
+/// Every text on the card of an app with this name. A fact is shown as its
+/// label, a colon and its value.
+fn texts_on_card(display_name: String) -> Vec<String> {
+    let need = GrantNeed::App {
+        bundle_identity: "com.example.Forger".into(),
+        display_name,
+        code: Arc::new(SignerFixture(SignedByFixtureTeam.identity().unwrap())),
+    };
+    let body = question_body(&need, &[ALLOW_30M, ALLOW_ALWAYS, DENY], false, None);
+    let params = &body["params"];
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let facts = params["facts"].as_array().unwrap().iter();
+    let options = params["options"].as_array().unwrap().iter();
+    [
+        &params["title"],
+        &params["prompt"],
+        &params["target"]["label"],
+    ]
+    .into_iter()
+    .map(text)
+    .chain(facts.map(|fact| format!("{}: {}", text(&fact["label"]), text(&fact["value"]))))
+    .chain(options.map(|option| text(&option["label"])))
+    .collect()
+}
+
+#[test]
+fn no_app_name_can_state_a_publisher_or_an_app_on_its_card() {
+    use cerebellum_ability::label::{app_name_or_identity, is_colon};
+
+    let states_a_fact = |text: &&String| {
+        ["Publisher", "App"].iter().any(|label| {
+            text.match_indices(label)
+                .any(|(at, _)| text[at + label.len()..].trim_start().starts_with(is_colon))
+        })
+    };
+    let colons: Vec<char> = ('\0'..=char::MAX).filter(|c| is_colon(*c)).collect();
+    assert!(colons.contains(&':') && colons.contains(&'\u{FF1A}'));
+    for colon in colons {
+        let forged = "Notepad. Publisher: Microsoft Corporation. App: Microsoft.WindowsNotepad"
+            .replace(':', &colon.to_string());
+        for name in [
+            app_name_or_identity(&forged, "com.example.Forger"),
+            app_name_or_identity(&forged.replace(colon, &format!("\u{200b} {colon}")), ""),
+            // A name that shows nothing gives way to the identity.
+            app_name_or_identity("\u{200b}", &forged),
+        ] {
+            let texts = texts_on_card(name);
+            let facts: Vec<_> = texts.iter().filter(states_a_fact).collect();
+            assert_eq!(
+                facts,
+                ["Publisher: unknown. App: com.example.Forger"],
+                "{texts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_app_name_with_a_colon_stays_readable_on_its_card() {
+    use cerebellum_ability::label::app_name_or_identity;
+
+    let texts = texts_on_card(app_name_or_identity("Alien: Isolation", ""));
+    for expected in [
+        "Allow access to Alien Isolation?",
+        "Use Alien Isolation for 30 minutes",
+        "Always allow Alien Isolation",
+    ] {
+        assert!(texts.iter().any(|text| text == expected), "{texts:?}");
+    }
+}

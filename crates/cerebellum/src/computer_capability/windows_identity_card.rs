@@ -13,7 +13,7 @@
 
 use crate::computer_grants::AppProvenance;
 use cerebellum_ability::label::{
-    app_name_or_identity, clean_app_description, clean_app_name, cut_label,
+    app_name_or_identity, clean_app_description, clean_app_name, cut_label, is_colon,
     MAX_APP_IDENTIFIER_BYTES, MAX_APP_NAME_BYTES,
 };
 use cerebellum_computer::platform::windows_principal::Principal;
@@ -24,24 +24,6 @@ use sha2::{Digest, Sha256};
 const MAX_SIGNER_BYTES: usize = MAX_APP_NAME_BYTES - ", part of Windows".len();
 
 const ANY_SIGNED_PROGRAM: &str = "any program this publisher signs as ";
-
-/// Whether `c` looks like a colon.
-fn is_colon(c: char) -> bool {
-    matches!(
-        c,
-        ':' | '\u{2D0}' | '\u{2F8}' | '\u{589}' | '\u{5C3}' | '\u{703}'
-            ..='\u{704}'
-                | '\u{16EC}'
-                | '\u{1803}'
-                | '\u{205A}'
-                | '\u{2236}'
-                | '\u{A789}'
-                | '\u{FE13}'
-                | '\u{FE30}'
-                | '\u{FE55}'
-                | '\u{FF1A}'
-    )
-}
 
 /// `text` as one fact of the publisher line in at most `max` bytes, or `None`
 /// when it shows nothing. It loses every colon but a drive letter's, so that
@@ -262,6 +244,24 @@ mod tests {
             );
             assert_eq!(name.lines().count(), 1, "{name}");
             assert!(!name.contains(['\u{2028}', '\u{202e}']), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_forged_name_cannot_state_a_publisher() {
+        for colon in [":", "\u{A789}", "\u{FF1A}", "\u{2236}"] {
+            let forged = format!(
+                "Notepad. Publisher{colon} Microsoft Corporation. App{colon} Microsoft.WindowsNotepad"
+            );
+            let shown = "Notepad. Publisher Microsoft Corporation. App Microsoft.WindowsNotepad";
+            assert_eq!(package_card_name(&forged, WHATSAPP), shown);
+            let unsigned = Principal::Unsigned {
+                sha256: [7; 32],
+                image_name: forged.clone(),
+            };
+            // The title of a shortcut, and a file's own name in its place.
+            assert_eq!(program_card_name(&forged, &unsigned), shown);
+            assert_eq!(program_card_name("", &unsigned), shown);
         }
     }
 

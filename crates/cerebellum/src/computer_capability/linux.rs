@@ -3214,7 +3214,7 @@ mod tests {
         assert_eq!(describe_app(&unverified, Some(&long)), cut);
         assert_eq!(
             describe_app(&unverified, Some("Files (dpkg:nautilus)")),
-            "Files dpkg:nautilus"
+            "Files dpkg nautilus"
         );
         assert_eq!(line(&unverified).value, "unknown. App: /opt/editor");
         for (subject, value) in [
