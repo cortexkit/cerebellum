@@ -135,6 +135,20 @@ export class InteractionEpochs {
     this.records.delete(tabId);
   }
 
+  // Chrome replaced the tab's page together with its id. The new page is
+  // observed from scratch, but its counters go on from the old ones: input
+  // saved with a read of the old page must never match the new one.
+  replace(addedId, removedId) {
+    const previous = this.records.get(removedId);
+    this.records.delete(removedId);
+    this.records.delete(addedId);
+    if (!previous) return;
+    const record = this.record(addedId);
+    record.epoch = previous.epoch;
+    record.continuity = previous.continuity + 1;
+    this.countNavigation(record);
+  }
+
   beginAction(tabId) {
     const record = this.record(tabId);
     const action = { record, marks: new Map() };

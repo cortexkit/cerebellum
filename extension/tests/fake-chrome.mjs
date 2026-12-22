@@ -62,6 +62,17 @@ export function fakeChrome({ documentAgeMs } = {}) {
       }
       chrome.tabs.onUpdated.emit(tabId, { groupId }, { ...tab });
     },
+    // Chrome discards a background tab: the tab gets a new id and an unloaded
+    // page in the same place. `before` runs before the event, for what Chrome
+    // may report about the new id first.
+    replaceTab(oldId, newId, { before, ...change } = {}) {
+      const tab = { ...tabData.get(oldId), id: newId, documentId: `document-${newId}`, ...change };
+      tabData.delete(oldId);
+      for (const key of [...sentinels.keys()]) if (key.startsWith(`${oldId}:`)) { sentinels.delete(key); observations.delete(key); }
+      tabData.set(newId, tab);
+      before?.(tab);
+      chrome.tabs.onReplaced.emit(newId, oldId);
+    },
     // Every tab closed or left: Chrome removes an empty group.
     removeGroup(id) {
       const group = groups.get(id);
@@ -167,6 +178,7 @@ export function fakeChrome({ documentAgeMs } = {}) {
         calls.push(["restoreTab", id, options]);
         return {};
       },
+      async reload(id) { calls.push(["reload", id]); Object.assign(tabData.get(id), { discarded: false, status: "complete" }); },
       async remove() { throw new Error("tab closing forbidden"); },
     },
     tabGroups: {

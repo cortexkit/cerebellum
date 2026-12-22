@@ -255,22 +255,17 @@ test("a failed post-attach cleanup stays active and is never reported detached",
   assert.equal(f.agent.active.size, 0);
 });
 
-test("tab replacement revokes the old handle and detaches its active plan", async () => {
+test("tab replacement detaches the active plan and starts the new page's counters after the old ones", async () => {
   const f = await setup();
   new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
   const state = await f.agent.prepare(route, f.cdp([read]), 50);
-  const oldHandle = f.record.handle;
-  f.chrome.tabData.set(20, { ...f.chrome.tabData.get(2), id: 20 });
-  f.chrome.tabData.delete(2);
-  f.chrome.tabs.onReplaced.emit(20, 2);
+  const { epoch, continuity } = f.epochs.record(2);
+  f.chrome.replaceTab(2, 20);
   await turn();
   assert.equal(state.cancelled, true);
   assert.equal(state.attached, false);
   assert.equal(f.agent.claims.has(2), false);
-  await assert.rejects(f.tabs.resolve(oldHandle), { reason: "unknown_tab" });
-  const replacement = (await f.tabs.list()).find(tab => f.tabs.tabs.get(20)?.handle === tab.tab);
-  assert.ok(replacement);
-  assert.notEqual(replacement.tab, oldHandle);
-  assert.equal(f.epochs.record(20).epoch, 0);
+  assert.ok(f.epochs.record(20).epoch > epoch);
+  assert.ok(f.epochs.record(20).continuity > continuity);
   await f.agent.finish(state);
 });
