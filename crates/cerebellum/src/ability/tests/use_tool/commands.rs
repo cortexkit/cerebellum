@@ -1,8 +1,10 @@
 use super::*;
+#[cfg(app_commands_reviewed)]
+use crate::journal::call_records::CallState;
 use crate::{
     ability::MAIL_DRAFTS,
     ability_use::host_command::{Outcome, TestAdapter},
-    journal::call_records::{CallState, Lookup},
+    journal::call_records::Lookup,
     test_support::HANG_GUARD,
     TerminalArbiter,
 };
@@ -10,8 +12,14 @@ use cerebellum_ability::package::builtin_mail_drafts_manifest;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::Instant;
 
+// Without Mail's own review key, a build refuses every Mail command.
+#[cfg(app_commands_reviewed)]
 mod draft;
+#[cfg(all(unix, photoshop_export_reviewed))]
+mod photoshop;
+#[cfg(app_commands_reviewed)]
 mod send;
+#[cfg(app_commands_reviewed)]
 mod settlement;
 
 const INPUT: &str = r#"{"to":["test@example.com"],"subject":"private-message-marker","body":"private-body-marker"}"#;
@@ -31,9 +39,12 @@ fn with_adapter(f: &mut Fixture, adapter: TestAdapter) {
 }
 
 fn seed(f: &Fixture) {
-    let version =
-        AbilityVersion::from_package(&parse_builtin(builtin_mail_drafts_manifest()).unwrap());
-    let stamp = f.store().snapshot(AGENT, MAIL_DRAFTS).unwrap().stamp;
+    seed_builtin(f, builtin_mail_drafts_manifest());
+}
+
+fn seed_builtin(f: &Fixture, manifest: &[u8]) {
+    let version = AbilityVersion::from_package(&parse_builtin(manifest).unwrap());
+    let stamp = f.store().snapshot(AGENT, &version.ability).unwrap().stamp;
     f.store()
         .compare_and_write(
             GrantRow {
@@ -136,6 +147,7 @@ fn never_invoke(f: &mut Fixture) {
     );
 }
 
+#[cfg(app_commands_reviewed)]
 #[tokio::test]
 async fn duplicate_envelopes_win_over_pin_and_replay_even_when_the_last_name_is_not_ability_use() {
     let mut f = rig();
@@ -224,6 +236,7 @@ fn assert_envelope_error((ty, reply): (FrameType, Value), case: &str) {
     );
 }
 
+#[cfg(app_commands_reviewed)]
 #[tokio::test]
 async fn dispatch_preserves_duplicate_and_padded_input_through_key_and_step_removal() {
     let mut f = rig();
@@ -298,6 +311,7 @@ async fn dispatch_preserves_duplicate_and_padded_input_through_key_and_step_remo
     assert_eq!(audit(&f).await.len(), 24);
 }
 
+#[cfg(app_commands_reviewed)]
 #[tokio::test]
 async fn key_requirement_precedes_nested_checks_and_turn_on_but_not_store_usability() {
     let mut f = rig();
@@ -360,6 +374,7 @@ async fn key_requirement_precedes_nested_checks_and_turn_on_but_not_store_usabil
     no_card_or_read(&f);
 }
 
+#[cfg(app_commands_reviewed)]
 #[tokio::test]
 async fn a_command_without_original_bytes_or_linked_arbiter_refuses() {
     let mut f = rig();
@@ -390,6 +405,7 @@ async fn a_command_without_original_bytes_or_linked_arbiter_refuses() {
     no_card_or_read(&f);
 }
 
+#[cfg(app_commands_reviewed)]
 #[tokio::test]
 async fn command_preparation_checks_the_original_deadline_before_the_key_and_after_decode() {
     let mut f = rig();
@@ -447,6 +463,7 @@ async fn command_preparation_checks_the_original_deadline_before_the_key_and_aft
     no_card_or_read(&f);
 }
 
+#[cfg(app_commands_reviewed)]
 #[tokio::test]
 async fn denied_turn_on_and_failed_spawn_are_audited_once_by_the_handler() {
     let mut f = rig();

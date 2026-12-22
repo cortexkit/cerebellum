@@ -44,7 +44,7 @@ impl Bind {
 }
 
 impl Context {
-    pub(super) fn check_pre_make(&self) -> Result<(), Refusal> {
+    pub(in super::super) fn check_pre_make(&self) -> Result<(), Refusal> {
         self.check_running()?;
         self.check_bind()
     }
@@ -58,7 +58,7 @@ impl Context {
 
     /// Also refuse once the ability is off, so building a message stops at the
     /// next event after a withdrawal.
-    pub(super) fn check_before_write(&self) -> Result<(), Refusal> {
+    pub(in super::super) fn check_before_write(&self) -> Result<(), Refusal> {
         self.check_running()?;
         self.guard
             .check_grant()

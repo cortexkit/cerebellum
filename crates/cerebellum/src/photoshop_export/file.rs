@@ -14,7 +14,10 @@
 #![cfg(unix)]
 #![cfg_attr(
     not(test),
-    allow(dead_code, reason = "the export command doesn't call this module yet")
+    allow(
+        dead_code,
+        reason = "only macOS builds export, and nothing publishes a picture yet"
+    )
 )]
 
 use std::{

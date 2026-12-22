@@ -4,7 +4,7 @@
 //! Photoshop has one. The rules are the same on every system, so a picture
 //! keeps its name when it is moved to a Windows disk.
 
-// The export command that uses these names is not built yet.
+// Only the export command uses these names, and only macOS builds have it.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use cerebellum_ability::{app_command::PhotoshopFormat, package::is_text_control};
