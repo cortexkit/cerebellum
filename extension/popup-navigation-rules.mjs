@@ -2,7 +2,7 @@ import { Refusal } from "./errors.mjs";
 import { domainAllow, EXACT_GRANT_PRIORITY, exceedsPublicRuleLabel, publicSiteRules } from "./dnr-grants.mjs";
 import { navigationMatcher, policyLevel } from "./navigation-guard.mjs";
 
-const unavailable = () => new Refusal("cdp_error", "reload the CortexKit extension in chrome://extensions and read again");
+const unavailable = () => new Refusal("cdp_error", "reload the Alfonso extension in chrome://extensions and read again");
 export const navigationGuardBusy = () => new Refusal("navigation_guard_busy",
   "Chrome is still protecting the previous action. Wait a few seconds, then read the tab again before retrying.");
 

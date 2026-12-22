@@ -166,6 +166,44 @@ test("status checks each tab's membership once and still withholds other routes'
   assert.equal(status.tabs.some(tab => "tabId" in tab), false, "Chrome tab ids stay inside the extension");
 });
 
+test("status names only the host of each tab's page", async () => {
+  const f = await setup();
+  const addresses = {
+    3: "https://person:secret@github.com/private/repo?q=token#part",
+    4: "http://localhost:3000/admin",
+    5: "about:blank",
+    6: "chrome://settings/passwords",
+    7: "file:///Users/person/tax.pdf",
+    8: "https://bücher.example:443/",
+  };
+  const handles = {};
+  for (const [id, url] of Object.entries(addresses)) {
+    f.chrome.tabData.set(+id, { id: +id, windowId: 3, groupId: -1, active: false, url, title: "Private title" });
+    handles[id] = (await f.tabs.join(+id, "handed")).handle;
+  }
+  const opened = await f.run({ version: 2, action: "open_tab", url: "https://docs.example:8443/start" });
+  const { tabs } = await f.run({ version: 2, action: "status" });
+  const site = handle => tabs.find(tab => tab.tab === handle).site;
+  assert.deepEqual(Object.keys(addresses).map(id => site(handles[id])), ["github.com", "localhost:3000", null, null, null, "xn--bcher-kva.example"]);
+  assert.equal(site(opened.tab), "docs.example:8443");
+  assert.doesNotMatch(JSON.stringify(tabs), /person|secret|private|token|part|admin|passwords|tax|title|start|\//i);
+});
+
+test("status leaves the site out when Chrome withholds the address", async () => {
+  const f = await setup();
+  // The person closed this site to the extension, so tabs.get gives no address
+  // although the frame list names a web page.
+  assert.equal((await f.chrome.webNavigation.getAllFrames({ tabId: 2 }))[0].url, "https://example.com/");
+  const row = { tab: f.record.handle, claimed: true, handed: true, interaction_epoch: 0 };
+  assert.deepEqual((await f.run({ version: 2, action: "status" })).tabs, [row]);
+  const frames = f.chrome.webNavigation.getAllFrames;
+  f.chrome.webNavigation.getAllFrames = async () => { throw new Error("No tab with id: 2."); };
+  assert.deepEqual((await f.run({ version: 2, action: "status" })).tabs, [row]);
+  f.chrome.webNavigation.getAllFrames = frames;
+  f.chrome.tabData.get(2).url = "https://example.com/";
+  assert.deepEqual((await f.run({ version: 2, action: "status" })).tabs, [{ ...row, site: "example.com" }]);
+});
+
 test("group withdrawal after a press sends only its matching cleanup release", async () => {
   const f = await setup();
   const epoch = (await f.fresh()).interaction_epoch;

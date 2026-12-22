@@ -37,11 +37,11 @@ const COMPUTER_DESCRIPTION: &str = "Drive a named application through its access
 /// platform and with any review key, compares with this one value.
 #[cfg(test)]
 pub(crate) const REVIEWED_BROWSER_DEFINITION_SHA256: &str =
-    "45da64bd108efd985473cc101b1638644743977045c58126f3759ea9969243ef";
+    "b33bd66d4e6e6c990f74f77e2c6cc13a2bd88614f5113717cf51d160b6ebfaa5";
 
 const BROWSER_DESCRIPTION: &str = concat!(
     "browser:own (default) uses your Chrome profile; close needs the browser_session_id from launch. Public reads/ordinary clicks need no permission; forms, signed-in typing and private sites can ask. ",
-    "browser:user uses the CortexKit extension in the person's Chrome, only on Fonso group tabs: handed or from open_tab. ",
+    "browser:user uses the Alfonso extension in the person's Chrome, only on Fonso group tabs: handed or from open_tab. ",
     "Get exact tab handles from status. If a tab is missing, ask the person to hand it over; never guess or use a Chrome tab number. Claim handed tabs with claim_tab; page actions need tab. ",
     "release_tab returns one claimed handed tab, not a tab you opened. close takes no action arguments, releases all your claims, and never closes the person's tabs. Site approval; all public sites if enabled. No launch.\n\n",
     "Snapshot before acting; in codemode, read state_text. zoom ref expands its subtree. Refs last while their element exists on the same page. ",
@@ -1834,7 +1834,7 @@ mod tests {
     fn flat_descriptions_retain_workflow_and_safety_rules() {
         assert!(BROWSER_DESCRIPTION.starts_with("browser:own (default) uses your Chrome profile; close needs the browser_session_id from launch."));
         for rule in [
-            "browser:user uses the CortexKit extension in the person's Chrome",
+            "browser:user uses the Alfonso extension in the person's Chrome",
             "only on Fonso group tabs: handed or from open_tab",
             "Get exact tab handles from status",
             "ask the person to hand it over; never guess or use a Chrome tab number",

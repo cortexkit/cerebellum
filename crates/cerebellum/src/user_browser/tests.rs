@@ -257,6 +257,8 @@ pub(crate) struct DoubleState {
     /// A field removed from every CDP plan reply, as an extension built
     /// against an older reply shape would omit it.
     drop_plan_reply_field: Option<&'static str>,
+    /// The `site` the double's status sends for a tab; none for any other tab.
+    status_sites: BTreeMap<String, Value>,
 }
 
 /// Page reactions and intervening person input after the agent focuses a field.
@@ -777,7 +779,7 @@ fn execute(
     state.commands.push(command.clone());
     let name = command["action"].as_str().unwrap();
     if name == "status" {
-        let tabs: Vec<_> = state.tabs.iter().filter(|(_, tab)| tab.group && (tab.owner == Some(route) || (tab.owner.is_none() && tab.handed))).map(|(handle, tab)| json!({"tab":handle,"claimed":tab.owner == Some(route),"handed":tab.handed,"interaction_epoch":tab.interaction})).collect();
+        let tabs: Vec<_> = state.tabs.iter().filter(|(_, tab)| tab.group && (tab.owner == Some(route) || (tab.owner.is_none() && tab.handed))).map(|(handle, tab)| json!({"tab":handle,"claimed":tab.owner == Some(route),"handed":tab.handed,"interaction_epoch":tab.interaction})).map(|row| status_site::with_site(&state.status_sites, row)).collect();
         return Ok((json!({"tabs":tabs,"connection_epoch":epoch}), false));
     }
     if name == "close" {
@@ -3872,6 +3874,7 @@ mod observer_wait;
 mod permission_cards;
 mod person_check;
 mod site_cingulate;
+mod status_site;
 mod type_combobox;
 mod type_replacement;
 pub(crate) mod website_reader;

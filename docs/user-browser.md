@@ -5,13 +5,13 @@ own browser by default. Use `browser: "user"` to work in your signed-in Google
 Chrome.
 
 You need a Browser and Computer Use build that supports **Your Chrome**, its
-matching extension and a [registered native host](module/cerebellum.md#install-the-chrome-extension).
+matching extension and a [registered native host](module/cerebellum.md#install-the-alfonso-extension).
 On Windows the build must also support the Fonso's own browser. You do not
 need to start the Fonso's own browser to hand over a tab.
 
 ## Hand over a tab and take it back
 
-Hand over a tab with the extension or move it into a **Fonso** group the
+Hand over a tab with the Alfonso extension or move it into a **Fonso** group the
 extension made. Each Chrome window gets its own Fonso group when you first
 hand over a tab there, and handing over a tab never moves it to another window.
 A group you made and named "Fonso" yourself doesn't count. Tabs outside the
@@ -25,8 +25,10 @@ group there hands it over anew, and the Fonso must claim it again.
 
 The Fonso calls `status` with `browser: "user"` to find the short `tab`
 handle, such as `t-bak3f9q2`, then uses `claim_tab` before working in that
-tab. If the tab is missing, the Fonso should ask you to hand it over, not
-guess the handle or use Chrome's numeric tab ID. After an extension reload
+tab. `status` also names the site each tab is on, such as `github.com`, never the
+rest of its address. A Fonso should ask you before it claims a tab on a site it
+wasn't working on. If the tab is missing, the Fonso should ask you to hand it
+over, not guess the handle or use Chrome's numeric tab ID. After an extension reload
 or update, your tabs stay in their group, but each gets a new handle: the Fonso
 needs it from `status` and must claim the tab again. After a Chrome restart you
 hand the tab over again. The Fonso and its programs share the claim. Ending a
@@ -120,7 +122,7 @@ address, the request can still reach it (including through DNS rebinding).
 The connected-address check for all-public-sites access refuses reads or input
 after the document loads; it cannot protect the request itself.
 
-If Chrome prompts after you update the extension, open **`chrome://extensions`**
+If Chrome prompts after you update the Alfonso extension, open **`chrome://extensions`**
 and accept the permission once. Chrome needs it to block unapproved requests
 from popups during a Fonso's action.
 An embedded frame needs its own site's permission for reading or input. Reads
@@ -237,7 +239,7 @@ Use an unpacked extension for development. Branded Chrome 137 and later ignores
 2. Run `scripts/install-native-host.sh` with the absolute path to the signed host.
    It writes only Chrome's native-host manifest, under
    `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`.
-3. Install the extension with `scripts/install-extension.sh`. It copies this
+3. Install the Alfonso extension with `scripts/install-extension.sh`. It copies this
    repository's `extension/` (without its tests) to
    `~/.local/share/cortexkit/cerebellum-extension`, replacing any earlier copy
    as a whole. When placing a staged cerebellum build, install the extension
@@ -251,8 +253,8 @@ Use an unpacked extension for development. Branded Chrome 137 and later ignores
 6. Start your configured cerebellum instance. The extension connects its native
    host automatically; use its toolbar button to hand over a tab when desired.
 
-`status` reports the extension revision Chrome is running. An older extension
-can support some actions but not others. For example, returning a single tab
+`status` reports the revision of the Alfonso extension Chrome is running. An older
+extension can support some actions but not others. For example, returning a single tab
 requires revision 36, while input and navigation require revision 38. If an
 action reports `extension_outdated` or `extension_newer`, install the extension
 that came with this build and reload it in `chrome://extensions`.

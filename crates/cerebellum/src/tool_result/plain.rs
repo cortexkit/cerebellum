@@ -365,8 +365,8 @@ fn cause_meaning(code: &str) -> Option<String> {
         ["navigation", kind] => {
             format!("a navigation of {} the Fonso did not start", frame(kind)?)
         }
-        ["unrecognized"] => "the extension sent a code outside the known vocabulary".into(),
-        ["unknown"] => "the extension did not say what moved the interaction epoch".into(),
+        ["unrecognized"] => "the Alfonso extension sent a code outside the known vocabulary".into(),
+        ["unknown"] => "the Alfonso extension did not say what moved the interaction epoch".into(),
         _ => return None,
     })
 }
@@ -670,9 +670,9 @@ pub(super) fn facts(
         // The tab handle identifies a tab the agent can use.
         if let Some(connected) = object.get("connected").and_then(Value::as_bool) {
             lines.push(if connected {
-                "The Chrome extension is connected.".into()
+                "The Alfonso extension in Chrome is connected.".into()
             } else {
-                "The Chrome extension is not connected.".into()
+                "The Alfonso extension in Chrome is not connected.".into()
             });
             let tabs = object.get("tabs").and_then(Value::as_array);
             if let Some(tabs) = tabs.filter(|tabs| !tabs.is_empty()) {
@@ -681,8 +681,23 @@ pub(super) fn facts(
                         continue;
                     };
                     let claimed = text_of(tab, "claim") == Some("claimed_by_this_route");
-                    let claim = if claimed { "claimed" } else { "not claimed" };
-                    lines.push(format!("Available tab {handle} is {claim}."));
+                    // A null site is a page without one. No `site` at all means
+                    // the extension named none that could be shown.
+                    let place = match tab.get("site") {
+                        Some(Value::String(site)) => Some(format!("is on {site}")),
+                        Some(Value::Null) => Some("shows a page without a site".into()),
+                        _ => None,
+                    };
+                    lines.push(match (place, claimed) {
+                        (Some(place), true) => {
+                            format!("Available tab {handle} {place}. You claimed it.")
+                        }
+                        (Some(place), false) => format!(
+                            "Available tab {handle} {place}. The person handed it over and no Fonso uses it."
+                        ),
+                        (None, true) => format!("Available tab {handle} is claimed."),
+                        (None, false) => format!("Available tab {handle} is not claimed."),
+                    });
                 }
             } else {
                 lines.push("No tabs are available. Ask the person to move a tab into the Fonso group or hand one over with the toolbar button.".into());

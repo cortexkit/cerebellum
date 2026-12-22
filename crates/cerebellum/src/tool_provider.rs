@@ -870,7 +870,7 @@ mod tests {
         (
             "browser.use/v1",
             [
-                "572758f673bc9d986f3a00b57dc06d410c4d5f145e59f5fe9d7a01dbc998b147",
+                "d8394144f67b08918385c46f8b1bfd9b960388ae7496dfdf562084fbe210f9af",
                 "b4cbaccc52a7367754918b1d93f438a32692afaca9fbd94bd92e5c0b55ffa506",
                 "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
             ],

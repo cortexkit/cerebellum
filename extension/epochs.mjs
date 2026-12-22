@@ -7,14 +7,14 @@ const observerProblems = new Map(Object.entries({
   document_changed: "The tab's frame documents changed during observation.",
   frame_list_unavailable: "Chrome did not supply a usable frame list.",
   history_gap: "The observer could not account for all recorded input.",
-  host_access_unavailable: "The extension could not access a live frame.",
+  host_access_unavailable: "The Alfonso extension could not access a live frame.",
   no_receiver: "Chrome found no interaction observer in a live frame.",
   observer_replaced: "The observer instance changed instead of continuing the saved observation.",
   port_closed: "The observer's message port closed before it answered.",
   sample_failed: "Chrome could not sample a live frame's interaction observer.",
   sample_timeout: "A live frame's interaction observer did not answer before the deadline.",
 }));
-export const observerUnavailable = (problem = "baseline_changed") => new Refusal("observer_unavailable", `${observerProblems.get(problem)} Take a fresh read before sending input. If the observer still cannot answer, check the extension's site access or reload the page.`, { observer_problem: problem });
+export const observerUnavailable = (problem = "baseline_changed") => new Refusal("observer_unavailable", `${observerProblems.get(problem)} Take a fresh read before sending input. If the observer still cannot answer, check the Alfonso extension's site access or reload the page.`, { observer_problem: problem });
 const markUnavailable = (record, problem = "sample_failed") => {
   if (!record.coverageLost) record.continuity += 1;
   record.coverageLost = true;
