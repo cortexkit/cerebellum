@@ -9,7 +9,7 @@ const VALID_WASM: &[u8] = include_bytes!(
 );
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
-use crate::ability_runtime::test_guest::STORE_GUEST;
+use crate::ability_runtime::test_guest::{scripted_returning, STORE_GUEST};
 
 fn write_package(folder: &Path, name: &str, manifest: &[u8], module: &[u8]) {
     let path = folder.join(name);
@@ -215,6 +215,11 @@ async fn platform_input_and_coverage_checks_precede_module_loading() {
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 fn prepare_store_guest(folder: &Path) -> Value {
+    prepare_guest(folder, STORE_GUEST)
+}
+
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+fn prepare_guest(folder: &Path, module: &[u8]) -> Value {
     let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     let operation = &mut manifest["operations"][0];
     operation["input"] = json!({
@@ -234,7 +239,7 @@ fn prepare_store_guest(folder: &Path) -> Value {
         folder,
         NAME,
         &serde_json::to_vec(&manifest).unwrap(),
-        STORE_GUEST,
+        module,
     );
     json!({"args":{"from_ms":0,"to_ms":10}})
 }
@@ -382,7 +387,7 @@ fn reading_fixture(folder: &Path, envelope: &Value) -> (Fixture, Value) {
 async fn a_failed_installed_call_is_not_repeated_after_its_permission_was_withdrawn() {
     let folder = ScratchDir::new("packaged-failure-withdrawn");
     let error = json!({"error":{"code":"guest_gave_up","message":"private title"}});
-    let (mut fixture, input) = reading_fixture(folder.path(), &error);
+    let (fixture, input) = reading_fixture(folder.path(), &error);
     let key = Some("failed-ability-withdrawn");
     let (_, first) = fixture
         .call(CHANNEL, NAME, "echo", input.clone(), key)
