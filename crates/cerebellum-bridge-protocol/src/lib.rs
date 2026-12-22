@@ -31,6 +31,7 @@ mod gate;
 pub mod linux;
 mod paths;
 pub mod peer_trailer;
+pub mod peer_trailer_v2;
 #[cfg(windows)]
 pub mod windows;
 
