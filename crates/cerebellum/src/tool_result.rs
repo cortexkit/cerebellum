@@ -530,21 +530,15 @@ fn route_negotiates_tool_result(planes: &Planes, request: &Frame) -> bool {
         return false;
     };
     let tool = request_body["name"].as_str();
-    tool.is_some_and(|tool| {
-        matches!(
-            tool,
-            crate::flat_tools::BROWSER_USE
-                | crate::flat_tools::COMPUTER_USE
-                | crate::flat_tools::ABILITY_USE
-        )
-    }) && planes
-        .routes
-        .get(request.header.channel, request.header.epoch)
-        .is_some_and(|facts| {
-            cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
-                facts.consumer_capabilities(),
-            )
-        })
+    tool.is_some_and(crate::flat_tools::answers_in_declared_format)
+        && planes
+            .routes
+            .get(request.header.channel, request.header.epoch)
+            .is_some_and(|facts| {
+                cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
+                    facts.consumer_capabilities(),
+                )
+            })
 }
 
 fn has_tool_result_shape(reply: &Value) -> bool {

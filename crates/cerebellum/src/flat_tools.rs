@@ -8,6 +8,15 @@ pub const BROWSER_USE: &str = "browser_use";
 pub const ABILITY_USE: &str = "ability_use";
 pub const ABILITY_USE_CAPABILITY: &str = "ability.use/v1";
 
+/// The tools whose replies always leave in the result format the route
+/// declared. Other names keep their plain body.
+pub(crate) fn answers_in_declared_format(name: &str) -> bool {
+    matches!(
+        name,
+        BROWSER_USE | COMPUTER_USE | ABILITY_USE | crate::mail_address::tool::NAME
+    )
+}
+
 pub fn ability_tool() -> Tool {
     Tool {
         name: ABILITY_USE.into(),

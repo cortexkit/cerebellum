@@ -1,17 +1,19 @@
 //! Read-only Mail source and blocking worker for the one-address ability.
 
-// The automation's check for new mail needs the rest of this interface, and no
-// source that asks the real Mail exists yet.
+// Counting new mail needs the rest of this interface, and no source that asks
+// the real Mail exists yet.
 #![allow(
     dead_code,
-    reason = "nothing outside tests starts a worker or looks for new mail yet"
+    reason = "nothing outside tests starts a worker or counts new mail yet"
 )]
 
 pub(crate) mod cursor;
 mod id;
 mod list;
+mod notice;
 pub(crate) mod page;
 pub(crate) mod reads;
+pub(crate) mod tool;
 pub(crate) mod visible;
 pub(crate) mod wording;
 mod worker;

@@ -3917,8 +3917,9 @@ async fn handle_route_request(
                 discovery = tool_provider::is_discovery(name);
                 provider_operation = tool_provider::is_operation(name)
                     || name == journal::call_records::WITHDRAW_OPERATION;
-                ability_without_agent =
-                    name == flat_tools::ABILITY_USE && ability_use::agent(&facts).is_none();
+                ability_without_agent = (name == flat_tools::ABILITY_USE
+                    && ability_use::agent(&facts).is_none())
+                    || mail_address::tool::route_refusal(Some(name), &facts, planes).is_some();
                 if name == flat_tools::BROWSER_USE && request["arguments"]["browser"] == "user" {
                     if let Some(error) = tool_dispatch::user_browser_call_mode_refusal(
                         &facts,
@@ -4258,12 +4259,10 @@ fn tool_response_frame(
     let tool_result_v1 = tool_result::RESULT_BIND
         .try_with(|binding| {
             binding.as_ref().is_some_and(|(tool, bind)| {
-                matches!(
-                    tool.as_str(),
-                    flat_tools::BROWSER_USE | flat_tools::COMPUTER_USE | flat_tools::ABILITY_USE
-                ) && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
-                    bind.consumer_capabilities(),
-                )
+                flat_tools::answers_in_declared_format(tool)
+                    && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
+                        bind.consumer_capabilities(),
+                    )
             })
         })
         .unwrap_or(false);

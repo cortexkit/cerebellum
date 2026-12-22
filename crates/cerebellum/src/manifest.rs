@@ -515,6 +515,9 @@ fn build_with_browser_config_and_provenance(
         .provides(vec![
             ProviderRole::ToolProvider {
                 tools: std::iter::once(crate::flat_tools::ability_tool())
+                    .chain(crate::mail_address::tool::declared(
+                        crate::ability::platform(),
+                    ))
                     .chain(
                         browser_configured
                             .then(browser_control_tools)
@@ -584,6 +587,9 @@ fn build_with_browser_config_and_provenance(
             ]
             .into_iter()
             .chain(crate::ability::manifest_capabilities())
+            .chain(crate::mail_address::tool::capability(
+                crate::ability::platform(),
+            ))
             .collect(),
             requires: Vec::new(),
             must_never_reach: Vec::new(),

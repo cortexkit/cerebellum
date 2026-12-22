@@ -1,0 +1,292 @@
+//! `mail_address_new`: an automation asks whether new mail arrived for the
+//! address the person gave its Fonso.
+//!
+//! The person's permission for the ability is all the tool needs. Without one it
+//! answers `mail_address_off` and never a missing-permission code, because
+//! Automations would react to such a code by switching the automation off and
+//! asking the person for a permission.
+
+use std::sync::Arc;
+
+use cerebellum_ability::{package::MAIL_ADDRESS, tokens::Platform};
+use serde_json::{json, Value};
+use subc_protocol::{
+    call_mode::CallMode,
+    manifest::{ExecutionMode, Tool},
+    Frame,
+};
+use tokio::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    ability::{self, host_builtin, host_builtin_reviewed},
+    ability_catalog::reconcile::retryable_error,
+    ability_grants::{turn_on::AbilityVersion, GuardRefusal, InvocationGuard, StoreError},
+    ability_runtime::{refusal, Failure},
+    ability_use,
+    journal::JournalError,
+    management_dispatch::ability_access::resolve_local,
+    AcceptedBindFacts, ModuleError, Planes, TerminalArbiter,
+};
+
+use super::{
+    cursor::GrantDigest,
+    notice::{self, NewMail},
+    reads::{Limits, Reader},
+    wording, SourceError,
+};
+
+pub(crate) const NAME: &str = "mail_address_new";
+/// Tells other modules, such as Automations, that this one serves the tool.
+const CAPABILITY: &str = "cap-mail-address/v1";
+const MAX_CURSOR_BYTES: usize = 16 * 1024;
+const CALL_LIMIT: Duration = Duration::from_millis(crate::budgets::MAIL_ADDRESS_NEW_ENVELOPE_MS);
+
+/// A build serves the tool exactly when it offers the ability.
+pub(crate) fn served(platform: Platform) -> bool {
+    host_builtin(MAIL_ADDRESS).is_some_and(|builtin| host_builtin_reviewed(builtin, platform))
+}
+
+/// The daemon manifest and the catalog row are both made from this, so they
+/// carry the same description.
+pub(crate) fn definition() -> Tool {
+    Tool {
+        name: NAME.into(),
+        description: Some(wording::NEW_MAIL_TOOL.into()),
+        execution_mode: ExecutionMode::Pure,
+        schema: json!({
+            "type": "object",
+            "properties": {"cursor": {"type": "string", "maxLength": MAX_CURSOR_BYTES}},
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// The tool's row in the daemon manifest.
+pub(crate) fn declared(platform: Platform) -> Option<Tool> {
+    served(platform).then(definition)
+}
+
+pub(crate) fn capability(platform: Platform) -> Option<String> {
+    served(platform).then(|| CAPABILITY.into())
+}
+
+/// The Fonso an automation's route acts for. None on any other route, even one
+/// on which `ability_use` would find a Fonso.
+fn agent(facts: &AcceptedBindFacts) -> Option<&str> {
+    let automation = facts.call_mode == CallMode::Flow
+        && facts.flow_id.is_some()
+        && crate::tool_dispatch::flow_parent_refusal(facts).is_none();
+    automation.then(|| ability_use::agent(facts)).flatten()
+}
+
+/// The answer to a route that may not call this tool. Ask before a call reads a
+/// permission, starts a call record or replays one. The route's call mode is
+/// checked separately, from the catalog row, and before this.
+pub(crate) fn route_refusal(
+    name: Option<&str>,
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+) -> Option<Value> {
+    (name == Some(NAME) && served(planes.management.abilities.platform) && agent(facts).is_none())
+        .then(|| json!({"outcome": "ability_agent_required"}))
+}
+
+pub(crate) async fn handle(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+    arguments: Option<&Value>,
+) -> Result<(), ModuleError> {
+    let h = &frame.header;
+    let started = Instant::now();
+    let call = Call {
+        frame,
+        facts,
+        planes,
+        gate: TerminalArbiter::current()
+            .unwrap_or_else(|| Arc::new(TerminalArbiter::new(frame.clone()))),
+        deadline: crate::call_context::CALL_DEADLINE
+            .try_with(|end| *end)
+            .unwrap_or(started + CALL_LIMIT),
+    };
+    let mut permission = None;
+    let result = call.run(arguments, &mut permission).await;
+    if let Some(permission) = &permission {
+        permission.end(if result.is_ok() { "ok" } else { "refused" });
+    }
+    let recorded = record(planes, facts, &result, started).await;
+    #[cfg(test)]
+    if let Some(hook) = &planes.management.ability_access_fixture.audit_written {
+        hook();
+    }
+    if call.gate.gate.stopped() || planes.routes.get(h.channel, h.epoch).is_none() {
+        return Ok(());
+    }
+    // Writing the journal entry can take time, and the person can take the
+    // address away meanwhile. The entry keeps saying how the check ended; the
+    // address, the count and the cursor don't leave without the permission.
+    let result = match permission
+        .as_ref()
+        .map(|permission| permission.check_grant())
+    {
+        Some(Err(changed)) => Err(ended(changed)),
+        _ => result,
+    };
+    let reply = match result {
+        Ok(new) if recorded.is_ok() => serde_json::to_value(new).map_err(ModuleError::Json)?,
+        Ok(_) => json!({"outcome": "journal_unavailable"}),
+        Err(Failure::Reply(reply)) => reply,
+        Err(Failure::Stopped) => return Ok(()),
+        Err(Failure::CommitInProgress) => {
+            return crate::tool_provider::send_error(
+                retryable_error(),
+                (h.ver, h.channel, h.epoch, h.corr),
+                writer,
+            )
+            .await;
+        }
+    };
+    crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
+}
+
+struct Call<'a> {
+    frame: &'a Frame,
+    facts: &'a AcceptedBindFacts,
+    planes: &'a Planes,
+    gate: Arc<TerminalArbiter>,
+    deadline: Instant,
+}
+
+impl Call<'_> {
+    /// Sets `permission` once Mail is about to be asked under it. Whatever the
+    /// check finds may leave only while that permission is still live.
+    async fn run(
+        &self,
+        arguments: Option<&Value>,
+        permission: &mut Option<Arc<InvocationGuard>>,
+    ) -> Result<NewMail, Failure> {
+        let agent = agent(self.facts).ok_or_else(|| refusal("ability_agent_required"))?;
+        let cursor = cursor(arguments)?;
+        let guard = self.permission(agent)?;
+        let Some(worker) = self.planes.mail_address.as_ref() else {
+            return Err(refusal("internal_error"));
+        };
+        let address = guard.reach().mail_address().map_err(|_| off())?;
+        // Nothing checks the permission again before a resend, so a reply that
+        // names the address must not be kept for one. Refusals name nothing.
+        if let Some(key) = crate::call_context::current_call_key() {
+            self.planes.calls.never_hold_success(
+                crate::journal::call_records::principal_label(self.facts.principal.as_ref()),
+                key,
+            );
+        }
+        *permission = Some(Arc::clone(&guard));
+        let reader = Reader {
+            worker,
+            address,
+            grant: GrantDigest::new(guard.agent_id(), address, guard.granted_at_ms()),
+            call_end: Some(self.deadline.into_std()),
+            limits: Limits::default(),
+        };
+        // Dropping the check also gives up its place in front of Mail, so an
+        // ended call or a permission taken away never starts another question.
+        let result = tokio::select! {
+            biased;
+            _ = self.gate.watch_reply() => return Err(Failure::Stopped),
+            reason = guard.wait_for_refusal() => return Err(ended(reason)),
+            result = notice::check(&reader, cursor) => result,
+        };
+        guard.check().map_err(ended)?;
+        result.map_err(|error| Failure::Reply(error.reply()))
+    }
+
+    fn permission(&self, agent: &str) -> Result<Arc<InvocationGuard>, Failure> {
+        let store = self
+            .planes
+            .management
+            .ability_grants
+            .as_ref()
+            .ok_or(StoreError::DataHomeUnavailable)?;
+        let package = resolve_local(self.planes, MAIL_ADDRESS)
+            .ok()
+            .flatten()
+            .ok_or_else(|| refusal("internal_error"))?;
+        let version = AbilityVersion::from_package(&package);
+        let current = store.snapshot(agent, MAIL_ADDRESS)?;
+        let row = current
+            .row
+            .filter(|row| row.covers(&version.reach, version.acts))
+            .ok_or_else(off)?;
+        let h = &self.frame.header;
+        let guard = InvocationGuard::bind(
+            store,
+            &row,
+            current.stamp,
+            version,
+            Some(self.deadline),
+            self.planes.cancellations.get((h.channel, h.epoch, h.corr)),
+        )
+        .map_err(ended)?;
+        crate::grant_enforcement::track_invocation(&guard);
+        Ok(guard)
+    }
+}
+
+fn off() -> Failure {
+    refusal("mail_address_off")
+}
+
+/// Why a check can't go on, as this tool says it.
+fn ended(reason: GuardRefusal) -> Failure {
+    if reason.code() == GuardRefusal::GrantChanged.code() {
+        off()
+    } else if reason == GuardRefusal::Deadline {
+        Failure::Reply(SourceError::Deadline.reply())
+    } else {
+        reason.into()
+    }
+}
+
+/// The cursor text, or a refusal that repeats nothing of what was sent.
+fn cursor(arguments: Option<&Value>) -> Result<Option<&str>, Failure> {
+    let read = || {
+        let arguments = arguments?.as_object()?;
+        match (arguments.len(), arguments.get("cursor")) {
+            (0, None) => Some(None),
+            (1, Some(Value::String(cursor))) if cursor.len() <= MAX_CURSOR_BYTES => {
+                Some(Some(cursor.as_str()))
+            }
+            _ => None,
+        }
+    };
+    read().ok_or_else(|| Failure::Reply(ability::args_invalid()))
+}
+
+async fn record(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    result: &Result<NewMail, Failure>,
+    started: Instant,
+) -> Result<(), JournalError> {
+    let outcome = match result {
+        Ok(_) => "ok",
+        Err(Failure::Reply(reply)) => reply["outcome"].as_str().expect("typed refusal"),
+        Err(Failure::CommitInProgress) => "unavailable",
+        Err(Failure::Stopped) => "stopped",
+    };
+    let mut detail = json!({
+        "event": NAME,
+        "ability": MAIL_ADDRESS,
+        "outcome": outcome,
+        "duration_ms": started.elapsed().as_millis() as u64,
+    });
+    if let Ok(new) = result {
+        detail["count"] = json!(new.count);
+        detail["more"] = json!(new.more);
+    }
+    ability_use::commit_audit(&planes.browser, ability_use::audit_identity(facts), detail).await
+}
