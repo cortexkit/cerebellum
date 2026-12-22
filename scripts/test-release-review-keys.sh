@@ -56,6 +56,18 @@ later_commit=$(git commit-tree 'HEAD^{tree}' -p "$build_commit" -m 'Unreviewed d
 key=CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION
 agent_key=CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
 takeover_key=CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
+readers_key=CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION
+picture_key=CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
+unset "$readers_key" "$picture_key"
+set_macos_exports() {
+  git show "$review_commit:scripts/release-build.sh" | awk -v readers="$1" -v picture="$2" '
+    { print }
+    $0 == "# The readers binding line goes directly below this line." && readers != "" { print readers }
+    $0 == "# macOS picture-text review binding (leave unbound until reviewed)." && picture != "" { print picture }
+  ' > scripts/release-build.sh
+  git add scripts/release-build.sh
+  git commit --allow-empty -qm 'Set the fixture macOS review exports'
+}
 release_path="$PATH"
 if toolchain_rustc=$(rustup which rustc 2>/dev/null); then
   release_path="$(dirname "$toolchain_rustc"):$PATH"
@@ -107,6 +119,17 @@ accepts 'preflight-reached (<unset>)' \
   "$takeover_key=takeover-timed-approval-review/v1@$review_commit"
 refuses "$takeover_key (takeover-timed-approval-review/v1@$later_commit) does not name an ancestor" \
   "$takeover_key=takeover-timed-approval-review/v1@$later_commit"
+set_macos_exports "export $readers_key=macos-ability-readers-review/v1@$later_commit" ''
+refuses "$readers_key (macos-ability-readers-review/v1@$later_commit) does not name an ancestor"
+set_macos_exports '' "export $picture_key=macos-picture-text-review/v1@$review_commit"
+accepts 'preflight-reached (<unset>)'
+set_macos_exports '' "export $picture_key=macos-picture-text-review/v1@$later_commit"
+refuses "$picture_key (macos-picture-text-review/v1@$later_commit) does not name an ancestor"
+for invalid in '' "macos-picture-text-review/v2@$review_commit" macos-picture-text-review/v1@012abc; do
+  set_macos_exports '' "export $picture_key=$invalid"
+  refuses "$picture_key must have the form"
+done
+set_macos_exports '' ''
 
 touch untracked
 refuses 'release builds require a clean Git worktree'
@@ -150,6 +173,18 @@ for function_name in cargo builtin; do
   if [[ $status != 1 || $output != *'release builds refuse inherited Bash functions'* ]]; then
     printf 'Expected a direct run to refuse the exported %s function, got status %s:\n%s\n' \
       "$function_name" "$status" "$output" >&2
+    failures=$((failures + 1))
+  fi
+done
+
+for name in "$readers_key" "$picture_key"; do
+  checks=$((checks + 1))
+  status=0
+  output=$(env -i PATH="$release_path" HOME="$scratch/machine-home" "$name=" \
+    /bin/bash --noprofile --norc scripts/release-build.sh --readers-bound 2>&1) || status=$?
+  if [[ $status != 1 || $output != *"unexpected release environment variable: $name"* ]]; then
+    printf 'Expected a direct run to refuse inherited %s, got status %s:\n%s\n' \
+      "$name" "$status" "$output" >&2
     failures=$((failures + 1))
   fi
 done
@@ -339,6 +374,83 @@ EOF
   done
 fi
 
+# Exercise the macOS release package loop on any host. Record the readers and
+# picture-text values from the Cargo commands without compiling the shipping binaries.
+mkdir "$scratch/review-cargo" "$scratch/review-output"
+{
+  printf '#!/usr/bin/env bash\nreal_rustc=%q\n' "$(PATH="$release_path" command -v rustc)"
+  cat <<'EOF'
+if [[ $# == 2 && $1 == --print && $2 == host-tuple ]]; then
+  echo aarch64-apple-darwin
+else
+  exec "$real_rustc" "$@"
+fi
+EOF
+} > "$scratch/review-cargo/rustc"
+{
+  printf '#!/usr/bin/env bash\nreal_cargo=%q\n' "$(PATH="$release_path" command -v cargo)"
+  cat <<'EOF'
+set -euo pipefail
+if [[ $1 == -vV ]]; then exec "$real_cargo" "$@"; fi
+if [[ $1 == run && ${10-} == what_ships ]]; then exit 0; fi
+[[ $# == 9 && $1 == build && $2 == --release && $3 == --locked &&
+   $4 == --target-dir && $6 == -p && $8 == --bin ]]
+printf 'release-build-env %s %s %s\n' "$7" \
+  "${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION-<unset>}" \
+  "${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION-<unset>}"
+mkdir -p "$5/release"
+touch "$5/release/$9"
+EOF
+} > "$scratch/review-cargo/cargo"
+chmod +x "$scratch/review-cargo/rustc" "$scratch/review-cargo/cargo"
+
+check_build_env() {
+  local readers=$1 picture=$2 ambient=$3 output observed expected package status=0
+  shift 3
+  checks=$((checks + 1))
+  output=$(
+    export PATH="$scratch/review-cargo:$release_path" HOME="$scratch/machine-home"
+    for assignment in "$@"; do export "${assignment?}"; done
+    release_build --output-dir "$scratch/review-output" 2>&1
+  ) || status=$?
+  observed=$(awk '/^release-build-env /' <<< "$output")
+  expected=$(
+    for package in cerebellum cerebellum-native-host; do
+      printf 'release-build-env %s %s %s\n' "$package" "$readers" "$picture"
+    done
+    if [[ $readers != '<unset>' ]]; then
+      for package in cerebellum-ability-pim cerebellum-ability-fda; do
+        printf 'release-build-env %s %s %s\n' "$package" "$readers" "$picture"
+      done
+    fi
+  )
+  if [[ $status != 0 || $observed != "$expected" ]]; then
+    printf 'Expected the release Cargo commands with %s ambient reviews to see:\n%s\nGot status %s:\n%s\n' \
+      "$ambient" "$expected" "$status" "$output" >&2
+    failures=$((failures + 1))
+  fi
+  rm -f -- "$scratch/review-output/"ck-*
+}
+
+fixture_readers="macos-ability-readers-review/v1@$review_commit"
+fixture_picture="macos-picture-text-review/v1@$review_commit"
+ambient_readers="$readers_key=macos-ability-readers-review/v1@$build_commit"
+ambient_picture="$picture_key=macos-picture-text-review/v1@$build_commit"
+for readers in '<unset>' "$fixture_readers"; do
+  for picture in '<unset>' "$fixture_picture"; do
+    readers_export='' picture_export=''
+    [[ $readers == '<unset>' ]] || readers_export="export $readers_key=$readers"
+    [[ $picture == '<unset>' ]] || picture_export="export $picture_key=$picture"
+    set_macos_exports "$readers_export" "$picture_export"
+    check_build_env "$readers" "$picture" absent
+    check_build_env "$readers" "$picture" empty "$readers_key=" "$picture_key="
+    check_build_env "$readers" "$picture" readers-only "$ambient_readers"
+    check_build_env "$readers" "$picture" picture-only "$ambient_picture"
+    check_build_env "$readers" "$picture" paired "$ambient_readers" "$ambient_picture"
+  done
+done
+set_macos_exports '' ''
+
 # Changing only the capture SHA disqualifies the key from the ancestry
 # exception, which is tied to the exact historical name and value.
 # The pattern and replacement live in variables: Bash 3.2 (macOS) keeps a
@@ -354,5 +466,5 @@ git commit -qm 'Change capture key'
 refuses "CEREBELLUM_CAPTURE_REVIEW_REVISION (cerebellum-capture-review/v1@$later_commit) does not name an ancestor"
 
 [[ $failures == 0 ]] || exit 1
-echo "Release review key preflight: $checks cases passed"
+echo "Release review keys: $checks cases passed"
 finished=1

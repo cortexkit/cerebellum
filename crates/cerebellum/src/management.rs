@@ -168,6 +168,13 @@ pub trait TargetResolver: Send + Sync {
         None
     }
 
+    /// The name the window server lists for the resolved process, where that
+    /// is a separate source from [`Self::display_name`]. Read again on every
+    /// call. `None` where there is no such source or it cannot be read.
+    fn listed_name(&self, _grant: &ProcessGrant) -> Option<String> {
+        None
+    }
+
     /// The application a process belongs to, with the start time that tells
     /// it apart from a later process given the same pid. `None` where the
     /// process cannot be identified; nothing may act on it then.
@@ -395,6 +402,11 @@ impl TargetResolver for PlatformResolver {
     #[cfg(target_os = "macos")]
     fn display_name(&self, grant: &ProcessGrant) -> Option<String> {
         cerebellum_computer::platform::native::application_name(grant.pid, self.timeout)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn listed_name(&self, grant: &ProcessGrant) -> Option<String> {
+        cerebellum_computer::platform::native::listed_application_name(grant.pid, self.timeout)
     }
 
     #[cfg(target_os = "macos")]
@@ -1074,6 +1086,16 @@ impl ManagementPlane {
             .display_name(grant)
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| grant.bundle_identity.clone())
+    }
+
+    /// Every name this process goes by now, for the check that refuses the
+    /// person's own confirmation apps when their identity cannot be read.
+    /// The sources can disagree, so a check that must not miss a name reads
+    /// all of them; [`Self::application_name`] alone is for showing.
+    pub(crate) fn names_to_check(&self, grant: &ProcessGrant) -> Vec<String> {
+        std::iter::once(self.application_name(grant))
+            .chain(self.resolver.listed_name(grant))
+            .collect()
     }
 
     /// The app grant a call on this process needs, carrying the process's

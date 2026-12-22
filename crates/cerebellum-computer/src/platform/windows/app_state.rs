@@ -2,8 +2,10 @@
 
 use crate::app_state::source::*;
 use crate::platform::ProcessGrant;
+#[cfg(not(test))]
+use cerebellum_windows::with_scoped_uia;
 use cerebellum_windows::{
-    foreground_window_number, window_identity_facts, with_scoped_uia, AccessibilityReadFailure,
+    foreground_window_number, window_identity_facts, AccessibilityReadFailure,
     RetainedProcessHandle, ScopedUia,
 };
 use std::{
@@ -33,6 +35,8 @@ pub use wait::WindowsAppStatePoller;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use tests::with_scoped_uia;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReadError {
@@ -826,6 +830,21 @@ impl AppStateSource for WindowsAppStateSource {
         let hwnd = element_token(element).ok()?.key.hwnd;
         self.with_element(element, read_deadline(), move |_, _| Ok(hwnd))
             .ok()
+    }
+
+    fn element_window_number_until(
+        &self,
+        target: &ProcessGrant,
+        element: &ElementHandle,
+        _bound: Instant,
+    ) -> Option<u32> {
+        // The original read already bound this key to the retained window.
+        // Reading it here must not take another UI Automation worker slot.
+        let key = &element_token(element).ok()?.key;
+        (key.hwnd != 0
+            && key.pid == target.pid
+            && key.generation == grant_generation(target).ok()?)
+        .then_some(key.hwnd)
     }
 
     fn frontmost_pid(&self) -> Option<u32> {

@@ -8,6 +8,18 @@ fn release_enables_probe(script: &str) -> bool {
     script.contains(PROBE_FEATURE) || script.contains("--all-features")
 }
 
+fn computer_use_enables_only_approved_dependencies(entries: &str) -> bool {
+    entries.split(',').map(str::trim).all(|entry| {
+        entry.starts_with("\"dep:")
+            || matches!(
+                entry,
+                "\"objc2-core-foundation/default\""
+                    | "\"objc2-foundation/default\""
+                    | "\"objc2/exception\""
+            )
+    })
+}
+
 #[test]
 fn release_build_does_not_enable_the_cft_parent_probe() {
     let script = include_str!("../../../scripts/release-build.sh");
@@ -41,15 +53,16 @@ fn release_build_does_not_enable_the_cft_parent_probe() {
         .and_then(|line| line.strip_suffix(']'))
         .expect("the default computer-use feature is defined");
     assert!(
-        computer_use.split(',').map(str::trim).all(|entry| {
-            entry.starts_with("\"dep:")
-                || matches!(
-                    entry,
-                    "\"objc2-core-foundation/default\"" | "\"objc2-foundation/default\""
-                )
-        }),
-        "the default computer-use feature must enable only dependencies, not probe features"
+        computer_use_enables_only_approved_dependencies(computer_use),
+        "the default computer-use feature must enable only dependencies and approved dependency features"
     );
+}
+
+#[test]
+fn computer_use_feature_scan_rejects_another_objc2_feature() {
+    assert!(!computer_use_enables_only_approved_dependencies(
+        r#""objc2/exception", "objc2/std""#
+    ));
 }
 
 #[test]

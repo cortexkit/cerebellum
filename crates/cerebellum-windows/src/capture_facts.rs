@@ -87,6 +87,28 @@ struct DesktopFrame {
     bgra: Vec<u8>,
 }
 
+/// Use the capture path's Windows Imaging Component encoder on the synthetic
+/// picture-text fixture, at 800×400 and then 400×200. No window is created or read.
+#[cfg(any(test, feature = "picture-text-fixture"))]
+pub fn picture_text_fixture_wic_jpegs() -> Result<[Vec<u8>; 2]> {
+    use crate::picture_text_fixture::{picture_text_fixture_bgra, HEIGHT, WIDTH};
+
+    let _apartment = Apartment::enter()?;
+    let (width, height) = (WIDTH as u32, HEIGHT as u32);
+    let frame = DesktopFrame {
+        info: WindowFrameMetadata {
+            width,
+            height,
+            received_at: Instant::now(),
+        },
+        bgra: picture_text_fixture_bgra()?,
+    };
+    Ok([
+        jpeg::encode(&frame, width, height)?,
+        jpeg::encode(&frame, width / 2, height / 2)?,
+    ])
+}
+
 #[derive(Debug)]
 pub enum FrameReadError {
     CursorPropertyMissing,

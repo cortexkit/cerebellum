@@ -1775,3 +1775,254 @@ fn shell_window_rereads_share_one_allowance() {
         assert_eq!(reread, 1);
     }
 }
+
+mod shell_reread_reporting {
+    use super::{grant, state};
+    use crate::app_state::source::*;
+    use crate::platform::ProcessGrant;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct Source {
+        clock: Mutex<Instant>,
+        elapsed: Duration,
+        reread: Result<RawAppState, ElementReadError>,
+    }
+
+    impl AppStateSource for Source {
+        fn read_app_state(
+            &self,
+            _: &ProcessGrant,
+            _: ReadBounds,
+        ) -> Result<RawAppState, AppStateReadError> {
+            panic!("a shell reread must not enumerate the application");
+        }
+
+        fn read_element_state(
+            &self,
+            _: &ProcessGrant,
+            element: &ElementHandle,
+            _: ReadBounds,
+            expand_menus: bool,
+        ) -> Result<RawAppState, ElementReadError> {
+            assert!(element.same_element(shell().handle.as_ref()));
+            assert!(!expand_menus);
+            *self.clock.lock().unwrap() += self.elapsed;
+            self.reread.clone()
+        }
+
+        fn element_window_number(&self, _: &ElementHandle) -> Option<u32> {
+            panic!("the bounded default must not ask for an unbounded number");
+        }
+    }
+
+    fn shell() -> RawElement {
+        RawElement::fixture(1, "AXWindow")
+    }
+
+    fn populated() -> RawElement {
+        let mut button = RawElement::fixture(2, "AXButton");
+        button.enabled = false;
+        shell().with_children(vec![button])
+    }
+
+    #[test]
+    fn wait_sees_only_a_complete_sole_window_shell() {
+        let start = Instant::now();
+        let source = Source {
+            clock: Mutex::new(start),
+            elapsed: Duration::ZERO,
+            reread: Err(ElementReadError::Unreadable),
+        };
+        let mut unreadable = shell();
+        unreadable.unreadable_children = 1;
+        let mut incomplete = state(vec![unreadable]);
+        incomplete.unreadable_subtrees = 1;
+        let mut truncated = state(vec![shell()]);
+        truncated.limits_hit.time = true;
+        let second_populated = RawElement::fixture(9, "AXWindow")
+            .with_children(vec![RawElement::fixture(8, "AXButton")]);
+        let cases = [
+            (
+                state(vec![RawElement::fixture(3, "AXMenuBar"), shell()]),
+                Some(true),
+            ),
+            (incomplete, Some(false)),
+            (truncated, Some(false)),
+            (state(vec![shell(), second_populated]), Some(false)),
+            (
+                state(vec![shell(), RawElement::fixture(9, "AXWindow")]),
+                Some(false),
+            ),
+            (state(vec![populated()]), None),
+        ];
+        for (mut raw, expected_wait) in cases {
+            let mut observed = None;
+            let reports = raw.reread_shell_windows_reporting(
+                &source,
+                &grant(),
+                RereadTiming {
+                    phase: Duration::from_secs(1),
+                    call_end: start + Duration::from_secs(2),
+                    now: &|| *source.clock.lock().unwrap(),
+                },
+                |delay, root| {
+                    assert_eq!(delay, Duration::from_millis(SHELL_RETRY_DELAY_MS));
+                    observed = Some(root.is_some());
+                    if let Some(root) = root {
+                        assert!(root.handle.same_element(shell().handle.as_ref()));
+                    }
+                    false
+                },
+            );
+            assert_eq!(observed, expected_wait);
+            assert!(reports.is_empty());
+        }
+        assert_eq!(
+            source.element_window_number_until(&grant(), &shell().handle, start),
+            None
+        );
+    }
+
+    #[test]
+    fn reports_raw_reread_facts_without_changing_tree_replacement() {
+        let start = Instant::now();
+        let phase = Duration::from_millis(100);
+        let long_call = Duration::from_secs(1);
+        let mut partial = state(vec![populated()]);
+        partial.unreadable_subtrees = 1;
+        let cases = [
+            (
+                "same shell",
+                Ok(state(vec![shell()])),
+                3,
+                long_call,
+                (true, true, true, true),
+                false,
+            ),
+            (
+                "populated",
+                Ok(state(vec![populated()])),
+                3,
+                long_call,
+                (true, true, false, true),
+                true,
+            ),
+            (
+                "phase cutoff",
+                Ok(state(vec![populated()])),
+                100,
+                long_call,
+                (true, true, false, false),
+                true,
+            ),
+            (
+                "call cutoff",
+                Ok(state(vec![populated()])),
+                40,
+                Duration::from_millis(40),
+                (true, true, false, false),
+                true,
+            ),
+            (
+                "partial",
+                Ok(partial),
+                3,
+                long_call,
+                (false, true, false, true),
+                true,
+            ),
+            (
+                "missing",
+                Ok(state(vec![])),
+                3,
+                long_call,
+                (true, false, false, true),
+                false,
+            ),
+            (
+                "ambiguous",
+                Ok(state(vec![shell(), populated()])),
+                3,
+                long_call,
+                (true, false, false, true),
+                false,
+            ),
+            (
+                "different",
+                Ok(state(vec![RawElement::fixture(9, "AXWindow")])),
+                3,
+                long_call,
+                (true, false, true, true),
+                false,
+            ),
+            (
+                "failed",
+                Err(ElementReadError::Unreadable),
+                3,
+                long_call,
+                (false, false, false, true),
+                false,
+            ),
+        ];
+        for (name, reread, elapsed_ms, call, facts, replaced) in cases {
+            let mut raw = state(vec![RawElement::fixture(3, "AXMenuBar"), shell()]);
+            let source = Source {
+                clock: Mutex::new(start),
+                elapsed: Duration::from_millis(elapsed_ms),
+                reread,
+            };
+            let (complete, same_element, still_shell, before_cutoff) = facts;
+            assert_eq!(
+                raw.reread_shell_windows_reporting(
+                    &source,
+                    &grant(),
+                    RereadTiming {
+                        phase,
+                        call_end: start + call,
+                        now: &|| *source.clock.lock().unwrap(),
+                    },
+                    |_, _| true,
+                ),
+                [ShellReread {
+                    index: 1,
+                    complete,
+                    same_element,
+                    still_shell,
+                    before_cutoff
+                }],
+                "{name}",
+            );
+            assert_eq!(!is_empty_shell_window(&raw.roots[1]), replaced, "{name}");
+            assert_eq!(raw.unreadable_subtrees, usize::from(name == "partial"));
+        }
+    }
+
+    #[test]
+    fn reports_no_reread_when_the_wait_used_the_remaining_call_budget() {
+        let start = Instant::now();
+        let call_end = start + Duration::from_millis(SHELL_RETRY_DELAY_MS);
+        let source = Source {
+            clock: Mutex::new(start),
+            elapsed: Duration::ZERO,
+            reread: Ok(state(vec![populated()])),
+        };
+        let mut raw = state(vec![shell()]);
+        let reports = raw.reread_shell_windows_reporting(
+            &source,
+            &grant(),
+            RereadTiming {
+                phase: Duration::from_secs(1),
+                call_end,
+                now: &|| *source.clock.lock().unwrap(),
+            },
+            |delay, root| {
+                assert!(root.is_some());
+                *source.clock.lock().unwrap() += delay;
+                true
+            },
+        );
+        assert!(reports.is_empty());
+        assert!(is_empty_shell_window(&raw.roots[0]));
+    }
+}

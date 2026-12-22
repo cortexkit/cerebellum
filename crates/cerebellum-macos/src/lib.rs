@@ -207,7 +207,12 @@ mod picture_probe_timing;
 #[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 mod pointer_probe;
 #[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
-pub use picture_probe_timing::{begin_picture_timing_for_probe, take_picture_timing_for_probe};
+pub use picture_probe_timing::{
+    begin_picture_timing_for_probe, note_enumeration_purpose_for_probe,
+    take_picture_timing_for_probe,
+};
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+mod vision_text;
 // The fail-closed rule is pure Rust, so its tests run on every host; off
 // macOS only those tests use it.
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
@@ -263,8 +268,8 @@ pub use ax_actions::{
     element_facts, element_parent, element_selected_range, element_text_value,
     element_window_number, focused_element, focused_window, prepare_frontmost, press_element,
     request_frontmost, request_frontmost_while, select_element_range, show_element_menu,
-    window_minimized, write_element_text, AxElementActionError, AxElementFacts, AxHitScope,
-    AxTextAttribute, PreparedFrontmost,
+    window_minimized, window_root_number_until, write_element_text, AxElementActionError,
+    AxElementFacts, AxHitScope, AxTextAttribute, PreparedFrontmost,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use manual_accessibility::prepare_manual_accessibility;
@@ -319,10 +324,11 @@ pub use macos::{
     capture_window_fenced, capture_window_owned_by, encode_png, enumerate_windows,
     establish_window_server_connection, frontmost_process_id, hardware_uuid, is_off_main_thread,
     post_event_at_hid_tap_for_measurement, post_event_globally, post_event_to_pid,
-    prepare_window_capture, responsible_process, running_applications, screen_capture_is_permitted,
-    screen_is_locked, CaptureError, CaptureSourceRect, CgEventPostCall, DockExemption,
-    FrontedVisibilityPrepareError, FrontedWindowProof, OwnedCgEvent, PreparedFrontedVisibility,
-    PreparedWindowCapture, RawCapture, RawWindow, RunningApplication,
+    prepare_window_capture, responsible_process, running_application_name, running_applications,
+    screen_capture_is_permitted, screen_is_locked, CaptureError, CaptureSourceRect,
+    CgEventPostCall, DockExemption, FrontedVisibilityPrepareError, FrontedWindowProof,
+    OwnedCgEvent, PreparedFrontedVisibility, PreparedWindowCapture, RawCapture, RawWindow,
+    RunningApplication,
 };
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use manual_accessibility::{ManualAccessibility, ManualAccessibilityScope};
@@ -353,6 +359,10 @@ pub use skylight::{
 };
 #[cfg(target_os = "macos")]
 pub use system_readings::{macos_major_version, system_time_zone_name};
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+pub use vision_text::{
+    detect_picture_rectangles, recognize_picture_text, VisionQuad, VisionTextLine, VisionTextPass,
+};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use window_image::{
     encode_scaled_jpeg, frontmost_window_id, process_window_counts, register_cursor_generation,

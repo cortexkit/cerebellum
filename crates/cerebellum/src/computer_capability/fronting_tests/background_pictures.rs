@@ -1,5 +1,12 @@
+use super::super::image_freshness::{ImageFreshnessSource, WindowVisibility};
 use super::*;
 use cerebellum_computer::app_state::image::{ImageUnavailable, WindowImageCapture};
+use cerebellum_computer::app_state::picture_text::{
+    OutlinePass, Pass, PictureTextPasses, RawLine, RawLineGeometry, RawRect, TextPass,
+};
+use cerebellum_computer::app_state::source::{
+    AppStateReadError, AppStateSource, ElementHandle, ElementReadError, RawAppState, ReadBounds,
+};
 use cerebellum_computer::audit::ComputerAudit;
 use cerebellum_computer::capture::*;
 use cerebellum_computer::platform::PermissionLiveness;
@@ -11,12 +18,43 @@ enum Reading {
     Picture,
     Missing(ImageUnavailable),
     Late,
+    Jpeg,
+    OneWayJpeg,
+    TemporaryJpeg,
+    /// The application read is already the one in front.
+    AlreadyFrontJpeg,
+    FallbackJpeg {
+        scoped: bool,
+    },
+    Withheld,
 }
 
-struct PictureBackend(Reading, Arc<AtomicUsize>);
+impl Reading {
+    fn exercises_recognition(self) -> bool {
+        matches!(
+            self,
+            Self::Jpeg
+                | Self::OneWayJpeg
+                | Self::TemporaryJpeg
+                | Self::AlreadyFrontJpeg
+                | Self::FallbackJpeg { .. }
+                | Self::Withheld
+        )
+    }
+}
 
-impl CaptureBackend for PictureBackend {
-    const BACKGROUND_WINDOW_PICTURE: bool = true;
+fn small_jpeg() -> Vec<u8> {
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 90)
+        .encode(&[255; 8 * 8 * 3], 8, 8, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    jpeg
+}
+
+struct PictureBackend<const BACKGROUND: bool>(Reading, Arc<AtomicUsize>);
+
+impl<const BACKGROUND: bool> CaptureBackend for PictureBackend<BACKGROUND> {
+    const BACKGROUND_WINDOW_PICTURE: bool = BACKGROUND;
 
     fn capture_background_picture(
         &mut self,
@@ -24,12 +62,32 @@ impl CaptureBackend for PictureBackend {
         cutoff: Instant,
         fence: &AcquisitionFence,
     ) -> Result<WindowImageCapture, ImageUnavailable> {
-        self.1.fetch_add(1, Ordering::SeqCst);
+        let earlier_attempts = self.1.fetch_add(1, Ordering::SeqCst);
         assert_eq!(grant, &support::grant());
         assert!(fence());
         match self.0 {
             Reading::Picture => (),
+            Reading::FallbackJpeg { .. } | Reading::Withheld if earlier_attempts == 0 => {
+                return Err(ImageUnavailable::CaptureFailed);
+            }
+            Reading::Jpeg
+            | Reading::OneWayJpeg
+            | Reading::FallbackJpeg { .. }
+            | Reading::Withheld => {
+                return Ok(WindowImageCapture {
+                    window_id: "77".into(),
+                    owning_pid: grant.pid,
+                    window_origin: (0.0, 0.0),
+                    window_points: (8.0, 8.0),
+                    captured_px: (8, 8),
+                    exact_axes: true,
+                    jpeg: small_jpeg(),
+                });
+            }
             Reading::Missing(reason) => return Err(reason),
+            Reading::TemporaryJpeg | Reading::AlreadyFrontJpeg => {
+                panic!("expected the legacy capture")
+            }
             Reading::Late => std::thread::sleep(
                 cutoff.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
             ),
@@ -49,13 +107,51 @@ impl CaptureBackend for PictureBackend {
     }
 
     fn screen_recording_liveness(&self) -> PermissionLiveness {
-        panic!("legacy capture")
+        assert!(!BACKGROUND);
+        PermissionLiveness::Live
     }
     fn enumerate_windows(
         &mut self,
-        _: &ProcessGrant,
+        grant: &ProcessGrant,
     ) -> Result<Vec<EnumeratedWindow>, BackendError> {
-        panic!("legacy capture")
+        assert!(!BACKGROUND);
+        assert_eq!(grant, &support::grant());
+        Ok(vec![EnumeratedWindow {
+            window_id: "77".into(),
+            owner_identity: grant.clone(),
+            owner_identity_verified: true,
+            frame: WindowFrame {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
+            accessibility_root: None,
+        }])
+    }
+    fn frontmost_window_id(&mut self, _: &ProcessGrant) -> Result<Option<String>, BackendError> {
+        assert!(!BACKGROUND);
+        Ok(Some("77".into()))
+    }
+    fn capture_window_unencoded_for_vision(
+        &mut self,
+        request: &WindowCaptureRequest,
+    ) -> Result<PendingVisionWindowFrame, BackendError> {
+        assert!(!BACKGROUND);
+        assert_eq!(request.target, support::grant());
+        assert_eq!(request.filter, DesktopIndependentWindowFilter::new("77"));
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Ok(PendingVisionWindowFrame {
+            frame: VisionWindowFrame {
+                owner_identity: request.target.clone(),
+                owner_identity_verified: true,
+                captured_width_px: 8,
+                captured_height_px: 8,
+                jpeg: small_jpeg(),
+                captured_at_ms: request.captured_at_ms,
+            },
+            bgra: None,
+        })
     }
     fn poll_window_change(
         &mut self,
@@ -83,11 +179,96 @@ impl CaptureBackend for PictureBackend {
     }
 }
 
+struct VisibleWindow;
+
+impl ImageFreshnessSource for VisibleWindow {
+    fn inspect(&self, _: &ProcessGrant, _: Option<&str>) -> (bool, WindowVisibility) {
+        (false, WindowVisibility::FullyVisible)
+    }
+}
+
+#[derive(Default)]
+struct NumberedShell(AtomicUsize);
+
+fn shell() -> RawAppState {
+    RawAppState {
+        roots: vec![RawElement::fixture(1, "AXWindow").titled("Mail")],
+        focused: None,
+        unreadable_subtrees: 0,
+        limits_hit: Default::default(),
+    }
+}
+
+impl AppStateSource for NumberedShell {
+    fn read_app_state(
+        &self,
+        _: &ProcessGrant,
+        _: ReadBounds,
+    ) -> Result<RawAppState, AppStateReadError> {
+        Ok(shell())
+    }
+
+    fn read_element_state(
+        &self,
+        _: &ProcessGrant,
+        _: &ElementHandle,
+        _: ReadBounds,
+        _: bool,
+    ) -> Result<RawAppState, ElementReadError> {
+        Ok(shell())
+    }
+
+    fn element_window_number_until(
+        &self,
+        grant: &ProcessGrant,
+        original: &ElementHandle,
+        _: Instant,
+    ) -> Option<u32> {
+        assert_eq!(grant, &support::grant());
+        assert!(original.same_element(shell().roots[0].handle.as_ref()));
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Some(77)
+    }
+}
+
+#[derive(Default)]
+struct CountDecodedPicture(AtomicUsize);
+
+impl PictureTextPasses for CountDecodedPicture {
+    fn text(&self, bgra: &[u8], width: u32, height: u32) -> Pass<TextPass> {
+        assert_eq!((width, height, bgra.len()), (8, 8, 256));
+        assert!(bgra.iter().all(|&byte| byte == 255));
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Pass::Completed(TextPass {
+            lines: vec![RawLine {
+                label: "Save copy".into(),
+                geometry: RawLineGeometry::WindowsWords(vec![RawRect {
+                    x: 1.0,
+                    y: 1.0,
+                    width: 2.0,
+                    height: 2.0,
+                }]),
+            }],
+            offered_over_cap: false,
+            oversized_labels_skipped: 0,
+            text_angle_deg: None,
+        })
+    }
+
+    fn outlines(&self, _: &[u8], _: u32, _: u32) -> OutlinePass {
+        OutlinePass::NotRun
+    }
+}
+
 struct Served {
     reply: Value,
     constructions: usize,
     attempts: usize,
     management: Arc<crate::management::ManagementPlane>,
+    observed_numbers: usize,
+    jobs: usize,
+    supplemented: bool,
+    restore: Option<crate::terminal_arbiter::RestoreDecided>,
 }
 
 #[tokio::test]
@@ -114,7 +295,7 @@ async fn windows_picture_restore_panic_completes_the_claimed_obligation() {
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         capture(
-            PictureBackend(
+            PictureBackend::<true>(
                 Reading::Missing(ImageUnavailable::CaptureFailed),
                 Arc::clone(&attempts),
             ),
@@ -156,8 +337,27 @@ async fn read<S: cerebellum_core::journal::JournalStorage + Send + 'static>(
     bracket: bool,
     audit: ComputerAudit<support::TestRedactor, ValidatedSeverityTaxonomy, S>,
 ) -> Served {
+    read_with_backend::<S, true>(reading, argument, recording, bracket, audit).await
+}
+
+async fn read_with_backend<
+    S: cerebellum_core::journal::JournalStorage + Send + 'static,
+    const BACKGROUND: bool,
+>(
+    reading: Reading,
+    argument: Option<bool>,
+    recording: bool,
+    bracket: bool,
+    audit: ComputerAudit<support::TestRedactor, ValidatedSeverityTaxonomy, S>,
+) -> Served {
     let desk = mail_desk();
     let screen = Screen::new(&desk);
+    if matches!(reading, Reading::Withheld) {
+        screen.state().panic_in_restore_focus = true;
+    }
+    if matches!(reading, Reading::AlreadyFrontJpeg) {
+        desk.state().frontmost = Some(TARGET);
+    }
     let driver_screen = screen.clone();
     let permissions = if recording {
         support::live_permissions()
@@ -172,7 +372,13 @@ async fn read<S: cerebellum_core::journal::JournalStorage + Send + 'static>(
             off_main: true,
         }])
     };
-    let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
+    let numbered = Arc::new(NumberedShell::default());
+    let source: Arc<dyn AppStateSource> = if reading.exercises_recognition() {
+        numbered.clone()
+    } else {
+        desk.source()
+    };
+    let mut plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
         audit,
         ResultSchemaEnforcement::Withhold,
         move || FakeDriver {
@@ -182,11 +388,20 @@ async fn read<S: cerebellum_core::journal::JournalStorage + Send + 'static>(
         },
     )
     .with_permission_liveness(permissions)
-    .with_app_state_source(desk.source())
+    .with_app_state_source(source)
+    .with_image_freshness_source(Arc::new(VisibleWindow))
     .with_app_use(super::super::app_use::LiveAppUse::approved_for_test(
-        AppUse::Background,
+        if matches!(reading, Reading::OneWayJpeg) {
+            AppUse::Foreground
+        } else {
+            AppUse::Background
+        },
     ))
     .with_fronting_bracket_admitted(bracket);
+    if reading.exercises_recognition() {
+        plane = plane.with_app_use_fronting_admitted(true);
+        plane.session_lock_for_test = Some(Some(false));
+    }
     let management = support::granted_management().await;
     let who = Who::fixture();
     let mut arguments = json!({"target": support::TARGET_BUNDLE_ID, "include_image": true});
@@ -195,36 +410,473 @@ async fn read<S: cerebellum_core::journal::JournalStorage + Send + 'static>(
     }
     let constructions = AtomicUsize::new(0);
     let attempts = Arc::new(AtomicUsize::new(0));
-    let reply = plane
-        .serve(
-            servable("computer.read_state").unwrap(),
-            &arguments,
-            ServeContext {
-                cancel: crate::CancelHandle::pending(),
-                grantee: support::GRANTEE,
-                identity: who.identity.clone(),
-                management: &management,
-                consent: who.consent(),
-                clock: &cerebellum_core::clock::FakeClock::new(),
-                now_ms: 10,
-            },
-            |_| {
-                constructions.fetch_add(1, Ordering::SeqCst);
-                PictureBackend(reading, Arc::clone(&attempts))
-            },
+    let clock = cerebellum_core::clock::FakeClock::new();
+    let serve = Box::pin(plane.serve(
+        servable("computer.read_state").unwrap(),
+        &arguments,
+        ServeContext {
+            cancel: crate::CancelHandle::pending(),
+            grantee: support::GRANTEE,
+            identity: who.identity.clone(),
+            management: &management,
+            consent: who.consent(),
+            clock: &clock,
+            now_ms: 10,
+        },
+        |_| {
+            constructions.fetch_add(1, Ordering::SeqCst);
+            PictureBackend::<BACKGROUND>(reading, Arc::clone(&attempts))
+        },
+    ));
+    let (reply, jobs, supplemented, restore) = if reading.exercises_recognition() {
+        recognize_in_read_scope(
+            serve,
+            !matches!(reading, Reading::FallbackJpeg { scoped: false }),
         )
         .await
-        .expect("reply passes Withhold-mode validation");
-    assert!(
-        screen.state().log.is_empty(),
-        "picture issued an input or foreground operation"
-    );
+    } else {
+        (serve.await, 0, false, None)
+    };
+    let reply = reply.expect("reply passes Withhold-mode validation");
+    if matches!(
+        reading,
+        Reading::TemporaryJpeg | Reading::FallbackJpeg { .. }
+    ) {
+        assert_eq!(
+            screen.state().log,
+            ["front:4242", "read", "restore:100"],
+            "{reply}"
+        );
+    } else if matches!(reading, Reading::Withheld) {
+        assert_eq!(
+            screen.state().log,
+            ["front:4242", "read", "restore focus read"],
+            "{reply}"
+        );
+    } else if matches!(reading, Reading::OneWayJpeg) {
+        assert_eq!(screen.state().log, ["front:4242"], "{reply}");
+    } else if matches!(reading, Reading::AlreadyFrontJpeg) {
+        // Only the capture ran: no application was fronted or put back.
+        assert_eq!(screen.state().log, ["read"], "{reply}");
+    } else {
+        assert!(
+            screen.state().log.is_empty(),
+            "picture issued an input or foreground operation"
+        );
+    }
     Served {
         reply,
         constructions: constructions.load(Ordering::SeqCst),
         attempts: attempts.load(Ordering::SeqCst),
         management,
+        observed_numbers: numbered.0.load(Ordering::SeqCst),
+        jobs,
+        supplemented,
+        restore,
     }
+}
+
+async fn recognize_in_read_scope<T>(
+    serve: impl std::future::Future<Output = T>,
+    scoped: bool,
+) -> (
+    T,
+    usize,
+    bool,
+    Option<crate::terminal_arbiter::RestoreDecided>,
+) {
+    use crate::tool_result::{PictureTextSlot, PICTURE_TEXT, PICTURE_TEXT_TEST, RESULT_BIND};
+    use subc_protocol::{BindIdentity, Frame, FrameType, RouteTarget};
+
+    let request = Frame::build(
+        FrameType::Request,
+        crate::wire::control_flags(),
+        1,
+        1,
+        1,
+        br#"{"name":"computer_use","arguments":{"action":"read_state"}}"#.to_vec(),
+    )
+    .unwrap();
+    let bind = crate::AcceptedBindFacts::from_bind(
+        &BindIdentity::new("test", "background-picture"),
+        crate::session_caller_principal_for_test(),
+        None,
+        Some(&[cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into()]),
+        &RouteTarget::ToolProvider {
+            module_id: "cerebellum".into(),
+        },
+    );
+    let now = Arc::new(StdMutex::new(Instant::now()));
+    let passes = Arc::new(CountDecodedPicture::default());
+    let mut fixture = super::super::PictureTextWorkerTest {
+        now: Some(Arc::new({
+            let now = now.clone();
+            move || *now.lock().unwrap()
+        })),
+        sleep: Some(Arc::new(move |delay| *now.lock().unwrap() += delay)),
+        prepare_background: true,
+        // Decide restores that are not a picture read's inline, as Windows
+        // does, so a picture read here must still record a failed restore
+        // through the restore worker rather than unwind the read.
+        restore_inline: true,
+        ..Default::default()
+    };
+    fixture.job.passes = Some(passes.clone());
+    let recorder = fixture.job.recorder.clone();
+    let (reply, supplemented, restore) = Box::pin(RESULT_BIND.scope(
+        Some((crate::flat_tools::COMPUTER_USE.into(), bind)),
+        PICTURE_TEXT_TEST.scope(fixture, async {
+            Box::pin(crate::TerminalArbiter::scope_for_test(request, async {
+                let (reply, supplemented) = if scoped {
+                    PICTURE_TEXT
+                        .scope(PictureTextSlot::default(), async {
+                            let reply = serve.await;
+                            let supplemented =
+                                PICTURE_TEXT.with(|slot| slot.supplement.borrow().is_some());
+                            (reply, supplemented)
+                        })
+                        .await
+                } else {
+                    (serve.await, false)
+                };
+                let restore = crate::TerminalArbiter::current()
+                    .unwrap()
+                    .registered_restore_for_test()
+                    .map(|cell| {
+                        cell.decided()
+                            .expect("registered picture must finish its restore decision")
+                    });
+                (reply, supplemented, restore)
+            }))
+            .await
+        }),
+    ))
+    .await;
+    let submitted = recorder.submitted.load(Ordering::SeqCst);
+    assert_eq!(passes.0.load(Ordering::SeqCst), submitted);
+    (reply, submitted, supplemented, restore)
+}
+
+#[tokio::test]
+async fn recognition_never_recaptures_or_uses_a_background_fallback() {
+    use cerebellum_computer::dispatch::RestoreStatus;
+
+    let mut scoped_fallback = None;
+    for (reading, observations, attempts, jobs) in [
+        (Reading::Jpeg, 1, 1, 1),
+        (Reading::FallbackJpeg { scoped: true }, 1, 2, 0),
+        (Reading::FallbackJpeg { scoped: false }, 0, 2, 0),
+    ] {
+        let served = read(reading, Some(true), true, true, support::audit()).await;
+        assert_eq!(
+            (
+                served.constructions,
+                served.observed_numbers,
+                served.attempts,
+                served.jobs
+            ),
+            (1, observations, attempts, jobs)
+        );
+        assert_eq!(served.reply["outcome"], "completed", "{}", served.reply);
+        assert_eq!(served.supplemented, jobs == 1);
+        let image = &served.reply["image"];
+        assert_eq!(
+            image["data_b64"],
+            cerebellum_core::serde_base64::encode(&small_jpeg())
+        );
+        assert_eq!(
+            served.management.app_state_sessions().image_window(
+                &Who::fixture().identity.conversation_key,
+                image["image_id"].as_str().unwrap(),
+            ),
+            Some(77)
+        );
+        assert_eq!(
+            served.reply.get("fronting").is_some(),
+            matches!(reading, Reading::FallbackJpeg { .. })
+        );
+        match reading {
+            Reading::FallbackJpeg { scoped } => {
+                assert_eq!(served.reply["fronting"]["restore"], "restored");
+                assert_eq!(served.restore.unwrap().restore, RestoreStatus::Restored);
+                let mut reply = served.reply;
+                // The two isolated sessions mint different image and window IDs.
+                reply["image"].as_object_mut().unwrap().remove("image_id");
+                let mut text = reply["state_text"].as_str().unwrap().to_owned();
+                let row_start = text.find('\n').unwrap() + 1;
+                let (window_id, row) = text[row_start..].split_once(' ').unwrap();
+                assert!(row.starts_with("window Mail\n"));
+                text.replace_range(row_start..row_start + window_id.len(), "fixture-window");
+                reply["state_text"] = json!(text);
+                if scoped {
+                    scoped_fallback = Some(reply);
+                } else {
+                    assert_eq!(scoped_fallback.take().unwrap(), reply);
+                }
+            }
+            _ => assert!(served.restore.is_none()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_withheld_background_picture_has_no_image_or_recognition_job() {
+    let served = read(Reading::Withheld, Some(true), true, true, support::audit()).await;
+    assert_eq!(
+        (
+            served.constructions,
+            served.observed_numbers,
+            served.attempts,
+            served.jobs
+        ),
+        (1, 1, 2, 0)
+    );
+    missing(&served, "restore_failed");
+    assert_eq!(served.reply["image_fronting"]["restored"], false);
+    assert!(!served.supplemented);
+    assert_eq!(
+        served.restore.unwrap().restore,
+        cerebellum_computer::dispatch::RestoreStatus::Failed {
+            left_in_front: Some(TARGET)
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_one_way_foreground_picture_needs_no_restore() {
+    let served = read(
+        Reading::OneWayJpeg,
+        Some(true),
+        true,
+        true,
+        support::audit(),
+    )
+    .await;
+    assert_eq!(
+        (served.observed_numbers, served.attempts, served.jobs),
+        (1, 1, 1)
+    );
+    assert_eq!(served.reply["fronting"]["restore"], "left_in_front");
+    assert_eq!(
+        served.reply["image"]["data_b64"],
+        cerebellum_core::serde_base64::encode(&small_jpeg())
+    );
+    assert!(served.restore.is_none());
+    assert!(served.supplemented);
+}
+
+#[tokio::test]
+async fn legacy_capture_keeps_a_restored_picture_and_withholds_a_failed_restore() {
+    use cerebellum_computer::dispatch::RestoreStatus;
+
+    let read =
+        |reading| read_with_backend::<_, false>(reading, Some(true), true, true, support::audit());
+    let restored = read(Reading::TemporaryJpeg).await;
+    assert_eq!(
+        (restored.observed_numbers, restored.attempts, restored.jobs),
+        (1, 1, 1)
+    );
+    assert_eq!(restored.restore.unwrap().restore, RestoreStatus::Restored);
+    assert_eq!(restored.reply["fronting"]["restore"], "restored");
+    assert_eq!(
+        restored.reply["image"]["data_b64"],
+        cerebellum_core::serde_base64::encode(&small_jpeg())
+    );
+    assert!(restored.supplemented);
+
+    let failed = read(Reading::Withheld).await;
+    assert_eq!(
+        (failed.observed_numbers, failed.attempts, failed.jobs),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        failed.restore.unwrap().restore,
+        RestoreStatus::Failed {
+            left_in_front: Some(TARGET)
+        }
+    );
+    assert!(!failed.supplemented);
+    missing(&failed, "restore_failed");
+}
+
+/// A background read whose application is already in front switches nothing.
+/// Its picture is delivered and the reply gives no reason for not fronting.
+/// The plane withholds replies that don't match their published schema, so
+/// this also shows that the reason is optional there.
+#[tokio::test]
+async fn an_already_frontmost_picture_is_delivered_without_a_not_fronted_reason() {
+    let served = read_with_backend::<_, false>(
+        Reading::AlreadyFrontJpeg,
+        Some(true),
+        true,
+        true,
+        support::audit(),
+    )
+    .await;
+    assert_eq!(served.reply["outcome"], "completed", "{}", served.reply);
+    assert_eq!(
+        served.reply["fronting"],
+        json!({"mode":"background", "fronted":false, "purpose":"needs_front", "restore":"not_needed"})
+    );
+    assert_eq!(
+        served.reply["image"]["data_b64"],
+        cerebellum_core::serde_base64::encode(&small_jpeg())
+    );
+}
+
+#[tokio::test]
+async fn each_restore_veto_skips_recognition_without_waiting() {
+    use super::super::{
+        fronting::HookedEnd,
+        read_image::ImageReadTrace,
+        read_image_background::{capture, PicturePlan},
+        read_state::picture_text::{released_picture_is_eligible, supplement_released_picture},
+        PictureTextWorkerTest,
+    };
+    use crate::tool_result::{PictureTextSlot, PICTURE_TEXT};
+    use cerebellum_computer::app_state::image::{ImageMapping, ReleasedImage};
+    use cerebellum_computer::dispatch::{DeferredRestore, FrontingStop, RestoreStatus};
+    use std::future::Future;
+
+    let screen = Screen::new(&mail_desk());
+    let lock = FrontingLock::isolated();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut plan = PicturePlan::new(Instant::now() + Duration::from_secs(2), Some(Ok(())));
+    plan.prepare(Ok(restore_parts(&lock).await));
+    let trace = ImageReadTrace {
+        evidence: Default::default(),
+        withholding: Default::default(),
+        fronting_bound_ms: Default::default(),
+        background_fronting: Default::default(),
+    };
+    let capture = capture(
+        PictureBackend::<true>(Reading::FallbackJpeg { scoped: true }, attempts.clone()),
+        &support::grant(),
+        &plan,
+        None,
+        None,
+        &trace,
+        &|| FakeDriver {
+            screen: screen.clone(),
+            hooks: None,
+            pointer_guard: None,
+        },
+    )
+    .expect("successful fallback captured a real JPEG fixture");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let background = trace.background_fronting.get();
+    assert!(background.is_some());
+    let end = plan.hooks_for_test().end();
+    let cell = end.cell.as_ref().expect("fallback registered a restore");
+    assert_eq!(cell.decided().unwrap().restore, RestoreStatus::Restored);
+    assert_eq!(end.decided.unwrap().restore, RestoreStatus::Restored);
+    assert_eq!(
+        end.report.as_ref().unwrap().restore,
+        RestoreStatus::Restored
+    );
+    assert_eq!(end.finished, Some((None, false)));
+    assert!(!lock.held());
+
+    let image = ReleasedImage {
+        window_id: capture.window_id,
+        window_frame: [0.0, 0.0, 8.0, 8.0],
+        jpeg: capture.jpeg,
+        width_px: 8,
+        height_px: 8,
+        mapping: ImageMapping::for_window((0.0, 0.0), (8.0, 8.0), (8, 8), (8, 8)).unwrap(),
+    };
+    let mut fixture = PictureTextWorkerTest::default();
+    fixture.job.passes = Some(Arc::new(CountDecodedPicture::default()));
+    let cancel = crate::CancelHandle::pending();
+    let recognize = async |end: Option<&HookedEnd>, background| {
+        if released_picture_is_eligible(&image, 77, end, background) {
+            supplement_released_picture(
+                &image,
+                "picture-fixture".into(),
+                Instant::now() + Duration::from_secs(5),
+                None,
+                &cancel,
+                Some(fixture.job.clone()),
+            )
+            .await;
+        }
+        PICTURE_TEXT.with(|slot| slot.supplement.borrow().is_some())
+    };
+    let skips_now = |name, end: &HookedEnd, background| {
+        let mut check = std::pin::pin!(
+            PICTURE_TEXT.scope(PictureTextSlot::default(), recognize(Some(end), background))
+        );
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(
+            check.as_mut().poll(&mut context),
+            std::task::Poll::Ready(false),
+            "{name}"
+        );
+        assert_eq!(
+            fixture.job.recorder.submitted.load(Ordering::SeqCst),
+            0,
+            "{name}"
+        );
+    };
+    skips_now("background fallback", &end, background);
+    cell.with_each_picture_restore_blocker(|name| skips_now(name, &end, None));
+    let clean_end = || HookedEnd {
+        report: end.report.clone(),
+        cell: end.cell.clone(),
+        refusal: end.refusal,
+        decided: end.decided,
+        finished: end.finished,
+    };
+    for (name, status) in [
+        (
+            "failed restore",
+            RestoreStatus::Failed {
+                left_in_front: Some(TARGET),
+            },
+        ),
+        (
+            "person-skipped restore",
+            RestoreStatus::SkippedPerson {
+                now_front: Some(THIRD),
+            },
+        ),
+    ] {
+        let mut bad = clean_end();
+        bad.report.as_mut().unwrap().restore = status;
+        skips_now(name, &bad, None);
+        let mut bad = clean_end();
+        bad.decided.as_mut().unwrap().restore = status;
+        skips_now(name, &bad, None);
+    }
+    let mut bad = clean_end();
+    bad.decided.as_mut().unwrap().person_input_during_fronting = true;
+    skips_now("person input in decision", &bad, None);
+    let mut bad = clean_end();
+    bad.finished = Some((None, true));
+    skips_now("person input at bracket finish", &bad, None);
+    let mut bad = clean_end();
+    bad.finished = Some((
+        Some(DeferredRestore {
+            previous: PREVIOUS,
+            target: TARGET,
+            front_instant_ms: 0,
+        }),
+        false,
+    ));
+    skips_now("deferred restore", &bad, None);
+    let mut bad = clean_end();
+    bad.refusal = Some(FrontingStop::ObserverUnavailable);
+    skips_now("fronting refused", &bad, None);
+
+    // Without a background fallback, the same registered and fully restored
+    // end is sufficient. The clean finished tuple differs from the input veto
+    // only in the person-input bit.
+    assert!(
+        PICTURE_TEXT
+            .scope(PictureTextSlot::default(), recognize(Some(&end), None))
+            .await
+    );
+    assert_eq!(fixture.job.recorder.submitted.load(Ordering::SeqCst), 1);
 }
 
 fn missing(served: &Served, reason: &str) {

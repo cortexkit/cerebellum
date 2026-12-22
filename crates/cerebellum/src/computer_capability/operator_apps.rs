@@ -45,8 +45,9 @@
 //!
 //! When the bundle identity or the executable cannot be read, the application
 //! is refused only if one of its titles names Alfonso: the name the caller
-//! gave, the name the application runs under, or the title of its focused
-//! window. A title names Alfonso when "Alfonso" is one of its words, ignoring
+//! gave, a name the application runs under, or the title of its focused
+//! window. On macOS the application's own record and the window server can
+//! report different names, so both are read and either one is enough. A title names Alfonso when "Alfonso" is one of its words, ignoring
 //! case ("Alfonso", "Alfonso Desktop", "alfonso-desktop"; not "Alfonsoville").
 //! Otherwise the call goes on as it would have without this check, and any
 //! refusal the unreadable identity causes comes from the action itself. This
@@ -795,7 +796,7 @@ impl Lookup {
     }
 
     /// The refusal for a resolved operator app. `titles` are names the
-    /// caller already knows it by; the application's running name and its
+    /// caller already knows it by; the application's running names and its
     /// focused window's title are added only when its identity is partly
     /// unreadable, the one case titles decide.
     /// Read new evidence regardless of where the process grant came from:
@@ -815,7 +816,7 @@ impl Lookup {
             titles: Vec::new(),
         };
         if sighting.bundle_identity.is_none() || sighting.executable.is_none() {
-            titles.push(self.management.application_name(grant));
+            titles.extend(self.management.names_to_check(grant));
             if let Ok(Some(window)) = self.source.focused_window(grant) {
                 titles.extend(window.title);
             }

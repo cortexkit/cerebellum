@@ -11,31 +11,124 @@
 
 #[path = "../build-provenance.rs"]
 mod build_provenance;
+mod picture_text_review;
 mod readers_review_binding;
 mod readers_review_paths;
 #[path = "../release-cargo-config.rs"]
 mod release_cargo_config;
 
+const READERS_REVIEW_KEY: &str = "CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION";
+
+struct MacReviewRevisions {
+    readers: Option<String>,
+    picture: Option<String>,
+}
+
 fn main() {
+    refuse_release_desk_probe();
     release_cargo_config::refuse_repository_cargo_config();
     bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
-    bind_macos_ability_readers_review();
+    let mac_reviews = MacReviewRevisions {
+        readers: review_env(READERS_REVIEW_KEY),
+        picture: review_env(picture_text_review::KEY),
+    };
+    bind_macos_ability_readers_review(&mac_reviews);
+    bind_macos_picture_text_review(&mac_reviews);
 
     build_provenance::bind();
 }
 
-fn bind_macos_ability_readers_review() {
-    const KEY: &str = "CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION";
-    println!("cargo:rerun-if-env-changed={KEY}");
+fn refuse_release_desk_probe() {
+    let release = std::env::var("PROFILE").as_deref() == Ok("release");
+    // Rust flags can set the same cfg without selecting a Cargo feature.
+    let desk_probe = std::env::var_os("CARGO_FEATURE_DESK_PROBE").is_some()
+        || std::env::var("CARGO_CFG_FEATURE")
+            .is_ok_and(|features| features.split(',').any(|feature| feature == "desk-probe"));
+    assert!(
+        !release || !desk_probe,
+        "desk-probe must not be used in a cerebellum release build"
+    );
+}
+
+fn review_env(key: &str) -> Option<String> {
+    println!("cargo:rerun-if-env-changed={key}");
+    match std::env::var(key) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => panic!("{key} must be UTF-8"),
+    }
+}
+
+fn bind_macos_picture_text_review(revisions: &MacReviewRevisions) {
+    use picture_text_review::{review_for_target, Review, KEY};
+
+    println!("cargo:rustc-check-cfg=cfg(macos_picture_text_reviewed)");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo supplies the target OS");
+    let Some(Review { sha, activate }) =
+        review_for_target(revisions.picture.as_deref(), &target_os)
+            .unwrap_or_else(|message| panic!("{KEY}: {message}"))
+    else {
+        return;
+    };
+
+    // Watch the workspace too: a new untracked toolchain file can affect the
+    // build before it has an index entry. build_provenance::bind also watches
+    // the Git index and HEAD.
+    println!("cargo:rerun-if-changed=../..");
+    let checked = (|| {
+        let commit = reviewed_ancestor(sha)?;
+        check_picture_review_index()?;
+        check_reviewed_paths(
+            &commit,
+            picture_text_review::PROTECTED_PATHS,
+            "picture-text",
+        )?;
+        check_reviewed_release_script(
+            &commit,
+            "picture-text binding line",
+            revisions,
+            |reviewed, current| {
+                picture_text_review::release_script_matches_review(reviewed, current, sha)
+            },
+        )
+    })();
+    if let Err(message) = checked {
+        panic!("{KEY} ({sha}): {message}");
+    }
+    if activate {
+        println!("cargo:rustc-cfg=macos_picture_text_reviewed");
+    }
+}
+
+fn check_picture_review_index() -> Result<(), String> {
+    let mut args = vec!["ls-files", "-v", "-z", "--"];
+    args.extend_from_slice(picture_text_review::PROTECTED_PATHS);
+    let output = git_capture(&args)
+        .ok()
+        .filter(|out| out.status.success())
+        .ok_or("Git could not inspect the picture-text index")?;
+    // Git status can hide edits to paths marked assume-unchanged or
+    // skip-worktree. Accept only ordinary tracked entries in this inventory.
+    if output
+        .stdout
+        .split(|&byte| byte == 0)
+        .all(|entry| entry.is_empty() || entry.starts_with(b"H "))
+    {
+        Ok(())
+    } else {
+        Err("the picture-text index has entries Git cannot treat as ordinary tracked files".into())
+    }
+}
+
+fn bind_macos_ability_readers_review(revisions: &MacReviewRevisions) {
     println!("cargo:rustc-check-cfg=cfg(macos_ability_readers_reviewed)");
-    let revision = std::env::var(KEY).unwrap_or_default();
-    let revision = revision.trim();
+    let revision = revisions.readers.as_deref().unwrap_or_default().trim();
     let release = std::env::var("PROFILE").as_deref() == Ok("release");
     assert!(
         !revision.starts_with("desk-check-only/") || !release,
-        "{KEY}: desk-check-only/ values must not be used in a release build"
+        "{READERS_REVIEW_KEY}: desk-check-only/ values must not be used in a release build"
     );
     if !revision.is_empty() && !revision.starts_with("desk-check-only/") {
         // Cargo runs in crates/cerebellum, while the review paths below are
@@ -61,8 +154,8 @@ fn bind_macos_ability_readers_review() {
                 }
             }
         }
-        if let Err(message) = check_reviewed_readers_commit(revision) {
-            panic!("{KEY} ({revision}): {message}");
+        if let Err(message) = check_reviewed_readers_commit(revision, revisions) {
+            panic!("{READERS_REVIEW_KEY} ({revision}): {message}");
         }
     }
     if !revision.is_empty() {
@@ -76,7 +169,10 @@ fn bind_macos_ability_readers_review() {
 /// binding line in release-build.sh (see `check_reviewed_release_script`).
 /// release-build.sh checks the ancestry too; checking here as well means a
 /// build that skips the script cannot carry a stale key either.
-fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
+fn check_reviewed_readers_commit(
+    revision: &str,
+    revisions: &MacReviewRevisions,
+) -> Result<(), String> {
     let sha = revision
         .rsplit_once('@')
         .filter(|(name, sha)| {
@@ -89,6 +185,27 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
         })
         .map(|(_, sha)| sha)
         .ok_or("must have the form <name>@<commit sha>")?;
+    let commit = reviewed_ancestor(sha)?;
+    let toolchain = format!(":(top,glob){}*", readers_review_paths::TOOLCHAIN_PREFIX);
+    let exclusions: Vec<_> = readers_review_paths::EXCLUDED
+        .iter()
+        .map(|(path, _)| format!(":(top,exclude,literal){path}"))
+        .collect();
+    let mut paths = vec![toolchain.as_str()];
+    paths.extend(exclusions.iter().map(String::as_str));
+    for path in readers_review_paths::reviewed_paths() {
+        paths.push(path);
+    }
+    check_reviewed_paths(&commit, &paths, "reader")?;
+    check_reviewed_release_script(
+        &commit,
+        "readers binding line",
+        revisions,
+        readers_review_binding::release_script_matches_review,
+    )
+}
+
+fn reviewed_ancestor(sha: &str) -> Result<String, String> {
     let commit = git_output(&[
         "rev-parse",
         "--verify",
@@ -102,31 +219,18 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
             "{commit} is not an ancestor of the commit being built"
         ));
     }
-    let toolchain = format!(":(top,glob){}*", readers_review_paths::TOOLCHAIN_PREFIX);
-    let exclusions: Vec<_> = readers_review_paths::EXCLUDED
-        .iter()
-        .map(|(path, _)| format!(":(top,exclude,literal){path}"))
-        .collect();
-    // release-build.sh is compared on its own below, with its binding line
-    // set aside, so leave it out of the exact Git comparison.
+    Ok(commit)
+}
+
+fn check_reviewed_paths(commit: &str, paths: &[&str], subject: &str) -> Result<(), String> {
+    // Compare release-build.sh separately so only the relevant binding line can differ.
     let release_script = format!(
         ":(top,exclude,literal){}",
         readers_review_binding::RELEASE_SCRIPT
     );
-    let mut paths = vec![toolchain.as_str(), release_script.as_str()];
-    paths.extend(exclusions.iter().map(String::as_str));
-    for path in readers_review_paths::reviewed_paths() {
-        paths.push(path);
-    }
-    let mut diff = vec![
-        "diff",
-        "--quiet",
-        "--no-ext-diff",
-        commit.as_str(),
-        "HEAD",
-        "--",
-    ];
-    diff.extend_from_slice(&paths);
+    let mut diff = vec!["diff", "--quiet", "--no-ext-diff", commit, "HEAD", "--"];
+    diff.extend_from_slice(paths);
+    diff.push(&release_script);
     // A diff of two commits does not see staged, unstaged or new files. Even
     // ignored additions under these source paths can be inputs to the build.
     let mut status = vec![
@@ -137,27 +241,30 @@ fn check_reviewed_readers_commit(revision: &str) -> Result<(), String> {
         "--ignore-submodules=none",
         "--",
     ];
-    status.extend_from_slice(&paths);
+    status.extend_from_slice(paths);
+    status.push(&release_script);
     let clean = git_capture(&status).is_ok_and(|out| out.status.success() && out.stdout.is_empty());
     if !clean || !git_succeeds(&diff) {
         return Err(format!(
-            "the reviewed reader paths changed after {commit}; the key is stale until they are reviewed again"
+            "the reviewed {subject} paths changed after {commit}; the key is stale until they are reviewed again"
         ));
     }
-    check_reviewed_release_script(&commit)
+    Ok(())
 }
 
-/// Binding the readers key writes its export line into release-build.sh after
-/// the reviewed commit, so that script cannot be compared byte for byte. Every
-/// version a build could read (the commit being built, the index and the
-/// working tree) must keep the reviewed file mode and match the reviewed text
-/// apart from that one line; `readers_review_binding` decides what the line
-/// may look like and where it may sit.
-fn check_reviewed_release_script(commit: &str) -> Result<(), String> {
+/// Every copy of the release script (HEAD, index and working tree) must keep
+/// the reviewed file mode and match the reviewed text. A combined build must
+/// pass the same two-line comparison under each review's own path checks.
+fn check_reviewed_release_script(
+    commit: &str,
+    exception: &str,
+    revisions: &MacReviewRevisions,
+    matches_review: impl Fn(&str, &str) -> Result<(), &'static str>,
+) -> Result<(), String> {
     let script = readers_review_binding::RELEASE_SCRIPT;
     let stale = |detail: &str| {
         format!(
-            "{script} changed after {commit} beyond the readers binding line ({detail}); the key is stale until it is reviewed again"
+            "{script} changed after {commit} beyond the {exception} ({detail}); the key is stale until it is reviewed again"
         )
     };
     let pathspec = format!(":(top,literal){script}");
@@ -206,8 +313,12 @@ fn check_reviewed_release_script(commit: &str) -> Result<(), String> {
         .and_then(|_| std::fs::read_to_string(&path).ok())
         .ok_or_else(|| stale("the working tree copy is not a readable regular file"))?;
     for current in [head, index, working] {
-        readers_review_binding::release_script_matches_review(&reviewed, &current)
-            .map_err(stale)?;
+        if let (Some(reader), Some(picture)) = (&revisions.readers, &revisions.picture) {
+            picture_text_review::paired_script_matches_review(&reviewed, &current, reader, picture)
+                .map_err(stale)?;
+        } else {
+            matches_review(&reviewed, &current).map_err(stale)?;
+        }
     }
     Ok(())
 }

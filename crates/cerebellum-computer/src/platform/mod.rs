@@ -37,6 +37,9 @@ pub mod windows;
 #[cfg(target_os = "macos")]
 pub mod native;
 
+#[cfg(any(target_os = "macos", test))]
+mod display_name;
+
 #[cfg(target_os = "macos")]
 pub use macos::{
     MacOs26PlatformDriver, PrivateEnvelopeStartupProbe, StartupProbeInput, MACOS_MAJOR_VERSION,

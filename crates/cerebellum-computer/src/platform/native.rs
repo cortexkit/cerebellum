@@ -151,7 +151,7 @@ fn read_permission(service: PermissionService) -> Option<PermissionLiveness> {
 /// and admit any process.
 pub fn grant_for_pid(pid: u32, timeout: Duration) -> Option<ProcessGrant> {
     let generation = cerebellum_macos::process_start_time_micros(pid)?;
-    let windows = cerebellum_macos::enumerate_windows(timeout).ok()?;
+    let windows = enumerate_windows_for("sck_enumeration_for_grant_for_pid", timeout).ok()?;
     let bundle_identity = windows
         .iter()
         .find(|window| window.owner_pid == pid)
@@ -164,16 +164,40 @@ pub fn grant_for_pid(pid: u32, timeout: Duration) -> Option<ProcessGrant> {
     })
 }
 
-/// The name a process runs under, as the window server reports it for the
+/// The name a process runs under: its running application's own name, or,
+/// when that has none, the name the window server reports for the
 /// application owning its windows. Shown to a person in a consent question;
 /// never used as identity evidence, since an application chooses its own name.
 pub fn application_name(pid: u32, timeout: Duration) -> Option<String> {
-    cerebellum_macos::enumerate_windows(timeout)
+    super::display_name::display_name(
+        || cerebellum_macos::running_application_name(pid),
+        || listed_application_name(pid, timeout),
+    )
+}
+
+/// The name the window server lists for the application owning `pid`'s windows,
+/// read by listing the windows now. `None` when the listing fails, the process
+/// owns no window, or the listed name is empty.
+pub fn listed_application_name(pid: u32, timeout: Duration) -> Option<String> {
+    enumerate_windows_for("sck_enumeration_for_application_name", timeout)
         .ok()?
         .into_iter()
         .find(|window| window.owner_pid == pid)
         .map(|window| window.owner_application_name)
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.trim().is_empty())
+}
+
+/// [`cerebellum_macos::enumerate_windows`], naming in desk-probe builds why
+/// it runs, so a probe's timing log can place each enumeration.
+pub(crate) fn enumerate_windows_for(
+    purpose: &'static str,
+    timeout: Duration,
+) -> Result<Vec<cerebellum_macos::RawWindow>, String> {
+    #[cfg(feature = "desk-probe")]
+    cerebellum_macos::note_enumeration_purpose_for_probe(purpose);
+    #[cfg(not(feature = "desk-probe"))]
+    let _ = purpose;
+    cerebellum_macos::enumerate_windows(timeout)
 }
 
 /// Resolve a bundle identity against the running-application registry.
@@ -194,7 +218,7 @@ pub fn resolve_target(bundle_identity: &str, timeout: Duration) -> TargetResolut
     // Window ownership only describes ambiguous candidates. An application
     // need not have opened its first window to receive menu-bar shortcuts.
     let owners: Option<Vec<(u32, String)>> =
-        cerebellum_macos::enumerate_windows(timeout)
+        enumerate_windows_for("sck_enumeration_for_resolve_target", timeout)
             .ok()
             .map(|windows| {
                 windows
@@ -421,8 +445,8 @@ impl CaptureBackend for NativeCaptureBackend {
         &mut self,
         target: &ProcessGrant,
     ) -> Result<Vec<EnumeratedWindow>, BackendError> {
-        let windows =
-            cerebellum_macos::enumerate_windows(self.timeout).map_err(BackendError::Enumeration)?;
+        let windows = enumerate_windows_for("sck_enumeration_for_capture_windows", self.timeout)
+            .map_err(BackendError::Enumeration)?;
 
         let verified = verify_grant(target.pid, target).is_current();
 
