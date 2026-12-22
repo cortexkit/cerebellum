@@ -212,6 +212,18 @@ pub(crate) fn choices(
     choices
 }
 
+/// Marks the addresses in `choices` that no card matched as open, for when not
+/// all of Contacts could be read. A choice without a detail means that no card
+/// has the address, and the host says so. An empty detail means that a card may
+/// have it, and the host says nothing.
+pub(crate) fn leave_unmatched_open(choices: &mut [ScopeChoice]) {
+    for choice in choices.iter_mut().filter(|choice| choice.id != ALL_CHATS) {
+        if choice.detail.is_none() {
+            choice.detail = Some(String::new());
+        }
+    }
+}
+
 /// Saved picks resolved without reading Contacts.
 pub(crate) enum Rule {
     All,

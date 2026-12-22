@@ -508,9 +508,12 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                 // The labels are settled first: this line is the same for
                 // every unmatched address, so it tells none of them apart.
                 let unmatched = covering.is_some_and(|all| choice.id != all);
+                // An empty detail means that not all of Contacts could be read,
+                // so the address may be in it: then nothing is said.
                 let detail = choice
                     .detail
-                    .or_else(|| unmatched.then(|| card_text::NOT_IN_CONTACTS.to_owned()));
+                    .or_else(|| unmatched.then(|| card_text::NOT_IN_CONTACTS.to_owned()))
+                    .filter(|detail| !detail.is_empty());
                 (
                     PickOption {
                         id: store_option_id(token, platform, &choice.id),

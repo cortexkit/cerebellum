@@ -166,20 +166,33 @@ impl FdaStore {
         })
     }
 
-    /// Optional labels from the AddressBook root and its account stores.
-    fn contact_names(&self, deadline: Instant) -> ContactNames {
-        let Some(book) = self
+    /// Optional labels from the AddressBook root and its account stores. A
+    /// folder or store that does not exist holds no contacts; anything else
+    /// that keeps one from being read in full makes the names incomplete.
+    fn contact_names(&self, deadline: Instant) -> Contacts {
+        let mut contacts = Contacts {
+            names: ContactNames::new(),
+            complete: true,
+        };
+        let book = match self
             .home
             .as_ref()
-            .and_then(|home| home.open_directory(Path::new(CONTACTS_ROOT)).ok())
-        else {
-            return ContactNames::new();
+            .map(|home| home.open_directory(Path::new(CONTACTS_ROOT)))
+        {
+            Some(Ok(book)) => book,
+            failed => {
+                contacts.complete = matches!(failed, Some(Err(error)) if is_absent(&error));
+                return contacts;
+            }
         };
         let mut stores = vec![PathBuf::from(manifest::CONTACTS_DATABASE)];
         let mut sources: Vec<_> = book
             .open_directory(Path::new("Sources"))
             .and_then(|sources| sources.entries())
-            .unwrap_or_default()
+            .unwrap_or_else(|error| {
+                contacts.complete &= is_absent(&error);
+                Vec::new()
+            })
             .into_iter()
             .filter_map(|name| name.into_string().ok())
             .filter(|name| {
@@ -189,39 +202,63 @@ impl FdaStore {
             })
             .collect();
         sources.sort_unstable();
+        contacts.complete &= sources.len() <= MAX_CONTACT_SOURCES;
         sources.truncate(MAX_CONTACT_SOURCES);
         stores.extend(sources.into_iter().map(|name| {
             Path::new("Sources")
                 .join(name)
                 .join(manifest::CONTACTS_DATABASE)
         }));
-        let mut names = ContactNames::new();
         for store in stores {
             if Instant::now() >= deadline {
+                contacts.complete = false;
                 break;
             }
-            let Ok(preflight) = SqlitePreflight::read(&book, &store) else {
-                continue;
-            };
-            let Ok(reader) = preflight.open_read_only(deadline) else {
-                continue;
+            let preflight = match SqlitePreflight::read(&book, &store) {
+                Ok(preflight) => preflight,
+                Err(error) => {
+                    contacts.complete &=
+                        matches!(error, SqlitePreflightError::Main(error) if is_absent(&error));
+                    continue;
+                }
             };
             // An unreadable store adds no labels; don't use rows from a
             // snapshot that could not be read in full.
-            let Ok(snapshot) = in_snapshot(&reader, || {
-                if !manifest::recognizes_tables(&reader, manifest::CONTACTS).map_err(sql_error)? {
-                    return Ok(ContactNames::new());
-                }
-                read_contact_names(&reader)
-            }) else {
+            let snapshot = preflight
+                .open_read_only(deadline)
+                .map_err(sql_error)
+                .and_then(|reader| {
+                    in_snapshot(&reader, || {
+                        if !manifest::recognizes_tables(&reader, manifest::CONTACTS)
+                            .map_err(sql_error)?
+                        {
+                            return Err(FAILED);
+                        }
+                        read_contact_names(&reader)
+                    })
+                });
+            let Ok(snapshot) = snapshot else {
+                contacts.complete = false;
                 continue;
             };
             for (address, owners) in snapshot {
-                names.entry(address).or_default().extend(owners);
+                contacts.names.entry(address).or_default().extend(owners);
             }
         }
-        names
+        contacts
     }
+}
+
+/// The names Contacts gives to addresses.
+struct Contacts {
+    names: ContactNames,
+    /// False when some of Contacts could not be read, or not in time. An
+    /// address without a name may then still be on a card.
+    complete: bool,
+}
+
+fn is_absent(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
 }
 
 const CONTACTS_ROOT: &str = "Library/Application Support/AddressBook";
@@ -344,8 +381,12 @@ impl Store for FdaStore {
             // Contacts only supplies labels. Leave time to send the choices by
             // address even if a Contacts read times out.
             let now = Instant::now();
-            let names = self.contact_names(now + deadline.saturating_duration_since(now) / 2);
-            return Ok(people::choices(&names, participants, saved));
+            let contacts = self.contact_names(now + deadline.saturating_duration_since(now) / 2);
+            let mut choices = people::choices(&contacts.names, participants, saved);
+            if !contacts.complete {
+                people::leave_unmatched_open(&mut choices);
+            }
+            return Ok(choices);
         }
         self.read(token, deadline, |_, reader| match token {
             Token::Mail => mailboxes(reader, None)?
@@ -2222,6 +2263,57 @@ mod tests {
         );
         assert!(message_choices(&mut helper).contains(&json!({"id":id,"label":"+15551234567"})));
         helper.close();
+    }
+
+    #[test]
+    fn an_address_is_called_unmatched_only_when_all_of_contacts_was_read() {
+        let named = json!({"id":"h:+15551234567","label":"Ada","detail":"+15551234567"});
+        let unmatched = json!({"id":"h:+15550001111","label":"+15550001111"});
+        // An empty detail says that no answer was possible.
+        let unknown = json!({"id":"h:+15550001111","label":"+15550001111","detail":""});
+        let listed = |fx: &Fixture| {
+            let mut helper = fx.start();
+            let choices = message_choices(&mut helper);
+            helper.close();
+            choices[1..].to_vec()
+        };
+        let (fx, _book) = address_pick_fixture();
+        assert_eq!(listed(&fx), [unmatched.clone(), named.clone()]);
+
+        // One account's store is not a database. The root store still names Ada.
+        let source = fx.home.join(CONTACTS_SOURCE_DB);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(
+            &source,
+            "not a database, although it is long enough to be read as one",
+        )
+        .unwrap();
+        assert_eq!(listed(&fx), [unknown.clone(), named.clone()]);
+        fs::remove_file(&source).unwrap();
+
+        // Another format's tables hold cards this reader can't look through.
+        let other = Connection::open(&source).unwrap();
+        other.execute_batch("CREATE TABLE people (name)").unwrap();
+        drop(other);
+        assert_eq!(listed(&fx), [unknown, named.clone()]);
+        fs::remove_file(&source).unwrap();
+
+        // An account folder without a store holds no contacts.
+        assert_eq!(listed(&fx), [unmatched, named]);
+    }
+
+    #[test]
+    fn contacts_not_read_in_time_leave_the_names_incomplete() {
+        let (fx, _book) = address_pick_fixture();
+        let mut store = fx.store();
+        let later = Instant::now() + Duration::from_secs(10);
+        assert!(store.contact_names(later).complete);
+        let late = store.contact_names(Instant::now());
+        assert!(!late.complete);
+        assert!(late.names.is_empty());
+        // The listing itself still answers.
+        let choices = store.choices(Token::Messages, &[], later).unwrap();
+        assert_eq!(choices.len(), 3);
     }
 
     #[test]

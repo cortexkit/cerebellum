@@ -927,6 +927,8 @@ async fn an_address_in_no_contact_says_so_without_changing_any_label() {
         ("h:All chats", "All chats", None),
         ("h:Mom", "Mom", None),
         ("h:+15550000001", "Mom", Some("+15550000001")),
+        // Contacts couldn't be read for this one: no line, not a false one.
+        ("h:+15550000002", "+15550000002", Some("")),
     ]
     .map(|(id, label, detail): (_, _, Option<&str>)| ScopeChoice {
         id: id.into(),
@@ -963,6 +965,7 @@ async fn an_address_in_no_contact_says_so_without_changing_any_label() {
         offer(Token::Messages, Surface::Settings).await,
         shown(&[
             ("All chats · 1", None),
+            ("+15550000002", None),
             ("All chats · 2", Some("Not in Contacts")),
             ("Mom", Some("+15550000001")),
             ("Mom", Some("Not in Contacts")),
