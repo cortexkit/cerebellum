@@ -15,6 +15,23 @@ pub mod turn_on;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, organizer_changes_reviewed))]
+mod organizer_wiring_tests {
+    // Saving a read grant from an approval card already takes the change-store
+    // lock. Catalog commits can't edit built-in grants, and the attended test
+    // driver uses a separate grant name. These routes still need wiring.
+    const UNWIRED_ORGANIZER_MUTATIONS: &[&str] = &[
+        "ability_access.grant (single and batch): s12/s13",
+        "ability_access.revoke: s13",
+        "permissions.revoke and grant-revoke/v1 (standing rule ids): s14",
+    ];
+
+    #[test]
+    fn keyed_build_has_no_unwired_organizer_mutations() {
+        assert_eq!(UNWIRED_ORGANIZER_MUTATIONS, &[] as &[&str]);
+    }
+}
+
 pub(crate) use catalog::{CatalogRowEffect, GrantPair};
 pub use coverage::{AllowedReach, OutOfReach};
 pub(crate) use invocation::{GuardRefusal, InvocationGuard};
@@ -153,6 +170,8 @@ pub struct AbilityGrants {
     grants: GrantCell,
     machine_uuid: Option<String>,
     filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
+    #[cfg(any(test, organizer_changes_reviewed))]
+    organizer_changes: Option<std::sync::Arc<crate::ability_changes::store::Store>>,
 }
 
 impl AbilityGrants {
@@ -178,6 +197,8 @@ impl AbilityGrants {
             grants: GrantCell::new(Filesystem::in_memory()),
             machine_uuid: None,
             filings: Mutex::default(),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            organizer_changes: None,
         }
     }
 
@@ -188,12 +209,47 @@ impl AbilityGrants {
             grants: GrantCell::new(Filesystem::new(path)),
             machine_uuid: crate::computer_grants::this_machine_uuid(),
             filings: Mutex::default(),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            organizer_changes: None,
         })
     }
 
-    #[cfg(organizer_changes_reviewed)]
+    #[cfg(any(test, organizer_changes_reviewed))]
     pub(crate) fn has_machine_identity(&self) -> bool {
         self.machine_uuid.is_some()
+    }
+
+    #[cfg(any(test, organizer_changes_reviewed))]
+    pub(crate) fn with_organizer_changes(
+        mut self,
+        store: Option<std::sync::Arc<crate::ability_changes::store::Store>>,
+    ) -> Self {
+        self.organizer_changes = store;
+        self
+    }
+
+    #[cfg(any(test, organizer_changes_reviewed))]
+    fn organizer_ability(
+        &self,
+        name: &str,
+    ) -> Option<crate::ability_changes::image::StoredAbility> {
+        // Synthetic stores exercise the keyed path by attaching an isolated
+        // change store, even on a platform without a native organizer reader.
+        (self.has_machine_identity()
+            && (cfg!(all(organizer_changes_reviewed, not(test)))
+                || self.organizer_changes.is_some()))
+        .then(|| crate::ability_changes::image::StoredAbility::for_grant(name))
+        .flatten()
+    }
+
+    #[cfg(any(test, organizer_changes_reviewed))]
+    fn reject_unguarded_organizer_write(&self, ability: &str) -> Result<(), StoreError> {
+        if self.organizer_ability(ability).is_some() {
+            return Err(StoreError::Write(io::Error::other(
+                "organizer grant replacement requires a locked changes store",
+            )));
+        }
+        Ok(())
     }
 
     /// Open against an explicit data home. The store does not touch the file
@@ -208,6 +264,8 @@ impl AbilityGrants {
             grants: GrantCell::new(Filesystem::new(path)),
             machine_uuid,
             filings: Mutex::default(),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            organizer_changes: None,
         }
     }
 
@@ -296,6 +354,8 @@ impl AbilityGrants {
         row: GrantRow,
         expected: Stamp,
     ) -> Result<Option<CommittedChange>, StoreError> {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        self.reject_unguarded_organizer_write(&row.ability)?;
         let mut state = self.lock()?;
         self.compare_and_write_locked(&mut state, row, expected)
     }
@@ -308,6 +368,8 @@ impl AbilityGrants {
         expected: Stamp,
         live: impl FnOnce() -> bool,
     ) -> Result<GrantCommit, StoreError> {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        self.reject_unguarded_organizer_write(&row.ability)?;
         let mut state = self.lock()?;
         self.commit_settings_grant_locked(&mut state, row, expected, live)
     }
@@ -339,6 +401,10 @@ impl AbilityGrants {
         grants: Vec<(GrantRow, Stamp)>,
         admit: impl FnOnce(&[bool]) -> bool,
     ) -> Result<Option<Vec<CommittedChange>>, StoreError> {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        for (row, _) in &grants {
+            self.reject_unguarded_organizer_write(&row.ability)?;
+        }
         let mut state = self.lock()?;
         let stored = self.load_locked(&mut state)?;
         let stale: Vec<_> = grants

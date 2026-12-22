@@ -16,6 +16,30 @@ pub(crate) enum StoredAbility {
     Reminders,
 }
 
+impl StoredAbility {
+    pub(crate) fn for_grant(name: &str) -> Option<Self> {
+        match name {
+            "@cortexkit/ability-calendar" => Some(Self::Calendar),
+            "@cortexkit/ability-contacts" => Some(Self::Contacts),
+            "@cortexkit/ability-reminders" => Some(Self::Reminders),
+            _ => None,
+        }
+    }
+}
+
+impl TryFrom<Ability> for StoredAbility {
+    type Error = ();
+
+    fn try_from(ability: Ability) -> Result<Self, Self::Error> {
+        match ability {
+            Ability::Calendar => Ok(Self::Calendar),
+            Ability::Contacts => Ok(Self::Contacts),
+            Ability::Reminders => Ok(Self::Reminders),
+            Ability::Notes => Err(()),
+        }
+    }
+}
+
 impl From<StoredAbility> for Ability {
     fn from(ability: StoredAbility) -> Self {
         match ability {
@@ -37,6 +61,17 @@ macro_rules! stored_operations {
             fn from(operation: StoredOperation) -> Self {
                 match operation {
                     $(StoredOperation::$operation => Self::$operation),+
+                }
+            }
+        }
+
+        impl TryFrom<Operation> for StoredOperation {
+            type Error = ();
+
+            fn try_from(operation: Operation) -> Result<Self, Self::Error> {
+                match operation {
+                    $(Operation::$operation => Ok(Self::$operation),)+
+                    _ => Err(()),
                 }
             }
         }
@@ -67,7 +102,7 @@ pub(crate) struct OptIn {
 }
 
 impl OptIn {
-    fn pair(&self) -> (&str, StoredAbility) {
+    pub(super) fn pair(&self) -> (&str, StoredAbility) {
         (&self.agent_id, self.ability)
     }
 }
@@ -91,6 +126,28 @@ pub(crate) struct StoredKey {
 }
 
 impl StoredKey {
+    pub(super) fn from_rule_key(key: &RuleKey) -> Option<Self> {
+        let operation = key.operation().try_into().ok()?;
+        if key.ability() != key.operation().ability() {
+            return None;
+        }
+        Some(Self {
+            caller: StoredCaller {
+                computer: key.caller().computer.clone(),
+                agent_id: key.caller().fonso.clone(),
+            },
+            ability: key.ability().try_into().ok()?,
+            operation,
+            place: key.place().into(),
+            generation: key.generation().0,
+            sharing: key.sharing().clone(),
+        })
+    }
+
+    pub(super) fn pair(&self) -> (&str, StoredAbility) {
+        (&self.caller.agent_id, self.ability)
+    }
+
     pub fn to_rule_key(&self) -> RuleKey {
         RuleKey::new(
             Caller {
@@ -105,7 +162,7 @@ impl StoredKey {
         )
     }
 
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         Operation::from(self.operation).ability() == self.ability.into()
             && nonblank(&self.caller.computer)
             && self.sharing.contains_key(&self.place)

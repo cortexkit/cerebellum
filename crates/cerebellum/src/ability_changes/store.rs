@@ -3,6 +3,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use super::{Image, SaveError, Snapshot, Storage};
 
+pub(crate) mod mutations;
+
 #[cfg(test)]
 mod tests;
 
@@ -35,6 +37,7 @@ pub(crate) struct LockedStore<'a, Live> {
     storage: MutexGuard<'a, Storage>,
     snapshot: Snapshot,
     request_live: Live,
+    emptied: bool,
 }
 
 impl Store {
@@ -59,6 +62,7 @@ impl Store {
             storage,
             snapshot,
             request_live,
+            emptied: false,
         })
     }
 }
@@ -84,8 +88,8 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         }
     }
 
-    /// Only a usable store can supply authority. The caller still checks each
-    /// opt-in against its live durable grant before using it or its rules.
+    /// Raw rows can include opt-ins whose grants changed or whose withdrawal
+    /// isn't durable yet. Use `live_opt_in` and `live_rules` for authority.
     pub(crate) fn image(&self) -> Option<&Image> {
         match &self.snapshot {
             Snapshot::Usable(image) if (self.request_live)() => Some(image),
@@ -137,6 +141,7 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         }
         let result = self.storage.empty(withdraw_all).map(|_| ());
         if result.is_ok() {
+            self.emptied = true;
             self.refresh();
         } else {
             self.snapshot = Snapshot::Recovering;
@@ -161,6 +166,7 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         if !(self.request_live)() {
             return Err(SaveError::Unavailable);
         }
+        self.emptied = false;
         match self.storage.save(&self.snapshot, image) {
             Ok(image) => {
                 self.snapshot = Snapshot::Usable(image);

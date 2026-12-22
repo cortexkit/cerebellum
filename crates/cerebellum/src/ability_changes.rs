@@ -1,5 +1,6 @@
 //! Durable opt-ins and standing approvals for organizer changes.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use crate::private_content::{replace_atomically, sync_directory, ReplaceError};
 mod floor;
 pub(crate) mod image;
 pub(crate) mod store;
-use image::Image;
+use image::{Image, StoredAbility};
 
 #[cfg(test)]
 mod tests;
@@ -44,6 +45,8 @@ struct Storage {
     pending: PathBuf,
     floor: FormatFloor,
     highest_issued: u64,
+    // A failed withdrawal cannot leave the old opt-in usable in this process.
+    owed_withdrawals: BTreeSet<(String, StoredAbility)>,
     needs_sync: bool,
     // A failed global withdrawal must be retried primary-first, not as a
     // normal edit that could publish a pending image before the primary.
@@ -63,6 +66,7 @@ impl Storage {
             pending: directory.join(format!("{FILE}.pending")),
             floor: FormatFloor::at(directory.join(FORMAT_FLOOR_FILE)),
             highest_issued: 0,
+            owed_withdrawals: BTreeSet::new(),
             needs_sync: false,
             retry_empty: false,
             recovery: None,
@@ -130,6 +134,12 @@ impl Storage {
             self.recovery = None;
             self.needs_sync = false;
         }
+        self.owed_withdrawals.retain(|(agent_id, ability)| {
+            primary
+                .opt_ins
+                .iter()
+                .any(|row| row.pair() == (agent_id.as_str(), *ability))
+        });
         Snapshot::Usable(primary)
     }
 
@@ -197,6 +207,7 @@ impl Storage {
         self.clear_pending(Step::Cleanup)
             .map_err(|_| SaveError::Unconfirmed)?;
         self.recovery = None;
+        self.owed_withdrawals.clear();
         self.retry_empty = false;
         self.needs_sync = false;
         Ok(empty)
