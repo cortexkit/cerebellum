@@ -193,51 +193,8 @@ fn contact_subject(
     details: ContactDetails,
 ) -> InspectedSubject {
     let revision = revisions::contact_digest(&details, affected);
-    let names = &details.names;
+    let before = contact_values(&details, &location);
     let item = &details.reading;
-    let values = |values: &[cerebellum_macos::ability_store::LabeledValue]| {
-        let mut values: Vec<_> = values
-            .iter()
-            .map(|entry| LabeledValue {
-                label: Text::new(entry.label.as_deref()),
-                value: Text::new(Some(&entry.value)),
-            })
-            .collect();
-        values.sort_by_cached_key(|entry| {
-            (
-                entry.label.as_str().to_owned(),
-                entry.value.as_str().to_owned(),
-            )
-        });
-        values
-    };
-    let mut addresses: Vec<_> = details.addresses.iter().map(address).collect();
-    addresses.sort_by_cached_key(|value| {
-        serde_json::to_string(value).expect("an address is serializable")
-    });
-    let before = ContactValues {
-        name_prefix: Text::new(Some(&names.prefix)),
-        given_name: Text::new(Some(&item.given_name)),
-        middle_name: Text::new(Some(&names.middle)),
-        family_name: Text::new(Some(&item.family_name)),
-        previous_family_name: Text::new(Some(&names.previous_family)),
-        name_suffix: Text::new(Some(&names.suffix)),
-        nickname: Text::new(Some(&names.nickname)),
-        phonetic_given_name: Text::new(Some(&names.phonetic_given)),
-        phonetic_middle_name: Text::new(Some(&names.phonetic_middle)),
-        phonetic_family_name: Text::new(Some(&names.phonetic_family)),
-        organization: Text::new(Some(&item.organization_name)),
-        phonetic_organization: Text::new(Some(&names.phonetic_organization)),
-        phones: values(&item.phones),
-        emails: values(&item.emails),
-        addresses,
-        account_id: location.owning_account.clone(),
-        group_ids: location
-            .memberships
-            .iter()
-            .map(|group| group.id.clone())
-            .collect(),
-    };
     let name = |field: &str| (!field.is_empty()).then(|| field.to_owned());
     let facts = ContactFacts {
         location: Some(location),
@@ -262,6 +219,57 @@ fn contact_subject(
         TargetDetails::Contacts(facts),
         ItemValues::Contact(Box::new(before)),
     )
+}
+
+pub(super) fn contact_values(
+    details: &ContactDetails,
+    location: &ContactLocation,
+) -> ContactValues {
+    let names = &details.names;
+    let item = &details.reading;
+    let values = |values: &[cerebellum_macos::ability_store::LabeledValue]| {
+        let mut values: Vec<_> = values
+            .iter()
+            .map(|entry| LabeledValue {
+                label: Text::new(entry.label.as_deref()),
+                value: Text::new(Some(&entry.value)),
+            })
+            .collect();
+        values.sort_by_cached_key(|entry| {
+            (
+                entry.label.as_str().to_owned(),
+                entry.value.as_str().to_owned(),
+            )
+        });
+        values
+    };
+    let mut addresses: Vec<_> = details.addresses.iter().map(address).collect();
+    addresses.sort_by_cached_key(|value| {
+        serde_json::to_string(value).expect("an address is serializable")
+    });
+    ContactValues {
+        name_prefix: Text::new(Some(&names.prefix)),
+        given_name: Text::new(Some(&item.given_name)),
+        middle_name: Text::new(Some(&names.middle)),
+        family_name: Text::new(Some(&item.family_name)),
+        previous_family_name: Text::new(Some(&names.previous_family)),
+        name_suffix: Text::new(Some(&names.suffix)),
+        nickname: Text::new(Some(&names.nickname)),
+        phonetic_given_name: Text::new(Some(&names.phonetic_given)),
+        phonetic_middle_name: Text::new(Some(&names.phonetic_middle)),
+        phonetic_family_name: Text::new(Some(&names.phonetic_family)),
+        organization: Text::new(Some(&item.organization_name)),
+        phonetic_organization: Text::new(Some(&names.phonetic_organization)),
+        phones: values(&item.phones),
+        emails: values(&item.emails),
+        addresses,
+        account_id: location.owning_account.clone(),
+        group_ids: location
+            .memberships
+            .iter()
+            .map(|group| group.id.clone())
+            .collect(),
+    }
 }
 
 fn address(row: &PostalAddressReading) -> Address {

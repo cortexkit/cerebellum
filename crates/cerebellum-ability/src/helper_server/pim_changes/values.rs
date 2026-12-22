@@ -29,7 +29,7 @@ impl<'de> Deserialize<'de> for Text {
 
 /// The reader's milliseconds unit, rounded down to a whole second. A wire
 /// value with subsecond precision is rejected, not silently changed.
-#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct WholeSecondMs(i64);
 
@@ -75,8 +75,16 @@ pub struct ReminderValues {
     pub notes: Text,
     pub due: ReminderDue,
     pub alerts: Vec<Alert>,
+    /// Number of absolute alerts exactly at the native due instant. Rounding
+    /// the display values could otherwise move an unrelated alert.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub alerts_at_due: usize,
     pub done: bool,
     pub completion: CompletionDate,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
