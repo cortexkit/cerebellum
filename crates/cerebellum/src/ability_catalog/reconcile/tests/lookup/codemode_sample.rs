@@ -40,6 +40,7 @@ fn grant(agent: &str, package: &Package) -> GrantRow {
         reach_digest: version.reach_digest.clone(),
         acts_allowed: version.acts,
         picks: Picks {
+            mail_address: None,
             sites: version.reach.sites.clone(),
             apps: Default::default(),
             stores: version

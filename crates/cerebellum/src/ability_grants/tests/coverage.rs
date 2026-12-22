@@ -83,6 +83,7 @@ fn preselection_requires_byte_equal_identities_and_fresh_store_ids() {
     assert_eq!(
         granted.preselected_picks(&replacement, |token, id| token == CALENDAR && id == "fresh"),
         Picks {
+            mail_address: None,
             apps: vec!["Reader".into()],
             sites: vec!["https://example.com".into()],
             stores: [(CALENDAR.into(), vec!["fresh".into()])].into(),

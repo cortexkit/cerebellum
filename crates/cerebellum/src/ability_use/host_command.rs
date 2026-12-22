@@ -199,7 +199,7 @@ pub(super) async fn invoke(
     let handler_audit = Audit {
         command: audit.command,
         worker_owns: true,
-        stamp: audit.stamp,
+        grant: audit.grant.clone(),
         ..Audit::default()
     };
     let worker_audit = std::mem::replace(audit, handler_audit);

@@ -20,7 +20,6 @@ mod automations_discovery;
 mod commands;
 mod native;
 mod packaged;
-mod private_marks;
 mod runner;
 
 const AGENT: &str = "fixture-alfonso";
@@ -175,6 +174,7 @@ impl Fixture {
             granted_at_ms: 1,
             machine_uuid: None,
             picks: Picks {
+                mail_address: None,
                 apps: vec![],
                 sites: vec![],
                 stores: if ids.is_empty() {

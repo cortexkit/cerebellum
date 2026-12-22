@@ -26,13 +26,16 @@ macro_rules! table {
 }
 
 // Message id = message.guid, conversation id = chat.guid. Foreign keys use
-// the SQLite row ids, not the public ids.
+// the SQLite row ids, not the public ids. A store without one of these columns
+// is not recognized, and nothing in it is read. That includes a macOS version
+// without `item_type` or `other_handle`: there a removed group member could go
+// unnoticed.
 const MESSAGES: &[Table] = &[
     table!(chat: ROWID, guid, display_name, chat_identifier, service_name),
     table!(handle: ROWID, id),
     table!(chat_handle_join: chat_id, handle_id),
     table!(message: ROWID, guid, date, is_from_me, handle_id, text, attributedBody,
-        associated_message_type),
+        associated_message_type, item_type, other_handle),
     table!(chat_message_join: chat_id, message_id),
 ];
 
@@ -357,15 +360,37 @@ pub(crate) fn chat_last_visible_date(visible: &str) -> String {
         .replace(VISIBLE, visible)
 }
 
-/// Each sender handle row of a chat's (?1, its row id) messages other than the
-/// person's own, with the handle's id; this includes people who have since
-/// left the chat. ?2 is one more than the most rows the reader accepts.
-pub(crate) const CHAT_SENDERS: &str = "SELECT DISTINCT m.handle_id, h.id FROM main.chat c
-    JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
-    JOIN main.message m ON m.ROWID = cm.message_id
-    LEFT JOIN main.handle h ON h.ROWID = m.handle_id
-    WHERE c.ROWID = ?1 AND m.is_from_me IS NOT 1
-    LIMIT ?2";
+/// The `item_type` of a message row that records a membership change of a
+/// group. Its `other_handle` is the handle row of the person it is about, and
+/// `handle_id` that of the person who made the change. `group_action_type` says
+/// which change (0 added, 1 removed); an unknown one still names someone the
+/// group once held. Someone who leaves by themselves is recorded with another
+/// `item_type` and is that row's sender. Apple doesn't document these columns;
+/// this is how github.com/ReagentX/imessage-exporter reads them
+/// (imessage-database/src/tables/messages/message.rs and
+/// models/group_action.rs beside it).
+const MEMBERSHIP_CHANGE: &str = "1";
+
+/// Each handle row a chat's (?1, its row id) messages name, with the handle's
+/// id: the senders of messages other than the person's own, and the people
+/// membership changes are about, whoever made the change. This includes people
+/// who have since left the chat, and each handle row is returned once even if
+/// it is named both ways. ?2 is one more than the most rows the reader accepts.
+pub(crate) fn chat_people() -> String {
+    format!(
+        "SELECT p.handle_id, h.id FROM (
+            SELECT m.handle_id AS handle_id FROM main.chat c
+                JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
+                JOIN main.message m ON m.ROWID = cm.message_id
+                WHERE c.ROWID = ?1 AND m.is_from_me IS NOT 1
+            UNION SELECT m.other_handle FROM main.chat c
+                JOIN main.chat_message_join cm ON cm.chat_id = c.ROWID
+                JOIN main.message m ON m.ROWID = cm.message_id
+                WHERE c.ROWID = ?1 AND m.item_type = {MEMBERSHIP_CHANGE}) p
+        LEFT JOIN main.handle h ON h.ROWID = p.handle_id
+        LIMIT ?2"
+    )
+}
 
 // Rows the index flags as deleted are awaiting expunge, not mail the person
 // keeps. The column comes from the reverse-engineered schema; a NULL is read as

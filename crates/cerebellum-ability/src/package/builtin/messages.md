@@ -5,9 +5,10 @@ anything. When the person turned Messages on for you, they chose either all
 chats or individual phone numbers, email addresses, or other handles. Each pick
 covers only the address shown, not other addresses on the same contact card.
 With address picks you see one-to-one chats with those addresses. You see a
-group chat only when every other participant's address was picked and nobody
-else has written in it: one message from an address that wasn't picked, such as
-from someone who has since left, closes the whole group to you. In the chats
+group chat only when every other participant's address was picked and the chat
+holds no trace of anybody else: one message from an address that wasn't picked,
+such as from someone who has since left, or a record that such a person was
+added or removed, closes the whole group to you. In the chats
 you see, you get the person's own messages and messages from picked addresses.
 Messages from an unknown sender, or from another address of a one-to-one
 contact, are left out. So are reactions such as `Loved "…"`, because their text

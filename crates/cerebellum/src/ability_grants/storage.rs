@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cerebellum_ability::Platform;
+use cerebellum_ability::{mail_address::same_mail_address, Platform};
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor, FORMAT_FLOOR_FILE};
 use serde::{de::Error as _, Deserialize, Serialize};
 
@@ -16,10 +16,12 @@ use super::{row, scope_keys, GrantRow, Rows, StoreError};
 const FIRST_STORE_VERSION: u64 = 1;
 // Older builds reject the app_commands field, so command grants require version 2.
 const COMMAND_STORE_VERSION: u64 = 2;
+// Builds that read only versions 1 and 2 reject the mail_address members.
+const MAIL_ADDRESS_STORE_VERSION: u64 = 3;
 
 /// The highest version this build reads.
 pub(crate) const ABILITY_GRANTS_FORMAT: DurableFormat =
-    DurableFormat::new("ability-grants", COMMAND_STORE_VERSION);
+    DurableFormat::new("ability-grants", MAIL_ADDRESS_STORE_VERSION);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,7 +104,7 @@ impl Filesystem {
         let mut decoder = serde_json::Deserializer::from_slice(bytes);
         let document: Document = row::object(&mut decoder).map_err(StoreError::Malformed)?;
         decoder.end().map_err(StoreError::Malformed)?;
-        if !matches!(document.format, FIRST_STORE_VERSION | COMMAND_STORE_VERSION) {
+        if !(FIRST_STORE_VERSION..=MAIL_ADDRESS_STORE_VERSION).contains(&document.format) {
             return Err(StoreError::UnsupportedFormat(document.format));
         }
         if document.format == FIRST_STORE_VERSION
@@ -115,6 +117,8 @@ impl Filesystem {
                 "format 1 cannot contain command grants",
             )));
         }
+        Self::check_mail_addresses(&document)
+            .map_err(|error| StoreError::Malformed(serde_json::Error::custom(error)))?;
         let mut rows = Rows::new();
         for mut row in document.rows {
             scope_keys::load(&mut row, platform)
@@ -124,6 +128,27 @@ impl Filesystem {
             }
         }
         Ok(rows)
+    }
+
+    /// On one computer an address is given to at most one agent. A file that
+    /// gives it twice can't say whose it is, so the whole file is refused.
+    fn check_mail_addresses(document: &Document) -> Result<(), &'static str> {
+        let mut seen: Vec<(&Option<String>, &str)> = Vec::new();
+        for row in &document.rows {
+            let Some(address) = row.mail_address()? else {
+                continue;
+            };
+            if document.format < MAIL_ADDRESS_STORE_VERSION {
+                return Err("formats 1 and 2 cannot contain mail address grants");
+            }
+            if seen.iter().any(|(machine, other)| {
+                *machine == &row.machine_uuid && same_mail_address(other, address)
+            }) {
+                return Err("two grants have the same mail address");
+            }
+            seen.push((&row.machine_uuid, address));
+        }
+        Ok(())
     }
 
     #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
@@ -139,10 +164,13 @@ impl Filesystem {
         self.replace(rows, &bytes)
     }
 
-    /// Removing the last command grant writes version 1 again, but the
-    /// recorded floor stays at version 2 because floors never go down.
+    /// The lowest version that can hold `rows`. Removing the last grant that
+    /// needs a version writes a lower one again, but the recorded floor stays
+    /// where it was because floors never go down.
     fn format(rows: &Rows) -> u64 {
-        if rows.values().any(|row| !row.reach.app_commands.is_empty()) {
+        if rows.values().any(|row| row.reach.mail_address) {
+            MAIL_ADDRESS_STORE_VERSION
+        } else if rows.values().any(|row| !row.reach.app_commands.is_empty()) {
             COMMAND_STORE_VERSION
         } else {
             FIRST_STORE_VERSION

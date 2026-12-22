@@ -25,10 +25,9 @@ impl Withdrawal {
 
     #[cfg(all(unix, test))]
     pub(super) fn signalled_by(signal: watch::Receiver<bool>) -> Self {
-        Self {
-            signal: Some(signal),
-            ..Self::never()
-        }
+        let mut withdrawal = Self::never();
+        withdrawal.signal = Some(signal);
+        withdrawal
     }
 
     /// Wait for the withdrawal. Without one, this never ends.

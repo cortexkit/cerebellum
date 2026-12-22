@@ -8,6 +8,7 @@ mod packaged;
 use std::{collections::BTreeMap, sync::Arc};
 
 use cerebellum_ability::{
+    address::same_pick,
     package::{
         builtin_guide, builtin_mail_drafts_manifest, builtin_manifest, parse_builtin, Package,
         PackageError,
@@ -480,10 +481,16 @@ fn surviving_ids(offer: &OfferedPicks, row: &GrantRow, version: &AbilityVersion)
                 Some(Target::App(app)) => picks.apps.contains(app),
                 Some(Target::Site(site)) => picks.sites.contains(site),
                 Some(Target::AppCommand(command)) => row.reach.app_commands.contains(command),
-                Some(Target::Store { token, id }) => picks
-                    .stores
-                    .get(token.as_str())
-                    .is_some_and(|listed| listed.contains(id)),
+                Some(Target::Store { token, id }) => {
+                    picks.stores.get(token.as_str()).is_some_and(|listed| {
+                        // An address is offered in its canonical spelling, but
+                        // an older pick can hold another spelling of it. That
+                        // pick still grants the address, so it is shown.
+                        listed.contains(id)
+                            || token.info().scope_check.covering_id().is_some()
+                                && listed.iter().any(|saved| same_pick(saved, id))
+                    })
+                }
                 None => false,
             })
             .map(|option| &option.id)
@@ -643,7 +650,16 @@ async fn dispatch(
                 store.revoke_named_then(
                     params.agent_id,
                     params.ability,
-                    || resolve_local(planes, params.ability),
+                    // A hidden built-in doesn't resolve but isn't missing
+                    // either: a missing ability loses every agent's row.
+                    || {
+                        let platform = planes.management.abilities.platform;
+                        if crate::ability::hidden_builtin(platform, params.ability) {
+                            Ok(Some(()))
+                        } else {
+                            resolve_local(planes, params.ability).map(|found| found.map(drop))
+                        }
+                    },
                     invalidate_external,
                     publish,
                     capture_mail,
@@ -777,7 +793,7 @@ fn resolve_named(
 ) -> Result<Result<(ResolvedPackage, Snapshot), Value>, StoreError> {
     // Answer before the store looks for the package: a build that hides the
     // ability doesn't resolve it, and a missing package deletes its grants.
-    if crate::ability::app_command_ability_hidden(planes.management.abilities.platform, ability) {
+    if crate::ability::hidden_builtin(planes.management.abilities.platform, ability) {
         store.check_usable()?;
         return Ok(Err(refusal("ability_unknown")));
     }

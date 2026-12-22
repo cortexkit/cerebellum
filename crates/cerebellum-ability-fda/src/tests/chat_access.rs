@@ -30,7 +30,8 @@ fn chat_with(guid: &str, rows: &[Row<'_>]) -> (Fixture, Connection) {
     for (index, (guid, seconds, from_me, handle, text, kind)) in rows.iter().enumerate() {
         let rowid = i64::try_from(index).unwrap() + 1;
         db.execute(
-            "INSERT INTO message VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+            "INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text,
+                associated_message_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![
                 rowid,
                 guid,
@@ -124,11 +125,137 @@ fn a_group_event_or_message_without_a_known_sender_does_not_close_the_group() {
     );
     // The group closes as soon as an unpicked sender's message is there.
     db.execute_batch(
-        "INSERT INTO message VALUES (9, 'late', 9000000000, 0, 2, 'bob', NULL, 0);
+        "INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text,
+             associated_message_type) VALUES (9, 'late', 9000000000, 0, 2, 'bob', 0);
          INSERT INTO chat_message_join VALUES (1, 9);",
     )
     .unwrap();
     assert_eq!(list(&mut helper, &[ADA]), json!([]));
+    helper.close();
+}
+
+/// Adds a membership record to the chat: (from_me, actor, action, about).
+fn membership(db: &Connection, rowid: i64, record: (bool, Option<i64>, i64, Option<i64>)) {
+    let (from_me, actor, action, about) = record;
+    db.execute_batch("ALTER TABLE message ADD COLUMN group_action_type;")
+        .ok();
+    db.execute(
+        "INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, associated_message_type,
+            item_type, group_action_type, other_handle)
+            VALUES (?1, 'record-' || ?1, 0, ?2, ?3, 0, 1, ?4, ?5)",
+        rusqlite::params![rowid, from_me, actor, action, about],
+    )
+    .unwrap();
+    db.execute("INSERT INTO chat_message_join VALUES (1, ?1)", [rowid])
+        .unwrap();
+}
+
+#[test]
+fn a_group_closes_when_an_unpicked_person_who_never_wrote_was_added_or_removed() {
+    let rows: [Row<'_>; 2] = [
+        ("mine", 1, true, None, "to both", Some(0)),
+        ("from-ada", 2, false, Some(1), "hello", Some(0)),
+    ];
+    // Added or removed, by the person or by Ada, and an action not known.
+    for (from_me, actor, action) in [
+        (true, None, 1),
+        (false, Some(1), 1),
+        (true, Some(0), 0),
+        (false, Some(1), 0),
+        (true, None, 9),
+    ] {
+        let (fx, db) = chat_with(GROUP, &rows);
+        let mut helper = fx.start();
+        assert_eq!(
+            list(&mut helper, &[ADA]).as_array().unwrap().len(),
+            1,
+            "the group opens before the record"
+        );
+        membership(&db, 9, (from_me, actor, action, Some(2)));
+        let case = format!("from_me {from_me}, actor {actor:?}, action {action}");
+        assert_eq!(list(&mut helper, &[ADA]), json!([]), "{case}");
+        assert_eq!(
+            messages(&mut helper, GROUP, &[ADA]),
+            json!({"type":"error","code":"ability_item_not_found"}),
+            "{case}"
+        );
+        for picks in [&[ADA, BOB][..], &["all"][..]] {
+            let reply = messages(&mut helper, GROUP, picks);
+            assert!(
+                message_ids(&reply).starts_with(&["from-ada", "mine"]),
+                "{case}: {reply}"
+            );
+        }
+        helper.close();
+    }
+}
+
+#[test]
+fn a_membership_record_about_a_picked_or_unknown_person_keeps_the_group_open() {
+    let (fx, db) = chat_with(GROUP, &[("from-ada", 1, false, Some(1), "hello", Some(0))]);
+    membership(&db, 7, (true, None, 1, Some(1)));
+    membership(&db, 8, (true, None, 1, None));
+    membership(&db, 9, (true, None, 0, Some(0)));
+    let mut helper = fx.start();
+    let reply = messages(&mut helper, GROUP, &[ADA]);
+    assert_eq!(message_ids(&reply)[0], "from-ada");
+    // `other_handle` means something else in other kinds of row.
+    db.execute_batch("UPDATE message SET item_type = 4, other_handle = 2 WHERE ROWID = 9")
+        .unwrap();
+    assert_eq!(list(&mut helper, &[ADA]).as_array().unwrap().len(), 1);
+    helper.close();
+}
+
+/// Without the columns that hold membership records, a removed person could go
+/// unnoticed, so nothing in such a store is read.
+#[test]
+fn a_store_without_membership_columns_is_not_read() {
+    for column in ["item_type", "other_handle"] {
+        let (fx, db) = chat_with(GROUP, &[("from-ada", 1, false, Some(1), "hello", Some(0))]);
+        db.execute_batch(&format!("ALTER TABLE message DROP COLUMN {column}"))
+            .unwrap();
+        let mut helper = fx.start();
+        assert_eq!(
+            helper.status(&[Token::Messages]),
+            status(&[(Token::Messages, "format_unrecognized")]),
+            "{column}"
+        );
+        for picks in [ADA, "all"] {
+            assert_eq!(
+                messages(&mut helper, GROUP, &[picks]),
+                failure(),
+                "{column}"
+            );
+        }
+        helper.close();
+    }
+}
+
+/// People named both as senders and in records count once towards the limit.
+#[test]
+fn the_limit_on_people_in_one_chat_counts_each_person_once() {
+    let (fx, db) = chat_with(GROUP, &[]);
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 3 UNION ALL SELECT i + 1 FROM n WHERE i < 1002)
+         INSERT INTO handle SELECT i, '+15551234567' FROM n;
+         INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text,
+             associated_message_type, item_type)
+             SELECT ROWID, 'm' || ROWID, ROWID * 1000000000, 0, ROWID, 'hello', 0, 0
+             FROM handle WHERE ROWID > 2;
+         INSERT INTO message (ROWID, guid, date, is_from_me, associated_message_type,
+             item_type, other_handle)
+             SELECT ROWID + 5000, 'r' || ROWID, 0, 1, 0, 1, ROWID FROM handle WHERE ROWID > 2;
+         INSERT INTO chat_message_join SELECT 1, ROWID FROM message;",
+    )
+    .unwrap();
+    let mut helper = fx.start();
+    assert_eq!(
+        message_ids(&messages(&mut helper, GROUP, &[ADA])).len(),
+        100
+    );
+    db.execute_batch("UPDATE message SET other_handle = 1 WHERE ROWID = 5003")
+        .unwrap();
+    assert_eq!(messages(&mut helper, GROUP, &[ADA]), failure());
     helper.close();
 }
 

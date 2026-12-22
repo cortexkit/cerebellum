@@ -38,13 +38,16 @@ padding, and tests a real symlink on Unix.
 | `format` | The string `ck-ability/1`. |
 | `name` | `@scope/ability-<name>`; scope matches `^[a-z0-9][a-z0-9-]{0,63}$`, and the suffix after `ability-` matches `^[a-z0-9][a-z0-9-]{0,55}$`. |
 | `version` | SemVer 2.0.0 without build metadata. Pre-release tags are allowed. |
-| `title` | Text, 1–80 characters. |
+| `title` | A title: text, 1–80 characters (see below). |
 | `operations` | An array of 1–64 operation objects. |
 | `reach` | An object containing exactly `apps`, `sites`, and `stores`; each is a list and at least one must be non-empty. |
 | `platforms` | A non-empty list of unique values from `macos`, `windows`, and `linux`. The parser does not resolve them against the current system. |
 
 Text excludes Unicode 15.1.0 control and format characters (general
   categories Cc and Cf), including the right-to-left override U+202E.
+A title also has no white space at either end and shows at least one character:
+one made only of white space and invisible characters, such as the blank letter
+U+3164, is refused. An invisible character inside a visible title is allowed.
 Character limits count Unicode scalar values, not bytes or UTF-16 code units.
 Unknown members are refused. Duplicate members at any depth are refused, even
 when a different JSON escape spelling is used for the same key. All number
@@ -53,13 +56,13 @@ and `-0` are refused even where a parser might normalize them to integers.
 
 Each operation holds exactly `name`, `title`, `summary`, `acts`, `input`, and
 `output`. The name is unique in `operations`, at most 48 bytes, and matches
-`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$`. The title is text of 1–80 characters,
+`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$`. The title follows the rule above,
 the summary is text of 1–400 characters, and `acts` is a boolean. `input` and
 `output` are closed object schemas (see below).
 
 ### Reach
 
-- An app has a unique `title` (text, 1–80 characters) and at least one of
+- An app has a unique `title` (under the same rule) and at least one of
   `macos: {bundle_id, team_id?}`, `windows: {publisher, exe}`, and
   `linux: {desktop_id}`. Identity fields are text of 1–255 **bytes**. An absent
   `team_id` means no team ID, not any team ID.
@@ -160,7 +163,7 @@ node itself.
 | `member_unknown` | A member is not allowed in its enclosing object. | `unknown-member` |
 | `member_missing` | An object lacks a required member. | `missing-member` |
 | `wrong_type` | A manifest member has the wrong JSON type. | `wrong-member-type` |
-| `text_control` | Text contains a control or format character. | `bidi-control-in-title` |
+| `text_control` | Text contains a control or format character, or a title is blank or has white space at either end. | `bidi-control-in-title`, `blank-title` |
 | `length_out_of_range` | A text or name length is out of bounds. | `astral-title-81` |
 | `count_out_of_range` | A list length is out of bounds. | `platforms-empty-list` |
 | `pattern_mismatch` | A package or operation name fails its lexical pattern. | `empty-name-suffix` |

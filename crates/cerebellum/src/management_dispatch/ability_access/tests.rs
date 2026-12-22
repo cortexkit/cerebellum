@@ -204,6 +204,7 @@ impl Fixture {
             acts_allowed: version.acts,
             reach_digest: version.reach_digest,
             picks: Picks {
+                mail_address: None,
                 apps: vec![],
                 sites: vec![],
                 stores: [(
@@ -261,6 +262,7 @@ impl Fixture {
             acts_allowed: version.acts,
             reach_digest: version.reach_digest,
             picks: Picks {
+                mail_address: None,
                 apps: vec![],
                 sites: vec![],
                 stores: [(

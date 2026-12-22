@@ -105,6 +105,7 @@ async fn package_host_release_key_isolated() {
             reach: version.reach,
             acts_allowed: version.acts,
             picks: crate::ability_grants::Picks {
+                mail_address: None,
                 apps: vec![],
                 sites: vec![],
                 stores: [(Token::Calendar.as_str().into(), vec!["second".into()])].into(),

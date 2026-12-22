@@ -34,13 +34,20 @@ mod serving;
 use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
 
 pub(crate) const MAIL_DRAFTS: &str = "@cortexkit/ability-mail-drafts";
+/// Mail to one address. No build up to this one offers it, but a newer build
+/// can have saved permissions for it before the person went back to this one.
+pub(crate) const MAIL_ADDRESS: &str = "@cortexkit/ability-mail-address";
 
 pub(crate) const fn app_commands_reviewed(platform: Platform) -> bool {
     cfg!(app_commands_reviewed) && matches!(platform, Platform::MacOs)
 }
 
-pub(crate) fn app_command_ability_hidden(platform: Platform, name: &str) -> bool {
-    name == MAIL_DRAFTS && !app_commands_reviewed(platform)
+/// Whether this build knows `name` as a built-in ability but doesn't offer it
+/// on `platform`. A name that doesn't resolve is otherwise an uninstalled
+/// package, whose saved permissions are deleted for every agent. A hidden
+/// built-in keeps them, and a withdrawal removes only the one it names.
+pub(crate) fn hidden_builtin(platform: Platform, name: &str) -> bool {
+    name == MAIL_ADDRESS || (name == MAIL_DRAFTS && !app_commands_reviewed(platform))
 }
 
 pub(crate) const fn platform() -> Platform {

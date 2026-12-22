@@ -18,6 +18,15 @@
 //! and presses one control in each, and closes them. These checks need a
 //! medium-integrity process on a desktop with UAC on, which GitHub's hosted
 //! Windows runners can't provide.
+//!
+//! With `--lock-screen` (the runner's `-LockScreen`), the probe instead locks
+//! the session itself and checks that every computer call is refused while it
+//! is locked and works again after the unlock. No person is needed, but
+//! something outside the machine must send the unlock keys, for example with
+//! `prlctl send-key-event`, within three minutes of the log line
+//! `LOCKED waiting-for-unlock` and not before it. Close Character Map first.
+//! Without an unlock the probe ends and says so, and the session stays locked.
+//!
 //! Build it with `build-windows-desk-check-arm64.sh` on the Windows build host.
 
 #[cfg(not(all(windows, feature = "desk-probe")))]
@@ -36,6 +45,10 @@ mod readback;
 #[cfg(all(feature = "desk-probe", any(windows, test)))]
 #[path = "support/windows_desk_check/input_cues.rs"]
 mod input_cues;
+
+#[cfg(all(feature = "desk-probe", any(windows, test)))]
+#[path = "support/windows_desk_check/lock_order.rs"]
+mod lock_order;
 
 #[cfg(all(feature = "desk-probe", any(windows, test)))]
 #[path = "support/windows_desk_check/setup.rs"]

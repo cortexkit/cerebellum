@@ -24,7 +24,6 @@ use crate::{
     management_dispatch::ability_access::{
         listed_abilities, pick_refusal, resolve_local, resolve_package, ListView,
     },
-    private_content::{self, Source},
     AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
 };
 
@@ -33,16 +32,31 @@ pub(super) fn is_request(frame: &Frame) -> bool {
         .is_ok_and(|body| body["name"] == crate::flat_tools::ABILITY_USE)
 }
 
-/// A kept result is not a second invocation, but it still contains data read
-/// under the agent's grant. Never return it after that grant stops covering.
+/// The grant a call ran under, kept with its reply.
+#[derive(Clone, Debug)]
+pub struct KeptGrant {
+    ability: String,
+    stamp: Stamp,
+}
+
+/// A finished call's reply can contain data read under the agent's grant.
+/// Never repeat it after that grant stops covering.
+///
+/// `kept` decides which grant that is, not the reply: a failed call's reply
+/// names no ability, but its message can still repeat what the ability read.
+/// A reply without a kept grant is a refusal with a fixed text.
 pub(super) async fn check_replay(
     planes: &Planes,
     agent: &str,
     body: &Value,
-    stamp: Option<Stamp>,
+    kept: Option<&KeptGrant>,
 ) -> Result<Option<Value>, subc_protocol::ErrorBody> {
     let body = body.get("structuredContent").unwrap_or(body);
-    let Some(name) = body.get("ability").and_then(Value::as_str) else {
+    let stamp = kept.map(|kept| kept.stamp);
+    let Some(name) = kept
+        .map(|kept| kept.ability.as_str())
+        .or_else(|| body.get("ability").and_then(Value::as_str))
+    else {
         return Ok(None);
     };
     if !reconcile::builtin(name) {
@@ -184,25 +198,23 @@ pub(super) async fn handle(
         Err(Failure::Reply(reply)) => reply,
     };
     let refused = reply.get("outcome").is_some();
-    // A built-in ability's successful reply is the store's own answer. Its
-    // refusals are fixed codes and texts, sent without one.
-    let store_answer = audit.native_answer && !refused;
-    if store_answer {
-        audit.progress.private_sources = vec![Source::DesktopApp];
-    }
+    // A failed installed ability keeps its grant too: its message is the
+    // guest's own text and can repeat what the guest read. A built-in's
+    // refusals are fixed codes and texts.
+    let kept = audit
+        .grant
+        .take()
+        .filter(|grant| !refused || !reconcile::builtin(&grant.ability));
     let key = if audit.command.is_some() {
         call.ingress.key.map(str::to_owned)
     } else {
         crate::call_context::current_call_key()
     };
-    if let Some(key) = key {
-        // A failed installed ability keeps its sources: its message is the
-        // guest's own text and can repeat what the guest read.
-        planes.calls.bind_ability_reply(
+    if let (Some(kept), Some(key)) = (kept, key) {
+        planes.calls.bind_ability_grant(
             crate::journal::call_records::principal_label(facts.principal.as_ref()),
             key,
-            audit.stamp.filter(|_| !refused),
-            std::mem::take(&mut audit.progress.private_sources),
+            kept,
         );
     }
     if refused {
@@ -214,11 +226,6 @@ pub(super) async fn handle(
         });
     }
     let h = &frame.header;
-    let address = (h.ver, h.channel, h.epoch, h.corr);
-    if store_answer {
-        return private_content::send_store_reply(planes, facts, writer, address, reply).await;
-    }
-    // An installed ability's marks were written when its invocation ended.
     crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
 }
 
@@ -333,12 +340,11 @@ impl Call<'_> {
         }
 
         let request = values::Arguments::parse(arguments)?;
-        if crate::ability::app_command_ability_hidden(
+        if crate::ability::hidden_builtin(
             self.planes.management.abilities.platform,
             request.ability,
         ) {
-            // An unreviewed command build is not an uninstall. Do not remove
-            // rows for the reserved built-in just because it is hidden here.
+            // Not an uninstall: resolving the name would remove its rows.
             return Err(self.unknown_ability(store, agent, false)?);
         }
         let (resolved, grant) = {
@@ -428,7 +434,10 @@ impl Call<'_> {
                     .await?
             }
         };
-        let native = matches!(prepared, values::PreparedInput::Native(_));
+        audit.grant = Some(KeptGrant {
+            ability: version.ability.clone(),
+            stamp,
+        });
         let guard = InvocationGuard::bind(
             store,
             &row,
@@ -444,11 +453,9 @@ impl Call<'_> {
                 audit.setup_feature = Some(call.setup_feature());
             }
         }
-        audit.stamp = Some(stamp);
         let result = Box::pin(self.invoke(prepared, operation, selected, &guard, audit)).await?;
         if command.is_none() {
             values::check_output(package, action, &result, self.deadline)?;
-            audit.native_answer = native;
             return Ok(
                 json!({"ability": version.ability, "version": manifest["version"], "action": action, "result": result}),
             );
@@ -697,11 +704,10 @@ struct Audit {
     command: Option<AppCommand>,
     worker_owns: bool,
     progress: Progress,
-    stamp: Option<Stamp>,
+    /// Set once a covering grant is found and the ability is about to run.
+    grant: Option<KeptGrant>,
     residual_message: bool,
     review_id: Option<String>,
-    /// A built-in ability answered, straight from a personal store.
-    native_answer: bool,
     setup_feature: Option<crate::permission_setup::Feature>,
 }
 

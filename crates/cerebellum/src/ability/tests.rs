@@ -3,7 +3,7 @@ use crate::{
     ability_source::{SourceUnit, UnitStatus},
     HealthState, Planes,
 };
-use cerebellum_ability::schema::token_schemas;
+use cerebellum_ability::{address::Address, schema::token_schemas};
 use serde_json::Map;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -186,7 +186,8 @@ impl AbilityPlane {
                 Ok(self.records.lock().unwrap().clone())
             }
 
-            // As the macOS helper does for an address on no contact card.
+            // As the macOS helper does for an address on no contact card: one
+            // option per address, in its canonical spelling.
             fn choices_with_saved(
                 &self,
                 token: Token,
@@ -194,18 +195,20 @@ impl AbilityPlane {
             ) -> Result<Vec<serving::ScopeChoice>, Refusal> {
                 let mut choices = self.choices(token)?;
                 for id in saved {
-                    if choices.iter().any(|choice| choice.id == *id) {
+                    let Some(address) = id.strip_prefix("h:").map(Address::parse) else {
+                        continue;
+                    };
+                    let id = format!("h:{}", address.canonical());
+                    if choices.iter().any(|choice| choice.id == id) {
                         continue;
                     }
-                    if let Some(address) = id.strip_prefix("h:") {
-                        choices.push(serving::ScopeChoice {
-                            id: id.clone(),
-                            label: address.into(),
-                            account: None,
-                            kind: None,
-                            detail: None,
-                        });
-                    }
+                    choices.push(serving::ScopeChoice {
+                        id,
+                        label: address.canonical().into(),
+                        account: None,
+                        kind: None,
+                        detail: None,
+                    });
                 }
                 Ok(choices)
             }

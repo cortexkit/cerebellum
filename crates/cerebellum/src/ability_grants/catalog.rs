@@ -30,6 +30,11 @@ impl CatalogRowEffect {
     pub(crate) fn load(&mut self, platform: Platform) -> Result<(), &'static str> {
         match self {
             Self::Remove(_) => Ok(()),
+            // Installed packages can't reach one mail address, and the record's
+            // format has no version for a row that does.
+            Self::Narrow(row) if row.mail_address()?.is_some() => {
+                Err("an installation record cannot contain a mail address grant")
+            }
             Self::Narrow(row) => scope_keys::load(row, platform),
         }
     }

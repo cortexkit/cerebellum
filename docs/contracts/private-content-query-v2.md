@@ -55,12 +55,6 @@ The ordered, deduplicated sources are `person_browser`, `desktop_app` and
 `{"private_content":false,"sources":[]}`. It means no marks were found, not
 that the caller has permission to send content anywhere.
 
-`desktop_app` covers content from the person's own apps: what Computer Use
-returns, and every successful answer from their calendar, reminders, contacts,
-mail or messages. An empty answer counts, as does a list of calendars or
-conversations. An installed ability that receives such an answer marks its
-session even if its own reply is empty or it then fails.
-
 For a well-formed request whose session or private status cannot be verified,
 the result is `true` with all three sources, with one exception. If the check
 reaches its deadline after a restart while waiting for the session owner to

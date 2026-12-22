@@ -62,6 +62,7 @@ pub fn map_picks(
     selections: &BTreeMap<String, Vec<String>>,
 ) -> Result<Picks, Settlement> {
     let mut picks = Picks {
+        mail_address: None,
         apps: Vec::new(),
         sites: Vec::new(),
         stores: BTreeMap::new(),
