@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cerebellum_ability::label::{
+    app_description_or_identity, app_name_or_identity, clean_app_name,
+};
 use cerebellum_computer::app_state::image::ImageUnavailable;
 use cerebellum_computer::app_state::source::{AppStateSource, ElementActionError, ElementHandle};
 use cerebellum_computer::audit::ComputerCapability;
@@ -614,7 +617,9 @@ impl LinuxSession {
                 )
                 .map_err(semantic_read_refusal)?;
                 let proof = app.proof.as_ref().expect("a semantic grant has a proof");
-                return Ok(((**grant).clone(), proof.display_name(Some(&app.name))));
+                // Cut the name before facts about the program are joined to it.
+                let name = clean_app_name(&app.name);
+                return Ok(((**grant).clone(), proof.display_name(name.as_deref())));
             }
             if let Some(reason) = matches.iter().find_map(|app| app.proof.as_ref().err()) {
                 return Err(semantic_read_refusal(reason.reason()));
@@ -691,7 +696,7 @@ impl LinuxSession {
         let driver = self.driver();
         let need = GrantNeed::App {
             bundle_identity: grant.bundle_identity.clone(),
-            display_name,
+            display_name: app_description_or_identity(&display_name, &grant.bundle_identity),
             code: driver.app_code(&grant),
         };
         let admission = management
@@ -1649,7 +1654,7 @@ where
         }
         let need = GrantNeed::App {
             bundle_identity: subject.clone(),
-            display_name: name.clone(),
+            display_name: app_name_or_identity(&name, &subject),
             code: Arc::new(LaunchPackageCode(subject.clone())),
         };
         let grants = context.management.computer_grants();

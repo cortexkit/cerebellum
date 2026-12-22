@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use cerebellum_ability::label::{clean_app_description, clean_app_name};
 use cerebellum_computer::app_state::session::AppStateSessions;
 use cerebellum_computer::platform::{ProcessGrant, TargetCandidate, TargetResolution};
 use serde_json::{json, Value};
@@ -130,6 +131,20 @@ pub fn call_limits(method: &str) -> Option<&'static crate::budgets::ManagementLi
 /// already expired it.
 pub(crate) const PHONE_CONSENT_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
+/// The names [`ManagementPlane::names_to_check`] read.
+pub(crate) struct NamesToCheck {
+    pub(crate) names: Vec<String>,
+    /// The window server's list of names could not be read.
+    pub(crate) listed_unreadable: bool,
+    /// The list was read and holds no window of this process.
+    pub(crate) no_listed_window: bool,
+}
+
+/// The window server's name for a process could not be read, so nothing is
+/// known about what it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListedNameUnreadable;
+
 /// Resolving an application name to the process that answers to it.
 ///
 /// Behind a trait because the resolution reads the window server, which exists
@@ -162,17 +177,25 @@ pub trait TargetResolver: Send + Sync {
         false
     }
 
-    /// The name the resolved process runs under, for showing to a person.
-    /// `None` where it cannot be read; the bundle identity is shown instead.
+    /// The name the resolved process runs under, exactly as the application
+    /// gave it. `None` where it cannot be read. To show a name, use
+    /// [`ManagementPlane::application_name`], which cleans it.
     fn display_name(&self, _grant: &ProcessGrant) -> Option<String> {
         None
     }
 
     /// The name the window server lists for the resolved process, where that
     /// is a separate source from [`Self::display_name`]. Read again on every
-    /// call. `None` where there is no such source or it cannot be read.
-    fn listed_name(&self, _grant: &ProcessGrant) -> Option<String> {
-        None
+    /// call. `Ok(None)` where there is no such source, or it lists no window
+    /// of the process; an error where it could not be read.
+    fn listed_name(&self, _grant: &ProcessGrant) -> Result<Option<String>, ListedNameUnreadable> {
+        Ok(None)
+    }
+
+    /// Whether [`Self::listed_name`] is a source on this platform, so that a
+    /// missing name means the process has no window in the list.
+    fn has_listed_names(&self) -> bool {
+        false
     }
 
     /// The application a process belongs to, with the start time that tells
@@ -405,8 +428,14 @@ impl TargetResolver for PlatformResolver {
     }
 
     #[cfg(target_os = "macos")]
-    fn listed_name(&self, grant: &ProcessGrant) -> Option<String> {
+    fn listed_name(&self, grant: &ProcessGrant) -> Result<Option<String>, ListedNameUnreadable> {
         cerebellum_computer::platform::native::listed_application_name(grant.pid, self.timeout)
+            .map_err(|_| ListedNameUnreadable)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_listed_names(&self) -> bool {
+        true
     }
 
     #[cfg(target_os = "macos")]
@@ -1079,23 +1108,64 @@ impl ManagementPlane {
         self.resolver.resolves_windows_names()
     }
 
-    /// What the person sees an application called, for the consent question:
-    /// its running name, or its bundle identity when no name can be read.
+    /// What the person sees an application called, on approval cards and in
+    /// replies: its running name, the name the window server lists when the
+    /// running name shows nothing, or its bundle identity when neither does.
+    ///
+    /// The application chooses its names, so the result is always cleaned to
+    /// one visible line. A check that must recognise a name uses
+    /// [`Self::names_to_check`] instead.
     pub fn application_name(&self, grant: &ProcessGrant) -> String {
+        let clean = |name: &str| {
+            if cfg!(windows) {
+                // The Windows resolver answers the name together with the
+                // publisher the approval covers, which must not be cut off.
+                clean_app_description(name)
+            } else {
+                clean_app_name(name)
+            }
+        };
         self.resolver
             .display_name(grant)
-            .filter(|name| !name.trim().is_empty())
+            .and_then(|name| clean(&name))
+            .or_else(|| {
+                self.listed_name_to_check(grant)
+                    .and_then(|name| clean(&name))
+            })
+            .or_else(|| clean(&grant.bundle_identity))
             .unwrap_or_else(|| grant.bundle_identity.clone())
     }
 
-    /// Every name this process goes by now, for the check that refuses the
-    /// person's own confirmation apps when their identity cannot be read.
-    /// The sources can disagree, so a check that must not miss a name reads
-    /// all of them; [`Self::application_name`] alone is for showing.
-    pub(crate) fn names_to_check(&self, grant: &ProcessGrant) -> Vec<String> {
-        std::iter::once(self.application_name(grant))
-            .chain(self.resolver.listed_name(grant))
-            .collect()
+    /// Every name this process goes by now, exactly as its sources give them,
+    /// for the check that refuses the person's own confirmation apps when
+    /// their identity cannot be read. The sources can disagree, so a check
+    /// that must not miss a name reads all of them;
+    /// [`Self::application_name`] alone is for showing.
+    pub(crate) fn names_to_check(&self, grant: &ProcessGrant) -> NamesToCheck {
+        let shown = self
+            .resolver
+            .display_name(grant)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| grant.bundle_identity.clone());
+        let listed = self.resolver.listed_name(grant);
+        NamesToCheck {
+            listed_unreadable: listed.is_err(),
+            no_listed_window: listed == Ok(None) && self.has_listed_names(),
+            names: std::iter::once(shown)
+                .chain(listed.ok().flatten())
+                .collect(),
+        }
+    }
+
+    /// The name the window server lists for this process, exactly as given.
+    pub(crate) fn listed_name_to_check(&self, grant: &ProcessGrant) -> Option<String> {
+        self.resolver.listed_name(grant).ok().flatten()
+    }
+
+    /// Whether this platform lists application names apart from the running
+    /// name.
+    pub(crate) fn has_listed_names(&self) -> bool {
+        self.resolver.has_listed_names()
     }
 
     /// The app grant a call on this process needs, carrying the process's

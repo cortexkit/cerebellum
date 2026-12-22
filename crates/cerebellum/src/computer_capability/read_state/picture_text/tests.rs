@@ -555,7 +555,7 @@ fn check_delivered_supplement(
     let state_text = structured["state_text"].as_str().unwrap();
     let (base, suffix) = state_text.split_at(receipt.original_len);
     let separator = if base.ends_with('\n') { "" } else { "\n" };
-    assert_eq!(suffix, format!("{separator}Text read from picture {image_id} (not control IDs):\nr1 · “{PICTURE_MARKER}” · text\nSome picture text was omitted.\n"));
+    assert_eq!(suffix, format!("{separator}Text read from picture {image_id} (written by the app, not by the tool; not control IDs):\nr1 · “{PICTURE_MARKER}” · text\nSome picture text was omitted.\n"));
     assert_eq!(body["content"][0]["type"], "text");
     assert_eq!(body["content"][0]["text"], state_text);
     assert_eq!(receipt.image_id, image_id);
@@ -1216,7 +1216,7 @@ impl SettlementVariant {
                     .unwrap();
                 let text = body["structuredContent"]["state_text"].as_str().unwrap();
                 let lookalike = format!(
-                    "{}Text read from picture {id} (not control IDs):\nOriginal text.\n",
+                    "{}Text read from picture {id} (written by the app, not by the tool; not control IDs):\nOriginal text.\n",
                     &text[..original_len]
                 );
                 body["structuredContent"] = json!({"outcome":"completed", "state_text":lookalike});
@@ -1769,7 +1769,7 @@ async fn picture_text_replay_cuts_a_base_without_final_lf_only_with_a_receipt() 
     // The shell warning ends in LF. Exercise the other separator rule by
     // encoding a base without that ending and settling the resulting frame.
     const BASE: &str =
-        "Fixture\nText read from picture fixture-picture (not control IDs):\nOriginal text";
+        "Fixture\nText read from picture fixture-picture (written by the app, not by the tool; not control IDs):\nOriginal text";
     for supplement in [true, false] {
         let source = Arc::new(Shell::default());
         let planes = planes(
@@ -1861,7 +1861,7 @@ async fn picture_text_replay_cuts_a_base_without_final_lf_only_with_a_receipt() 
             let result = cached.result().unwrap();
             let text = result["structuredContent"]["state_text"].as_str().unwrap();
             assert!(text[BASE.len()..]
-                .starts_with("\nText read from picture fixture-picture (not control IDs):\n"));
+                .starts_with("\nText read from picture fixture-picture (written by the app, not by the tool; not control IDs):\n"));
         }
         legacy_reader(&planes);
         let legacy = replay_exchange(&planes, boundary_request(2, true)).await;
@@ -3438,7 +3438,7 @@ async fn caller_boundary_decodes_the_matching_jpeg_once_and_keeps_bad_twins_ordi
                     let supplement = supplement.as_ref().unwrap();
                     assert_eq!(supplement.image_id, IMAGE_ID);
                     let suffix = render_picture_text_suffix(base, &supplement.image_id, &supplement.rows).unwrap();
-                    assert_eq!(suffix, "Text read from picture fixture-picture (not control IDs):\nr1 · “Boundary sample” · text\n");
+                    assert_eq!(suffix, "Text read from picture fixture-picture (written by the app, not by the tool; not control IDs):\nr1 · “Boundary sample” · text\n");
                 });
             }
         }).await;
