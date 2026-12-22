@@ -28,13 +28,20 @@ use crate::{
     AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
 };
 
+/// The tools whose calls run under an ability's permission. Their replies are
+/// kept with that permission, which is checked again before a resend.
+pub(crate) fn runs_under_grant(tool: Option<&str>) -> bool {
+    matches!(
+        tool,
+        Some(crate::flat_tools::ABILITY_USE | crate::mail_address::tool::NAME)
+    )
+}
+
 /// Calls that run under an ability's permission. They decide themselves whether
 /// to read the person's waiting answers.
 pub(super) fn is_request(frame: &Frame) -> bool {
-    serde_json::from_slice::<Value>(&frame.body).is_ok_and(|body| {
-        body["name"] == crate::flat_tools::ABILITY_USE
-            || body["name"] == crate::mail_address::tool::NAME
-    })
+    serde_json::from_slice::<Value>(&frame.body)
+        .is_ok_and(|body| runs_under_grant(body["name"].as_str()))
 }
 
 /// The grant a call ran under, kept with its reply.
@@ -42,6 +49,46 @@ pub(super) fn is_request(frame: &Frame) -> bool {
 pub struct KeptGrant {
     ability: String,
     stamp: Stamp,
+}
+
+impl KeptGrant {
+    pub(crate) fn new(ability: &str, stamp: Stamp) -> Self {
+        Self {
+            ability: ability.to_owned(),
+            stamp,
+        }
+    }
+
+    /// Whether the permission the call ran under is still in force, unchanged.
+    pub(crate) fn still_covers(&self, planes: &Planes, agent: &str) -> Result<bool, StoreError> {
+        covers(planes, agent, &self.ability, Some(self.stamp))
+    }
+}
+
+fn covers(
+    planes: &Planes,
+    agent: &str,
+    name: &str,
+    stamp: Option<Stamp>,
+) -> Result<bool, StoreError> {
+    let store = planes
+        .management
+        .ability_grants
+        .as_ref()
+        .ok_or(StoreError::DataHomeUnavailable)?;
+    let catalog = reconcile::catalog(planes, name)?;
+    let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+    let current = store.snapshot(agent, name)?;
+    let version = resolve_package(planes, catalog, name)
+        .ok()
+        .flatten()
+        .map(|resolved| AbilityVersion::from_package(resolved.package()));
+    Ok(stamp == Some(current.stamp)
+        && version.is_some_and(|version| {
+            current
+                .row
+                .is_some_and(|row| row.covers(&version.reach, version.acts))
+        }))
 }
 
 /// A finished call's reply can contain data read under the agent's grant.
@@ -67,35 +114,18 @@ pub(super) async fn check_replay(
     if !reconcile::builtin(name) {
         crate::ability_catalog::reconcile_in_call(planes).await;
     }
-    let result = (|| {
-        let store = planes
-            .management
-            .ability_grants
-            .as_ref()
-            .ok_or(StoreError::DataHomeUnavailable)?;
-        let catalog = reconcile::catalog(planes, name)?;
-        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-        let current = store.snapshot(agent, name)?;
-        let version = resolve_package(planes, catalog, name)
-            .ok()
-            .flatten()
-            .map(|resolved| AbilityVersion::from_package(resolved.package()));
-        Ok::<_, StoreError>(
-            stamp == Some(current.stamp)
-                && version.is_some_and(|version| {
-                    current
-                        .row
-                        .is_some_and(|row| row.covers(&version.reach, version.acts))
-                }),
-        )
-    })();
-    let refusal = match result {
+    let refusal = match covers(planes, agent, name, stamp) {
         Ok(true) => return Ok(None),
         Ok(false) => grant_required(),
         Err(error) => error.into(),
     };
+    replay_refusal(refusal).map(Some)
+}
+
+/// The refusal a resend gets in place of the held reply.
+pub(crate) fn replay_refusal(refusal: Failure) -> Result<Value, subc_protocol::ErrorBody> {
     match refusal {
-        Failure::Reply(reply) => Ok(Some(reply)),
+        Failure::Reply(reply) => Ok(reply),
         Failure::CommitInProgress => Err(reconcile::retryable_error()),
         Failure::Stopped => unreachable!("replay refusals carry a reply"),
     }
