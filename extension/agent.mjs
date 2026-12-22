@@ -12,7 +12,7 @@ import { isErrorPage } from "./error-page.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy, webOrigin } from "./navigation-guard.mjs";
 import { navigationGuardBusy, PopupNavigationRules } from "./popup-navigation-rules.mjs";
-import { isMember, notInGroup } from "./tabs.mjs";
+import { notInGroup } from "./tabs.mjs";
 
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
@@ -143,7 +143,10 @@ export class Agent {
     this.active = new Set();
     this.connectionEpoch = null;
     this.navigation = new Map();
-    this.popupNavigationRules = new PopupNavigationRules(chrome, undefined, (members, groupId) => this.observeGroupMembers(members, groupId));
+    // Each route's most recently used tab, so a tab it opens lands beside it.
+    this.lastUsed = new Map();
+    this.groupInventory = new Map();
+    this.popupNavigationRules = new PopupNavigationRules(chrome, undefined, members => this.observeGroupMembers(members));
     this.popupFlags = new Set();
     this.pendingAttaches = new Set();
   }
@@ -152,6 +155,7 @@ export class Agent {
     this.connectionEpoch = epoch;
     for (const state of this.active) state.cancelWait?.();
     this.clearClaims();
+    this.lastUsed.clear();
     this.blankNavigations.clear();
     probeReadDiagnostic("baseline_cleared", { reason: "connected", baselineCount: this.baselines.size });
     this.baselines.clear();
@@ -166,10 +170,10 @@ export class Agent {
     }
     await Promise.all(active.map(state => this.detach(state)));
     // A dropped native port ends claims, not handovers. Handed tabs stay in
-    // the recorded Agent group with their handles, so a reconnect lists them
+    // their recorded Agent group with their handles, so a reconnect lists them
     // as unclaimed and an agent re-claims. Only the person gives tabs back
-    // (drag-out, close, toolbar toggle), or a tab whose recorded group no
-    // longer resolves is withdrawn on its next membership check.
+    // (drag-out, close, toolbar toggle), or a tab that is no longer in any
+    // recorded group is withdrawn on its next membership check.
     this.clearClaims();
     this.blankNavigations.clear();
     probeReadDiagnostic("baseline_cleared", { reason: "disconnected", baselineCount: this.baselines.size });
@@ -180,6 +184,11 @@ export class Agent {
     if (this.claims.get(tabId) === owner) return;
     this.claims.set(tabId, owner);
     this.tabs.custodyChanged();
+  }
+
+  noteUse(route, tabId, record) {
+    this.lastUsed.set(route, tabId);
+    this.tabs.groups.use(this.tabs.groups.get(record.groupId));
   }
 
   dropClaim(tabId) {
@@ -224,12 +233,11 @@ export class Agent {
       this.baselines.delete(tabId);
       if (!record) continue;
       if (record.kind === "handed") {
-        const group = this.tabs.group;
         this.tabs.withdraw(tabId, record);
         // Only a still-eligible handed tab is ungrouped. An externally withdrawn
         // tab is already the person's tab and must not be driven during cleanup.
         const tab = await this.chrome.tabs.get(tabId).catch(() => null);
-        if (!this.tabs.tabs.has(tabId) && this.tabs.group === group && isMember(tab, group)) await this.chrome.tabs.ungroup(tabId);
+        if (!this.tabs.tabs.has(tabId) && this.tabs.groups.of(tab)) await this.chrome.tabs.ungroup(tabId);
       } else {
         await this.rotateHandle(tabId, record);
       }
@@ -242,7 +250,7 @@ export class Agent {
     for (const state of this.active) if (state.route === key) state.cancelled = true;
     await Promise.all([...this.active].filter(state => state.route === key).map(state => this.detach(state)));
     // A route close ends that route's claims, not the person's handovers.
-    // Handed tabs stay in the recorded Agent group with their handles, so a
+    // Handed tabs stay in their recorded Agent group with their handles, so a
     // reconnecting route lists them as unclaimed and claims them again.
     // Agent-opened tabs stay grouped too, with rotated handles, matching
     // the explicit close action's release() behaviour.
@@ -255,6 +263,7 @@ export class Agent {
       this.baselines.delete(tabId);
       if (record && record.kind !== "handed") await this.rotateHandle(tabId, record);
     }
+    this.lastUsed.delete(key);
     await this.tabs.save();
   }
 
@@ -380,9 +389,9 @@ export class Agent {
   async releaseTab(state) {
     this.alive(state);
     const { tabId, tabRecord } = state;
-    const group = this.tabs.group;
     const member = await this.tabs.eligible(tabId, tabRecord);
-    if (this.tabs.group !== group || !isMember(member, group)) throw notInGroup();
+    const group = this.tabs.groups.of(member);
+    if (!group) throw notInGroup();
     this.releaseTarget(state);
 
     let settle;
@@ -401,8 +410,10 @@ export class Agent {
       const current = this.tabs.tabs.get(tabId);
       if (current && (current !== tabRecord || current.handle !== state.plan.tab)) throw releaseUnconfirmed();
 
-      const stillMember = isMember(tab, group) || isMember(tab, this.tabs.group);
-      if (!acknowledged && current && this.tabs.group === group && stillMember) {
+      // A tab the person meanwhile dragged to another Agent group is still
+      // handed over, so that isn't a return either.
+      const stillMember = tab?.groupId === group.id || !!this.tabs.groups.of(tab);
+      if (!acknowledged && current && this.tabs.groups.keeps(group) && stillMember) {
         this.alive(state);
         throw new Refusal("tab_release_refused", null);
       }
@@ -660,29 +671,24 @@ export class Agent {
     catch { /* Chrome may reject even the fallback; still release the held input. */ }
   }
 
-  observeGroupMembers(members, groupId) {
-    // The rules can agree with Chrome even when the group differs from our
+  observeGroupMembers(members) {
+    // The rules can agree with Chrome even when the groups differ from our
     // recorded tabs. Do not disclose a blocked destination in that case.
     const recorded = this.tabs.tabs;
     if (members.length !== recorded.size || members.some(tab => !recorded.has(tab.id))) this.tabs.custodyChanged();
-    const group = this.tabs.group;
-    if (group?.id === groupId) this.groupInventory = { group, ids: new Set(members.map(tab => tab.id)) };
+    this.groupInventory = new Map(members.map(tab => [tab.id, this.tabs.groups.of(tab)]));
   }
 
   isGroupHintTab(tabId) {
     // Inventories can see group members before the extension records them.
     // Use those IDs only to invalidate custody, never to authorize input.
-    const inventory = this.groupInventory;
-    return this.tabs.tabs.has(tabId) || (!!inventory && inventory.group === this.tabs.group && inventory.ids.has(tabId));
+    return this.tabs.tabs.has(tabId) || this.tabs.groups.keeps(this.groupInventory.get(tabId));
   }
 
   observeGroupTab(tabId, tab) {
     // The settle poll can see a withdrawal between eligibility checks. A
     // single-tab sample says nothing about the other recorded members.
-    const group = this.tabs.group;
-    if (this.tabs.tabs.has(tabId) && (!tab || !group || tab.groupId !== group.id || tab.windowId !== group.windowId)) {
-      this.tabs.custodyChanged();
-    }
+    if (this.tabs.tabs.has(tabId) && !this.tabs.groups.of(tab)) this.tabs.custodyChanged();
   }
 
   async cancel(state) {
@@ -720,11 +726,13 @@ export class Agent {
     const p = state.plan;
     if (p.action === "release_tab") return this.releaseTab(state);
     await this.guard(state);
+    if (p.action === "cdp") this.noteUse(state.route, state.tabId, state.tabRecord);
     if (p.action === "present") {
       const { tabId, record } = await this.tabs.resolve(p.tab);
       state.tabId = tabId;
       state.tabRecord = record;
       await this.guard(state);
+      this.noteUse(state.route, tabId, record);
       // Only explicit present and popup focus restore (events.mjs) may
       // activate a tab or focus a window. Reads and page input stay in the background.
       state.input = true;
@@ -765,12 +773,13 @@ export class Agent {
         const opener = await this.tabs.resolve(p.opener_tab);
         if (this.claims.get(opener.tabId) !== state.route) throw new Refusal("tab_not_claimed");
       }
-      const tab = await this.tabs.open(p);
+      const tab = await this.tabs.open(p, this.lastUsed.get(state.route));
       state.tabId = tab.tabId;
       state.tabRecord = tab.record;
       this.alive(state);
       if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
       this.claim(tab.tabId, state.route);
+      this.noteUse(state.route, tab.tabId, tab.record);
       if (!p.opener_tab && (!p.url || p.url === "about:blank")) this.blankNavigations.set(tab.tabId, state.route);
       await this.guard(state);
       await this.epochs.install(tab.tabId);
@@ -786,6 +795,7 @@ export class Agent {
       if (!owner && tab.kind !== "handed") throw new Refusal("tab_not_handed", "hand the tab over using the extension");
       this.alive(state);
       this.claim(tab.tabId, state.route);
+      this.noteUse(state.route, tab.tabId, tab.record);
       state.tabId = tab.tabId;
       state.tabRecord = tab.record;
       await this.guard(state);
@@ -820,13 +830,13 @@ export class Agent {
 
   captureNavigationCustody(state, tabId) {
     const record = this.tabs.tabs.get(tabId);
-    const group = this.tabs.group;
+    const group = this.tabs.groups.get(record?.groupId);
     // A tab can leave and return with the same route holding it again. A new
     // handover does not restore permission to describe an earlier action.
     const stillHeld = () => this.tabs.custodyGeneration === state.custodyGeneration
-      && this.connectionEpoch === state.epoch && this.tabs.group === group
+      && this.connectionEpoch === state.epoch && this.tabs.groups.keeps(group)
       && this.tabs.tabs.get(tabId) === record && this.claims.get(tabId) === state.route;
-    if (!record || !group || !stillHeld()) return null;
+    if (!record || !stillHeld()) return null;
     return {
       current: stillHeld,
       verify: async () => {
@@ -857,7 +867,7 @@ export class Agent {
           if (error.reason === "reply_deadline") throw navigationGuardBusy();
           throw error;
         } finally { delete state.cancelWait; }
-      }, this.tabs.group?.id);
+      }, () => this.tabs.groups.ids());
       try { this.alive(state); } catch (error) { await popups.release(); throw error; }
       state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy, popups,
         tabId => this.captureNavigationCustody(state, tabId),

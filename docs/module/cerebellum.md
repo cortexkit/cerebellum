@@ -42,10 +42,10 @@ The Fonso's browser closes automatically after a period of inactivity (see `/bro
 ### Hand a tab in your own Chrome to a Fonso
 
 1. Install the CortexKit Chrome extension (below).
-2. In Chrome, click the extension's toolbar button, **Hand this tab to Agent / take it back**, or right-click the page and choose **Hand tab to Agent / take it back**. The tab joins a blue tab group named **Agent**. You can also drag a tab into that group.
+2. In Chrome, click the extension's toolbar button, **Hand this tab to Agent / take it back**, or right-click the page and choose **Hand tab to Agent / take it back**. The tab stays in its window and joins that window's blue tab group named **Agent**. You can also drag a tab into such a group.
 3. If an existing approval does not cover the site and action, the Fonso asks for permission. Approving a site in your Chrome does not approve it in the Fonso's own browser, or vice versa.
 
-Chrome shows a debugging bar while the Fonso acts. To take a tab back, click the toolbar button again or drag the tab out of the **Agent** group. Tabs outside the group are invisible to the Fonso.
+Chrome shows a debugging bar while the Fonso acts. To take a tab back, click the toolbar button again or drag the tab out of the **Agent** group. Tabs outside these groups are invisible to the Fonso.
 
 You can also ask the Fonso to return one tab you handed over and keep working in the others. The tab stays open in Chrome. Returning it doesn't change your site permissions.
 

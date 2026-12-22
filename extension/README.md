@@ -2,7 +2,8 @@
 
 An unpacked, plain-ES-module Manifest V3 extension for the **user** browser target,
 where a Fonso, your AI partner in Alfonso, works in your own Chrome.
-It keeps automation in its recorded blue **Agent** tab group and attaches Chrome's
+It keeps automation in its recorded blue **Agent** tab groups, one for each window
+where a tab was handed over, and attaches Chrome's
 debugger only for each CDP plan (an ordered, bounded batch of Chrome DevTools
 Protocol commands for one claimed tab). There is no bundler, package install, telemetry,
 logging, page-text persistence or background debugger attachment.
@@ -20,22 +21,33 @@ logging, page-text persistence or background debugger attachment.
    acceptance probe should use that switch.
 3. Click the extension's toolbar button (pin it if needed), or use the page context
    menu's **Hand tab to Agent / take it back**. The named tab joins the blue Agent
-   group. Click again to take it back. Moving it out of the group also withdraws it
+   group of its own window, which is made if there is none. Click again to take it back. Moving it out of the group also withdraws it
    immediately; stale handles/input refuse. Hand-over never activates another tab.
 
-Only the recorded group id is trusted; renaming another group to Agent does not
-make it eligible. The group record lives in `chrome.storage.session`, which Chrome
+Only the recorded group ids are trusted; naming another group Agent does not
+make it eligible. Moving a whole recorded group to another window keeps its tabs
+handed over. If that window already has a recorded group both stay, and the button
+uses the one the person touched last. Moving a tab straight from one recorded group
+to another keeps its handle and claim, but a tab dragged by hand between windows is
+in no group on the way: it is withdrawn, and dropping it in another recorded group
+is a new handover.
+
+The record of the groups lives in `chrome.storage.session`, which Chrome
 clears when the extension is reloaded or updated, and a copy in `chrome.storage.local`.
-After a reload the extension re-adopts its own group only if the recorded id,
+After a reload the extension re-adopts each of its groups only if the recorded id,
 window, title (Agent), colour (blue) and at least one recorded member tab still
-match; its members come back as unclaimed handed tabs with new handles. A record
-that does not match is deleted and the group is left alone. A browser start
+match; the members come back as unclaimed handed tabs with new handles. A group
+that does not match is dropped from the record and left alone. A browser start
 discards the record, because ids restart then; tabs must be handed over again.
+Revisions up to 38 kept one group. Their record is read; going back to one of them
+deletes the newer record and releases every tab.
 The extension does not list/read/drive outside tab contents.
-It remembers only active tab/window **ids** for the popup exception below. It
-refuses hand-over across windows rather than moving the person's active tab;
-move a tab into the Agent group's window first. Tabs a Fonso creates open with
-`active:false` and are not eligible until grouped. Close/Goodbye never closes any
+It remembers only active tab/window **ids** for the popup exception below. Hand-over
+never moves a tab to another window. Tabs a Fonso creates open with
+`active:false` and are not eligible until grouped: in the opener's group if there is
+an opener, else in the group of the tab the session used last, else in the group used
+last. If a handover fails, the button shows "!" and its tooltip one plain sentence
+(`handover-text.mjs`). Close/Goodbye never closes any
 tab: handed tabs return to the person, tabs the Fonso created stay for them to close.
 
 The native port sustains the worker on supported Chrome. A lost port schedules
@@ -53,10 +65,11 @@ by `tabs.group` keeps it background-only. `tabs.create` has no `groupId` propert
 
 A script-created `window.open`/native popup **may briefly activate** before Chrome
 notifies the extension. For a popup that a Fonso's input on an Agent-group opener
-caused, the extension groups that popup, gives it the opener's claim, restores the
+caused, the extension puts that popup in the opener's group, which may move it to the
+opener's window, gives it the opener's claim, restores the
 remembered tab/window ids if they still exist, and marks the opener's CDP reply
 `popup_activated_briefly:true`. A tab the person opens from a group member gets none
-of this; if Chrome puts it in the Agent group it is listed as an unclaimed handed tab.
+of this; if Chrome puts it in an Agent group it is listed as an unclaimed handed tab.
 This recovery is a narrow exception
 to the otherwise strict no-focus-change rule, **not** a guarantee of zero transient
 activation. Popups from non-Agent openers are never touched. Recovery cannot restore

@@ -5,16 +5,21 @@ import { NativeBridge } from "./native.mjs";
 import { BrowserEvents } from "./events.mjs";
 import { bounded } from "./errors.mjs";
 import { DocumentPeers } from "./document-peers.mjs";
+import { handoverFailure } from "./handover-text.mjs";
 
 export function start(chrome) {
   const handoverFailed = async (tabId, error) => {
-    const reason = String(error?.reason ?? error?.message ?? "handover_failed").slice(0, 120);
-    console.error(`Agent handover failed: ${reason}`);
+    const { sentence, expected, cause } = handoverFailure(error);
+    // Chrome lists every console.error as an extension error, so a refusal
+    // that needs no repair is logged as information.
+    console[expected ? "info" : "error"](`Agent handover failed: ${cause}`);
+    // Without a tab id Chrome would mark the button in every tab.
+    if (tabId === undefined) return;
     // A toolbar click has no reply channel. Keep the failure visible on that
     // tab until another handover succeeds, rather than leaving a silent group.
     await Promise.allSettled([
       chrome.action.setBadgeText({ tabId, text: "!" }),
-      chrome.action.setTitle({ tabId, title: `Agent handover failed: ${reason}` }),
+      chrome.action.setTitle({ tabId, title: sentence }),
     ]);
   };
   let agent;
@@ -49,7 +54,7 @@ export function start(chrome) {
   chrome.runtime.onInstalled.addListener(() => { void menu().catch(() => {}); });
   chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === "agent-reconnect") bridge.connect(); });
   chrome.runtime.onStartup.addListener(() => {
-    // A browser start invalidates the stored Agent group record (tabs.mjs).
+    // A browser start invalidates the stored Agent groups (tabs.mjs).
     void tabs.startedBrowser().catch(() => {});
     bridge.connect();
   });

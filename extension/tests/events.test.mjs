@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BrowserEvents } from "../events.mjs";
 import { route, setup, turn } from "./harness.mjs";
+import { Refusal } from "../errors.mjs";
 import { start } from "../service-worker.mjs";
 import { deferred, fakeChrome } from "./fake-chrome.mjs";
 
@@ -27,7 +28,7 @@ test("explicit popup open creates a background grouped tab without changing focu
   await turn();
   const createCall = f.chrome.calls.find(call => call[0] === "create");
   assert.deepEqual(createCall[1], { url: "http://localhost/popup", active: false, openerTabId: 2, windowId: 3 });
-  assert.equal(f.chrome.tabData.get(tab.tabId).groupId, f.tabs.group.id);
+  assert.equal(f.chrome.tabData.get(tab.tabId).groupId, f.tabs.groups.latest().id);
   assert.equal(f.chrome.calls.some(call => call[0] === "restoreTab" || call[0] === "restoreWindow"), false);
   assert.equal(events.focusedWindow, 3);
   assert.equal(events.popupSources.size, 0);
@@ -211,7 +212,7 @@ test("toolbar and context menu hand over and take back only the named tab", asyn
   await turn();
   chrome.action.onClicked.emit(chrome.tabData.get(2));
   await turn();
-  assert.equal(chrome.tabData.get(2).groupId, worker.tabs.group.id);
+  assert.equal(chrome.tabData.get(2).groupId, worker.tabs.groups.latest().id);
   assert.equal(worker.tabs.tabs.has(1), false);
   chrome.contextMenus.onClicked.emit({ menuItemId: "agent-handover" }, chrome.tabData.get(2));
   await turn();
@@ -234,22 +235,52 @@ test("worker restart recovers only its recorded group and keeps its handles", as
   assert.ok(f.chrome.calls.some(call => call[0] === "query" && call[1].groupId === 7));
 });
 
-test("handover failures are visible on the toolbar and log the refusal reason", async t => {
+test("handover failures are visible on the toolbar in plain words and log no page detail", async t => {
   const chrome = fakeChrome();
   const worker = start(chrome);
   await turn();
-  const errors = [];
-  t.mock.method(console, "error", message => errors.push(message));
-  worker.tabs.toggle = async () => { throw new Error("agent_group_other_window"); };
-  for (const source of ["toolbar", "menu"]) {
-    chrome.calls.length = 0;
-    if (source === "toolbar") chrome.action.onClicked.emit(chrome.tabData.get(2));
-    else chrome.contextMenus.onClicked.emit({ menuItemId: "agent-handover" }, chrome.tabData.get(2));
-    await turn();
-    assert.deepEqual(chrome.calls.find(call => call[0] === "badge"), ["badge", { tabId: 2, text: "!" }]);
-    assert.deepEqual(chrome.calls.find(call => call[0] === "title"), ["title", { tabId: 2, title: "Agent handover failed: agent_group_other_window" }]);
+  const logged = { info: [], error: [] };
+  for (const level of ["info", "error"]) t.mock.method(console, level, (...line) => logged[level].push(line.join(" ")));
+  const unknown = "This tab couldn't be handed over. Reload the page and try again.";
+  for (const [error, level, title] of [
+    [new Error("Cannot access a chrome:// URL"), "info", "This page can't be handed over. Chrome keeps its own pages private."],
+    [new Error("Tabs cannot be edited right now (user may be dragging a tab)."), "info", "Chrome can't hand over a tab while a tab is being dragged. Let go of it and try again."],
+    [new Refusal("tab_not_in_agent_group"), "info", "This tab left the Agent group before it was handed over. Try again."],
+    [new Refusal("extension_error"), "error", "This tab couldn't be handed over. Reload the CortexKit extension on Chrome's extensions page and try again."],
+    [new Refusal("a_reason_added_later"), "error", unknown],
+    [new Error('Cannot access contents of url "https://private.example/letter". PRIVATE TITLE'), "error", unknown],
+  ]) {
+    worker.tabs.toggle = async () => { throw error; };
+    for (const source of ["toolbar", "menu"]) {
+      chrome.calls.length = logged.info.length = logged.error.length = 0;
+      if (source === "toolbar") chrome.action.onClicked.emit(chrome.tabData.get(2));
+      else chrome.contextMenus.onClicked.emit({ menuItemId: "agent-handover" }, chrome.tabData.get(2));
+      await turn();
+      assert.deepEqual(chrome.calls.find(call => call[0] === "badge"), ["badge", { tabId: 2, text: "!" }]);
+      assert.deepEqual(chrome.calls.find(call => call[0] === "title"), ["title", { tabId: 2, title }]);
+      assert.doesNotMatch(title, /[a-z]_[a-z]/, "a reason code reached the person");
+      assert.equal(logged[level].length, 1, `${error.message}: ${JSON.stringify(logged)}`);
+      assert.equal(logged[level === "info" ? "error" : "info"].length, 0);
+      assert.doesNotMatch(logged[level][0], /private|https?:/i);
+    }
   }
-  assert.deepEqual(errors, ["Agent handover failed: agent_group_other_window", "Agent handover failed: agent_group_other_window"]);
+  worker.bridge.drop();
+  await worker.bridge.disconnecting;
+});
+
+test("a failure that names no tab leaves the button of the other tabs alone", async t => {
+  const chrome = fakeChrome();
+  const worker = start(chrome);
+  t.mock.method(console, "info", () => {});
+  const errors = [];
+  t.mock.method(console, "error", line => errors.push(line));
+  await worker.tabs.join(2, "handed");
+  worker.tabs.reconcile = async () => { throw new Error("query failed"); };
+  chrome.calls.length = 0;
+  chrome.tabGroups.onUpdated.emit({ ...chrome.groups.get(7) });
+  await turn();
+  assert.equal(errors.length, 1);
+  assert.equal(chrome.calls.some(call => ["badge", "title"].includes(call[0])), false);
   worker.bridge.drop();
   await worker.bridge.disconnecting;
 });
@@ -262,8 +293,8 @@ test("a tab in a person-made Agent group moves into our group without adopting i
   await turn();
   chrome.action.onClicked.emit(chrome.tabData.get(2));
   await turn();
-  assert.notEqual(worker.tabs.group.id, 99);
-  assert.equal(chrome.tabData.get(2).groupId, worker.tabs.group.id);
+  assert.notEqual(worker.tabs.groups.latest().id, 99);
+  assert.equal(chrome.tabData.get(2).groupId, worker.tabs.groups.latest().id);
   assert.equal(chrome.tabData.get(1).groupId, 99);
   assert.equal(worker.tabs.tabs.has(1), false);
   assert.equal(worker.tabs.tabs.get(2).kind, "handed");
@@ -275,8 +306,8 @@ test("a tab in a person-made Agent group moves into our group without adopting i
 test("dragging into the recorded group hands over a background tab and moving out withdraws it", async () => {
   const f = await setup();
   listen(f);
-  f.chrome.tabData.set(3, { id: 3, windowId: 3, groupId: f.tabs.group.id, active: false });
-  f.chrome.tabs.onUpdated.emit(3, { groupId: f.tabs.group.id });
+  f.chrome.tabData.set(3, { id: 3, windowId: 3, groupId: f.tabs.groups.latest().id, active: false });
+  f.chrome.tabs.onUpdated.emit(3, { groupId: f.tabs.groups.latest().id });
   await turn();
   const record = f.tabs.tabs.get(3);
   assert.equal(record.kind, "handed");
@@ -296,7 +327,7 @@ test("dragging into the recorded group hands over a background tab and moving ou
 test("a delayed group event cannot adopt an outside tab or a namesake group", async () => {
   const f = await setup();
   listen(f);
-  f.chrome.tabs.onUpdated.emit(1, { groupId: f.tabs.group.id });
+  f.chrome.tabs.onUpdated.emit(1, { groupId: f.tabs.groups.latest().id });
   await turn();
   assert.equal(f.tabs.tabs.has(1), false);
   f.chrome.groups.set(99, { id: 99, title: "Agent", windowId: 3 });
@@ -313,7 +344,7 @@ test("status adopts a grouped active tab without a groupId event and logs only m
   f.chrome.tabData.get(1).url = "https://private.invalid/do-not-log";
   f.chrome.tabData.get(1).title = "PRIVATE_TITLE";
   f.chrome.calls.length = 0;
-  await f.chrome.tabs.group({ groupId: f.tabs.group.id, tabIds: [1] });
+  await f.chrome.tabs.group({ groupId: f.tabs.groups.latest().id, tabIds: [1] });
   assert.equal(f.tabs.tabs.has(1), false, "group API must not invent an onUpdated groupId delta");
   const status = await f.run({ version: 2, action: "status" });
   const record = f.tabs.tabs.get(1);
@@ -334,7 +365,7 @@ test("a full-tab update adopts a background group member when changeInfo has no 
   const f = await setup();
   listen(f);
   f.chrome.tabData.set(3, { id: 3, windowId: 3, groupId: -1, active: false });
-  await f.chrome.tabs.group({ groupId: f.tabs.group.id, tabIds: [3] });
+  await f.chrome.tabs.group({ groupId: f.tabs.groups.latest().id, tabIds: [3] });
   f.chrome.tabs.onUpdated.emit(3, { status: "complete" }, { ...f.chrome.tabData.get(3) });
   await turn();
   assert.equal(f.tabs.tabs.get(3).kind, "handed");
@@ -375,9 +406,9 @@ for (const [source, emit] of [
   test(`${source} invalidates custody for an unrecorded live group member`, async () => {
     const f = await setup();
     listen(f);
-    f.chrome.tabData.set(3, { id: 3, windowId: 3, groupId: f.tabs.group.id });
+    f.chrome.tabData.set(3, { id: 3, windowId: 3, groupId: f.tabs.groups.latest().id });
     f.chrome.tabData.set(4, { id: 4, windowId: 3, groupId: -1 });
-    await f.agent.popupNavigationRules.inventory(2, f.tabs.group.id);
+    await f.agent.popupNavigationRules.inventory(2, () => f.tabs.groups.ids());
     assert.equal(f.tabs.tabs.has(3), false);
     f.chrome.tabData.delete(3);
 
@@ -395,20 +426,22 @@ for (const [source, emit] of [
 test("tabGroups.onCreated in the Agent window invalidates custody without adopting the group", async () => {
   const f = await setup();
   listen(f);
-  const { group, membershipHintGeneration, custodyGeneration } = f.tabs;
+  const { membershipHintGeneration, custodyGeneration } = f.tabs;
+  const group = f.tabs.groups.latest();
   f.chrome.tabGroups.onCreated.emit({ id: 8, windowId: 5 });
   assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration, "an unrelated window does not invalidate");
   f.chrome.tabGroups.onCreated.emit({ id: 9, windowId: group.windowId });
   assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration + 1);
   assert.equal(f.tabs.custodyGeneration, custodyGeneration + 1);
-  assert.equal(f.tabs.group, group);
+  assert.equal(f.tabs.groups.latest(), group);
   assert.deepEqual([...f.tabs.tabs.keys()], [2]);
 });
 
 test("windows.onRemoved and early tabs.onCreated hint only for the Agent window", async () => {
   const f = await setup();
   listen(f);
-  const { group, membershipHintGeneration, custodyGeneration } = f.tabs;
+  const { membershipHintGeneration, custodyGeneration } = f.tabs;
+  const group = f.tabs.groups.latest();
   const windowId = group.windowId;
   f.chrome.windows.onRemoved.emit(windowId + 1);
   f.chrome.tabs.onCreated.emit({ id: 21, windowId: windowId + 1, groupId: -1 });
@@ -420,24 +453,40 @@ test("windows.onRemoved and early tabs.onCreated hint only for the Agent window"
   f.chrome.tabs.onCreated.emit({ id: 24, windowId });
   assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration + 3);
   assert.equal(f.tabs.custodyGeneration, custodyGeneration + 3);
-  assert.equal(f.tabs.group, group);
+  assert.equal(f.tabs.groups.latest(), group);
   assert.deepEqual([...f.tabs.tabs.keys()], [2]);
 });
 
-test("tabGroups remove/create during a cross-window move invalidates without restoring custody", async () => {
+test("tabGroups remove/create during a cross-window move invalidates and keeps custody", async () => {
   const f = await setup();
   listen(f);
-  const { group, membershipHintGeneration } = f.tabs;
-  f.chrome.tabGroups.onRemoved.emit(group);
-  assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration + 1);
-  assert.equal(f.tabs.group, null);
-  const { custodyGeneration } = f.tabs;
-  f.chrome.tabGroups.onCreated.emit({ id: group.id, windowId: group.windowId + 1 });
-  assert.equal(f.tabs.membershipHintGeneration, membershipHintGeneration + 2);
-  assert.equal(f.tabs.custodyGeneration, custodyGeneration + 1);
-  assert.equal(f.tabs.group, null);
+  const { membershipHintGeneration, custodyGeneration } = f.tabs;
+  const group = f.tabs.groups.latest();
+  f.chrome.moveGroup(group.id, 4);
+  // Both events invalidate the last membership check before anything is asked.
+  assert.ok(f.tabs.membershipHintGeneration >= membershipHintGeneration + 2);
+  assert.ok(f.tabs.custodyGeneration >= custodyGeneration + 2);
+  await turn();
+  assert.equal(f.tabs.groups.latest(), group);
+  assert.equal(group.windowId, 4);
+  assert.equal(f.tabs.tabs.get(2), f.record);
+  assert.equal(f.agent.claims.size, 1);
+});
+
+test("a removed group is forgotten and a later group with its id is not trusted", async () => {
+  const f = await setup();
+  listen(f);
+  const group = f.tabs.groups.latest();
+  f.chrome.tabData.get(2).groupId = -1;
+  f.chrome.removeGroup(group.id);
+  await turn();
+  assert.equal(f.tabs.groups.latest(), null);
   assert.equal(f.tabs.tabs.size, 0);
   assert.equal(f.agent.claims.size, 0);
+  f.chrome.groups.set(group.id, { id: group.id, windowId: 3 });
+  f.chrome.tabGroups.onCreated.emit({ id: group.id, windowId: 3 });
+  await turn();
+  assert.equal(f.tabs.groups.latest(), null);
 });
 
 test("status reconciliation cannot adopt a tab while our own join is pending", async () => {

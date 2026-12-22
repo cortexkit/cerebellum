@@ -1949,7 +1949,7 @@ mod live {
             // Chrome reports membership in an onUpdated groupId delta.
             let expression = format!(
                 r#"(async () => {{
-                const saved = (await chrome.storage.session.get('agentGroup')).agentGroup;
+                const saved = (await chrome.storage.session.get('agentGroup')).agentGroup?.groups[0];
                 if (!saved) throw new Error('probe Agent group missing');
                 const tab = {tab};
                 if (tab.active !== {active}) throw new Error('fixture active state differs; probe never switches tabs');
@@ -1989,7 +1989,7 @@ mod live {
                     println!("handover fixture readiness: {readiness}");
                     println!("handover public status: {status}");
                     let observed = self.cdp.eval(&self.worker_session, r#"(async () => {
-                        const saved = (await chrome.storage.session.get('agentGroup')).agentGroup;
+                        const saved = (await chrome.storage.session.get('agentGroup')).agentGroup?.groups[0];
                         const tabs = saved ? await chrome.tabs.query({groupId:saved.id, windowId:saved.windowId}) : [];
                         return {move:globalThis.__probeGroupMove, events:globalThis.__probeMembership,
                             recordedGroup:saved ? {id:saved.id, windowId:saved.windowId} : null,

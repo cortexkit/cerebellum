@@ -29,7 +29,45 @@ export function fakeChrome({ documentAgeMs } = {}) {
   // Chrome gives every new group a fresh id; the first one here is 7.
   let nextGroup = 7;
   const ports = [];
+  const windowIds = () => new Set([...tabData.values()].map(tab => tab.windowId));
   const chrome = {
+    // The window Chrome falls back to when a call names none.
+    currentWindow: 3,
+    // Windows without a tab strip that can group, such as an installed app's.
+    groupless: new Set(),
+    // The person moves a whole group, by its label, to another window. Chrome
+    // keeps the group's id and members, and reports a removal and a creation.
+    moveGroup(id, windowId) {
+      const group = groups.get(id);
+      const members = [...tabData.values()].filter(tab => tab.groupId === id);
+      const oldWindowId = group.windowId;
+      chrome.tabGroups.onRemoved.emit({ ...group });
+      for (const tab of members) chrome.tabs.onDetached.emit(tab.id, { oldWindowId, oldPosition: 0 });
+      group.windowId = windowId;
+      for (const tab of members) tab.windowId = windowId;
+      chrome.tabGroups.onCreated.emit({ ...group });
+      for (const tab of members) chrome.tabs.onAttached.emit(tab.id, { newWindowId: windowId, newPosition: 0 });
+    },
+    // A tab changes groups in one step. Chrome still reports it as leaving
+    // its group first, and no lookup finds it outside a group.
+    regroup(tabId, groupId) {
+      const tab = tabData.get(tabId);
+      const old = { ...tab, groupId: -1 };
+      const oldWindowId = tab.windowId;
+      Object.assign(tab, { groupId, windowId: groups.get(groupId).windowId });
+      chrome.tabs.onUpdated.emit(tabId, { groupId: -1 }, old);
+      if (tab.windowId !== oldWindowId) {
+        chrome.tabs.onDetached.emit(tabId, { oldWindowId, oldPosition: 0 });
+        chrome.tabs.onAttached.emit(tabId, { newWindowId: tab.windowId, newPosition: 0 });
+      }
+      chrome.tabs.onUpdated.emit(tabId, { groupId }, { ...tab });
+    },
+    // Every tab closed or left: Chrome removes an empty group.
+    removeGroup(id) {
+      const group = groups.get(id);
+      groups.delete(id);
+      chrome.tabGroups.onRemoved.emit({ ...group });
+    },
     calls, tabData, groups, observations, ports, sentinels,
     now: () => performance.timeOrigin + performance.now(),
     input(tabId, event, frameId = 0) { return sentinels.get(`${tabId}:${frameId}`)?.event({ isTrusted: true, ...event }); },
@@ -83,17 +121,31 @@ export function fakeChrome({ documentAgeMs } = {}) {
       },
       async create(options) {
         if (options.active !== false) throw new Error("activation forbidden");
+        if (options.windowId !== undefined && !windowIds().has(options.windowId)) throw new Error(`No window with id: ${options.windowId}.`);
+        if (options.openerTabId !== undefined && options.windowId !== tabData.get(options.openerTabId)?.windowId) throw new Error("Tab opener must be in the same window as the updated tab.");
         calls.push(["create", options]);
         const tab = { id: nextTab++, windowId: options.windowId ?? 3, groupId: -1, active: false, url: options.url };
         tabData.set(tab.id, tab);
         return { ...tab };
       },
-      async group({ tabIds, groupId }) {
-        const id = groupId ?? nextGroup++;
-        if (!groups.has(id)) groups.set(id, { id, windowId: tabData.get(tabIds[0]).windowId });
+      // As Chrome's own tabs.group does: a group id is refused if no window has
+      // it and can't be combined with createProperties; a new group is made in
+      // createProperties.windowId, or else in the current window whatever window
+      // the tab is in; and a tab from another window is moved to the group's.
+      // No test but the pop-up ones may move a tab, so any other move throws.
+      async group({ tabIds, groupId, createProperties }) {
+        if (groupId !== undefined && createProperties) throw new Error("Cannot specify 'createProperties' along with a 'groupId'.");
+        if (groupId !== undefined && !groups.has(groupId)) throw new Error(`No group with id: ${groupId}.`);
+        const windowId = groupId === undefined ? createProperties?.windowId ?? chrome.currentWindow : groups.get(groupId).windowId;
+        if (!windowIds().has(windowId)) throw new Error(`No window with id: ${windowId}.`);
+        if (chrome.groupless.has(windowId)) throw new Error("Grouping is not supported by tabs in this window.");
         for (const tabId of tabIds) {
-          tabData.get(tabId).groupId = id; tabData.get(tabId).windowId = groups.get(id).windowId;
+          if (!tabData.has(tabId)) throw new Error(`No tab with id: ${tabId}.`);
+          if (tabData.get(tabId).windowId !== windowId && !chrome.allowPopupRecovery) throw new Error(`moving tab ${tabId} to window ${windowId} forbidden`);
         }
+        const id = groupId ?? nextGroup++;
+        if (groupId === undefined) groups.set(id, { id, windowId });
+        for (const tabId of tabIds) Object.assign(tabData.get(tabId), { groupId: id, windowId });
         calls.push(["group", tabIds, id]);
         return id;
       },
@@ -119,7 +171,7 @@ export function fakeChrome({ documentAgeMs } = {}) {
     },
     tabGroups: {
       onCreated: new Event(), onRemoved: new Event(), onUpdated: new Event(), onMoved: new Event(),
-      async get(id) { if (!groups.has(id)) throw new Error("missing group"); return { ...groups.get(id) }; },
+      async get(id) { if (!groups.has(id)) throw new Error(`No group with id: ${id}.`); return { ...groups.get(id) }; },
       async update(id, value) { Object.assign(groups.get(id), value); calls.push(["groupUpdate", id, value]); return { ...groups.get(id) }; },
     },
     scripting: { async executeScript(options) {

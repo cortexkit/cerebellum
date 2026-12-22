@@ -11,9 +11,17 @@ need to start the Fonso's own browser to hand over a tab.
 
 ## Hand over a tab and take it back
 
-Hand over a tab with the extension or move it into the **Agent** group.
-Tabs outside that group are not visible to the Fonso. You can take a tab
-back at any time by moving it out of the group.
+Hand over a tab with the extension or move it into an **Agent** group the
+extension made. Each Chrome window gets its own Agent group when you first
+hand over a tab there, and handing over a tab never moves it to another window.
+A group you made and named "Agent" yourself doesn't count. Tabs outside the
+extension's groups are not visible to the Fonso. You can take a tab back at any
+time by moving it out of the group.
+
+You can move a whole Agent group to another window; its tabs stay handed over,
+and the Fonso keeps working in them. If you instead drag a single tab to another
+window, Chrome takes it out of its group on the way, so dropping it in the Agent
+group there hands it over anew, and the Fonso must claim it again.
 
 The Fonso calls `status` with `browser: "user"` to find the short `tab`
 handle, such as `t-bak3f9q2`, then uses `claim_tab` before working in that
@@ -29,7 +37,8 @@ does not release it.
   `{"browser":"user","action":"release_tab","tab":"t-bak3f9q2"}`.
   If Chrome doesn't confirm the return, check `status` before doing anything
   else. Don't repeat the command or use `close` as a fallback.
-- `open_tab` creates a background tab for the Fonso. It stays in the group
+- `open_tab` creates a background tab for the Fonso, in the group of the tab it
+  is opened from, or else of the tab the Fonso used last. It stays in the group
   when the Fonso gives up its claim. `release_tab` does not apply to it.
 - `close` with `browser: "user"` gives up all of the Fonso's claims in
   this session. It returns the tabs you handed over without closing them.
@@ -83,7 +92,7 @@ If the guard still blocks an approved site, the Fonso can ask you to open the
 page and hand over the tab instead of requesting the same grant. For example,
 Chrome's rule size limit makes the public-sites rules conservatively block DNS
 labels of 32 or more characters, unless a domain or exact origin grant covers
-the destination. Already-open tabs are excluded unless they are in the Agent
+the destination. Already-open tabs are excluded unless they are in an Agent
 group or were opened by the handed tab or one of its popups. During that brief
 window, a new tab you open from any of those hosts can be affected too. The popup rules stay
 armed after the debugger detaches, for about five seconds from the Fonso's
@@ -95,7 +104,7 @@ or extension caused a blocked-client error. The session rules still apply.
 The guard does not cover popup requests for which Chrome reports no matching
 initiator. For example, an activated sandboxed frame with an opaque origin can
 escape the host match if its sandbox allows popups. The handed tab's opener, if
-outside the Agent group, may be excluded. There is also a brief setup gap for a
+outside the Agent groups, may be excluded. There is also a brief setup gap for a
 frame that commits a different host after the frame inventory is read and before
 debugger interception is active. The guard does not cover prerendering, fetch,
 XHR, beacons, or images. On cancellation the guard

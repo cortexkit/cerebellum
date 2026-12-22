@@ -1,7 +1,7 @@
 import { BLOCKED_BY_CLIENT } from "./error-page.mjs";
 
 export class BrowserEvents {
-  constructor(chrome, tabs, epochs, agent, handoverFailed = (_tabId, error) => console.error("Agent handover failed", error)) {
+  constructor(chrome, tabs, epochs, agent, handoverFailed = (_tabId, error) => console.error(`Agent handover failed: ${error?.reason ?? error?.name}`)) {
     this.chrome = chrome;
     this.tabs = tabs;
     this.epochs = epochs;
@@ -9,7 +9,6 @@ export class BrowserEvents {
     this.handoverFailed = handoverFailed;
     this.activeTabs = new Map();
     this.focusedWindow = null;
-    this.removedGroupId = null;
     this.popupSources = new Map();
     this.popupTasks = new Map();
   }
@@ -25,45 +24,49 @@ export class BrowserEvents {
     this.chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
       const groupId = Number.isInteger(tab?.groupId) ? tab.groupId : change.groupId;
       if (!Number.isInteger(groupId)) return;
-      const inGroup = groupId === this.tabs.group?.id;
+      const inGroup = this.tabs.groups.has(groupId);
       const knownMember = this.agent.isGroupHintTab(tabId);
-      if (inGroup !== knownMember || ("groupId" in change && (inGroup || knownMember))) this.tabs.membershipHint();
-      if (!inGroup) {
-        if (this.tabs.tabs.has(tabId)) this.tabs.adoptionDecision(tabId, "tabs.onUpdated", "withdrawn_from_group");
-        this.tabs.withdraw(tabId);
-      } else if (!this.tabs.tabs.has(tabId) || this.tabs.adopting.has(tabId)) {
-        const source = "groupId" in change ? "tabs.onUpdated:groupId" : "tabs.onUpdated:tab";
+      const record = this.tabs.tabs.get(tabId);
+      const changed = !!record && (!inGroup || groupId !== record.groupId);
+      if (changed || inGroup !== knownMember || ("groupId" in change && (inGroup || knownMember))) this.tabs.membershipHint();
+      const source = "groupId" in change ? "tabs.onUpdated:groupId" : "tabs.onUpdated:tab";
+      if (changed) this.recheck(tabId, source);
+      if (inGroup && (!record || this.tabs.adopting.has(tabId))) {
         void this.tabs.adoptMember(tabId, source).catch(error => this.handoverFailed(tabId, error));
       }
     });
     // Events can signal a custody break even if the tab returns before we
     // reconcile. They never authorize membership or delivery of input.
     this.chrome.tabs.onMoved.addListener((tabId, { windowId } = {}) => {
-      if (windowId === undefined || windowId === this.tabs.group?.windowId) this.tabs.membershipHint();
+      if (windowId === undefined || this.tabs.groups.hasWindow(windowId)) this.tabs.membershipHint();
       void this.tabs.reconcile("tabs.onMoved").catch(error => this.handoverFailed(tabId, error));
     });
-    this.chrome.tabs.onAttached.addListener((_tabId, { newWindowId }) => {
-      if (newWindowId === this.tabs.group?.windowId) this.tabs.membershipHint();
+    this.chrome.tabs.onAttached.addListener((tabId, { newWindowId }) => {
+      if (this.tabs.groups.hasWindow(newWindowId) || this.agent.isGroupHintTab(tabId)) this.tabs.membershipHint();
+      // The tab is in another window now, alone or with its whole group.
+      this.recheck(tabId, "tabs.onAttached");
     });
     this.chrome.tabs.onDetached.addListener((_tabId, { oldWindowId }) => {
-      if (oldWindowId === this.tabs.group?.windowId) this.tabs.membershipHint();
+      if (this.tabs.groups.hasWindow(oldWindowId)) this.tabs.membershipHint();
     });
-    this.chrome.tabGroups.onUpdated.addListener(group => {
-      if (group.id !== this.tabs.group?.id) return;
+    this.chrome.tabGroups.onUpdated.addListener(({ id }) => {
+      const group = this.tabs.groups.get(id);
+      if (!group) return;
       this.tabs.membershipHint();
+      this.tabs.touched(group);
       void this.tabs.reconcile("tabGroups.onUpdated").catch(error => this.handoverFailed(undefined, error));
     });
-    this.chrome.tabGroups.onMoved.addListener(group => {
-      if (group.id === this.tabs.group?.id) this.tabs.membershipHint();
+    this.chrome.tabGroups.onMoved.addListener(({ id }) => {
+      const group = this.tabs.groups.get(id);
+      if (!group) return;
+      this.tabs.membershipHint();
+      this.tabs.touched(group);
     });
-    this.chrome.tabGroups.onCreated.addListener(group => {
-      const current = this.tabs.group;
-      // Chrome reports moves across windows as removal and creation. A
-      // matching creation invalidates the last membership check but does not
-      // give the extension custody of the group again.
-      const recreated = group.id === this.removedGroupId;
-      if (recreated) this.removedGroupId = null;
-      if (recreated || current && (group.id === current.id || group.windowId === current.windowId)) this.tabs.membershipHint();
+    this.chrome.tabGroups.onCreated.addListener(({ id, windowId }) => {
+      const group = this.tabs.groups.get(id);
+      if (group || this.tabs.groups.hasWindow(windowId)) this.tabs.membershipHint();
+      // Chrome also reports a group that arrived in another window as created.
+      if (group) void this.tabs.refreshGroup(group);
     });
     this.chrome.tabs.onRemoved.addListener(tabId => {
       if (this.agent.isGroupHintTab(tabId)) this.tabs.membershipHint();
@@ -78,13 +81,11 @@ export class BrowserEvents {
       for (const [windowId, active] of this.activeTabs) if (active === removedTabId) this.activeTabs.delete(windowId);
       void this.tabs.reconcile("tabs.onReplaced").catch(error => this.handoverFailed(removedTabId, error));
     });
-    this.chrome.tabGroups.onRemoved.addListener(group => {
-      if (group.id !== this.tabs.group?.id) return;
+    this.chrome.tabGroups.onRemoved.addListener(({ id }) => {
+      const group = this.tabs.groups.get(id);
+      if (!group) return;
       this.tabs.membershipHint();
-      this.removedGroupId = group.id;
-      for (const tabId of [...this.tabs.tabs.keys()]) this.tabs.withdraw(tabId);
-      this.tabs.group = null;
-      void this.tabs.save();
+      void this.tabs.groupRemoved(group);
     });
     this.chrome.tabs.onActivated.addListener(info => {
       // Selection is not a person-input count, but an unobserved blank tab may
@@ -106,13 +107,14 @@ export class BrowserEvents {
       }
     });
     this.chrome.windows.onRemoved.addListener(windowId => {
-      if (windowId === this.tabs.group?.windowId) this.tabs.membershipHint();
+      if (!this.tabs.groups.hasWindow(windowId)) return;
+      this.tabs.membershipHint();
+      void this.tabs.refreshGroups().catch(() => {});
     });
     this.chrome.tabs.onCreated.addListener(tab => {
-      const group = this.tabs.group;
       // The creation event may precede Chrome assigning the group ID.
       const unassigned = !Number.isInteger(tab.groupId) || tab.groupId === -1;
-      if (group && (tab.groupId === group.id || (unassigned && tab.windowId === group.windowId))) this.tabs.membershipHint();
+      if (this.tabs.groups.has(tab.groupId) || (unassigned && this.tabs.groups.hasWindow(tab.windowId))) this.tabs.membershipHint();
       if (!this.tabs.tabs.has(tab.openerTabId)) return;
       const owner = this.popupOwner(tab.id, tab.openerTabId);
       if (!owner) return;
@@ -194,11 +196,21 @@ export class BrowserEvents {
     console.info("Agent group listeners registered: tabs.onUpdated, tabs.onMoved, tabGroups.onUpdated; status reconciliation enabled");
   }
 
+  // Withdraws a recorded tab if Chrome no longer has it in a recorded group.
+  recheck(tabId, source) {
+    if (!this.tabs.tabs.has(tabId)) return;
+    void this.tabs.recheck(tabId, source, group => {
+      // Taking a tab out also uses the group, unless an agent returned the tab.
+      const returning = [...this.agent.active].some(state => state.tabId === tabId && state.pendingRelease);
+      if (!returning) this.tabs.touched(group);
+    });
+  }
+
   // Decide when Chrome first reports a tab opened from a group member whether
   // agent input caused it. Only then does the pop-up path run: it groups the
   // tab, gives it the opener's claim and restores focus. A tab the person
   // opens from a handed tab (a link click, middle click, "open in new tab")
-  // gets none of that. If Chrome itself places it in the Agent group, it is
+  // gets none of that. If Chrome itself places it in an Agent group, it is
   // adopted there as an unclaimed handed tab like any other tab the person
   // drags in, and an agent must claim it with claim_tab.
   popupOwner(tabId, openerTabId) {
@@ -256,7 +268,7 @@ export class BrowserEvents {
       this.tabs.adoptionDecision(tabId, "popup", "opener_claim_changed");
       return;
     }
-    const record = await this.tabs.adoptPopup(tabId);
+    const record = await this.tabs.adoptPopup(tabId, popup.openerTabId);
     // Grouping and the observer install wait on Chrome, and the opener's
     // route can end meanwhile, releasing its claims. A pop-up of a
     // route that has ended stays an unclaimed agent-opened tab, and nothing

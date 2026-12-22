@@ -267,7 +267,7 @@ test("disconnect keeps handed tabs grouped and unclaimed for reconnect", async (
   assert.equal(f.agent.claims.size, 0);
   assert.equal(f.tabs.tabs.get(2)?.handle, handle);
   assert.equal(f.tabs.tabs.get(2)?.kind, "handed");
-  assert.equal(f.chrome.tabData.get(2).groupId, f.tabs.group.id);
+  assert.equal(f.chrome.tabData.get(2).groupId, f.tabs.groups.latest().id);
   f.agent.connect(51);
   const status = await f.run({ version: 2, action: "status" });
   assert.deepEqual(status.tabs, [{ tab: handle, claimed: false, handed: true, interaction_epoch: 0 }]);
@@ -295,8 +295,8 @@ test("goodbye keeps handed tabs grouped and lets a new route claim them", async 
   assert.equal(f.agent.claims.size, 0);
   assert.equal(f.tabs.tabs.get(2)?.handle, handle);
   assert.equal(f.tabs.tabs.get(2)?.kind, "handed");
-  assert.equal(f.chrome.tabData.get(2).groupId, f.tabs.group.id);
-  assert.equal(f.chrome.tabData.get(openedId).groupId, f.tabs.group.id);
+  assert.equal(f.chrome.tabData.get(2).groupId, f.tabs.groups.latest().id);
+  assert.equal(f.chrome.tabData.get(openedId).groupId, f.tabs.groups.latest().id);
   assert.notEqual(f.tabs.tabs.get(openedId)?.handle, opened.tab);
   const other = { channel: 9, epoch: 4 };
   assert.deepEqual((await f.run({ version: 2, action: "status" }, other)).tabs,
