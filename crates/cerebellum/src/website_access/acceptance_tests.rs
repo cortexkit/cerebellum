@@ -10,7 +10,6 @@ use crate::agent_grants::{
 use crate::authorization::{HazardClass, Severity};
 use crate::browser_standing_grants::{ManualWallClock, WallClock};
 use crate::call_mode_tests::{
-    detach,
     held_reply_tests::{
         assert_held, decode, exchange,
         held_browser_tests::{fixture_service, press_key, Page},
@@ -280,7 +279,7 @@ impl Rig {
             } => {
                 let key = format!("acceptance-{}", self.calls);
                 if choice.is_some() {
-                    detach(consent, &id);
+                    consent.raises(&id);
                 }
                 let request = json!({"name":"browser_use","call_key":key,"arguments":arguments});
                 let first = decode(exchange(planes, 9, 3, request).await);
@@ -923,7 +922,7 @@ async fn raise_unanswered(rig: &Rig, id: &str) {
     let consent = rig.script().unwrap();
     match &rig.driver {
         Driver::Agent { planes, .. } => {
-            detach(consent, id);
+            consent.raises(id);
             let wire =
                 json!({"name":"browser_use","call_key":id,"arguments":ask(&[rig.origin], 3)});
             assert_held(&decode(exchange(planes, 9, 3, wire).await), "consent");

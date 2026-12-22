@@ -720,15 +720,10 @@ async fn covered_screenshot_from_resumed_consent_has_only_a_durable_late_result(
     let key = "late-covered-picture";
     let id = "el_site_picture";
     let args = json!({"browser":"user","action":"screenshot","tab":tab});
-    script
-        .then(
-            wire::CONSENT_REQUEST,
-            Reply::Result(json!({"elicitation_id":id})),
-        )
-        .then(
-            wire::CONSENT_DETACH,
-            Reply::Result(json!({"elicitation_id":id,"state":"pending","detached":true})),
-        );
+    script.then(
+        wire::CONSENT_REQUEST,
+        Reply::Result(json!({"elicitation_id":id})),
+    );
     let held = run(&fixture, args.clone(), key).await;
     assert_eq!(held["held"]["detail"]["ask_id"], id, "{held}");
     let answer = super::super::website_reader::answer_accepted(
@@ -870,15 +865,10 @@ async fn late_page_pull_falls_back_to_the_durable_result_after_expiry() {
     let id = "el_site_replay";
     let args = json!({"browser":"user","action":"navigate","tab":tab,"url":"https://example.com/start",
         "intent":"read the fixture page","severity":{"tier":1,"credential":false,"financial":false},"read_page":true});
-    script
-        .then(
-            wire::CONSENT_REQUEST,
-            Reply::Result(json!({"elicitation_id":id})),
-        )
-        .then(
-            wire::CONSENT_DETACH,
-            Reply::Result(json!({"elicitation_id":id,"state":"pending","detached":true})),
-        );
+    script.then(
+        wire::CONSENT_REQUEST,
+        Reply::Result(json!({"elicitation_id":id})),
+    );
     let held = run(&fixture, args.clone(), key).await;
     assert_eq!(held["held"]["detail"]["ask_id"], id, "{held}");
     script

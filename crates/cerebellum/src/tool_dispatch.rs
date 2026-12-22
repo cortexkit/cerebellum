@@ -1508,7 +1508,12 @@ async fn handle_tool_withdraw(
             if snapshot.state == call_records::CallState::Asked {
                 let _ = planes
                     .calls
-                    .abandon_browser_request(&carrier, &call_key, wall_clock_ms());
+                    .abandon_held_call(&carrier, &call_key, wall_clock_ms());
+                // The program no longer resumes on the answer. The agent may
+                // still want it, so hand an open card over before replying.
+                if let Ok(live) = consent_drain::live_call_on(&facts, planes, (channel, epoch)) {
+                    Box::pin(consent_drain::detach_ended_programs(planes, &live)).await;
+                }
             }
             if let Some(cancel) =
                 planes

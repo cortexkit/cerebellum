@@ -1823,7 +1823,8 @@ impl ComputerGrants {
                 GrantNeed::App { .. } => CardKind::AppControl,
                 GrantNeed::Takeover => CardKind::Takeover,
             };
-            crate::codemode::prepare_consent(&waiter.ask_id, kind)
+            session
+                .hold_for_program(&waiter.ask_id, kind)
                 .await
                 .map_err(|ending| card_refusal(&ending))?;
             crate::codemode::app(match need {
@@ -2098,7 +2099,7 @@ impl ComputerGrants {
                     let decline = Some(card.decline_id.clone());
                     let ask_id = match desk.open_card_for(live.session(), &key) {
                         Some(card) => card.elicitation_id,
-                        None => match if crate::codemode::active() {
+                        None => match if crate::codemode::ends_on_card() {
                             session.raise_detached(card, &key).await
                         } else {
                             session.raise(card, &key).await
@@ -2144,7 +2145,7 @@ impl ComputerGrants {
                     LoginCapability::ImportLogin => CardKind::LoginImport,
                     LoginCapability::CaptureLogin => CardKind::LoginCapture,
                 };
-                if let Err(ending) = crate::codemode::prepare_consent(&waiter.ask_id, kind).await {
+                if let Err(ending) = session.hold_for_program(&waiter.ask_id, kind).await {
                     return failed(ending);
                 }
                 return LoginConsent::Pending {
@@ -2436,7 +2437,12 @@ impl ComputerGrants {
                 .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?
                 .with_device_check(device_check);
             session
-                .raise_grant(card, &key, &self.agent_grants, crate::codemode::active())
+                .raise_grant(
+                    card,
+                    &key,
+                    &self.agent_grants,
+                    crate::codemode::ends_on_card(),
+                )
                 .await
                 .map_err(|ending| card_refusal(&ending))?
         };

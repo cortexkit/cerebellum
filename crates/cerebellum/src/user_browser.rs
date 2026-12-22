@@ -2475,7 +2475,7 @@ impl Context<'_> {
                 let expected = raising
                     .register(&raised, store)
                     .map_err(|_| refusal("grant_storage_unavailable"))?;
-                if codemode {
+                if crate::codemode::ends_on_card() {
                     match session
                         .detach_or_withdraw(&ask_id)
                         .await
@@ -2500,7 +2500,8 @@ impl Context<'_> {
             // The retained grant above is what the session drain mints when
             // the person approves, so the run's retry finds it and asks again
             // for nothing.
-            crate::codemode::prepare_consent(ask_id, CardKind::UserBrowserSite)
+            session
+                .hold_for_program(ask_id, CardKind::UserBrowserSite)
                 .await
                 .map_err(|ending| consent_unavailable(&ending))?;
             crate::codemode::origin(origin);

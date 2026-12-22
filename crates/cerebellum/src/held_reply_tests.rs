@@ -157,7 +157,7 @@ fn accepted_on_await(
 #[tokio::test]
 async fn declared_consent_is_held_immediately_without_parking() {
     let consent = tests::ScriptedConsent::new();
-    detach(&consent, "held-site");
+    consent.raises("held-site");
     let planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
         &consent,
@@ -443,7 +443,7 @@ async fn declared_terminal_refusals_never_hold() {
 async fn approved_consent_resumes_basal_call_and_keeps_cached_result_until_acknowledged() {
     let consent = tests::ScriptedConsent::new();
     consent.script.advertise_answer_uptime();
-    detach(&consent, "approved-site");
+    consent.raises("approved-site");
     let planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
         &consent,
@@ -548,7 +548,7 @@ async fn assert_held_open_grant_reports(
             answer_uptime: true,
             ..Default::default()
         }));
-    detach(&consent, "full-site-mode");
+    consent.raises("full-site-mode");
     let planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
         &consent,
@@ -607,7 +607,7 @@ async fn denied_withdrawn_and_expired_consent_settle_terminally() {
         ("expired", None, "expired"),
     ] {
         let consent = tests::ScriptedConsent::new();
-        detach(&consent, "terminal-site");
+        consent.raises("terminal-site");
         let planes = attach_consent(
             isolated_test_planes(&Arc::new(HealthState::new())),
             &consent,
@@ -646,7 +646,7 @@ async fn consent_approval_resumes_original_capture_into_login_capture() {
         env.handoff_duration = Duration::from_secs(60);
     });
     let consent = tests::ScriptedConsent::new();
-    detach(&consent, "capture-approval");
+    consent.raises("capture-approval");
     let planes = attach_consent(tests::capture_planes(&fixture), &consent);
     bind_held(&planes).await;
     assert_held(
@@ -701,7 +701,7 @@ async fn consent_custody_survives_restart_and_uses_existing_retention_and_ack() 
     use journal::call_records::{CallRecords, InMemoryCallRecordStorage};
     let storage = InMemoryCallRecordStorage::new();
     let consent = tests::ScriptedConsent::new();
-    detach(&consent, "restart-card");
+    consent.raises("restart-card");
     let mut planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
         &consent,
@@ -881,7 +881,7 @@ async fn scope_end_fixture_calls(
 ) -> (Planes, tests::ScriptedConsent) {
     let consent = tests::ScriptedConsent::new();
     consent.script.advertise_answer_uptime();
-    detach(&consent, "scope-card");
+    consent.raises("scope-card");
     let mut planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
         &consent,
@@ -1009,6 +1009,9 @@ async fn closed_scope_settles_once(login: bool) {
         );
         assert!(planes.sessions.has_open_session("head-conversation"));
     } else {
+        // The program is gone with its scope. The head's next call hands the
+        // still open card to the agent before it reads the answer.
+        detached(&consent, "scope-card");
         consent.feed(json!([answered_accepted(
             &planes,
             "scope-card",
@@ -1191,7 +1194,7 @@ async fn capture_scope_ended_settles_once_and_disposes_without_deposit() {
     });
     fixture.launcher.script.lock().unwrap().logs_in = false;
     let consent = tests::ScriptedConsent::new();
-    detach(&consent, "scope-capture-card");
+    consent.raises("scope-capture-card");
     let planes = attach_consent(tests::capture_planes(&fixture), &consent);
     bind_held(&planes).await;
     assert_held(
@@ -1246,7 +1249,7 @@ async fn capture_scope_ended_settles_once_and_disposes_without_deposit() {
 async fn capture_scope_ended_before_consent_approval_never_launches_or_deposits() {
     let fixture = login_capture::test_support::fixture();
     let consent = tests::ScriptedConsent::new();
-    detach(&consent, "scope-capture-card");
+    consent.raises("scope-capture-card");
     let planes = attach_consent(tests::capture_planes(&fixture), &consent);
     bind_held(&planes).await;
     assert_held(
@@ -1263,6 +1266,7 @@ async fn capture_scope_ended_before_consent_approval_never_launches_or_deposits(
     assert!(rx.try_recv().is_err());
     let first = held_scope_entries(&planes);
     assert_scope_ended(&first);
+    detached(&consent, "scope-capture-card");
     consent.feed(json!([answered("scope-capture-card", "allow")]));
     let _ = late(&planes, 9).await;
     handle_frame_for_test(scope_push("scope_ended"), &tx, &planes)
@@ -1308,7 +1312,7 @@ async fn capture_scope_ended_during_deposit_preserves_the_observed_result_or_unk
         *fixture.vault.deposit_gate.lock().unwrap() = Some(gate.clone());
         fixture.vault.script([reply]);
         let consent = tests::ScriptedConsent::new();
-        detach(&consent, "deposit-card");
+        consent.raises("deposit-card");
         let planes = attach_consent(tests::capture_planes(&fixture), &consent);
         bind_held(&planes).await;
         assert_held(
@@ -1568,7 +1572,7 @@ async fn scope_ended_floor_is_lazy_and_settlement_survives_restart_retention_and
 #[tokio::test]
 async fn replay_negotiates_held_again_for_the_current_route() {
     let consent = tests::ScriptedConsent::new();
-    detach(&consent, "replay-card");
+    consent.raises("replay-card");
     let planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
         &consent,
@@ -1610,7 +1614,7 @@ async fn app_and_takeover_cards_hold_as_consent_without_parking() {
         GrantNeed::Takeover,
     ] {
         let consent = tests::ScriptedConsent::new();
-        detach(&consent, "computer-held");
+        consent.raises("computer-held");
         let planes = attach_consent(
             isolated_test_planes(&Arc::new(HealthState::new())),
             &consent,
@@ -1731,7 +1735,7 @@ async fn consent_drain_cannot_overtake_the_held_custody_write() {
     let release = ReleaseCustody(gate.clone());
     let consent = tests::ScriptedConsent::new();
     consent.script.advertise_answer_uptime();
-    detach(&consent, "racing-card");
+    consent.raises("racing-card");
     let mut planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
         &consent,
@@ -1821,7 +1825,7 @@ impl journal::call_records::CallRecordStorage for FailingStorage {
 async fn failed_consent_custody_settlement_does_not_ack_the_answer() {
     let consent = tests::ScriptedConsent::new();
     consent.script.advertise_answer_uptime();
-    detach(&consent, "failed-custody");
+    consent.raises("failed-custody");
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
@@ -1872,7 +1876,7 @@ async fn failed_consent_custody_settlement_does_not_ack_the_answer() {
 #[tokio::test]
 async fn ending_the_head_scope_settles_consent_locally_without_opening_cingulate() {
     let consent = tests::ScriptedConsent::new();
-    detach(&consent, "ended-card");
+    consent.raises("ended-card");
     let planes = attach_consent(
         isolated_test_planes(&Arc::new(HealthState::new())),
         &consent,

@@ -221,9 +221,17 @@ pub(crate) fn accepts_held() -> bool {
             .unwrap_or(false)
 }
 
+/// Whether a program's call ends with its pending reply: its caller cannot
+/// suspend, so nothing resumes when the person answers and the card must be
+/// detached at once, as for any other call that stops waiting.
+pub(crate) fn ends_on_card() -> bool {
+    active() && !accepts_held()
+}
+
 /// Called while the consent desk's session lock is held, including when joining
 /// an existing card. A competing inbound drain cannot acknowledge the answer
-/// before this call's durable obligation exists.
+/// before this call's durable obligation exists. Callers go through
+/// `DeskSession::hold_for_program`, which also accounts for the card's detach.
 pub(crate) async fn prepare_consent(
     ask_id: &str,
     kind: crate::cingulate_client::card::CardKind,
