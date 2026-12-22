@@ -143,14 +143,28 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
 }
 
 /// Create missing directories with access for the current user only. An existing
-/// `path` loses every grant to another account and stops inheriting from its
-/// parent, but keeps its owner, its deny entries and the user's own grants, so
-/// its access list need not equal that of a new directory.
+/// `path` loses every grant to another account, stops inheriting from its
+/// parent and belongs to the user, but keeps its deny entries and the user's own
+/// grants, so its access list need not equal that of a new directory. An
+/// existing `path` that can't be made private is an error: another account may
+/// be able to read what is written there.
 #[cfg(windows)]
 pub fn create_dir_all(path: &Path) -> io::Result<()> {
     reject_reparse_components(path)?;
+    tighten_directory(path)
+}
+
+/// [`create_dir_all`] for a directory that will hold nothing private, such as a
+/// lock file: an existing Windows directory is made private if that is possible,
+/// and used as it is if not.
+#[cfg(windows)]
+pub fn create_dir_all_unverified(path: &Path) -> io::Result<()> {
+    reject_reparse_components(path)?;
     cortexkit_lease::create_private_dir(path)
 }
+
+#[cfg(not(windows))]
+pub use create_dir_all as create_dir_all_unverified;
 
 /// Establish a private directory. On Windows this does not flush directory entries.
 #[cfg(windows)]
@@ -466,7 +480,7 @@ pub fn tighten_data_tree(root: &Path) -> usize {
             }
             Ok(_) => {}
         }
-        if !tighten_directory(&directory) {
+        if tighten_directory(&directory).is_err() {
             failures += 1;
         }
         if directory == root.join("journal") || directory == root.join("browser") {
@@ -497,25 +511,27 @@ pub fn tighten_data_tree(root: &Path) -> usize {
     failures
 }
 
-/// Tighten one existing directory and report whether it ended up private. The
-/// caller has checked that neither it nor its parents are links.
+/// Tighten one directory, creating it if it is missing, and check that it ended
+/// up private. The caller has checked that neither it nor its parents are links.
 #[cfg(windows)]
-fn tighten_directory(directory: &Path) -> bool {
+fn tighten_directory(directory: &Path) -> io::Result<()> {
     use cortexkit_lease::{create_private_dir, protect_dir_only, verify_private, NotPrivate};
+    let refused = |reason| match reason {
+        NotPrivate::Io(error) => error,
+        reason => io::Error::new(io::ErrorKind::PermissionDenied, reason),
+    };
     // For an existing directory this succeeds even if the access list couldn't
     // be changed, so look at the result.
-    if create_private_dir(directory).is_err() {
-        return false;
-    }
+    create_private_dir(directory)?;
     match verify_private(directory) {
-        Ok(()) => true,
         // Older releases let Windows choose the owner of new directories. For an
         // elevated user that is often the Administrators group. Make the user the
         // owner, and leave what is inside the directory alone.
         Err(NotPrivate::Owner { .. }) => {
-            protect_dir_only(directory).is_ok() && verify_private(directory).is_ok()
+            protect_dir_only(directory)?;
+            verify_private(directory).map_err(refused)
         }
-        Err(_) => false,
+        result => result.map_err(refused),
     }
 }
 
@@ -909,6 +925,32 @@ mod windows_tests {
         let after = others_with_access(&file);
         assert!(after.iter().all(|sid| before.contains(sid)), "{after:?}");
         assert_eq!(tighten_data_tree(&scratch.0), 0, "the second start");
+    }
+
+    #[test]
+    fn windows_directory_creation_reports_a_directory_it_cannot_make_private() {
+        let scratch = Scratch::broad("unwritable");
+        let grants = scratch.0.join("grants");
+        fs::create_dir(&grants).unwrap();
+        // Everyone may read this directory. Its owner may not change its access
+        // list: an entry for the owner replaces the right to do so.
+        let read_only = user_grant("(OI)(CI)RX");
+        let owner = format!("{OWNER_RIGHTS}:(OI)(CI)RX");
+        let everyone = "*S-1-1-0:(OI)(CI)RX";
+        let access = ["/inheritance:r", "/grant:r", &read_only, &owner, everyone];
+        assert!(icacls(&grants, &access));
+        for create in [create_dir_all, create_dir_all_durable] {
+            let error = create(&grants).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        }
+        create_dir_all_unverified(&grants).unwrap();
+
+        let taken = scratch.0.join("taken");
+        fs::create_dir(&taken).unwrap();
+        if give_to_administrators(&taken) {
+            create_dir_all(&taken).unwrap();
+            cortexkit_lease::verify_private(&taken).unwrap();
+        }
     }
 
     #[test]

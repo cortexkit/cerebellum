@@ -235,6 +235,15 @@ fn fixture_binding(path: &str, before: &[Token], name: &str) -> bool {
     expression.starts_with(&["std", "::", "env", "::", "current_exe", "(", ")"])
         || (path == "cerebellum/tests/conformance.rs"
             && expression.starts_with(&["support", "::", "daemon_binary", "(", "ckdev-cerebellum"]))
+        // Windows' own tool for access lists, taken from the system directory. The
+        // test that starts the module in folders it can't make private uses it to
+        // set those folders up. It never launches a browser.
+        || (path == "cerebellum/tests/conformance.rs"
+            && name == "icacls"
+            && expression.starts_with(&[
+                "cerebellum_windows", "::", "windows_system_directory", "(", ")",
+                ".", "unwrap", "(", ")", ".", "join", "(", "icacls.exe", ")", ";",
+            ]))
         // Offline CLI inspection launches the module fixture, never a browser.
         || (path == "cerebellum/tests/manifest_flag.rs"
             && expression.starts_with(&["support", "::", "daemon_binary", "(", "ckdev-cerebellum-manifest"]))
@@ -1126,6 +1135,30 @@ fn detects_literal_dynamic_and_barrier_browser_launches() {
         assert!(
             !violations("cerebellum/tests/planted.rs", source).is_empty(),
             "missed {source}"
+        );
+    }
+}
+
+#[test]
+fn only_the_system_access_list_tool_is_allowed_in_the_conformance_tests() {
+    let path = "cerebellum/tests/conformance.rs";
+    let source = r#"
+        let icacls = cerebellum_windows::windows_system_directory().unwrap().join("icacls.exe");
+        Command::new(icacls);
+    "#;
+    assert!(violations(path, source).is_empty());
+    for (path, source) in [
+        ("cerebellum/tests/other.rs", source.to_owned()),
+        (path, source.replace("icacls.exe", "chrome.exe")),
+        (path, source.replace("icacls", "program")),
+        (
+            path,
+            source.replace("windows_system_directory", "installed_directory"),
+        ),
+    ] {
+        assert!(
+            !violations(path, &source).is_empty(),
+            "missed {path}: {source}"
         );
     }
 }

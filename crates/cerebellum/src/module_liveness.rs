@@ -27,7 +27,9 @@ pub(crate) struct ModuleLivenessGuard {
 pub(crate) fn acquire(data_home: &Path) -> Result<ModuleLivenessGuard, ModuleError> {
     let path = lock_path(data_home);
     let root = path.parent().expect("the module lock has a parent");
-    cerebellum_core::private_fs::create_dir_all(root).map_err(|error| {
+    // The lock file holds nothing private. A folder that can't be made private
+    // must not stop the start: only a running module can report it on health.
+    cerebellum_core::private_fs::create_dir_all_unverified(root).map_err(|error| {
         ModuleError::Message(format!("create the module liveness directory: {error}"))
     })?;
     let file = cerebellum_core::private_fs::open_lock(&path)
