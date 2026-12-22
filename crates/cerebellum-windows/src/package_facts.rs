@@ -3,6 +3,7 @@
 //! These calls only look packages up. They never install, register, launch or
 //! activate anything.
 
+use crate::dll_search::require_registered_class;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -75,6 +76,12 @@ fn hold_multithreaded_apartment() -> io::Result<()> {
     Ok(())
 }
 
+fn package_manager() -> io::Result<PackageManager> {
+    require_registered_class::<PackageManager>()
+        .and_then(|()| PackageManager::new())
+        .map_err(os_error)
+}
+
 /// Find the current user's registration of `full_name` and read its fields.
 /// The lookup is by full name, never by family name.
 pub fn current_user_package_registration(full_name: &str) -> io::Result<PackageRegistrationFacts> {
@@ -82,7 +89,7 @@ pub fn current_user_package_registration(full_name: &str) -> io::Result<PackageR
         return Err(io::ErrorKind::InvalidInput.into());
     }
     hold_multithreaded_apartment()?;
-    let manager = PackageManager::new().map_err(os_error)?;
+    let manager = package_manager()?;
     // An empty user SID names the calling user; no elevation is needed.
     let package = manager
         .FindPackageByUserSecurityIdPackageFullName(&HSTRING::new(), &HSTRING::from(full_name))
@@ -123,7 +130,7 @@ fn registration_facts(package: &Package) -> io::Result<PackageRegistrationFacts>
 /// cannot be read is left out.
 pub fn current_user_package_display_names() -> io::Result<Vec<String>> {
     hold_multithreaded_apartment()?;
-    let manager = PackageManager::new().map_err(os_error)?;
+    let manager = package_manager()?;
     let packages = manager
         .FindPackagesByUserSecurityId(&HSTRING::new())
         .map_err(os_error)?;

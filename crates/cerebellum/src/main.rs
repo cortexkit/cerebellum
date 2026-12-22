@@ -53,6 +53,10 @@ fn print_manifest() {
 }
 
 fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
+    // First, so that a DLL planted beside this program is never loaded.
+    #[cfg(windows)]
+    cerebellum_windows::search_dlls_in_system32_only()
+        .map_err(|error| cerebellum::ModuleError::Message(format!("limit DLL search: {error}")))?;
     #[cfg(windows)]
     subc_os::windows_acl::restrict_current_process().map_err(|error| {
         cerebellum::ModuleError::Message(format!("restrict current process: {error}"))
