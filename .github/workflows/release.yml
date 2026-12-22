@@ -411,7 +411,7 @@ jobs:
       # Use one report for all downloads built on this target, including the
       # extension, which has no Cargo manifest of its own.
       - name: Generate third-party notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
           target: ${{ steps.shipped.outputs.target }}
@@ -534,7 +534,7 @@ jobs:
           fi
 
       - name: Check notices in the module ZIP
-        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -545,7 +545,7 @@ jobs:
 
       - name: Check notices in the native-host ZIP
         if: steps.shipped.outputs.host == 'yes'
-        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -556,7 +556,7 @@ jobs:
 
       - name: Check notices in the extension ZIP
         if: steps.shipped.outputs.host == 'yes'
-        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -567,7 +567,7 @@ jobs:
 
       - name: Check notices in the PIM helper ZIP
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -578,7 +578,7 @@ jobs:
 
       - name: Check notices in the FDA helper ZIP
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
