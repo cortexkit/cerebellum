@@ -57,7 +57,7 @@ fn independently_signed_examples_give_the_expected_verdicts() {
         "0d7fa5388606c8ae6a6c141bf6ac00292039d687305f25afb03a872074e7e998"
     );
     assert_eq!(examples.list, "roles");
-    assert_eq!(examples.cases.len(), 47);
+    assert_eq!(examples.cases.len(), 49);
 
     let mut wrong = Vec::new();
     for case in &examples.cases {
