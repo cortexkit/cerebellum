@@ -524,6 +524,8 @@ struct ScreenState {
     /// These elements of the desk read enabled while the target is
     /// fronted, and disabled again once another application is.
     enable_on_front: Vec<u64>,
+    /// The target's focused element can't be read any more once it is in front.
+    focus_unreadable_on_front: bool,
     /// A chord's post stays in flight, with its keys down, until this call's
     /// terminal is chosen, and then fails with them possibly held.
     hold_until_stopped: Option<Arc<crate::TerminalArbiter>>,
@@ -615,6 +617,7 @@ impl Screen {
                 panic_during_release: false,
                 release_ok: true,
                 enable_on_front: Vec::new(),
+                focus_unreadable_on_front: false,
                 hold_until_stopped: None,
                 posting: None,
                 releasing: None,
@@ -649,7 +652,7 @@ impl Screen {
     }
 
     fn front(&self, who: &str, pid: u32) -> bool {
-        let (comes_forward, enable) = {
+        let (comes_forward, enable, focus_unreadable) = {
             let mut state = self.state();
             state.log.push(format!("{who}:{pid}"));
             if pid == TARGET {
@@ -659,11 +662,18 @@ impl Screen {
                     return true;
                 }
             }
-            (state.comes_forward, state.enable_on_front.clone())
+            (
+                state.comes_forward,
+                state.enable_on_front.clone(),
+                state.focus_unreadable_on_front && pid == TARGET,
+            )
         };
         if comes_forward {
             let mut desk = self.desk.state();
             desk.frontmost = Some(pid);
+            if focus_unreadable {
+                desk.focus = support::DeskFocus::Unreadable;
+            }
             for token in enable {
                 if let Some(element) = desk.elements.get_mut(&token) {
                     element.enabled = Some(pid == TARGET);
@@ -4192,8 +4202,9 @@ async fn a_front_then_an_early_refusal_writes_its_own_fronted_row() {
     rig.read().await;
     let rig = rig.with_mode(AppUse::Foreground);
     // The keystrokes are refused once the front is done, when the focused
-    // element they would go to cannot be read.
-    rig.desk.state().focus = support::DeskFocus::Unreadable;
+    // element they would go to cannot be read. Unreadable from the start, it
+    // would end the call on Windows before anything is fronted.
+    rig.screen.state().focus_unreadable_on_front = true;
     let before = journal_results(&rig).len();
     let reply = rig
         .call(
@@ -4348,6 +4359,9 @@ async fn person_input_requests_restore_before_a_slow_settle_read() {
                 state.now += 4_000;
             }
             self.desk.read_app_state(target, bounds)
+        }
+        fn visible_window_numbers(&self, target: &ProcessGrant) -> Option<Vec<u32>> {
+            self.desk.visible_window_numbers(target)
         }
         fn element_facts(&self, e: &ElementHandle) -> Result<ElementFacts, ElementActionError> {
             self.desk.element_facts(e)

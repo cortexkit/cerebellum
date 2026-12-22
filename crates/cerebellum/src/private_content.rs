@@ -1138,6 +1138,8 @@ pub(crate) const BROWSER_METADATA_FIELDS: &[&str] = &[
     "tabs.[].tab",
     "tabs.[].claim",
     "tabs.[].interaction_epoch",
+    // A host and its port, never a path, a query or the page's title.
+    "tabs.[].site",
     "snapshot_id",
     // Closed enum describing the report's shape, not its page text.
     "state_report",
