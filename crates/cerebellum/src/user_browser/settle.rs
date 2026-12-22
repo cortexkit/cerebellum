@@ -77,8 +77,10 @@ pub(super) async fn readback(
     }
 }
 
-/// Read the page after input, with only the commands a snapshot uses and only
-/// under the approvals passed here.
+/// Read the page after input, with only the commands a snapshot uses. Every
+/// document needs an approval that covers reading it at its own address: one
+/// passed here, or any other live approval this agent holds. No approval is
+/// asked for.
 pub(super) async fn read(
     context: &Context<'_>,
     tab: &str,

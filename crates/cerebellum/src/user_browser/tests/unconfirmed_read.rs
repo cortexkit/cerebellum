@@ -75,7 +75,7 @@ impl AfterClick {
 }
 
 const CLICK: [&str; 2] = ["Input.dispatchMouseEvent", "Input.dispatchMouseEvent"];
-const PAGE_REMEDY: &str = "The page in this reply was read after the action. Check it before deciding what to do next. Don't repeat the action unless the page shows that it had no effect.";
+const PAGE_REMEDY: &str = "The page in this reply was read right after the action, so it may not show the effect yet. If it doesn't show what happened, don't repeat the action; read the page again.";
 
 /// The whole reply to a click whose child frame was replaced, when it carries
 /// no page.
@@ -87,7 +87,7 @@ fn without_page() -> Value {
             "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next. {}",
             observer::unavailable(Some(serde_json::from_value(json!("baseline_changed")).unwrap()))["remedy"].as_str().unwrap()
         ),
-        "state_text":"Sent, but not confirmed. Read the state before you try again; trying again may do it twice.\n",
+        "state_text":"Sent, but not confirmed. Don't repeat the action; read the page again.\n",
     })
 }
 
@@ -247,6 +247,47 @@ async fn a_replaced_top_page_is_read_once() {
         .call(1, click(&tab, &reply, &reference(&reply, "Go")), "deny")
         .await;
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
+}
+
+/// The page looks the same right after the click. That is no evidence that the
+/// click did nothing, so the advice is the same as for a changed page.
+#[tokio::test]
+async fn an_unchanged_page_after_an_unconfirmed_click_does_not_invite_another() {
+    let fixture = Fixture::new();
+    let (_, _, request) = ready(&fixture).await;
+    fixture.state.lock().unwrap().after_click.refusal = Some("input_release_unconfirmed");
+    let (reply, _) = fixture.call(1, request, "deny").await;
+    assert_page(&reply);
+    assert!(
+        reply["state_text"]
+            .as_str()
+            .unwrap()
+            .contains("No change seen since the last read."),
+        "{reply}"
+    );
+    assert_only_reads_followed_the_click(&fixture);
+}
+
+/// The click opened a page, and then the person opened another one, which the
+/// extension reports as a raised interaction epoch.
+#[tokio::test]
+async fn a_page_the_person_opened_after_the_click_is_not_shown_as_its_result() {
+    let fixture = Fixture::new();
+    let (tab, _, request) = ready(&fixture).await;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.landing_before_read = Some((1, "https://example.com/next".into()));
+        state.observer_missing_after_click = 1;
+        state.after_click.then = Some(Box::new(move |state| {
+            state.tabs.get_mut(&tab).unwrap().interaction += 1;
+        }));
+    }
+    let (reply, _) = fixture.call(1, request, "deny").await;
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert!(reply.get("snapshot_id").is_none(), "{reply}");
+    assert!(!reply.to_string().contains("button Go"), "{reply}");
+    assert_eq!(main_captures(&fixture), 0);
+    assert_only_reads_followed_the_click(&fixture);
 }
 
 #[tokio::test]

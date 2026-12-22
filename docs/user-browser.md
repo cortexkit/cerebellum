@@ -139,18 +139,26 @@ Sometimes a click, key press or typing was sent, but its effect can't be
 confirmed. This happens, for example, when the page replaces an embedded frame
 during the click. The reply then says `outcome_unknown`, and the action must not
 simply be repeated. Browser and Computer Use reads the page once and adds it to
-that reply, so the Fonso can see what the page shows now. This read doesn't prove
-that the action worked, and the outcome stays `outcome_unknown`.
+that reply, so the Fonso can see what the page shows now. The page is read right
+after the action, at most two seconds later, so it may not show the effect yet. An
+unchanged page doesn't prove that nothing happened, and a page can say anything
+about itself. The outcome stays `outcome_unknown`. If the page doesn't show what
+happened, the Fonso must not repeat the action; it reads the page again.
 
-The read uses only the site permissions the action already had. It sends no
-input, shows no permission card and doesn't bring Chrome to the front.
+Like a snapshot, the read shows a site only if a current permission of the same
+Fonso covers it. That can be a different permission from the one the action used.
+The read sends no input, shows no permission card and doesn't bring Chrome to the
+front.
 Unapproved embedded sites are named, not shown. The Fonso can act on the controls
 listed there; controls from the older snapshot stay refused if the page changed.
 
 The reply has no page when:
 
-- you used the tab after the Fonso's last snapshot
-- the guard blocked a page from loading
+- you used the tab after the Fonso's last snapshot, or opened another page in it.
+  If Chrome doesn't show whether you or the page itself opened it, it counts as you
+- the guard blocked the tab's page from loading, or the reply says that it blocked
+  another load. If a field also lost focus, the reply names that problem instead
+  of a blocked embedded page or popup, and can still show the tab's approved page
 - the tab was returned, moved out of the group or closed, or the extension
   reconnected
 - the action was cancelled or its time was nearly up
@@ -158,7 +166,8 @@ The reply has no page when:
 - the action opened a link in a new tab that didn't load
 - the read failed or took longer than two seconds
 
-The Fonso then needs a new snapshot before it decides what to do.
+The Fonso then needs a new snapshot before it decides what to do. A page that
+looks unchanged there is no reason to repeat the action either.
 
 ## Sign-in and confirmation
 

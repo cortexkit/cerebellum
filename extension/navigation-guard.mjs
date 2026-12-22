@@ -7,7 +7,7 @@ const strings = value => Array.isArray(value) && value.every(item => typeof item
 const suffixOf = (host, suffix) => host === suffix || host.endsWith(`.${suffix}`);
 export const isNavigationBlock = reason => ["navigation_blocked", "granted_navigation_blocked"].includes(reason);
 const GRANTED_BLOCK_REMEDY = "The navigation guard blocked this approved site, because Chrome can't match its approval exactly. Ask the person to open the page in Chrome and hand the tab over, then read the tab again.";
-const PRIVATE_BLOCK_REMEDY = "Chrome stopped a navigation. Read the tab again before retrying.";
+const PRIVATE_BLOCK_REMEDY = "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.";
 
 export class NavigationBlock extends Refusal {
   #block;

@@ -51,10 +51,12 @@ async function setup() {
     if (method === "Page.navigate") showPage(params.url);
     return result;
   };
-  const block = () => {
-    f.agent.popupNavigationRules.active = {};
+  // Our rules are active for `tabId` when Chrome reports the block.
+  const block = async ({ tabId = 2, origins = ["https://example.com"], prepare = () => {} } = {}) => {
+    const rules = await f.agent.popupNavigationRules.reserve(tabId, guardPolicy({ origins }));
+    prepare();
     showErrorPage("net::ERR_BLOCKED_BY_CLIENT");
-    f.agent.popupNavigationRules.active = null;
+    await rules.close();
   };
   const policy = guardPolicy({ origins: ["https://blocked.example"], settle: { ms: 250, quiet_ms: 60 } });
   const leave = () => f.run({ ...f.cdp([navigate]), navigation_guard: policy });
@@ -78,7 +80,7 @@ test("a tab leaves the error page of a blocked navigation once the site is appro
 
 test("reloading from Chrome also recovers the tab", async () => {
   const f = await setup();
-  f.block();
+  await f.block();
   await f.run(f.cdp([read]));
   f.showPage(blocked);
   await turn();
@@ -89,7 +91,7 @@ test("reloading from Chrome also recovers the tab", async () => {
 
 test("a page read says whether the error page came from a block", async () => {
   const f = await setup();
-  f.block();
+  await f.block();
   assert.equal((await f.run(f.cdp(metadata))).error_page, "blocked");
   // Stopping a new attempt leaves the same error page in place.
   f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 2, frameId: 0, url: blocked, error: "net::ERR_ABORTED" });
@@ -127,6 +129,51 @@ test("a block stays named when Chrome reports it after our rules are gone", asyn
   assert.equal((await f.run(f.cdp(metadata))).error_page, "not_loaded");
   f.showErrorPage("net::ERR_BLOCKED_BY_CLIENT");
   assert.equal((await f.run(f.cdp(metadata))).error_page, "not_loaded");
+});
+
+test("a site the person's own blocker stopped is not named as our block", async () => {
+  const f = await setup();
+  const cause = async () => (await f.run(f.cdp(metadata))).error_page;
+  // Our rules belong to another tab.
+  await f.block({ tabId: 1 });
+  assert.equal(await cause(), "not_loaded");
+  // They belong to this tab, but allow the site.
+  await f.block({ origins: ["https://blocked.example"] });
+  assert.equal(await cause(), "not_loaded");
+  // This tab is a popup of theirs, opened after the plan ended.
+  await f.block({ tabId: 1, prepare: () => {
+    f.tabs.tabs.set(1, f.record);
+    f.chrome.webNavigation.onCreatedNavigationTarget.emit({ sourceTabId: 1, tabId: 2 });
+    f.tabs.tabs.delete(1);
+  } });
+  assert.equal(await cause(), "blocked");
+});
+
+test("a page the person loaded while navigation waited for the rules is not replaced", async () => {
+  const sent = f => f.chrome.calls.some(call => call[2] === "Page.navigate");
+  // Another action still holds the rules when the person reloads the page.
+  let f = await setup();
+  f.showErrorPage("net::ERR_BLOCKED_BY_CLIENT");
+  const held = await f.agent.popupNavigationRules.reserve(1, guardPolicy());
+  let leaving = f.leave();
+  for (let i = 0; i < 20; i++) await turn();
+  f.showPage(blocked);
+  await held.close();
+  await assert.rejects(leaving, { reason: "observer_unavailable" });
+  assert.equal(sent(f), false);
+
+  // The reload finishes during the last group check before sending.
+  f = await setup();
+  f.showErrorPage("net::ERR_BLOCKED_BY_CLIENT");
+  const { query } = f.chrome.tabs;
+  f.chrome.tabs.query = async options => {
+    const members = await query(options);
+    if (options.groupId !== undefined && f.agent.popupNavigationRules.active?.groupMembers) f.showPage(blocked);
+    return members;
+  };
+  leaving = f.leave();
+  await assert.rejects(leaving, { reason: "observer_unavailable" });
+  assert.equal(sent(f), false);
 });
 
 test("only an error page is exempt: an unobserved website still refuses navigation", async () => {

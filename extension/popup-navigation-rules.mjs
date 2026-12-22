@@ -1,6 +1,6 @@
 import { Refusal } from "./errors.mjs";
 import { domainAllow, EXACT_GRANT_PRIORITY, publicSiteRules } from "./dnr-grants.mjs";
-import { policyLevel } from "./navigation-guard.mjs";
+import { navigationMatcher, policyLevel } from "./navigation-guard.mjs";
 
 const unavailable = () => new Refusal("cdp_error", "reload the CortexKit extension in chrome://extensions and read again");
 export const navigationGuardBusy = () => new Refusal("navigation_guard_busy",
@@ -151,11 +151,28 @@ class Scope {
     this.domains = byMethod(load.domains, action.domains);
     this.publicSites = (load.public_sites || action.public_sites) && policy.public_sites;
     this.publicMethods = methodCondition(load.public_sites, action.public_sites);
+    // Chrome's rules match these exactly, unlike public sites.
+    this.named = [load, action].map(level => navigationMatcher({ ...level, public_sites: undefined }));
     // A granted popup can immediately initiate a new navigation without a
     // debugger attached to its tab. Guard its host before the opener can run.
     this.hosts = new Set([...this.origins.map(([origin]) => webHost(origin)), ...this.domains.map(([domain]) => dnrHost(domain))]);
     this.ids = [];
     this.pending = owner.ready;
+  }
+
+  // The rules cover popups of popups too, also after the plan has ended.
+  notePopup(openerTabId, tabId) {
+    if (openerTabId === this.tabId || this.popupTabs.has(openerTabId)) this.popupTabs.add(tabId);
+  }
+
+  // Whether these rules can have blocked a page load of `url` in `tabId`.
+  // Other tabs in the Agent group are covered as well, but a block there is
+  // not about this action. Chrome doesn't name the request's method, so only
+  // a site approved for every method is ruled out.
+  couldBlock(tabId, url) {
+    if (tabId !== this.tabId && !this.popupTabs.has(tabId)) return false;
+    const origin = webOrigin(url);
+    return !!origin && !this.named.every(covers => covers(new URL(origin)));
   }
 
   enqueue(work) {
