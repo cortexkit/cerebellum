@@ -388,6 +388,15 @@ impl Call<'_> {
             .as_str()
             .expect("validated operation name");
         audit.operation = Some(action.to_owned());
+        let version = AbilityVersion::from_package(package);
+        let row = grant
+            .row
+            .filter(|row| row.covers(&version.reach, version.acts));
+        if version.reach.mail_address && row.is_none() {
+            // Approval cards cannot take a typed address. Only settings can
+            // turn on this ability.
+            return Err(grant_required());
+        }
         let command = package
             .commands()
             .iter()
@@ -408,11 +417,7 @@ impl Call<'_> {
             values::prepare(package, operation, request.input, self.deadline)?
         };
 
-        let version = AbilityVersion::from_package(package);
-        let (row, stamp) = match grant
-            .row
-            .filter(|row| row.covers(&version.reach, version.acts))
-        {
+        let (row, stamp) = match row {
             Some(row) => (Box::new(row), grant.stamp),
             None if self.facts.flow_id.is_some() => return Err(grant_required()),
             None => {

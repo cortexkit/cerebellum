@@ -462,6 +462,33 @@ async fn flow_miss_has_settings_remedy_and_never_touches_a_source() {
 }
 
 #[tokio::test]
+async fn mail_address_miss_on_an_attended_route_points_to_settings_without_a_card() {
+    if option_env!("CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION")
+        .is_none_or(|key| key.trim().is_empty())
+    {
+        return;
+    }
+    let fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
+    fixture.head();
+    let (kind, reply) = fixture
+        .call(
+            CHANNEL,
+            crate::ability::MAIL_ADDRESS,
+            "messages.list",
+            json!({}),
+            None,
+        )
+        .await;
+    assert_eq!(kind, FrameType::Response);
+    assert_eq!(
+        reply,
+        json!({"outcome":"ability_grant_required", "remedy":"Turn on this ability in this Fonso's settings."})
+    );
+    assert!(fixture.source.steps.lock().unwrap().is_empty());
+    assert_eq!(fixture.service.opens(), 0);
+}
+
+#[tokio::test]
 async fn capability_scope_denial_precedes_the_grants_store() {
     let fixture = Fixture::new(None);
     fixture.bind(
