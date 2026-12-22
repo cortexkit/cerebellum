@@ -609,6 +609,19 @@ where
     )
 }
 
+/// Whether a press that didn't complete may still have reached the
+/// application, by its reply. Saying "not sent" of such a press makes an agent
+/// repeat it, which can send an email twice.
+fn press_may_have_landed(reply: &Value) -> bool {
+    match reply["outcome"].as_str() {
+        Some("dispatch_outcome_unknown") => true,
+        Some("audit_unavailable") => reply["reason"] == "outcome_not_recorded",
+        // The application was asked and answered with an error.
+        Some("no_press_action") => reply["reason"] == "press_refused",
+        _ => false,
+    }
+}
+
 /// The refusal of a batch step that would have had to ask the person while
 /// the application was in front.
 fn step_needs_wait_reply() -> Value {
@@ -937,7 +950,11 @@ where
             }
             if !journaled {
                 if let Some(last) = replies.last_mut() {
-                    *last = audit_unavailable_reply(report.steps_pressed > 0);
+                    // The count holds only presses that completed, so it misses
+                    // one that closed its own window before the application
+                    // answered.
+                    let sent = report.steps_pressed > 0 || press_may_have_landed(last);
+                    *last = audit_unavailable_reply(sent);
                 }
                 if attempted == 1 {
                     line = None;
