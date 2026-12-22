@@ -64,6 +64,25 @@ async fn release_tab_shares_the_head_claim_but_refuses_a_foreign_session() {
     );
 }
 
+/// A program that shows the person a tab goes on at once. No late answer
+/// follows in their Chrome, so a held reply would park the program for good.
+#[tokio::test]
+async fn a_program_goes_on_after_presenting_a_tab() {
+    for held in [true, false] {
+        let fixture = Fixture::new();
+        let tab = fixture.claim(1).await;
+        bind_run(&fixture, held).await;
+        for (action, outcome) in [("present", "presented"), ("resume", "resumed")] {
+            let args = json!({"browser":"user","action":action,"tab":tab});
+            let reply = fixture
+                .finish(start_run(&fixture, args, Some(action)))
+                .await;
+            assert_eq!(reply.get("held"), None, "{reply}");
+            assert_eq!(structured(&reply)["outcome"], outcome, "{reply}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn program_page_reads_unfold_with_large_default_and_explicit_lower_cap() {
     let fixture = Fixture::new();
