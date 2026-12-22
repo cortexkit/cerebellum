@@ -1554,6 +1554,16 @@ fn an_application_name_is_shown_as_one_visible_line() {
     assert!(name.len() <= cerebellum_ability::label::MAX_APP_NAME_BYTES);
     assert!(name.starts_with("Notes Notes"));
     assert!(name.ends_with('…'), "{name}");
+
+    // Nothing the application is known by can be seen.
+    let hidden = Arc::new(TwoSources::new("\u{200b}", Ok(None)));
+    let management = ManagementPlane::new(Arc::new(hidden));
+    let mut grant = TwoSources::grant();
+    grant.bundle_identity = "\u{2060}".into();
+    assert_eq!(
+        management.application_name(&grant),
+        "an app without a readable name"
+    );
 }
 
 #[tokio::test]

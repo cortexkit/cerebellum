@@ -19,6 +19,10 @@ pub const MAX_LABEL_BYTES: usize = 200;
 /// whole card refused.
 pub const MAX_APP_NAME_BYTES: usize = 120;
 
+/// What an application is called when neither its name nor its identity shows
+/// anything, so that a card never asks about a blank.
+pub const UNNAMED_APP: &str = "an app without a readable name";
+
 /// Characters that end or break a line, or that the service refuses.
 fn breaks_line(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
@@ -116,11 +120,11 @@ pub fn clean_app_name(name: &str) -> Option<String> {
 }
 
 /// [`clean_app_name`], or the application's identity when nothing visible is
-/// left of the name.
+/// left of the name, or [`UNNAMED_APP`] when that shows nothing either.
 pub fn app_name_or_identity(name: &str, identity: &str) -> String {
     clean_app_name(name)
         .or_else(|| clean_app_name(identity))
-        .unwrap_or_else(|| identity.to_owned())
+        .unwrap_or_else(|| UNNAMED_APP.to_owned())
 }
 
 /// The same for a description that already joins the application's name, itself
@@ -130,7 +134,7 @@ pub fn app_name_or_identity(name: &str, identity: &str) -> String {
 pub fn app_description_or_identity(description: &str, identity: &str) -> String {
     clean_app_description(description)
         .or_else(|| clean_app_description(identity))
-        .unwrap_or_else(|| identity.to_owned())
+        .unwrap_or_else(|| UNNAMED_APP.to_owned())
 }
 
 /// The description itself, or `None` when nothing visible is left of it.
@@ -296,6 +300,11 @@ mod tests {
             "com.example .x"
         );
         assert_eq!(app_description_or_identity("\u{200b}", identity), identity);
+        for hidden in ["", "\u{200b}", "\u{202e}\n"] {
+            let unnamed = "an app without a readable name";
+            assert_eq!(app_name_or_identity("\u{200b}", hidden), unnamed);
+            assert_eq!(app_description_or_identity(hidden, hidden), unnamed);
+        }
         let facts = format!(
             "Editor\u{202e} (published by {})",
             "Someone ".repeat(40).trim()

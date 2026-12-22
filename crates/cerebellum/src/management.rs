@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cerebellum_ability::label::clean_app_name;
+use cerebellum_ability::label::{clean_app_name, UNNAMED_APP};
 use cerebellum_computer::app_state::session::AppStateSessions;
 use cerebellum_computer::platform::{ProcessGrant, TargetCandidate, TargetResolution};
 use serde_json::{json, Value};
@@ -1125,7 +1125,8 @@ impl ManagementPlane {
 
     /// What the person sees an application called, on approval cards and in
     /// replies: its running name, the name the window server lists when the
-    /// running name shows nothing, or its bundle identity when neither does.
+    /// running name shows nothing, its bundle identity when neither does, or
+    /// [`UNNAMED_APP`] when that shows nothing as well.
     ///
     /// The application chooses its names, so the result is always cleaned to
     /// one visible line. A check that must recognise a name uses
@@ -1138,7 +1139,7 @@ impl ManagementPlane {
                     .and_then(|name| clean_app_name(&name))
             })
             .or_else(|| clean_app_name(&grant.bundle_identity))
-            .unwrap_or_else(|| grant.bundle_identity.clone())
+            .unwrap_or_else(|| UNNAMED_APP.to_owned())
     }
 
     /// Every name this process goes by now, exactly as its sources give them,
