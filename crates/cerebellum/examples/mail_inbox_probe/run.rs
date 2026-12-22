@@ -17,7 +17,7 @@ use cerebellum_macos::apple_mail::inbox_probe::{
 use cerebellum_macos::apple_mail::{open_events_for_attended_check, MailError, MailProcess};
 
 use crate::decode::{self, Reply, Value};
-use crate::guard::{only_the_made_up_account, ADDRESS};
+use crate::guard::{held_back, only_the_made_up_account, ADDRESS};
 use crate::ids::{self, Ids};
 use crate::order::{direction, newest_end, End, Tag};
 use crate::stats;
@@ -34,12 +34,18 @@ const LONGEST_MEASUREMENT: Duration = Duration::from_secs(120);
 /// AppleEvent timeout, as Mail's side or the event manager reports it.
 const TIMED_OUT: i32 = -1712;
 
+/// How long to watch what Mail does after it didn't answer the first question.
+const WATCHING: Duration = Duration::from_secs(20);
+
 const REFUSED: u8 = 2;
+/// mail-kit.sh stops at this instead of starting Mail again.
+const PERMISSION_ASKED: u8 = 3;
 const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.log COMMAND
   accounts                       check that only the made-up account exists
   wait-synced COUNT SECONDS      wait until Mail shows the whole inbox
   measure                        all speed measurements
   parallel                       one mail for each event, several events at a time
+  filters                        what Mail's own filters over the inbox cost
   order                          how Mail orders the inbox
   save-ids NAME                  remember the ids of the newest and oldest mails
   compare-ids NAME               compare them with the ids now
@@ -52,6 +58,8 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
 pub enum Stop {
     /// Nothing was asked, or only what the refusal names.
     Refused(String),
+    /// macOS waits for a person to allow the events, so none reaches Mail.
+    PermissionAsked,
     Failed(String),
 }
 
@@ -71,6 +79,12 @@ pub fn run() -> ExitCode {
     let (code, text) = match checked_run() {
         Ok(()) => return ExitCode::SUCCESS,
         Err(Stop::Refused(text)) => (ExitCode::from(REFUSED), format!("REFUSED: {text}")),
+        Err(Stop::PermissionAsked) => (
+            ExitCode::from(PERMISSION_ASKED),
+            "FAILED: Mail gets no questions, and macOS is probably asking on the screen whether \
+             this program may control Mail"
+                .into(),
+        ),
         Err(Stop::Failed(text)) => (ExitCode::FAILURE, format!("FAILED: {text}")),
     };
     let _ = writeln!(io::stderr(), "{text}");
@@ -108,6 +122,7 @@ fn checked_run() -> Outcome<()> {
         },
         ["measure"] => Step::Measure,
         ["parallel"] => Step::Parallel,
+        ["filters"] => Step::Filters,
         ["order"] => Step::Order,
         ["save-ids", name] => match id_file(name) {
             Some(path) => Step::SaveIds(path),
@@ -137,12 +152,14 @@ fn checked_run() -> Outcome<()> {
         Err(error) => return failed(format!("Mail could not be identified: {error:?}")),
     };
     let mut probe = Probe { process, report };
+    probe.events_reach_mail()?;
     probe.only_the_made_up_account()?;
     match command {
         Step::Accounts => Ok(()),
         Step::WaitSynced(count, limit) => probe.wait_synced(count, limit),
         Step::Measure => probe.measure_all(),
         Step::Parallel => probe.measure_parallel(),
+        Step::Filters => probe.measure_filters(),
         Step::Order => probe.describe_order(),
         Step::SaveIds(path) => probe.save_ids(&path),
         Step::CompareIds(path) => probe.compare_ids(&path),
@@ -159,6 +176,7 @@ enum Step<'a> {
     WaitSynced(usize, Duration),
     Measure,
     Parallel,
+    Filters,
     Order,
     SaveIds(PathBuf),
     CompareIds(PathBuf),
@@ -196,19 +214,24 @@ pub fn reply(raw: RawValue) -> Reply {
 }
 
 /// The outcome of one run, which is one event or several one after another.
-struct Run {
+pub struct Run {
     elapsed: Duration,
     bytes: usize,
-    result: Result<Vec<Value>, MailError>,
+    pub result: Result<Vec<Value>, MailError>,
 }
 
 impl Run {
     fn hit_deadline(&self) -> bool {
-        matches!(
-            self.result,
-            Err(MailError::Transport(TIMED_OUT) | MailError::Reply(TIMED_OUT) | MailError::Expired)
-        )
+        self.result.as_ref().is_err_and(|error| late(*error))
     }
+}
+
+/// Whether an event failed because its answer didn't come in time.
+pub fn late(error: MailError) -> bool {
+    matches!(
+        error,
+        MailError::Transport(TIMED_OUT) | MailError::Reply(TIMED_OUT) | MailError::Expired
+    )
 }
 
 /// All runs of one measurement.
@@ -241,7 +264,7 @@ const ALL_FIELDS: [(MailField, &str); 7] = [
 const DECIDING_FIELDS: [MailField; 3] = [MailField::Id, MailField::To, MailField::Cc];
 
 /// Check that a range answer holds one usable entry for each mail.
-fn range_answer(field: MailField, value: &Value, mails: usize) -> Result<(), String> {
+pub fn range_answer(field: MailField, value: &Value, mails: usize) -> Result<(), String> {
     match field {
         MailField::Id => decode::mail_ids(value, mails).map(drop),
         MailField::MessageId | MailField::Headers | MailField::Text => {
@@ -282,7 +305,7 @@ impl Probe {
         Ok(writeln!(self.report, "{}", text.as_ref())?)
     }
 
-    fn run_once(&self, questions: &[Question<'_>], deadline: Duration) -> Run {
+    pub fn run_once(&self, questions: &[Question<'_>], deadline: Duration) -> Run {
         let mut run = Run {
             elapsed: Duration::ZERO,
             bytes: 0,
@@ -315,6 +338,26 @@ impl Probe {
             )),
             Err(error) => failed(format!("Mail did not answer {question:?}: {error:?}")),
         }
+    }
+
+    /// Refuse to go on when macOS holds the events back to ask for permission.
+    /// Any other problem is left to the first question that needs its answer.
+    fn events_reach_mail(&self) -> Outcome<()> {
+        let unanswered = |patience| {
+            let answer = self.process.ask(Question::AppName, patience);
+            answer.result.is_err_and(late)
+        };
+        if !unanswered(PATIENT) {
+            return Ok(());
+        }
+        let (started, before) = (Instant::now(), self.process.processor_time());
+        let still = unanswered(WATCHING);
+        let worked = self.process.processor_time().zip(before);
+        let worked = worked.map(|(now, before)| now.saturating_sub(before));
+        if still && held_back(started.elapsed(), worked) {
+            return Err(Stop::PermissionAsked);
+        }
+        Ok(())
     }
 
     fn only_the_made_up_account(&self) -> Outcome<()> {
@@ -794,7 +837,7 @@ impl Probe {
         ])
     }
 
-    fn newest_position(&mut self, count: usize) -> Outcome<End> {
+    pub fn newest_position(&mut self, count: usize) -> Outcome<End> {
         let [first, last] = self.both_ends(count)?.map(|end| numbers(&end));
         if first.is_empty() && last.is_empty() {
             return failed("no mail in the inbox comes from the made-up server");
@@ -937,7 +980,7 @@ fn numbers(listed: &[Listed]) -> Vec<u32> {
         .collect()
 }
 
-fn newest_range(count: usize, newest: End, size: usize) -> Outcome<Mails> {
+pub fn newest_range(count: usize, newest: End, size: usize) -> Outcome<Mails> {
     match newest {
         End::First => range(1, size),
         End::Last => range(count + 1 - size, count),

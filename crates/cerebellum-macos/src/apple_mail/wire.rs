@@ -18,6 +18,9 @@ pub(super) const ADDRESS: Code = code(b"radd");
 pub(super) const TO: Code = code(b"trcp");
 pub(super) const CC: Code = code(b"crcp");
 pub(super) const BCC: Code = code(b"brcp");
+/// The class that the To, Cc and Bcc recipients share.
+#[cfg(feature = "desk-probe")]
+pub(super) const RECIPIENT: Code = code(b"rcpt");
 pub(super) const ATTACHMENT: Code = code(b"attc");
 pub(super) const SAVE: (Code, Code) = (code(b"core"), code(b"save"));
 pub(super) const SEND: (Code, Code) = (code(b"emsg"), code(b"send"));
@@ -107,6 +110,16 @@ pub(super) fn count(pid: i32, subject: Desc, class: Code) -> Result<Desc, i32> {
     let mut ae = subject_event(pid, CORE, COUNT, subject)?;
     ae.put(OBJECT_CLASS, &Desc::tagged(TYPE, class)?)?;
     Ok(ae)
+}
+
+/// Counts the objects that `subject` names, not what is in them. `each` is the
+/// class of objects to count, for an application that needs to be told.
+#[cfg(feature = "desk-probe")]
+pub(super) fn count_named(pid: i32, subject: Desc, each: Option<Code>) -> Result<Desc, i32> {
+    match each {
+        Some(class) => count(pid, subject, class),
+        None => subject_event(pid, CORE, COUNT, subject),
+    }
 }
 
 fn create(pid: i32, kind: Code, properties: Desc) -> Result<Desc, i32> {

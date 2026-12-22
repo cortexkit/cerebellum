@@ -1,6 +1,8 @@
 //! Decides whether the probe may send. It says yes only when Mail itself has
 //! just confirmed that everything is made up and stays on this computer.
 
+use std::time::Duration;
+
 use crate::decode::{self, shape, Value};
 
 /// The only address Mail may have. It is fixed here rather than an argument,
@@ -40,6 +42,13 @@ pub fn only_the_made_up_account(ids: &Value, addresses: Option<&Value>) -> bool 
     let addresses = addresses.and_then(decode::addresses).unwrap_or_default();
     decode::texts(ids, 1).is_ok()
         && matches!(&addresses[..], [only] if only.eq_ignore_ascii_case(ADDRESS))
+}
+
+/// Whether macOS holds an event back until a person answers its question about
+/// the permission. Mail then never gets the event, so nothing answers it and
+/// Mail does next to nothing, while a Mail that is only slow works all the time.
+pub fn held_back(unanswered_for: Duration, mail_worked: Option<Duration>) -> bool {
+    mail_worked.is_some_and(|worked| worked < unanswered_for / 20)
 }
 
 /// Everything except the recipients. A refusal never quotes an address or a
@@ -197,6 +206,16 @@ mod tests {
         assert!(LAB.contains(&format!("\nHOST = \"{SMTP_HOST}\"\n")));
         assert!(LAB.contains(&format!("\nSMTP_PORT = {SMTP_PORT}\n")));
         assert!(LAB.contains(&format!("\nADDRESS = \"{ADDRESS}\"\n")));
+    }
+
+    #[test]
+    fn only_a_mail_that_rests_without_answering_means_that_macos_asks() {
+        let waited = Duration::from_secs(20);
+        assert!(held_back(waited, Some(Duration::ZERO)));
+        assert!(held_back(waited, Some(Duration::from_millis(900))));
+        assert!(!held_back(waited, Some(Duration::from_secs(1))));
+        assert!(!held_back(waited, Some(Duration::from_secs(19))));
+        assert!(!held_back(waited, None));
     }
 
     #[test]

@@ -50,6 +50,7 @@ start_report() {
   mkdir -m 700 "$scratch" || refuse "cannot make $scratch"
   trap cleanup EXIT
   trap 'exit 130' INT TERM
+  note "Kit folder: $kit"
 }
 
 # Progress goes to the screen and results to the report.
@@ -146,12 +147,20 @@ open_mail() {
 # Mail can start before macOS has handed it the account. It then lists none and
 # keeps saying so until it is started again. The probe refuses to ask such a
 # Mail anything more, even to quit, so it is ended here.
+# Starting Mail again doesn't help when macOS holds the questions back, which the
+# probe reports with status 3: macOS asks for the permission of each new path of
+# the probe, and only a person at the screen can answer.
 check_account() {
-  local try
+  local try status
   for try in 1 2 3 4 5; do
-    if probe accounts; then
+    probe accounts
+    status=$?
+    if [ "$status" = 0 ]; then
       mail_checked=yes
       return
+    fi
+    if [ "$status" = 3 ]; then
+      stop "Mail did not answer and did nothing meanwhile, so macOS is probably asking for permission on the screen: click Allow there, or put the kit into the folder where it was allowed before, and start this script again"
     fi
     [ "$try" -lt 5 ] || break
     progress "Mail does not list the made-up account yet, starting it again"

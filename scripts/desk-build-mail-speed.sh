@@ -47,6 +47,8 @@ printf '\nKit: %s\n' "$desk_dir"
 desk_signature_lines "$desk_dir/mail_inbox_probe"
 printf '\nCopy the folder to the test Mac and run there, at its own screen:\n'
 printf '  ./%s/run-mail-speed.sh\n' "$(basename -- "$desk_dir")"
-printf 'With the account that --keep-account leaves there, this one needs nobody:\n'
+printf 'With the account that --keep-account leaves there, these need nobody, as long\n'
+printf 'as macOS has already allowed the probe in this same folder:\n'
+printf '  ./%s/run-mail-speed.sh --only filters\n' "$(basename -- "$desk_dir")"
 printf '  ./%s/run-mail-reply.sh\n' "$(basename -- "$desk_dir")"
 printf 'They refuse on a Mac that is not a virtual machine.\n'
