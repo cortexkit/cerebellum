@@ -87,6 +87,7 @@ impl Args {
 
 /// Whether the person approved this run and gave it a private folder. The other
 /// attended Mail program asks here too, so both accept the same conditions.
+#[cfg(not(test))]
 pub fn attended_run_ready() -> bool {
     approved(env::var_os("CK_DESK_PROBE_APPROVED"))
         && scratch_ready(
