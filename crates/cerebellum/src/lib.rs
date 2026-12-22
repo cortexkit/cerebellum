@@ -151,6 +151,8 @@ pub mod login_capture;
 mod login_fill_consent;
 pub mod login_import;
 mod mail_handoffs;
+#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+mod mail_rule_save;
 pub mod management;
 mod management_bounds;
 pub mod manifest;

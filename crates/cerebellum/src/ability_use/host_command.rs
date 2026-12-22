@@ -167,6 +167,8 @@ pub(super) async fn invoke(
     let send = matches!(&args, CommandArgs::MailSend(_)).then(|| mail::SendServices::new(call));
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     let review_id = send.as_ref().map(|send| Arc::clone(&send.review_id));
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    let card_rule = send.as_ref().map(|send| Arc::clone(&send.card_rule));
     let context = Context {
         key: call.ingress.key.map(str::to_owned),
         deadline: call.deadline,
@@ -217,6 +219,8 @@ pub(super) async fn invoke(
                 residual_message: outcome.residual_message(),
                 #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
                 review_id: review_id.and_then(|id| id.get().cloned()),
+                #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+                card_rule: card_rule.and_then(|rule| rule.get().cloned()),
                 ..worker_audit
             };
             let recorded = worker_audit
@@ -226,13 +230,19 @@ pub(super) async fn invoke(
             outcome.reply(recorded)
         })
         .await;
-    match reply {
+    #[allow(unused_mut, reason = "only a build with the Mail worker changes it")]
+    let mut reply = match reply {
         Ok(reply) => reply,
         // A failed worker cannot say a write never happened after it marked
         // the witness. Report the unknown effect even without its audit row.
         Err(_) if call.gate.witness.committed() => Outcome::Uncertain.reply(false),
         Err(_) => Err(refusal("internal_error")),
+    };
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    if let Ok(body) | Err(Failure::Reply(body)) = &mut reply {
+        call.gate.rule_save.disclose(body);
     }
+    reply
 }
 
 async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {

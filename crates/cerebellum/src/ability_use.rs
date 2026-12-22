@@ -788,6 +788,9 @@ struct Audit {
     grant: Option<KeptGrant>,
     residual_message: bool,
     review_id: Option<String>,
+    /// The rule that the answer to this call's Mail card asked for: its id and
+    /// where it came from. Its addresses stay out of the audit.
+    card_rule: Option<(String, &'static str)>,
     setup_feature: Option<crate::permission_setup::Feature>,
 }
 
@@ -825,6 +828,10 @@ impl Audit {
         }
         if let Some(review_id) = &self.review_id {
             detail["review_id"] = json!(review_id);
+        }
+        if let Some((id, source)) = &self.card_rule {
+            detail["rule_id"] = json!(id);
+            detail["rule_source"] = json!(source);
         }
         if self.residual_message {
             detail["residual_message"] = json!(true);

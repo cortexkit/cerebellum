@@ -240,6 +240,9 @@ pub(crate) struct Fixture {
     #[cfg(test)]
     reviewed: Option<bool>,
     pub(crate) self_id: Option<email_rules::ComputerId>,
+    /// What this computer's id is from now on, in place of `self_id`.
+    #[cfg(test)]
+    pub(crate) self_now: std::sync::Mutex<Option<Option<email_rules::ComputerId>>>,
     #[cfg(test)]
     read: Option<accounts::TestRead>,
 }

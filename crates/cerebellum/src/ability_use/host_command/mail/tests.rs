@@ -72,6 +72,8 @@ pub(crate) enum Change {
     AliasAdded,
     AliasMoved,
     DisableAccount,
+    /// The disabled second account has the sender's address too.
+    AddressInDisabledAccount,
     EnableSecondAccount,
     /// Something is in the message's content, which must stay empty.
     Content,
@@ -118,6 +120,8 @@ pub(crate) struct Fake {
     contexts: Arc<Mutex<Vec<Arc<crate::TerminalArbiter>>>>,
     ids: Arc<AtomicUsize>,
     single_address: bool,
+    /// No other account has the sender's address, so a rule can be saved.
+    sole_owner: bool,
     sender: Arc<Mutex<Option<String>>>,
     pub(crate) hook: Option<Hook>,
     #[cfg(test)]
@@ -136,6 +140,20 @@ impl Fake {
             single_address: true,
             ..Self::default()
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sole_owner() -> Self {
+        Self {
+            sole_owner: true,
+            ..Self::default()
+        }
+    }
+
+    /// Leave the sender's account with its one address.
+    #[cfg(test)]
+    pub(crate) fn only_address(&mut self) {
+        self.single_address = true;
     }
 
     #[cfg(test)]
@@ -384,7 +402,10 @@ impl Adapter for Driver {
             Account {
                 id: "second-account-id".into(),
                 enabled: moved || enabled_second,
-                addresses: vec![if enabled_second {
+                addresses: vec![if enabled_second
+                    || (self.fake.sole_owner
+                        && !matches!(change, Some(Change::AddressInDisabledAccount)))
+                {
                     "second@example.net"
                 } else {
                     "From@example.net"

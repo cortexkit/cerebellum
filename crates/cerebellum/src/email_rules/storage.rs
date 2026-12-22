@@ -213,6 +213,26 @@ impl Storage {
         Err(AddError::SaveUnconfirmed)
     }
 
+    /// Whether a save can be expected to work, without writing anything. Used
+    /// before the person is offered to save a rule; a save can still fail.
+    pub(super) fn writable(&self) -> bool {
+        match self {
+            Self::Memory => true,
+            Self::Unavailable => false,
+            Self::Filesystem { path, floor, .. } => {
+                crate::permission_files::check(path).is_ok()
+                    && crate::permission_files::check(&pending_path(path)).is_ok()
+                    && floor.path().is_some_and(|floor| read_floors(floor).is_ok())
+                    // The first save creates the folder.
+                    && path
+                        .ancestors()
+                        .skip(1)
+                        .find(|folder| folder.exists())
+                        .is_some_and(may_create_files)
+            }
+        }
+    }
+
     pub(super) fn sync_present_store(&self) -> Result<(), Error> {
         match self {
             Self::Filesystem { path, .. } if cfg!(unix) => {
@@ -222,6 +242,18 @@ impl Storage {
             Self::Unavailable => Err(Error::Unavailable),
         }
     }
+}
+
+#[cfg(unix)]
+fn may_create_files(directory: &Path) -> bool {
+    use rustix::fs::{access, Access};
+    access(directory, Access::WRITE_OK | Access::EXEC_OK).is_ok()
+}
+
+/// Mail runs only on macOS. Elsewhere a save finds out.
+#[cfg(not(unix))]
+fn may_create_files(directory: &Path) -> bool {
+    directory.is_dir()
 }
 
 fn pending_path(path: &Path) -> PathBuf {

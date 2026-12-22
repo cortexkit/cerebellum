@@ -1,9 +1,11 @@
-use cerebellum_ability::app_command::address_eq;
 use serde::Serialize;
 use serde_json::json;
 use tokio::time::Instant;
 
-use crate::{email_rules::ReviewedAccount, Planes};
+use crate::{
+    email_rules::{LiveAccount, ReviewedAccount},
+    Planes,
+};
 
 use super::Failure;
 
@@ -19,30 +21,18 @@ pub(super) fn check_reviewed(
     reviewed: &[ReviewedAccount],
     accounts: &[MailAccount],
 ) -> Result<(), Failure> {
+    let live: Vec<_> = accounts
+        .iter()
+        .map(|account| LiveAccount {
+            id: &account.mail_account_id,
+            enabled: account.enabled,
+            addresses: &account.addresses,
+        })
+        .collect();
     let changed: Vec<_> = reviewed
         .iter()
         .filter_map(|entry| {
-            let live = accounts.iter().find(|account| {
-                account.mail_account_id == entry.mail_account_id && account.enabled
-            });
-            let addresses: Vec<_> = entry
-                .addresses
-                .iter()
-                .filter(|address| {
-                    !live.is_some_and(|account| {
-                        account
-                            .addresses
-                            .iter()
-                            .any(|candidate| address_eq(address, candidate))
-                    }) || accounts.iter().any(|account| {
-                        account.mail_account_id != entry.mail_account_id
-                            && account
-                                .addresses
-                                .iter()
-                                .any(|candidate| address_eq(address, candidate))
-                    })
-                })
-                .collect();
+            let addresses = entry.changed_addresses(&live);
             (!addresses.is_empty())
                 .then(|| json!({"mail_account_id": entry.mail_account_id, "addresses": addresses}))
         })

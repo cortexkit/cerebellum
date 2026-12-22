@@ -11,6 +11,7 @@ use super::matching::{Evaluation, Path, Refusal, SendScope};
 use super::*;
 use crate::grant_revokes::FirstDrain;
 
+mod from_card;
 mod recovery;
 
 const SELF_ID: &str = "0123456789abcdef0123456789abcdef";

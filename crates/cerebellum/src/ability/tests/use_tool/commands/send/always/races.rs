@@ -1,0 +1,208 @@
+use super::*;
+use crate::ability::MAIL_DRAFTS;
+
+const WITHDRAWALS: [&str; 5] = ["ability", "block", "block and unblock", "drain", "cancel"];
+
+async fn withdraw(f: &Fixture, writer: &mpsc::Sender<Frame>, what: &str) {
+    match what {
+        "ability" => drop(f.store().revoke(AGENT, MAIL_DRAFTS).unwrap().unwrap()),
+        "block" => drop(add(f, Effect::Block).await),
+        "block and unblock" => {
+            let block = add(f, Effect::Block).await;
+            let store = &f.planes.management.email_rules;
+            assert!(store.revoke(&block).await.unwrap());
+        }
+        "drain" => f.planes.management.agent_grants().revoke_drain.begin(),
+        "cancel" => cancel(f, writer).await,
+        "other computer" => {
+            let other = ComputerId::from_connected_devices_self("0".repeat(32)).unwrap();
+            *f.planes.management.email_fixture.self_now.lock().unwrap() = Some(Some(other));
+        }
+        "the rule" => {
+            let saved = rules(f).await.pop().unwrap();
+            let revoked =
+                crate::grant_revokes::mail_test_feed::revoke(&f.planes, &saved.rule_id).await;
+            assert_eq!(revoked["outcome"], "revoked");
+        }
+        _ => unreachable!("{what}"),
+    }
+}
+
+fn outcome(what: &str) -> &'static str {
+    match what {
+        "block" => "blocked_by_rule",
+        "cancel" => "cancelled",
+        _ => "withdrawn",
+    }
+}
+
+async fn allows(f: &Fixture) -> usize {
+    let rules = rules(f).await;
+    rules.iter().filter(|r| r.effect == Effect::Allow).count()
+}
+
+async fn paused(entering: &tokio::sync::Notify) {
+    tokio::time::timeout(HANG_GUARD, entering.notified())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_withdrawal_between_the_answer_and_the_save_prevents_both() {
+    for what in WITHDRAWALS.into_iter().chain(["other computer"]) {
+        let (fake, entering, release) = pause_at_pass(ReReadAccounts, 1);
+        let f = rig_with(&fake);
+        let asked = ask(&f, TO_ZOE).await;
+        f.service.then(
+            WITHDRAW,
+            Reply::Result(json!({"elicitation_id": "el_1", "state": "answered"})),
+        );
+        let record = always(&asked.card, "phone.json");
+        let (writer, mut outgoing) = asked.answer(record);
+        paused(&entering).await;
+        withdraw(&f, &writer, what).await;
+        release.send(()).unwrap();
+        let reply = receive(&mut outgoing).await.1;
+        assert_eq!(reply, json!({"outcome": outcome(what)}), "{what}");
+        let row = audited(&f).await;
+        assert_eq!(row["outcome"], outcome(what));
+        assert!(row.get("rule_id").is_none(), "{what}");
+        assert_eq!(allows(&f).await, 0, "{what}");
+        assert_eq!(fake.steps(), [Accounts, ReReadAccounts], "{what}");
+        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    }
+}
+
+/// The store's lock is held and the ability was just checked.
+#[tokio::test]
+async fn a_withdrawal_while_the_save_holds_the_rules_still_prevents_it() {
+    for what in ["ability", "drain", "cancel"] {
+        let mut fake = Fake::sole_owner();
+        let mut f = rig_with(&fake);
+        let management = Arc::clone(&f.planes.management);
+        let grants = Arc::clone(management.ability_grants.as_ref().unwrap());
+        let terminal: Arc<std::sync::OnceLock<Arc<TerminalArbiter>>> = Arc::default();
+        let stop = Arc::clone(&terminal);
+        drop(management);
+        let agents = Arc::clone(f.planes.management.agent_grants());
+        fake.checks.read_grant = Some(Arc::new(move || match what {
+            "ability" => drop(grants.revoke(AGENT, MAIL_DRAFTS).unwrap()),
+            "drain" => agents.revoke_drain.begin(),
+            _ => {
+                let _ = stop
+                    .get()
+                    .unwrap()
+                    .stop(crate::terminal_arbiter::TerminalCause::Cancelled);
+            }
+        }));
+        with_adapter(&mut f, fake.driver());
+        let asked = ask(&f, TO_ZOE).await;
+        assert!(terminal.set(fake.terminal()).is_ok());
+        f.service.then(
+            WITHDRAW,
+            Reply::Result(json!({"elicitation_id": "el_1", "state": "answered"})),
+        );
+        let record = always(&asked.card, "phone.json");
+        let (_writer, mut outgoing) = asked.answer(record);
+        let reply = receive(&mut outgoing).await.1;
+        assert_eq!(reply, json!({"outcome": outcome(what)}), "{what}");
+        assert!(audited(&f).await.get("rule_id").is_none());
+        assert!(rules(&f).await.is_empty(), "{what}");
+        assert_eq!(fake.steps(), [Accounts, ReReadAccounts], "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_block_that_waits_for_the_save_stops_the_send_and_keeps_the_rule() {
+    let mut fake = Fake::sole_owner();
+    let mut f = rig_with(&fake);
+    let (entered, holding) = oneshot::channel();
+    let (release, pause) = std::sync::mpsc::channel::<()>();
+    let first = Mutex::new(Some((entered, pause)));
+    fake.checks.read_grant = Some(Arc::new(move || {
+        if let Some((entered, pause)) = first.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            pause.recv_timeout(HANG_GUARD).unwrap();
+        }
+    }));
+    with_adapter(&mut f, fake.driver());
+    let asked = ask(&f, TO_ZOE).await;
+    let record = always(&asked.card, "phone.json");
+    let (_writer, mut outgoing) = asked.answer(record);
+    super::entered(holding).await;
+    let block = add(&f, Effect::Block);
+    tokio::pin!(block);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), block.as_mut())
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    block.await;
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(reply["outcome"], "blocked_by_rule", "{reply}");
+    assert_eq!(reply["rule_saved"], true);
+    assert_eq!(allows(&f).await, 1);
+    writes(&fake, 0);
+}
+
+#[tokio::test]
+async fn a_withdrawal_after_the_save_prevents_the_send_and_says_that_the_rule_was_saved() {
+    for (step, pass) in [(ReReadAccounts, 2), (SaveBeforeSend, 1), (FinalReadBack, 1)] {
+        for what in WITHDRAWALS.into_iter().chain(["the rule"]) {
+            // Once the send is marked, a cancel can't tell whether it went out.
+            if what == "cancel" && step == FinalReadBack {
+                continue;
+            }
+            let (fake, entering, release) = pause_at_pass(step, pass);
+            let f = rig_with(&fake);
+            let asked = ask(&f, TO_ZOE).await;
+            let record = always(&asked.card, "phone.json");
+            let (writer, mut outgoing) = asked.answer(record);
+            paused(&entering).await;
+            assert_eq!(allows(&f).await, 1);
+            withdraw(&f, &writer, what).await;
+            release.send(()).unwrap();
+            let reply = receive(&mut outgoing).await.1;
+            if what == "block and unblock" {
+                // The block is gone again and never was about this rule.
+                assert_eq!(reply["result"]["status"], "sent");
+                continue;
+            }
+            let mut expected = json!({
+                "outcome": outcome(what), "rule_saved": true, "message": SAVED_NOT_SENT,
+            });
+            // The arbiter answers a cancel without waiting for the worker,
+            // which only then knows about the draft.
+            if what != "cancel" {
+                expected["residual_message"] = json!(true);
+                expected["message"] = json!(format!("{SAVED_NOT_SENT} {DRAFT_LEFT}"));
+            }
+            assert_eq!(reply, expected, "{what} at {step:?}");
+            let row = audited(&f).await;
+            assert_eq!(row["outcome"], outcome(what));
+            assert_eq!(row["rule_source"], "card_answer");
+            let kept = usize::from(what != "the rule");
+            assert_eq!(allows(&f).await, kept, "{what} at {step:?}");
+            writes(&fake, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_after_the_mark_says_that_the_rule_was_saved_and_the_email_is_uncertain() {
+    let (fake, entering, release) = pause_at_pass(FinalReadBack, 1);
+    let f = rig_with(&fake);
+    let asked = ask(&f, TO_ZOE).await;
+    let record = always(&asked.card, "phone.json");
+    let (writer, mut outgoing) = asked.answer(record);
+    paused(&entering).await;
+    cancel(&f, &writer).await;
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(reply["outcome"], "dispatch_outcome_unknown");
+    assert_eq!(reply["rule_saved"], true);
+    assert_eq!(reply["message"], SAVED_UNCERTAIN);
+    release.send(()).unwrap();
+    assert_eq!(audited(&f).await["outcome"], "sent");
+    assert_eq!(allows(&f).await, 1);
+}

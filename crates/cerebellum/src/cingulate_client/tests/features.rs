@@ -21,6 +21,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
         "presence-only",
         "preview-only",
         "preview-once-only",
+        "option-presence-only",
         "other-module",
         "unknown",
         "malformed",
@@ -72,6 +73,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     "presence-only" => vec!["card-presence/v1".into()],
                     "preview-only" => vec!["transient-preview/v1".into()],
                     "preview-once-only" => vec!["transient-preview-once/v1".into()],
+                    "option-presence-only" => vec!["option-presence/v1".into()],
                     "unknown" => vec![
                         "consent-single-use/v10".into(),
                         "consent-no-expiry/v10".into(),
@@ -79,6 +81,8 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                         "consent-card-picks/v10".into(),
                         "card-presence/v10".into(),
                         "transient-preview-once/v10".into(),
+                        "option-presence/v10".into(),
+                        "option-presence".into(),
                         "answer-uptime/v10".into(),
                         "answer-uptime/v1-extra".into(),
                         "Answer-uptime/v1".into(),
@@ -91,6 +95,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                         "consent-card-picks/v1".into(),
                         "card-presence/v1".into(),
                         "transient-preview-once/v1".into(),
+                        "option-presence/v1".into(),
                         "answer-uptime/v1".into(),
                     ],
                     _ => vec![],
@@ -142,6 +147,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     card_picks: true,
                     card_presence: true,
                     transient_preview_once: false,
+                    option_presence: false,
                     deny_revoke_check: false,
                     answer_uptime: true,
                 }),
@@ -168,6 +174,10 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                 }),
                 "preview-once-only" => Some(CingulateFeatures {
                     transient_preview_once: true,
+                    ..Default::default()
+                }),
+                "option-presence-only" => Some(CingulateFeatures {
+                    option_presence: true,
                     ..Default::default()
                 }),
                 "absent" | "preview-only" | "no-cingulate-entry" | "undeclared"
@@ -316,6 +326,7 @@ async fn old_or_unknown_cingulate_receives_only_safe_options_and_records_only_sa
             card_picks: false,
             card_presence: false,
             transient_preview_once: false,
+            option_presence: false,
             deny_revoke_check: false,
             answer_uptime: false,
         }),
@@ -335,6 +346,7 @@ async fn supporting_cingulate_receives_the_full_card_and_records_danger_answers(
             card_picks: false,
             card_presence: false,
             transient_preview_once: false,
+            option_presence: false,
             deny_revoke_check: false,
             answer_uptime: false,
         }),
