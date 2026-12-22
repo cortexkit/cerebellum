@@ -19,6 +19,17 @@ test("MV3 module manifest pins the native host's independently derived extension
   assert.equal(manifest.content_scripts, undefined);
 });
 
+test("every icon the manifest names is a PNG of that size", async () => {
+  // Chrome refuses to load an extension that names a missing icon.
+  const icons = [...Object.entries(manifest.icons), ...Object.entries(manifest.action.default_icon)];
+  assert.ok(icons.length);
+  for (const [size, path] of icons) {
+    const png = await readFile(new URL(`../${path}`, import.meta.url));
+    assert.equal(png.toString("latin1", 1, 4), "PNG", path);
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [Number(size), Number(size)], path);
+  }
+});
+
 test("runtime function pins fail closed and use independently computed SHA-256", async () => {
   const declaration = "function() { return true; }";
   const digest = createHash("sha256").update(declaration).digest("hex");
