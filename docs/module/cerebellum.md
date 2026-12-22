@@ -106,7 +106,7 @@ If you set `/computer_use/app_use` to `foreground`, Fonsos bring apps to the fro
 
 ### Stop a Fonso
 
-- **Stop the Fonso's turn** in the CortexKit apps. Every browser or app action still in progress is cancelled. An action that hadn't started is dropped; one that may already have had an effect is reported as unknown, and the Fonso reads again before retrying.
+- **Stop the Fonso's turn** in the CortexKit apps. Every browser or app action still in progress is cancelled. An action that hadn't started is dropped; one that may already have had an effect is reported as unknown, and the Fonso reads again before retrying. When typing or key presses in a background app on macOS stop cleanly, the Fonso is also told how many key events were sent and whether a key may still be held.
 - **Touch the mouse or keyboard** to stop a takeover: once it sees your input it sends nothing further.
 - **Take your Chrome tab back** with the extension's toolbar button, or drag it out of the **Agent** group.
 - **Revoke an approval** in the CortexKit apps. Fonsos can also give up their own site approvals.
