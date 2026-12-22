@@ -27,6 +27,7 @@ pub(super) async fn read(
     before: &Document,
     once: &InvocationGrant,
     destinations: &BTreeMap<String, InvocationGrant>,
+    acted: Option<&str>,
 ) -> settle::Read {
     let Ok(execution) = EXECUTION.try_with(Arc::clone) else {
         return settle::Read::NotReady;
@@ -60,6 +61,7 @@ pub(super) async fn read(
         before,
         once,
         destinations,
+        acted,
         settle::Purpose::Unconfirmed,
     );
     let read = tokio::select! {
