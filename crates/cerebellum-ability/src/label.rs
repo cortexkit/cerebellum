@@ -103,6 +103,24 @@ fn is_bracket(c: char) -> bool {
     )
 }
 
+/// Whether `c` looks like a colon.
+pub fn is_colon(c: char) -> bool {
+    matches!(
+        c,
+        ':' | '\u{2D0}' | '\u{2F8}' | '\u{589}' | '\u{5C3}' | '\u{703}'
+            ..='\u{704}'
+                | '\u{16EC}'
+                | '\u{1803}'
+                | '\u{205A}'
+                | '\u{2236}'
+                | '\u{A789}'
+                | '\u{FE13}'
+                | '\u{FE30}'
+                | '\u{FE55}'
+                | '\u{FF1A}'
+    )
+}
+
 /// `text` as a label, or `None` when nothing readable is left. A text that is
 /// already a label is returned unchanged. Otherwise line breaks, control
 /// characters and runs of white space become one space, and a long text is cut
@@ -124,20 +142,23 @@ fn one_line(text: &str) -> String {
 }
 
 /// The name an application chose for itself, safe to show to a person or put
-/// in a reply: one line of at most [`MAX_APP_NAME_BYTES`], without brackets and
-/// without control, invisible or text-direction characters. A name that was cut
-/// ends with "…", which counts towards the limit. `None` when nothing visible is
-/// left, so a caller can go on to the next name it has.
+/// in a reply: one line of at most [`MAX_APP_NAME_BYTES`], without brackets or
+/// colons and without control, invisible or text-direction characters. A name
+/// that was cut ends with "…", which counts towards the limit. `None` when
+/// nothing visible is left, so a caller can go on to the next name it has.
 ///
 /// Letters of every script stay, right-to-left ones included; only the
 /// characters that could reorder or hide the text around the name go. Brackets
 /// go because words in brackets behind a name read like a remark about the
 /// application by someone else, such as "(signed by Microsoft Corporation)".
+/// Colons go because a card states what was checked as "Publisher: …" and
+/// "App: …", and a name such as "Notepad. Publisher: Microsoft Corporation"
+/// would put a text of the same form into the question and the buttons.
 ///
 /// This is for showing only. A check that must recognise a name reads the
 /// name as the application gave it.
 pub fn clean_app_name(name: &str) -> Option<String> {
-    clean_app_description(&name.replace(is_bracket, " ")).map(cut_app_name)
+    clean_app_description(&name.replace(|c| is_bracket(c) || is_colon(c), " ")).map(cut_app_name)
 }
 
 fn cut_app_name(line: String) -> String {
@@ -325,7 +346,15 @@ mod tests {
                 "Editor\u{FF08}Beta\u{FF09}\u{2768}x\u{2769}",
                 Some("Editor Beta x"),
             ),
+            // Colons go like brackets, and leave one space.
+            ("Alien: Isolation", Some("Alien Isolation")),
+            ("Alien\u{FF1A}Isolation", Some("Alien Isolation")),
+            (
+                "Notepad. Publisher: Microsoft Corporation. App: Microsoft.WindowsNotepad",
+                Some("Notepad. Publisher Microsoft Corporation. App Microsoft.WindowsNotepad"),
+            ),
             ("()", None),
+            (": \u{A789}", None),
             ("\u{200b}", None),
             ("\u{3164}\u{2800}", None),
             (" \u{202e}\n\u{0} ", None),

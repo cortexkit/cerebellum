@@ -60,8 +60,10 @@
 // never needs or moves it to another window. The groups are titled "Fonso", and
 // tabs an agent opened leave them when it closes or its session ends. The
 // extension has an icon. status also names each tab's site, and refusals call
-// this the Alfonso extension, as Chrome lists it. The site is an optional field,
-// so no action requires this revision.
+// this the Alfonso extension, as Chrome lists it. A tab that Chrome gives a new
+// id, as when it discards one to save memory, keeps its handle and claim, and a
+// read loads a discarded tab. The site is an optional field, so no action
+// requires this revision.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
 export const EXTENSION_REVISION = 39;

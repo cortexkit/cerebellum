@@ -27,12 +27,12 @@ pub fn publisher(common_name: Option<&str>, satisfies: impl Fn(&str) -> bool) ->
     if common_name == APP_STORE_CERTIFICATE {
         return Some("unknown, from the Mac App Store".into());
     }
-    // For example "Developer ID Application: Example, Inc. (ABCDE12345)".
+    // For example "Developer ID Application: Example, Inc. (ABCDE12345)". Apple
+    // checks the name on these two. The name on an "Apple Development" or "Mac
+    // Developer" certificate comes from an Apple account, where a person types
+    // whatever they like, so such a program has no known publisher.
     let (kind, holder) = common_name.split_once(": ")?;
-    if !matches!(
-        kind,
-        "Developer ID Application" | "Apple Distribution" | "Apple Development" | "Mac Developer"
-    ) {
+    if !matches!(kind, "Developer ID Application" | "Apple Distribution") {
         return None;
     }
     let (name, _) = holder.strip_suffix(')')?.rsplit_once(" (")?;
@@ -59,9 +59,12 @@ mod tests {
                 Some("Example (UK) Ltd"),
             ),
             (
-                "Apple Development: Ada Lovelace (XYZ987)",
-                Some("Ada Lovelace"),
+                "Apple Distribution: Example, Inc. (ABCDE12345)",
+                Some("Example, Inc."),
             ),
+            // Apple issued these too, but nobody checked the name in them.
+            ("Apple Development: Microsoft Corporation (XYZ987)", None),
+            ("Mac Developer: Microsoft Corporation (XYZ987)", None),
             (
                 "Apple Mac OS Application Signing",
                 Some("unknown, from the Mac App Store"),

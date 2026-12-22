@@ -141,6 +141,14 @@ impl ConsentDrain {
         // Cards whose answer can still have an effect; the others are withdrawn
         // here, or were already settled.
         let mut answerable = Vec::new();
+        // No call records are in scope here, so a card forgotten in this pass
+        // settles the calls suspended on it explicitly.
+        let settle_forgotten = |id: &str| {
+            use crate::journal::call_records::ConsentEnding;
+            if let Some(calls) = calls.filter(|_| desk.raised(id).is_none()) {
+                let _ = calls.finish_consent(id, ConsentEnding::Withdrawn, crate::wall_clock_ms());
+            }
+        };
         for card in &cards {
             let Some(adapter) = effects.get(&card.kind) else {
                 // Absence of an adapter is not proof of a lost pending record.
@@ -171,6 +179,7 @@ impl ConsentDrain {
                     }
                     _ => {}
                 }
+                settle_forgotten(&card.elicitation_id);
                 answerable.push(card.clone());
                 continue;
             }
@@ -188,6 +197,7 @@ impl ConsentDrain {
                         return Err(ending);
                     }
                 }
+                settle_forgotten(&card.elicitation_id);
             }
         }
         if let Some(calls) = calls {

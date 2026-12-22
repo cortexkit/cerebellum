@@ -212,6 +212,10 @@ linker and SDK instead of taking the first `link.exe` on Git Bash's `PATH`.
     crates/cerebellum-native-host  bridge between the Alfonso extension and the module
     extension/                   the Alfonso extension for Chrome
 
+## Security
+
+Please report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
+
 ## Contributing
 
 Open an issue first (`bug` or `design discussion`) and wait for a go before

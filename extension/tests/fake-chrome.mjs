@@ -37,6 +37,25 @@ export function fakeChrome({ documentAgeMs } = {}) {
   // Chrome gives every new group a fresh id; the first one here is 7.
   let nextGroup = 7;
   const ports = [];
+  const forgetPage = id => {
+    for (const key of [...sentinels.keys()]) if (key.startsWith(`${id}:`)) { sentinels.delete(key); observations.delete(key); }
+  };
+  // Chrome answers when the load starts. Until the new page commits, the tab is
+  // loading, no longer discarded, and has no frames.
+  const load = id => {
+    const tab = tabData.get(id);
+    const report = change => { Object.assign(tab, change); chrome.tabs.onUpdated.emit(id, change, { ...tab }); };
+    tab.frameless = true;
+    report({ discarded: false, status: "loading" });
+    setTimeout(() => {
+      if (tabData.get(id) !== tab) return;
+      forgetPage(id);
+      delete tab.frameless;
+      tab.documentId = `reloaded-${++nextDocument}`;
+      chrome.webNavigation.onCommitted.emit({ tabId: id, frameId: 0, url: tab.url ?? "https://example.com/", documentId: tab.documentId, transitionType: "reload" });
+      report({ status: "complete" });
+    }, 60);
+  };
   const windowIds = () => new Set([...tabData.values()].map(tab => tab.windowId));
   const chrome = {
     // The window Chrome falls back to when a call names none.
@@ -69,6 +88,31 @@ export function fakeChrome({ documentAgeMs } = {}) {
         chrome.tabs.onAttached.emit(tabId, { newWindowId: tab.windowId, newPosition: 0 });
       }
       chrome.tabs.onUpdated.emit(tabId, { groupId }, { ...tab });
+    },
+    // Chrome gives a tab a new id and a new page in the same place. `before`
+    // runs before the event, for what Chrome may report about the new id first.
+    replaceTab(oldId, newId, { before, ...change } = {}) {
+      const tab = { ...tabData.get(oldId), id: newId, documentId: `document-${newId}`, ...change };
+      tabData.delete(oldId);
+      forgetPage(oldId);
+      tabData.set(newId, tab);
+      before?.(tab);
+      chrome.tabs.onReplaced.emit(newId, oldId);
+    },
+    // Chrome throws a background tab's page away to save memory, and tells it in
+    // this order. The tab keeps its place, group and address. Chrome 159 gives
+    // it a new id and lists no frames for it. With Chrome's WebContentsDiscard
+    // feature the tab keeps its id and has an empty document.
+    discardTab(id, newId = id) {
+      const unloaded = { discarded: true, status: "unloaded" };
+      if (newId === id) {
+        forgetPage(id);
+        Object.assign(tabData.get(id), unloaded, { documentId: `discarded-${id}` });
+      } else {
+        chrome.replaceTab(id, newId, { ...unloaded, frameless: true });
+        chrome.webNavigation.onTabReplaced.emit({ replacedTabId: id, tabId: newId });
+      }
+      chrome.tabs.onUpdated.emit(newId, unloaded, { ...tabData.get(newId) });
     },
     // Every tab closed or left: Chrome removes an empty group.
     removeGroup(id) {
@@ -175,6 +219,7 @@ export function fakeChrome({ documentAgeMs } = {}) {
         calls.push(["restoreTab", id, options]);
         return {};
       },
+      async reload(id) { calls.push(["reload", id]); load(id); },
       async remove() { throw new Error("tab closing forbidden"); },
     },
     tabGroups: {
@@ -196,7 +241,7 @@ export function fakeChrome({ documentAgeMs } = {}) {
       observations.set(key, observer.send("sample"));
       return [];
     } },
-    webNavigation: { onCreatedNavigationTarget: new Event(), onTabReplaced: new Event(), onCommitted: new Event(), onBeforeNavigate: new Event(), onErrorOccurred: new Event(), onHistoryStateUpdated: new Event(), onReferenceFragmentUpdated: new Event(), async getAllFrames({ tabId }) { return [{ tabId, frameId: 0, url: tabData.get(tabId)?.url ?? "https://example.com/", documentId: tabData.get(tabId)?.documentId ?? `document-${tabId}` }]; } },
+    webNavigation: { onCreatedNavigationTarget: new Event(), onTabReplaced: new Event(), onCommitted: new Event(), onBeforeNavigate: new Event(), onErrorOccurred: new Event(), onHistoryStateUpdated: new Event(), onReferenceFragmentUpdated: new Event(), async getAllFrames({ tabId }) { return tabData.get(tabId)?.frameless ? [] : [{ tabId, frameId: 0, url: tabData.get(tabId)?.url ?? "https://example.com/", documentId: tabData.get(tabId)?.documentId ?? `document-${tabId}` }]; } },
     webRequest: { onBeforeRequest: new Event(), onResponseStarted: new Event(), onCompleted: new Event(), onErrorOccurred: new Event() },
     debugger: {
       onEvent: new Event(), onDetach: new Event(),
@@ -211,6 +256,9 @@ export function fakeChrome({ documentAgeMs } = {}) {
       async sendCommand(target, method, params) {
         calls.push(["cdp", target, method, params]);
         if (method === "Target.setAutoAttach") autoAttach.set(targetKey(target), params);
+        // Entry 8 is the tab's current page.
+        if (method === "Page.getNavigationHistory") return { currentIndex: 1, entries: [{ id: 5, url: "https://example.com/before" }, { id: 8, url: tabData.get(target.tabId).url ?? "about:blank" }, { id: 9, url: "https://example.com/after" }] };
+        if (method === "Page.navigateToHistoryEntry" && tabData.get(target.tabId).frameless) load(target.tabId);
         if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "root", loaderId: "loader", url: tabData.get(target.tabId)?.url ?? "about:blank" } } };
         if (method === "Page.getLayoutMetrics") return { method, cssVisualViewport: { offsetX: 0, offsetY: 0, scale: 1 } };
         if (method === "Page.createIsolatedWorld") return { executionContextId: 55 };

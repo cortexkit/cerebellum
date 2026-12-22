@@ -1,7 +1,6 @@
-//! Final enqueue of retained browser data, screenshot bytes and what a built-in
-//! ability read. The private
-//! proxy carries a placeholder, not the protected bytes, while the route
-//! chooses which reply to deliver.
+//! Final enqueue of retained browser data, screenshot bytes and what an ability
+//! read. The private proxy carries a placeholder, not the protected bytes, while
+//! the route chooses which reply to deliver.
 
 use super::{ConnectionDeadlines, DeliveryId, FlushAck, TerminalDelivery};
 use crate::ability_use::DeliveryGrant;

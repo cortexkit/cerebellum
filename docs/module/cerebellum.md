@@ -249,7 +249,7 @@ Hidden former setting. `ck health cerebellum` reports an action as stuck after i
 
 ### `/computer_use/app_approval`
 
-**App approval.** With `each_app` (the default), each new app asks. The card names the app and, on a line of its own, its publisher and identifier. The app chooses its name, but not that line. An unknown publisher is shown as unknown. With `signed_apps`, an attended Fonso can use an app signed by a developer team or the system without asking. The permission is listed for that Fonso and you can withdraw it. Unsigned and ad-hoc-signed apps still ask, and Fonsos still can't use the Alfonso app, iPhone Mirroring or approval windows. Applies to the next call.
+**App approval.** With `each_app` (the default), each new app asks. The card names the app and, on lines of their own, its publisher and its identifier. The app chooses its name, but not those lines. An unknown publisher is shown as unknown. With `signed_apps`, an attended Fonso can use an app signed by a developer team or the system without asking. The permission is listed for that Fonso and you can withdraw it. Unsigned and ad-hoc-signed apps still ask, and Fonsos still can't use the Alfonso app, iPhone Mirroring or approval windows. Applies to the next call.
 
 ### `/computer_use/takeover_approval`
 
@@ -334,6 +334,8 @@ On Windows builds that record a completed security review for the Fonso browser,
 - "The Chrome set for your Fonsos is not the one installed for everyone on this computer. It doesn't get that install's protection against changes."
 - "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use."
 - "Couldn't tell whether a Chrome window started for your Fonsos is still in use."
+
+On macOS and Linux, `ck doctor` and `ck health cerebellum` tell you for seven days when Browser and Computer Use started and found that other accounts on this computer could change your saved permissions, for example after a backup was restored. It closes the folder or file at that start and keeps your permissions. Look through them, because another account may have changed them.
 
 `ck doctor` also checks that its program is installed and that it runs healthy.
 

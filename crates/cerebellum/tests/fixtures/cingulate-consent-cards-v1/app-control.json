@@ -4,7 +4,11 @@
   "facts": [
     {
       "label": "Publisher",
-      "value": "Fixture Publisher. App: com.example.Editor"
+      "value": "Fixture Publisher"
+    },
+    {
+      "label": "App",
+      "value": "com.example.Editor"
     },
     {
       "label": "Covers",

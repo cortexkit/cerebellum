@@ -119,6 +119,8 @@ pub(crate) mod fronting;
 mod fronting_tests;
 pub mod image_freshness;
 pub(crate) mod image_withholding;
+#[cfg(test)]
+mod menu_settle_tests;
 pub(crate) mod operator_confirm;
 #[cfg(test)]
 mod settle_tests;

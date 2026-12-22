@@ -27,7 +27,7 @@ pause() {
     sleep 0.05
     if [[ -n $arm_pid && -f $desk_root/tick && ! -e $desk_root/jumped ]]; then
         touch "$desk_root/jumped"
-        SECONDS=$((SECONDS + 121))
+        SECONDS=$((SECONDS + 241))
     fi
 }
 # `open` starts the cover as an unrelated process; so does this.
@@ -114,7 +114,7 @@ wait_for_cover() {
     exit 91
 }
 if [[ $arm == takeover-timing || $arm == cancel-drag ]]; then
-    echo 'WAITING up to 30 s for a visible scratch image; keep the original app in front'
+    echo 'WAITING up to 150 s for a visible scratch image; keep the original app in front'
     wait_for_cover uncover
 fi
 echo "WAITING up to 30 s for the person's front app to cover the scratch TextEdit window"

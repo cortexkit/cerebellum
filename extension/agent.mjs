@@ -14,6 +14,12 @@ import { isNavigationBlock, NavigationGuard, validateNavigationPolicy, webOrigin
 import { navigationGuardBusy, PopupNavigationRules } from "./popup-navigation-rules.mjs";
 import { notInGroup } from "./tabs.mjs";
 
+// How long a read waits for a discarded tab's page. It is part of the time
+// cerebellum waits for the plan's attachment, so it stays well below that.
+const DISCARDED_LOAD_MS = 2500;
+// How long Chrome may take to begin a load from the tab's history. It took
+// under 50 ms in Chrome 159.
+const HISTORY_LOAD_MS = 250;
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
 
@@ -220,6 +226,24 @@ export class Agent {
     void this.epochs.disable(tabId);
   }
 
+  // Chrome gave the tab a new id (see AgentTabs.replace). What belonged to its
+  // old page ends as on a withdrawal; only the claim moves on.
+  replace(addedId, removedId, record) {
+    const owner = this.claims.get(removedId);
+    this.epochs.replace(addedId, removedId);
+    this.withdraw(removedId, record);
+    this.baselines.delete(addedId);
+    if (owner !== undefined) this.claim(addedId, owner);
+    for (const [route, tabId] of this.lastUsed) if (tabId === removedId) this.lastUsed.set(route, addedId);
+  }
+
+  // The id and record of a tab whose record was read earlier. Chrome can give
+  // the tab a new id meanwhile, and the handle then still names it.
+  current(tabId, record) {
+    if (!record || this.tabs.tabs.get(tabId) === record) return [tabId, record];
+    return [...this.tabs.tabs].find(([, { handle }]) => handle === record.handle) ?? [tabId, record];
+  }
+
   async release(key) {
     // A close can release claims while another call on the route is attached.
     // Cancel and detach that work before rotating handles or returning tabs.
@@ -227,7 +251,8 @@ export class Agent {
     for (const state of active) state.cancelled = true;
     await Promise.all(active.map(state => this.detach(state)));
     const records = [...this.claims.keys()].map(tabId => [tabId, this.tabs.tabs.get(tabId)]);
-    for (const [tabId, record] of records) {
+    for (const [listedId, listed] of records) {
+      const [tabId, record] = this.current(listedId, listed);
       if (this.claims.get(tabId) !== key || this.tabs.tabs.get(tabId) !== record) continue;
       this.dropClaim(tabId);
       this.blankNavigations.delete(tabId);
@@ -256,7 +281,8 @@ export class Agent {
     // no other route could use them, and a tab the person closes while it is
     // still grouped leaves a saved group behind in Chrome's bookmarks bar.
     const records = [...this.claims.keys()].map(tabId => [tabId, this.tabs.tabs.get(tabId)]);
-    for (const [tabId, record] of records) {
+    for (const [listedId, listed] of records) {
+      const [tabId, record] = this.current(listedId, listed);
       if (this.claims.get(tabId) !== key || this.tabs.tabs.get(tabId) !== record) continue;
       this.dropClaim(tabId);
       this.blankNavigations.delete(tabId);
@@ -275,9 +301,13 @@ export class Agent {
   async returnOpened(tabId, record) {
     this.returning.add(tabId);
     try {
-      try { await this.tabs.eligible(tabId, record); } catch { return; } // It has left already.
+      const replaced = () => {
+        const [id, moved] = this.current(tabId, record);
+        return id !== tabId && this.returnOpened(id, moved);
+      };
+      try { await this.tabs.eligible(tabId, record); } catch { return await replaced(); } // Else it has left already.
       try { await this.chrome.tabs.ungroup(tabId); }
-      catch { return await this.rotateHandle(tabId, record); }
+      catch { return await (replaced() || this.rotateHandle(tabId, record)); }
       this.tabs.withdraw(tabId, record);
     } finally { this.returning.delete(tabId); }
   }
@@ -464,6 +494,43 @@ export class Agent {
     return tab;
   }
 
+  // A tab that Chrome discarded has no page until it is loaded again, and
+  // Chrome does that on its own only when the person opens the tab. A read
+  // loads it in the background. Input needs an earlier read of the same page,
+  // so it never does; that read can't have happened.
+  //
+  // The page comes from the tab's history, as when the person opens the tab,
+  // so it may be the copy in Chrome's cache. tabs.reload would ask before it
+  // sends a form again, and Chrome brings the tab forward for that question.
+  // It is only used where the history can't load the page. With its
+  // WebContentsDiscard feature, Chrome 159 keeps an empty frame in a discarded
+  // tab. Asked to load such a tab from its history, it loads nothing, and the
+  // tab then stays empty even after it comes forward, so don't ask.
+  async loadDiscarded(state, tab) {
+    if (!tab?.discarded || state.plan.interaction_epoch !== undefined) return;
+    const until = performance.now() + DISCARDED_LOAD_MS;
+    const poll = async (waiting, end) => {
+      do {
+        await new Promise(resolve => setTimeout(resolve, 25));
+        tab = await this.guard(state);
+      } while (waiting() && performance.now() < end);
+    };
+    const ask = answer => bounded(answer, "attach", DISCARDED_LOAD_MS / 3);
+    const send = (method, params) => ask(this.chrome.debugger.sendCommand({ tabId: state.tabId }, method, params));
+    const frames = await ask(this.chrome.webNavigation.getAllFrames({ tabId: state.tabId })).catch(() => null);
+    const history = frames?.length === 0 && await send("Page.getNavigationHistory", {}).catch(() => null);
+    const entry = history && history.entries?.[history.currentIndex];
+    // The person may have opened the tab meanwhile, which loads it too.
+    tab = await this.guard(state);
+    if (tab.discarded && entry && entry.url === tab.url) {
+      await send("Page.navigateToHistoryEntry", { entryId: entry.id }).catch(() => {});
+      await poll(() => tab.discarded, performance.now() + HISTORY_LOAD_MS);
+    }
+    if (tab.discarded) await bounded(this.chrome.tabs.reload(state.tabId), "attach", Math.max(1, until - performance.now()));
+    // A page still loading at the end is read as it is, like any other.
+    if (tab.discarded || tab.status !== "complete") await poll(() => tab.discarded || tab.status !== "complete", until);
+  }
+
   async prepare(route, command, epoch) {
     const plan = validatePlan(command);
     for (const item of plan.commands ?? []) await verifyRuntime(item);
@@ -483,7 +550,7 @@ export class Agent {
         await this.guard(state);
         if (this.pendingAttaches.size) throw new Refusal("debugger_busy", "wait for debugger cleanup, then read again");
         state.attachSettled = false;
-        // Attach is not dispatch: no Page, Runtime or Input commands run here.
+        // Attach is not dispatch: none of the plan's commands run here.
         // A late attach completion still detaches even after timeout/cancellation.
         probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "attach_start" });
         const pending = this.attach(state).then(async () => {
@@ -505,7 +572,7 @@ export class Agent {
           if (error instanceof Refusal && error.reason !== "attach_deadline") throw error;
           throw attachRefusal(error);
         }
-        await this.guard(state);
+        await this.loadDiscarded(state, await this.guard(state));
       }
       return state;
     } catch (error) {

@@ -78,18 +78,53 @@ async fn program_asks(planes: &Planes, need: &GrantNeed, key: &str) -> Value {
 
 /// The same request as an ordinary call of the head's own session.
 async fn head_asks(planes: &Planes, need: &GrantNeed) -> Result<GrantAdmission, ConsentRefusal> {
-    let facts = planes.routes.get(8, 3).unwrap();
+    head_asks_on(planes, 8, need).await
+}
+
+async fn head_asks_on(
+    planes: &Planes,
+    channel: u16,
+    need: &GrantNeed,
+) -> Result<GrantAdmission, ConsentRefusal> {
+    let facts = planes.routes.get(channel, 3).unwrap();
     let (tx, _rx) = mpsc::channel(1);
+    let asked = async {
+        let context = consent_context(planes, &facts, &tx, channel, 3);
+        planes
+            .management
+            .computer_grants()
+            .require(need, &context, &CancelHandle::pending())
+            .await
+    };
     call_context::ROUTE_GUARD
-        .scope(Arc::new(planes.health.enter_request()), async {
-            let context = consent_context(planes, &facts, &tx, 8, 3);
-            planes
-                .management
-                .computer_grants()
-                .require(need, &context, &CancelHandle::pending())
-                .await
-        })
+        .scope(
+            Arc::new(planes.health.enter_request()),
+            codemode::CALL_RECORDS.scope(planes.calls.clone(), asked),
+        )
         .await
+}
+
+/// A second route of the head, whose closing leaves the program's own head
+/// route open.
+const SECOND_HEAD: u16 = 7;
+
+fn bind_second_head(planes: &Planes) {
+    let facts = planes.routes.get(8, 3).unwrap();
+    planes.routes.insert(SECOND_HEAD, 3, facts);
+}
+
+fn count(consent: &tests::ScriptedConsent, method: &str) -> usize {
+    consent.methods().iter().filter(|m| *m == method).count()
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(HANG_GUARD, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
 }
 
 async fn withdraw(planes: &Planes, key: &str) -> Value {
@@ -440,4 +475,308 @@ async fn an_app_card_left_open_by_a_restart_is_withdrawn_without_a_wake() {
     assert_eq!(only_entry(&entries)["detail"]["consent"], "withdrawn");
     assert_eq!(detaches(&consent), 0);
     assert!(planes.consent.raised(CARD).is_none());
+}
+
+/// What a suspended program is told, whatever kind of card it waits for.
+const HELD_REMEDY: &str =
+    "Wait for the person's answer. If the request was stopped, re-read before acting.";
+
+#[tokio::test]
+async fn every_held_card_gives_the_program_the_same_next_step() {
+    for need in [app(), GrantNeed::Takeover] {
+        let consent = tests::ScriptedConsent::new();
+        consent.raises(CARD);
+        let planes = plain_planes(&consent);
+        bind_held(&planes).await;
+        let held = program_asks(&planes, &need, "asked").await;
+        assert_held(&held, "consent");
+        assert_eq!(held["structuredContent"]["remedy"], HELD_REMEDY, "{held}");
+    }
+    let consent = tests::ScriptedConsent::new();
+    consent.raises(CARD);
+    let capture = login_capture::test_support::fixture();
+    let planes = attach_consent(tests::capture_planes(&capture), &consent);
+    bind_held(&planes).await;
+    let held = decode(exchange(&planes, 9, 3, capture_request("asked")).await);
+    assert_held(&held, "consent");
+    assert_eq!(held["structuredContent"]["remedy"], HELD_REMEDY, "{held}");
+    assert!(
+        !held["content"].to_string().contains("woken"),
+        "the rendered text agrees: {held}"
+    );
+}
+
+/// A call waiting in place on a program's card ends because its route closed
+/// or this module drains. The card and what it is about stay for the program.
+#[tokio::test]
+async fn a_leaving_call_does_not_take_the_programs_app_or_mouse_card() {
+    for need in [app(), GrantNeed::Takeover] {
+        for drains in [false, true] {
+            let consent = tests::ScriptedConsent::new();
+            consent
+                .raises(CARD)
+                .script
+                .then(wire::CONSENT_AWAIT, Reply::Hang);
+            let planes = plain_planes(&consent);
+            bind_held(&planes).await;
+            bind_second_head(&planes);
+            assert_held(&program_asks(&planes, &need, "asked").await, "consent");
+            let waiting = {
+                let (planes, need) = (planes.clone(), need.clone());
+                tokio::spawn(async move { head_asks_on(&planes, SECOND_HEAD, &need).await })
+            };
+            until("the call waits", || {
+                count(&consent, wire::CONSENT_AWAIT) == 1
+            })
+            .await;
+            if drains {
+                planes.drain_signal.send_replace(true);
+            } else {
+                planes.routes.remove(SECOND_HEAD, 3);
+            }
+            assert!(waiting.await.unwrap().is_err());
+            assert_eq!(count(&consent, wire::CONSENT_WITHDRAW), 0);
+            assert_eq!(detaches(&consent), 0);
+            assert!(planes.consent.raised(CARD).unwrap().lifecycle.program_waits);
+            // A draining module answers no poll. Lift the drain to see that
+            // nothing the program needs was given up.
+            planes.drain_signal.send_replace(false);
+
+            consent.feed(json!([lasting_allow(&planes)]));
+            let entries = late(&planes, 9).await;
+            assert_eq!(only_entry(&entries)["detail"]["consent"], "approved");
+            head_asks(&planes, &need).await.unwrap();
+            assert_eq!(consent.cards().len(), 1, "the answer was applied");
+        }
+    }
+}
+
+#[tokio::test]
+async fn after_a_call_left_the_card_the_programs_end_still_detaches_it() {
+    let consent = tests::ScriptedConsent::new();
+    consent
+        .raises(CARD)
+        .script
+        .then(wire::CONSENT_AWAIT, Reply::Hang);
+    let planes = plain_planes(&consent);
+    bind_held(&planes).await;
+    bind_second_head(&planes);
+    assert_held(&program_asks(&planes, &app(), "asked").await, "consent");
+    let waiting = {
+        let planes = planes.clone();
+        tokio::spawn(async move { head_asks_on(&planes, SECOND_HEAD, &app()).await })
+    };
+    until("the call waits", || {
+        count(&consent, wire::CONSENT_AWAIT) == 1
+    })
+    .await;
+    planes.routes.remove(SECOND_HEAD, 3);
+    assert!(waiting.await.unwrap().is_err());
+    consent.feed(json!([]));
+    detached(&consent, CARD);
+    assert_eq!(withdraw(&planes, "asked").await["answer"], "withdrawn");
+    assert_eq!(detaches(&consent), 1);
+    assert_eq!(count(&consent, wire::CONSENT_WITHDRAW), 0);
+}
+
+/// The agent's own browser: the program's navigation runs once after another
+/// call that waited for the same site ended with its route.
+#[tokio::test]
+async fn a_leaving_call_does_not_take_the_programs_own_browser_card() {
+    let (planes, consent, page, _) = held_browser_tests::fixture().await;
+    bind_second_head(&planes);
+    held_browser_tests::start_navigation(&planes).await;
+    let id = "browser-card";
+    consent.feed(json!([]));
+    consent.script.then(wire::CONSENT_AWAIT, Reply::Hang);
+    let mut navigate = held_browser_tests::navigate_request();
+    navigate["call_key"] = json!("head-navigation");
+    let (writer, _replies) = mpsc::channel(16);
+    handle_frame_for_test(request(SECOND_HEAD, 12, navigate), &writer, &planes)
+        .await
+        .unwrap();
+    until("the call waits", || {
+        count(&consent, wire::CONSENT_AWAIT) == 1
+    })
+    .await;
+    planes.routes.remove(SECOND_HEAD, 3);
+    until("the call leaves the card", || !planes.consent.waited_on(id)).await;
+    consent.feed(json!([answered_accepted(&planes, id, "allow_30m")]));
+    let entries = late_key(&planes, 9, "held-navigation").await;
+    assert_eq!(only_entry(&entries)["kind"], "result", "{entries}");
+    assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
+    assert_eq!(count(&consent, wire::CONSENT_WITHDRAW), 0);
+    assert_eq!(consent.cards().len(), 1);
+}
+
+#[tokio::test]
+async fn a_leaving_call_does_not_take_the_programs_capture_card() {
+    let consent = tests::ScriptedConsent::new();
+    consent.raises(CARD);
+    let capture = login_capture::test_support::fixture_with(|env| {
+        env.poll_interval = Duration::from_millis(20);
+        env.handoff_duration = Duration::from_secs(60);
+    });
+    let planes = attach_consent(tests::capture_planes(&capture), &consent);
+    bind_held(&planes).await;
+    bind_second_head(&planes);
+    assert_held(
+        &decode(exchange(&planes, 9, 3, capture_request("asked")).await),
+        "consent",
+    );
+    consent.feed(json!([]));
+    consent.script.then(wire::CONSENT_AWAIT, Reply::Hang);
+    let (writer, _replies) = mpsc::channel(16);
+    handle_frame_for_test(
+        request(SECOND_HEAD, 12, capture_request("head-capture")),
+        &writer,
+        &planes,
+    )
+    .await
+    .unwrap();
+    until("the call waits", || {
+        count(&consent, wire::CONSENT_AWAIT) == 1
+    })
+    .await;
+    planes.routes.remove(SECOND_HEAD, 3);
+    until("the call leaves the card", || {
+        !planes.consent.waited_on(CARD)
+    })
+    .await;
+    consent.feed(json!([answered(CARD, "allow")]));
+    let entries = late_key(&planes, 9, "asked").await;
+    assert_eq!(
+        only_entry(&entries)["result"]["structuredContent"]["outcome"],
+        "captured",
+        "{entries}"
+    );
+    assert_eq!(capture.launcher.launches.load(Ordering::SeqCst), 1);
+    assert_eq!(count(&consent, wire::CONSENT_WITHDRAW), 0);
+}
+
+/// Losing the consent service ends only the call that lost it.
+#[tokio::test]
+async fn a_call_that_loses_the_service_leaves_the_question_to_the_program() {
+    let consent = tests::ScriptedConsent::new();
+    consent
+        .raises(CARD)
+        .script
+        .then(wire::CONSENT_AWAIT, Reply::Transport);
+    let planes = plain_planes(&consent);
+    bind_held(&planes).await;
+    assert_held(&program_asks(&planes, &app(), "asked").await, "consent");
+    assert!(matches!(
+        head_asks(&planes, &app()).await,
+        Err(ConsentRefusal::Unavailable {
+            reason: "undeliverable",
+            ..
+        })
+    ));
+    consent.feed(json!([lasting_allow(&planes)]));
+    let entries = late(&planes, 9).await;
+    assert_eq!(only_entry(&entries)["detail"]["consent"], "approved");
+    head_asks(&planes, &app()).await.unwrap();
+    assert_eq!(consent.cards().len(), 1, "the answer was applied");
+}
+
+/// A consent service that can't detach leaves only withdrawal. The program
+/// hears at once: the poll finds its result without asking the service.
+#[tokio::test]
+async fn a_card_that_must_be_withdrawn_settles_the_program_at_once() {
+    let consent = tests::ScriptedConsent::new();
+    consent.raises(CARD);
+    let pending = || Reply::Result(json!({"elicitation_id":CARD,"state":"pending"}));
+    consent
+        .script
+        .then(wire::CONSENT_AWAIT, pending())
+        .then(wire::CONSENT_DETACH, pending())
+        .then(
+            wire::CONSENT_WITHDRAW,
+            Reply::Result(json!({"elicitation_id":CARD,"state":"withdrawn"})),
+        );
+    let planes = plain_planes(&consent);
+    bind_held(&planes).await;
+    assert_held(&program_asks(&planes, &app(), "asked").await, "consent");
+    assert!(head_asks(&planes, &app()).await.is_err());
+    assert!(!planes.calls.has_pending_consents());
+    let entries = late(&planes, 9).await;
+    assert_eq!(only_entry(&entries)["kind"], "not_started");
+    assert_eq!(only_entry(&entries)["detail"]["consent"], "withdrawn");
+}
+
+#[tokio::test]
+async fn a_card_that_ends_unanswered_beside_a_waiting_call_settles_the_program_at_once() {
+    let consent = tests::ScriptedConsent::new();
+    consent.raises(CARD).script.then(
+        wire::CONSENT_AWAIT,
+        Reply::Result(json!({"elicitation_id":CARD,"state":"expired"})),
+    );
+    let planes = plain_planes(&consent);
+    bind_held(&planes).await;
+    assert_held(&program_asks(&planes, &app(), "asked").await, "consent");
+    assert!(head_asks(&planes, &app()).await.is_err());
+    let entries = late(&planes, 9).await;
+    assert_eq!(only_entry(&entries)["detail"]["consent"], "expired");
+}
+
+/// A question closed in memory can no longer grant anything, so the next poll
+/// takes its card back and must tell the program in the same pass.
+#[tokio::test]
+async fn a_card_the_drain_withdraws_settles_the_program_in_that_pass() {
+    let consent = tests::ScriptedConsent::new();
+    consent.raises(CARD);
+    let planes = plain_planes(&consent);
+    bind_held(&planes).await;
+    assert_held(&program_asks(&planes, &app(), "asked").await, "consent");
+    assert!(planes.management.withdraw_consent_question(CARD).await);
+    consent
+        .script
+        .then(
+            wire::CONSENT_GET,
+            Reply::Result(json!({"elicitation_id":CARD,"state":"pending"})),
+        )
+        .then(
+            wire::CONSENT_WITHDRAW,
+            Reply::Result(json!({"elicitation_id":CARD,"state":"withdrawn"})),
+        );
+    consent.feed(json!([]));
+    let entries = late(&planes, 9).await;
+    assert_eq!(only_entry(&entries)["detail"]["consent"], "withdrawn");
+}
+
+/// A leaving call can withdraw the card while a program that just joined it
+/// is still storing its hold. Neither saw the other, yet the program must not
+/// wait for a card that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_withdrawn_while_the_hold_is_stored_settles_the_program() {
+    let gate = Arc::new(CustodyGate {
+        block: std::sync::atomic::AtomicBool::new(true),
+        entered: tokio::sync::Notify::new(),
+        released: std::sync::Mutex::new(false),
+        wake: std::sync::Condvar::new(),
+    });
+    let release = ReleaseCustody(gate.clone());
+    let consent = tests::ScriptedConsent::new();
+    consent.raises(CARD);
+    let mut planes = plain_planes(&consent);
+    planes.calls = Arc::new(CallRecords::open(
+        Box::new(GatedStorage {
+            inner: InMemoryCallRecordStorage::new(),
+            gate: gate.clone(),
+        }),
+        wall_clock_ms(),
+    ));
+    bind_held(&planes).await;
+    let asking = {
+        let planes = planes.clone();
+        tokio::spawn(async move { program_asks(&planes, &app(), "asked").await })
+    };
+    tokio::time::timeout(HANG_GUARD, gate.entered.notified())
+        .await
+        .expect("the hold is being stored");
+    planes.consent.forget(&[CARD.to_string()]);
+    drop(release);
+    assert_held(&asking.await.unwrap(), "consent");
+    let entries = late(&planes, 9).await;
+    assert_eq!(only_entry(&entries)["detail"]["consent"], "withdrawn");
 }

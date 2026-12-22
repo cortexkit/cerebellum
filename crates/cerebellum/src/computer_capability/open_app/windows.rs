@@ -348,7 +348,7 @@ impl WindowsLaunchGate for ResumeGate {
     }
 }
 
-/// The publisher line of the question before a start, from the same facts as
+/// The publisher and the app of the question before a start, from the same facts as
 /// the card of the running program. `None` for an identity that Windows did
 /// not read. `app.path` is the shortcut's, so it doesn't name the program.
 pub(super) fn provenance(app: &InstalledApp) -> Option<AppProvenance> {

@@ -1,6 +1,6 @@
 //! Which Windows app identities may be offered "Always allow".
 
-use super::cards::{approve_settings_fixture_card, grants, SignerFixture};
+use super::cards::{approve_settings_fixture_card, grants, publisher_and_app, SignerFixture};
 use super::*;
 use crate::computer_capability::windows_identity_card::{
     package_card_name, package_provenance, program_card_name, program_provenance,
@@ -107,10 +107,7 @@ impl AppCode for PackageFixture {
 #[test]
 fn a_program_that_copies_another_apps_card_still_shows_its_own_facts() {
     let card = |need: &GrantNeed| question_body(need, &[ALLOW_30M, DENY], false, None);
-    let facts = |need: &GrantNeed| {
-        let value = &card(need)["params"]["facts"][0]["value"];
-        value.as_str().unwrap().to_owned()
-    };
+    let facts = |need: &GrantNeed| publisher_and_app(&card(need)["params"]);
     let program =
         |words: &str, principal: &Principal, path: &str, files_can_change: bool| GrantNeed::App {
             bundle_identity: principal.to_string(),
@@ -137,40 +134,46 @@ fn a_program_that_copies_another_apps_card_still_shows_its_own_facts() {
     assert_eq!(
         real_facts,
         [
-            "Microsoft Corporation. App: Microsoft.WindowsCalculator",
-            "Microsoft Corporation. App: any program this publisher signs as notepad.exe",
+            ["Microsoft Corporation", "Microsoft.WindowsCalculator"],
+            [
+                "Microsoft Corporation",
+                "any program this publisher signs as notepad.exe"
+            ],
         ]
     );
     for words in [
         "Windows Calculator".to_owned(),
         "Windows Calculator (Microsoft.WindowsCalculator, signed by Microsoft Corporation)".into(),
         "Notepad (any program this publisher, Microsoft Corporation, signs as notepad.exe)".into(),
-        format!("Notepad\nPublisher: {}", real_facts[1]),
+        format!("Notepad\nPublisher: {}", real_facts[1].join(". App: ")),
     ] {
         for (principal, path, files_can_change, expected) in [
             (
                 unsigned("x.exe"),
                 r"C:\Program Files\x.exe",
                 false,
-                r"unknown. App: C:\Program Files\x.exe",
+                ["unknown", r"C:\Program Files\x.exe"],
             ),
             (
                 unsigned("Microsoft.WindowsCalculator"),
                 r"C:\Tools\Microsoft.WindowsCalculator",
                 true,
-                r"unknown. App: C:\Tools\Microsoft.WindowsCalculator",
+                ["unknown", r"C:\Tools\Microsoft.WindowsCalculator"],
             ),
             (
                 signed("Someone Else", "notepad.exe"),
                 r"C:\Tools\notepad.exe",
                 false,
-                "Someone Else. App: any program this publisher signs as notepad.exe",
+                [
+                    "Someone Else",
+                    "any program this publisher signs as notepad.exe",
+                ],
             ),
             (
                 notepad.clone(),
                 r"C:\Tools\notepad.exe",
                 true,
-                r"Microsoft Corporation. App: C:\Tools\notepad.exe",
+                ["Microsoft Corporation", r"C:\Tools\notepad.exe"],
             ),
         ] {
             let need = program(&words, &principal, path, files_can_change);
@@ -207,11 +210,11 @@ async fn a_forged_display_name_selects_another_package_but_grants_it_nothing() {
     let card = approve_settings_fixture_card(&service, &grants, &forged, &consent, ALLOW_30M).await;
     assert_eq!(card["prompt"], "Allow access to Windows Calculator?");
     assert_eq!(
-        card["facts"][0],
-        json!({
-            "label": "Publisher",
-            "value": "unknown, from the Microsoft Store. App: 5319275A.WhatsAppDesktop"
-        })
+        publisher_and_app(&card),
+        [
+            "unknown, from the Microsoft Store",
+            "5319275A.WhatsAppDesktop"
+        ]
     );
     assert_eq!(card["scope"]["app"], messenger.to_string());
     // That answer covers no other package with the same display name.

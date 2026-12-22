@@ -44,7 +44,7 @@ pub(crate) fn grant_required() -> Failure {
     Failure::Reply(json!({"outcome": "ability_grant_required", "remedy": TURN_ON_REMEDY}))
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Progress {
     pub(crate) host_calls: u32,
     pub(crate) acted: bool,

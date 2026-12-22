@@ -457,6 +457,7 @@ use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy
 mod background_pictures;
 mod menu_commands;
 mod screen_lock;
+mod unrecorded_press;
 
 const TARGET: u32 = 4242;
 const PREVIOUS: u32 = 100;

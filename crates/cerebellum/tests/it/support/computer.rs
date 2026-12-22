@@ -724,6 +724,9 @@ pub struct DeskMenus {
     pub enabled_by_opening: std::collections::HashMap<u64, u64>,
     /// Every element asked to cancel its menu.
     pub cancels: Vec<u64>,
+    /// A command leaves its menu open, as in an application that is still
+    /// closing it. A test closes it by clearing `open`.
+    pub lingering: bool,
     /// Run on every request to cancel a menu, before it takes effect.
     pub on_cancel: Option<DeskHook>,
 }
@@ -1012,6 +1015,19 @@ fn leads_to_menu(nodes: &[RawElement], token: u64) -> bool {
     })
 }
 
+/// Mark the menus beneath the open titles and items as macOS shows them.
+fn show_open_menus(nodes: &mut [RawElement], open: &[u64]) {
+    for node in nodes {
+        if token_of(&node.handle).is_some_and(|token| open.contains(&token)) {
+            node.selected = true;
+            for menu in &mut node.children {
+                menu.menu_visible = true;
+            }
+        }
+        show_open_menus(&mut node.children, open);
+    }
+}
+
 fn utf16_byte_offset(text: &str, utf16: usize) -> usize {
     let mut units = 0;
     for (byte, character) in text.char_indices() {
@@ -1113,8 +1129,10 @@ impl AppStateSource for Desk {
         if let Some(error) = state.read_error {
             return Err(error);
         }
+        let mut roots = state.roots.clone();
+        show_open_menus(&mut roots, &state.menus.open);
         Ok(RawAppState {
-            roots: state.roots.clone(),
+            roots,
             focused: state.focused_in_tree.map(fixture_handle),
             unreadable_subtrees: state.unreadable_subtrees,
             limits_hit: state.limits_hit,
@@ -1273,7 +1291,7 @@ impl AppStateSource for Desk {
                             }
                         }
                     }
-                } else {
+                } else if !state.menus.lingering {
                     // A command closes the menu it was chosen from.
                     state.menus.open.clear();
                 }

@@ -34,7 +34,7 @@ use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::snapshot_store::{BackendNodeIdentity, CommittedDocument, FrameDocument};
 use crate::tool_provider::argument_check::matches_schema;
 use crate::user_browser_bridge::{
-    ActionOutcome, DispatchFence, Route, Terminal, UserBrowserBridge,
+    ActionOutcome, ClaimRelease, DispatchFence, Route, Terminal, UserBrowserBridge,
 };
 use crate::{AcceptedBindFacts, CancelHandle, Planes};
 
@@ -524,9 +524,12 @@ impl UserBrowser {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn release(&self, route: Route) {
+    /// Whether `route` held any claim.
+    pub(crate) fn release(&self, route: Route) -> bool {
         let mut state = self.state();
+        let before = state.claims.len();
         state.claims.retain(|_, owner| **owner != route);
+        let released = state.claims.len() < before;
         let claimed: BTreeSet<_> = state.claims.keys().cloned().collect();
         state.prompts.retain(|tab, _| claimed.contains(tab));
         state.unobserved_blank.retain(|tab| claimed.contains(tab));
@@ -536,11 +539,12 @@ impl UserBrowser {
             .retain(|_, snapshot| snapshot.route != route);
         let retained: BTreeSet<_> = state.snapshots.keys().cloned().collect();
         state.snapshot_order.retain(|id| retained.contains(id));
+        released
     }
 
-    pub(crate) fn end_route(&self, route: Route) {
+    pub(crate) fn end_route(&self, route: Route) -> bool {
         self.mark_ended(route);
-        self.release(route);
+        self.release(route)
     }
 
     pub(crate) fn disconnect(&self) {
@@ -819,6 +823,11 @@ fn refusal(reason: &str) -> Value {
     }
     reply
 }
+
+/// The extension knows no tab under this handle, which says nothing about the
+/// tab itself: a tab gets a new handle, or none, when its claim ends. `status`
+/// lists only handed-over tabs, so a tab the agent opened needs another way back.
+const UNKNOWN_TAB_REMEDY: &str = "This handle is no longer valid, but the tab may still be open. Call status: use claim_tab with the handle of a listed tab. A tab you opened with open_tab isn't listed once your claim on it has ended; open its page again with open_tab, or ask the person to hand the tab over to you.";
 
 fn type_field_refusal(record: &NonTypeClassificationRecord) -> Option<Value> {
     let reason_code = crate::classification::type_field_reason(record)?;
@@ -1535,6 +1544,9 @@ fn decode_invocation(
     }
     if reply["reason"] == "state_changed_by_person" {
         reply["remedy"] = json!("read again");
+    }
+    if reply["reason"] == "unknown_tab" {
+        reply["remedy"] = json!(UNKNOWN_TAB_REMEDY);
     }
     Err(reply)
 }
@@ -2600,8 +2612,33 @@ impl Context<'_> {
         if !matches!(&ended, InCall::Settled(Ending::Granted { .. })) {
             drop(upgrade.take());
         }
+        // A program's call may still be suspended on the card. Then this call
+        // leaves the card and its grant intent alone. The intent goes back on
+        // disk only with the last waiting call: no other can cancel it then.
+        // Run this only under the settlement lock. A joining call takes that
+        // lock too, so it can't join between the check and the save.
+        let leave_to_program = || {
+            let held = crate::codemode::program_holds(ask_id);
+            if held && holding.is_last() {
+                self.planes.consent.set_program_waits(ask_id, true);
+            }
+            held
+        };
+        if matches!(&ended, InCall::Cancelled | InCall::RouteClosed) {
+            let _settlement = serialization.lock().await;
+            if !leave_to_program() {
+                self.planes.consent.void_grant_intent(ask_id);
+            }
+        }
         let ending = match ended {
             InCall::Settled(ending) => ending,
+            InCall::LeftToProgram(ending) => {
+                let _settlement = serialization.lock().await;
+                if !leave_to_program() && joined_program && holding.is_last() {
+                    self.planes.consent.set_program_waits(ask_id, true);
+                }
+                return Err(consent_unavailable(&ending));
+            }
             InCall::Cancelled if *self.planes.drain_signal.borrow() => {
                 return Err(refusal("module_draining"))
             }
@@ -2613,9 +2650,10 @@ impl Context<'_> {
             InCall::RouteClosed => return Err(refusal("route_closed")),
             InCall::Pending { ask_id } => {
                 let _settlement = serialization.lock().await;
-                if !session.is_held()
-                    || self.cancel.is_cancelled()
-                    || *self.planes.drain_signal.borrow()
+                if !crate::codemode::program_holds(&ask_id)
+                    && (!session.is_held()
+                        || self.cancel.is_cancelled()
+                        || *self.planes.drain_signal.borrow())
                 {
                     self.planes.consent.void_grant_intent(&ask_id);
                 } else if let Some(reply) = record.as_ref().filter(|_| holding.is_last()) {
@@ -2632,7 +2670,9 @@ impl Context<'_> {
         };
         let _settlement = serialization.lock().await;
         if !session.is_held() || self.cancel.is_cancelled() {
-            self.planes.consent.void_grant_intent(ask_id);
+            if !leave_to_program() {
+                self.planes.consent.void_grant_intent(ask_id);
+            }
             return Err(refusal("consent_unavailable"));
         }
         let decided = match &ending {
@@ -2667,7 +2707,7 @@ impl Context<'_> {
             ending => {
                 if joined_program && holding.is_last() {
                     // This call lost the consent service, not the card. The
-                    // program it joined may still be suspended on it.
+                    // program it joined ended meanwhile, so a detach is owed.
                     self.planes.consent.set_program_waits(ask_id, true);
                 }
                 return Err(consent_unavailable(ending));
@@ -2946,7 +2986,7 @@ async fn serve_inner(
         if action == "claim_tab" {
             let tab = args["tab"].as_str().expect("validated tab");
             if let Some(stale) = target.stale_claim(tab, route, &planes.routes) {
-                bridge.goodbye(stale);
+                bridge.goodbye(stale, ClaimRelease::IdleTakeover);
             }
             if target
                 .state()

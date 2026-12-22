@@ -60,14 +60,23 @@ fn writable_folder_or_file_is_refused_but_readable_folder_is_trusted() {
     fx.trusts();
 }
 
+/// Closing the folder and file keeps the module working, but it also removes
+/// the only sign that another account could have edited the file. A caller that
+/// wants to know has to check first.
 #[test]
-fn startup_can_make_the_folder_and_file_trusted() {
-    let fx = Fixture::new();
-    mode(&fx.folder, 0o777);
-    mode(&fx.file, 0o666);
-    fx.refuses(&fx.folder);
-    assert_eq!(tighten_data_tree(&fx.root), 0);
-    fx.trusts();
+fn only_a_check_before_startup_closes_them_sees_that_the_folder_or_file_was_open() {
+    for (folder, file) in [(0o777, 0o666), (0o755, 0o666), (0o777, 0o600)] {
+        let fx = Fixture::new();
+        mode(&fx.folder, folder);
+        mode(&fx.file, file);
+        fx.refuses(if folder == 0o777 {
+            &fx.folder
+        } else {
+            &fx.file
+        });
+        assert_eq!(tighten_data_tree(&fx.root), 0);
+        fx.trusts();
+    }
 }
 
 #[test]

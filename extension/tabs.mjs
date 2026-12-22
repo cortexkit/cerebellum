@@ -41,10 +41,11 @@ const handleStorageFailed = () => new Refusal("extension_error", "the Alfonso ex
 export const notInGroup = () => new Refusal("tab_not_in_agent_group", "hand the tab over using the Alfonso extension");
 
 export class AgentTabs {
-  constructor(chrome, onWithdraw = () => {}, onAdopt = async () => {}) {
+  constructor(chrome, onWithdraw = () => {}, onAdopt = async () => {}, onReplace = onWithdraw) {
     this.chrome = chrome;
     this.onWithdraw = onWithdraw;
     this.onAdopt = onAdopt;
+    this.onReplace = onReplace;
     this.custodyGeneration = 0;
     this.membershipHintGeneration = 0;
     this.groups = new AgentGroups(() => this.custodyChanged());
@@ -392,6 +393,34 @@ export class AgentTabs {
     return saving;
   }
 
+  // Chrome gave the tab `removedId` the id `addedId`. It does that when it
+  // discards a background tab to save memory (seen in Chrome 158 and 159), and
+  // did it for prerendered pages. For the person it is still the same tab, so
+  // the record keeps its kind and handle under the new id. The event is not
+  // trusted alone: recheck asks Chrome whether the new id is in a recorded
+  // group, eligible() waits for that answer, and a tab that isn't is withdrawn.
+  //
+  // Chrome may report the new id's group first, and the tab is then adopted as
+  // one the person handed over. That record gives way, unless a route has
+  // claimed it: `claimed` says so, and then this returns false.
+  replace(addedId, removedId, claimed, source) {
+    const record = this.tabs.get(removedId);
+    if (!record || addedId === removedId || claimed(addedId)) return false;
+    // A new object, so an action or check holding the old one sees its tab gone.
+    const moved = { ...record };
+    this.tabs.delete(removedId);
+    this.tabs.set(addedId, moved);
+    this.custodyChanged();
+    this.onReplace(removedId, record, addedId);
+    this.saveLater();
+    void this.recheck(addedId, source).then(async () => {
+      if (this.tabs.get(addedId) !== moved) return;
+      this.adoptionDecision(addedId, source, "replaced_keeps_handle");
+      await this.onAdopt(addedId);
+    }).catch(() => {}); // The next read installs the observer again and reports a failure.
+    return true;
+  }
+
   async join(tabId, kind, preferred) {
     this.joining.add(tabId);
     try {
@@ -510,6 +539,10 @@ export class AgentTabs {
       this.adoptionDecision(tabId, source, "adopted_handed");
       return true;
     } catch (error) {
+      if (this.tabs.has(tabId) && this.tabs.get(tabId) !== record) {
+        this.adoptionDecision(tabId, source, "membership_changed_or_recorded", group);
+        return false;
+      }
       this.withdraw(tabId, record);
       this.adoptionDecision(tabId, source, error?.reason ?? "adoption_failed", group);
       throw error;
