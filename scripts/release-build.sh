@@ -368,6 +368,19 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 #   export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=macos-picture-text-review/v1@<sha>
 # macOS picture-text review binding (leave unbound until reviewed).
 
+# The Apple Mail commands: making a draft and sending an email in Mail. The
+# key is deliberately UNSET until its review is issued. It covers the same
+# paths as the readers key above, and build.rs refuses to build when any of
+# them changed after the reviewed commit. Only a build with this key signs the
+# module with the Apple Events entitlement (see --app-commands-bound below).
+#
+# Bind it with exactly one line of this form, unquoted, with nothing after the
+# value, placed directly below the anchor line that closes this block:
+#   export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=macos-app-commands-review/v1@<sha>
+# build.rs sets that one line aside, for this key and for the two above
+# (crates/cerebellum/app_commands_review.rs).
+# The app commands binding line goes directly below this line.
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but

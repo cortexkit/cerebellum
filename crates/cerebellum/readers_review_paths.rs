@@ -1,4 +1,5 @@
-//! Workspace paths bound by the macOS ability readers review revision.
+//! Workspace paths bound by the macOS ability readers review revision and by
+//! the review revision of the Apple Mail commands. Both use this one list.
 
 /// Whole crate trees preserve build inputs outside `src`, including plist,
 /// manifest and other data read by build scripts or compile-time includes.
@@ -35,8 +36,10 @@ pub(crate) const OTHER_INPUTS: &[&str] = &[
     "scripts/check-placed-hardening.sh",
     "scripts/check-repo-path-deps.sh",
     "scripts/desk-build-abilities.sh",
+    "scripts/desk-build-mail.sh",
     "scripts/install-extension.sh",
     "scripts/lib/check-staged-native-host.sh",
+    "scripts/lib/desk-apple-events.sh",
     "scripts/lib/fail-closed-exit.sh",
     "scripts/lib/format-floor-gate.sh",
     "scripts/lib/release_ci.py",

@@ -8,7 +8,7 @@ use std::process::Command;
 use serde::Deserialize;
 
 #[path = "../../readers_review_paths.rs"]
-mod readers_review_paths;
+pub(super) mod readers_review_paths;
 
 const RELEASE_PACKAGES: &[&str] = &[
     "cerebellum",

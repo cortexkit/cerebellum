@@ -1,5 +1,5 @@
 #[path = "../../picture_text_review.rs"]
-mod review;
+pub(super) mod review;
 
 use super::readers_review_binding::binding as readers_review_binding;
 use review::{

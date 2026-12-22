@@ -199,10 +199,16 @@ async fn messages_address_picks_match_the_recorded_samples() {
     );
     grant::assert_no_effect(&f, MESSAGES);
 
-    for (name, picks, saved) in [
-        ("grant.all", json!([all]), vec!["all"]),
+    for (name, summary, picks, saved) in [
+        (
+            "grant.all",
+            "Turn on Messages for this Fonso (all chats)",
+            json!([all]),
+            vec!["all"],
+        ),
         (
             "grant.people",
+            "Turn on Messages for this Fonso",
             json!(three),
             vec![
                 "h:+15550100007",
@@ -216,7 +222,7 @@ async fn messages_address_picks_match_the_recorded_samples() {
         crate::handle_frame(frame(&request), &writer, &f.planes)
             .await
             .unwrap();
-        let corr = grant::confirmation(&mut outgoing, "Turn on Messages for this Fonso").await;
+        let corr = grant::confirmation(&mut outgoing, summary).await;
         grant::allow(&f, corr);
         let body = response(&mut outgoing).await;
         record.file(&format!("{name}.reply"), &body);
@@ -337,7 +343,8 @@ async fn an_earlier_messages_grant_must_be_picked_again_and_matches_the_recorded
         "picks": {"conversation": [options[0]["id"]]}}}))
     .unwrap();
     send(fresh).await;
-    let corr = grant::confirmation(&mut outgoing, "Turn on Messages for this Fonso").await;
+    let corr =
+        grant::confirmation(&mut outgoing, "Turn on Messages for this Fonso (all chats)").await;
     grant::allow(&f, corr);
     assert_eq!(
         serde_json::from_slice::<Value>(&response(&mut outgoing).await).unwrap(),

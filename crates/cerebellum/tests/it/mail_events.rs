@@ -249,6 +249,12 @@ fn only_the_production_entry_and_the_attended_check_open_mail_events() {
     // Without this call Mail would not work in a release.
     let production = function_body(&entry, "pub async fn run_entry()");
     assert!(production.contains("open_events_for_module();"));
+    // A build without the review key must not even compile the call.
+    let source = std::fs::read_to_string(workspace().join(ENTRY)).expect("read source");
+    assert!(source.contains(
+        "#[cfg(all(target_os = \"macos\", app_commands_reviewed))]\n    \
+         cerebellum_macos::apple_mail::open_events_for_module();"
+    ));
     assert_eq!(
         entry.matches("open_events_for_module").count(),
         1,

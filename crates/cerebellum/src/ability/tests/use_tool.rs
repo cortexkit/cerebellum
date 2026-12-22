@@ -20,6 +20,7 @@ mod automations_discovery;
 mod commands;
 mod native;
 mod packaged;
+mod permission_ended;
 mod runner;
 
 const AGENT: &str = "fixture-alfonso";
