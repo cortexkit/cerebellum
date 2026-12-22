@@ -2,6 +2,7 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 /// Deliver one revoke through the same apply, confirm and ack path as the bus.
+#[cfg(app_commands_reviewed)]
 pub(crate) async fn revoke(planes: &Planes, rule_id: &str) -> serde_json::Value {
     deliver(planes, rule_id)
         .await

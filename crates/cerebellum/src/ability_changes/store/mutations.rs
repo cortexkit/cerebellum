@@ -3,7 +3,7 @@ use cerebellum_ability::changes::target::GrantGeneration;
 use sha2::{Digest, Sha256};
 
 use super::{withdrawals::Scope, LockedStore, SaveError, Snapshot, StoreState};
-use crate::ability_changes::image::{Labels, OptIn, Rule, StoredAbility, StoredKey};
+use crate::ability_changes::image::{Image, Labels, OptIn, Rule, StoredAbility, StoredKey};
 use crate::ability_grants::GrantRow;
 
 #[cfg(test)]
@@ -45,10 +45,24 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
                 Err(SaveError::Unavailable)
             };
         };
-        Ok(image.opt_ins.iter().find_map(|row| {
-            (row.pair() == pair && row.grant_digest == digest)
-                .then_some(GrantGeneration(row.generation))
-        }))
+        Ok(stored_opt_in(image, pair, &digest))
+    }
+
+    /// The rules Permissions lists for this live grant: those of its opt-in.
+    /// Unlike `live_rules`, this includes an opt-in whose withdrawal isn't
+    /// durable yet. Its rules allow nothing now, but they could again after a
+    /// restart, so the person must still see them.
+    pub(crate) fn listed_rules(&self, grant: &GrantRow) -> Vec<Rule> {
+        let (Some(image), Ok(pair), Ok(digest)) =
+            (self.image(), grant_pair(grant), grant_digest(grant))
+        else {
+            return Vec::new();
+        };
+        let Some(generation) = stored_opt_in(image, pair, &digest) else {
+            return Vec::new();
+        };
+        let bound = |rule: &&Rule| rule.key.pair() == pair && rule.key.generation == generation.0;
+        image.rules.iter().filter(bound).cloned().collect()
     }
 
     /// Returns only rules bound to the live opt-in on this computer. Labels
@@ -93,7 +107,10 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         // A durable empty image already withdrew every pair, even if the
         // format floor still prevents ordinary edits to the store.
         if !std::mem::take(&mut self.emptied) {
-            self.withdraw_grants(pairs, void)?;
+            let mark = self.drain.mark();
+            let withdrawn = self.withdraw_grants(pairs, void);
+            self.note_removal(mark, &withdrawn);
+            withdrawn?;
         }
         if !(self.request_live)() {
             return Err(SaveError::Unavailable);
@@ -111,8 +128,20 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         void: impl FnOnce(),
         remove_grants: impl FnOnce() -> T,
     ) -> T {
+        let mark = self.drain.mark();
         let _ = self.withdraw_grants(pairs, void);
+        self.registry.rules_removed(&self.drain, mark);
         remove_grants()
+    }
+
+    /// Keep the removed rules in Permissions' list while the changes captured
+    /// after `mark` still run. After an `Unavailable` save the rules are
+    /// still stored. An `Unconfirmed` one either removed them or leaves work
+    /// that removes them when it is finished.
+    fn note_removal<T>(&self, mark: usize, saved: &Result<T, SaveError>) {
+        if !matches!(saved, Err(SaveError::Unavailable)) {
+            self.registry.rules_removed(&self.drain, mark);
+        }
     }
 
     /// One replacement for the whole batch. Remove dead rows too: a grant
@@ -250,6 +279,8 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
     /// refuses the waiting attempts that rely on it and captures their handoffs
     /// for `into_drain`, also when the row was already removed but a change it
     /// allowed is still running. The callback sees the row before it is removed.
+    ///
+    /// `Ok(false)` means that the row is durably absent.
     pub(crate) fn remove_rule(
         &mut self,
         id: &str,
@@ -258,19 +289,37 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         if !(self.request_live)() {
             return Err(SaveError::Unavailable);
         }
+        let mark = self.drain.mark();
         self.registry.withdraw(Scope::Rule(id), &mut self.drain);
         if self.state() == StoreState::Fresh {
             return Ok(false);
         }
         let mut next = self.image().ok_or(SaveError::Unavailable)?.clone();
         let Some(index) = next.rules.iter().position(|row| row.id == id) else {
+            self.storage.sync_absence().inspect_err(|_| {
+                self.snapshot = Snapshot::Recovering;
+            })?;
             return Ok(false);
         };
         let row = next.rules.remove(index);
         withdraw(&row);
-        self.save(next)?;
-        Ok(true)
+        let saved = self.save(next);
+        self.note_removal(mark, &saved);
+        saved.map(|()| true)
     }
+}
+
+/// The opt-in bound to exactly this grant row, whether or not a withdrawal of
+/// it is still owed.
+fn stored_opt_in(
+    image: &Image,
+    pair: (&str, StoredAbility),
+    digest: &str,
+) -> Option<GrantGeneration> {
+    image.opt_ins.iter().find_map(|row| {
+        (row.pair() == pair && row.grant_digest == digest)
+            .then_some(GrantGeneration(row.generation))
+    })
 }
 
 pub(super) fn grant_pair(grant: &GrantRow) -> Result<(&str, StoredAbility), SaveError> {

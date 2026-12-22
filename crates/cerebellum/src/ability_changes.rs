@@ -201,6 +201,15 @@ impl Storage {
         Err(SaveError::Unconfirmed)
     }
 
+    /// Prove that a row missing from the loaded image stays missing. An earlier
+    /// removal may have become visible without being durable.
+    fn sync_absence(&mut self) -> Result<(), SaveError> {
+        self.sync(Step::Recheck).map_err(|_| {
+            self.needs_sync = true;
+            SaveError::Unconfirmed
+        })
+    }
+
     /// Publish an empty image before touching any pending image. Keep the
     /// in-memory withdrawal in place if the write cannot be confirmed.
     fn empty(&mut self, withdraw_all: impl FnOnce()) -> Result<Image, SaveError> {

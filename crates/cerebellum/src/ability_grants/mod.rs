@@ -11,26 +11,13 @@ mod row;
 mod scope_keys;
 #[cfg(any(test, organizer_changes_reviewed))]
 pub(crate) mod settings_save;
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) mod standing_rules;
 mod storage;
 pub mod turn_on;
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(all(test, organizer_changes_reviewed))]
-mod organizer_wiring_tests {
-    // Saving a read grant from an approval card already takes the change-store
-    // lock, and so do settings saves and removals. Catalog commits can't edit
-    // built-in grants, and the attended test driver uses a separate grant name.
-    // These routes still need wiring.
-    const UNWIRED_ORGANIZER_MUTATIONS: &[&str] =
-        &["permissions.revoke and grant-revoke/v1 (standing rule ids): s14"];
-
-    #[test]
-    fn keyed_build_has_no_unwired_organizer_mutations() {
-        assert_eq!(UNWIRED_ORGANIZER_MUTATIONS, &[] as &[&str]);
-    }
-}
 
 pub(crate) use catalog::{CatalogRowEffect, GrantPair};
 pub use coverage::{AllowedReach, OutOfReach};

@@ -51,7 +51,7 @@ pub fn excludes(surface: &str, bytes: &[u8], markers: &[&str]) {
 }
 
 #[cfg(test)]
-fn check_sums(set: &str, pin: Option<&str>) {
+pub(crate) fn check_sums(set: &str, pin: Option<&str>) {
     let dir = vectors(set);
     let manifest = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
     if let Some(expected) = pin {

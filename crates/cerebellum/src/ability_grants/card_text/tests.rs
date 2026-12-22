@@ -181,3 +181,32 @@ fn messages_numbers_only_rows_with_the_same_name_and_address_line() {
         ["Ada · 2", "Ada", "Ada · 3", "Ada · 1"]
     );
 }
+
+#[test]
+fn a_standing_approval_is_named_by_its_action_place_and_account() {
+    for (operation, action, scope) in [
+        (
+            StoredOperation::RemindersComplete,
+            "Mark reminders as done",
+            "Mark reminders as done in the list “Home” (iCloud)",
+        ),
+        (
+            StoredOperation::EventsCreate,
+            "Create events",
+            "Create events in the calendar “Home” (iCloud)",
+        ),
+        (
+            StoredOperation::ContactsEdit,
+            "Edit contacts",
+            "Edit contacts in “Home” (iCloud)",
+        ),
+    ] {
+        let labels = standing_rule_labels(operation, "Home", "iCloud");
+        assert_eq!(labels, (action, scope.to_owned()));
+    }
+    // Names from the person's data can't break the line, and may be missing.
+    let labels = standing_rule_labels(StoredOperation::EventsEdit, " Two\nlines ", "\n");
+    assert_eq!(labels.1, "Edit events in the calendar “Two lines”");
+    let labels = standing_rule_labels(StoredOperation::EventsEdit, "", "iCloud");
+    assert_eq!(labels.1, "Edit events in the calendar “Untitled” (iCloud)");
+}

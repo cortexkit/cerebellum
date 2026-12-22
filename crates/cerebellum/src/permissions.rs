@@ -10,6 +10,9 @@ use crate::management::website_offer::{access_name, exact_site_label};
 use crate::website_access::WebsiteAccessOffer;
 use crate::{management, AcceptedBindFacts, Frame, ModuleError, Planes};
 
+#[cfg(any(test, organizer_changes_reviewed))]
+mod standing_rules;
+
 pub(crate) const CAPABILITY: &str = "permissions/v1";
 pub(crate) const LIST: &str = "permissions.list";
 pub(crate) const REVOKE: &str = "permissions.revoke";
@@ -151,47 +154,7 @@ pub(crate) async fn handle(
     let result = if method == LIST {
         list(planes, value).await
     } else {
-        let id = value.expect("revoke requires an id");
-        // Only Approvals (reserved:cingulate, checked above) reaches this
-        // route, and the daemon stamps that identity on it: no request field
-        // can claim it. Under `deny-revoke-check/v1` Approvals promises to
-        // send a revoke of a "Don't allow" rule only after the person passed
-        // its device check, so this direct revoke counts as device-checked
-        // only while Approvals advertises that capability. When it doesn't,
-        // or its capabilities can't be read, the revoke keeps a "Don't allow"
-        // rule and replies check_required. Only an email rule depends on the
-        // check, so the catalog is read only for a rule id. The capability is
-        // read when the revoke arrives, not when Approvals sent it: if
-        // Approvals is replaced by a build that advertises it while an older
-        // process's revoke is still in flight, that revoke is trusted as
-        // checked. Both processes are Approvals under the same daemon-stamped
-        // identity, so this narrow window is accepted.
-        let check = if email_rules::is_rule_id(id)
-            && planes
-                .consent
-                .peer_features()
-                .await
-                .is_some_and(|features| features.deny_revoke_check)
-        {
-            email_rules::DenialCheck::Device
-        } else {
-            email_rules::DenialCheck::Absent
-        };
-        revoke(planes, id, None, check)
-            .await
-            .map(|(outcome, stopping)| {
-                if stopping {
-                    json!({"outcome":outcome,"stopping":true})
-                } else {
-                    json!({"outcome":outcome})
-                }
-            })
-            .or_else(|error| match error {
-                StoreError::HandoffOutstanding => {
-                    Ok(crate::mail_handoffs::unconfirmed_rule_removal())
-                }
-                other => Err(other),
-            })
+        revoke_reply(planes, value.expect("revoke requires an id")).await
     };
     match result {
         Ok(reply) => crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await,
@@ -212,6 +175,51 @@ pub(crate) async fn handle(
     }
 }
 
+async fn revoke_reply(planes: &Planes, id: &str) -> Result<Value, StoreError> {
+    #[cfg(any(test, organizer_changes_reviewed))]
+    if standing_rules::is_rule_id(id) {
+        return standing_rules::revoke_reply(planes, id).await;
+    }
+    // Only Approvals (reserved:cingulate, checked above) reaches this
+    // route, and the daemon stamps that identity on it: no request field
+    // can claim it. Under `deny-revoke-check/v1` Approvals promises to
+    // send a revoke of a "Don't allow" rule only after the person passed
+    // its device check, so this direct revoke counts as device-checked
+    // only while Approvals advertises that capability. When it doesn't,
+    // or its capabilities can't be read, the revoke keeps a "Don't allow"
+    // rule and replies check_required. Only an email rule depends on the
+    // check, so the catalog is read only for a rule id. The capability is
+    // read when the revoke arrives, not when Approvals sent it: if
+    // Approvals is replaced by a build that advertises it while an older
+    // process's revoke is still in flight, that revoke is trusted as
+    // checked. Both processes are Approvals under the same daemon-stamped
+    // identity, so this narrow window is accepted.
+    let check = if email_rules::is_rule_id(id)
+        && planes
+            .consent
+            .peer_features()
+            .await
+            .is_some_and(|features| features.deny_revoke_check)
+    {
+        email_rules::DenialCheck::Device
+    } else {
+        email_rules::DenialCheck::Absent
+    };
+    revoke(planes, id, None, check)
+        .await
+        .map(|(outcome, stopping)| {
+            if stopping {
+                json!({"outcome":outcome,"stopping":true})
+            } else {
+                json!({"outcome":outcome})
+            }
+        })
+        .or_else(|error| match error {
+            StoreError::HandoffOutstanding => Ok(crate::mail_handoffs::unconfirmed_rule_removal()),
+            other => Err(other),
+        })
+}
+
 #[derive(Debug)]
 pub(crate) enum StoreError {
     Agent(crate::agent_grants::AgentGrantStoreError),
@@ -220,6 +228,14 @@ pub(crate) enum StoreError {
     /// Mail, or that call has just timed out. A durable revoke request must
     /// stay outstanding.
     HandoffOutstanding,
+    /// The standing approvals for changes can't be read, or a removal of one
+    /// can't be proven durable.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    StandingRules,
+    /// The approval is gone, but a change it allowed is still running or ended
+    /// with an unknown result. A durable revoke request must stay outstanding.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    ChangeOutstanding,
 }
 
 impl StoreError {
@@ -232,6 +248,12 @@ impl StoreError {
             Self::EmailRules => "the email rule store is unavailable".into(),
             Self::HandoffOutstanding => {
                 "a withdrawn send is still being handed to Apple Mail".into()
+            }
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::StandingRules => "the standing approvals for changes are unavailable".into(),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeOutstanding => {
+                "a change allowed by a removed approval may still be saved".into()
             }
         }
     }
@@ -255,8 +277,13 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     grants.extend(rules.iter().map(describe_email_rule));
     #[cfg(takeover_timed_approval_reviewed)]
     grants.extend(timed_takeover_rows(planes, agent));
+    #[cfg(any(test, organizer_changes_reviewed))]
+    let incomplete = standing_rules::add_rows(planes, agent, &mut grants)?;
     grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    Ok(json!({"grants": grants}))
+    let reply = json!({"grants": grants});
+    #[cfg(any(test, organizer_changes_reviewed))]
+    let reply = standing_rules::mark_incomplete(reply, incomplete);
+    Ok(reply)
 }
 
 /// The subject and scope labels of an email rule row.
@@ -339,6 +366,12 @@ pub(crate) async fn revoke(
             }
             email_rules::Removal::KeptDenial => RevokeOutcome::CheckRequired,
         };
+        return Ok((outcome, false));
+    }
+    #[cfg(any(test, organizer_changes_reviewed))]
+    if standing_rules::is_rule_id(id) {
+        // Like an email rule, an id is never given to a later rule.
+        let outcome = standing_rules::revoke(planes, id).await?;
         return Ok((outcome, false));
     }
     let store = planes.management.agent_grants();
