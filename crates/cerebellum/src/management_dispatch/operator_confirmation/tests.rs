@@ -3,6 +3,10 @@ use crate::{call_context::CALL_DEADLINE, run_arbitrated_route, HealthState};
 use std::time::Duration;
 use subc_protocol::{BindIdentity, FrameType, RouteTarget};
 
+const SUBJECT: Subject<'_> = Subject {
+    agent_id: "confirmed-agent",
+    abilities: &["@cortexkit/ability-calendar"],
+};
 const SUMMARY: &str = "Turn on Calendar for this Fonso";
 
 struct Fixture {
@@ -47,7 +51,14 @@ impl Fixture {
             self.request.clone(),
             CALL_DEADLINE.scope(
                 Instant::now() + budget,
-                confirm(&self.request, writer, &self.facts, &self.planes, summary),
+                confirm(
+                    &self.request,
+                    writer,
+                    &self.facts,
+                    &self.planes,
+                    SUBJECT,
+                    summary,
+                ),
             ),
         )
         .await
@@ -62,6 +73,8 @@ impl Fixture {
             .map(|row| {
                 assert_eq!(row["detail"]["event"], "operator.confirm");
                 assert_eq!(row["detail"]["operation"], "ability_access.grant");
+                assert_eq!(row["detail"]["agent_id"], SUBJECT.agent_id);
+                assert_eq!(row["detail"]["abilities"], json!(SUBJECT.abilities));
                 row["detail"].clone()
             })
             .collect()
@@ -185,7 +198,7 @@ async fn local_refusals_are_audited_and_do_not_send_requests() {
     let f = Fixture::new();
     let (writer, mut outgoing) = mpsc::channel(8);
     assert_eq!(
-        confirm(&f.request, &writer, &f.facts, &f.planes, SUMMARY).await,
+        confirm(&f.request, &writer, &f.facts, &f.planes, SUBJECT, SUMMARY).await,
         unavailable("no_channel")
     );
     assert_eq!(
@@ -291,7 +304,7 @@ async fn assert_withdrawal(stop: Frame, terminal_outcome: Option<&str>, audit_re
     let (request, planes, facts) = (f.request.clone(), f.planes.clone(), f.facts.clone());
     let worker = async move {
         assert_eq!(
-            confirm(&request, &proxy, &facts, &planes, SUMMARY).await,
+            confirm(&request, &proxy, &facts, &planes, SUBJECT, SUMMARY).await,
             Check::Stopped
         );
         Ok(())

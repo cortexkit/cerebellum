@@ -232,18 +232,18 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
     let wire = match request_operation {
         #[cfg(test)]
         ReadOperation::Setup => Request::Setup { token },
-        ReadOperation::OfferChoices(request) | ReadOperation::OfferReady(request) => {
-            let list = matches!(request_operation, ReadOperation::OfferChoices(_));
+        ReadOperation::OfferChoices { request, .. } | ReadOperation::OfferReady(request) => {
             let result = Box::pin(async {
                 let ready = offer_ready(&helper, deadline, gate, token, *request).await?;
-                match ready {
-                    None => Ok(None),
-                    Some(_) if !list => Ok(Some(ReadReply::OfferReady)),
-                    Some(deadline) => {
-                        collect_choices(&helper, deadline, gate, token, token.info().scope_key)
+                match (ready, request_operation) {
+                    (None, _) => Ok(None),
+                    (Some(deadline), ReadOperation::OfferChoices { saved, .. }) => {
+                        let key = token.info().scope_key;
+                        collect_choices(&helper, deadline, gate, token, key, saved)
                             .await
                             .map(|choices| choices.map(ReadReply::OfferChoices))
                     }
+                    (Some(_), _) => Ok(Some(ReadReply::OfferReady)),
                 }
             })
             .await;
@@ -269,25 +269,26 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
             match operation {
                 #[cfg(test)]
                 ReadOperation::Choices { key, limit, cursor } => {
-                    let result = Box::pin(collect_choices(&helper, deadline, gate, token, key))
-                        .await
-                        .and_then(|choices| {
-                            choices
-                                .map(|choices| {
-                                    let page = build_choices_page(
-                                        token,
-                                        key,
-                                        *limit,
-                                        cursor.as_deref(),
-                                        choices,
-                                    )
-                                    .map_err(|_| Refusal::SourceFailed)?;
-                                    serde_json::to_value(page)
-                                        .map(ReadReply::Wire)
-                                        .map_err(|_| Refusal::SourceFailed)
-                                })
-                                .transpose()
-                        });
+                    let result =
+                        Box::pin(collect_choices(&helper, deadline, gate, token, key, &[]))
+                            .await
+                            .and_then(|choices| {
+                                choices
+                                    .map(|choices| {
+                                        let page = build_choices_page(
+                                            token,
+                                            key,
+                                            *limit,
+                                            cursor.as_deref(),
+                                            choices,
+                                        )
+                                        .map_err(|_| Refusal::SourceFailed)?;
+                                        serde_json::to_value(page)
+                                            .map(ReadReply::Wire)
+                                            .map_err(|_| Refusal::SourceFailed)
+                                    })
+                                    .transpose()
+                            });
                     if matches!(result, Err(Refusal::SourceFailed)) {
                         helper.invalidate().await;
                     }
@@ -301,7 +302,7 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
                 },
                 #[cfg(test)]
                 ReadOperation::Setup => unreachable!(),
-                ReadOperation::OfferChoices(_) | ReadOperation::OfferReady(_) => unreachable!(),
+                ReadOperation::OfferChoices { .. } | ReadOperation::OfferReady(_) => unreachable!(),
             }
         }
     };
@@ -403,6 +404,7 @@ async fn collect_choices(
     gate: &TerminalArbiter,
     token: Token,
     key: &str,
+    saved: &[String],
 ) -> Result<Option<Vec<ScopeChoice>>, Refusal> {
     let context = CursorContext::for_choices(token, key).map_err(|_| Refusal::SourceFailed)?;
     let mut helper_cursor = None;
@@ -416,6 +418,7 @@ async fn collect_choices(
                     key: key.into(),
                     limit: Some(MAX_LIMIT),
                     cursor: helper_cursor,
+                    saved: saved.to_vec(),
                 },
                 deadline,
                 gate,

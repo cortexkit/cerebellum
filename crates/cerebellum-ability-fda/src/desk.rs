@@ -25,8 +25,8 @@ use cerebellum_macos::ability_store::{
 use serde_json::{json, Map, Value};
 
 use super::{
-    check_bound, covered_chat, highest_version, load_mail_body, manifest, messages_rule, sql_error,
-    visible_messages, BodyMiss, FdaStore, Result, FAILED, NOT_FOUND,
+    check_bound, highest_version, load_mail_body, manifest, messages_rule, readable_chat,
+    sql_error, BodyMiss, FdaStore, ReadableChat, Result, FAILED, NOT_FOUND,
 };
 
 /// Counts a mailbox's message rows in the Envelope Index, deleted rows included.
@@ -716,8 +716,11 @@ impl Decoding {
 /// `recoverable` count the whole chat. A chat the pick does not cover is refused.
 fn conversation_text(reader: &SqliteReader, scope: &BoundScope, id: &str) -> Result<Value> {
     let rule = messages_rule(scope)?;
-    let chat = covered_chat(reader, id, &rule)?.0.rowid;
-    let visible = visible_messages(reader, chat, &rule)?.unwrap_or_default();
+    let ReadableChat {
+        rowid: chat,
+        visible,
+        ..
+    } = readable_chat(reader, id, &rule)?;
     let columns = table_columns(reader, "message")?;
     let mut absent_columns = 0;
     let explaining = EXPLAINING_COLUMNS.map(|name| {

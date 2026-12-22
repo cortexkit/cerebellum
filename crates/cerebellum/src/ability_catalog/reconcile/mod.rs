@@ -186,7 +186,7 @@ impl Reconciler {
         events: Arc<Publisher>,
     ) -> io::Result<Arc<Self>> {
         let removal_grace_until = Instant::now() + LEGACY_REMOVAL_GRACE;
-        let records = Records::at_data_home(home);
+        let records = Records::at_data_home(home, grants.platform());
         let (applied, mut pending) = records.load().inspect_err(|_| {
             Failure::new(None, UNAVAILABLE).record();
         })?;

@@ -72,6 +72,7 @@ async fn every_helper_request_round_trips_in_both_directions() {
                 key: "group".into(),
                 limit: None,
                 cursor: None,
+                saved: Vec::new(),
             },
             json!({"method":"choices","token":"cap/contacts.read@1","key":"group","limit":null,"cursor":null}),
         ),
@@ -81,8 +82,19 @@ async fn every_helper_request_round_trips_in_both_directions() {
                 key: "group".into(),
                 limit: Some(5),
                 cursor: Some("fixture-page".into()),
+                saved: Vec::new(),
             },
             json!({"method":"choices","token":"cap/contacts.read@1","key":"group","limit":5,"cursor":"fixture-page"}),
+        ),
+        (
+            Request::Choices {
+                token: Token::Messages,
+                key: "conversation".into(),
+                limit: Some(200),
+                cursor: None,
+                saved: vec!["h:ada@example.com".into()],
+            },
+            json!({"method":"choices","token":"cap/messages.read@1","key":"conversation","limit":200,"cursor":null,"saved":["h:ada@example.com"]}),
         ),
         (
             Request::Call {

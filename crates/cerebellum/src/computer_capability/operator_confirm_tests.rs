@@ -213,11 +213,22 @@ async fn app_use_keeps_its_request_bytes_and_shares_the_wire_with_grant() {
     );
     planes.routes.insert(11, 4, facts.clone());
     let grant_summary = "Turn on Calendar for this Fonso";
+    let subject = grant::Subject {
+        agent_id: "granted-agent",
+        abilities: &["@cortexkit/ability-calendar"],
+    };
     let grant = crate::TerminalArbiter::scope_for_test(
         grant_request.clone(),
         crate::call_context::CALL_DEADLINE.scope(
             tokio::time::Instant::now() + Duration::from_secs(300),
-            grant::confirm(&grant_request, &writer, &facts, &planes, grant_summary),
+            grant::confirm(
+                &grant_request,
+                &writer,
+                &facts,
+                &planes,
+                subject,
+                grant_summary,
+            ),
         ),
     );
     let daemon = async {

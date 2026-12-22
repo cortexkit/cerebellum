@@ -51,8 +51,15 @@ pub trait Store: 'static {
         deadline: Instant,
     ) -> Result<Vec<TokenStatus>, ErrorCode>;
     fn setup(&mut self, token: Token, deadline: Instant) -> Result<Setup, ErrorCode>;
-    /// Return the raw, unsorted choices, including their accounts.
-    fn choices(&mut self, token: Token, deadline: Instant) -> Result<Vec<ScopeChoice>, ErrorCode>;
+    /// Return the raw, unsorted choices, including their accounts. `saved` are
+    /// address ids already granted, which a store that picks addresses always
+    /// lists.
+    fn choices(
+        &mut self,
+        token: Token,
+        saved: &[String],
+        deadline: Instant,
+    ) -> Result<Vec<ScopeChoice>, ErrorCode>;
     fn call(
         &mut self,
         token: Token,
@@ -288,8 +295,9 @@ fn dispatch(
             key,
             limit,
             cursor,
+            saved,
         } => choice_page(token, &key, limit, cursor.as_deref(), || {
-            store.choices(token, deadline)
+            store.choices(token, &saved, deadline)
         })
         .map(|value| Reply::Result { value }),
         Request::Call {

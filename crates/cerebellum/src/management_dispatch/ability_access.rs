@@ -593,7 +593,7 @@ async fn dispatch(
                 store,
                 params.agent_id,
                 package,
-                grant.stamp,
+                grant,
                 request,
                 resolved.selected().map(|copy| &copy.identity),
             )
@@ -611,8 +611,13 @@ async fn dispatch(
             unreachable!("prefrontal and agent runs are not admitted to choices")
         }
     };
+    let saved = grant.row.as_ref();
     let mut offer =
-        match OfferedPicks::read(planes, facts, gate, &version.reach, request, |_| None).await {
+        match OfferedPicks::read(planes, facts, gate, &version.reach, request, saved, |_| {
+            None
+        })
+        .await
+        {
             Ok(offer) => offer,
             Err(error) => return Ok(pick_refusal(error)),
         };
@@ -622,7 +627,6 @@ async fn dispatch(
     // meaning (which grants nothing). These sections list exactly the saved
     // picks still offered, or nothing, and preselect no default: a default is
     // only for a scope this agent was never granted.
-    let saved = grant.row.as_ref();
     let explicit: Vec<_> = saved
         .map(|saved| {
             let mut tokens = saved.scopes_to_pick_again(&version.reach);

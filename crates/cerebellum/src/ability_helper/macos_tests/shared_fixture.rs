@@ -188,7 +188,12 @@ impl Store for TestStore {
         panic!("the fixture does not handle setup requests")
     }
 
-    fn choices(&mut self, _: Token, _: std::time::Instant) -> Result<Vec<ScopeChoice>, ErrorCode> {
+    fn choices(
+        &mut self,
+        _: Token,
+        _: &[String],
+        _: std::time::Instant,
+    ) -> Result<Vec<ScopeChoice>, ErrorCode> {
         panic!("the fixture does not handle choices requests")
     }
 

@@ -1,7 +1,7 @@
 //! `ability_access.grant` with `params.items`: several abilities turned on
 //! under one operator confirmation.
 
-use super::grant::{allow, check_reply, confirmation, recv};
+use super::grant::{allow, check_reply, confirmation, confirmed_lines, grant_lines, recv};
 use super::*;
 use std::sync::atomic::AtomicBool;
 
@@ -15,7 +15,13 @@ const SUMMARY: &str = "Turn on Calendar, Notes and Reminders for this Fonso";
 /// Test packages named `@example/ability-notes-N`, titled "Example notes number N".
 const NUMBERED: &str = "@example/ability-notes-";
 
-/// A fixture that also resolves [`NOTES`] and the [`NUMBERED`] packages.
+/// Test packages titled "Note N".
+const SHORT: &str = "@example/ability-short-";
+/// Test packages whose titles have 80 characters, the most a package may have.
+pub(super) const LONG: [&str; 2] = ["@example/ability-long-0", "@example/ability-long-1"];
+
+/// A fixture that also resolves [`NOTES`] and the [`NUMBERED`], [`SHORT`] and
+/// [`LONG`] packages.
 pub(super) fn fixture() -> Fixture {
     fixture_with(|_, _| {})
 }
@@ -37,10 +43,16 @@ fn fixture_with(
         .unwrap()
         .ability_access_fixture
         .resolve = Some(Box::new(move |name| {
-        let title = match name.strip_prefix(NUMBERED) {
-            Some(index) => format!("Example notes number {index}"),
-            None if name == NOTES => "Notes".into(),
-            None => return None,
+        let title = if let Some(index) = name.strip_prefix(NUMBERED) {
+            format!("Example notes number {index}")
+        } else if let Some(index) = name.strip_prefix(SHORT) {
+            format!("Note {index}")
+        } else if LONG.contains(&name) {
+            format!("{:x<80}", "Long title ")
+        } else if name == NOTES {
+            "Notes".into()
+        } else {
+            return None;
         };
         let mut manifest = manifest.clone();
         manifest["name"] = json!(name);
@@ -177,7 +189,7 @@ async fn a_batch_of_three_asks_once_and_commits_three() {
     );
     assert_eq!(f.store().save_count(), 1);
     assert_eq!(notices(&f), THREE.map(granted));
-    assert_eq!(confirmations(&f).await, [json!("confirmed")]);
+    assert_eq!(grant_lines(&f).await, confirmed_lines(&THREE, None));
 }
 
 #[tokio::test]
@@ -271,7 +283,10 @@ async fn choices_changed_after_the_prompt_refuse_the_whole_batch() {
         json!({"outcome": "ability_changed", "detail": {"ability": CALENDAR}})
     );
     assert_nothing_saved(&f, &order);
-    assert_eq!(confirmations(&f).await, [json!("confirmed")]);
+    assert_eq!(
+        grant_lines(&f).await,
+        confirmed_lines(&order, Some("ability_changed"))
+    );
 }
 
 #[tokio::test]
@@ -382,6 +397,10 @@ async fn a_route_closed_during_the_recheck_saves_nothing() {
     .unwrap();
     assert!(f.planes.routes.get(19, 1).is_none());
     assert_nothing_saved(&f, &THREE);
+    assert_eq!(
+        grant_lines(&f).await,
+        confirmed_lines(&THREE, Some("route_closed"))
+    );
 }
 
 #[tokio::test]
@@ -419,6 +438,10 @@ async fn a_failed_save_keeps_the_earlier_grants_and_publishes_nothing() {
     assert_eq!(kept.picks.stores[Token::Calendar.as_str()], ["other"]);
     assert_eq!(rows(&f, &THREE), [true, false, false]);
     assert!(notices(&f).is_empty());
+    assert_eq!(
+        grant_lines(&f).await,
+        confirmed_lines(&THREE, Some("ability_grants_unavailable"))
+    );
 }
 
 /// A batch mixing two built-in abilities with an installed one, whose grant
@@ -487,15 +510,58 @@ async fn an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_s
 }
 
 #[tokio::test]
-async fn sixteen_items_ask_once_with_a_count_and_commit_all() {
+async fn a_batch_whose_titles_do_not_fit_is_refused_with_the_number_that_fits() {
     let f = fixture();
-    // Long titles make the listed summary too long for operator.confirm.
     let names: Vec<String> = (0..16).map(|index| format!("{NUMBERED}{index}")).collect();
+    let numbered: Vec<_> = names.iter().map(|name| (name.as_str(), 0)).collect();
+    // Two of the longest titles leave room for Calendar and nothing more.
+    let long = vec![(LONG[0], 0), (LONG[1], 0), (CALENDAR, 0), (REMINDERS, 0)];
+    for (picks, max) in [(numbered.clone(), 7), (long, 3)] {
+        let params = items(&f, &picks).await;
+        // `exchange` fails on any frame besides the reply, so no prompt was sent.
+        let (ty, reply) = exchange(&f.planes, grant_frame(7, &params)).await;
+        assert_eq!(
+            (ty, reply),
+            (
+                FrameType::Response,
+                json!({"outcome": "invalid_request", "detail": {
+                    "field": "/items", "reason": "invalid_value", "max": max,
+                }})
+            )
+        );
+        let abilities: Vec<_> = picks.iter().map(|(ability, _)| *ability).collect();
+        assert_nothing_saved(&f, &abilities);
+        assert!(grant_lines(&f).await.is_empty());
+    }
+
+    // The first `max` items fit, and the prompt names each of them.
+    let params = items(&f, &numbered[..7]).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 8, &params).await;
+    let listed: Vec<_> = (0..6)
+        .map(|n| format!("Example notes number {n}"))
+        .collect();
+    let summary = format!(
+        "Turn on {} and Example notes number 6 for this Fonso",
+        listed.join(", ")
+    );
+    let check = confirmation(&mut outgoing, &summary).await;
+    allow(&f, check);
+    let reply = reply(&mut outgoing, 8).await;
+    assert_eq!(reply["result"]["items"].as_array().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn sixteen_items_ask_once_naming_each_and_commit_all() {
+    let f = fixture();
+    let names: Vec<String> = (0..16).map(|index| format!("{SHORT}{index}")).collect();
     let picks: Vec<_> = names.iter().map(|name| (name.as_str(), 0)).collect();
     let params = items(&f, &picks).await;
     let (writer, mut outgoing) = mpsc::channel(8);
     start(&f, &writer, 7, &params).await;
-    let check = confirmation(&mut outgoing, "Turn on 16 abilities for this Fonso").await;
+    let listed: Vec<_> = (0..15).map(|index| format!("Note {index}")).collect();
+    let summary = format!("Turn on {} and Note 15 for this Fonso", listed.join(", "));
+    let check = confirmation(&mut outgoing, &summary).await;
     allow(&f, check);
     let reply = reply(&mut outgoing, 7).await;
     let results = reply["result"]["items"].as_array().unwrap();
