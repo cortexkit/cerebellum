@@ -165,6 +165,7 @@ mod permission_cards;
 mod permission_scope;
 mod permission_setup;
 mod permissions;
+mod photoshop_export;
 mod private_content;
 #[cfg(test)]
 #[path = "../tests/support/private_content_marks.rs"]

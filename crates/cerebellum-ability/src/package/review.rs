@@ -56,6 +56,8 @@ pub fn review_manifest(bytes: &[u8]) -> Result<ReviewedManifest, PackageError> {
 }
 
 const COMMANDS: &str = "/reach/app_commands";
+// Growing the host registry does not raise the limit for any one manifest.
+const MAX_COMMANDS_PER_MANIFEST: usize = 2;
 pub(super) const COMMAND_MEMBERS: &[&str] = &["platform", "app", "command", "operation", "outside"];
 
 pub(super) struct Declaration<'a>(Vec<Entry<'a>>);
@@ -67,7 +69,7 @@ struct Entry<'a> {
 
 pub(super) fn check_declaration(value: &Value) -> Result<Declaration<'_>, PackageError> {
     let entries = array(value, COMMANDS)?;
-    if !(1..=AppCommand::ALL.len()).contains(&entries.len()) {
+    if !(1..=MAX_COMMANDS_PER_MANIFEST).contains(&entries.len()) {
         return Err(invalid(COMMANDS, CountOutOfRange));
     }
     let mut checked: Vec<Entry<'_>> = Vec::with_capacity(entries.len());

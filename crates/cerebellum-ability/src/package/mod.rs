@@ -19,7 +19,7 @@ use crate::{canonical::canonical_json_bytes, schema::CheckedSchema};
 use builtin::host::HostReach;
 pub use builtin::{
     builtin_guide, builtin_mail_drafts_manifest, builtin_manifest,
-    host::{HostBuiltin, HOST_BUILTINS, MAIL_ADDRESS, MAIL_DRAFTS},
+    host::{HostBuiltin, HOST_BUILTINS, MAIL_ADDRESS, MAIL_DRAFTS, PHOTOSHOP_EXPORT},
 };
 pub use guide::{
     check_guide, codemode_operation_name, valid_namespace, GuideProblem, MAX_NAMESPACE_BYTES,

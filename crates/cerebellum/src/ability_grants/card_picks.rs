@@ -548,6 +548,10 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
         let label = match command {
             AppCommand::MailCreateDraft => "Create a draft email in Mail",
             AppCommand::MailSend => "Send an email in Mail",
+            AppCommand::PhotoshopDocuments => "See the names of documents open in Photoshop",
+            AppCommand::PhotoshopExport => {
+                "Export an open Photoshop document to Pictures › Alfonso"
+            }
         };
         commands.push((
             PickOption {

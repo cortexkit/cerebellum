@@ -246,6 +246,9 @@ async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {
         match _args {
             CommandArgs::MailCreateDraft(draft) => mail::native_draft(_context, draft).await,
             CommandArgs::MailSend(draft) => mail::native_send(_context, draft).await,
+            CommandArgs::PhotoshopDocuments | CommandArgs::PhotoshopExport(_) => {
+                Outcome::Refused("internal_error")
+            }
         }
     }
     #[cfg(not(target_os = "macos"))]
