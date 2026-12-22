@@ -1083,22 +1083,26 @@ pub enum UnreadableReason {
 
 impl TargetResolution {
     /// Resolve registered running applications, including those without windows.
+    ///
+    /// `windows` lists the owner of every window, `None` when that failed. The
+    /// list only helps the person tell several instances apart, and taking it
+    /// is slow, so it isn't asked for when at most one instance runs.
     pub fn decide_running<F: FnOnce(u32) -> Option<String>>(
         bundle_identity: &str,
         running: &[(u32, String)],
-        windows: Option<&[(u32, String)]>,
+        windows: impl FnOnce() -> Option<Vec<u32>>,
         read_generation: F,
     ) -> Self {
-        let mut counts = BTreeMap::new();
-        for (pid, identity) in running {
-            if identity == bundle_identity {
-                counts.entry(*pid).or_insert_with(|| {
-                    windows
-                        .unwrap_or_default()
-                        .iter()
-                        .filter(|(owner, _)| owner == pid)
-                        .count()
-                });
+        let mut counts: BTreeMap<u32, usize> = running
+            .iter()
+            .filter(|(_, identity)| identity == bundle_identity)
+            .map(|(pid, _)| (*pid, 0))
+            .collect();
+        if counts.len() > 1 {
+            for owner in windows().unwrap_or_default() {
+                if let Some(count) = counts.get_mut(&owner) {
+                    *count += 1;
+                }
             }
         }
         Self::decide_instances(bundle_identity, counts, read_generation)
@@ -3027,9 +3031,12 @@ mod target_resolution_tests {
     fn a_running_windowless_application_resolves_but_an_absent_one_does_not() {
         let running = vec![(42, "com.example.Editor".to_string())];
         assert_eq!(
-            TargetResolution::decide_running("com.example.Editor", &running, Some(&[]), |_| {
-                Some("generation-42".to_string())
-            }),
+            TargetResolution::decide_running(
+                "com.example.Editor",
+                &running,
+                || panic!("one instance needs no window list"),
+                |_| Some("generation-42".to_string())
+            ),
             TargetResolution::Resolved(ProcessGrant {
                 pid: 42,
                 bundle_identity: "com.example.Editor".to_string(),
@@ -3037,11 +3044,34 @@ mod target_resolution_tests {
             })
         );
         assert_eq!(
-            TargetResolution::decide_running("com.example.Absent", &running, Some(&[]), |_| {
-                panic!("an absent application has no generation")
-            }),
+            TargetResolution::decide_running(
+                "com.example.Absent",
+                &running,
+                || panic!("no instance needs no window list"),
+                |_| panic!("an absent application has no generation")
+            ),
             TargetResolution::NotRunning
         );
+    }
+
+    #[test]
+    fn several_running_instances_are_told_apart_by_their_windows() {
+        let running = [42, 43].map(|pid| (pid, "com.example.Editor".to_string()));
+        for (windows, counts) in [(Some(vec![43, 7, 43, 42]), [1, 2]), (None, [0, 0])] {
+            let resolution = TargetResolution::decide_running(
+                "com.example.Editor",
+                &running,
+                || windows,
+                |_| panic!("an ambiguous name has no generation"),
+            );
+            let candidate = |(pid, window_count)| TargetCandidate { pid, window_count };
+            assert_eq!(
+                resolution,
+                TargetResolution::Ambiguous(
+                    [(42, counts[0]), (43, counts[1])].map(candidate).into()
+                )
+            );
+        }
     }
 
     /// An instance whose start time cannot be read does not resolve.

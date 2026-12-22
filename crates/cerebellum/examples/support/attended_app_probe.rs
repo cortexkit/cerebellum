@@ -464,14 +464,21 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
     let front_ms = front.as_ref().and_then(|timing| timing.confirmed_front_ms);
     let full_effect = whole_read(&after) && ruler_element(&after).is_some();
     let ruler_in_report = ruler_element(&press).is_some();
-    let report_effect = whole_read(&press) && ruler_in_report;
+    // The ruler can come after the reply's time is up. The reply must then say
+    // that more may follow.
+    let says_more_may_follow = press["state_text"]
+        .as_str()
+        .is_some_and(|text| text.contains("still changing"));
+    let report_effect = whole_read(&press) && (ruler_in_report || says_more_may_follow);
     println!(
         "RECORD fronted_press {}",
         json!({
             "control": "Show Ruler", "confirmed_front_ms": front_ms, "reply": reply_evidence(&press),
             "state_report": press["state_report"], "report_unreadable_subtrees": press["unreadable_subtrees"],
             "report_truncation": press["truncation"], "baseline_lines": read_state_outline(&before).map(|s| s.lines().count()),
-            "ruler_in_press_report": ruler_in_report, "ruler_in_complete_followup": full_effect,
+            "ruler_in_press_report": ruler_in_report,
+            "says_more_may_follow": says_more_may_follow,
+            "ruler_in_complete_followup": full_effect,
             "followup_outcome": after["outcome"], "followup_ruler_element": ruler_element(&after),
             "press_call_ms": press_call_ms, "ruler_first_seen": first_seen,
             "report_start": report_start(&press),
@@ -481,10 +488,12 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
         eprintln!("UNMEASURABLE: need a confirmed fronted press and a complete follow-up showing the ruler; a background-only press does not count");
         2
     } else if !report_effect {
-        eprintln!("FAIL the fronted change report was incomplete against the follow-up ruler read");
+        eprintln!(
+            "FAIL the fronted change report neither showed the ruler nor said that more may follow"
+        );
         1
     } else {
-        println!("PASS the fronted change report omitted no elements and included the independently read ruler");
+        println!("PASS the fronted change report omitted no elements, and it showed the ruler or said that more may follow");
         0
     }
 }

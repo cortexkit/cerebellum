@@ -6,7 +6,7 @@
 //! the system declines to give is reported as absence, never as a value that
 //! would satisfy a check.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::passive_permissions::{read_setup_permissions, setup_attribution_matches};
@@ -244,6 +244,19 @@ pub fn application_name(pid: u32, timeout: Duration) -> Option<String> {
     )
 }
 
+/// The names of those of these applications that run in exactly one instance,
+/// from one reading of what runs now. It lists no windows, so it stays fast for
+/// many applications.
+pub fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let running = cerebellum_macos::workspace_running_applications().unwrap_or_default();
+    super::display_name::names_of_single_instances(
+        identities,
+        running
+            .into_iter()
+            .map(|app| (app.bundle_identifier, app.name)),
+    )
+}
+
 /// The name the window server lists for the application owning `pid`'s windows,
 /// read by listing the windows now. `Ok(None)` when the listing worked but
 /// holds no window of the process, which can be deliberate: an application can
@@ -292,19 +305,13 @@ pub fn resolve_target(bundle_identity: &str, timeout: Duration) -> TargetResolut
             return TargetResolution::Unreadable(super::UnreadableReason::RunningAppListUnavailable)
         }
     };
-    // Window ownership only describes ambiguous candidates. An application
-    // need not have opened its first window to receive menu-bar shortcuts.
-    let owners: Option<Vec<(u32, String)>> =
-        enumerate_windows_for("sck_enumeration_for_resolve_target", timeout)
-            .ok()
-            .map(|windows| {
-                windows
-                    .into_iter()
-                    .map(|window| (window.owner_pid, window.owner_bundle_identifier))
-                    .collect()
-            });
-
-    TargetResolution::decide_running(bundle_identity, &running, owners.as_deref(), |pid| {
+    // An application need not have opened its first window to receive menu-bar
+    // shortcuts, so a missing window list refuses nothing.
+    let owners = || {
+        let windows = enumerate_windows_for("sck_enumeration_for_resolve_target", timeout).ok()?;
+        Some(windows.into_iter().map(|window| window.owner_pid).collect())
+    };
+    TargetResolution::decide_running(bundle_identity, &running, owners, |pid| {
         cerebellum_macos::process_start_time_micros(pid).map(|micros| micros.to_string())
     })
 }

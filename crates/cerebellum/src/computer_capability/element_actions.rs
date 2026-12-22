@@ -1896,6 +1896,9 @@ pub(crate) enum EmptyDiff {
     /// The settle stopped early on a difference the diff does not show, or
     /// its last read was partial: the effect may still be arriving.
     Unconfirmed,
+    /// The settle ran out of time while the application was still changing.
+    /// Even a diff that shows something may then miss the rest.
+    StillChanging,
     /// The pressed element's own line changed, but the read the diff comes
     /// from does not show its new line.
     PressedElementChanged,
@@ -2177,6 +2180,11 @@ pub(crate) const CHANGE_UNCONFIRMED: &str =
      full, when this reply was taken, so the action's effect may not show here yet. \
      read_state again before acting or pressing again.\n";
 
+/// What a reply adds to the changes it shows when the application was still
+/// changing at the end of the settle.
+pub(crate) const MORE_MAY_FOLLOW: &str =
+    "The application was still changing when this reply was taken. Call read_state to see the rest.\n";
+
 /// What a reply adds when the pressed element's own line changed but the
 /// read its diff comes from does not show the new line.
 pub(crate) const PRESSED_ELEMENT_CHANGED: &str =
@@ -2213,10 +2221,12 @@ pub(crate) fn add_diff_view(
         Line::MaybeSent.bytes()
             + if narrowed {
                 CHANGE_UNCONFIRMED.len()
-            } else if settled.empty_diff == EmptyDiff::PressedElementChanged {
-                PRESSED_ELEMENT_CHANGED.len()
             } else {
-                0
+                match settled.empty_diff {
+                    EmptyDiff::PressedElementChanged => PRESSED_ELEMENT_CHANGED.len(),
+                    EmptyDiff::StillChanging => MORE_MAY_FOLLOW.len(),
+                    EmptyDiff::Confirmed | EmptyDiff::Unconfirmed => 0,
+                }
             }
     } else {
         0
@@ -2243,13 +2253,14 @@ pub(crate) fn add_diff_view(
         changed = !empty;
         match (settled.empty_diff, empty) {
             (EmptyDiff::Confirmed, _) => {}
-            (EmptyDiff::Unconfirmed, true) => {
+            (EmptyDiff::Unconfirmed | EmptyDiff::StillChanging, true) => {
                 text.replace_range(..NO_CHANGE_SEEN.len(), CHANGE_UNCONFIRMED);
             }
             (EmptyDiff::PressedElementChanged, true) => {
                 text.replace_range(..NO_CHANGE_SEEN.len(), PRESSED_ELEMENT_CHANGED);
             }
             (EmptyDiff::PressedElementChanged, false) => text.push_str(PRESSED_ELEMENT_CHANGED),
+            (EmptyDiff::StillChanging, false) => text.push_str(MORE_MAY_FOLLOW),
             (EmptyDiff::Unconfirmed, false) => {}
         }
     } else if narrowed {
@@ -2263,7 +2274,7 @@ pub(crate) fn add_diff_view(
         let status = if diff.text.starts_with(NO_CHANGE_SEEN) {
             match settled.empty_diff {
                 EmptyDiff::Confirmed => NO_CHANGE_SEEN.to_string(),
-                EmptyDiff::Unconfirmed => CHANGE_UNCONFIRMED.to_string(),
+                EmptyDiff::Unconfirmed | EmptyDiff::StillChanging => CHANGE_UNCONFIRMED.to_string(),
                 EmptyDiff::PressedElementChanged => PRESSED_ELEMENT_CHANGED.to_string(),
             }
         } else {
@@ -2284,8 +2295,10 @@ pub(crate) fn add_diff_view(
             let mut status = format!(
                 "{changed} {lines} changed; read_state without a filter to see them all.\n"
             );
-            if settled.empty_diff == EmptyDiff::PressedElementChanged {
-                status.push_str(PRESSED_ELEMENT_CHANGED);
+            match settled.empty_diff {
+                EmptyDiff::PressedElementChanged => status.push_str(PRESSED_ELEMENT_CHANGED),
+                EmptyDiff::StillChanging => status.push_str(MORE_MAY_FOLLOW),
+                EmptyDiff::Confirmed | EmptyDiff::Unconfirmed => {}
             }
             status
         };
@@ -2490,6 +2503,9 @@ where
         // Whether any step's own settle left its effect unconfirmed: the
         // combined diff below can then not claim that nothing changed either.
         let mut step_empty_diff = EmptyDiff::Confirmed;
+        // Only the last step counts: a later settle has seen what an earlier
+        // one missed.
+        let mut still_changing = false;
         let mut single_line = None;
         // A batch brings its application forward at most once: the step that
         // needs it fronts, presses the rest of the batch with the application
@@ -2565,6 +2581,7 @@ where
                 acted |= success;
                 unreadable |= success && reply[STATE_TEXT_FIELD] == DIFF_UNREADABLE;
                 let step_text = reply[STATE_TEXT_FIELD].as_str().unwrap_or_default();
+                still_changing = success && step_text.contains(MORE_MAY_FOLLOW);
                 if success && step_text.contains(PRESSED_ELEMENT_CHANGED) {
                     step_empty_diff = EmptyDiff::PressedElementChanged;
                 } else if success
@@ -2599,10 +2616,11 @@ where
                     after
                 };
                 reply.as_object_mut().unwrap().remove("truncation");
-                let empty_diff = if step_empty_diff == EmptyDiff::Confirmed && !combined.complete {
-                    EmptyDiff::Unconfirmed
-                } else {
-                    step_empty_diff
+                let empty_diff = match step_empty_diff {
+                    EmptyDiff::PressedElementChanged => step_empty_diff,
+                    _ if still_changing => EmptyDiff::StillChanging,
+                    EmptyDiff::Confirmed if !combined.complete => EmptyDiff::Unconfirmed,
+                    _ => step_empty_diff,
                 };
                 combined_line = add_diff_view(
                     &mut reply,

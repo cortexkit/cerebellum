@@ -194,6 +194,13 @@ pub trait TargetResolver: Send + Sync {
             .and_then(|name| clean_app_name(&name))
     }
 
+    /// The names of these applications, by identity, from one reading of what
+    /// runs now. Only an application of which exactly one instance runs has a
+    /// name here. `None` where this platform has no such reading.
+    fn running_names(&self, _identities: &BTreeSet<String>) -> Option<BTreeMap<String, String>> {
+        None
+    }
+
     /// The name the window server lists for the resolved process, where that
     /// is a separate source from [`Self::display_name`]. Read again on every
     /// call. `Ok(None)` where there is no such source, or it lists no window
@@ -465,6 +472,13 @@ impl TargetResolver for PlatformResolver {
     }
 
     #[cfg(target_os = "macos")]
+    fn running_names(&self, identities: &BTreeSet<String>) -> Option<BTreeMap<String, String>> {
+        Some(cerebellum_computer::platform::native::running_names(
+            identities,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
     fn listed_name(&self, grant: &ProcessGrant) -> Result<Option<String>, ListedNameUnreadable> {
         cerebellum_computer::platform::native::listed_application_name(grant.pid, self.timeout)
             .map_err(|_| ListedNameUnreadable)
@@ -524,6 +538,12 @@ impl TargetResolver for PlatformResolver {
         Self::HAS_APP_IDENTITY_READER
             .then(|| crate::computer_capability::windows_identity::name_to_check(grant))
             .flatten()
+    }
+
+    #[cfg(windows)]
+    fn running_names(&self, identities: &BTreeSet<String>) -> Option<BTreeMap<String, String>> {
+        Self::HAS_APP_IDENTITY_READER
+            .then(|| crate::computer_capability::windows_identity::running_names(identities))
     }
 
     #[cfg(windows)]
@@ -1177,6 +1197,29 @@ impl ManagementPlane {
             })
             .or_else(|| clean_app_name(&grant.bundle_identity))
             .unwrap_or_else(|| UNNAMED_APP.to_owned())
+    }
+
+    /// The names of these applications for a list that shows many of them, by
+    /// identity. One that doesn't run, or runs several times, has none. This
+    /// may read every running program, so it doesn't belong on a thread that
+    /// answers other calls.
+    pub(crate) fn names_of_running(
+        &self,
+        identities: &BTreeSet<String>,
+    ) -> BTreeMap<String, String> {
+        if let Some(names) = self.resolver.running_names(identities) {
+            return names
+                .into_iter()
+                .filter_map(|(identity, name)| Some((identity, clean_app_name(&name)?)))
+                .collect();
+        }
+        identities
+            .iter()
+            .filter_map(|identity| {
+                let process = self.resolve_process(identity).ok()?;
+                Some((identity.clone(), self.application_name(&process)))
+            })
+            .collect()
     }
 
     /// Every name this process goes by now, exactly as its sources give them,

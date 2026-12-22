@@ -19,7 +19,7 @@ use cerebellum_computer::platform::{
     ProcessGrant, TargetResolution,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 fn shell_target(target: &str) -> bool {
@@ -260,6 +260,26 @@ pub(crate) fn grant_for_pid(pid: u32) -> Option<ProcessGrant> {
 /// The application's name as shown to the person.
 pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
     Some(card_name(&read(grant).ok()?))
+}
+
+/// The names of these applications as cards show them, from one inventory. An
+/// application that this module can't use now has none.
+pub(crate) fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let Ok(inventory) = identity_inventory(Instant::now() + IDENTITY_BOUND) else {
+        return BTreeMap::new();
+    };
+    identities
+        .iter()
+        .filter_map(|identity| {
+            let Ok(TargetResolution::Resolved(grant)) = resolve_in_inventory(identity, &inventory)
+            else {
+                return None;
+            };
+            let mut apps = inventory.apps.iter().map(|app| &app.identity);
+            let app = apps.find(|app| app.matches_grant(&grant))?;
+            Some((identity.clone(), card_name(app)))
+        })
+        .collect()
 }
 
 /// The name exactly as the application gives it, with its publisher and

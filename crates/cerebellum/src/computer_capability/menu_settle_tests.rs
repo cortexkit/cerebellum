@@ -5,7 +5,7 @@
 
 use super::element_actions::{
     add_diff_view, settle_and_observe_view, PersonWatch, PressedElement, CHANGE_UNCONFIRMED,
-    NO_CHANGE_SEEN, PRESSED_ELEMENT_CHANGED,
+    MORE_MAY_FOLLOW, NO_CHANGE_SEEN, PRESSED_ELEMENT_CHANGED,
 };
 use super::StateView;
 use crate::browser::state_text::STATE_TEXT_FIELD;
@@ -436,10 +436,17 @@ fn a_last_read_cut_short_leaves_the_whole_read_before_it() {
     let (reply, _) =
         Press::new(SHOW_RULER, vec![OPEN, CLOSED, cut_short]).reply_then_nothing(CLOSED);
     assert_eq!(text(&reply), CHANGE_UNCONFIRMED, "{reply}");
-    let (reply, _) = Press::new(SHOW_RULER, vec![ruler, cut_short]).reply_then_nothing(Moment {
-        ruler: true,
-        ..CLOSED
-    });
+    let (mut reply, _) =
+        Press::new(SHOW_RULER, vec![ruler, cut_short]).reply_then_nothing(Moment {
+            ruler: true,
+            ..CLOSED
+        });
+    // Nothing showed that the application had finished, so the reply says so.
+    let shown = text(&reply)
+        .strip_suffix(MORE_MAY_FOLLOW)
+        .expect("a cut read")
+        .to_owned();
+    reply[STATE_TEXT_FIELD] = json!(shown);
     assert_only_the_ruler(&reply);
 }
 

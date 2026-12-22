@@ -77,7 +77,7 @@ pub(super) fn settle(
         let read = match raw {
             Ok(read) if !(settle.fronted && read.limits_hit.any()) => read,
             Err(_) if !(settle.fronted && at_deadline) => return None,
-            _ => return previous.map(|look| settle.finish(look, false)),
+            _ => return previous.map(|look| settle.finish(look, End::CutShort)),
         };
         let beside = sessions.look_beside_menu(conversation_key, grant, &read, &settle.menu);
         let look = Look {
@@ -90,12 +90,26 @@ pub(super) fn settle(
             && previous.as_ref().is_some_and(|previous| {
                 previous.beside.lines == look.beside.lines && previous.item_line == look.item_line
             });
-        if at_deadline || stopped_changing {
-            return Some(settle.finish(look, at_deadline));
+        if stopped_changing {
+            return Some(settle.finish(look, End::Stable));
+        }
+        if at_deadline {
+            return Some(settle.finish(look, End::Deadline));
         }
         previous = Some(look);
         std::thread::sleep(SETTLE_POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
+}
+
+/// Why the wait ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Two reads in a row showed the same change.
+    Stable,
+    /// The last look was taken at the deadline.
+    Deadline,
+    /// The deadline cut the last read short, so an earlier look is used.
+    CutShort,
 }
 
 impl MenuSettle<'_> {
@@ -105,8 +119,7 @@ impl MenuSettle<'_> {
             .is_some_and(|line| *line != self.menu.line)
     }
 
-    /// `whole_wait` says that `look` was taken at the deadline.
-    fn finish(&self, look: Look, whole_wait: bool) -> SettledView {
+    fn finish(&self, look: Look, end: End) -> SettledView {
         let item_changed = self.item_changed(&look);
         // A command closes its menu, and the run in front closes any other. In
         // the background, a menu stays open for the submenu the press opened.
@@ -126,11 +139,16 @@ impl MenuSettle<'_> {
             .any(|id| id == self.pressed.element_id);
         let empty_diff = if item_changed && !item_shown {
             EmptyDiff::PressedElementChanged
-        } else if whole_wait && look.read.is_complete() && !look.beside.differs && !look.beside.open
+        } else if end == End::Stable {
+            EmptyDiff::Unconfirmed
+        } else if end == End::Deadline
+            && look.read.is_complete()
+            && !look.beside.differs
+            && !look.beside.open
         {
             EmptyDiff::Confirmed
         } else {
-            EmptyDiff::Unconfirmed
+            EmptyDiff::StillChanging
         };
         SettledView { read, empty_diff }
     }
