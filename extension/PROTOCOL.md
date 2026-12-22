@@ -170,7 +170,9 @@ whether it happened in the main frame or a child frame, or `navigation.main`
 for a main-frame navigation the agent did not start. The page a click opens
 and that page's own client redirect are not counted, but one is if Chrome
 reports a browser action (address bar, bookmark, back, reload), or if the page it
-left had input or nothing watched it for a while. It never carries page
+left had input or nothing watched it for a while. A changed address without a
+new page counts only if Chrome reports the address bar or back and forward, not
+for the page's own `pushState` or link to an anchor. The code never carries page
 text, URLs or field values; cerebellum passes on only codes from this
 vocabulary and names them in a `state_changed_by_person` refusal's `detail`.
 `observer_available:false` never means no interaction occurred; its numeric counter

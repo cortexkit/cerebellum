@@ -153,6 +153,11 @@ export class BrowserEvents {
       // was decided by navigationCommitted above.
       void this.epochs.committed(info.tabId, info.frameId, info.documentId).catch(() => {});
     });
+    for (const event of ["onHistoryStateUpdated", "onReferenceFragmentUpdated"]) {
+      this.chrome.webNavigation[event].addListener(info => {
+        if (this.tabs.tabs.has(info.tabId)) this.epochs.addressChangedInPage(info);
+      });
+    }
     this.chrome.webNavigation.onErrorOccurred.addListener(info => {
       if (this.agent.navigation.get(info.tabId)?.frameId === info.frameId) this.agent.navigation.delete(info.tabId);
       // Remembered so a later read of the error page can say why it is there.
