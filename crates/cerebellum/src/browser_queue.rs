@@ -77,7 +77,7 @@ impl QueueRefusal {
             Self::TargetBusy { reason: Some(_), .. } => crate::browser_session::HELD_INPUT_REMEDY,
             Self::TargetBusy { reason: None, .. } => "An earlier action in this browser is still running, so this call wasn't started. Wait a few seconds, then call again. If it stays busy, call close and then launch.",
             Self::CapacityExhausted { .. } => "Too many browser calls are still running, so this one wasn't started. Wait a few seconds, then call again.",
-            // The turn-stop-cancel-v1 contract fixes these bytes.
+            // docs/contracts/turn-stop-cancel-v1.md fixes these bytes.
             _ => "the queued browser call ended before authorization or execution",
         }
     }

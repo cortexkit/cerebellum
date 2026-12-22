@@ -2321,7 +2321,7 @@ impl TerminalState {
 }
 
 /// The remedy of a call that was stopped after its action was sent. Its bytes
-/// are part of the turn-stop-cancel-v1 contract, so they stay. The text an
+/// are fixed in `docs/contracts/turn-stop-cancel-v1.md`, so they stay. The text an
 /// agent reads is worded in `tool_result::refusal_text` instead.
 pub(crate) const STOPPED_DISPATCH_REMEDY: &str = "read the state before retrying";
 
