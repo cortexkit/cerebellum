@@ -1504,11 +1504,12 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
                 .is_some_and(|answer| answer.status == subc_protocol::scope::ScopeStatus::Live);
             // A higher live epoch may already own the shared bridge alias.
             if !newer_live_epoch && !planes.scopes.is_superseded(&stamp) {
+                use user_browser_bridge::ClaimRelease::SessionEnded;
                 if let Some(route) = planes.user_browser.target().end_session(&key) {
-                    planes.user_browser.goodbye(route);
+                    planes.user_browser.goodbye(route, SessionEnded);
                 }
                 for route in planes.routes.user_browser_head_routes_under_scope(&key) {
-                    planes.user_browser.goodbye(route);
+                    planes.user_browser.goodbye(route, SessionEnded);
                 }
             }
             let mut conversations = planes.scopes.finish(&key);
@@ -3449,7 +3450,8 @@ async fn handle_frame(
                 epoch: frame.header.epoch,
             };
             if !planes.user_browser.target().retains_route(closing_route) {
-                planes.user_browser.goodbye(closing_route);
+                let why = user_browser_bridge::ClaimRelease::RouteClosed;
+                planes.user_browser.goodbye(closing_route, why);
             }
             // The route's agent is done with the computer: its badge goes now
             // rather than resting on screen until it idles out.

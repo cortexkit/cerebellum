@@ -807,7 +807,7 @@ fn execute(
         ));
     }
     let handle = command["tab"].as_str().unwrap();
-    let tab = state.tabs.get_mut(handle).ok_or("tab_not_visible")?;
+    let tab = state.tabs.get_mut(handle).ok_or("unknown_tab")?;
     if !tab.group {
         return Err("outside_agent_group".into());
     }

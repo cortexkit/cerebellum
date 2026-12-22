@@ -8,6 +8,7 @@ use subc_protocol::call_mode::CallMode;
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{Flags, FrameType, Priority};
 
+mod carrier_restart;
 mod replay_release;
 
 /// The run route's channel. The fixture binds its head routes on channels 1
@@ -144,6 +145,11 @@ fn core() -> subc_protocol::Principal {
 /// Bind a Basal codemode run on channel 9 under the fixture's head scope.
 /// `held` declares the held-reply reader on the run's bind.
 async fn bind_run(fixture: &Fixture, held: bool) {
+    bind_run_under(fixture, held, "card-tests", 1).await;
+}
+
+/// Bind the run under the head scope `head_ref` at `head_epoch`.
+async fn bind_run_under(fixture: &Fixture, held: bool, head_ref: &str, head_epoch: u64) {
     let stamp = ScopeStamp::new(core(), "run", 1, ScopeKind::Ephemeral)
         .with_attributes(
             ScopeAttributes::new()
@@ -151,7 +157,7 @@ async fn bind_run(fixture: &Fixture, held: bool) {
                 .with_run_id(Some("run-test".into())),
         )
         .with_owner_authorized(true)
-        .with_parent(Some(ScopeParent::new(core(), "card-tests", 1)))
+        .with_parent(Some(ScopeParent::new(core(), head_ref, head_epoch)))
         .with_parent_state(Some(ParentState::Linked));
     let mut capabilities =
         vec![cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.to_string()];
