@@ -1741,6 +1741,20 @@ impl fmt::Display for DriverError {
 }
 impl std::error::Error for DriverError {}
 
+/// How an attempt to end the booking of a possibly held key or button ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookedRelease {
+    /// Nothing of ours is held any more. Either a release was sent and
+    /// confirmed, or the key was up already, or the person is holding it.
+    Ended,
+    /// The person used the keyboard or the mouse a moment ago. Nothing was
+    /// sent; ask again after this time.
+    PersonActive(std::time::Duration),
+    /// The key may still be down. Nothing was sent if its state couldn't be
+    /// read, as on a locked screen.
+    Unconfirmed,
+}
+
 /// The complete bounded surface shared by future Windows, X11, and Wayland
 /// backends. Implementations may refuse an operation, but may not broaden it.
 pub trait PlatformDriver {
@@ -1855,6 +1869,17 @@ pub trait PlatformDriver {
         _action: &SyntheticAction,
     ) -> Result<u64, DriverError> {
         Err(DriverError::Unsupported("paired release of held input"))
+    }
+    /// Try to end the booking of input that an earlier call may have left held
+    /// (see [`BookedRelease`]). Unlike [`Self::release_held`], which belongs to
+    /// the call that pressed, this can run long afterwards, when the person is
+    /// using the keyboard. It never waits for them itself: it says when to ask
+    /// again. By default it is the paired release, sent at once.
+    fn release_booked(&mut self, target: &ProcessGrant, action: &SyntheticAction) -> BookedRelease {
+        match self.release_held(target, action) {
+            Ok(_) => BookedRelease::Ended,
+            Err(_) => BookedRelease::Unconfirmed,
+        }
     }
     /// Post to a target that is not frontmost through a fronting bracket.
     /// Returns the bracket's report however it ended once it started; an

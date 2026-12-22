@@ -378,8 +378,12 @@ impl WindowsAppStateSource {
     /// input isn't seen directly: it counts as a gap in the watch. Call this
     /// only in a build whose release keys admit input to the front app, and
     /// only when the startup check found that input can be observed.
-    pub fn with_person_input_watch(mut self) -> Self {
-        self.person_input = PersonInputWatch::start().map(Arc::new);
+    ///
+    /// `desktop_changed` runs on the watch's thread whenever the session is
+    /// unlocked or another desktop or window comes to the front. It may only
+    /// wake someone, because the person's input isn't heard while it runs.
+    pub fn with_person_input_watch(mut self, desktop_changed: impl Fn() + Send + 'static) -> Self {
+        self.person_input = PersonInputWatch::start(Box::new(desktop_changed)).map(Arc::new);
         self
     }
     /// Test the same client setup used for reads, without opening an application window.

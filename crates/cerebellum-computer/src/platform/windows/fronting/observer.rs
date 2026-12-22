@@ -4,12 +4,13 @@
 //! heartbeat window; it can't hide a real move.
 //!
 //! The hooks see keys and the mouse. Touch and pen contacts reach an app that
-//! handles them itself without passing either hook.
+//! handles them itself without passing either hook. Windows' last-input time
+//! shows them, so [`NativeObserver::touched`] asks for it between two pieces.
 
 use super::super::held_keys::{is_button_release, HeldKeys};
 use super::super::observer_heartbeat::Window;
 use super::super::person_input::{
-    is_person_input_heartbeat, note_swallowed_foreign_input, note_unseen_input, post_own,
+    count_touches, is_person_input_heartbeat, note_swallowed_foreign_input, post_own,
     process_input_tag, PUMP_LAG,
 };
 use super::super::*;
@@ -54,6 +55,13 @@ pub(super) const MARKER: RawInputPost = RawInputPost::VirtualKey {
 
 pub(in crate::platform::windows) fn trial_install() -> bool {
     InputHooks::start(None, PUMP_START, |_| false).is_ok()
+}
+
+/// The time since Windows' last input, whoever sent it.
+pub(super) fn input_idle() -> IdleReading {
+    last_input_tick()
+        .map(|last| IdleReading::Milliseconds(u64::from(input_tick().wrapping_sub(last))))
+        .unwrap_or(IdleReading::Unreadable(IdleUnreadable::TableUnavailable))
 }
 
 struct Record {
@@ -370,6 +378,8 @@ struct ProbeFixture {
     // Another program's untagged no-op move at the same point, in the same window.
     foreign_move: bool,
     after: Option<(i32, i32)>,
+    /// Someone touched the screen after the observer started.
+    touched: bool,
 }
 
 #[cfg(test)]
@@ -388,6 +398,7 @@ pub(super) struct NativeObserver {
     probe_fixture: Option<ProbeFixture>,
     idle: IdleReading,
     held_at_start: bool,
+    touches_at_start: u64,
     echo_at: OnceLock<Option<u64>>,
     lost: AtomicBool,
     drained: AtomicBool,
@@ -398,7 +409,7 @@ impl NativeObserver {
         // Our own events are about to move Windows' last-input time, which hides
         // what it says now. Ask before the hooks start, so that the wait for a
         // slow Raw Input thread holds up nobody's keys.
-        note_unseen_input(PUMP_LAG);
+        let touches_at_start = count_touches(PUMP_LAG);
         let record = Arc::new(Record::new());
         let observer = Arc::clone(&record);
         let hooks = InputHooks::start(Some(pid), PUMP_START, move |event| {
@@ -419,9 +430,7 @@ impl NativeObserver {
             return None;
         }
         record.armed.store(true, Release);
-        let idle = last_input_tick()
-            .map(|last| IdleReading::Milliseconds(u64::from(input_tick().wrapping_sub(last))))
-            .unwrap_or(IdleReading::Unreadable(IdleUnreadable::TableUnavailable));
+        let idle = input_idle();
         // Mouse buttons use virtual keys 1–6. Reserved keys read as up.
         let held_at_start = (1..=254).any(async_key_down);
         Some(Arc::new(Self {
@@ -434,6 +443,7 @@ impl NativeObserver {
             probe_fixture: None,
             idle,
             held_at_start,
+            touches_at_start,
             echo_at: OnceLock::new(),
             lost: AtomicBool::new(false),
             drained: AtomicBool::new(false),
@@ -447,6 +457,7 @@ impl NativeObserver {
             mouse_tagged: None,
             foreign_move: false,
             after: None,
+            touched: false,
         })
     }
 
@@ -457,7 +468,18 @@ impl NativeObserver {
             mouse_tagged: Some(true),
             foreign_move: false,
             after: Some((ProbeFixture::START.0 + 1, ProbeFixture::START.1)),
+            touched: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn touched_for_test() -> Arc<Self> {
+        let mut observer = Self::keyboard_only_probe_for_test(Arc::default());
+        Arc::get_mut(&mut observer)
+            .and_then(|observer| observer.probe_fixture.as_mut())
+            .expect("a new fixture has one owner")
+            .touched = true;
+        observer
     }
 
     #[cfg(test)]
@@ -483,6 +505,7 @@ impl NativeObserver {
             probe_fixture: Some(fixture),
             idle: IdleReading::Milliseconds(crate::dispatch::OBSERVED_DISPATCH_IDLE_MS + 1),
             held_at_start: false,
+            touches_at_start: 0,
             echo_at: OnceLock::new(),
             lost: AtomicBool::new(false),
             drained: AtomicBool::new(false),
@@ -491,6 +514,17 @@ impl NativeObserver {
 
     pub(super) fn person(&self) -> bool {
         self.record.person.load(Acquire) != NEVER
+    }
+
+    /// Whether someone has touched the screen since this observer started. The
+    /// sink needs no time to catch up here: what it is late with is a key or
+    /// the mouse, which the hooks have already reported as the person.
+    pub(super) fn touched(&self) -> bool {
+        #[cfg(test)]
+        if let Some(fixture) = &self.probe_fixture {
+            return fixture.touched;
+        }
+        count_touches(Duration::ZERO) != self.touches_at_start
     }
 
     pub(super) fn held(&self) -> bool {
@@ -960,6 +994,7 @@ mod tests {
                 mouse_tagged: Some(false),
                 foreign_move: false,
                 after: None,
+                touched: false,
             });
             observer.probe();
             assert_ne!(observer.record.tag, observer.record.heartbeat_tag);
@@ -980,6 +1015,7 @@ mod tests {
                 mouse_tagged: Some(true),
                 foreign_move: true,
                 after: None,
+                touched: false,
             });
             observer.probe();
             assert_eq!(observer.record.mouse.load(Acquire), 1);

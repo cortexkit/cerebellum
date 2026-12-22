@@ -997,6 +997,15 @@ impl PlatformDriver for WindowsPlatformDriver {
     }
 
     #[cfg(windows)]
+    fn release_booked(
+        &mut self,
+        _target: &ProcessGrant,
+        action: &SyntheticAction,
+    ) -> BookedRelease {
+        fronting::release_booked(action)
+    }
+
+    #[cfg(windows)]
     fn dispatch_fronted(
         &mut self,
         request: FrontedDispatchRequest,

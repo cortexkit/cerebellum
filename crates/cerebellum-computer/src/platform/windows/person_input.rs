@@ -6,15 +6,16 @@
 
 use super::super::windows_input_coverage::Coverage;
 use super::person_input_reading::{
-    coverage_generation, echo_after_post, input_unseen, instant_at, read_coverage, GapCounters,
+    coverage_generation, echo_after_post, instant_at, read_coverage, GapCounters, InputTimes,
+    UnseenInput,
 };
 use cerebellum_windows::{
     current_process_token_facts, input_tick, last_input_tick, last_raw_input_tick,
-    performance_counter, performance_frequency, post_input, RawInputKeys, RawInputPost,
-    RawInputReadings, RawInputSink,
+    performance_counter, performance_frequency, post_input, DesktopNotice, RawInputKeys,
+    RawInputPost, RawInputReadings, RawInputSink,
 };
 use std::hash::{BuildHasher, RandomState};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -28,19 +29,24 @@ const START_WAIT: Duration = Duration::from_millis(150);
 /// counts as missing. A heartbeat gives up on the thread after the same time.
 pub(super) const PUMP_LAG: Duration = ECHO_WAIT;
 static ACTIVE_MARKER: AtomicU32 = AtomicU32::new(0);
-/// Input from someone else that Raw Input didn't deliver: the routing hook
-/// swallowed it, or it came from a device the sink isn't registered for.
-static UNSEEN_INPUT: AtomicU64 = AtomicU64::new(0);
-/// Input up to this `GetTickCount` time needs no explanation: this process sent
-/// it, or it is counted in `UNSEEN_INPUT`. Stored plus one; 0 means "never".
-static ACCOUNTED_INPUT: AtomicU64 = AtomicU64::new(0);
+static UNSEEN: UnseenInput = UnseenInput::new();
 
-pub(super) fn note_swallowed_foreign_input() {
-    UNSEEN_INPUT.fetch_add(1, AcqRel);
+struct WindowsTimes;
+
+impl InputTimes for WindowsTimes {
+    fn last_input(&self) -> Option<u32> {
+        last_input_tick()
+    }
+    fn last_seen(&self) -> Option<u32> {
+        last_raw_input_tick()
+    }
+    fn now(&self) -> u32 {
+        input_tick()
+    }
 }
 
-fn account_for_input_until(tick: u32) {
-    ACCOUNTED_INPUT.store(u64::from(tick) + 1, Release);
+pub(super) fn note_swallowed_foreign_input() {
+    UNSEEN.note_swallowed();
 }
 
 /// Count a coverage gap if Windows has registered input that neither the Raw
@@ -48,45 +54,26 @@ fn account_for_input_until(tick: u32) {
 /// take to catch up first.
 pub(super) fn note_unseen_input(wait: Duration) {
     let started = Instant::now();
-    loop {
-        let accounted = ACCOUNTED_INPUT.load(Acquire);
-        let last = last_input_tick();
-        let seen = last_raw_input_tick();
-        let accounted_ms = accounted.checked_sub(1).map(|tick| tick as u32);
-        // Read the current tick last, so that no reading lies ahead of it.
-        if !input_unseen(last, seen, accounted_ms, input_tick()) {
-            return;
+    UNSEEN.look(&WindowsTimes, || {
+        let more = started.elapsed() < wait;
+        if more {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        if last.is_none() || started.elapsed() >= wait {
-            UNSEEN_INPUT.fetch_add(1, AcqRel);
-            if let Some(last) = last {
-                // Count it once. A failed exchange means that we have posted
-                // since, which accounts for more than this.
-                let _ = ACCOUNTED_INPUT.compare_exchange(
-                    accounted,
-                    u64::from(last) + 1,
-                    AcqRel,
-                    Acquire,
-                );
-            }
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+        more
+    });
+}
+
+/// How many touches there have been up to now, after a look for a new one. Two
+/// answers that differ mean that someone touched the screen in between.
+pub(super) fn count_touches(wait: Duration) -> u64 {
+    note_unseen_input(wait);
+    UNSEEN.touches()
 }
 
 /// Send our own input. It moves Windows' last-input time, so a touch that came
 /// before it has to be found now.
 pub(super) fn post_own(post: impl FnOnce() -> usize) -> usize {
-    note_unseen_input(Duration::ZERO);
-    account_for_post(post)
-}
-
-fn account_for_post(post: impl FnOnce() -> usize) -> usize {
-    account_for_input_until(input_tick());
-    let posted = post();
-    account_for_input_until(input_tick());
-    posted
+    UNSEEN.post_own(&WindowsTimes, post)
 }
 
 pub(super) fn process_input_tag() -> u32 {
@@ -155,8 +142,8 @@ pub(super) struct PersonInputWatch {
 }
 
 impl PersonInputWatch {
-    pub(super) fn start() -> Option<Self> {
-        Self::with_sink(|keys| RawInputSink::start(keys, START_WAIT))
+    pub(super) fn start(notice: DesktopNotice) -> Option<Self> {
+        Self::with_sink(|keys| RawInputSink::start_with_notice(keys, notice, START_WAIT))
     }
 
     fn with_sink(
@@ -178,7 +165,7 @@ impl PersonInputWatch {
         })
         .ok()?;
         // Coverage begins with a later heartbeat, so older input is no gap in it.
-        account_for_input_until(input_tick());
+        UNSEEN.account_until(input_tick());
         Some(Self {
             pump,
             frequency,
@@ -191,7 +178,7 @@ impl PersonInputWatch {
         coverage_generation(
             self.own_integrity_rid,
             &gap_counters(&self.pump.readings()),
-            UNSEEN_INPUT.load(Acquire),
+            UNSEEN.count(),
         )
     }
 
@@ -241,7 +228,7 @@ impl PersonInputWatch {
             up: true,
             extended: false,
         };
-        if account_for_post(|| post_input(marker as usize, &[key_up])) != 1 {
+        if UNSEEN.account_for_post(&WindowsTimes, || post_input(marker as usize, &[key_up])) != 1 {
             return None;
         }
         loop {

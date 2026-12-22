@@ -3,7 +3,9 @@
 //! The pump thread only records. Each `WM_INPUT` packet is copied onto the
 //! stack, sorted by its extra-information tag, and stored as a
 //! `QueryPerformanceCounter` tick or a counter in atomics. Callers read those
-//! atomics when an action asks whether the person touched anything.
+//! atomics when an action asks whether the person touched anything. The one
+//! thing that it reports by itself is a change of the desktop or of the window
+//! in front, for a caller that waits for one.
 //!
 //! Only keyboards and mice are registered. Touch and pen contacts arrive here
 //! only when Windows turns them into mouse input, which it doesn't do for an
@@ -17,7 +19,7 @@ mod readings;
 
 #[cfg(all(feature = "desk-probe", debug_assertions))]
 pub use meter::{SampledPacket, SinkMeterReading, SinkSample};
-use readings::{sort_packet, READINGS};
+use readings::{sided_key, sort_packet, READINGS, RI_KEY_BREAK};
 pub use readings::{RawInputKeys, RawInputReadings};
 
 use std::cell::OnceCell;
@@ -89,7 +91,7 @@ pub fn performance_frequency() -> u64 {
     frequency.max(0) as u64
 }
 
-/// The fields one packet is sorted by. Never exposes the packet's key code.
+/// The fields one packet is sorted by.
 struct PacketFacts {
     extra: u32,
     marker_release: bool,
@@ -98,6 +100,9 @@ struct PacketFacts {
     mouse: bool,
     /// False outside an attended watch.
     probe_key_down: bool,
+    /// The key a keyboard packet moved, and whether it went up. It is used
+    /// only to know which keys are down right now.
+    key: Option<(u8, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -106,8 +111,22 @@ struct MarkerKeys {
     attended_press: Option<u16>,
 }
 
+/// What the pump runs after the session's lock state, the input desktop or the
+/// window in front changed. It runs on the thread that hears the person's
+/// input, so it may only wake someone.
+pub type DesktopNotice = Box<dyn Fn() + Send>;
+
 thread_local! {
     static KEYS: OnceCell<MarkerKeys> = const { OnceCell::new() };
+    static DESKTOP_NOTICE: OnceCell<DesktopNotice> = const { OnceCell::new() };
+}
+
+fn report_desktop_change() {
+    DESKTOP_NOTICE.with(|slot| {
+        if let Some(notice) = slot.get() {
+            notice();
+        }
+    });
 }
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -118,6 +137,13 @@ pub fn last_raw_input_tick() -> Option<u32> {
     READINGS.last_untagged_ms()
 }
 
+/// Whether the last keyboard packet for the virtual key `key` that this process
+/// didn't tag as its own was a press. Shift, Ctrl and Alt are asked for by
+/// side. False when packets may have been missed since.
+pub fn raw_input_key_down(key: u8) -> bool {
+    READINGS.untagged_key_down(key)
+}
+
 /// Owns the sole per-process mouse and keyboard Raw Input registration.
 pub struct RawInputSink {
     stop: Arc<Stop>,
@@ -126,11 +152,20 @@ pub struct RawInputSink {
 
 impl RawInputSink {
     pub fn start(keys: RawInputKeys, wait: Duration) -> io::Result<Self> {
+        Self::start_with_notice(keys, Box::new(|| {}), wait)
+    }
+
+    pub fn start_with_notice(
+        keys: RawInputKeys,
+        notice: DesktopNotice,
+        wait: Duration,
+    ) -> io::Result<Self> {
         Self::start_with_keys(
             MarkerKeys {
                 keys,
                 attended_press: None,
             },
+            notice,
             wait,
         )
     }
@@ -143,11 +178,16 @@ impl RawInputSink {
                 keys,
                 attended_press: Some(probe_key),
             },
+            Box::new(|| {}),
             wait,
         )
     }
 
-    fn start_with_keys(keys: MarkerKeys, wait: Duration) -> io::Result<Self> {
+    fn start_with_keys(
+        keys: MarkerKeys,
+        notice: DesktopNotice,
+        wait: Duration,
+    ) -> io::Result<Self> {
         if REGISTERED.swap(true, Ordering::AcqRel) {
             return Err(io::Error::other("Raw Input sink already exists"));
         }
@@ -173,6 +213,9 @@ impl RawInputSink {
                 }
                 KEYS.with(|slot| {
                     let _ = slot.set(keys);
+                });
+                DESKTOP_NOTICE.with(|slot| {
+                    let _ = slot.set(notice);
                 });
                 match Registration::start() {
                     Ok(_registration) => {
@@ -387,6 +430,7 @@ unsafe extern "system" fn desktop_switch(
     _: u32,
 ) {
     READINGS.record_desktop_switch();
+    report_desktop_change();
 }
 
 /// Count each foreground change by the new window's token integrity.
@@ -411,6 +455,7 @@ unsafe extern "system" fn foreground_change(
     _: u32,
 ) {
     READINGS.record_foreground(foreground_token(window));
+    report_desktop_change();
 }
 
 fn foreground_token(window: HWND) -> Option<(bool, u32)> {
@@ -458,6 +503,9 @@ unsafe extern "system" fn window_proc(
             match &packet {
                 Some((facts, sorted)) => {
                     READINGS.record(*sorted, tick, crate::input_tick());
+                    if let Some((key, up)) = facts.key {
+                        READINGS.record_key(*sorted, key, up);
+                    }
                     if facts.probe_key_down {
                         READINGS.record_probe_key_down();
                     }
@@ -473,7 +521,10 @@ unsafe extern "system" fn window_proc(
             }
             return result;
         }
-        WM_WTSSESSION_CHANGE => READINGS.record_session_change(wparam),
+        WM_WTSSESSION_CHANGE => {
+            READINGS.record_session_change(wparam);
+            report_desktop_change();
+        }
         _ => {}
     }
     // SAFETY: Forward the original non-input message parameters.
@@ -501,11 +552,12 @@ fn read(handle: HRAWINPUT, keys: MarkerKeys) -> Option<PacketFacts> {
     let offset = offset_of!(RAWINPUT, data);
     // SAFETY: Each length check covers the selected fields before they are read.
     // Do not form a reference to the partially initialized packet.
-    let (extra, marker_release, mouse, probe_key_down) = unsafe {
+    let (extra, marker_release, mouse, probe_key_down, key) = unsafe {
         match addr_of!((*raw).header.dwType).read() {
             RIM_TYPEKEYBOARD if copied >= offset + size_of::<RAWKEYBOARD>() => {
                 let key = addr_of!((*raw).data.keyboard);
                 let message = addr_of!((*key).Message).read();
+                let flags = addr_of!((*key).Flags).read();
                 (
                     addr_of!((*key).ExtraInformation).read(),
                     message == WM_KEYUP && addr_of!((*key).VKey).read() == keys.keys.marker,
@@ -514,6 +566,14 @@ fn read(handle: HRAWINPUT, keys: MarkerKeys) -> Option<PacketFacts> {
                         && keys
                             .attended_press
                             .is_some_and(|probe| addr_of!((*key).VKey).read() == probe),
+                    Some((
+                        sided_key(
+                            addr_of!((*key).VKey).read(),
+                            addr_of!((*key).MakeCode).read(),
+                            flags,
+                        ),
+                        flags & RI_KEY_BREAK != 0,
+                    )),
                 )
             }
             RIM_TYPEMOUSE if copied >= offset + size_of::<RAWMOUSE>() => (
@@ -521,6 +581,7 @@ fn read(handle: HRAWINPUT, keys: MarkerKeys) -> Option<PacketFacts> {
                 false,
                 true,
                 false,
+                None,
             ),
             _ => return None,
         }
@@ -530,6 +591,7 @@ fn read(handle: HRAWINPUT, keys: MarkerKeys) -> Option<PacketFacts> {
         marker_release,
         mouse,
         probe_key_down,
+        key,
     })
 }
 
@@ -561,5 +623,40 @@ struct Slot;
 impl Drop for Slot {
     fn drop(&mut self) {
         REGISTERED.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    /// `WTS_SESSION_UNLOCK`.
+    const UNLOCK: WPARAM = 0x8;
+
+    #[test]
+    fn unlocking_and_every_change_of_desktop_or_front_window_is_reported() {
+        let reports = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&reports);
+        DESKTOP_NOTICE.with(|slot| {
+            let notice: DesktopNotice = Box::new(move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(slot.set(notice).is_ok());
+        });
+        // SAFETY: The null window has no state, and Windows' default handling
+        // of these messages does nothing for it.
+        unsafe { window_proc(null_mut(), WM_WTSSESSION_CHANGE, UNLOCK, 0) };
+        assert_eq!(reports.load(Ordering::Relaxed), 1);
+        // SAFETY: The callbacks read none of these arguments but the window,
+        // and a null window is read as an unreadable owner.
+        unsafe {
+            desktop_switch(null_mut(), 0, null_mut(), 0, 0, 0, 0);
+            foreground_change(null_mut(), 0, null_mut(), 0, 0, 0, 0);
+        }
+        assert_eq!(reports.load(Ordering::Relaxed), 3);
+        // SAFETY: As above; an ordinary message is not a change.
+        unsafe { window_proc(null_mut(), WM_KEYUP, 0, 0) };
+        assert_eq!(reports.load(Ordering::Relaxed), 3);
     }
 }

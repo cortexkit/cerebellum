@@ -2088,6 +2088,7 @@ struct ShutdownTeardown(Arc<ShutdownTeardownState>);
 struct ShutdownTeardownState {
     browser_resumes: Arc<browser_held::Tasks>,
     cursor: Option<computer_capability::cursor::Coordinator>,
+    booked_keys: Option<computer_capability::BookedKeys>,
     user_browser: user_browser_bridge::UserBrowserBridge,
     sessions: browser_session::BrowserSessions,
     browser: Option<BrowserConfig>,
@@ -2120,6 +2121,7 @@ impl ShutdownTeardown {
         Self(Arc::new(ShutdownTeardownState {
             browser_resumes: Arc::clone(&planes.browser_resumes),
             cursor,
+            booked_keys: planes_booked_keys(planes),
             user_browser: planes.user_browser.clone(),
             sessions: planes.sessions.clone(),
             browser,
@@ -2167,7 +2169,15 @@ impl ShutdownTeardown {
                     }
                 });
                 let resumes = finished.0.browser_resumes.stop_and_join(resume_deadline);
-                let _ = tokio::join!(browser, resumes);
+                // The last chance to release a key an action left down. It gets
+                // the time that browser operations get to finish.
+                let keys = async {
+                    if let Some(keys) = &finished.0.booked_keys {
+                        keys.release_within(browser_session::SHUTDOWN_IN_FLIGHT_WAIT_MAX)
+                            .await;
+                    }
+                };
+                let _ = tokio::join!(browser, resumes, keys);
                 let grants = Arc::clone(&finished.0.agent_grants);
                 let _ =
                     tokio::task::spawn_blocking(move || grants.retry_cleanup_on_shutdown()).await;
@@ -2490,6 +2500,22 @@ fn planes_cursor(planes: &Planes) -> Option<computer_capability::cursor::Coordin
         planes.computer.as_ref().ok().map(|plane| plane.cursor())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = planes;
+        None
+    }
+}
+
+/// Only on Windows can the module release a key later, when the person may be
+/// using the keyboard, without taking it from under their hand.
+fn planes_booked_keys(planes: &Planes) -> Option<computer_capability::BookedKeys> {
+    #[cfg(windows)]
+    return planes
+        .computer
+        .as_ref()
+        .ok()
+        .map(|plane| plane.booked_keys());
+    #[cfg(not(windows))]
     {
         let _ = planes;
         None
