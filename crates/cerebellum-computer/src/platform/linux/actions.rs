@@ -837,6 +837,7 @@ impl AppStateSource for Source {
         };
         self.action_floor(element, true).map_err(action_error)?;
         self.verify(&token.grant).map_err(action_error)?;
+        #[cfg(feature = "test-support")]
         let started = Instant::now();
         let result = post(open.live.bus.set_text(&token.object, &text));
         #[cfg(feature = "test-support")]
