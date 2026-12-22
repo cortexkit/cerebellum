@@ -13,6 +13,8 @@ use std::time::Duration;
 pub mod blocked_chord;
 pub mod containment;
 pub mod input_route;
+pub mod key_layout;
+pub mod open_menu;
 pub mod process_event;
 pub mod severity;
 pub mod synthetic;
@@ -1928,6 +1930,14 @@ pub trait PlatformDriver {
     /// platform without a reader cannot pass for one that looked.
     fn session_locked(&self) -> Option<bool> {
         None
+    }
+
+    /// Whether the application shows an open menu whose commands reach past
+    /// it, as every macOS menu bar menu does; see [`open_menu`]. A reading
+    /// that failed answers `true`. The default is for platforms without such
+    /// menus.
+    fn menu_is_open(&self, _pid: u32) -> bool {
+        false
     }
 
     fn bounded_duration(milliseconds: u64) -> Result<Duration, DriverError> {

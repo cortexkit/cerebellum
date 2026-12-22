@@ -62,7 +62,7 @@ fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
-fn reply_evidence(reply: &Value) -> Value {
+pub(super) fn reply_evidence(reply: &Value) -> Value {
     json!({
         "outcome": reply["outcome"], "reason": reply["reason"],
         "effect_status": reply["effect_status"], "posts_returned": reply["posts_returned"],
@@ -271,7 +271,7 @@ pub(super) async fn cancel_drag<F: Future<Output = Value>>(
     )
 }
 
-fn control_id(outline: &str, role: &str, title: &str) -> Option<String> {
+pub(super) fn control_id(outline: &str, role: &str, title: &str) -> Option<String> {
     let mut ids = outline.lines().filter_map(|line| {
         let (id, description) = line.trim_start().split_once(' ')?;
         let label = description.strip_prefix(role)?.strip_prefix(' ')?;

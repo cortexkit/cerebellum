@@ -82,6 +82,14 @@
 //! The pointer arms need an unobscured scratch-window image before the person
 //! covers that window with their original foreground app.
 //!
+//! `--keyboard-layout` and `--menu-keys` need nobody at the desk. They bring
+//! the scratch TextEdit to the front for a few seconds and give the front back.
+//! The first selects the French keyboard layout for the login session, checks
+//! that `command+a` selects everything and that no shortcut is sent as Log Out,
+//! and gives the person's layout back, also after a failure. The second opens
+//! the Edit menu and checks that only Escape is sent while it is open. Both
+//! record how long the reads took that a key waits for.
+//!
 //! `--covered-staleness --pid <pid> --seconds <n> --out <dir>` takes
 //! single-window samples without activating the app or sending input. The
 //! PID must be the app the operator has chosen to measure. Use a new output
@@ -137,11 +145,13 @@ enum DeskArm {
     FrontedPress,
     TakeoverTiming,
     FirstChord { restarted: bool },
+    KeyboardLayout,
+    MenuKeys,
 }
 
 #[cfg(target_os = "macos")]
 impl DeskArm {
-    const MODES: [(&'static str, Self, &'static str); 10] = [
+    const MODES: [(&'static str, Self, &'static str); 12] = [
         (
             TYPING_TIMING_FLAG,
             Self::TypingTiming,
@@ -184,6 +194,12 @@ impl DeskArm {
             Self::FirstChord { restarted: true },
             "run-first-chord-restart.log",
         ),
+        (
+            "--keyboard-layout",
+            Self::KeyboardLayout,
+            "run-keyboard-layout.log",
+        ),
+        ("--menu-keys", Self::MenuKeys, "run-menu-keys.log"),
     ];
 
     fn uses_pointer(self) -> bool {
@@ -1154,6 +1170,18 @@ fn visible_previews(windows: &[ListedWindow], helper: i32) -> usize {
 
 fn main() {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
+    // Short-lived copies of this program that need its main thread: one reads
+    // a keyboard layout for the plane, one changes it for an arm.
+    #[cfg(target_os = "macos")]
+    {
+        let copy: Vec<_> = std::env::args_os().skip(1).collect();
+        if let Some(exit) = cerebellum::keyboard_layout_entry(&copy) {
+            std::process::exit(i32::from(exit != std::process::ExitCode::SUCCESS));
+        }
+        if let Some(code) = keyboard_layout_probe::entry(&arguments) {
+            std::process::exit(code);
+        }
+    }
     match permission_mode(&arguments) {
         Ok(None) => {}
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
@@ -1264,6 +1292,10 @@ mod dock_overlay_probe;
 #[cfg(target_os = "macos")]
 #[path = "support/attended_app_probe.rs"]
 mod attended_app_probe;
+
+#[cfg(target_os = "macos")]
+#[path = "support/keyboard_layout_probe.rs"]
+mod keyboard_layout_probe;
 
 #[cfg(target_os = "macos")]
 mod desk {
@@ -1549,6 +1581,9 @@ mod desk {
                 if tokio::signal::ctrl_c().await.is_ok() {
                     let mut pending = SCRATCH_PID.lock().unwrap();
                     let mut code = 130;
+                    if !keyboard_layout_probe::give_layout_back() {
+                        code = 2;
+                    }
                     if let Some(identity) = pending.take() {
                         let killed = kill(&identity);
                         let removed = identity.files.remove();
@@ -3132,6 +3167,7 @@ mod desk {
             move || {
                 MacOs26PlatformDriver::default()
                     .without_expected_post_condition()
+                    .with_keyboard_layout_reader(cerebellum::keyboard_layout_reader())
                     .with_takeover_dispatch_review_revision(review.clone())
                     .with_global_dispatch_review_revision(pointer_review.clone())
                     .with_takeover_pointer_fronting_review_revision(pointer_review.clone())
@@ -3397,6 +3433,27 @@ mod desk {
             Some(DeskArm::FirstChord { restarted }) => {
                 return attended_app_probe::first_chord(restarted, safe_to_start, &read, serve)
                     .await;
+            }
+            Some(DeskArm::KeyboardLayout) => {
+                return keyboard_layout_probe::keyboard_layout(
+                    target_pid,
+                    person,
+                    still_owned,
+                    || scratch.selection(),
+                    serve,
+                )
+                .await;
+            }
+            Some(DeskArm::MenuKeys) => {
+                return keyboard_layout_probe::menu_keys(
+                    target_pid,
+                    person,
+                    still_owned,
+                    || scratch.selection(),
+                    || scratch.edit_title_highlighted(),
+                    serve,
+                )
+                .await;
             }
             _ => {}
         }

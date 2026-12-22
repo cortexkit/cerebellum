@@ -202,6 +202,7 @@ impl FrontingBracketHost for ShortcutHost {
             ],
             &mut Keyboard(Arc::clone(&self.shared)),
             &mut VisibilityMemo::uncached(),
+            crate::platform::open_menu::OpenMenus::Allow,
             observation.cancelled,
             &mut checks,
         )?;

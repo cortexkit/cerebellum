@@ -9,7 +9,7 @@ arm_limit() {
     case $1 in
         # These two may wait 150 s for their first picture.
         --takeover-timing|--cancel-drag) echo 240 ;;
-        --typing-timing|--cancel-type|--fronted-press|--first-chord-cold|--first-chord-restart) echo 90 ;;
+        --typing-timing|--cancel-type|--fronted-press|--first-chord-cold|--first-chord-restart|--keyboard-layout|--menu-keys) echo 90 ;;
         --covered-picture) echo 180 ;;
         *) return 1 ;;
     esac

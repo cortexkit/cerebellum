@@ -437,6 +437,9 @@ impl Planes {
                                     compiled_release_inputs()
                                         .takeover_pointer_fronting_review_revision,
                                 )
+                                .with_keyboard_layout_reader(
+                                    computer_capability::keyboard_layout::keyboard_layout_reader(),
+                                )
                                 .with_shared_user_idle(user_idle.clone());
                             driver
                         },

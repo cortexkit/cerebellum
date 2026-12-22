@@ -136,6 +136,8 @@ use read_image::ImageReadPlan;
 #[cfg(test)]
 mod development_build_tests;
 mod held_input;
+#[cfg(target_os = "macos")]
+pub(crate) mod keyboard_layout;
 pub(crate) mod keystrokes;
 mod open_app;
 #[cfg(test)]
@@ -1614,6 +1616,14 @@ where
             return unposted(unconfirmed);
         }
 
+        // The driver asks again before every key. Asked here as well, so that a
+        // refusal comes before the application is brought forward and before
+        // its focus is read, which an open menu can hide.
+        if let Some(mut refusal) = self.refuse_open_menu(&parsed.action, &grant).await {
+            admission.decorate(&mut refusal);
+            return unposted(refusal);
+        }
+
         #[cfg(target_os = "macos")]
         if let Some(mut reply) = self
             .try_semantic_select_all(&parsed, &grant, &identity, management, &work)
@@ -2003,6 +2013,8 @@ where
         };
         // The shortcut's canonical key names, for a refusal that must say
         // which keys were already sent.
+        #[cfg(target_os = "macos")]
+        let chord_as_written = parsed.chord.take();
         let chord_names = match &parsed.action {
             SyntheticAction::KeyCombination { key, modifiers } => {
                 Some(describe_chord(*modifiers, *key))
@@ -2253,6 +2265,15 @@ where
                         refused["posts_returned"] = json!(bracket.posts_returned);
                     }
                 }
+                // Refused for the key it would have been sent with, which only
+                // the driver knows, because the keyboard layout decides it.
+                #[cfg(target_os = "macos")]
+                if refused["outcome"] == "chord_blocked" {
+                    let chord = chord_as_written.as_deref().unwrap_or_default();
+                    let reason = refused["reason"].as_str().unwrap_or_default().to_owned();
+                    refused["chord"] = json!(chord);
+                    self.record_blocked_chord(grantee, chord, &reason).await;
+                }
                 keys_sent = chord_names.as_deref().and_then(|chord| {
                     keystrokes::chord_keys_sent(chord, &refusal, bracket.as_ref())
                 });
@@ -2441,6 +2462,32 @@ where
             });
         }
         Some(ticket)
+    }
+
+    /// The refusal for a keyboard action while the application shows a menu.
+    async fn refuse_open_menu(
+        &self,
+        action: &SyntheticAction,
+        grant: &cerebellum_computer::platform::ProcessGrant,
+    ) -> Option<Value> {
+        use cerebellum_computer::platform::open_menu::{menu_open_refusal, OpenMenus};
+        if OpenMenus::for_action(action) == OpenMenus::Allow {
+            return None;
+        }
+        let make_driver = self.make_synthetic_driver.clone();
+        let pid = grant.pid;
+        let open = tokio::task::spawn_blocking(move || make_driver().menu_is_open(pid))
+            .await
+            .unwrap_or(true);
+        if !open {
+            return None;
+        }
+        let refusal = DispatchError::SyntheticSequenceFailed {
+            posts_returned: 0,
+            refusal: menu_open_refusal(),
+            held_state: HeldStateDisposition::NoneHeld,
+        };
+        keystrokes::key_refusal(&refusal, None, None)
     }
 
     async fn record_blocked_chord(&self, caller: &str, chord: &str, reason: &str) {
@@ -2985,7 +3032,13 @@ fn chord_blocked_refusal(chord: &str, reason: &str) -> Value {
         "outcome": "chord_blocked",
         "chord": chord,
         "reason": reason,
-        "remedy": "do this yourself; no grant admits a session-ending chord",
+        "remedy": if reason == cerebellum_computer::platform::blocked_chord::MENU_FOCUS {
+            "do this yourself; no grant admits a shortcut that moves the keyboard into the menus, \
+             where keys reach commands that end the session. A menu item can be pressed with \
+             press_element"
+        } else {
+            "do this yourself; no grant admits a session-ending chord"
+        },
     })
 }
 
