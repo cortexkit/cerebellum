@@ -3,6 +3,8 @@
 
 use super::*;
 
+const SCROLL_FRAME_REMEDY: &str = "The ref is in an embedded site that isn't approved anymore. Ask the person to approve that site, then take a new snapshot.";
+
 /// Where the top document is scrolled, from a `Page.getLayoutMetrics`
 /// result, in CSS pixels.
 struct PagePosition {
@@ -198,9 +200,14 @@ pub(super) async fn scroll(
             .iter()
             .find(|live| live.same_document(frame))
             .ok_or_else(|| refusal("frame_changed"))?;
-        let peer = context.peer_scope(&live.origin, live.network);
-        if context.restrict_frames(&once) && peer != PeerScope::Eligible {
-            return Err(peer.refusal());
+        // The approval checked above is the top page's. An embedded page needs
+        // its own, which can have ended since the ref was printed.
+        if !frame_privacy::ReadGrants::from(&once).covers_frame(context, live) {
+            let mut reply = context.peer_scope(&live.origin, live.network).refusal();
+            if reply.get("remedy").is_none() {
+                reply["remedy"] = json!(SCROLL_FRAME_REMEDY);
+            }
+            return Err(reply);
         }
         // The ref can be in an embedded frame, so only the scroll step is
         // sent to the ref's frame; the page position either side of it is

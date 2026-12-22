@@ -78,7 +78,7 @@ struct Unconfirmed {
     result_line: bool,
 }
 
-const PAGE_READ_REMEDY: &str = "The page in this reply was read after the action. Check it before deciding what to do next. Don't repeat the action unless the page shows that it had no effect.";
+const PAGE_READ_REMEDY: &str = "The page in this reply was read right after the action, so it may not show the effect yet. If it doesn't show what happened, don't repeat the action; read the page again.";
 const CARET_UNCONFIRMED: &str = "Sent, but not confirmed. The caret keys may have gone elsewhere. The requested text was not sent.";
 const KEYS_UNCONFIRMED: &str = "Sent, but not confirmed. Keyboard input may have gone elsewhere.";
 
@@ -131,7 +131,7 @@ pub(super) async fn input(
         if attempt.page_replaced {
             settle::add_to_reply(&mut reply, None, settled, false);
         }
-        Line::Unconfirmed
+        Line::UnconfirmedNoPage
     };
     if result_line {
         line.prepend(&mut reply);
@@ -195,6 +195,8 @@ fn word_failure(action: &str, mut reply: Value, attempt: &Attempt) -> Unconfirme
         result_line = true;
         if reply["reason"] == "type_focus_not_ready" {
             remedy_with_page = if action == "type" && !text_attempted {
+                // Typing again is safe, and the result line says not to.
+                result_line = false;
                 format!("{CARET_UNCONFIRMED} Check the page in this reply before retrying.")
             } else {
                 format!("{KEYS_UNCONFIRMED} {PAGE_READ_REMEDY}")
@@ -979,7 +981,7 @@ async fn input_inner(
                                 "browser":"user",
                                 "outcome":"outcome_unknown",
                                 "input_dispatched":true,
-                                "remedy":"Selection was attempted but could not be confirmed. Read the page again before repeating."
+                                "remedy":"Selection was attempted but could not be confirmed. Don't repeat it; read the page again."
                             }));
                         }
                         None => return Err(prior_input(refusal("runtime_exception"), true)),

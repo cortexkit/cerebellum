@@ -121,6 +121,7 @@ export class BrowserEvents {
     });
     this.chrome.webNavigation.onCreatedNavigationTarget.addListener(info => {
       if (!this.tabs.tabs.has(info.sourceTabId)) return;
+      this.agent.popupNavigationRules.active?.notePopup(info.sourceTabId, info.tabId);
       const owner = this.popupOwner(info.tabId, info.sourceTabId);
       if (!owner) return;
       this.notePopup(info.tabId, info.sourceTabId, owner);
@@ -134,30 +135,33 @@ export class BrowserEvents {
       const navigation = this.agent.navigation.get(info.tabId);
       if (navigation && navigation.state.epoch === this.agent.connectionEpoch && navigation.deadline >= Date.now() && navigation.frameId === info.frameId && !navigation.started && (!info.url || info.url === navigation.url)) {
         navigation.started = true;
+        this.epochs.navigationStarted(info, "agent");
         return;
       }
       if (info.frameId === 0 && info.url && info.url !== "about:blank") this.agent.blankNavigations.delete(info.tabId);
-      if (this.agent.noteClickNavigation(info)) return;
-      this.epochs.bump(info.tabId, info.frameId);
+      const source = this.agent.noteClickNavigation(info) ? "click" : this.epochs.bump(info.tabId, info.frameId) ? "counted" : undefined;
+      this.epochs.navigationStarted(info, source);
     });
     this.chrome.webNavigation.onCommitted.addListener(info => {
       if (!this.tabs.tabs.has(info.tabId)) return;
       this.agent.noteClickCommit(info);
+      this.epochs.navigationCommitted(info);
       if (info.frameId === 0) Object.assign(this.epochs.record(info.tabId), { loadBlocked: false, requestBlockedAt: undefined });
       const navigation = this.agent.navigation.get(info.tabId);
       if (navigation?.started && navigation.state.epoch === this.agent.connectionEpoch && navigation.deadline >= Date.now() && navigation.frameId === info.frameId) this.agent.navigation.delete(info.tabId);
-      // A commit invalidates document continuity, not proof of a person's input.
-      // In particular, an unobserved initial blank commit must not mint a human epoch.
+      // A commit invalidates document continuity. Whether the person caused it
+      // was decided by navigationCommitted above.
       void this.epochs.committed(info.tabId, info.frameId, info.documentId).catch(() => {});
     });
     this.chrome.webNavigation.onErrorOccurred.addListener(info => {
       if (this.agent.navigation.get(info.tabId)?.frameId === info.frameId) this.agent.navigation.delete(info.tabId);
       // Remembered so a later read of the error page can say why it is there.
-      // A cancelled navigation leaves the page as it was. Outside the time our
-      // rules are installed, something else blocked the person's own page.
+      // A cancelled navigation leaves the page as it was. A block that our
+      // rules can't have made, such as an ad blocker's in another tab, is about
+      // a page the person opened, so it must not be named as ours.
       if (info.frameId === 0 && info.error !== "net::ERR_ABORTED" && this.tabs.tabs.has(info.tabId)) {
         const record = this.epochs.record(info.tabId);
-        record.loadBlocked = info.error === BLOCKED_BY_CLIENT && !!this.agent.popupNavigationRules.active;
+        record.loadBlocked = info.error === BLOCKED_BY_CLIENT && !!this.agent.popupNavigationRules.active?.couldBlock(info.tabId, info.url);
         if (info.error !== BLOCKED_BY_CLIENT) record.requestBlockedAt = undefined;
       }
     });

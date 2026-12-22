@@ -31,6 +31,15 @@ const problemForMessage = reason => ({
 // The trusted event types sentinel.js counts. Keep this list identical to its
 // `types` (a test compares them): a cause code names only one of these.
 export const OBSERVED_INPUT_EVENTS = ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "keydown", "keypress", "keyup", "beforeinput", "input", "wheel", "touchstart", "touchend"];
+
+// How long a page may have been on screen without an observer and still count
+// as untouched by the person. It covers a page that redirects as soon as it
+// loads, before the observer could be installed.
+const UNWATCHED_LIMIT_MS = 500;
+const startedByPerson = ({ transitionType, transitionQualifiers = [] }) =>
+  transitionQualifiers.some(qualifier => ["from_address_bar", "forward_back"].includes(qualifier))
+  || transitionType !== undefined && !["link", "form_submit"].includes(transitionType);
+
 const frameKind = frameId => frameId === 0 ? "main" : "subframe";
 // Why the interaction epoch last moved, as a short closed code returned with
 // the document state: `input.<event>.<main|subframe>` or `navigation.main`.
@@ -51,7 +60,7 @@ export class InteractionEpochs {
   }
 
   record(tabId) {
-    if (!this.records.has(tabId)) this.records.set(tabId, { epoch: 0, continuity: 0, documents: new Map(), lastInputStamps: new Map(), available: false, coverageLost: false, installAttempts: new Map(), navigationGeneration: 0, confirmedDocuments: new Map(), errorDocuments: new Map(), loadBlocked: false, requestBlockedAt: undefined, cause: undefined });
+    if (!this.records.has(tabId)) this.records.set(tabId, { epoch: 0, continuity: 0, documents: new Map(), lastInputStamps: new Map(), available: false, coverageLost: false, installAttempts: new Map(), navigationGeneration: 0, confirmedDocuments: new Map(), errorDocuments: new Map(), starting: undefined, shown: undefined, loadBlocked: false, requestBlockedAt: undefined, cause: undefined });
     return this.records.get(tabId);
   }
 
@@ -64,14 +73,52 @@ export class InteractionEpochs {
   // answer), and the child's new document changes continuity when it
   // commits, which refuses saved input as observer_unavailable.
   bump(tabId, frameId = 0) {
-    if (!this.tabs.tabs.has(tabId) || frameId !== 0) return;
+    if (!this.tabs.tabs.has(tabId) || frameId !== 0) return false;
     const record = this.record(tabId);
     // markUnavailable changes continuity, which input compares with its saved
-    // read. Missing coverage must not also increment the interaction counter.
-    if (!record.coverageLost) {
-      record.epoch += 1;
-      record.cause = "navigation.main";
+    // read. Without coverage, the page itself may be navigating after the
+    // agent's click, and Chrome only says so when it commits: see
+    // navigationCommitted.
+    if (record.coverageLost) return false;
+    this.countNavigation(record);
+    return true;
+  }
+
+  countNavigation(record) {
+    record.epoch += 1;
+    record.cause = "navigation.main";
+  }
+
+  // Remember who started the main frame's next document. `source` is "agent"
+  // for Page.navigate, "click" for the first navigation after the agent's
+  // click, "counted" if bump already counted it, or undefined if unknown.
+  navigationStarted({ tabId, frameId, timeStamp }, source) {
+    if (frameId === 0) this.record(tabId).starting = { source, at: timeStamp ?? Date.now() };
+  }
+
+  // Count a person's main-frame navigation that bump could not count, because
+  // it was taken for the click's own or observation was already lost. Without
+  // this, a read after a click could show a page the person opened as the
+  // click's result. Must run before `committed` replaces the install attempt.
+  navigationCommitted(info) {
+    if (info.frameId !== 0) return;
+    const record = this.record(info.tabId);
+    const { starting, shown } = record;
+    record.starting = undefined;
+    record.shown = { documentId: info.documentId, at: info.timeStamp ?? Date.now() };
+    // There is nothing to read on a blank page, and a new tab commits one.
+    if (info.url === "about:blank" || ["agent", "counted"].includes(starting?.source)) return;
+    if (!startedByPerson(info)) {
+      if (!starting || starting.source === "click") return;
+      // Chrome gives a script's own redirect and a script run by the person's
+      // click the same qualifier. The page left behind must have been watched:
+      // observe counts input there.
+      const attempt = record.installAttempts.get(0);
+      const watchedAt = attempt?.documentId === shown?.documentId && attempt?.installedAt || Infinity;
+      const unwatchedMs = Math.min(watchedAt, starting.at) - shown?.at;
+      if (info.transitionQualifiers?.includes("client_redirect") && unwatchedMs <= UNWATCHED_LIMIT_MS) return;
     }
+    this.countNavigation(record);
   }
 
   forget(tabId) {
@@ -221,7 +268,16 @@ export class InteractionEpochs {
     const confirmed = record.confirmedDocuments.get(sender.frameId);
     // Chrome can deliver a message from the previous document after the new
     // document answered a read. Only a direct sample can confirm a new document.
-    if (confirmed && sender.documentId && sender.documentId !== confirmed) return;
+    if (confirmed && sender.documentId && sender.documentId !== confirmed) {
+      // Before that sample, it can also come from the new document. Input
+      // there is not the agent's, and that document can be gone, taking its
+      // history with it, before a sample reads it. Count it now.
+      if (record.coverageLost && message.sequence > 0) {
+        record.epoch += 1;
+        record.cause = inputCause(message.interactions?.at(-1)?.kind, sender.frameId);
+      }
+      return;
+    }
     try { this.accept(sender.tab.id, sender.frameId, message); }
     catch (error) { markUnavailable(record, "history_gap"); throw error; }
   }
@@ -438,6 +494,7 @@ export class InteractionEpochs {
           await this.tabs.eligible(tabId, member);
           if (this.records.get(tabId) !== record || record.installAttempts.get(slot) !== attempts) return false;
           attempts.installed = true;
+          attempts.installedAt = Date.now();
           return true;
         } catch (error) {
           noteErrorDocument(error);

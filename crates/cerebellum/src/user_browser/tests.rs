@@ -4180,6 +4180,10 @@ async fn user_slow_type_and_hanging_last_plan_end_at_the_shared_action_deadline(
             "{reply}"
         );
         assert_eq!(reply["detail"]["dispatched"], true);
+        assert_eq!(
+            reply["remedy"],
+            "The action may already have taken effect, so don't repeat it. Read the page again."
+        );
         assert_eq!(f.state.lock().unwrap().plan_count, 10);
         assert!(start.elapsed() >= Duration::from_millis(allowance));
         assert!(start.elapsed() <= Duration::from_millis(allowance + 100));

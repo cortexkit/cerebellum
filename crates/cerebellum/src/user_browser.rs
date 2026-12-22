@@ -4703,6 +4703,10 @@ fn prior_input(mut reply: Value, dispatched: bool) -> Value {
     reply
 }
 
+/// For a call that ended before the reply about its sent action arrived.
+pub(crate) const UNKNOWN_DISPATCH_REMEDY: &str =
+    "The action may already have taken effect, so don't repeat it. Read the page again.";
+
 fn dispatched_outcome(mut reply: Value) -> Value {
     if reply["outcome"] == "refused" && reply["input_dispatched"] == true {
         // A refusal promises that nothing ran. Once input was sent, failed

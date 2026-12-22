@@ -167,7 +167,10 @@ live frames answered the observer sample. `interaction_cause`, present once the
 counter has moved, is a short code for the last thing that moved it:
 `input.<event>.<main|subframe>`, naming one of the sentinel's event types and
 whether it happened in the main frame or a child frame, or `navigation.main`
-for a main-frame navigation the agent did not start. It never carries page
+for a main-frame navigation the agent did not start. The page a click opens
+and that page's own client redirect are not counted, but one is if Chrome
+reports a browser action (address bar, bookmark, back, reload), or if the page it
+left had input or nothing watched it for a while. It never carries page
 text, URLs or field values; cerebellum passes on only codes from this
 vocabulary and names them in a `state_changed_by_person` refusal's `detail`.
 `observer_available:false` never means no interaction occurred; its numeric counter
@@ -195,9 +198,12 @@ document. A handed or already-loaded HTTP tab has no such exception.
 
 The extension recognizes an error page by the frame's `unreachableUrl` in
 `Page.getFrameTree`. A reply that read the frame tree then carries
-`error_page`: `blocked` if Chrome stopped the page's request while the guard's
-rules were installed, otherwise `not_loaded` (also after a worker restart, which
-forgets the cause). A child frame showing an error page is left out of the
+`error_page`: `blocked` if the guard stopped the page's request, otherwise
+`not_loaded` (also after a worker restart, which forgets the cause). Chrome reports
+a block without naming the extension that caused it. Unless the guard recorded the
+block itself, it counts as the guard's only while the guard's rules are installed
+for this tab, or for a tab that opened it as a popup, and only if they don't
+allow the site. A child frame showing an error page is left out of the
 observer sample, so it does not make the rest of the tab unreadable. A child
 whose navigation was only cancelled keeps its document and is still sampled.
 

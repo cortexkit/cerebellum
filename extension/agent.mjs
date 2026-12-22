@@ -1032,10 +1032,8 @@ export class Agent {
           await this.guard(state);
           if (kind === "input" && this.epochs.record(state.tabId).epoch !== state.plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
           if (kind === "input" && this.epochs.record(state.tabId).continuity !== baseline.continuity) throw observerUnavailable();
-          if (kind === "navigate" && Number.isSafeInteger(state.plan.interaction_epoch)) {
-            await this.epochs.check(state.tabId, state.plan.interaction_epoch, state.plan.observer_continuity);
-            await this.guard(state);
-          }
+          // Installing the rules can wait for another action's rules to go.
+          if (kind === "navigate") await this.checkNavigationBaseline(state, target);
         }
         const popups = (kind === "input" || kind === "navigate") && state.navigationGuard?.popups;
         const { clickTarget, ...mouseParams } = command.method === "Input.dispatchMouseEvent" ? command.params : {};
@@ -1109,6 +1107,9 @@ export class Agent {
               if (cleared?.kind !== clearKind || !(cleared.empty === true || clearKind === "field" && cleared.selected === true)) throw new Refusal("type_clear_not_ready");
             }
           }
+          // Without an interaction epoch, nothing later notices that the
+          // person has loaded a page in this tab since the check above.
+          if (current && kind === "navigate" && !Number.isSafeInteger(state.plan.interaction_epoch)) await this.checkNavigationBaseline(state, target);
           // Renderer checks are the last awaits before dispatch. A later hint
           // can veto the membership sample; any retry also repeats the renderer check.
           if (popups && membershipHint !== this.tabs.membershipHintGeneration) {

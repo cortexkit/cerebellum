@@ -1977,6 +1977,9 @@ impl TerminalArbiter {
                 // or waiting for permission.
                 let mut reply =
                     unknown_dispatch_reply(Some(cause), state.step, state.release.is_some());
+                if self.is_user_browser() {
+                    reply["remedy"] = json!(crate::user_browser::UNKNOWN_DISPATCH_REMEDY);
+                }
                 if browser_release_possible == Some(true) {
                     reply["remedy"] = json!(crate::user_browser::RELEASE_TAB_STATUS_REMEDY);
                 }
@@ -2176,6 +2179,12 @@ impl TerminalArbiter {
             // adopt success, or any result after dispatch may have begun.
             state.chosen = Some(reply);
         }
+    }
+
+    fn is_user_browser(&self) -> bool {
+        serde_json::from_slice::<Value>(&self.request.body).is_ok_and(|request| {
+            request["name"] == flat_tools::BROWSER_USE && request["arguments"]["browser"] == "user"
+        })
     }
 
     fn is_open_app(&self) -> bool {

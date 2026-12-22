@@ -3,7 +3,7 @@ use crate::agent_grants::{BrowserTarget, GrantDemand, GrantSubject};
 use crate::browser_standing_grants::{StandingSubject, NON_PUBLIC_DNS_SUFFIXES};
 
 const PRIVATE_BLOCK_REMEDY: &str =
-    "Chrome stopped a navigation. Read the tab again before retrying.";
+    "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.";
 const GRANTED_BLOCK_REMEDY: &str = "The navigation guard blocked this approved site, because Chrome can't match its approval exactly. Ask the person to open the page in Chrome and hand the tab over, then read the tab again.";
 
 /// Where the extension lets a plan's document requests go. It picks a level by
@@ -240,7 +240,7 @@ impl Policy {
         let (demand, remedy) = if reply["detail"]["approval"] == "load" {
             (&load, format!("Chrome blocked navigation to {site} before sending the request, because the person hasn't approved opening that site. Call open_grant with the arguments in detail.grant_request. Once allowed, read the tab, and navigate it to the site if it shows an error page."))
         } else {
-            (&self.demand, format!("Chrome blocked a request that sends data to {site} before sending it. It needs the same approval at that site as the action itself. Call open_grant with the arguments in detail.grant_request. Once allowed, read the tab before deciding whether to repeat the action."))
+            (&self.demand, format!("Chrome blocked a request that sends data to {site} before sending it. It needs the same approval at that site as the action itself. Call open_grant with the arguments in detail.grant_request. Once allowed, read the tab. The action may already have had other effects, so don't repeat it without asking the person."))
         };
         reply["detail"] = demand.detail(&site);
         reply["remedy"] = json!(remedy);
