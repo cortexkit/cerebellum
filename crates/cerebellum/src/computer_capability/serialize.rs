@@ -850,6 +850,7 @@ mod tests {
                 team_id: Some("fixture-team".into()),
                 designated_requirement: Some("fixture-requirement".into()),
                 apple_anchored: false,
+                publisher: None,
             })
         }
 

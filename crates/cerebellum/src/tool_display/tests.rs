@@ -1415,6 +1415,19 @@ async fn legacy_login_handoff_has_one_completion_without_changing_durable_state(
     assert_eq!(planes.calls.record_count(), 0);
 }
 
+/// Nothing watches a sign-in in the person's Chrome, so its record is complete.
+#[tokio::test]
+async fn presenting_a_tab_in_the_persons_chrome_is_a_finished_call() {
+    let planes = planes();
+    let facts = install(&planes);
+    planes.routes.display.arm(&frame(request()), &facts);
+    deliver(&planes, json!({"browser":"user","outcome":"presented"})).await;
+    let writes = planes.routes.display.recorded();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].kind, DisplayKind::Record);
+    assert_eq!(writes[0].body["outcome"], "success", "{}", writes[0].body);
+}
+
 #[tokio::test]
 async fn failed_reply_flush_never_stores_a_display_record() {
     let planes = planes();

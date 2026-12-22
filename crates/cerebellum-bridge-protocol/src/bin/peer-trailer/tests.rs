@@ -36,6 +36,7 @@ impl Release {
                     public_key: key(root_id).verifying_key(),
                 }),
                 bundled: &[],
+                minimum_list: 0,
             },
             folder,
         }
@@ -58,11 +59,21 @@ impl Release {
     }
 
     fn newest(&self, lists: &[&OsStr], bundled: &[&[u8]]) -> (Result<(), String>, String) {
+        self.newest_from(0, lists, bundled)
+    }
+
+    fn newest_from(
+        &self,
+        minimum_list: u64,
+        lists: &[&OsStr],
+        bundled: &[&[u8]],
+    ) -> (Result<(), String>, String) {
         let out: OsString = self.folder.join("selected.json").into();
         let root = Root {
             name: self.root.name,
             key: Ok(self.root.key.as_ref().unwrap().clone()),
             bundled,
+            minimum_list,
         };
         let args = [OsStr::new("newest-key-list"), &out]
             .into_iter()
@@ -182,6 +193,59 @@ fn newest_list_refuses_a_download_older_than_the_bundled_list() {
     let error = result.unwrap_err();
     assert!(error.contains("older_list"), "{error}");
     assert!(!release.folder.join("selected.json").exists());
+}
+
+/// A build machine has no earlier list to compare with, so only the number in
+/// the source shows that all download addresses serve an old list.
+#[test]
+fn newest_list_refuses_a_download_below_the_number_in_the_source() {
+    let id = "newest-below-minimum";
+    let release = Release::new(id);
+    let old = release.list(id, 1, &[("peer-1", KeyState::Active)]);
+    let current = release.list(id, 2, &[("peer-1", KeyState::Compromised)]);
+    let (result, _) = release.newest_from(2, &[&old], &[]);
+    assert_eq!(
+        result,
+        Err(
+            "the newest downloaded key list has number 1, but this release needs number 2 or newer"
+                .into()
+        )
+    );
+    assert!(!release.folder.join("selected.json").exists());
+    let (result, _) = release.newest_from(2, &[&old, &current], &[]);
+    result.unwrap();
+}
+
+#[test]
+fn the_built_in_list_must_reach_the_number_in_the_source() {
+    let id = "bundled-minimum";
+    let release = Release::new(id);
+    let list = |seq, state| fs::read(release.list(id, seq, &[("peer-1", state)])).unwrap();
+    let (old, current) = (list(1, KeyState::Active), list(2, KeyState::Compromised));
+    let check = |minimum_list, bundled: &[&[u8]]| {
+        let root = Root {
+            name: "production",
+            key: Ok(release.root.key.as_ref().unwrap().clone()),
+            bundled,
+            minimum_list,
+        };
+        let args = ["check-bundled-list".into()];
+        run(&args, &root, io::empty(), io::sink(), io::sink()).map_err(|error| error.to_string())
+    };
+    check(0, &[]).unwrap();
+    check(2, &[&old, &current]).unwrap();
+    assert_eq!(
+        check(2, &[&old]),
+        Err("the built-in key list has number 1, but this release needs number 2 or newer".into())
+    );
+    assert_eq!(
+        check(2, &[]),
+        Err(
+            "this program has no built-in key list, but this release needs number 2 or newer"
+                .into()
+        )
+    );
+    assert!(check(0, &[b"not a key list"]).is_err());
 }
 
 #[test]

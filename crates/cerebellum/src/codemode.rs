@@ -169,6 +169,19 @@ pub(crate) fn call_detail(
     Some(detail)
 }
 
+/// Whether a late answer follows this reply once the person has signed in. The
+/// agent's own browser watches the login page and sends one. In the person's
+/// Chrome nothing watches: `presented` there is the final answer, and the agent
+/// reads or resumes when it likes. Marking it as held would park the program
+/// until its limit for waiting on a person.
+pub(crate) fn awaits_login(reply: &Value) -> bool {
+    match reply["outcome"].as_str() {
+        Some("login_pending") => true,
+        Some("presented") => reply["browser"] != "user",
+        _ => false,
+    }
+}
+
 /// The route bind's consumer capabilities choose the held reader, not call_mode.
 /// The validated envelope call_key addresses the promised durable late answer.
 pub(crate) fn held(reply: &Value) -> Option<cortexkit_role_tool_provider::result::HeldReply> {
@@ -178,7 +191,7 @@ pub(crate) fn held(reply: &Value) -> Option<cortexkit_role_tool_provider::result
     }
     let reason = match reply["outcome"].as_str()? {
         "consent_pending" => "consent",
-        "login_pending" | "presented" => "login_handoff",
+        _ if awaits_login(reply) => "login_handoff",
         "capture_pending" => "login_capture",
         _ => return None,
     };
@@ -241,16 +254,18 @@ pub(crate) async fn prepare_consent(
 /// Older carriers cannot suspend on a domain pending reply. Preserve their
 /// terminal refusal until the route declares the held-reply reader.
 pub(crate) fn unsupported(reply: Value) -> Value {
-    let pending = reply["outcome"]
-        .as_str()
-        .is_some_and(|outcome| outcome.ends_with("_pending") || outcome == "presented");
+    let login = awaits_login(&reply);
+    let pending = login
+        || reply["outcome"]
+            .as_str()
+            .is_some_and(|outcome| outcome.ends_with("_pending"));
     if !active() || !pending {
         return reply;
     }
     let mut detail =
         CALL_DETAIL.with(|detail| detail.borrow().clone().expect("active codemode call"));
     detail["step"] = json!(match reply["outcome"].as_str() {
-        Some("login_pending" | "presented") => "login_handoff",
+        _ if login => "login_handoff",
         Some("capture_pending") => "login_capture",
         _ => "consent",
     });

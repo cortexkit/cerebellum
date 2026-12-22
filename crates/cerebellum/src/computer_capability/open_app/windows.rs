@@ -2,13 +2,15 @@ use super::{AppStateSource, InstalledApp, OpenAppError, ResolvedInstalled, Value
 use crate::computer_capability::{
     fronting::Fronting,
     target_resolution::names_in_part,
-    windows_identity_card::{plain, program_card_name},
+    windows_identity_card::{program_card_name, program_provenance},
 };
+use crate::computer_grants::AppProvenance;
 use crate::registration::{LaunchConnection, LaunchRoute};
 use crate::terminal_arbiter::windows_launch::creation::{
     CreateError, CreationEvidence, CreationWaiter, DaemonCreation, ResumeAuthority,
 };
 use crate::terminal_arbiter::windows_launch::{in_job::InJobLaunch, LaunchPermit};
+use cerebellum_ability::label::app_name_or_identity;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, DaemonCreated, OpenAppBounds, OpenedApp, RunningAppInstance,
     WindowsLaunchGate, WindowsResumeFailure,
@@ -346,20 +348,25 @@ impl WindowsLaunchGate for ResumeGate {
     }
 }
 
-/// The name in the question before a start. `app.name` is the title of a
-/// shortcut, which any program of the person's account can write.
-pub(super) fn consent_name(app: &InstalledApp) -> String {
-    match app.bundle_identity.parse() {
-        Ok(principal) => program_card_name(
-            &app.name,
-            &principal,
-            app.windows_entry
-                .as_ref()
-                .is_some_and(|entry| entry.session_writable()),
-        ),
-        // Only an identity that Windows read has facts to show.
-        Err(_) => plain(&app.name),
-    }
+/// The publisher line of the question before a start, from the same facts as
+/// the card of the running program. `None` for an identity that Windows did
+/// not read. `app.path` is the shortcut's, so it doesn't name the program.
+pub(super) fn provenance(app: &InstalledApp) -> Option<AppProvenance> {
+    let principal: Principal = app.bundle_identity.parse().ok()?;
+    let files_can_change = app
+        .windows_entry
+        .as_ref()
+        .is_some_and(|entry| entry.session_writable());
+    Some(program_provenance(&principal, None, files_can_change))
+}
+
+/// `app.name` is the title of a shortcut, which any program of the person's
+/// account can write.
+pub(super) fn shown_name(app: &InstalledApp) -> String {
+    app.bundle_identity.parse::<Principal>().map_or_else(
+        |_| app_name_or_identity(&app.name, &app.bundle_identity),
+        |principal| program_card_name(&app.name, &principal),
+    )
 }
 
 pub(super) fn sample() -> BackgroundForeground {
@@ -503,16 +510,13 @@ mod tests {
     }
 
     #[test]
-    fn windows_open_app_start_question_names_the_same_facts_as_the_card() {
-        let mut shortcut = app(
-            "Calculator (Microsoft.WindowsCalculator, part of Windows)",
-            "x.exe",
-            1,
-        );
-        assert_eq!(
-            consent_name(&shortcut),
-            "Calculator Microsoft.WindowsCalculator, part of Windows (program x.exe, not signed)"
-        );
+    fn windows_open_app_start_question_shows_the_same_facts_as_the_card() {
+        let mut shortcut = app("Notepad (part of Windows)", "x.exe", 1);
+        assert_eq!(shown_name(&shortcut), "Notepad part of Windows");
+        shortcut.name = "\u{3164}".into();
+        assert_eq!(shown_name(&shortcut), "x.exe");
+        let unsigned = provenance(&shortcut).unwrap();
+        assert_eq!(unsigned.publisher, None);
         let signed = Principal::Signed {
             root: [1; 32],
             cn: "Publisher".into(),
@@ -520,15 +524,12 @@ mod tests {
             program: "editor.exe".into(),
         };
         shortcut.bundle_identity = signed.to_string();
-        shortcut.name = "x".repeat(300);
         assert_eq!(
-            consent_name(&shortcut),
-            program_card_name(&shortcut.name, &signed, false)
+            provenance(&shortcut),
+            Some(program_provenance(&signed, Some(r"C:\editor.exe"), false))
         );
-        assert!(consent_name(&shortcut).ends_with("… (program editor.exe, signed by Publisher)"));
         shortcut.bundle_identity = "no Windows identity".into();
-        shortcut.name = "Notepad (part of Windows)".into();
-        assert_eq!(consent_name(&shortcut), "Notepad part of Windows");
+        assert_eq!(provenance(&shortcut), None);
     }
 
     #[test]

@@ -44,9 +44,8 @@ pub struct BlockedChord {
 
 /// Chords that end the current session rather than act inside the target app.
 ///
-/// Semantic clicks on menu items such as "Log Out…" and "Empty Trash" are not
-/// covered here: their titles are localized, while the semantic path addresses
-/// controls by role and title. A title list would be English-only coverage.
+/// A press on a macOS menu item whose own shortcut is on this list is refused
+/// too, whatever language titles the item; see [`crate::app_state::menu`].
 ///
 /// macOS eject and power keys are intentionally absent because `SyntheticKey`
 /// has no neutral name for either key. Windows Ctrl+Alt+Delete is blocked at

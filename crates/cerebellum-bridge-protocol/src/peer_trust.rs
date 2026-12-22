@@ -5,6 +5,13 @@
 //! minute, and all open peers are checked again whenever a newer list turns up,
 //! whichever peer or recheck found it. Nothing here fetches a list.
 //!
+//! The age of a list isn't checked: a computer that was offline for months must
+//! keep working. So a withdrawn key is refused only once a list that withdraws it
+//! has reached this computer. The number of a list only stops an older one from
+//! replacing a newer one that is stored here. If the stored list is deleted while
+//! no program is running, the newest list shipped inside the program counts again.
+//! That is why a release that withdraws a key must ship the list that does so.
+//!
 //! The rechecks run on a thread that exists only while a peer is open. The bridge
 //! itself exchanges nothing at regular intervals that they could use instead.
 
@@ -34,6 +41,13 @@ pub const BUNDLED_LISTS: &[&[u8]] = &[
     // When the first production list is available, add:
     // include_bytes!("../resources/cortexkit-keys.json"),
 ];
+/// The lowest list number a release may use, both for the list it downloads and
+/// for the newest one in [`BUNDLED_LISTS`]. Raise it to the number of the list
+/// that withdraws a key, in the release that ships that list. A build machine
+/// remembers no earlier list, so without this number it would accept an old list
+/// in which a stolen key still counts. Lists are numbered from 1; 0 means that no
+/// list exists yet.
+pub const MINIMUM_RELEASE_LIST_NUMBER: u64 = 0;
 
 /// Look up a peer that is already installed: retired keys still count.
 pub fn installed_peer_key(

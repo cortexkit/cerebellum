@@ -578,6 +578,57 @@ fn session_ending_items_are_dropped_and_refused_under_a_localized_title() {
     ));
 }
 
+/// An open menu lists its commands without the separators between them. An
+/// untitled item that says or holds something stays.
+#[test]
+fn menu_separators_are_left_out_of_an_open_menu() {
+    let separator = |token| {
+        let mut item = RawElement::fixture(token, "AXMenuItem");
+        item.enabled = false;
+        item
+    };
+    let mut with_value = separator(24);
+    with_value.value = ElementValue::Number(3.0);
+    let with_children = separator(25).with_children(vec![RawElement::fixture(26, "AXMenu")
+        .with_children(vec![RawElement::fixture(27, "AXMenuItem").titled("Inner")])]);
+    let mut title = RawElement::fixture(20, "AXMenuBarItem")
+        .titled("View")
+        .with_children(vec![RawElement::fixture(21, "AXMenu").with_children(vec![
+            RawElement::fixture(22, "AXMenuItem").titled("Basic"),
+            separator(23),
+            with_value,
+            with_children,
+            separator(28),
+            RawElement::fixture(29, "AXMenuItem").titled("Scientific"),
+        ])]);
+    title.selected = true;
+    let observed = read(
+        &AppStateSessions::new(),
+        &state(vec![RawElement::fixture(10, "AXMenuBar").with_children(
+            vec![
+                RawElement::fixture(11, "AXMenuBarItem").titled("Apple"),
+                title,
+            ],
+        )]),
+    );
+    let tree = rendered(
+        &observed,
+        &StateRequest {
+            zoom: Some(Zoom::MenuBar),
+            ..Default::default()
+        },
+    );
+    assert!(tree.contains("menu item Basic"), "{tree}");
+    assert!(tree.contains("menu item Scientific"), "{tree}");
+    let unlabelled: Vec<_> = tree
+        .lines()
+        .filter(|line| line.contains("menu item (disabled)"))
+        .collect();
+    assert_eq!(unlabelled.len(), 2, "{tree}");
+    assert!(unlabelled[0].ends_with("Value: 3"), "{tree}");
+    assert!(tree.contains("menu item Inner"), "{tree}");
+}
+
 #[test]
 fn session_ending_titles_match_after_normalisation() {
     for title in [

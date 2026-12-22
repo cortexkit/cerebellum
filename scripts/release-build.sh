@@ -377,7 +377,8 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 #
 # ---------------------------------------------------------------------------
 
-# Keep the release workflow's installed version in sync with this pin.
+# scripts/release/check-workflow-pins.py checks that the release workflows install
+# this version.
 readonly REVIEWED_RUST_VERSION=1.100.0
 readonly REVIEWED_RUSTC_COMMIT=0ef1bc386059596dada8fb65b50425aab2ea637a
 readonly REVIEWED_CARGO_COMMIT=3acc79c0c841844675bc53a605922dbfc441e750

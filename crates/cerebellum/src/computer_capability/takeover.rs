@@ -30,6 +30,10 @@
 
 use std::sync::Arc;
 
+use cerebellum_computer::app_state::pointer_sensitivity::{
+    pointed_element_sensitivity, pointer_target_sensitivity, PointerTargetRefusal,
+    FORBIDDEN_MENU_COMMAND_STEP,
+};
 use cerebellum_computer::app_state::session::RegisteredImage;
 use cerebellum_computer::app_state::source::{AppStateSource, HitScope};
 use cerebellum_computer::audit::ComputerCapability;
@@ -242,6 +246,18 @@ fn nothing_identifiable_at_point() -> Value {
         "remedy": "no application could be identified under that point, so nothing was \
                    posted; read the state again and choose a point inside a window",
     })
+}
+
+/// The refusal for a point on a menu command that is never pressed. The
+/// published result schema of the takeover actions has no `blocked_menu_item`
+/// outcome, and a reply outside its schema is withheld. So the outcome is
+/// `target_not_frontmost`, and `blocked_menu_item`, which a press on the
+/// element answers as its outcome, is the reason.
+fn forbidden_menu_command(title: Option<&str>) -> Value {
+    let mut refusal = super::element_actions::blocked_menu_item_reply(title);
+    refusal["reason"] = refusal["outcome"].take();
+    refusal["outcome"] = json!("target_not_frontmost");
+    refusal
 }
 
 fn out_of_bounds(image: &RegisteredImage) -> Value {
@@ -707,7 +723,10 @@ where
             .require_takeover_dispatch_for_process(
                 request.action_scope(),
                 &target,
-                management.application_name(&target),
+                crate::computer_grants::TimedApp {
+                    name: management.application_name(&target),
+                    code: self.app_code(management, &target),
+                },
                 &consent,
                 &cancel,
                 clock,
@@ -805,6 +824,19 @@ where
         };
         self.operator_app_refused(grantee, claimed).await;
         refusal
+    }
+
+    #[cfg(takeover_timed_approval_reviewed)]
+    fn app_code(
+        &self,
+        management: &ManagementPlane,
+        target: &ProcessGrant,
+    ) -> Arc<dyn crate::computer_grants::AppCode> {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.linux_session.as_ref() {
+            return session.driver().app_code(target);
+        }
+        management.target_resolver().app_code(target)
     }
 
     fn pointer_guard(
@@ -1037,21 +1069,27 @@ where
             let check_grant = grant.clone();
             let check_points = desktop_points.clone();
             let window = window_number.unwrap();
-            if !tokio::task::spawn_blocking(move || {
-                check_points.iter().all(|point| {
-                    cerebellum_computer::app_state::pointer_sensitivity::pointer_target_safe(
+            let work = super::quarantine::CallWork::current();
+            tokio::task::spawn_blocking(move || {
+                let _ax = work.bound_ax();
+                check_points.iter().try_for_each(|point| {
+                    pointer_target_sensitivity(
                         source.as_ref(),
                         &check_grant,
                         (point.x, point.y),
                         window,
+                        None,
                     )
                 })
             })
             .await
-            .unwrap_or(false)
-            {
-                return Err(nothing_identifiable_at_point());
-            }
+            .unwrap_or(Err(PointerTargetRefusal::Unsafe))
+            .map_err(|refusal| match refusal {
+                PointerTargetRefusal::ForbiddenMenuCommand { title } => {
+                    forbidden_menu_command(title.as_deref())
+                }
+                PointerTargetRefusal::Unsafe => nothing_identifiable_at_point(),
+            })?;
             let action = match request {
                 TakeoverRequest::Click { .. } => SyntheticAction::ClickPointer {
                     point: desktop_points[0],
@@ -1068,7 +1106,9 @@ where
         let hit_image = image.clone();
         let hit_points = desktop_points.clone();
         let lookup = self.operator_lookup(management, caller);
+        let work = super::quarantine::CallWork::current();
         let placed = tokio::task::spawn_blocking(move || {
+            let _ax = work.bound_ax();
             // The real pointer reaches whichever window is on top at a point,
             // which may be another window than the image shows, of this
             // application or another. Every point must land on the imaged
@@ -1079,7 +1119,27 @@ where
                     .iter()
                     .all(|point| source.topmost_window_at((point.x, point.y)) == window_number);
             on_imaged_window.then(|| {
-                hit_points
+                // Only on macOS is a menu command known by its place or its
+                // shortcut. Elsewhere the element isn't read again here.
+                let forbidden = window_number
+                    .filter(|_| source.has_macos_menu_bar())
+                    .and_then(|window| {
+                        hit_points.iter().find_map(|point| {
+                            match pointed_element_sensitivity(
+                                source.as_ref(),
+                                &image_grant(&hit_image),
+                                (point.x, point.y),
+                                window,
+                                None,
+                            ) {
+                                Err(PointerTargetRefusal::ForbiddenMenuCommand { title }) => {
+                                    Some(forbidden_menu_command(title.as_deref()))
+                                }
+                                _ => None,
+                            }
+                        })
+                    });
+                let owners = hit_points
                     .iter()
                     .map(|point| {
                         // The pointer lands in whichever application is
@@ -1103,25 +1163,30 @@ where
                             }
                         })
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (owners, forbidden)
             })
         })
         .await;
-        let owners = match placed {
-            Ok(Some(owners)) => owners,
+        let (owners, forbidden) = match placed {
+            Ok(Some(placed)) => placed,
             Ok(None) => {
                 return Err(super::element_actions::point_in_another_window_reply(
                     &management.application_name(&image_grant(&image)),
                     "nothing was posted",
                 ))
             }
-            Err(_) => vec![Err(nothing_identifiable_at_point())],
+            Err(_) => (vec![Err(nothing_identifiable_at_point())], None),
         };
         let mut owners = owners.into_iter();
         let target = owners
             .next()
             .unwrap_or_else(|| Err(nothing_identifiable_at_point()))?;
         require_app_grant(management, &self.process_executable, caller, &target)?;
+        // After the grant check, because the refusal quotes the item's title.
+        if let Some(refusal) = forbidden {
+            return Err(refusal);
+        }
 
         match request {
             TakeoverRequest::Drag { .. } => {
@@ -1630,6 +1695,19 @@ where
             }
             let end = hooks.end();
             let mut fronting = super::fronting::chord_fronting(mode, &end);
+            // The placement allowed the point, and a menu command that is never
+            // pressed was there by the time of the first post.
+            if end
+                .report
+                .as_ref()
+                .is_some_and(|report| report.posts_returned == 0)
+                && *pointer_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    == Some(FORBIDDEN_MENU_COMMAND_STEP)
+            {
+                reply = forbidden_menu_command(None);
+            }
             if let Some(report) = &end.report {
                 if report.posts_returned == 0
                     && matches!(

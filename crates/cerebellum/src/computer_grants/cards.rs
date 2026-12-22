@@ -2,9 +2,40 @@
 
 use super::*;
 use crate::agent_grants::{GrantHolder, GrantSubject};
-#[cfg(any(windows, test))]
-use crate::computer_capability::windows_identity_card::FILES_CAN_BE_CHANGED;
-use crate::consent_card::ConsentOption;
+use crate::consent_card::{ConsentOption, Fact};
+use cerebellum_ability::label::{clean_app_identifier, clean_publisher};
+
+/// What an app's card says about it that the app can't choose for itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppProvenance {
+    /// Who published the app, taken from a verified signature or package
+    /// record only. `None` is shown as unknown.
+    pub publisher: Option<String>,
+    /// Which program it is. `None` shows the identity the grant is kept under.
+    pub identifier: Option<String>,
+}
+
+impl AppProvenance {
+    /// The line for the card. It stands apart from the app's name, so a name
+    /// can neither imitate it nor push it out of sight. The publisher comes
+    /// first, because a program can be started from any path it likes.
+    pub(crate) fn fact(&self, identity: &str) -> Fact {
+        let publisher = self
+            .publisher
+            .as_deref()
+            .and_then(clean_publisher)
+            .unwrap_or_else(|| "unknown".into());
+        let app = self
+            .identifier
+            .as_deref()
+            .and_then(clean_app_identifier)
+            .or_else(|| clean_app_identifier(identity))
+            .unwrap_or_else(|| "unknown".into());
+        // Names such as "Example, Inc." already end with a full stop.
+        let publisher = publisher.trim_end_matches('.');
+        Fact::new("Publisher", format!("{publisher}. App: {app}"))
+    }
+}
 
 impl ComputerGrants {
     pub(crate) fn offered_choices(
@@ -67,13 +98,8 @@ pub(super) fn render_options(
             Some(match *id {
                 #[cfg(any(windows, test))]
                 super::process_approval::ALLOW_RUNNING_APP => {
-                    let option = ConsentOption::grant(*id, super::process_approval::LABEL);
-                    // The question already says it when the app's name does.
-                    if app.contains(FILES_CAN_BE_CHANGED) {
-                        option
-                    } else {
-                        option.with_detail(super::process_approval::WARNING)
-                    }
+                    ConsentOption::grant(*id, super::process_approval::LABEL)
+                        .with_detail(super::process_approval::WARNING)
                 }
                 ALLOW_30M => ConsentOption::grant(*id, format!("Use {app} for 30 minutes")),
                 ALLOW_ALWAYS => ConsentOption::grant(*id, format!("Always allow {app}")),

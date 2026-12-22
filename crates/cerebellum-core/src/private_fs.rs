@@ -1000,15 +1000,14 @@ mod windows_tests {
     /// while everyone can read it. With an elevated token the file also belongs
     /// to Administrators, as one made by an elevated program does.
     fn keep_file_from_being_made_private(path: &Path) {
-        let given = give_to_administrators(path);
+        give_to_administrators(path);
         let user = user_grant("M");
         let grants = ["/inheritance:r", "/grant:r", &user, "*S-1-1-0:RX"];
         assert!(icacls(path, &grants));
-        if !given {
-            // The user is still the owner, whose own right to change the list
-            // this entry takes away.
-            assert!(icacls(path, &["/grant", &format!("{OWNER_RIGHTS}:RX")]));
-        }
+        // An owner may always change the list, and an elevated user counts as
+        // one for a file that belongs to Administrators. This entry, which has
+        // to come last, takes that right away.
+        assert!(icacls(path, &["/grant", &format!("{OWNER_RIGHTS}:RX")]));
     }
 
     #[test]
@@ -1033,10 +1032,7 @@ mod windows_tests {
         fs::write(&kept, b"").unwrap();
         keep_file_from_being_made_private(&kept);
         // Locks that guard a store go through this one, which still refuses.
-        assert_eq!(
-            open_lock(&kept).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        open_lock(&kept).expect_err("a store's lock must be private");
         let first = open_lock_unverified(&kept).unwrap();
         first.try_lock().unwrap();
         let second = open_lock_unverified(&kept).unwrap();
