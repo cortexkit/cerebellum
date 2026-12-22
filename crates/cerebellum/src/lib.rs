@@ -30,6 +30,9 @@ pub use ability::desk as macos_abilities_desk;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub use ability_use::host_command::mail::desk as mail_desk;
 mod ability_catalog;
+#[cfg(any(test, organizer_changes_reviewed))]
+#[allow(dead_code, reason = "Host wiring will use the organizer change store")]
+mod ability_changes;
 pub mod ability_grants;
 pub mod ability_helper;
 mod ability_runtime;

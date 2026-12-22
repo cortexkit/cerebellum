@@ -37,6 +37,7 @@ check_floor() {
 # Set older_format to make the report look like one from a build that reads
 # only version 1 of that format.
 older_format=""
+before_ability_changes=""
 as_older_build() {
   python3 -c '
 import json, sys
@@ -44,8 +45,11 @@ report = json.load(sys.stdin)
 if sys.argv[1]:
     assert report["supported"][sys.argv[1]] > 1
     report["supported"][sys.argv[1]] = 1
+if sys.argv[2]:
+    del report["supported"]["ability-changes"]
+    del report["floor_paths"]["ability-changes"]
 json.dump(report, sys.stdout)
-' "$older_format"
+' "$older_format" "$before_ability_changes"
 }
 
 # expect <case> <exit status> <data home> [text the output must contain]
@@ -146,6 +150,19 @@ expect "an ability-grants version 1 reader is refused once the floor is raised" 
   "ability-grants: on disk at version 2, this build reads up to 1"
 older_format=""
 expect "the current ability-grants reader passes with a version 2 floor" 0 "$home"
+
+new_data_home
+floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{"ability-grants": 1}'
+mkdir "$home/cortexkit/cerebellum/ability-changes"
+floor "$home/cortexkit/cerebellum/ability-changes/format-floor.json" '{"ability-changes": 1}'
+expect "this build reads the organizer changes floor in its own tree" 0 "$home" \
+  "ability-changes=$home/cortexkit/cerebellum/ability-changes/format-floor.json"
+before_ability_changes=1
+expect "a build predating organizer changes ignores the new tree and stages" 0 "$home"
+floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{"ability-grants": 1, "ability-changes": 1}'
+expect "putting the organizer floor in the journal would block that build" 1 "$home" \
+  "ability-changes: on disk at version 1, this build reads up to 0"
+before_ability_changes=""
 
 new_data_home
 floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{"open-app-launch-history": 1}'
