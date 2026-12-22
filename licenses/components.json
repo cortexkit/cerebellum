@@ -19,5 +19,19 @@
     "license": "Apache-2.0",
     "source": "https://docs.rs/crate/ring/0.17.14/source/third_party/fiat/",
     "text_file": "ring-fiat-crypto.txt"
+  },
+  {
+    "name": "Public Suffix List (ASCII snapshot)",
+    "version": "snapshot 12848c7a5e9808d6c9a5c156e6cf1aae929fcab7",
+    "license": "MPL-2.0",
+    "source": "https://github.com/cortexkit/cerebellum/blob/12848c7a5e9808d6c9a5c156e6cf1aae929fcab7/crates/cerebellum/resources/public_suffix_list.dat",
+    "text_file": "MPL-2.0.txt"
+  },
+  {
+    "name": "Unicode CLDR Windows time-zone mappings",
+    "version": "48",
+    "license": "Unicode-3.0",
+    "source": "https://github.com/unicode-org/cldr/blob/release-48/common/supplemental/windowsZones.xml",
+    "text_file": "unicode-cldr-48.txt"
   }
 ]
