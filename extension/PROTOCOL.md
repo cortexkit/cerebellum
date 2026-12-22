@@ -158,7 +158,13 @@ tab to save memory. The handle, the kind (handed or opened) and the claim then
 move to the new id, once Chrome confirms that it is in a recorded group;
 otherwise the tab is withdrawn. Everything about the old page ends: an action in
 progress, its debugger attachment, and saved reads. A read of a discarded tab
-first loads it in the background. A tab replaced while no worker ran is adopted
+first loads it in the background from the tab's history, as Chrome does when the
+person opens the tab, so the page may be a cached copy. A form is never sent
+again: if its answer isn't cached, the read reports Chrome's "Confirm Form
+Resubmission" page as an error page. Chrome can also discard a page and keep the
+tab's id (its `WebContentsDiscard` feature, off by default in Chrome 159). The
+history can't load such a tab, so the read reloads it. Limit: if its page came
+from a sent form, Chrome then brings the tab and its window to the front. A tab replaced while no worker ran is adopted
 as an unclaimed handed tab with a new handle, because the stored record names
 only its old id.
 

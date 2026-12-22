@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-async fn wait_for_marker(coord: &Path, name: &str) {
+pub(super) async fn wait_for_marker(coord: &Path, name: &str) {
     tokio::time::timeout(Duration::from_secs(30), async {
         while !coord.join(name).exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -16,7 +16,12 @@ async fn wait_for_marker(coord: &Path, name: &str) {
     .unwrap_or_else(|_| panic!("the browser fixture did not signal {name}"));
 }
 
-async fn invoke(bridge: &UserBrowserBridge, route: Route, epoch: u64, command: Value) -> Value {
+pub(super) async fn invoke(
+    bridge: &UserBrowserBridge,
+    route: Route,
+    epoch: u64,
+    command: Value,
+) -> Value {
     let reply = bridge
         .invoke(route, command.clone(), CancelHandle::pending())
         .await;
@@ -28,7 +33,7 @@ async fn invoke(bridge: &UserBrowserBridge, route: Route, epoch: u64, command: V
     result
 }
 
-fn status_tabs(result: &Value) -> BTreeMap<String, (bool, bool)> {
+pub(super) fn status_tabs(result: &Value) -> BTreeMap<String, (bool, bool)> {
     let rows = result["tabs"].as_array().expect("status tabs");
     let tabs: BTreeMap<_, _> = rows
         .iter()
@@ -46,7 +51,7 @@ fn status_tabs(result: &Value) -> BTreeMap<String, (bool, bool)> {
     tabs
 }
 
-fn read_tab(tab: &str) -> Value {
+pub(super) fn read_tab(tab: &str) -> Value {
     json!({"version":2,"action":"cdp","tab":tab,"commands":[
         {"method":"Page.getFrameTree","params":{}},
         {"method":"Accessibility.enable","params":{}},
@@ -54,7 +59,7 @@ fn read_tab(tab: &str) -> Value {
     ]})
 }
 
-fn read_url(reply: &Value) -> &str {
+pub(super) fn read_url(reply: &Value) -> &str {
     reply["results"][0]["result"]["frameTree"]["frame"]["url"]
         .as_str()
         .unwrap_or_else(|| panic!("missing fixture frame URL: {reply}"))
