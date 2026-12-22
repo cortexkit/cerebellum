@@ -435,19 +435,26 @@ impl ManagementPlane {
         let now = settled.wall_ms;
         let raw_time = record.raw.get("answered_at_ms");
         let answered_at = raw_time.and_then(serde_json::Value::as_u64);
+        let accepted_after_request = observed
+            .before_request
+            .verified_answer_end_ns(
+                &settled,
+                record.received_uptime_ns,
+                record.answered_uptime_ms(),
+            )
+            .is_some();
         // A temporary grant whose acceptance reading is verified for this
         // request runs on the elapsed clock alone, so its wall stamp may look
         // later than this computer's wall clock (set back since the answer).
         // Every other answer still needs a stamp no later than now.
-        let elapsed_verified = !always
-            && observed
-                .before_request
-                .verified_answer_end_ns(
-                    &settled,
-                    record.received_uptime_ns,
-                    record.answered_uptime_ms(),
-                )
-                .is_some();
+        let elapsed_verified = !always && accepted_after_request;
+        // Nobody can answer a card before it was requested. An Always answer
+        // stamped earlier is refused, unless the elapsed clock shows that it was
+        // accepted after the request: then the wall clock was set back between
+        // the two.
+        let answered_too_early = always
+            && !accepted_after_request
+            && answered_at.is_some_and(|at| at < observed.before_request.wall_ms);
         if current.applied
             || current.lifecycle.ended
             || current.lifecycle.answer_lost
@@ -463,7 +470,6 @@ impl ManagementPlane {
             || record.state != CardState::Answered
             || record.answered_choice_id.as_deref() != Some(choice.option_id())
             || (raw_time.is_some() && answered_at.is_none())
-            || answered_at.is_some_and(|at| at > now && !elapsed_verified)
             || (current.lifecycle.answered
                 && (current.lifecycle.answer_choice.as_deref() != Some(choice.option_id())
                     || current
@@ -471,6 +477,15 @@ impl ManagementPlane {
                         .settled_at_ms
                         .is_some_and(|at| Some(at) != answered_at)))
         {
+            return BrowserGrantSettlement::NotGranted;
+        }
+        let answered_too_late = answered_at.is_some_and(|at| at > now && !elapsed_verified);
+        if answered_too_early || answered_too_late {
+            // The checks above ruled out a replay, so nothing was ever written
+            // for this answer and Approvals can say so.
+            answer
+                .desk
+                .note_website_effect(&current, WebsiteEffect::NotApplied);
             return BrowserGrantSettlement::NotGranted;
         }
         let Some(terms) = pending.terms(&current.subject, &current.grant_ids, choice) else {
