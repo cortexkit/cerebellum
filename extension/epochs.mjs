@@ -119,7 +119,11 @@ export class InteractionEpochs {
     return stamp / 1000;
   }
 
-  async markInput(tabId, action, frameId, declaration, stamped = false, deadline = Infinity) {
+  // With `mayRetry`, a mark whose stamp the sentinel could not place on its
+  // clock resolves to undefined and leaves the saved read valid: the page
+  // answered, no input was sent, and only this clock measurement failed. The
+  // caller must repeat its final checks before it asks for another mark.
+  async markInput(tabId, action, frameId, declaration, stamped = false, deadline = Infinity, mayRetry = false) {
     const record = this.records.get(tabId);
     const previous = record?.documents.get(frameId);
     const continuity = record?.continuity;
@@ -176,10 +180,15 @@ export class InteractionEpochs {
       if (reply?.documentId !== previous.documentId) problem = "observer_replaced";
       else if (reply.mark !== mark) problem = "sample_failed";
       else if (reply.sequence < previous.sequence || reply.observedAt < previous.observedAt) problem = "history_gap";
-      else if (sample && (reply.stampAccepted !== true || !Number.isFinite(reply.age) || reply.age < sample.age)) problem = "sample_failed";
+      else if (sample && (!Number.isFinite(reply.age) || reply.age < sample.age)) problem = "sample_failed";
+      else if (sample && reply.stampAccepted !== true && !mayRetry) problem = "sample_failed";
       if (problem) throw unavailable(problem);
       try { this.accept(tabId, frameId, reply); }
       catch { problem = "history_gap"; throw unavailable(problem); }
+      if (sample && reply.stampAccepted !== true) {
+        close();
+        return undefined;
+      }
       acknowledged = true;
       return {
         close,
