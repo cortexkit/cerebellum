@@ -19,7 +19,6 @@ pub struct PackageRegistrationFacts {
     pub family: String,
     pub publisher: String,
     pub display_name: String,
-    pub publisher_display_name: String,
     /// The raw `PackageSignatureKind`: 0 none, 1 developer, 2 enterprise,
     /// 3 Store, 4 system.
     pub signature_kind: i32,
@@ -105,7 +104,6 @@ fn registration_facts(package: &Package) -> io::Result<PackageRegistrationFacts>
         family: text(id.FamilyName())?,
         publisher: text(id.Publisher())?,
         display_name: text(package.DisplayName())?,
-        publisher_display_name: text(package.PublisherDisplayName())?,
         signature_kind: package.SignatureKind().map_err(os_error)?.0,
         development_mode: package.IsDevelopmentMode().map_err(os_error)?,
         status_ok: package

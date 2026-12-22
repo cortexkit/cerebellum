@@ -14,7 +14,6 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +22,7 @@ pub const IDENTITY_BOUND: Duration = Duration::from_secs(2);
 
 mod console_logon;
 mod package;
+use super::bounded::{Worker, WorkerError};
 use super::packaged::{self, PackageRefusal};
 use console_logon::ConsoleLogon;
 pub(in crate::platform::windows) use package::reprove as reprove_package;
@@ -70,7 +70,6 @@ pub enum IdentityError {
 pub struct PackagePublisher {
     /// The signer's subject, part of what an approval binds to.
     pub publisher: String,
-    pub publisher_display_name: String,
     /// The raw `PackageSignatureKind`: 3 Store or 4 system.
     pub signature_kind: i32,
 }
@@ -114,8 +113,10 @@ fn remaining(deadline: Instant) -> Result<Duration, IdentityError> {
     )
 }
 
-// WinTrust and filesystem opens cannot be cancelled. Keep the worker occupied
-// until they really return, so repeated timeouts cannot pile up blocked reads.
+/// Reads whole identities. Signature checks, the package service and filesystem
+/// opens can hang, so these reads never run on their caller's thread.
+static IDENTITY_WORKER: Worker = Worker::new();
+
 fn within_deadline<T: Send + 'static>(
     deadline: Instant,
     work: impl FnOnce() -> Result<T, IdentityError> + Send + 'static,
@@ -128,50 +129,14 @@ fn within_deadline_tracking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, IdentityError> + Send + 'static,
     track_worker: impl FnOnce(std::thread::JoinHandle<()>),
 ) -> Result<T, IdentityError> {
-    static OCCUPIED: AtomicBool = AtomicBool::new(false);
-    struct Occupied;
-    impl Drop for Occupied {
-        fn drop(&mut self) {
-            OCCUPIED.store(false, Ordering::Release);
-        }
-    }
-    remaining(deadline)?;
-    if OCCUPIED.swap(true, Ordering::Acquire) {
-        desk_note!(
-            "identity.worker",
-            "occupied by an earlier uncancellable read"
-        );
-        return Err(IdentityError::ReadingUnavailable);
-    }
-    let occupied = Occupied;
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
-    let worker = move || {
-        subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
-        let result = desk_step!("identity.worker.read", work());
-        drop(occupied);
-        let _ = send.send(result);
-    };
-    #[cfg(all(feature = "desk-probe", debug_assertions))]
-    let worker = cerebellum_windows::desk_trace::carry(worker);
-    let worker = desk_step!(
-        "identity.worker.spawn",
-        std::thread::Builder::new()
-            .name("windows-image-identity".into())
-            .spawn(worker)
-    )
-    .map_err(|_| IdentityError::ReadingUnavailable)?;
-    track_worker(worker);
-    let timeout = remaining(deadline)?;
-    let result = desk_step!(
-        "identity.worker.recv_timeout",
-        receive.recv_timeout(timeout)
+    desk_step!(
+        "identity.worker.run",
+        IDENTITY_WORKER.run(deadline, work, track_worker,)
     )
     .map_err(|error| match error {
-        std::sync::mpsc::RecvTimeoutError::Timeout => IdentityError::Deadline,
-        std::sync::mpsc::RecvTimeoutError::Disconnected => IdentityError::ReadingUnavailable,
-    })?;
-    remaining(deadline)?;
-    result
+        WorkerError::Deadline => IdentityError::Deadline,
+        WorkerError::Occupied | WorkerError::Failed => IdentityError::ReadingUnavailable,
+    })?
 }
 
 pub(in crate::platform::windows) fn retained_identity(
@@ -1170,7 +1135,7 @@ mod tests {
             let path = std::env::temp_dir().join(format!(
                 "cerebellum-stream-image-{}-{}.exe",
                 std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             let mut file = File::create_new(&path).unwrap();
             let fixture = Self(path);

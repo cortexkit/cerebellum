@@ -43,7 +43,6 @@ impl Script {
                 family: CALCULATOR_FAMILY.into(),
                 publisher: MICROSOFT.into(),
                 display_name: "Windows Calculator".into(),
-                publisher_display_name: "Microsoft Corporation".into(),
                 signature_kind: SIGNATURE_KIND_STORE,
                 development_mode: false,
                 status_ok: true,
@@ -184,7 +183,6 @@ fn a_store_package_in_windows_apps_is_verified_from_its_registration_alone() {
     );
     assert_eq!(verified.publisher, MICROSOFT);
     assert_eq!(verified.display_name, "Windows Calculator");
-    assert_eq!(verified.publisher_display_name, "Microsoft Corporation");
     assert_eq!(verified.signature_kind, SIGNATURE_KIND_STORE);
     assert_eq!(verified.generation, 77);
     assert_eq!(
@@ -204,6 +202,16 @@ fn a_system_package_such_as_settings_is_verified() {
     );
     assert_eq!(verified.signature_kind, SIGNATURE_KIND_SYSTEM);
     assert_eq!(script.asked, VERIFIED_READS);
+}
+
+#[test]
+fn a_package_without_a_display_name_is_called_by_its_package_name() {
+    for empty in ["", " \n"] {
+        let mut script = Script::calculator();
+        script.registration.display_name = empty.into();
+        let verified = script.run().unwrap().expect("a verified package");
+        assert_eq!(verified.display_name, "Microsoft.WindowsCalculator");
+    }
 }
 
 #[test]

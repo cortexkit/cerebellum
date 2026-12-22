@@ -110,8 +110,10 @@ pub struct Registration {
     pub family: String,
     /// The signer's subject, as the registration records it.
     pub publisher: String,
+    /// Windows can read this from the package's files through the session's own
+    /// drive letters, so another program may have written it. It is only ever
+    /// shown or matched as a name, never trusted.
     pub display_name: String,
-    pub publisher_display_name: String,
     /// The raw `PackageSignatureKind` value.
     pub signature_kind: i32,
     pub development_mode: bool,
@@ -161,8 +163,9 @@ pub struct VerifiedPackage {
     /// `win-package:<family>!<application>`.
     pub principal: Principal,
     pub publisher: String,
+    /// The registration's display name, which is not trusted, or the package's
+    /// name when that is empty.
     pub display_name: String,
-    pub publisher_display_name: String,
     pub signature_kind: i32,
     /// The running program, as a path below the registered install folder.
     pub image_path: String,
@@ -188,6 +191,11 @@ fn full_name_family(full_name: &str) -> Option<String> {
         .iter()
         .all(|part| !part.is_empty())
         .then(|| format!("{name}_{publisher_id}"))
+}
+
+/// The package's name in its family name, `<name>_<publisher id>`.
+pub fn package_name(family: &str) -> &str {
+    family.split_once('_').map_or(family, |(name, _)| name)
 }
 
 /// The path of the running program when it lies inside the package's install
@@ -328,6 +336,11 @@ pub fn verify_package<R: PackageReads>(
     }
     reads.console_logon()?;
     require_unchanged(reads, &proven)?;
+    let display_name = if proven.registration.display_name.trim().is_empty() {
+        package_name(&proven.family).to_owned()
+    } else {
+        proven.registration.display_name.clone()
+    };
     let ProvenPackage {
         generation,
         family,
@@ -342,8 +355,7 @@ pub fn verify_package<R: PackageReads>(
             application,
         },
         publisher: registration.publisher,
-        display_name: registration.display_name,
-        publisher_display_name: registration.publisher_display_name,
+        display_name,
         signature_kind: registration.signature_kind,
         image_path,
         generation,
