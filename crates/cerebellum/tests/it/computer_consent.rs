@@ -531,7 +531,8 @@ async fn an_always_answer_survives_a_module_restart() {
     admission.decorate(&mut reply);
     assert_eq!(reply["grant_persisted"], true);
     let stored = storage.load().unwrap().unwrap();
-    assert_eq!(stored.version, AGENT_GRANT_STORE_FORMAT.version);
+    // An app approval alone never moves the store past the first version.
+    assert_eq!(stored.version, 1);
     assert_eq!(stored.grants.len(), 1);
     assert_eq!(stored.grants[0].machine_uuid, MACHINE);
     assert_eq!(stored.grants[0].holder.agent_id(), GRANTEE);
