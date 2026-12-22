@@ -255,8 +255,8 @@ impl Native<'_> {
     fn safe_desktop(&self) -> bool {
         desktop_safe()
             && self.foreground.safe_integrity()
-            && self.foreground.is_foreground()
-            && self.window.current()
+            && self.foreground.is_foreground(self.deadline)
+            && self.window.current(self.deadline)
             && self.window.safe_integrity()
     }
 
@@ -320,7 +320,7 @@ impl Native<'_> {
     ) -> Option<(RawInputPost, PointerEcho)> {
         // Release is never sent to a sibling or a new foreground recipient,
         // even when that means an automation-held button stays unconfirmed.
-        if !self.safe_desktop() || (held && !self.window.is_foreground()) {
+        if !self.safe_desktop() || (held && !self.window.is_foreground(self.deadline)) {
             return None;
         }
         let point = self.point(step)?;
@@ -530,22 +530,23 @@ pub(in crate::platform::windows) fn dispatch_takeover(
     }
     let target = &request.synthetic.target;
     let process = dispatch_process(target)?;
-    let window = Binding::read(hwnd, Some(process))
+    let proof_end = Instant::now() + IDENTITY_BOUND;
+    let window = Binding::read(hwnd, Some(process), proof_end)
         .filter(Binding::safe_integrity)
         .ok_or(DriverError::Unsupported(
             "Windows pointer target unavailable",
         ))?;
     let foreground = foreground_window_number()
-        .and_then(|hwnd| Binding::read(hwnd, None))
+        .and_then(|hwnd| Binding::read(hwnd, None, proof_end))
         .filter(Binding::safe_integrity)
         .ok_or(DriverError::Unsupported("Windows foreground unavailable"))?;
     let deadline = Instant::now() + MAX_SEQUENCE;
     let floor = || {
         !cancelled()
             && desktop_safe()
-            && foreground.is_foreground()
+            && foreground.is_foreground(deadline)
             && foreground.safe_integrity()
-            && window.current()
+            && window.current(deadline)
             && window.safe_integrity()
     };
     if !floor() {

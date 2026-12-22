@@ -67,6 +67,15 @@ struct NativeDesktop {
     _lane: Option<ForegroundLane>,
     picture: bool,
     previous: Binding,
+    /// The longest one check of a window may take. A restore can run after the
+    /// bracket's own deadline, so each check counts from its own start.
+    check_limit: Duration,
+}
+
+impl NativeDesktop {
+    fn check_deadline(&self) -> Instant {
+        Instant::now() + self.check_limit
+    }
 }
 
 impl Desktop for NativeDesktop {
@@ -85,7 +94,7 @@ impl Desktop for NativeDesktop {
         foreground_window_number()
     }
     fn bind(&self, number: u32) -> Option<Self::Window> {
-        (number == self.previous.number && self.previous.is_foreground())
+        (number == self.previous.number && self.previous.is_foreground(self.check_deadline()))
             .then(|| self.previous.clone())
     }
     fn number(&self, window: &Binding) -> u32 {
@@ -95,7 +104,7 @@ impl Desktop for NativeDesktop {
         window.pid()
     }
     fn current(&self, window: &Binding) -> bool {
-        window.current()
+        window.current(self.check_deadline())
     }
     fn safe_integrity(&self, window: &Binding) -> bool {
         window.safe_integrity()
@@ -104,7 +113,7 @@ impl Desktop for NativeDesktop {
         set_foreground_window(window.number)
     }
     fn target_ready(&self, window: &Binding) -> bool {
-        window.current()
+        window.current(self.check_deadline())
             && window.safe_integrity()
             && (!self.picture || super::super::picture::permits_picture_front(window.number))
     }
@@ -485,8 +494,9 @@ fn foreground_preflight<const CONFIRM_ELEVATION: bool, W>(
     match integrity(&previous) {
         TokenIntegrity::Unreadable => return Err(PreflightRefusal::UnreadableIntegrity),
         TokenIntegrity::Elevated => {
-            // Dispatch already refuses here. An attended receipt needs proof
-            // that the elevated binding is still the actual foreground.
+            // An action is refused here either way. The desk check run by a
+            // person also reports which window was refused, so it asks whether
+            // the elevated window is still the one in front.
             return Err(if CONFIRM_ELEVATION && !is_foreground(&previous) {
                 PreflightRefusal::Changed
             } else {
@@ -503,12 +513,13 @@ fn foreground_preflight<const CONFIRM_ELEVATION: bool, W>(
 
 /// Read admission facts without acquiring the foreground-write lock or starting an observer.
 pub(in crate::platform::windows) fn native_preflight<const CONFIRM_ELEVATION: bool>(
+    deadline: Instant,
 ) -> Result<Binding, PreflightRefusal> {
     foreground_preflight::<CONFIRM_ELEVATION, _>(
         desktop_safe,
-        || foreground_window_number().and_then(|hwnd| Binding::read(hwnd, None)),
+        || foreground_window_number().and_then(|hwnd| Binding::read(hwnd, None, deadline)),
         Binding::preflight_integrity,
-        Binding::is_foreground,
+        |previous: &Binding| previous.is_foreground(deadline),
     )
 }
 
@@ -536,7 +547,7 @@ pub(in crate::platform::windows) fn run_native(
     };
     // Check the input desktop and the current foreground window before
     // subscribing to input or sending probes.
-    let previous = match native_preflight::<false>() {
+    let previous = match native_preflight::<false>(Instant::now() + IDENTITY_BOUND) {
         Ok(previous) => previous,
         Err(PreflightRefusal::UnsafeDesktop) => {
             cerebellum_windows::desk_note!("input_observer.preflight", "refused=unsafe_desktop");
@@ -580,7 +591,7 @@ pub(in crate::platform::windows) fn run_native(
         .ok()
         .flatten()
         .ok_or(DriverError::Unsupported("Windows target window unreadable"))?;
-    let binding = Binding::read(window.root.number, Some(retained))
+    let binding = Binding::read(window.root.number, Some(retained), end)
         .filter(|binding| binding.proof == window.proof)
         .ok_or(DriverError::Unsupported("Windows target window changed"))?;
     let mut sequence = match &work {
@@ -601,13 +612,14 @@ pub(in crate::platform::windows) fn run_native(
         _lane: Some(lane),
         picture,
         previous,
+        check_limit: Duration::from_millis(bound),
     });
     let Some(observer) = NativeObserver::start(target.pid, || {
         !cancelled()
             && desk.safe()
             && desk.target_ready(&binding)
             && desk.previous.safe_integrity()
-            && desk.previous.is_foreground()
+            && desk.previous.is_foreground(desk.check_deadline())
     }) else {
         return refuse(hooks, BracketStop::ObserverUnavailable);
     };
@@ -759,11 +771,12 @@ pub(in crate::platform::windows) fn query_focus(
     target: &ProcessGrant,
 ) -> Result<FocusQueryResult, DriverError> {
     let process = target_process(target)?;
-    let binding = foreground_window_number().and_then(|hwnd| Binding::read(hwnd, Some(process)));
+    let limit = || Instant::now() + Duration::from_millis(100);
+    let binding =
+        foreground_window_number().and_then(|hwnd| Binding::read(hwnd, Some(process), limit()));
     Ok(FocusQueryResult {
         matches_target: binding.is_some_and(|binding| {
-            binding.safe_integrity()
-                && super::pieces::query(&binding, Instant::now() + Duration::from_millis(100))
+            binding.safe_integrity() && super::pieces::query(&binding, limit())
         }),
     })
 }

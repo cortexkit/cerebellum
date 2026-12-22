@@ -21,7 +21,8 @@ impl BackgroundForeground {
     pub fn sample() -> Self {
         let last_input = last_input_tick();
         let number = foreground_window_number();
-        let binding = number.and_then(|number| Binding::read(number, None));
+        let binding =
+            number.and_then(|number| Binding::read(number, None, Instant::now() + IDENTITY_BOUND));
         Self {
             number,
             binding,
@@ -139,10 +140,11 @@ fn restore(before: &Binding, after: &Binding, input: u32) -> BackgroundRestore {
     if !desktop_safe() || !after.safe_integrity() {
         return BackgroundRestore::LeftInFront;
     }
-    if !before.current() || !before.safe_integrity() {
+    let deadline = Instant::now() + IDENTITY_BOUND;
+    if !before.current(deadline) || !before.safe_integrity() {
         return BackgroundRestore::Failed;
     }
-    if !after.is_foreground() {
+    if !after.is_foreground(deadline) {
         return BackgroundRestore::SkippedPerson { input: false };
     }
     if let Some(stop) = changed_input(last_input_tick()) {
@@ -153,7 +155,7 @@ fn restore(before: &Binding, after: &Binding, input: u32) -> BackgroundRestore {
     if foreground_window_number() != Some(after.number) {
         return BackgroundRestore::SkippedPerson { input: false };
     }
-    if set_foreground_window(before.number) && before.is_foreground() {
+    if set_foreground_window(before.number) && before.is_foreground(deadline) {
         BackgroundRestore::Restored
     } else {
         BackgroundRestore::Failed

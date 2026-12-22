@@ -105,11 +105,17 @@ pub(super) struct Binding {
 }
 
 impl Binding {
-    fn read(number: u32, target: Option<Arc<RetainedProcessHandle>>) -> Option<Self> {
+    fn read(
+        number: u32,
+        target: Option<Arc<RetainedProcessHandle>>,
+        deadline: Instant,
+    ) -> Option<Self> {
         let root = window_routing_facts(number).ok()?;
         let target = match target {
             Some(target) => target,
-            None => Arc::new(retain_image_process(frame_target_pid_for_route(&root).ok()?).ok()?),
+            None => Arc::new(
+                retain_image_process(frame_target_pid_for_route(&root, deadline).ok()?).ok()?,
+            ),
         };
         let owner = if root.pid == target.pid() {
             Arc::clone(&target)
@@ -118,7 +124,7 @@ impl Binding {
         };
         let owner_start = generation(&owner)?;
         let target_start = generation(&target)?;
-        let proof = frame_proof(&target, target.pid(), number).ok()??;
+        let proof = frame_proof(&target, target.pid(), number, deadline).ok()??;
         let bound = Self {
             number,
             class: root.class,
@@ -128,15 +134,17 @@ impl Binding {
             target_start,
             proof,
         };
-        bound.current().then_some(bound)
+        bound.current(deadline).then_some(bound)
     }
 
-    fn current(&self) -> bool {
+    /// Whether the window still has the owners and the proof it was bound with.
+    /// A hosted frame that can't be proven again by `deadline` is not current.
+    fn current(&self, deadline: Instant) -> bool {
         generation(&self.owner) == Some(self.owner_start)
             && generation(&self.target) == Some(self.target_start)
             && window_routing_facts(self.number)
                 .is_ok_and(|root| root.pid == self.owner.pid() && root.class == self.class)
-            && frame_proof(&self.target, self.pid(), self.number)
+            && frame_proof(&self.target, self.pid(), self.number, deadline)
                 .ok()
                 .flatten()
                 .as_ref()
@@ -165,9 +173,9 @@ impl Binding {
         matches!(self.class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd")
     }
 
-    pub(super) fn is_foreground(&self) -> bool {
+    pub(super) fn is_foreground(&self, deadline: Instant) -> bool {
         foreground_window_number() == Some(self.number)
-            && self.current()
+            && self.current(deadline)
             && foreground_window_number() == Some(self.number)
     }
 }
@@ -200,11 +208,11 @@ fn dispatch_process(target: &ProcessGrant) -> Result<Arc<RetainedProcessHandle>,
 }
 
 pub(super) fn snapshot(target: &ProcessGrant) -> Result<FrontingSnapshot, DriverError> {
-    let started = Instant::now();
+    let end = Instant::now() + Duration::from_secs(2);
     let retained = target_process(target)?;
     let foreground = foreground_window_number();
-    let binding = foreground.and_then(|number| Binding::read(number, None));
-    let candidates = windows::windows(&retained, target.pid, started + Duration::from_secs(2))
+    let binding = foreground.and_then(|number| Binding::read(number, None, end));
+    let candidates = windows::windows(&retained, target.pid, end)
         .map_err(|_| DriverError::Unsupported("Windows window inventory unreadable"))?;
     let stack = cerebellum_windows::desktop_z_order()
         .map_err(|_| DriverError::Unsupported("Windows window order unreadable"))?;
@@ -232,7 +240,10 @@ pub(super) fn snapshot(target: &ProcessGrant) -> Result<FrontingSnapshot, Driver
     let completeness = candidates.unreadable == 0
         && target_windows.len() == candidates.eligible.len()
         && foreground_window_number() == foreground
-        && (foreground.is_none() || binding.as_ref().is_some_and(Binding::is_foreground));
+        && (foreground.is_none()
+            || binding
+                .as_ref()
+                .is_some_and(|bound| bound.is_foreground(end)));
     Ok(FrontingSnapshot {
         captured_at_ms: now_ms(),
         // A process or principal alone cannot distinguish two foreground HWNDs.

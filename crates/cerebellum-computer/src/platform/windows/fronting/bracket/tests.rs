@@ -710,7 +710,9 @@ fn native_fronting_picture_interval_matches_win_event_clock() {
     let original_pid = number("CK_WINDOWS_FRONTING_ORIGINAL_PID");
     assert_ne!(pid, original_pid);
     assert_eq!(foreground_window_number(), Some(original));
-    let original_proof = Binding::read(original, None).expect("retain the original fixture");
+    let soon = || Instant::now() + Duration::from_secs(2);
+    let original_proof =
+        Binding::read(original, None, soon()).expect("retain the original fixture");
     assert_eq!(original_proof.pid(), original_pid);
     let signed = |fixture_pid| {
         let identity = super::super::super::identity::live_identity(
@@ -724,7 +726,7 @@ fn native_fronting_picture_interval_matches_win_event_clock() {
     let _original = signed(original_pid);
     let target = signed(pid);
     let retained = target_process(&target).expect("retained fixture process");
-    let bound = Binding::read(hwnd, Some(retained)).expect("the exact fixture HWND");
+    let bound = Binding::read(hwnd, Some(retained), soon()).expect("the exact fixture HWND");
     let sampled =
         super::super::snapshot(&target).expect("foreground and target window observations");
     assert!(sampled
@@ -743,7 +745,8 @@ fn native_fronting_picture_interval_matches_win_event_clock() {
         Arc::new(NativeDesktop {
             _lane: Some(lane),
             picture: true,
-            previous: Binding::read(original, None).expect("saved foreground binding"),
+            previous: Binding::read(original, None, soon()).expect("saved foreground binding"),
+            check_limit: Duration::from_millis(BOUND),
         }),
         || Ok(bound),
         Some(Arc::new(Echo::default())),
@@ -757,7 +760,9 @@ fn native_fronting_picture_interval_matches_win_event_clock() {
         &|| false,
         Work::Read(&mut |binding: &Binding| {
             let binding_for_fence = binding.clone();
-            let fence: AcquisitionFence = Arc::new(move || binding_for_fence.is_foreground());
+            let fence: AcquisitionFence = Arc::new(move || {
+                binding_for_fence.is_foreground(Instant::now() + Duration::from_millis(BOUND))
+            });
             super::super::super::picture::with_fronted_window(binding, &mut || {
                 captured = super::super::super::picture::capture(
                     &target,

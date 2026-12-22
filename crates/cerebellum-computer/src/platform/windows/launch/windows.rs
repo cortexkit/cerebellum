@@ -236,7 +236,7 @@ fn launched_window(
         let observed = (|| {
             let facts = window_identity_facts(number).ok()?;
             eligible_state(&facts).ok()??;
-            let pid = frame_target_pid(&facts).ok()?;
+            let pid = frame_target_pid(&facts, end).ok()?;
             // A Win32 stub's exit alone is not proof of a handoff to an existing window.
             if previous.contains(&number) {
                 return None;
@@ -245,7 +245,7 @@ fn launched_window(
             if !may_target(&owner) || !descendant(&owner, launched, &parents) {
                 return None;
             }
-            let proof = frame_proof(&owner, pid, number).ok()??;
+            let proof = frame_proof(&owner, pid, number, end).ok()??;
             let (owner, identity) =
                 retained_identity(owner, end.min(Instant::now() + IDENTITY_BOUND)).ok()?;
             if identity.principal != fresh.principal
@@ -258,7 +258,7 @@ fn launched_window(
             eligible_state(&now).ok()??;
             (is_default_desktop()
                 && may_target(&owner)
-                && frame_proof(&owner, pid, number).ok()?? == proof)
+                && frame_proof(&owner, pid, number, end).ok()?? == proof)
                 .then_some((owner, number, identity.generation))
         })();
         if observed.is_some() {
@@ -348,7 +348,7 @@ pub(in crate::platform::windows) fn observe_running(
         }
         if window_identity_facts(number)
             .is_ok_and(|facts| eligible_state(&facts).is_ok_and(|state| state.is_some()))
-            && frame_proof(&owner, grant.pid, number).is_ok_and(|proof| proof.is_some())
+            && frame_proof(&owner, grant.pid, number, end).is_ok_and(|proof| proof.is_some())
         {
             opened.has_window = true;
             opened.windows_process_generation = Some(live.generation);

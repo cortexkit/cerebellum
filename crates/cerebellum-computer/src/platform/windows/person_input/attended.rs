@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::platform::windows::fronting::{native_preflight, PreflightRefusal};
+use crate::platform::windows::identity::IDENTITY_BOUND;
 use cerebellum_windows::{
     foreground_window_number, input_desktop_name, window_owner, InputHooks, RawInputEvent,
     SampledPacket,
@@ -24,7 +25,7 @@ pub enum Preflight {
 /// Return only the initial admission result, even if the foreground is safe.
 /// This does not start an observer, post a heartbeat, or dispatch input.
 pub fn preflight() -> Preflight {
-    match native_preflight::<true>() {
+    match native_preflight::<true>(Instant::now() + IDENTITY_BOUND) {
         Err(PreflightRefusal::UnsafeDesktop) => Preflight::UnsafeDesktop,
         Err(PreflightRefusal::UnboundForeground | PreflightRefusal::UnreadableIntegrity) => {
             Preflight::UnreadableForeground

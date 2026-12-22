@@ -706,20 +706,45 @@ fn frame_content_window(
         .ok_or(IdentityError::ReadingUnavailable)
 }
 
-/// Whether `pid` runs Windows' own frame host.
-fn system_frame_host(pid: u32) -> bool {
-    retain_limited(pid)
-        .is_ok_and(|process| process.pid() == pid && package::runs_system_frame_host(&process))
+/// Whether `pid` runs Windows' own frame host, as `runs` reads its process.
+fn system_frame_host(pid: u32, runs: impl FnOnce(&RetainedProcessHandle) -> bool) -> bool {
+    retain_limited(pid).is_ok_and(|process| process.pid() == pid && runs(&process))
+}
+
+/// [`system_frame_host`] for an action, which gives up at `deadline`.
+fn system_frame_host_until(deadline: Instant) -> impl FnOnce(u32) -> bool {
+    move |pid| {
+        system_frame_host(pid, |process| {
+            package::runs_system_frame_host(process, deadline)
+        })
+    }
 }
 
 /// The process that owns what a top-level window shows. A frame is
-/// attributed to its hosted content window's owner, re-read on every call.
-pub(crate) fn frame_target_pid(root: &WindowIdentityFacts) -> Result<u32, IdentityError> {
+/// attributed to its hosted content window's owner, re-read on every call. A
+/// frame whose host can't be proven by `deadline` is attributed to nobody.
+pub(crate) fn frame_target_pid(
+    root: &WindowIdentityFacts,
+    deadline: Instant,
+) -> Result<u32, IdentityError> {
     frame_content_window(
         window_key(root),
         &root.class,
         || direct_child_window_owners(root.number),
-        system_frame_host,
+        system_frame_host_until(deadline),
+    )
+    .map(|(_, pid, _)| pid)
+}
+
+/// The same attribution as [`frame_target_pid`] for a list of the running
+/// apps. The list already runs on the identity worker, whose caller stops
+/// waiting at its own deadline, and leaves the action worker free.
+fn listed_frame_target_pid(root: &WindowIdentityFacts) -> Result<u32, IdentityError> {
+    frame_content_window(
+        window_key(root),
+        &root.class,
+        || direct_child_window_owners(root.number),
+        |pid| system_frame_host(pid, package::runs_system_frame_host_on_this_thread),
     )
     .map(|(_, pid, _)| pid)
 }
@@ -728,12 +753,13 @@ pub(crate) fn frame_target_pid(root: &WindowIdentityFacts) -> Result<u32, Identi
 /// the window's caption.
 pub(in crate::platform::windows) fn frame_target_pid_for_route(
     root: &WindowRoutingFacts,
+    deadline: Instant,
 ) -> Result<u32, IdentityError> {
     frame_content_window(
         route_key(root),
         &root.class,
         || direct_child_window_owners(root.number),
-        system_frame_host,
+        system_frame_host_until(deadline),
     )
     .map(|(_, pid, _)| pid)
 }
@@ -750,11 +776,13 @@ fn route_key(window: &WindowRoutingFacts) -> WindowKey {
 }
 
 /// Bind an HWND to the caller's retained, still-live process. Re-read and
-/// compare the complete proof immediately before using the window again.
+/// compare the complete proof immediately before using the window again. A
+/// frame whose host can't be proven by `deadline` is refused.
 pub fn frame_proof(
     process: &RetainedProcessHandle,
     pid: u32,
     number: u32,
+    deadline: Instant,
 ) -> Result<Option<FrameProof>, IdentityError> {
     if process.pid() != pid || pid == 0 {
         return Err(IdentityError::ProcessChanged);
@@ -766,7 +794,7 @@ pub fn frame_proof(
         root,
         &route.class,
         || direct_child_window_owners(number),
-        system_frame_host,
+        system_frame_host_until(deadline),
     )?;
     if content.1 != pid {
         return Ok(None);
@@ -912,7 +940,7 @@ fn read_inventory(
                 continue;
             }
         }
-        let Ok(pid) = desk_step!("running.frame_target_pid", frame_target_pid(&root)) else {
+        let Ok(pid) = desk_step!("running.frame_target_pid", listed_frame_target_pid(&root)) else {
             // An exact read looks only for the target's windows: a host frame
             // whose content cannot be attributed is not provably the target's.
             if exact_pid.is_some_and(|exact| exact != root.pid)
@@ -1048,7 +1076,7 @@ fn read_inventory(
 fn still_bound(root: &WindowIdentityFacts, pid: u32) -> bool {
     window_identity_facts(root.number).is_ok_and(|now| {
         window_key(&now) == window_key(root)
-            && frame_target_pid(&now).is_ok_and(|now_pid| now_pid == pid)
+            && listed_frame_target_pid(&now).is_ok_and(|now_pid| now_pid == pid)
     })
 }
 
@@ -1525,7 +1553,14 @@ mod tests {
 
     #[test]
     fn windows_this_test_process_is_not_the_system_frame_host() {
-        assert!(!system_frame_host(std::process::id()));
+        let pid = std::process::id();
+        assert!(!system_frame_host_until(Instant::now() + IDENTITY_BOUND)(
+            pid
+        ));
+        assert!(!system_frame_host(
+            pid,
+            package::runs_system_frame_host_on_this_thread
+        ));
     }
 
     #[test]
