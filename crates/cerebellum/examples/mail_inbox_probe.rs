@@ -1,9 +1,10 @@
 //! Measures how fast Apple Mail answers questions about a large inbox, how it
-//! sends a reply, and which ways of putting a text into a message work.
+//! sends a reply, which ways of putting a text into a message work, and whether
+//! the commands `create_draft` and `send` get a text there unchanged.
 //!
 //! It runs only on a test Mac that is a virtual machine, and only while the
 //! made-up account of `scripts/desk/mail-speed/mail_lab.py` is the only account
-//! in Mail. The speed measurement reads and never changes a mail. The other two
+//! in Mail. The speed measurement reads and never changes a mail. The others
 //! write and send, and directly before each sending they check again that the
 //! account, its outgoing server, the sender and all recipients are made up.
 //!
@@ -15,7 +16,7 @@
 //! Requires CK_DESK_PROBE_APPROVED=1 and a private XDG_DATA_HOME under
 //! /tmp/cereb-desk. Results go to `--report /tmp/cereb-desk/run-NAME.log`. Those
 //! of the speed measurement hold times, sizes and counts, never text from a mail.
-//! Those of the other two quote the made-up mails.
+//! Those of the others quote the made-up mails.
 
 #[cfg(any(target_os = "macos", test))]
 #[path = "mail_inbox_probe/cases.rs"]
@@ -41,6 +42,9 @@ mod ids;
 #[cfg(any(target_os = "macos", test))]
 #[path = "mail_inbox_probe/order.rs"]
 mod order;
+#[cfg(target_os = "macos")]
+#[path = "mail_inbox_probe/product.rs"]
+mod product;
 #[cfg(target_os = "macos")]
 #[path = "mail_inbox_probe/reply.rs"]
 mod reply;

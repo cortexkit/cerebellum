@@ -1,16 +1,20 @@
 #!/bin/bash
-# Reports how Apple Mail sends a reply when a program asks it to, and which ways of
-# putting a text into a message reach the recipient as normal text, with made-up
+# Reports how Apple Mail sends a reply when a program asks it to, which ways of
+# putting a text into a message reach the recipient as normal text, and whether the
+# commands create_draft and send get different texts there unchanged, with made-up
 # mail only. Only for a test Mac that is a virtual machine without private data.
 # It asks nobody anything: the made-up account must already be in Mail, as
 # `run-mail-speed.sh --keep-account` leaves it, and mail_inbox_probe must already
 # be allowed to control Mail.
 #
-# Usage: ./run-mail-reply.sh [--only replies|text] [--remove-account]
+# Usage: ./run-mail-reply.sh [--only replies|text|product] [--remove-account]
 #
 #   --only replies    only how Mail sends a reply
 #   --only text       only the ways of putting a text into a message; this brings
 #                     Finder and Mail to the front and takes 70 minutes at most
+#   --only product    only the commands' own code: ten emails and ten drafts with
+#                     different texts, 25 minutes at most. A run without --only
+#                     leaves this out
 #   --remove-account  remove the made-up account afterwards; without this it stays
 #
 # mail-kit.sh, the probe, its launcher and mail_lab.py must lie next to this
@@ -22,6 +26,7 @@ kit="$(cd -P -- "$(dirname -- "$0")" >/dev/null && pwd -P)"
 keep_account=yes
 replies=yes
 texts=yes
+product=no
 # No case of the replies starts after this many minutes of the run.
 minutes=60
 # No case of the texts starts after this many minutes of that part.
@@ -29,7 +34,13 @@ text_minutes=50
 # After this many minutes that part is ended, whatever it is doing. Cleaning up
 # comes on top.
 text_limit=60
+# The same two for the commands' own code.
+product_minutes=15
+product_limit=25
+# The last one lets Mail save every open message once more.
+seconds_after_last=40
 texts_started=no
+table=text-table
 watchdog=
 # shellcheck source=mail-kit.sh
 source "$kit/mail-kit.sh" || exit 2
@@ -40,7 +51,14 @@ while [ "$#" -gt 0 ]; do
       case "${2:-}" in
         replies) texts=no ;;
         text) replies=no ;;
-        *) refuse "--only needs replies or text" ;;
+        product)
+          replies=no
+          texts=no
+          product=yes
+          text_limit=$product_limit
+          table=product-table
+          ;;
+        *) refuse "--only needs replies, text or product" ;;
       esac
       shift
       ;;
@@ -151,7 +169,7 @@ start_watchdog() {
   [ -z "$watchdog" ] || return 0
   (
     sleep $((text_limit * 60))
-    printf 'The time for the text cases is over\n'
+    printf 'The time for the cases is over\n'
     # The shell acts on the signal only when the running program has ended.
     pkill -x mail_inbox_probe
     kill -TERM "$$"
@@ -207,11 +225,46 @@ run_texts() {
   done
 }
 
+# -- the commands' own code
+
+run_product_cases() {
+  local name
+  for name in $1; do
+    if [ "$SECONDS" -ge "$2" ]; then
+      note "Case $name: not run, because $product_minutes minutes were over"
+    else
+      progress "Case $name"
+      probe product "$name" || note "  Case $name ended without a result"
+    fi
+  done
+}
+
+# Nothing is closed or started again between the cases, because the drafts that
+# Mail leaves by itself are part of the result.
+run_product() {
+  local emails drafts end
+  start_watchdog
+  end=$((SECONDS + product_minutes * 60))
+  emails="$(lab product-cases)" || stop "the names of the cases could not be read"
+  drafts="$(lab product-drafts)" || stop "the names of the cases could not be read"
+  lab product-texts || stop "the texts could not be written"
+  count=0
+  texts_started=yes
+  probe reply-check || stop "messages can't be sent safely here"
+  clean_state || stop "Mail could not be brought to a clean state"
+  lab clear-sent >/dev/null || stop "the made-up server does not answer"
+  run_product_cases "$emails" "$end"
+  progress "Waiting $seconds_after_last seconds for drafts that Mail leaves"
+  sleep "$seconds_after_last"
+  lab product-left || note "The drafts could not be counted"
+  run_product_cases "$drafts" "$end"
+}
+
 put_table_first() {
   {
     printf 'How a text gets into a message of Apple Mail, on macOS %s\n\n' \
       "$(sw_vers -productVersion)"
-    lab text-table
+    lab "$table"
     printf '\nDetails\n-------\n\n'
     cat "$report"
   } >"$scratch/whole" && mv -- "$scratch/whole" "$report"
@@ -264,5 +317,6 @@ open_mail
 check_account
 [ "$replies" = no ] || run_replies
 [ "$texts" = no ] || run_texts
+[ "$product" = no ] || run_product
 note ""
 note "Finished $(date '+%Y-%m-%d %H:%M')."

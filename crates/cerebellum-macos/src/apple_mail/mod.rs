@@ -1,6 +1,6 @@
 //! Native, synchronous Apple Events for one running Mail process. These calls
-//! belong on a blocking worker. The caller owns consent, message comparison,
-//! cleanup and the decision to save or send.
+//! belong on a blocking worker. The caller owns consent, the comparison of what
+//! was read, the temporary signature and the decision to save or send.
 
 #[cfg(feature = "desk-probe")]
 pub mod inbox_probe;
@@ -24,18 +24,21 @@ const REQUIREMENT: &str = "identifier \"com.apple.mail\" and anchor apple";
 
 /// Maximum cumulative event time for one account reading, regardless of account count.
 pub const ACCOUNTS_TIMEOUT: Duration = Duration::from_secs(2);
-const READ_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum cumulative event time for one message read-back (seven reads).
-pub const READ_BACK_TIMEOUT: Duration = Duration::from_millis(7 * READ_TIMEOUT.as_millis() as u64);
-/// Timeout for one field, signature or recipient write.
-pub const SET_TIMEOUT: Duration = Duration::from_millis(150);
-pub const MAKE_TIMEOUT: Duration = Duration::from_millis(600);
+pub const READ_BACK_TIMEOUT: Duration = Duration::from_secs(3);
+/// Timeout for one read or write that has no limit of its own. Mail answers in
+/// a few milliseconds, but slowly on a busy computer, and a call that stops
+/// after Make leaves a draft behind.
+pub const EVENT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Make took 0.5 to 1.3 s in a running Mail and 3.1 s in one just started.
+pub const MAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// For the Save and Send that carry out what the person allowed. They stay
+/// short, because a withdrawal of the permission waits for them.
 pub const SAVE_TIMEOUT: Duration = Duration::from_millis(600);
 pub const SEND_TIMEOUT: Duration = Duration::from_millis(600);
-pub const DELETE_TIMEOUT: Duration = Duration::from_millis(600);
 
 /// Transport and reply failures may follow an issued event. `ObjectGone` also
-/// covers a handle closed by an earlier reply or delete. For Save and Send,
+/// covers a handle closed by an earlier reply. For Save and Send,
 /// the issue notification is the evidence that the final event was attempted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailError {
@@ -76,7 +79,8 @@ pub fn open_events_for_attended_check() {
 }
 
 /// Event time available to an adapter operation. The caller supplies its
-/// absolute cutoff and the remaining budget *after* reserving any cleanup time.
+/// absolute cutoff and the remaining budget *after* reserving any time that a
+/// later event needs.
 /// Only time spent in the event send and reply wait is charged.
 pub struct EventWindow {
     deadline: Instant,
@@ -227,12 +231,13 @@ impl MailProcess {
         field: Code,
     ) -> Result<Desc, MailError> {
         let event = (|| wire::read(self.pid, wire::property(container()?, field)?))();
-        let reply = self.exchange(window, READ_TIMEOUT, false, event, || Ok(|| Ok(())))?;
+        let reply = self.exchange(window, EVENT_TIMEOUT, false, event, || Ok(|| Ok(())))?;
         direct(&reply)
     }
 
-    /// Issue a hidden Make, but only with its full timeout still available before
-    /// the caller's cleanup window. A lost or invalid Make reply yields no handle.
+    /// Issue a hidden Make, but only with its full timeout still available. A
+    /// lost or invalid Make reply yields no handle, but Mail may have made the
+    /// message, and it saves every open message as a draft within 30 seconds.
     pub fn make(&self, window: &mut EventWindow) -> Result<OutgoingMessage, MailError> {
         let reply = self.exchange(window, MAKE_TIMEOUT, true, wire::make(self.pid), || {
             Ok(|| Ok(()))
@@ -263,15 +268,6 @@ impl MailProcess {
         self.set_text(message, window, wire::SUBJECT, subject)
     }
 
-    pub fn set_content(
-        &self,
-        message: &mut OutgoingMessage,
-        window: &mut EventWindow,
-        content: &str,
-    ) -> Result<(), MailError> {
-        self.set_text(message, window, wire::CONTENT, content)
-    }
-
     fn set_text(
         &self,
         message: &mut OutgoingMessage,
@@ -282,7 +278,7 @@ impl MailProcess {
         self.message_exchange(
             message,
             window,
-            SET_TIMEOUT,
+            EVENT_TIMEOUT,
             |id| wire::set_text(self.pid, id, field, value),
             || Ok(|| Ok(())),
         )
@@ -298,26 +294,98 @@ impl MailProcess {
         self.message_exchange(
             message,
             window,
-            SET_TIMEOUT,
+            EVENT_TIMEOUT,
             |id| wire::add_to(self.pid, id, address),
             || Ok(|| Ok(())),
         )
         .map(drop)
     }
 
-    pub fn clear_signature(
+    /// The names of the person's signatures. Mail may list several with one name.
+    pub fn signature_names(&self, window: &mut EventWindow) -> Result<Vec<String>, MailError> {
+        let names = (|| {
+            let every = wire::all(wire::root()?, wire::SIGNATURE)?;
+            wire::read(self.pid, wire::property(every, wire::NAME)?)
+        })();
+        let reply = self.plain_exchange(window, names)?;
+        wire::text_list(&direct(&reply)?).ok_or(MailError::BadReply)
+    }
+
+    /// Add a signature to the person's list. The reply isn't used: a signature
+    /// is only ever addressed by its name.
+    pub fn make_signature(
+        &self,
+        window: &mut EventWindow,
+        name: &str,
+        content: &str,
+    ) -> Result<(), MailError> {
+        self.plain_exchange(window, wire::make_signature(self.pid, name, content))
+            .map(drop)
+    }
+
+    pub fn signature_content(
+        &self,
+        window: &mut EventWindow,
+        name: &str,
+    ) -> Result<String, MailError> {
+        let content = (|| {
+            wire::read(
+                self.pid,
+                wire::property(wire::signature(name)?, wire::CONTENT)?,
+            )
+        })();
+        let reply = self.plain_exchange(window, content)?;
+        direct(&reply)?.as_text().ok_or(MailError::BadReply)
+    }
+
+    pub fn delete_signature(&self, window: &mut EventWindow, name: &str) -> Result<(), MailError> {
+        self.plain_exchange(window, wire::delete_signature(self.pid, name))
+            .map(drop)
+    }
+
+    /// Give the message this signature. Mail copies its text into the message,
+    /// where it stays when the signature is deleted.
+    pub fn set_message_signature(
         &self,
         message: &mut OutgoingMessage,
         window: &mut EventWindow,
+        name: &str,
     ) -> Result<(), MailError> {
         self.message_exchange(
             message,
             window,
-            SET_TIMEOUT,
-            |id| wire::clear_signature(self.pid, id),
+            EVENT_TIMEOUT,
+            |id| wire::set_message_signature(self.pid, id, name),
             || Ok(|| Ok(())),
         )
         .map(drop)
+    }
+
+    pub fn message_signature_name(
+        &self,
+        message: &mut OutgoingMessage,
+        window: &mut EventWindow,
+    ) -> Result<String, MailError> {
+        let reply = self.message_exchange(
+            message,
+            window,
+            EVENT_TIMEOUT,
+            |id| {
+                let signature = wire::property(wire::message(id)?, wire::MESSAGE_SIGNATURE)?;
+                wire::read(self.pid, wire::property(signature, wire::NAME)?)
+            },
+            || Ok(|| Ok(())),
+        )?;
+        direct(&reply)?.as_text().ok_or(MailError::BadReply)
+    }
+
+    /// One event that names no outgoing message.
+    fn plain_exchange(
+        &self,
+        window: &mut EventWindow,
+        event: Result<Desc, i32>,
+    ) -> Result<Desc, MailError> {
+        self.exchange(window, EVENT_TIMEOUT, false, event, || Ok(|| Ok(())))
     }
 
     /// Fetch each field from Mail. The event API does not expose a snapshot of
@@ -327,11 +395,23 @@ impl MailProcess {
         message: &mut OutgoingMessage,
         window: &mut EventWindow,
     ) -> Result<ReadBack, MailError> {
+        let mut reads =
+            EventWindow::new(window.deadline, window.remaining().min(READ_BACK_TIMEOUT));
+        let result = self.read_fields(message, &mut reads);
+        window.spent += reads.spent;
+        result
+    }
+
+    fn read_fields(
+        &self,
+        message: &mut OutgoingMessage,
+        window: &mut EventWindow,
+    ) -> Result<ReadBack, MailError> {
         let sender = self.message_text(message, window, wire::SENDER)?;
         let to_reply = self.message_exchange(
             message,
             window,
-            READ_TIMEOUT,
+            EVENT_TIMEOUT,
             |id| {
                 let recipients = wire::all(wire::message(id)?, wire::TO)?;
                 wire::read(self.pid, wire::property(recipients, wire::ADDRESS)?)
@@ -364,7 +444,7 @@ impl MailProcess {
         let reply = self.message_exchange(
             message,
             window,
-            READ_TIMEOUT,
+            EVENT_TIMEOUT,
             |id| wire::read_text(self.pid, wire::property(wire::message(id)?, field)?),
             || Ok(|| Ok(())),
         )?;
@@ -380,7 +460,7 @@ impl MailProcess {
         let reply = self.message_exchange(
             message,
             window,
-            READ_TIMEOUT,
+            EVENT_TIMEOUT,
             |id| wire::count(self.pid, wire::message(id)?, class),
             || Ok(|| Ok(())),
         )?;
@@ -388,6 +468,24 @@ impl MailProcess {
             .as_i32()
             .and_then(|n| u32::try_from(n).ok())
             .ok_or(MailError::BadReply)
+    }
+
+    /// Save a message that is about to be sent. Without this, Mail sometimes
+    /// keeps a draft of the sent email. It isn't what the person allowed, so it
+    /// has no issue notification.
+    pub fn save_before_send(
+        &self,
+        message: &mut OutgoingMessage,
+        window: &mut EventWindow,
+    ) -> Result<(), MailError> {
+        self.message_exchange(
+            message,
+            window,
+            EVENT_TIMEOUT,
+            |id| wire::command(self.pid, id, wire::SAVE),
+            || Ok(|| Ok(())),
+        )
+        .map(drop)
     }
 
     /// `on_issue` runs after identity, construction, and time checks. It must
@@ -439,27 +537,11 @@ impl MailProcess {
         let reply = self.message_exchange(
             message,
             window,
-            READ_TIMEOUT,
+            EVENT_TIMEOUT,
             |id| wire::read(self.pid, wire::property(wire::message(id)?, wire::ID)?),
             || Ok(|| Ok(())),
         )?;
         direct(&reply)?.as_i32().ok_or(MailError::BadReply)
-    }
-
-    pub fn delete(
-        &self,
-        message: &mut OutgoingMessage,
-        window: &mut EventWindow,
-    ) -> Result<(), MailError> {
-        self.message_exchange(
-            message,
-            window,
-            DELETE_TIMEOUT,
-            |id| wire::command(self.pid, id, wire::DELETE),
-            || Ok(|| Ok(())),
-        )?;
-        message.gone = true;
-        Ok(())
     }
 
     fn message_exchange<T, I: FnOnce() -> Result<T, MailError>>(

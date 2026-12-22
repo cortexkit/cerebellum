@@ -76,6 +76,7 @@ fn make_is_hidden_and_requires_a_root_outgoing_message_by_unique_integer_id() {
 
     let null = || Desc::data(code(b"null"), &[]).unwrap();
     let integer = || Desc::data(code(b"long"), &FIRST.to_ne_bytes()).unwrap();
+    let wide = |n: i64| Desc::data(code(b"comp"), &n.to_ne_bytes()).unwrap();
     let specifier = |class, form, parent, selector| {
         Desc::object(code(class), parent, code(form), selector).unwrap()
     };
@@ -88,8 +89,18 @@ fn make_is_hidden_and_requires_a_root_outgoing_message_by_unique_integer_id() {
         wire::made_message(&reply_with(specifier(b"bcke", b"ID  ", null(), integer()))),
         Some(FIRST)
     );
+    // Mail's own answer to Make on macOS 27.0.1.
+    let answer = specifier(b"bcke", b"ID  ", null(), wide(0x2d));
+    let bytes = answer.get(code(b"seld")).unwrap().bytes(8).unwrap();
+    assert_eq!(bytes, [0x2d, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(wire::made_message(&reply_with(answer)), Some(0x2d));
     for bad in [
         integer(),
+        wide(0x2d),
+        specifier(b"bcke", b"ID  ", null(), wide(i64::from(i32::MAX) + 1)),
+        specifier(b"bcke", b"ID  ", null(), wide(i64::from(i32::MIN) - 1)),
+        // The low half alone would be a valid id.
+        specifier(b"bcke", b"ID  ", null(), wide(0x1_0000_002d)),
         specifier(b"mact", b"ID  ", null(), integer()),
         specifier(b"bcke", b"indx", null(), integer()),
         specifier(b"bcke", b"name", null(), Desc::text("draft").unwrap()),
@@ -106,9 +117,33 @@ fn make_is_hidden_and_requires_a_root_outgoing_message_by_unique_integer_id() {
 }
 
 #[test]
-fn construction_read_back_save_send_and_delete_stay_on_each_messages_id() {
+fn a_whole_number_may_have_32_or_64_bits_but_must_fit_32() {
+    let read = |kind: &[u8; 4], bytes: &[u8]| Desc::data(code(kind), bytes).unwrap().as_i32();
+    for value in [0, 7, -5, i32::MIN, i32::MAX] {
+        assert_eq!(read(b"long", &value.to_ne_bytes()), Some(value));
+        assert_eq!(read(b"comp", &i64::from(value).to_ne_bytes()), Some(value));
+    }
+    for value in [i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1, i64::MAX] {
+        assert_eq!(read(b"comp", &value.to_ne_bytes()), None);
+    }
+    for (kind, bytes) in [
+        (b"long", &[0; 8][..]),
+        (b"long", &[0; 2]),
+        (b"comp", &[0; 4]),
+        (b"comp", &[0; 9]),
+        (b"comp", &[]),
+        (b"shor", &[0; 2]),
+        (b"doub", &[0; 8]),
+        (b"utf8", b"7"),
+    ] {
+        assert_eq!(read(kind, bytes), None, "{kind:?} {bytes:?}");
+    }
+}
+
+#[test]
+fn construction_read_back_save_and_send_stay_on_each_messages_id() {
     for id in [FIRST, SECOND] {
-        for field in [b"sndr", b"subj", b"ctnt"] {
+        for field in [b"sndr", b"subj"] {
             let value = "Café\nsecond line\n";
             let set = wire::set_text(PID, id, code(field), value).unwrap();
             assert_event(&set, b"core", b"setd");
@@ -117,7 +152,8 @@ fn construction_read_back_save_send_and_delete_stay_on_each_messages_id() {
                 set.get(code(b"data")).unwrap().as_text().as_deref(),
                 Some(value)
             );
-
+        }
+        for field in [b"sndr", b"subj", b"ctnt"] {
             let property = wire::property(wire::message(id).unwrap(), code(field)).unwrap();
             let get = wire::read_text(PID, property).unwrap();
             assert_event(&get, b"core", b"getd");
@@ -155,23 +191,66 @@ fn construction_read_back_save_send_and_delete_stay_on_each_messages_id() {
             id,
         );
 
-        let signature = wire::clear_signature(PID, id).unwrap();
-        assert_event(&signature, b"core", b"setd");
-        assert_message(&assert_property(&direct_object(&signature), b"tnrg"), id);
-        assert_eq!(
-            signature.get(code(b"data")).unwrap().as_code(code(b"type")),
-            Some(code(b"msng"))
-        );
-
         for (command, class, kind) in [
             (wire::SAVE, b"core", b"save"),
             (wire::SEND, b"emsg", b"send"),
-            (wire::DELETE, b"core", b"delo"),
         ] {
             let event = wire::command(PID, id, command).unwrap();
             assert_event(&event, class, kind);
             assert_message(&direct_object(&event), id);
         }
+    }
+}
+
+fn assert_signature(object: &Desc, name: &str) {
+    let key = assert_selector(object, b"situ", b"name");
+    assert_eq!(key.as_text().as_deref(), Some(name));
+    assert_eq!(object.get(code(b"from")).unwrap().kind(), code(b"null"));
+}
+
+#[test]
+fn signatures_are_made_read_set_and_deleted_by_their_whole_name() {
+    let name = "Alfonso temporary text 0f1e2d3c-4b5a-4678-9a0b-c1d2e3f40516";
+    let text = "Café\n\tzwei  Leerzeichen\n";
+
+    let make = wire::make_signature(PID, name, text).unwrap();
+    assert_event(&make, b"core", b"crel");
+    let class = make.get(code(b"kocl")).unwrap();
+    assert_eq!(class.as_code(code(b"type")), Some(code(b"situ")));
+    let properties = make.get(code(b"prdt")).unwrap();
+    for (key, value) in [(b"pnam", name), (b"ctnt", text)] {
+        let found = properties.get(code(key)).unwrap().as_text();
+        assert_eq!(found.as_deref(), Some(value));
+    }
+    assert!(matches!(make.get(code(b"insh")), Err(native::NOT_FOUND)));
+
+    let every = wire::all(wire::root().unwrap(), wire::SIGNATURE).unwrap();
+    let list = wire::read(PID, wire::property(every, wire::NAME).unwrap()).unwrap();
+    assert_event(&list, b"core", b"getd");
+    let every = assert_property(&direct_object(&list), b"pnam");
+    assert_eq!(assert_all(&every, b"situ").kind(), code(b"null"));
+
+    let content = wire::property(wire::signature(name).unwrap(), wire::CONTENT).unwrap();
+    let read = wire::read(PID, content).unwrap();
+    assert_event(&read, b"core", b"getd");
+    assert_signature(&assert_property(&direct_object(&read), b"ctnt"), name);
+
+    let delete = wire::delete_signature(PID, name).unwrap();
+    assert_event(&delete, b"core", b"delo");
+    assert_signature(&direct_object(&delete), name);
+
+    for id in [FIRST, SECOND] {
+        let set = wire::set_message_signature(PID, id, name).unwrap();
+        assert_event(&set, b"core", b"setd");
+        assert_message(&assert_property(&direct_object(&set), b"tnrg"), id);
+        assert_signature(&set.get(code(b"data")).unwrap(), name);
+
+        let used = wire::message(id).unwrap();
+        let used = wire::property(used, wire::MESSAGE_SIGNATURE).unwrap();
+        let read = wire::read(PID, wire::property(used, wire::NAME).unwrap()).unwrap();
+        assert_event(&read, b"core", b"getd");
+        let used = assert_property(&direct_object(&read), b"pnam");
+        assert_message(&assert_property(&used, b"tnrg"), id);
     }
 }
 
@@ -559,7 +638,7 @@ fn changes_to_an_outgoing_message_stay_on_its_id() {
     let close = event(Change::Close(FIRST));
     assert_event(&close, b"core", b"clos");
     assert_message(&direct_object(&close), FIRST);
-    // Without this, closing could leave a draft for the next case.
+    // Without this, closing could ask the person what to do.
     let saving = close.get(code(b"savo")).unwrap();
     assert_eq!(saving.as_code(code(b"enum")), Some(code(b"no  ")));
 
@@ -841,20 +920,12 @@ fn only_a_true_boolean_with_no_nonzero_error_confirms_send() {
 }
 
 #[test]
-fn full_recipient_reserve_fits_and_timeouts_round_down() {
-    let writes = (50 + 4) * SET_TIMEOUT;
-    let pre_card = ACCOUNTS_TIMEOUT; // No default-sender event is supported.
-    let post_card = MAKE_TIMEOUT
-        + writes
-        + 2 * READ_BACK_TIMEOUT
-        + ACCOUNTS_TIMEOUT
-        + SEND_TIMEOUT
-        + DELETE_TIMEOUT;
-    assert!(pre_card + post_card < Duration::from_secs(20));
+fn timeouts_round_down_to_whole_ticks() {
     assert!(Ticks::within(Duration::ZERO).is_none());
     assert!(Ticks::within(Duration::from_millis(16)).is_none());
     assert_eq!(Ticks::within(Duration::from_millis(33)).unwrap().count(), 1);
-    assert_eq!(Ticks::within(DELETE_TIMEOUT).unwrap().count(), 36);
+    assert_eq!(Ticks::within(SAVE_TIMEOUT).unwrap().count(), 36);
+    assert_eq!(Ticks::within(EVENT_TIMEOUT).unwrap().count(), 60);
 }
 
 #[test]

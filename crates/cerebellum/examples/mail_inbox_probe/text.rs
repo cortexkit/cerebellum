@@ -8,34 +8,25 @@ use std::time::{Duration, Instant};
 use cerebellum_macos::apple_mail::reply_probe::{
     Change, MessageFormat, Place, Reading, Setting, TextElement, WindowField,
 };
-use cerebellum_macos::apple_mail::{
-    EventWindow, MailError, MailProcess, OutgoingMessage, ReadBack,
-};
 
-use crate::cases::{content_notes, reply_text};
+use crate::cases::reply_text;
 use crate::decode::{self, Value};
-use crate::guard::{self, ADDRESS};
+use crate::guard;
 use crate::reply::{arrived, mails_in, private_folder, timed_out, Outgoing};
 use crate::run::{failed, Outcome, Probe, Stop};
-use crate::text_cases::{
-    self, Act, Element, End, ProductField, TextCase, OTHER_SENDER, PLACEHOLDER, PRODUCT_FIELDS,
-    RECIPIENT,
-};
+use crate::text_cases::{self, Act, Element, End, TextCase, OTHER_SENDER, PLACEHOLDER, RECIPIENT};
 use crate::watch::{ms, Summary};
 
 /// The most time one case gets, except for what tidies up after it.
 const CASE: Duration = Duration::from_secs(90);
 /// Mail may hold a message back for some seconds, so that it can be undone.
-const ARRIVAL: Duration = Duration::from_secs(40);
-const DRAFT: Duration = Duration::from_secs(30);
+pub const ARRIVAL: Duration = Duration::from_secs(40);
+pub const DRAFT: Duration = Duration::from_secs(30);
 /// How long to go on watching the screen afterwards.
 const AFTERWARDS: Duration = Duration::from_secs(2);
 /// How long a link gets to show up as an outgoing message.
 const LINK: Duration = Duration::from_secs(5);
 const TIDYING: Duration = Duration::from_secs(10);
-/// The product tries once. This probe tries again, because the first event
-/// after Mail's start can be slow and the text is what the case is about.
-const MAKE_TRIES: usize = 3;
 /// Holds the format for new messages that has to be put back. The run script
 /// looks for this name.
 const FORMAT_FILE: &str = "format-before";
@@ -168,7 +159,7 @@ impl Probe {
         match run.case.end {
             End::Send => {
                 let issued = self.checked_send(&mut message, run.end)?;
-                if !self.wait_for_arrival(issued, ARRIVAL, run.end)? {
+                if !self.wait_for_arrival(0, issued, ARRIVAL, run.end)? {
                     run.note("nothing arrived".into());
                 }
                 sleep(AFTERWARDS);
@@ -194,9 +185,10 @@ impl Probe {
         let link;
         let maker = match act {
             Act::Product => {
-                let message = self.as_the_product(run)?;
-                run.message = Some(Outgoing::Product(message));
-                return Ok(());
+                let send = run.case.end == End::Send;
+                let (message, ready) = self.command_message(&subject, &text, send);
+                run.message = message;
+                return ready;
             }
             Act::Pause => {
                 sleep(Duration::from_secs(2));
@@ -289,130 +281,6 @@ impl Probe {
         Ok(())
     }
 
-    // -- the product's sequence
-
-    /// One call of the product with the product's own time limit. `None` says
-    /// that Mail didn't answer within it. The product ends its work there. Mail
-    /// carries out the event all the same, so this case goes on and notes it.
-    fn product_call<T>(
-        &mut self,
-        label: &str,
-        run: &mut Running,
-        call: impl FnOnce(MailProcess, &mut EventWindow) -> Result<T, MailError>,
-    ) -> Outcome<Option<T>> {
-        let left = run.end.saturating_duration_since(Instant::now());
-        let mut window = EventWindow::new(run.end, left);
-        let result = call(self.process, &mut window);
-        let time = ms(window.spent());
-        match result {
-            Ok(value) => {
-                self.line(format!("  product, {label}: ok, {time}"))?;
-                Ok(Some(value))
-            }
-            Err(error) if timed_out(error) => {
-                self.line(format!(
-                    "  product, {label}: NO ANSWER within its limit, {time}. It would stop here."
-                ))?;
-                run.note(format!("the product would stop at: {label}"));
-                self.wait_for_mail(run.end)?;
-                Ok(None)
-            }
-            Err(error) => {
-                self.line(format!("  product, {label}: FAILED: {error:?}, {time}"))?;
-                failed(format!("{label}: {error:?}"))
-            }
-        }
-    }
-
-    /// The product's own functions in the order in which `make_and_set`,
-    /// `construct` and `send` of `ability_use/host_command/mail.rs` call them.
-    fn as_the_product(&mut self, run: &mut Running) -> Outcome<OutgoingMessage> {
-        let name = run.case.name;
-        let (subject, text) = (text_cases::subject(name), reply_text(name));
-        self.product_call("read the accounts", run, |mail, window| {
-            mail.accounts(window)
-        })?;
-        let mut made = None;
-        for _ in 0..MAKE_TRIES {
-            made = self.product_call("make", run, |mail, window| mail.make(window))?;
-            if made.is_some() {
-                break;
-            }
-            // The message whose id didn't come back in time.
-            for id in self.outgoing_ids(run.end).into_iter().flatten() {
-                self.act("  close it", Change::Close(id), run.end)?;
-            }
-        }
-        let Some(mut message) = made else {
-            return failed("make had no answer in time in any try");
-        };
-        for field in PRODUCT_FIELDS {
-            let message = &mut message;
-            match field {
-                ProductField::Sender => self.product_call("set the sender", run, |mail, window| {
-                    mail.set_sender(message, window, ADDRESS)
-                }),
-                ProductField::Subject => {
-                    self.product_call("set the subject", run, |mail, window| {
-                        mail.set_subject(message, window, &subject)
-                    })
-                }
-                ProductField::Content => {
-                    self.product_call("set the content", run, |mail, window| {
-                        mail.set_content(message, window, &text)
-                    })
-                }
-                ProductField::Recipient => {
-                    self.product_call("add the To recipient", run, |mail, window| {
-                        mail.add_to(message, window, RECIPIENT)
-                    })
-                }
-                ProductField::NoSignature => {
-                    self.product_call("clear the signature", run, |mail, window| {
-                        mail.clear_signature(message, window)
-                    })
-                }
-            }?;
-        }
-        self.product_read_back(&mut message, run)?;
-        self.product_call("read the accounts", run, |mail, window| {
-            mail.accounts(window)
-        })?;
-        self.product_read_back(&mut message, run)?;
-        Ok(message)
-    }
-
-    fn product_read_back(
-        &mut self,
-        message: &mut OutgoingMessage,
-        run: &mut Running,
-    ) -> Outcome<()> {
-        let read = self.product_call("read the message back", run, |mail, window| {
-            mail.read_back(message, window)
-        })?;
-        let Some(read) = read else {
-            return Ok(());
-        };
-        let ReadBack {
-            sender,
-            to,
-            cc_count,
-            bcc_count,
-            attachment_count,
-            subject,
-            content,
-        } = read;
-        self.line(format!(
-            "    sender {sender:?}, To {to:?}, subject {subject:?}"
-        ))?;
-        self.line(format!(
-            "    {cc_count} Cc, {bcc_count} Bcc, {attachment_count} attachments"
-        ))?;
-        self.line(format!("    content {content:?}"))?;
-        let notes = content_notes(run.case.name, &content);
-        self.line(format!("    content is {notes}"))
-    }
-
     // -- saving
 
     /// Save as a draft. It stays on the made-up server, so the recipients don't
@@ -430,26 +298,32 @@ impl Probe {
                     Some(error) => return failed(format!("save: {error:?}")),
                 }
             }
-            Outgoing::Product(message) => {
-                self.product_call("save", run, |mail, window| {
-                    mail.save(message, window, || Ok(()))
-                })?;
-                self.product_call("read the id", run, |mail, window| {
-                    mail.read_id(message, window)
-                })?;
-            }
+            Outgoing::Product { message, .. } => self.save_as_the_command(message)?,
         }
-        let end = run.end.min(issued + DRAFT);
+        if !self.wait_for_draft(before, issued, run.end.min(issued + DRAFT))? {
+            run.note("no draft arrived".into());
+        }
+        Ok(())
+    }
+
+    /// Wait for the server to get more drafts than it had `before`.
+    pub fn wait_for_draft(
+        &mut self,
+        before: usize,
+        issued: Instant,
+        end: Instant,
+    ) -> Outcome<bool> {
         while mails_in("drafts")? <= before && Instant::now() < end {
             sleep(Duration::from_millis(50));
         }
         let time = ms(issued.elapsed());
-        if mails_in("drafts")? > before {
-            self.line(format!("  draft at the made-up server after {time}"))
+        let came = mails_in("drafts")? > before;
+        self.line(if came {
+            format!("  draft at the made-up server after {time}")
         } else {
-            run.note("no draft arrived".into());
-            self.line(format!("  NO draft at the made-up server within {time}"))
-        }
+            format!("  NO draft at the made-up server within {time}")
+        })?;
+        Ok(came)
     }
 
     // -- the format for new messages

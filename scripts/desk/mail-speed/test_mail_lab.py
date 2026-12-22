@@ -5,8 +5,10 @@ Run: python3 scripts/desk/mail-speed/test_mail_lab.py
 """
 
 import email
+import html
 import imaplib
 import json
+import os
 import pathlib
 import plistlib
 import re
@@ -455,6 +457,18 @@ class LabTest(unittest.TestCase):
         self.assertEqual(self.steer("clear-sent"), {"removed": 0})
         self.assertEqual(list(pathlib.Path(self.folder, "drafts").iterdir()), [])
 
+    def test_drafts_left_from_sent_emails_are_told_from_the_saved_ones(self):
+        client = self.client()
+        subjects = ["Invoice for new-tab", "Invoice for new-tab-draft", "Invoice for new-euro"]
+        for subject in subjects:
+            raw = ("Subject: %s\r\n\r\nText\r\n" % subject).encode()
+            self.ok(client.append("Drafts", "(\\Draft)", time.time(), raw))
+        self.assertEqual(mail_lab.product_left(self.folder), subjects[::2])
+        # Mail marks a draft it no longer needs before it removes it.
+        self.ok(client.select("Drafts"))
+        self.ok(client.store("1", "+FLAGS", "(\\Deleted)"))
+        self.assertEqual(mail_lab.product_left(self.folder), [subjects[2]])
+
     def test_the_control_socket_reports_a_wrong_command(self):
         self.assertIn("unknown command", self.steer("other")["error"])
         with socket.socket(socket.AF_UNIX) as raw:
@@ -497,6 +511,127 @@ class TextTest(unittest.TestCase):
         # The text of another case has the same first lines, but not the last.
         other = NORMAL % {"name": "mailto", "extra": ""}
         self.assertEqual(self.verdict("product", other), ("partly", "no"))
+
+
+def product_mail(case, plain=None, page=None, flowed=False):
+    """A mail as Mail writes it for a text that was set as the signature."""
+    text = mail_lab.product_text(case)
+    if plain is None:
+        plain = text
+    if page is None:
+        page = "".join(
+            "<div>%s</div>" % html.escape(line)
+            .replace("  ", "&nbsp; ")
+            .replace("\t", '<span style="white-space: pre;">\t</span>')
+            for line in text.split("\n")
+        )
+    kind = "text/plain; charset=utf-8" + ("; format=flowed; delsp=yes" if flowed else "")
+    part = "--edge\r\nContent-Type: %s\r\n\r\n%s\r\n"
+    return (
+        "Subject: %s\r\nContent-Type: multipart/alternative; boundary=edge\r\n\r\n"
+        % mail_lab.product_subject(case)
+        + part % (kind, plain)
+        + part % ("text/html; charset=utf-8", "<html><body>%s</body></html>" % page)
+        + "--edge--\r\n"
+    ).encode()
+
+
+def product_problems(case, raw):
+    return mail_lab.product_problems(case, email.message_from_bytes(raw))[0]
+
+
+class ProductTest(unittest.TestCase):
+    def test_ten_different_texts_hold_what_can_go_wrong(self):
+        texts = mail_lab.PRODUCT_TEXTS
+        self.assertEqual((len(texts), len(set(texts.values()))), (10, 10))
+        whole = "\n".join(texts.values())
+        for wanted in ("\u00fc", "\u20ac", "\U0001f680", "\t", "  ", "<b>", "\n> ", "https://"):
+            self.assertIn(wanted, whole)
+        self.assertEqual(texts["long"].count("\n"), 199)
+        self.assertEqual([name for name in texts if texts[name].endswith("\n")], ["line-break"])
+
+    def test_every_text_is_right_when_it_arrives_unchanged(self):
+        for case in mail_lab.PRODUCT_CASES + mail_lab.PRODUCT_DRAFTS:
+            self.assertEqual(product_problems(case, product_mail(case)), [], case)
+
+    def test_a_draft_needs_no_plain_part_and_an_email_does(self):
+        self.assertEqual(product_problems("new-tab-draft", product_mail("new-tab-draft", "")), [])
+        self.assertEqual(
+            product_problems("new-tab", product_mail("new-tab", "")), ["plain: 2 lines missing"]
+        )
+        only = b"Content-Type: text/plain; charset=utf-8\r\n\r\nName\tAmount\r\nInvoice 7\t42\r\n"
+        self.assertEqual(product_problems("new-tab", only), ["no HTML part"])
+        self.assertEqual(product_problems("new-tab-draft", only), ["no HTML part"])
+
+    def test_a_quote_is_found_also_around_a_line_that_begins_with_the_mark(self):
+        for case in mail_lab.PRODUCT_CASES:
+            text = mail_lab.product_text(case)
+            lines = len([line for line in text.split("\n") if line])
+            plain = "".join("> %s\r\n" % line for line in text.split("\n"))
+            page = '<blockquote type="cite">%s</blockquote>' % html.escape(text).replace(
+                "\n", "<br>"
+            )
+            self.assertEqual(
+                product_problems(case, product_mail(case, plain, page)),
+                ["plain: %d lines as a quote" % lines, "HTML: %d lines as a quote" % lines],
+                case,
+            )
+
+    def test_lost_spaces_and_tabs_and_the_wrapper_of_shared_content_are_named(self):
+        page = "<div>Two  spaces  here.</div><div>And one here.</div>"
+        self.assertEqual(
+            product_problems("new-spaces", product_mail("new-spaces", page=page)),
+            ["HTML: other spaces in 1 lines"],
+        )
+        page = "<div>Name\tAmount</div><div>Invoice 7\t42</div>"
+        self.assertEqual(
+            product_problems("new-tab", product_mail("new-tab", page=page)),
+            ["HTML: other spaces in 2 lines"],
+        )
+        page = '<div class="URLShareWrapperClass">Here is the page:<br>It opens in a browser.</div>'
+        self.assertEqual(
+            product_problems("new-link", product_mail("new-link", page=page)),
+            ["HTML: 1 lines missing", "HTML: wrapped as shared content"],
+        )
+
+    def test_a_flowed_text_is_read_without_its_soft_breaks(self):
+        # Mail wraps long lines this way and marks lines that begin with `>`.
+        plain = "You \r\nwrote:\r\n > Please check  \r\nthe amount.\r\nIt is right.\r\n"
+        raw = product_mail("new-quote-mark", plain.replace("You ", "You  "), flowed=True)
+        self.assertEqual(product_problems("new-quote-mark", raw), [])
+
+    def test_the_table_counts_what_is_right_and_names_the_rest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for box in ("sent", "drafts"):
+                os.mkdir(os.path.join(folder, box))
+            mail_lab.write_product_texts(folder)
+            path = pathlib.Path(folder, "text-new-line-break-draft.txt")
+            self.assertEqual(path.read_bytes(), b"This text ends\nwith a line break.\n")
+            for case in mail_lab.PRODUCT_CASES + mail_lab.PRODUCT_DRAFTS:
+                box = "drafts" if case.endswith("-draft") else "sent"
+                pathlib.Path(folder, box, case + ".eml").write_bytes(product_mail(case))
+                pathlib.Path(folder, "seen-%s.json" % case).write_text('{"why": ""}')
+            table = mail_lab.product_table(folder)
+            self.assertEqual(table[0], "20 of 20 texts arrived as normal text and unchanged.")
+            self.assertIn("not looked", table[1])
+
+            pathlib.Path(folder, "sent", "new-tab.eml").unlink()
+            pathlib.Path(folder, "sent", "twice.eml").write_bytes(product_mail("new-euro"))
+            seen = pathlib.Path(folder, "seen-new-emoji-draft.json")
+            seen.write_text('{"why": "save: mail_failed"}')
+            pathlib.Path(folder, "seen-new-tab-draft.json").unlink()
+            pathlib.Path(folder, "drafts", "new-tab-draft.eml").unlink()
+            left = pathlib.Path(folder, "product-left.json")
+            left.write_text(json.dumps(["Invoice for new-euro"]))
+            table = mail_lab.product_table(folder)
+            self.assertEqual(table[0], "16 of 20 texts arrived as normal text and unchanged.")
+            self.assertTrue(table[1].endswith("the last one: 1\n  Invoice for new-euro"))
+            rows = {line.split()[0]: line for line in table if line.startswith("new-")}
+            self.assertEqual(len(rows), 20)
+            self.assertIn("nothing arrived", rows["new-tab"])
+            self.assertIn("not run", rows["new-tab-draft"])
+            self.assertIn("2 emails arrived", rows["new-euro"])
+            self.assertIn("the command: save: mail_failed", rows["new-emoji-draft"])
 
 
 class GeneratorTest(unittest.TestCase):

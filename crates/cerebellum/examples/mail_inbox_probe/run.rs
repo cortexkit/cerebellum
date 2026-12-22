@@ -54,6 +54,7 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   reply CASE                     reply to the made-up mail of this case
   reply-outbox                   what happens to a message that waits
   text CASE                      get a text into a message in one way
+  product NAME                   send or save a text with the commands' own code
   text-format-back               undo a change of Mail's format for messages
   quit-mail                      ask Mail to quit";
 
@@ -139,6 +140,7 @@ fn checked_run() -> Outcome<()> {
         ["reply", name] => Step::Reply(name),
         ["reply-outbox"] => Step::ReplyOutbox,
         ["text", name] => Step::Text(name),
+        ["product", name] if simple_name(name) => Step::Product(name),
         ["text-format-back"] => Step::TextFormatBack,
         ["quit-mail"] => Step::Quit,
         _ => return refuse(USAGE),
@@ -172,6 +174,7 @@ fn checked_run() -> Outcome<()> {
         Step::Reply(name) => probe.reply_case(name),
         Step::ReplyOutbox => probe.reply_outbox(),
         Step::Text(name) => probe.text_case(name),
+        Step::Product(name) => probe.product_case(name),
         Step::TextFormatBack => probe.put_format_back(),
         Step::Quit => probe.quit_mail(),
     }
@@ -191,6 +194,7 @@ enum Step<'a> {
     Reply(&'a str),
     ReplyOutbox,
     Text(&'a str),
+    Product(&'a str),
     TextFormatBack,
     Quit,
 }

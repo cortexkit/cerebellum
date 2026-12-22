@@ -199,7 +199,8 @@ pub enum Change<'a> {
     AddTo(i32, &'a str),
     /// Make a header element with this name and value.
     AddHeader(i32, &'a str, &'a str),
-    /// Close an outgoing message without saving it.
+    /// Close an outgoing message and ask Mail not to save it. Mail on macOS 27
+    /// keeps it as a draft all the same.
     Close(i32),
     /// Close one of Mail's windows without saving.
     CloseWindow(i32),

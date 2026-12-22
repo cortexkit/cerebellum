@@ -17,6 +17,9 @@ pub(super) const OBJECT: Code = code(b"obj ");
 pub(super) const TYPE: Code = code(b"type");
 pub(super) const ENUM: Code = code(b"enum");
 pub(super) const INTEGER: Code = code(b"long");
+/// Mail answers Make with an id of this 64-bit type, although the ids it lists
+/// are of the 32-bit one.
+pub(super) const WIDE_INTEGER: Code = code(b"comp");
 pub(super) const DIRECT: Code = code(b"----");
 pub(super) const NOT_FOUND: i32 = -1701;
 
@@ -313,8 +316,14 @@ impl Desc {
         self.bytes(N)?.try_into().ok()
     }
 
+    /// A whole number of either size that fits 32 bits.
     pub(super) fn as_i32(&self) -> Option<i32> {
-        self.fixed_data(INTEGER).map(i32::from_ne_bytes)
+        match self.kind() {
+            WIDE_INTEGER => i64::from_ne_bytes(self.fixed_data(WIDE_INTEGER)?)
+                .try_into()
+                .ok(),
+            _ => self.fixed_data(INTEGER).map(i32::from_ne_bytes),
+        }
     }
 
     pub(super) fn as_bool(&self) -> Option<bool> {
@@ -374,7 +383,7 @@ pub(super) struct Ticks(c_long);
 impl Ticks {
     pub(super) fn within(timeout: Duration) -> Option<Self> {
         // Apple's timeout units are 1/60 s. Round down so an event can never
-        // borrow time from the caller's cleanup window. Zero is not bounded.
+        // borrow time from what the caller reserved. Zero is not bounded.
         let ticks = c_long::try_from(timeout.as_nanos() * 60 / 1_000_000_000).ok()?;
         (ticks > 0).then_some(Self(ticks))
     }

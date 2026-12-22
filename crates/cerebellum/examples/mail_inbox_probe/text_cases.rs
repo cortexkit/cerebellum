@@ -21,8 +21,9 @@ pub enum Element {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
-    /// The product's own functions, from the account reading to the second
-    /// reading of the finished message.
+    /// The code of the commands themselves, from the account reading to the
+    /// second reading of the finished message. A message to be sent is also
+    /// saved.
     Product,
     /// A new hidden message.
     Make,
@@ -387,24 +388,6 @@ pub const CASES: &[TextCase] = &[
     },
 ];
 
-/// What the product sets after it has made a message, in its order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProductField {
-    Sender,
-    Subject,
-    Content,
-    Recipient,
-    NoSignature,
-}
-
-pub const PRODUCT_FIELDS: [ProductField; 5] = [
-    ProductField::Sender,
-    ProductField::Subject,
-    ProductField::Content,
-    ProductField::Recipient,
-    ProductField::NoSignature,
-];
-
 pub fn find(name: &str) -> Option<&'static TextCase> {
     CASES.iter().find(|case| case.name == name)
 }
@@ -452,7 +435,6 @@ mod tests {
     use crate::cases::reply_text;
 
     const LAB: &str = include_str!("../../../../scripts/desk/mail-speed/mail_lab.py");
-    const PRODUCT: &str = include_str!("../../src/ability_use/host_command/mail.rs");
 
     /// The entries of the lab's table, each with whether it has a mail to answer.
     fn lab_cases() -> Vec<(&'static str, bool)> {
@@ -514,32 +496,6 @@ mod tests {
         assert_eq!((CASES[0].name, CASES[0].acts), ("product", &[Product][..]));
         let first_plain = CASES.iter().position(|case| case.plain).unwrap();
         assert!(CASES[first_plain..].iter().all(|case| case.plain));
-    }
-
-    /// The probe calls the product's own functions, so the events are the same.
-    /// Their order is written down here a second time and can differ.
-    #[test]
-    fn the_product_still_sets_its_fields_in_this_order() {
-        let body = PRODUCT.split_once("fn make_and_set(").unwrap().1;
-        let body = body.split_once("\n    fn ").unwrap().0;
-        let found: Vec<_> = body
-            .split("Set::")
-            .skip(1)
-            .map(|rest| rest.split(|c: char| !c.is_alphanumeric()).next().unwrap())
-            .collect();
-        let ours = PRODUCT_FIELDS.map(|field| match field {
-            ProductField::Sender => "Sender",
-            ProductField::Subject => "Subject",
-            ProductField::Content => "Content",
-            ProductField::Recipient => "Recipient",
-            ProductField::NoSignature => "SignatureNone",
-        });
-        assert_eq!(found, ours);
-        let construct = PRODUCT.split_once("fn construct(").unwrap().1;
-        let construct = construct.split_once("\n    fn ").unwrap().0;
-        let steps = ["make_and_set(", "read_back(", "reread_accounts("];
-        let at = steps.map(|step| construct.find(step).unwrap());
-        assert!(at.is_sorted());
     }
 
     #[test]

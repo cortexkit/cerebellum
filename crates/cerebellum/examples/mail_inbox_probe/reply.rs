@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use cerebellum::mail_desk::CommandMessage;
 use cerebellum_macos::apple_mail::inbox_probe::{
     AccountField, MailField, Mails, Question, RawValue,
 };
@@ -14,7 +15,7 @@ use cerebellum_macos::apple_mail::reply_probe::{
     Change, Failure, Mailbox, OriginalField, OutgoingField, Reading, ServerField, Setting,
     WindowField,
 };
-use cerebellum_macos::apple_mail::{EventWindow, MailError, MailProcess, OutgoingMessage};
+use cerebellum_macos::apple_mail::{MailError, MailProcess};
 
 use crate::cases::{self, Case, Step};
 use crate::decode::{self, Reply, Value};
@@ -46,17 +47,19 @@ pub struct Acted {
     pub failed: Option<MailError>,
 }
 
-/// The message to send: by its id, or as the product holds it.
+/// The message to send: by its id, or as the commands hold it.
 pub enum Outgoing {
     Id(i32),
-    Product(OutgoingMessage),
+    Product {
+        id: i32,
+        message: Box<CommandMessage>,
+    },
 }
 
 impl Outgoing {
     pub fn id(&self) -> i32 {
         match self {
-            Self::Id(id) => *id,
-            Self::Product(message) => message.id_for_probe(),
+            Self::Id(id) | Self::Product { id, .. } => *id,
         }
     }
 }
@@ -178,7 +181,8 @@ impl Probe {
         }
     }
 
-    /// Close every outgoing message without saving it and empty the outbox.
+    /// Close every outgoing message and empty the outbox. Mail may keep a closed
+    /// message as a draft.
     /// Fails when something stays; the run script then starts Mail again.
     pub fn clean_replies(&mut self) -> Outcome<()> {
         let end = Instant::now() + CLEANING;
@@ -383,7 +387,7 @@ impl Probe {
         } else {
             ARRIVAL
         };
-        self.wait_for_arrival(issued, limit, end)?;
+        self.wait_for_arrival(0, issued, limit, end)?;
         self.filed(run, old_copies.as_deref())?;
         self.outgoing_message("at the end", message, end)?;
         let windows = self.windows("after the case", end)?;
@@ -435,7 +439,7 @@ impl Probe {
         let Some(time) = left(end) else {
             return failed("the case's time was over before sending");
         };
-        let (shown, elapsed) = match message {
+        match message {
             Outgoing::Id(id) => {
                 let answer = self.process.send_outgoing(*id, time);
                 let shown = match answer.result {
@@ -443,22 +447,17 @@ impl Probe {
                     Ok(None) => "returned no value".into(),
                     Err(failure) => why(&failure),
                 };
-                (shown, answer.elapsed)
+                self.line(format!("  send: {shown}, {}", ms(answer.elapsed)))
             }
-            Outgoing::Product(message) => {
-                let mut window = EventWindow::new(end, time);
-                let sent = self.process.send(message, &mut window, || Ok(|| Ok(())));
-                let shown = match sent {
-                    Ok(true) => "the product would report it as sent".into(),
-                    Ok(false) => "not confirmed, the product would report it as uncertain".into(),
-                    Err(error) => {
-                        format!("FAILED: {error:?}, the product would report it as uncertain")
-                    }
-                };
-                (shown, window.spent())
+            Outgoing::Product { message, .. } => {
+                let sent = message.send();
+                self.tell_events(message)?;
+                self.line(match sent {
+                    Ok(true) => "  the command would report it as sent",
+                    Ok(false) | Err(_) => "  the command would report it as uncertain",
+                })
             }
-        };
-        self.line(format!("  send: {shown}, {}", ms(elapsed)))
+        }
     }
 
     /// Ask for the reply or the new message, and find out its id.
@@ -605,10 +604,11 @@ impl Probe {
         )
     }
 
-    /// Wait for the server to get the message, and note meanwhile what is in
-    /// the outbox.
+    /// Wait for the server to get more messages than it had `before`, and note
+    /// meanwhile what is in the outbox.
     pub fn wait_for_arrival(
         &mut self,
+        before: usize,
         issued: Instant,
         limit: Duration,
         case_end: Instant,
@@ -617,7 +617,7 @@ impl Probe {
         let (mut outbox, mut arrival) = (None, None);
         let mut next_look = Instant::now();
         while arrival.is_none() && Instant::now() < end {
-            if arrived()? > 0 {
+            if arrived()? > before {
                 arrival = Some(issued.elapsed());
             }
             if Instant::now() >= next_look {

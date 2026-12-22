@@ -524,6 +524,172 @@ def text_verdict(states):
 
 
 # ---------------------------------------------------------------------------
+# What the commands sent and saved
+# ---------------------------------------------------------------------------
+
+# Each text goes out in one email and into one draft. `mail_inbox_probe product`
+# reads them from the folder of the run.
+PRODUCT_TEXTS = {
+    "umlauts": "Gr\u00fc\u00dfe aus K\u00f6ln,\n\u00c4pfel, \u00d6l und s\u00fc\u00dfe N\u00fcsse.",
+    "euro": "The total is 1.234,56 \u20ac.\nPlease pay \u20ac 20 today.",
+    "emoji": "The test is done \U0001f9ea\U0001f680.\nSee you \U0001f44b",
+    "tab": "Name\tAmount\nInvoice 7\t42",
+    "spaces": "Two  spaces  here.\nAnd one here.",
+    "markup": 'Use <b>bold</b> & "quotes".\nIs 1 < 2 > 0?',
+    "quote-mark": "You wrote:\n> Please check the amount.\nIt is right.",
+    "link": "Here is the page:\nhttps://example.com/invoice?id=7&lang=de\nIt opens in a browser.",
+    "long": "\n".join("Line %d of 200, with some words." % n for n in range(1, 201)),
+    "line-break": "This text ends\nwith a line break.\n",
+}
+PRODUCT_CASES = ["new-" + name for name in PRODUCT_TEXTS]
+PRODUCT_DRAFTS = [name + "-draft" for name in PRODUCT_CASES]
+
+
+def product_text(case):
+    return PRODUCT_TEXTS[re.sub(r"\Anew-|-draft\Z", "", case)]
+
+
+def product_subject(case):
+    """The subject that the probe gives the message of this case."""
+    return "Invoice for " + case
+
+
+class ExactReader(QuoteReader):
+    """Keeps the spaces that a browser would show."""
+
+    EMPTY = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "wbr"}
+
+    def __init__(self):
+        super().__init__()
+        self.open = []
+
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        if tag not in self.EMPTY:
+            style = (dict(attrs).get("style") or "").replace(" ", "").lower()
+            inherits = bool(self.open) and self.open[-1][1]
+            self.open.append((tag, inherits or tag == "pre" or "white-space:pre" in style))
+
+    def handle_endtag(self, tag):
+        super().handle_endtag(tag)
+        if any(tag == name for name, _ in self.open):
+            while self.open.pop()[0] != tag:
+                pass
+
+    def handle_data(self, data):
+        if not (self.open and self.open[-1][1]):
+            data = re.sub(r"[ \t\r\n]+", " ", data)
+        super().handle_data(data)
+
+    def shown(self, quoted):
+        return [_shown(line) for line in "".join(self.text[quoted]).split("\n")]
+
+
+def _shown(line):
+    return line.replace("\u00a0", " ").strip(" ")
+
+
+def _unwrapped(text, delsp):
+    """The lines of a text with `format=flowed`, as RFC 3676 reads them."""
+    lines, before = [], None
+    for line in text.splitlines():
+        line = line[1:] if line.startswith(" ") else line
+        soft = line.endswith(" ") and line != "-- "
+        line = line[:-1] if soft and delsp else line
+        before = line if before is None else before + line
+        if not soft:
+            lines.append(before)
+            before = None
+    return lines + ([before] if before is not None else [])
+
+
+def _split_exactly(part, text):
+    """The lines a reader sees behind a quote mark or bar, and all others."""
+    if part.get_content_type() == "text/html":
+        reader = ExactReader()
+        reader.feed(text)
+        reader.close()
+        return reader.shown(True), reader.shown(False)
+    if str(part.get_param("format", "")).lower() == "flowed":
+        lines = _unwrapped(text, str(part.get_param("delsp", "")).lower() == "yes")
+    else:
+        lines = text.splitlines()
+    # A line of the text itself may begin with the mark, so a line counts as
+    # quoted only without the first one.
+    quoted = [_shown(line[1:]) for line in lines if line.startswith(">")]
+    return quoted, [_shown(line) for line in lines]
+
+
+def product_parts(case, mail):
+    """For each text part: how many lines of the text are there as normal text,
+    how many as a quote, how many of the normal ones have other spaces, and how
+    many are missing."""
+    wanted = [_shown(line) for line in product_text(case).split("\n") if line.strip()]
+    found = {}
+    for part in mail.walk():
+        kind = part.get_content_type()
+        if kind not in ("text/plain", "text/html"):
+            continue
+        data = part.get_payload(decode=True) or b""
+        try:
+            text = data.decode(part.get_content_charset("us-ascii"), "replace")
+        except LookupError:
+            text = data.decode("utf-8", "replace")
+        quoted, normal = _split_exactly(part, text)
+        flat = {_flat(line) for line in normal}
+        flat_quoted = {_flat(line) for line in quoted}
+        state = {"normal": 0, "quoted": 0, "spaces": 0, "missing": 0}
+        for line in wanted:
+            if _flat(line) in flat:
+                state["normal"] += 1
+                state["spaces"] += line not in normal
+            else:
+                state["quoted" if _flat(line) in flat_quoted else "missing"] += 1
+        # Mail wraps a text in this class when it treats it as shared content.
+        state["wrapped"] = "URLShareWrapperClass" in text
+        found.setdefault(kind, state)
+    return len(wanted), found
+
+
+def product_problems(case, mail):
+    """What is wrong with the mail of this case, and the cells of its row. Mail
+    leaves the plain part of a draft empty, so only its HTML part counts."""
+    lines, found = product_parts(case, mail)
+    problems, cells = [], []
+    for kind, name in (("text/plain", "plain"), ("text/html", "HTML")):
+        if kind == "text/plain" and case.endswith("-draft"):
+            cells.append("-")
+            continue
+        state = found.get(kind)
+        if state is None:
+            problems.append("no %s part" % name)
+            cells.append("none")
+            continue
+        cells.append("%d of %d" % (state["normal"], lines))
+        for key, text in (
+            ("quoted", "%d lines as a quote"),
+            ("missing", "%d lines missing"),
+            ("spaces", "other spaces in %d lines"),
+        ):
+            if state[key]:
+                problems.append("%s: %s" % (name, text % state[key]))
+        if state["wrapped"]:
+            problems.append("%s: wrapped as shared content" % name)
+    return problems, cells
+
+
+def product_mails(folder, name):
+    """The mails in one of the server's folders, by subject, oldest first."""
+    path, found = os.path.join(folder, name), {}
+    entries = [e for e in os.listdir(path) if e.endswith(".eml")] if os.path.isdir(path) else []
+    for entry in sorted(entries, key=lambda e: (os.stat(os.path.join(path, e)).st_mtime_ns, e)):
+        with open(os.path.join(path, entry), "rb") as file:
+            mail = email.message_from_bytes(file.read())
+        found.setdefault(str(mail["Subject"]).strip(), []).append(mail)
+    return found
+
+
+# ---------------------------------------------------------------------------
 # MIME structure
 # ---------------------------------------------------------------------------
 
@@ -805,6 +971,11 @@ class Store:
             "drafts": new("Drafts"),
             "drafts_made": self.boxes["Drafts"].next_uid - self.marks["Drafts"],
         }
+
+    def drafts_now(self):
+        """The subjects of the drafts that Mail has put here and not removed."""
+        drafts = [m for m in self.boxes["Drafts"].mails.values() if "\\Deleted" not in m.flags]
+        return [str(Part(m.bytes()).fields.get("Subject", "")).strip() for m in drafts]
 
     def add(self, kind="small"):
         self.last_number += 1
@@ -1779,6 +1950,8 @@ class Lab:
                 self.switch_smtp(request["state"], request.get("address"))
             elif command == "clear-sent":
                 return {"removed": self.clear_sent()}
+            elif command == "drafts-now":
+                return {"subjects": self.store.drafts_now()}
             elif command == "after-reply":
                 return self.store.after_reply(request["name"])
             elif command not in ("status", "stop"):
@@ -1940,6 +2113,61 @@ def text_table(folder):
     return lines + (["", "The forms:"] + titles if titles else [])
 
 
+def write_product_texts(folder):
+    for case in PRODUCT_CASES + PRODUCT_DRAFTS:
+        path = os.path.join(folder, "text-%s.txt" % case)
+        with open(path, "w", encoding="utf-8", newline="") as file:
+            file.write(product_text(case))
+
+
+def product_left(folder):
+    """Note which sent emails still have a draft now."""
+    sent = {product_subject(case) for case in PRODUCT_CASES}
+    left = [s for s in ask(folder, {"command": "drafts-now"})["subjects"] if s in sent]
+    with open(os.path.join(folder, "product-left.json"), "w", encoding="utf-8") as file:
+        json.dump(left, file)
+    return left
+
+
+def product_table(folder):
+    """The first screen of the report: one line for each email and draft."""
+    columns = "%-24s %-7s %-12s %-12s %s"
+    rows, right = [], 0
+    for cases, box in ((PRODUCT_CASES, "sent"), (PRODUCT_DRAFTS, "drafts")):
+        mails = product_mails(folder, box)
+        for case in cases:
+            seen = _read_json(os.path.join(folder, "seen-%s.json" % case), None)
+            found = mails.get(product_subject(case), [])
+            if found:
+                # Mail may save a draft several times. The last one counts.
+                problems, cells = product_problems(case, found[-1])
+                if box == "sent" and len(found) > 1:
+                    problems.append("%d emails arrived" % len(found))
+            else:
+                problems, cells = ["nothing arrived" if seen else "not run"], ["-", "-"]
+            if seen and seen["why"]:
+                problems.append("the command: " + seen["why"])
+            right += not problems
+            verdict = "no" if problems else "yes"
+            rows.append((columns % (case, verdict, *cells, "; ".join(problems))).rstrip())
+    left = _read_json(os.path.join(folder, "product-left.json"), None)
+    if left is None:
+        drafts = "Drafts left from the sent emails: not looked"
+    else:
+        drafts = "Drafts left from the sent emails 40 seconds after the last one: %d" % len(left)
+        drafts += "".join("\n  " + subject for subject in left)
+    return [
+        "%d of %d texts arrived as normal text and unchanged." % (right, len(rows)),
+        drafts,
+        "",
+        columns % ("text", "right", "plain part", "HTML part", "what is wrong"),
+        *rows,
+        "",
+        "The parts show how many lines are there as normal text. Names ending in -draft were",
+        "saved and not sent. Mail leaves the plain part of a draft empty.",
+    ]
+
+
 def profile(imap_port=IMAP_PORT, smtp_port=SMTP_PORT):
     """The configuration profile that gives Mail the made-up account.
 
@@ -2006,6 +2234,11 @@ def main():
     text = commands.add_parser("text-result", help="describe what came of one text case")
     text.add_argument("name", choices=tuple(TEXT_CASES))
     commands.add_parser("text-table", help="print the table of all text cases")
+    commands.add_parser("product-cases", help="print the names of the emails the commands send")
+    commands.add_parser("product-drafts", help="print the names of the drafts they save")
+    commands.add_parser("product-texts", help="write the texts of both into the folder")
+    commands.add_parser("product-left", help="note which sent emails still have a draft")
+    commands.add_parser("product-table", help="print the table of what the commands did")
     commands.add_parser("clear-sent", help="empty the folder of sent mails")
     smtp = commands.add_parser("smtp", help="switch the SMTP side, or refuse a recipient")
     smtp.add_argument("state", choices=("on", "off", "refuse", "accept"))
@@ -2043,6 +2276,18 @@ def main():
         return 0
     if args.command == "text-table":
         print("\n".join(text_table(args.folder)))
+        return 0
+    if args.command in ("product-cases", "product-drafts"):
+        print("\n".join(PRODUCT_CASES if args.command == "product-cases" else PRODUCT_DRAFTS))
+        return 0
+    if args.command == "product-texts":
+        write_product_texts(args.folder)
+        return 0
+    if args.command == "product-left":
+        product_left(args.folder)
+        return 0
+    if args.command == "product-table":
+        print("\n".join(product_table(args.folder)))
         return 0
     if args.command == "text-result":
         lines, row = text_result(args.folder, args.name)
