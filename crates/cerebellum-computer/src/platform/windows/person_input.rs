@@ -10,8 +10,8 @@ use super::person_input_reading::{
 };
 use cerebellum_windows::{
     current_process_token_facts, input_tick, last_input_tick, last_raw_input_tick,
-    performance_counter, performance_frequency, post_input, RawInputKeys, RawInputPost,
-    RawInputReadings, RawInputSink,
+    performance_counter, performance_frequency, post_input, DesktopNotice, RawInputKeys,
+    RawInputPost, RawInputReadings, RawInputSink,
 };
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -155,8 +155,8 @@ pub(super) struct PersonInputWatch {
 }
 
 impl PersonInputWatch {
-    pub(super) fn start() -> Option<Self> {
-        Self::with_sink(|keys| RawInputSink::start(keys, START_WAIT))
+    pub(super) fn start(notice: DesktopNotice) -> Option<Self> {
+        Self::with_sink(|keys| RawInputSink::start_with_notice(keys, notice, START_WAIT))
     }
 
     fn with_sink(

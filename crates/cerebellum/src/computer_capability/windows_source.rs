@@ -3,6 +3,7 @@
 use super::{operator_apps, windows_identity, ComputerPlane};
 use cerebellum_computer::app_state::source::{AppStateReadError, InstalledApps, RunningApp};
 use cerebellum_computer::platform::windows::app_state::WindowsAppStateSource;
+use cerebellum_computer::platform::PlatformDriver;
 use cerebellum_core::journal::{JournalStorage, Redactor, SeverityTaxonomy};
 use cerebellum_windows::{desk_note, desk_step};
 use std::sync::Arc;
@@ -54,7 +55,13 @@ pub(super) async fn read_installed(
     .unwrap_or_default()
 }
 
-impl<B, R: Redactor, T: SeverityTaxonomy, S: JournalStorage, D> ComputerPlane<B, R, T, S, D> {
+impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+where
+    R: Redactor,
+    T: SeverityTaxonomy,
+    S: JournalStorage,
+    D: PlatformDriver + 'static,
+{
     pub(crate) fn configure_windows_desktop(
         &mut self,
         permissions: cerebellum_computer::platform::PermissionLivenessReport,
@@ -81,7 +88,13 @@ impl<B, R: Redactor, T: SeverityTaxonomy, S: JournalStorage, D> ComputerPlane<B,
             && permissions.state(cerebellum_computer::platform::PermissionService::InputMonitoring)
                 == cerebellum_computer::platform::PermissionLiveness::Live
         {
-            source = source.with_person_input_watch();
+            let booked = self.booked_keys();
+            source = source.with_person_input_watch(booked.waker());
+            // The watch's own thread must not wait for the person, so a task
+            // does. Only a test builds a plane outside the runtime.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(booked.release_whenever_woken());
+            }
         }
         self.app_state_source = Arc::new(source);
         // Windows takes no call-time permission recheck; only macOS input

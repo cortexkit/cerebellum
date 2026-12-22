@@ -10,12 +10,14 @@ use crate::platform::process_event::{
 };
 use crate::platform::synthetic::{SyntheticAction, SyntheticKey, SyntheticKeyModifiers};
 use crate::platform::windows::app_state::{input_focus, InputFocus, ReadError};
-use crate::platform::windows::held_keys::{held_after_batch, release_until_up, SessionKeys};
+use crate::platform::windows::held_keys::{
+    held_after_batch, release_late, release_until_up, SessionKeys,
+};
 use crate::platform::windows::person_input::{
     note_unseen_input, post_own, process_input_tag, PUMP_LAG,
 };
-use crate::platform::DriverError;
-use cerebellum_windows::{async_key_down, post_input, RawInputPost};
+use crate::platform::{BookedRelease, DriverError, IdleReading};
+use cerebellum_windows::{async_key_down, post_input, raw_input_key_down, RawInputPost};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -290,19 +292,21 @@ impl SessionKeys for SessionKeyboard {
     fn down(&self, key: u8) -> bool {
         async_key_down(key)
     }
+    fn person_holds(&self, key: u8) -> bool {
+        raw_input_key_down(key)
+    }
+    fn idle(&self) -> IdleReading {
+        super::observer::input_idle()
+    }
     fn wait(&self) -> bool {
         std::thread::sleep(Duration::from_millis(1));
         Instant::now() < self.end
     }
 }
 
-/// Release the keys `action` may have left down, and check that Windows counts
-/// them as up. If the person holds the same key right now, it is released too:
-/// nothing tells their press from ours.
-pub(in crate::platform::windows) fn release_held(
-    action: &SyntheticAction,
-) -> Result<u64, DriverError> {
-    let events = match action {
+/// The keys `action` presses, with the release of each.
+fn paired_releases(action: &SyntheticAction) -> Result<Vec<(u8, RawInputPost)>, DriverError> {
+    let events: Vec<RawInputPost> = match action {
         SyntheticAction::TypeText { text } => split_text(text)
             .ok()
             .map(|pieces| pieces.into_iter().flat_map(|piece| piece.events).collect()),
@@ -310,23 +314,46 @@ pub(in crate::platform::windows) fn release_held(
         _ => None,
     }
     .ok_or(DriverError::Unsupported("paired release of held input"))?;
-    let releases = key_releases(&events);
+    Ok(key_releases(&events))
+}
+
+fn post_release(releases: &[(u8, RawInputPost)], key: u8) -> bool {
+    releases
+        .iter()
+        .find(|(released, _)| *released == key)
+        .is_some_and(|(_, up)| post_own(|| post_input(process_input_tag() as usize, &[*up])) == 1)
+}
+
+/// Release the keys `action` may have left down, and check that Windows counts
+/// them as up. The call that pressed them runs this as it ends. If the person
+/// holds the same key right now, it is released too.
+pub(in crate::platform::windows) fn release_held(
+    action: &SyntheticAction,
+) -> Result<u64, DriverError> {
+    let releases = paired_releases(action)?;
     let keys: Vec<u8> = releases.iter().map(|(key, _)| *key).collect();
     note_unseen_input(PUMP_LAG);
     let session = SessionKeyboard {
         end: Instant::now() + RELEASE_WAIT,
     };
-    release_until_up(&session, &keys, |key| {
-        releases
-            .iter()
-            .find(|(released, _)| *released == key)
-            .is_some_and(|(_, up)| {
-                post_own(|| post_input(process_input_tag() as usize, &[*up])) == 1
-            })
-    })
-    .ok_or(DriverError::Unsupported(
-        "Windows did not confirm the held keys as released",
-    ))
+    release_until_up(&session, &keys, |key| post_release(&releases, key)).ok_or(
+        DriverError::Unsupported("Windows did not confirm the held keys as released"),
+    )
+}
+
+/// End the booking of the keys `action` may have left down, any time after the
+/// call that pressed them.
+pub(in crate::platform::windows) fn release_booked(action: &SyntheticAction) -> BookedRelease {
+    let Ok(releases) = paired_releases(action) else {
+        return BookedRelease::Unconfirmed;
+    };
+    let keys: Vec<u8> = releases.iter().map(|(key, _)| *key).collect();
+    // This also gives the Raw Input thread time to record the person's keys.
+    note_unseen_input(PUMP_LAG);
+    let session = SessionKeyboard {
+        end: Instant::now() + RELEASE_WAIT,
+    };
+    release_late(&session, &keys, |key| post_release(&releases, key))
 }
 
 fn read_focus(target: &Binding, text: bool, end: Instant) -> Result<InputFocus, &'static str> {
@@ -735,6 +762,12 @@ mod tests {
                 point: crate::platform::SyntheticPoint { x: 1.0, y: 1.0 },
             }),
             Err(DriverError::Unsupported("paired release of held input"))
+        );
+        assert_eq!(
+            release_booked(&SyntheticAction::ClickPointer {
+                point: crate::platform::SyntheticPoint { x: 1.0, y: 1.0 },
+            }),
+            BookedRelease::Unconfirmed
         );
     }
 

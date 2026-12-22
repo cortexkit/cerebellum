@@ -10,8 +10,8 @@ use std::time::Duration;
 use cerebellum_computer::app_state::person::OwnInputLedger;
 use cerebellum_computer::dispatch::DispatchError;
 use cerebellum_computer::platform::{
-    HeldStateDisposition, ProcessGrant, SyntheticAction, SyntheticKey, SyntheticKeyModifiers,
-    SyntheticPoint,
+    BookedRelease, HeldStateDisposition, ProcessGrant, SyntheticAction, SyntheticKey,
+    SyntheticKeyModifiers, SyntheticPoint,
 };
 use serde_json::json;
 use subc_protocol::{Frame, FrameType};
@@ -266,10 +266,11 @@ fn a_later_call_releases_held_input_itself_only_once_no_send_is_outstanding() {
         .expect("both presses are quarantined");
     assert_eq!(pending.presses.len(), 2);
     let released = AtomicUsize::new(0);
-    assert!(held_input::release_pending(&held, pending, |_| {
+    let ended = held_input::release_pending(&held, pending, |_| {
         released.fetch_add(1, Ordering::SeqCst);
-        true
-    }));
+        BookedRelease::Ended
+    });
+    assert_eq!(ended, BookedRelease::Ended);
     assert_eq!(released.load(Ordering::SeqCst), 2);
     assert!(
         held.is_clear(),
@@ -285,10 +286,9 @@ fn a_partial_release_by_a_later_call_confirms_nothing() {
         ticket.settle(HeldStateDisposition::Unknown, |_| false);
     }
     let pending = held.pending_release().unwrap().unwrap();
-    let mut first = true;
-    assert!(!held_input::release_pending(&held, pending, |_| {
-        std::mem::replace(&mut first, false)
-    }));
+    let mut answers = vec![BookedRelease::Unconfirmed, BookedRelease::Ended];
+    let ended = held_input::release_pending(&held, pending, |_| answers.pop().unwrap());
+    assert_eq!(ended, BookedRelease::Unconfirmed);
     assert!(held.unconfirmed());
 }
 
@@ -359,7 +359,7 @@ fn process_exit_leaves_a_session_wide_key_held_until_its_release_is_confirmed() 
     let settled = held
         .begin_send(session, Some(terminal()))
         .settle(HeldStateDisposition::Unknown, |press| {
-            held_input::release_one(press, &mut driver)
+            held_input::release_one_observed(press, &mut driver, None)
         });
     assert!(matches!(settled, HeldState::Unknown));
     held.discharge_exited(|_, _| false);
@@ -375,8 +375,8 @@ fn process_exit_leaves_a_session_wide_key_held_until_its_release_is_confirmed() 
         };
         assert_eq!(
             held_input::release_pending(&held, pending, |press| {
-                held_input::release_one(press, &mut driver)
-            }),
+                held_input::release_booked_one(press, &mut driver)
+            }) == BookedRelease::Ended,
             confirmed
         );
         assert_eq!(held.unconfirmed(), still_held);
@@ -406,10 +406,11 @@ fn process_exit_leaves_global_held_input_quarantined() {
         pending.presses[0].1.route,
         held_input::HeldRoute::Global
     ));
-    assert!(
-        !held_input::release_pending(&held, pending, |press| {
-            held_input::release_one(press, &mut UnreachableDriver { release: None })
+    assert_eq!(
+        held_input::release_pending(&held, pending, |press| {
+            held_input::release_booked_one(press, &mut UnreachableDriver { release: None })
         }),
+        BookedRelease::Unconfirmed,
         "global input has no per-process release"
     );
     assert!(held.unconfirmed());

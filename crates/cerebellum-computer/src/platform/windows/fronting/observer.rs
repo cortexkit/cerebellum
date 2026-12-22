@@ -56,6 +56,13 @@ pub(in crate::platform::windows) fn trial_install() -> bool {
     InputHooks::start(None, PUMP_START, |_| false).is_ok()
 }
 
+/// The time since Windows' last input, whoever sent it.
+pub(super) fn input_idle() -> IdleReading {
+    last_input_tick()
+        .map(|last| IdleReading::Milliseconds(u64::from(input_tick().wrapping_sub(last))))
+        .unwrap_or(IdleReading::Unreadable(IdleUnreadable::TableUnavailable))
+}
+
 struct Record {
     tag: usize,
     heartbeat_tag: usize,
@@ -419,9 +426,7 @@ impl NativeObserver {
             return None;
         }
         record.armed.store(true, Release);
-        let idle = last_input_tick()
-            .map(|last| IdleReading::Milliseconds(u64::from(input_tick().wrapping_sub(last))))
-            .unwrap_or(IdleReading::Unreadable(IdleUnreadable::TableUnavailable));
+        let idle = input_idle();
         // Mouse buttons use virtual keys 1–6. Reserved keys read as up.
         let held_at_start = (1..=254).any(async_key_down);
         Some(Arc::new(Self {

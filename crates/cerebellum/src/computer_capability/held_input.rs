@@ -20,16 +20,27 @@
 //! 4. the target process generations exit, which discharges only presses
 //!    routed exclusively to those processes. Keys that are down for the whole
 //!    session and global input stay quarantined.
+//!
+//! On Windows a key that stays down turns the person's next letters into
+//! shortcuts, so its booking doesn't wait for a later call. The release is
+//! tried when the press is booked, whenever the session is unlocked or another
+//! window comes to the front, and once more when the module ends.
+//!
+//! The bookings live in memory only. If the module is killed, or a key can't be
+//! released before it ends, the key stays down until the person presses it once
+//! themselves or signs out. The next start knows nothing about it, and until
+//! then it refuses to type, because it presses no key while any key is down.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use cerebellum_computer::platform::{
-    HeldStateDisposition, PlatformDriver, ProcessGrant, SyntheticAction,
+    BookedRelease, HeldStateDisposition, PlatformDriver, ProcessGrant, SyntheticAction,
 };
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use crate::{HeldState, TerminalArbiter};
 
@@ -138,6 +149,12 @@ struct State {
 pub(crate) struct HeldInput {
     state: Mutex<State>,
     next: AtomicU64,
+    /// Held while paired releases for booked presses are sent. A second attempt
+    /// could otherwise act on bookings that the first one has just ended, and
+    /// release the same key while the next call is pressing it.
+    releasing: Mutex<()>,
+    /// Wakes [`BookedKeys::release_whenever_woken`].
+    wake: Notify,
 }
 
 /// Presses a later call must release before it may post.
@@ -291,6 +308,25 @@ impl HeldInput {
         } else {
             state.fronting_exclusions.remove(&id);
         }
+        // A send that has just ended may have been what kept an earlier
+        // booking from being released.
+        if !state.quarantined.is_empty() {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Try to end every booking, and say how that went. `Unconfirmed` also
+    /// while a worker with a possibly-held send is alive.
+    fn release_booked(&self, release: impl FnMut(&HeldPress) -> BookedRelease) -> BookedRelease {
+        let _alone = self
+            .releasing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match self.pending_release() {
+            Ok(None) => BookedRelease::Ended,
+            Ok(Some(pending)) => release_pending(self, pending, release),
+            Err(()) => BookedRelease::Unconfirmed,
+        }
     }
 
     #[cfg(test)]
@@ -381,10 +417,6 @@ pub(crate) fn disposition_of<T>(
 /// Post the paired releases for one press. Only a press posted to one process
 /// or through its window can be released this way; global input has no such
 /// route, so it stays unconfirmed.
-pub(crate) fn release_one<D: PlatformDriver>(press: &HeldPress, driver: &mut D) -> bool {
-    release_one_observed(press, driver, None)
-}
-
 pub(crate) fn release_one_observed<D: PlatformDriver>(
     press: &HeldPress,
     driver: &mut D,
@@ -403,22 +435,120 @@ pub(crate) fn release_one_observed<D: PlatformDriver>(
     }
 }
 
-/// A later input call's own paired releases. The quarantine clears only when
-/// every release returns; a partial release confirms nothing.
+/// The paired releases for `pending`, sent after the calls that pressed. The
+/// quarantine clears only when every booking ended; a partial release confirms
+/// nothing. Otherwise the answer is that of the first booking that is left.
 pub(crate) fn release_pending(
     held: &HeldInput,
     pending: PendingRelease,
-    mut release: impl FnMut(&HeldPress) -> bool,
-) -> bool {
+    mut release: impl FnMut(&HeldPress) -> BookedRelease,
+) -> BookedRelease {
     let mut released = Vec::new();
     for (id, press) in pending.presses {
-        if !release(&press) {
-            return false;
+        match release(&press) {
+            BookedRelease::Ended => released.push(id),
+            left => return left,
         }
-        released.push(id);
     }
     held.released(&released);
-    true
+    BookedRelease::Ended
+}
+
+/// The bookings of one plane, with the way to release them.
+#[derive(Clone)]
+pub(crate) struct BookedKeys {
+    held: Arc<HeldInput>,
+    release: Arc<dyn Fn(&HeldPress) -> BookedRelease + Send + Sync>,
+}
+
+impl BookedKeys {
+    pub(crate) fn new(
+        held: Arc<HeldInput>,
+        release: impl Fn(&HeldPress) -> BookedRelease + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            held,
+            release: Arc::new(release),
+        }
+    }
+
+    /// Release what is booked, waiting at most `limit` for the person to be
+    /// idle. Returns whether nothing is booked any more.
+    pub(crate) async fn release_within(&self, limit: Duration) -> bool {
+        let end = tokio::time::Instant::now() + limit;
+        self.release_until(Some(end)).await
+    }
+
+    async fn release_until(&self, end: Option<tokio::time::Instant>) -> bool {
+        loop {
+            let keys = self.clone();
+            let released =
+                tokio::task::spawn_blocking(move || keys.held.release_booked(&*keys.release)).await;
+            match released {
+                Ok(BookedRelease::Ended) => return true,
+                Ok(BookedRelease::PersonActive(wait)) => {
+                    let again = tokio::time::Instant::now() + wait;
+                    if end.is_some_and(|end| again > end) {
+                        return false;
+                    }
+                    // The earliest moment at which they can have been idle
+                    // long enough.
+                    tokio::time::sleep_until(again).await;
+                }
+                Ok(BookedRelease::Unconfirmed) | Err(_) => return false,
+            }
+        }
+    }
+
+    /// What to run when the session was unlocked, or when another desktop or
+    /// window came to the front. It never blocks.
+    #[cfg(any(windows, test))]
+    pub(crate) fn waker(&self) -> impl Fn() + Send + Sync + 'static {
+        let held = Arc::clone(&self.held);
+        move || held.wake.notify_one()
+    }
+
+    /// Release booked keys each time something happened that may allow it. A
+    /// key whose state can't be read, as on a locked screen, stays booked until
+    /// the next wake; unlocking causes one.
+    #[cfg(any(windows, test))]
+    pub(crate) async fn release_whenever_woken(self) {
+        loop {
+            self.held.wake.notified().await;
+            self.release_until(None).await;
+        }
+    }
+}
+
+#[cfg(windows)]
+impl<B, R, T, S, D> super::ComputerPlane<B, R, T, S, D>
+where
+    R: super::Redactor,
+    T: super::SeverityTaxonomy,
+    S: super::JournalStorage,
+    D: PlatformDriver + 'static,
+{
+    /// This plane's bookings, for whoever releases them outside a call.
+    pub(crate) fn booked_keys(&self) -> BookedKeys {
+        let make_driver = Arc::clone(&self.make_synthetic_driver);
+        BookedKeys::new(Arc::clone(&self.held_input), move |press| {
+            release_booked_one(press, &mut make_driver())
+        })
+    }
+}
+
+/// End one booking, or say why it stays. As with [`release_one_observed`],
+/// global input has no paired release.
+pub(crate) fn release_booked_one<D: PlatformDriver>(
+    press: &HeldPress,
+    driver: &mut D,
+) -> BookedRelease {
+    match press.route {
+        HeldRoute::Process { .. } | HeldRoute::Session => {
+            driver.release_booked(&press.grant, &press.action)
+        }
+        HeldRoute::Global => BookedRelease::Unconfirmed,
+    }
 }
 
 /// The refusal for an input action while held input is unconfirmed.

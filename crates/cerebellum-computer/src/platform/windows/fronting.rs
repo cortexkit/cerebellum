@@ -26,7 +26,7 @@ pub(super) use observer::trial_install;
 pub use observer::untagged_mouse_echo_count;
 use observer::NativeObserver;
 pub use pieces::chord_supported;
-pub(super) use pieces::release_held;
+pub(super) use pieces::{release_booked, release_held};
 pub use takeover::WINDOWS_DOWN_GESTURE_RECOVERY_MEASURED;
 pub(super) use takeover::{dispatch_takeover, physical_pointer_pixel};
 

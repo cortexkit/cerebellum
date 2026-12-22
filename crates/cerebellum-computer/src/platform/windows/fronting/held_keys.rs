@@ -4,8 +4,11 @@
 //! next letters into shortcuts, whichever window they type into. The hook and
 //! the release path take their decisions from here, so every host can test them.
 
+use crate::dispatch::OBSERVED_DISPATCH_IDLE_MS;
 use crate::platform::process_event::HeldStateDisposition;
+use crate::platform::{BookedRelease, IdleReading};
 use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::time::Duration;
 
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
@@ -70,6 +73,10 @@ pub(super) trait SessionKeys {
     /// a program with more rights is in front.
     fn readable(&self) -> bool;
     fn down(&self, key: u8) -> bool;
+    /// Whether the person's own input shows that they are holding `key`.
+    fn person_holds(&self, key: u8) -> bool;
+    /// How long ago anyone last used the keyboard, the mouse or the screen.
+    fn idle(&self) -> IdleReading;
     /// Let some time pass. False once the time for this check is over.
     fn wait(&self) -> bool;
 }
@@ -106,6 +113,48 @@ pub(super) fn release_until_up(
         if !session.wait() {
             return None;
         }
+    }
+}
+
+/// End the booking of `keys`, which an earlier batch may have left down.
+///
+/// Until the next batch nobody watches the keyboard, so by now the person may
+/// be typing. A key that is up needs nothing. A key that they hold themselves
+/// goes up when they let go of it, and releasing it under their hand would turn
+/// their Ctrl+C into a typed `c`. Any other key is released once they have been
+/// idle for as long as every key we press waits for.
+pub(super) fn release_late(
+    session: &impl SessionKeys,
+    keys: &[u8],
+    release: impl FnMut(u8) -> bool,
+) -> BookedRelease {
+    if !session.readable() {
+        return BookedRelease::Unconfirmed;
+    }
+    let ours: Vec<u8> = keys
+        .iter()
+        .copied()
+        .filter(|key| session.down(*key) && !session.person_holds(*key))
+        .collect();
+    // The desktop can switch in between, and then every key read as up.
+    if !session.readable() {
+        return BookedRelease::Unconfirmed;
+    }
+    if ours.is_empty() {
+        return BookedRelease::Ended;
+    }
+    match session.idle() {
+        IdleReading::Milliseconds(idle) if idle >= OBSERVED_DISPATCH_IDLE_MS => {}
+        IdleReading::Milliseconds(idle) => {
+            return BookedRelease::PersonActive(Duration::from_millis(
+                OBSERVED_DISPATCH_IDLE_MS - idle,
+            ));
+        }
+        IdleReading::Unreadable(_) => return BookedRelease::Unconfirmed,
+    }
+    match release_until_up(session, &ours, release) {
+        Some(_) => BookedRelease::Ended,
+        None => BookedRelease::Unconfirmed,
     }
 }
 
@@ -179,6 +228,8 @@ mod tests {
         down: RefCell<Vec<u8>>,
         away: Cell<u32>,
         rounds: Cell<u32>,
+        person: Vec<u8>,
+        idle: IdleReading,
     }
 
     impl Keyboard {
@@ -187,6 +238,8 @@ mod tests {
                 down: RefCell::new(down.to_vec()),
                 away: Cell::new(away),
                 rounds: Cell::new(5),
+                person: Vec::new(),
+                idle: IdleReading::Milliseconds(OBSERVED_DISPATCH_IDLE_MS),
             }
         }
 
@@ -203,6 +256,12 @@ mod tests {
         }
         fn down(&self, key: u8) -> bool {
             self.away.get() == 0 && self.down.borrow().contains(&key)
+        }
+        fn person_holds(&self, key: u8) -> bool {
+            self.person.contains(&key)
+        }
+        fn idle(&self) -> IdleReading {
+            self.idle
         }
         fn wait(&self) -> bool {
             self.rounds.set(self.rounds.get() - 1);
@@ -261,6 +320,95 @@ mod tests {
             true
         });
         assert_eq!(released, Some(1));
+    }
+
+    /// Try to end a booking of Alt+F4 and return the releases it sent.
+    fn late(keyboard: &Keyboard) -> (BookedRelease, Vec<u8>) {
+        let mut sent = Vec::new();
+        let ended = release_late(keyboard, &[ALT, F4], |key| {
+            sent.push(key);
+            keyboard.lift(key);
+            true
+        });
+        (ended, sent)
+    }
+
+    #[test]
+    fn windows_booked_key_is_released_once_the_person_is_idle() {
+        assert_eq!(
+            late(&Keyboard::new(&[ALT], 0)),
+            (BookedRelease::Ended, vec![ALT])
+        );
+        let mut busy = Keyboard::new(&[ALT], 0);
+        for (idle, wait) in [(0, 1_000), (999, 1)] {
+            busy.idle = IdleReading::Milliseconds(idle);
+            assert_eq!(
+                late(&busy),
+                (
+                    BookedRelease::PersonActive(Duration::from_millis(wait)),
+                    vec![]
+                )
+            );
+        }
+        // Not knowing how long they have been idle is no permission.
+        busy.idle = IdleReading::Unreadable(crate::platform::IdleUnreadable::TableUnavailable);
+        assert_eq!(late(&busy), (BookedRelease::Unconfirmed, vec![]));
+    }
+
+    #[test]
+    fn windows_booking_of_a_key_that_is_up_ends_without_a_release() {
+        let mut keyboard = Keyboard::new(&[], 0);
+        // Nothing is sent, so nobody has to be idle for it.
+        keyboard.idle = IdleReading::Milliseconds(0);
+        assert_eq!(late(&keyboard), (BookedRelease::Ended, vec![]));
+    }
+
+    #[test]
+    fn windows_booked_key_that_the_person_holds_is_left_to_them() {
+        let mut keyboard = Keyboard::new(&[ALT], 0);
+        keyboard.person = vec![ALT];
+        assert_eq!(late(&keyboard), (BookedRelease::Ended, vec![]));
+        // Another key of the same shortcut is still ours to release.
+        let mut keyboard = Keyboard::new(&[ALT, F4], 0);
+        keyboard.person = vec![ALT];
+        assert_eq!(late(&keyboard), (BookedRelease::Ended, vec![F4]));
+        assert_eq!(*keyboard.down.borrow(), [ALT]);
+    }
+
+    #[test]
+    fn windows_booking_stays_open_while_the_screen_is_locked_or_the_key_stays_down() {
+        assert_eq!(
+            late(&Keyboard::new(&[ALT], u32::MAX)),
+            (BookedRelease::Unconfirmed, vec![])
+        );
+        // The desktop goes away between asking for it and asking for the key.
+        struct Switching(Cell<bool>);
+        impl SessionKeys for Switching {
+            fn readable(&self) -> bool {
+                self.0.replace(false)
+            }
+            fn down(&self, _: u8) -> bool {
+                false
+            }
+            fn person_holds(&self, _: u8) -> bool {
+                false
+            }
+            fn idle(&self) -> IdleReading {
+                IdleReading::Milliseconds(OBSERVED_DISPATCH_IDLE_MS)
+            }
+            fn wait(&self) -> bool {
+                false
+            }
+        }
+        assert_eq!(
+            release_late(&Switching(Cell::new(true)), &[ALT], |_| true),
+            BookedRelease::Unconfirmed
+        );
+        // Windows takes the release, but another program keeps the key down.
+        assert_eq!(
+            release_late(&Keyboard::new(&[ALT], 0), &[ALT], |_| true),
+            BookedRelease::Unconfirmed
+        );
     }
 
     #[test]

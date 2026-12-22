@@ -134,6 +134,7 @@ use read_image::ImageReadPlan;
 #[cfg(test)]
 mod development_build_tests;
 mod held_input;
+pub(crate) use held_input::BookedKeys;
 pub(crate) mod keystrokes;
 mod open_app;
 #[cfg(test)]
@@ -188,6 +189,8 @@ mod preview_wire_tests;
 mod quarantine;
 mod screen_lock;
 pub(crate) use quarantine::park_clock;
+#[cfg(test)]
+mod booked_keys_tests;
 #[cfg(test)]
 mod bounded_tests;
 mod serialize;
@@ -2400,24 +2403,20 @@ where
                 .process_for_pid(pid)
                 .is_some_and(|current| current.process_generation_evidence == generation)
         });
-        let pending = match self.held_input.pending_release() {
-            Ok(None) => return Ok(()),
-            Ok(Some(pending)) => pending,
-            Err(()) => return Err(held_input::held_input_unconfirmed_reply(call)),
-        };
+        if matches!(self.held_input.pending_release(), Ok(None)) {
+            return Ok(());
+        }
         let make_driver = self.make_synthetic_driver.clone();
-        let held = self.held_input.clone();
         let release_work = work.clone();
-        let released = tokio::task::spawn_blocking(move || {
+        let keys = held_input::BookedKeys::new(self.held_input.clone(), move |press| {
             let _ax = release_work.bound_ax();
-            let mut driver = make_driver();
-            held_input::release_pending(&held, pending, |press| {
-                held_input::release_one(press, &mut driver)
-            })
-        })
-        .await
-        .unwrap_or(false);
-        if released {
+            held_input::release_booked_one(press, &mut make_driver())
+        });
+        // The call that follows waits for an idle person as well.
+        let idle = std::time::Duration::from_millis(
+            cerebellum_computer::dispatch::OBSERVED_DISPATCH_IDLE_MS,
+        );
+        if keys.release_within(idle).await {
             Ok(())
         } else {
             Err(held_input::held_input_unconfirmed_reply(call))
