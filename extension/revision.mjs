@@ -56,6 +56,10 @@
 // person's, never replaces a page just loaded over Chrome's error page, and no
 // longer names an ad blocker's stop as the guard's. Older copies answer in the
 // same shape without these fixes, so guarded plans require it.
+// Revision 39 can keep its debugger attached between the plans of one click or
+// typing call, so a background page gets focus once and not again just before
+// the input. It also names the site of a handed tab nobody has claimed and the
+// command Chrome rejected while the navigation guard was set up.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 38;
+export const EXTENSION_REVISION = 39;

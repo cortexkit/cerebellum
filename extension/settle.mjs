@@ -1,3 +1,4 @@
+import { commandFailed } from "./command-errors.mjs";
 import { bounded, Refusal } from "./errors.mjs";
 
 const NON_BLOCKING = new Set(["WebSocket", "EventSource"]);
@@ -6,12 +7,14 @@ export class SettleTabReadFailure extends Refusal {
   constructor() { super("tab_not_in_agent_group", "hand the tab over using the extension"); }
 }
 
-export function watchNetwork(chrome, target, includeDocuments = false) {
+// `unfinished` is how many requests may still run on a quiet page. One allows
+// for a page that always keeps a long request open.
+export function watchNetwork(chrome, target, includeDocuments = false, unfinished = 1) {
   const active = new Map();
   let quietSince = null;
   let overflow = false;
   const busy = now => [...active.values()].some(({ document }) => document)
-    || [...active.values()].filter(({ at, persistent }) => !persistent && now - at < 3000).length > 1;
+    || [...active.values()].filter(({ at, persistent }) => !persistent && now - at < 3000).length > unfinished;
   const observe = (source, method, event) => {
     if (source.tabId !== target.tabId || source.sessionId) return;
     if (method === "Network.requestWillBeSent") {
@@ -29,7 +32,10 @@ export function watchNetwork(chrome, target, includeDocuments = false) {
   };
   chrome.debugger.onEvent.addListener(observe);
   return {
-    ready: ms => bounded(chrome.debugger.sendCommand(target, "Network.enable", {}), "reply", ms),
+    ready: async ms => {
+      try { return await bounded(chrome.debugger.sendCommand(target, "Network.enable", {}), "reply", ms); }
+      catch (error) { throw commandFailed("Network.enable", error); }
+    },
     quiet(now) { return !overflow && !busy(now) ? quietSince ??= now : (quietSince = null); },
     reset() { quietSince = null; },
     close() { chrome.debugger.onEvent.removeListener(observe); },
