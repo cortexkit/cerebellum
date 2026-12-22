@@ -1,6 +1,7 @@
 //! Events for the measurement of how Mail sends a reply and how a text gets into
-//! a message. They run only on a test Mac against a made-up account. The program that asks has checked that, and it
-//! checks it again before each `send_outgoing`.
+//! a message. They run only on a test Mac against a made-up account. The program
+//! that asks has checked that both are so, and it checks again before each
+//! `send_outgoing`.
 //!
 //! Each call sends one event and reports what came back and how long it took.
 //! What the answers mean is up to the program that asked.
