@@ -172,7 +172,7 @@ fn evidence<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
 
 #[test]
 fn wording_is_bounded_for_the_wire_and_mainstream_display() {
-    assert_eq!(WORDING.len(), 8);
+    assert_eq!(WORDING.len(), 9);
     for wording in WORDING {
         assert!(
             (1..=200).contains(&wording.summary.chars().count()),
@@ -206,6 +206,29 @@ fn doctor_names_the_unsafe_permission_folder_but_not_a_read_only_one() {
     assert_eq!(found.severity(), Severity::Warning);
     assert_eq!(found.fix().class(), FixClass::None);
     assert_eq!(evidence(&found, "path"), data_path(journal).value());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_names_a_permission_file_that_was_open_until_the_last_start() {
+    let fixture = Fixture::new();
+    fixture.write("journal/ability-grants.json", br#"{"format":1,"rows":[]}"#);
+    fixture.absent(PERMISSIONS_WERE_OPEN, Mode::Quick);
+    fixture.write("saved-permissions-were-open", "journal/ability-grants.json");
+    let found = fixture.only(PERMISSIONS_WERE_OPEN, Mode::Quick);
+    assert_eq!(found.severity(), Severity::Warning);
+    assert_eq!(found.fix().class(), FixClass::None);
+    assert_eq!(
+        evidence(&found, "path"),
+        data_path(fixture.path("journal/ability-grants.json")).value()
+    );
+    fixture.absent(PERMISSIONS_UNTRUSTED, Mode::Quick);
+    // A text that this module can't have written names the data folder.
+    fixture.write("saved-permissions-were-open", "../../elsewhere");
+    assert_eq!(
+        evidence(&fixture.only(PERMISSIONS_WERE_OPEN, Mode::Quick), "path"),
+        data_path(fixture.module()).value()
+    );
 }
 
 #[test]

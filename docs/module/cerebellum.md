@@ -335,6 +335,8 @@ On Windows builds that record a completed security review for the Fonso browser,
 - "A Chrome window started for your Fonsos may still be open. Close it, or restart Browser and Computer Use."
 - "Couldn't tell whether a Chrome window started for your Fonsos is still in use."
 
+On macOS and Linux, `ck doctor` and `ck health cerebellum` tell you for seven days when Browser and Computer Use started and found that other accounts on this computer could change your saved permissions, for example after a backup was restored. It closes the folder or file at that start and keeps your permissions. Look through them, because another account may have changed them.
+
 `ck doctor` also checks that its program is installed and that it runs healthy.
 
 ### `ck health cerebellum`
