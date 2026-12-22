@@ -521,7 +521,11 @@ pub(super) async fn first_chord<F: Future<Output = Value>>(
     if first["fronting"]["purpose"] != "needs_front" || after["outcome"] != "completed" {
         eprintln!("UNMEASURABLE: did not exercise a readable needs-front chord");
         2
-    } else if (restarted && sent.is_some_and(|n| n > 0) && effect)
+    } else if (restarted
+        // A reply names its posts only when a send ended early.
+        && sent != Some(0)
+        && first["effect_status"] != "not_dispatched"
+        && effect)
         || (!restarted
             && sent.unwrap_or(0) == 0
             && !effect

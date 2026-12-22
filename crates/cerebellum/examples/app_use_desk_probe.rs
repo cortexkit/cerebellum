@@ -1293,7 +1293,8 @@ mod desk {
     /// The agent the probe acts as; its badge and preview carry this name.
     const AGENT: &str = "desk-probe";
     const LAUNCH_WAIT: Duration = Duration::from_secs(15);
-    const RETURN_COVER_WAIT: Duration = Duration::from_secs(5);
+    const RETURN_COVER_WAIT: Duration = Duration::from_secs(8);
+    const HOLD_FRONT: Duration = Duration::from_secs(1);
     /// How long the person has to cover the scratch window.
     const COVER_WAIT: Duration = Duration::from_secs(30);
     /// How long the preview has to appear after an action.
@@ -3246,12 +3247,22 @@ mod desk {
                     // LaunchServices, through the driver, can reactivate the
                     // cover. A person's unrelated front app must be left alone.
                     println!("WAITING for the desk cover to return from scratch TextEdit PID {target_pid}");
-                    while is_scratch(front)
-                        && still_owned()
-                        && start_return.elapsed() < RETURN_COVER_WAIT
-                    {
+                    // Showing the hidden scratch app again can bring it forward
+                    // for a moment, so the cover has to hold the front.
+                    let mut held_since = None;
+                    while still_owned() && start_return.elapsed() < RETURN_COVER_WAIT {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         front = cerebellum_macos::frontmost_process_id();
+                        if front == Some(person) {
+                            let since = held_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= HOLD_FRONT {
+                                break;
+                            }
+                        } else if is_scratch(front) {
+                            held_since = None;
+                        } else {
+                            break;
+                        }
                     }
                 }
                 if front != Some(person) || !still_owned() {
@@ -3285,6 +3296,10 @@ mod desk {
             let started = Instant::now();
             println!("WAITING up to {} s for a visible scratch image; keep the original app in front and move its window away from the scratch window", COVER_WAIT.as_secs());
             let mut last_image = Value::Null;
+            // macOS 27 keeps a clear Dock window over the display, and then a
+            // picture of an app in the background needs the app in front for a
+            // moment. An agent gets its picture the same way.
+            let mut bring_to_front = false;
             loop {
                 if !safe_to_start() || started.elapsed() > COVER_WAIT {
                     eprintln!(
@@ -3295,12 +3310,17 @@ mod desk {
                 }
                 let reply = serve(
                     "computer.read_state",
-                    json!({"target": TEXTEDIT_BUNDLE, "include_image": true}),
+                    json!({"target": TEXTEDIT_BUNDLE, "include_image": true, "bring_to_front": bring_to_front}),
                 )
                 .await;
                 if let Some(image) = attended_app_probe::PointerImage::from_reply(&reply) {
+                    // Let the fronting that took the picture settle before the
+                    // arm measures its own.
+                    tokio::time::sleep(HOLD_FRONT).await;
                     break Some(image);
                 }
+                bring_to_front =
+                    reply["image_unavailable"]["reason"] == "window_covered_may_be_stale";
                 last_image = json!({
                     "outcome": reply["outcome"], "reason": reply["reason"],
                     "image_unavailable": reply["image_unavailable"]["reason"],
