@@ -390,6 +390,7 @@ async fn approve_then_fill(
             let _ = planes.consent.mark_applied(&id);
             not_approved(planes, facts, &ending).await
         }
+        InCall::LeftToProgram(ending) => not_approved(planes, facts, &ending).await,
         InCall::Cancelled => {
             refuse(
                 planes,

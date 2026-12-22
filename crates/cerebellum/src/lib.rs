@@ -4257,6 +4257,8 @@ fn tool_response_frame(
 ) -> Result<Frame, ModuleError> {
     let held = codemode::held(&body);
     let mut body = if held.is_some() {
+        let mut body = body;
+        codemode::word_held_consent(&mut body);
         body
     } else {
         codemode::unsupported(body)

@@ -208,7 +208,7 @@ impl OwnedBrowserProcess for Browser {
     }
 }
 
-async fn fixture() -> (
+pub(super) async fn fixture() -> (
     Planes,
     tests::ScriptedConsent,
     Arc<Page>,
@@ -571,13 +571,13 @@ async fn fenced_agent_browser_early_replies_use_recovery_only_while_fenced() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-fn navigate_request() -> Value {
+pub(super) fn navigate_request() -> Value {
     json!({"name":"browser_use","call_key":"held-navigation","arguments":{
         "action":"navigate","url":"https://example.com/destination","wait":"none","read_page":true,
         "severity":{"tier":3,"credential":false,"financial":false},"intent":"read the approved destination"}})
 }
 
-async fn start_navigation(planes: &Planes) {
+pub(super) async fn start_navigation(planes: &Planes) {
     assert_held(
         &decode(exchange(planes, 9, 3, navigate_request()).await),
         "consent",
