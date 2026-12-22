@@ -94,7 +94,9 @@ pub(super) fn before(
         state.redraw.emulated = false;
     }
     let commands = plan["commands"].as_array().unwrap();
-    if continues && state.redraw.redraw_at.contains(&state.redraw.plans_in_hold) {
+    let now = state.redraw.plans_in_hold;
+    if continues && state.redraw.redraw_at.contains(&now) {
+        state.redraw.redraw_at.retain(|plan| *plan != now);
         redraw(state);
     }
     if commands.len() > 1 {
@@ -709,7 +711,7 @@ async fn status_shows_the_host_of_an_unclaimed_tab_and_nothing_else() {
 async fn a_key_press_follows_the_row_too() {
     let page = Devices::open(|count| table(count, &devices(), None)).await;
     let args = json!({"browser":"user","action":"press_key","tab":page.tab,
-        "ref":reference(&page.snapshot, "Stop"),"key":"Escape"});
+        "ref":reference(&page.snapshot, "Stop"),"key":"escape"});
     let (reply, _) = page.fixture.call(1, args, "allow_30m").await;
     assert_eq!(reply["outcome"], "ok", "{reply}");
     let state = page.state();

@@ -2721,7 +2721,10 @@ impl Context<'_> {
         policy: Option<&navigation_guard::Policy>,
     ) -> Result<Plan, Value> {
         let browser = &self.planes.browser;
-        if mutating_commands(&commands) {
+        // The audit row for a dispatch also makes a stopped call report that
+        // its action may have run. Giving the page focus is not that yet.
+        let only_focus = focus_hold::begins();
+        if !only_focus && mutating_commands(&commands) {
             browser
                 .journal_user_browser_dispatch(&self.facts.identity, self.action, self.key, || {
                     prompts::guard_dispatch(self, tab)
@@ -2743,6 +2746,9 @@ impl Context<'_> {
                 )
                 .await
                 .map_err(|_| refusal("journal_unavailable"))?;
+            if only_focus {
+                prompts::guard_dispatch(self, tab)?;
+            }
         }
         plan(
             self.bridge(),

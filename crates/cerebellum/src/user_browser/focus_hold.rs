@@ -55,6 +55,11 @@ pub(super) fn held() -> bool {
     swap(|hold| hold) == FocusHold::Keep
 }
 
+/// Whether the next plan only gives the page focus, before any input.
+pub(super) fn begins() -> bool {
+    swap(|hold| hold) == FocusHold::Begin
+}
+
 /// The next plan gives the page focus and keeps it.
 pub(super) fn begin() {
     swap(|_| FocusHold::Begin);
