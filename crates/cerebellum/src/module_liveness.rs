@@ -26,6 +26,13 @@ struct ModuleLivenessGuard {
 /// This runs before the runtime opens a durable store, so a second instance
 /// can't open the same stores.
 ///
+/// The lock keeps this user's own module processes apart. It doesn't keep other
+/// accounts out: on Windows it's used even when the file or its folder can't be
+/// made private. An account that can open the file can then hold the lock, so
+/// that the module doesn't start, and one that can replace the file can let two
+/// modules run. No store relies on this lock for its privacy. Each one checks
+/// its own folder and files, and takes its own lock where it needs one.
+///
 /// The lock must not end with the caller. When the daemon connection is lost,
 /// the module returns first and the runtime is dropped afterwards, which waits
 /// for blocking work already running. An Apple Event being handed to Mail is
@@ -40,12 +47,12 @@ pub(crate) fn hold_until_exit(data_home: &Path) -> Result<(), ModuleError> {
 fn acquire(data_home: &Path) -> Result<ModuleLivenessGuard, ModuleError> {
     let path = lock_path(data_home);
     let root = path.parent().expect("the module lock has a parent");
-    // The lock file holds nothing private. A folder that can't be made private
-    // must not stop the start: only a running module can report it on health.
+    // The lock file is empty. A file or folder that can't be made private must
+    // not stop the start: only a running module can report it on health.
     cerebellum_core::private_fs::create_dir_all_unverified(root).map_err(|error| {
         ModuleError::Message(format!("create the module liveness directory: {error}"))
     })?;
-    let file = cerebellum_core::private_fs::open_lock(&path)
+    let file = cerebellum_core::private_fs::open_lock_unverified(&path)
         .map_err(|error| ModuleError::Message(format!("open the module liveness lock: {error}")))?;
     file.try_lock().map_err(|error| {
         ModuleError::Message(format!(
