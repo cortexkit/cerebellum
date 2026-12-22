@@ -194,9 +194,9 @@ jobs:
     needs: [verify, preflight, signing-preflight]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.signing-preflight.result == 'success' || needs.signing-preflight.result == 'skipped') }}
     runs-on: ${{ matrix.runner }}
-    # Native Mac tests can take over 30 minutes. Leave time for the separate
-    # release build and, on tags, signing and notarization.
-    timeout-minutes: ${{ matrix.os == 'darwin' && 90 || 45 }}
+    # The native tests and the release build together take 35 to 50 minutes, and
+    # longer on a slow runner. On tags, signing and notarization come on top.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.regular_matrix) }}
