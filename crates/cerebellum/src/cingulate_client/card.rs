@@ -217,6 +217,9 @@ pub fn ability_turn_on(
     if offer.covers_a_whole_store() {
         prompt.push(card_text::specific_picks_line(title));
     }
+    if offer.commands_photoshop() {
+        prompt.extend(card_text::PHOTOSHOP_LINES.map(String::from));
+    }
     let subject = subject::ability_turn_on(agent_id, ability, package.reach_digest(), acts);
     let card = CardRequest(CardDetails {
         kind: CardKind::AbilityTurnOn,

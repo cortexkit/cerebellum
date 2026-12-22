@@ -27,7 +27,22 @@ pub(crate) use storage::fail_next_directory_sync;
 use storage::Storage;
 
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("email-rules", 1);
-pub(crate) const AUTOMATION_PERMISSION_REMEDY: &str = "Alfonso needs permission to control Mail. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Mail is listed under Browser and Computer Use or ck-cerebellum, turn it on.";
+
+/// What to do when macOS hasn't allowed control of the named app.
+macro_rules! automation_permission_remedy {
+    ($app:literal) => {
+        concat!(
+            "Alfonso needs permission to control ",
+            $app,
+            ". If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If ",
+            $app,
+            " is listed under Browser and Computer Use or ck-cerebellum, turn it on."
+        )
+    };
+}
+pub(crate) use automation_permission_remedy;
+
+pub(crate) const AUTOMATION_PERMISSION_REMEDY: &str = automation_permission_remedy!("Mail");
 const FILE: &str = "email-rules.json";
 const PREFIX: &str = "email_rule_";
 

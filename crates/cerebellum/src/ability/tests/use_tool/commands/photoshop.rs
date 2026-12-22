@@ -46,6 +46,7 @@ enum Act {
 }
 
 type Hook = Arc<dyn Fn(Sent) -> Act + Send + Sync>;
+type Spoil = fn(&Path);
 
 struct App {
     open: Mutex<Vec<(i32, String)>>,
@@ -63,6 +64,8 @@ struct App {
     last_look: Duration,
     sent: Mutex<Vec<(Sent, RequestTime)>>,
     folders: Mutex<Vec<PathBuf>>,
+    /// Changes the private folder once the picture is in it.
+    spoil: Mutex<Option<Spoil>>,
     act: Mutex<Option<Hook>>,
 }
 
@@ -212,7 +215,20 @@ impl Photoshop for Copy {
             },
             |app| {
                 app.name(document)?;
-                std::fs::write(folder.join("export.png"), &app.picture).unwrap();
+                match format {
+                    PhotoshopFormat::Png => {
+                        std::fs::write(folder.join("export.png"), &app.picture).unwrap();
+                    }
+                    PhotoshopFormat::Jpeg { quality } => {
+                        jpeg_encoder::Encoder::new_file(folder.join("export.jpg"), quality)
+                            .unwrap()
+                            .encode(&[0; 6], 3, 2, jpeg_encoder::ColorType::Luma)
+                            .unwrap();
+                    }
+                }
+                if let Some(spoil) = *app.spoil.lock().unwrap() {
+                    spoil(folder);
+                }
                 Some(())
             },
         )
@@ -255,6 +271,7 @@ fn desk(open: &[(i32, &str)]) -> Desk {
         last_look: Duration::from_millis(100),
         sent: Mutex::default(),
         folders: Mutex::default(),
+        spoil: Mutex::default(),
         act: Mutex::default(),
     });
     let time = Arc::new(Mutex::new(PLENTY));
@@ -368,6 +385,61 @@ fn keyed_request(action: &str, input: &Value, key: Option<&str>) -> String {
         request["call_key"] = json!(key);
     }
     request.to_string()
+}
+
+/// The whole reply to a refused call, word for word as an agent reads it.
+fn refused(action: &str, code: &str) -> Value {
+    let message = match (code, action) {
+        ("cancelled" | "withdrawn", _) => return json!({"outcome": code}),
+        ("photoshop_not_running", _) => "Photoshop isn't open. Open it and the document first.",
+        ("photoshop_several_copies", _) => {
+            "Two copies of Photoshop are open. Ask the person to close one."
+        }
+        ("photoshop_identity_refused", _) => {
+            "The open Photoshop couldn't be verified, so it wasn't asked."
+        }
+        ("photoshop_restarted", _) => {
+            "Photoshop was closed or restarted. List the documents again."
+        }
+        ("document_not_open", "export") => {
+            "That document isn't open anymore. List the documents again."
+        }
+        ("photoshop_busy", _) => {
+            "Photoshop is busy. It may be showing a dialog. Look at it, then try again."
+        }
+        ("export_waiting", "export") => "Another export is still running. Try again later.",
+        ("expired", "export") => "Photoshop didn't finish in time. No picture was saved.",
+        ("expired", "documents") => "Photoshop didn't finish in time.",
+        ("export_several_files", "export") => {
+            "This document exports as several files. Use Photoshop's own export instead."
+        }
+        ("export_too_large", "export") => {
+            "The picture is larger than 200 MiB. No picture was saved."
+        }
+        ("export_invalid", "export") => {
+            "Photoshop didn't produce a usable picture. No picture was saved."
+        }
+        ("photoshop_failed", "export") => "Photoshop couldn't export this document.",
+        ("photoshop_failed", "documents") => "Photoshop couldn't list its open documents.",
+        ("export_names_taken", "export") => {
+            "Pictures › Alfonso already has too many pictures with this name. Choose another name."
+        }
+        ("picture_not_saved", "export") => "The picture couldn't be saved to Pictures › Alfonso.",
+        ("automation_permission_required", _) => {
+            "Alfonso needs permission to control Photoshop. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Photoshop is listed under Browser and Computer Use or ck-cerebellum, turn it on."
+        }
+        _ => panic!("{action} never answers {code}"),
+    };
+    json!({"outcome": code, "message": message})
+}
+
+/// The same for `photoshop_failed`, with the number that came with it.
+fn photoshop_failed(action: &str, number: Option<i32>) -> Value {
+    let mut reply = refused(action, "photoshop_failed");
+    if let Some(number) = number {
+        reply["error"] = json!(number);
+    }
+    reply
 }
 
 /// The input of `documents`, and of an `export` whose first request reads the
@@ -675,7 +747,7 @@ async fn a_document_that_closes_during_an_export_is_reported() {
         });
         assert_eq!(
             desk.call("export", input("export")).await,
-            json!({"outcome": "document_not_open"})
+            refused("export", "document_not_open")
         );
         assert_eq!(desk.app.sent().last(), Some(&close_at));
         assert!(desk.private_folders().is_empty());
@@ -769,7 +841,7 @@ async fn a_hanging_read_means_busy_and_the_end_of_the_whole_time_expired() {
                 false => Act::Answer,
             });
             let reply = desk.call(action, input(action)).await;
-            assert_eq!(reply, json!({"outcome": outcome}), "{request:?}");
+            assert_eq!(reply, refused(action, outcome), "{request:?}");
             assert_eq!(desk.app.sent().last(), Some(&request));
             // Photoshop may still write into the folder it was given.
             let kept = usize::from(matches!(request, Export(..)));
@@ -786,31 +858,31 @@ async fn the_folder_is_removed_unless_photoshop_may_still_be_writing() {
         (
             number,
             Ended::Replied,
-            json!({"outcome": "photoshop_failed", "error": -50}),
+            photoshop_failed("export", Some(-50)),
             0,
         ),
         (
             number,
             Ended::SendFailed,
-            json!({"outcome": "photoshop_failed", "error": -50}),
+            photoshop_failed("export", Some(-50)),
             1,
         ),
         (
             Why::Failed(None),
             Ended::Replied,
-            json!({"outcome": "photoshop_failed"}),
+            photoshop_failed("export", None),
             0,
         ),
         (
             Why::Busy,
             Ended::Replied,
-            json!({"outcome": "photoshop_busy"}),
+            refused("export", "photoshop_busy"),
             0,
         ),
         (
             Why::Restarted,
             Ended::NotSent,
-            json!({"outcome": "photoshop_restarted"}),
+            refused("export", "photoshop_restarted"),
             0,
         ),
     ] {
@@ -823,6 +895,44 @@ async fn the_folder_is_removed_unless_photoshop_may_still_be_writing() {
         assert_eq!(desk.private_folders().len(), kept, "{why:?} {ended:?}");
         assert!(!desk.alfonso().exists());
     }
+}
+
+#[tokio::test]
+async fn a_picture_that_cannot_be_used_or_saved_is_refused_in_plain_words() {
+    let in_folder: [(&str, Spoil); 3] = [
+        ("export_several_files", |folder| {
+            std::fs::write(folder.join("export-2.png"), "a slice").unwrap();
+        }),
+        ("export_too_large", |folder| {
+            let picture = std::fs::File::create(folder.join("export.png")).unwrap();
+            picture.set_len(200 * 1024 * 1024 + 1).unwrap();
+        }),
+        ("export_invalid", |folder| {
+            std::fs::write(folder.join("export.png"), "not a picture").unwrap();
+        }),
+    ];
+    for (code, spoil) in in_folder {
+        let desk = desk(&[(1, "cover.psd")]);
+        *desk.app.spoil.lock().unwrap() = Some(spoil);
+        let reply = desk.call("export", input("export")).await;
+        assert_eq!(reply, refused("export", code));
+        assert!(!desk.alfonso().exists(), "{code}");
+    }
+
+    let taken = desk(&[(1, "cover.psd")]);
+    std::fs::create_dir(taken.alfonso()).unwrap();
+    std::fs::write(taken.alfonso().join("cover.png"), "old").unwrap();
+    for number in 2..=99 {
+        std::fs::write(taken.alfonso().join(format!("cover {number}.png")), "old").unwrap();
+    }
+    let reply = taken.call("export", input("export")).await;
+    assert_eq!(reply, refused("export", "export_names_taken"));
+    assert_eq!(taken.pictures().len(), 99, "no staging file is left");
+
+    let blocked = desk(&[(1, "cover.psd")]);
+    std::fs::write(blocked.alfonso(), "a file, not a folder").unwrap();
+    let reply = blocked.call("export", input("export")).await;
+    assert_eq!(reply, refused("export", "picture_not_saved"));
 }
 
 #[tokio::test]
@@ -840,7 +950,7 @@ async fn without_exactly_one_verified_copy_nothing_is_asked() {
             *desk.app.not_found.lock().unwrap() = Some(why);
             desk.give(time);
             let reply = desk.call(action, input(action)).await;
-            assert_eq!(reply, json!({"outcome": outcome}), "{why:?}");
+            assert_eq!(reply, refused(action, outcome), "{why:?}");
             assert_eq!(desk.app.state_reads(), 0);
             assert!(desk.app.sent().is_empty());
         }
@@ -849,18 +959,17 @@ async fn without_exactly_one_verified_copy_nothing_is_asked() {
 
 #[tokio::test]
 async fn without_macos_allowing_it_nothing_is_sent() {
-    let failed = |number| json!({"outcome": "photoshop_failed", "error": number});
     for action in OPERATIONS {
         for (state, reply) in [
             (
                 Automation::Refused,
-                json!({"outcome": "automation_permission_required"}),
+                refused(action, "automation_permission_required"),
             ),
-            (Automation::Failed(Some(-600)), failed(-600)),
             (
-                Automation::Failed(None),
-                json!({"outcome": "photoshop_failed"}),
+                Automation::Failed(Some(-600)),
+                photoshop_failed(action, Some(-600)),
             ),
+            (Automation::Failed(None), photoshop_failed(action, None)),
         ] {
             let desk = desk(&[(1, "cover.psd")]);
             desk.app.says([state]);
@@ -907,7 +1016,7 @@ async fn an_undecided_permission_gives_the_first_request_the_rest_of_the_time() 
         desk.give(desk.app.last_look / 2);
         assert_eq!(
             desk.call(action, input(action)).await,
-            json!({"outcome": "expired"})
+            refused(action, "expired")
         );
         assert!(desk.app.sent().is_empty());
     }
@@ -920,23 +1029,19 @@ async fn an_answer_or_an_early_error_after_macos_asked_keeps_its_own_code() {
             (
                 Why::Failed(Some(-1712)),
                 Ended::Replied,
-                json!({"outcome": "photoshop_failed", "error": -1712}),
+                photoshop_failed(action, Some(-1712)),
             ),
             (
                 Why::Failed(Some(-609)),
                 Ended::SendFailed,
-                json!({"outcome": "photoshop_failed", "error": -609}),
+                photoshop_failed(action, Some(-609)),
             ),
             (
                 Why::AutomationRefused,
                 Ended::SendFailed,
-                json!({"outcome": "automation_permission_required"}),
+                refused(action, "automation_permission_required"),
             ),
-            (
-                Why::Busy,
-                Ended::Replied,
-                json!({"outcome": "photoshop_busy"}),
-            ),
+            (Why::Busy, Ended::Replied, refused(action, "photoshop_busy")),
         ] {
             let desk = desk(&[(1, "cover.psd")]);
             desk.app.says([Automation::Undecided, Automation::Allowed]);
@@ -972,7 +1077,7 @@ async fn silence_after_macos_asked_is_explained_by_one_more_look() {
             desk.app.on_request(|_| Act::Hang);
             assert_eq!(
                 desk.call(action, input.clone()).await,
-                json!({"outcome": outcome}),
+                refused(action, outcome),
                 "{second:?}"
             );
             assert_eq!(desk.app.state_reads(), 2);
@@ -993,7 +1098,7 @@ async fn photoshop_quitting_wins_over_every_other_reason() {
             app.upgrade().unwrap().gone.store(true, Ordering::SeqCst);
             Act::Hang
         });
-        let restarted = json!({"outcome": "photoshop_restarted"});
+        let restarted = refused(action, "photoshop_restarted");
         assert_eq!(desk.call(action, input(action)).await, restarted);
         assert_eq!(desk.app.sent().len(), 1);
 
@@ -1032,7 +1137,7 @@ async fn a_second_export_waits_and_nothing_else_does() {
     let mut third = desk.start(9, "export").await;
     assert_eq!(
         receive(&mut third).await.1,
-        json!({"outcome": "export_waiting"})
+        refused("export", "export_waiting")
     );
     let one = [Name(1), Export(1, PNG)];
     assert_eq!(desk.app.sent(), one);
@@ -1115,7 +1220,7 @@ async fn what_photoshop_does_after_the_time_limit_changes_nothing() {
     desk.give(Duration::from_secs(1));
     assert_eq!(
         desk.call("export", input("export")).await,
-        json!({"outcome": "expired"})
+        refused("export", "expired")
     );
     let old = desk.private_folders();
     assert_eq!(old.len(), 1);
@@ -1225,7 +1330,7 @@ async fn what_ends_the_call_before_the_gate_leaves_nothing_in_pictures() {
                 no_answer(&mut outgoing).await;
             } else {
                 let reply = receive(&mut outgoing).await.1;
-                assert_eq!(reply, json!({"outcome": outcome}), "{case}");
+                assert_eq!(reply, refused("export", outcome), "{case}");
                 assert_eq!(snapshot(&desk.f, "early").state, CallState::Refused);
             }
             assert_eq!(desk.outcomes(1).await, [outcome], "{case}");
@@ -1247,7 +1352,7 @@ async fn between_gate_and_mark_only_a_withdrawal_or_the_time_prevents_the_pictur
         desk.end(cause).await;
         drop(release);
         let reply = receive(&mut outgoing).await.1;
-        assert_eq!(reply, json!({"outcome": outcome}));
+        assert_eq!(reply, refused("export", outcome));
         assert_eq!(desk.pictures(), [""; 0], "{cause}");
         assert_eq!(desk.outcomes(1).await, [outcome]);
     }
@@ -1598,4 +1703,122 @@ async fn a_draining_module_stops_an_export_that_has_not_committed() {
     drop(release);
     assert_eq!(desk.outcomes(1).await, ["cancelled"]);
     assert_eq!(desk.pictures(), [""; 0]);
+}
+
+const MARKED: i32 = 2_147_483_641;
+const CLOSED: i32 = 2_147_483_642;
+
+#[tokio::test]
+async fn the_journal_has_the_format_of_each_export_and_nothing_that_identifies_it() {
+    let desk = desk(&[(MARKED, "private-document-marker.psd")]);
+    let marks = desk.f.planes.private_content.state_for_test();
+    let named = "private-name-marker";
+    let export = |document: i32, format: &str| json!({"document": document, "format": format});
+    let calls = [
+        ("documents", json!({}), "ok", None),
+        ("export", export(MARKED, "png"), "ok", Some("png")),
+        (
+            "export",
+            json!({"document": MARKED, "format": "jpeg", "quality": 37, "name": named}),
+            "ok",
+            Some("jpeg"),
+        ),
+        (
+            "export",
+            export(CLOSED, "png"),
+            "document_not_open",
+            Some("png"),
+        ),
+        (
+            "export",
+            export(CLOSED, "jpeg"),
+            "document_not_open",
+            Some("jpeg"),
+        ),
+        (
+            "export",
+            json!({"document": MARKED, "format": "png", "name": format!("{named}/a")}),
+            "ability_input_invalid",
+            None,
+        ),
+        (
+            "export",
+            export(MARKED, "private-format-marker"),
+            "ability_input_invalid",
+            None,
+        ),
+        (
+            "documents",
+            export(MARKED, "png"),
+            "ability_input_invalid",
+            None,
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (action, input, outcome, format) in calls {
+        desk.call(action, input).await;
+        expected.push((action, outcome, format));
+    }
+    #[cfg(app_commands_reviewed)]
+    {
+        seed(&desk.f);
+        wire_call(&desk.f, command("create_draft", MAIL, "", None)).await;
+        expected.push(("create_draft", "created", None));
+    }
+
+    // The export goes on after its call was answered.
+    let (at_gate, release) = desk.hold_at(Moment::GateTaken);
+    let request = keyed_request("export", &export(MARKED, "jpeg"), Some("ended"));
+    let (writer, mut outgoing) = mpsc::channel(8);
+    crate::handle_frame_for_test(raw(CHANNEL, 7, request), &writer, &desk.f.planes)
+        .await
+        .unwrap();
+    reached(at_gate).await;
+    desk.end("stop").await;
+    answered_as_unknown(&desk, "stop", &mut outgoing).await;
+    drop(release);
+    expected.push(("export", "ok", Some("jpeg")));
+    desk.outcomes(expected.len()).await;
+
+    let rows = audit(&desk.f).await;
+    for (row, (command, outcome, format)) in rows.iter().zip(&expected) {
+        assert_eq!(row["command"], *command, "{row}");
+        assert_eq!(row["outcome"], *outcome, "{row}");
+        assert_eq!(
+            row.get("format"),
+            format.map(|format| json!(format)).as_ref()
+        );
+        assert!(row["duration_ms"].is_u64(), "{row}");
+        let mut members: Vec<_> = row.as_object().unwrap().keys().collect();
+        members.retain(|member| *member != "format");
+        members.sort();
+        assert_eq!(
+            members,
+            [
+                "ability",
+                "command",
+                "duration_ms",
+                "event",
+                "host_calls",
+                "operation",
+                "outcome",
+                "package_digest",
+                "version",
+            ]
+        );
+    }
+
+    let journal = desk.f.planes.browser.journal_export_for_test().await;
+    for private in [
+        "private-document-marker",
+        named,
+        "private-format-marker",
+        &MARKED.to_string(),
+        &CLOSED.to_string(),
+        desk.person.path().to_str().unwrap(),
+        "Pictures",
+    ] {
+        assert!(!journal.contains(private), "{private} is in the journal");
+    }
+    assert_eq!(desk.f.planes.private_content.state_for_test(), marks);
 }
