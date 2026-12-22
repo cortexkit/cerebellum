@@ -45,7 +45,9 @@
 //! Records are kept for [`RETENTION`] (48 hours, longer than a runner's restart
 //! sweep) and at most [`MAX_RECORDS`]. A key that aged out answers
 //! `unknown_call`, exactly as one never seen does. That is the one way
-//! `unknown_call` can be said of a key this module once accepted.
+//! `unknown_call` can be said of a key this module once accepted. A call that
+//! arrives with such a key is a new call: it passes every check again and can run
+//! a second time.
 //!
 //! # Calls without a key
 //!
@@ -737,12 +739,7 @@ impl Settlement {
             code(structured.get("outcome"))
         };
         let effect_status = code(structured.get("effect_status"));
-        let indeterminate = is_error
-            || matches!(
-                outcome.as_deref(),
-                Some("dispatch_outcome_unknown" | "outcome_unknown")
-            )
-            || effect_status.as_deref() == Some("effect_indeterminate");
+        let indeterminate = is_error || indeterminate(outcome.as_deref(), effect_status.as_deref());
         let never_dispatched = !evidence.gate_dispatched
             && !evidence.committed
             && !evidence.unattributed_commit
@@ -852,6 +849,14 @@ fn picture_text_retention(
     }
 }
 
+/// Whether a reply with these codes says that the action may have happened.
+pub(crate) fn indeterminate(outcome: Option<&str>, effect_status: Option<&str>) -> bool {
+    matches!(
+        outcome,
+        Some("dispatch_outcome_unknown" | "outcome_unknown")
+    ) || effect_status == Some("effect_indeterminate")
+}
+
 /// A value read as a code only if it looks like one: a short run of lowercase
 /// letters, digits and underscores.
 fn code(value: Option<&Value>) -> Option<String> {
@@ -891,13 +896,13 @@ pub enum Begin {
     InFlight,
     /// The first call replied, and its reply is held: send it again.
     Replay(CachedReply),
-    AbilityReplay(CachedReply, Option<KeptGrant>),
+    /// The same for an ability call. What the record says and the grant the
+    /// call ran under decide whether the reply may be sent again.
+    AbilityReplay(CachedReply, CallState, Option<KeptGrant>),
     /// The recorded call does not belong to this caller and tool.
     ReplayRefused,
     /// The first call replied, and its body is no longer held.
-    NotRetained {
-        outcome: Option<String>,
-    },
+    NotRetained { outcome: Option<String> },
     /// The first call started and never recorded a reply.
     OutcomeUnknown,
     /// A runner head has no call with this key in its stamped scope.
@@ -1612,7 +1617,11 @@ impl CallRecords {
                 | CallState::Asked
                 | CallState::Unknown => match &entry.reply {
                     Some(reply) if replay_tool.as_ref().is_some_and(ReplayTool::is_ability) => {
-                        Begin::AbilityReplay(reply.clone(), entry.ability_grant.clone())
+                        Begin::AbilityReplay(
+                            reply.clone(),
+                            entry.record.state,
+                            entry.ability_grant.clone(),
+                        )
                     }
                     Some(reply) => Begin::Replay(reply.clone()),
                     None => Begin::NotRetained {
