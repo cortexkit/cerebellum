@@ -68,7 +68,7 @@ impl SectionKind {
             Self::Store(Token::Calendar) => ("Calendars it may read", "calendar"),
             Self::Store(Token::Reminders) => ("Reminder lists it may read", "reminder list"),
             Self::Store(Token::Contacts) => ("Contact groups it may read", "contact group"),
-            Self::Store(Token::Messages) => ("Chats it may read", "conversation"),
+            Self::Store(Token::Messages) => ("Chats it may read", "chat"),
             Self::Store(Token::Mail) => ("Mailboxes it may read", "mailbox"),
         };
         SectionText { label, item_noun }

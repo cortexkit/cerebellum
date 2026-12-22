@@ -168,7 +168,7 @@ async fn every_choice_section_serializes_its_singular_item_noun() {
             (Some("ability.store.calendar"), Some("calendar")),
             (Some("ability.store.group"), Some("contact group")),
             (Some("ability.store.mailbox"), Some("mailbox")),
-            (Some("ability.store.conversation"), Some("conversation")),
+            (Some("ability.store.conversation"), Some("chat")),
             (Some("ability.store.list"), Some("reminder list")),
         ]
     );
@@ -522,7 +522,7 @@ async fn a_covering_store_section_offers_all_first_preselected_exclusive_and_sea
         section("conversation"),
         json!({
             "key":"conversation", "kind":"ability.store.conversation",
-            "label":"Chats it may read", "min":0, "max":5, "item_noun":"conversation",
+            "label":"Chats it may read", "min":0, "max":5, "item_noun":"chat",
             "default":[id("all")], "exclusive":[id("all")], "searchable":true,
             "empty":"No chats yet.",
             "options":[
@@ -818,7 +818,7 @@ async fn every_built_in_turn_on_card_passes_the_approvals_decoder() {
                 request.params["card_picks"],
                 json!({"sections":[{
                     "key":"conversation", "kind":"ability.store.conversation",
-                    "label":"Chats it may read", "item_noun":"conversation", "min":1, "max":1,
+                    "label":"Chats it may read", "item_noun":"chat", "min":1, "max":1,
                     "options":[{"id":store_option_id(token, Platform::MacOs, "all"),
                         "label":"All chats"}],
                 }]})
