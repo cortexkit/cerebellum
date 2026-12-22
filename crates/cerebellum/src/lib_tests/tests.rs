@@ -482,17 +482,13 @@ fn probe_refused_browser_surface_hides_tools_and_discloses_probe_reason() {
 
 use super::*;
 use crate::release_inputs::{release_inputs_from_build_bindings, BuildReleaseBindings};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use cerebellum_computer::platform::TargetResolution;
 use subc_protocol::Principal;
 
-/// A resolver that answers without consulting the machine.
-///
-/// The real one reads the window server, which makes a test of frame
-/// ROUTING depend on which applications happen to be running and on a call
-/// that takes seconds. What is under test here is where a request is sent,
-/// so the answer it eventually gets should be a fixture rather than a
-/// property of the desk it runs on.
-struct NothingRunning;
+#[path = "frame_management_fixture.rs"]
+mod frame_management_fixture;
+use frame_management_fixture::{test_management_plane, NothingRunning};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct OneRunning;
@@ -513,17 +509,6 @@ impl management::TargetResolver for OneRunning {
     ) -> Arc<dyn computer_grants::AppCode> {
         Arc::new(computer_grants::SignedByFixtureTeam)
     }
-}
-
-impl management::TargetResolver for NothingRunning {
-    fn resolve(&self, _bundle_identity: &str) -> TargetResolution {
-        TargetResolution::NotRunning
-    }
-}
-
-/// A management plane for frame-level tests, resolving nothing.
-fn test_management_plane() -> Arc<ManagementPlane> {
-    Arc::new(ManagementPlane::new(Arc::new(NothingRunning)))
 }
 
 /// Minting through the management wire creates authority on the browser
@@ -1710,6 +1695,7 @@ async fn an_unsolicited_answer_is_dropped_without_closing_the_route() {
         private_content: Arc::new(private_content::PrivateContent::in_memory()),
         agent_data: Arc::new(agent_data::Participant::in_memory()),
         catalog: None,
+        mail_address: None,
         image_handles: Arc::new(image_handles::ImageHandles::default()),
         signed_in: Arc::new(browser_signed_in::SignedInDomains::default()),
         cancellations: RequestCancellations::default(),
@@ -3754,6 +3740,7 @@ async fn an_unsupported_surface_is_refused_by_name() {
         private_content: Arc::new(private_content::PrivateContent::in_memory()),
         agent_data: Arc::new(agent_data::Participant::in_memory()),
         catalog: None,
+        mail_address: None,
         image_handles: Arc::new(image_handles::ImageHandles::default()),
         signed_in: Arc::new(browser_signed_in::SignedInDomains::default()),
         cancellations: RequestCancellations::default(),
@@ -3862,6 +3849,7 @@ pub(super) fn management_bound_planes_with_admission_facts(
         private_content: Arc::new(private_content::PrivateContent::in_memory()),
         agent_data: Arc::new(agent_data::Participant::in_memory()),
         catalog: None,
+        mail_address: None,
         image_handles: Arc::new(image_handles::ImageHandles::default()),
         signed_in: Arc::new(browser_signed_in::SignedInDomains::default()),
         cancellations: RequestCancellations::default(),

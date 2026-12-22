@@ -721,11 +721,9 @@ async fn dispatch(
         return Ok(Some(json!({"result": result})));
     }
     if version.reach.mail_address {
-        return Ok(Some(mail_address::choices(
-            package,
-            &version,
-            grant.row.as_ref(),
-        )));
+        return Ok(Some(
+            mail_address::choices(package, &version, grant.row.as_ref(), row, planes).await,
+        ));
     }
     let request = match caller {
         Caller::Desktop => PickRequest::DesktopChoices,
