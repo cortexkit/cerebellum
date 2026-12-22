@@ -1050,6 +1050,10 @@ export class Agent {
         let groupChecks = 0;
         let retryingHint = false;
         let omitLineBreak = false;
+        // The page's thread can be preempted during the short clock measurement
+        // that places the stamp. Refusing at once would leave a pressed button
+        // whose release was never attributed, so measure again, but not forever.
+        let stampRetries = 2;
         for (;;) {
           state.navigationGuard?.check(state.navigationDispatched);
           const membershipHint = this.tabs.membershipHintGeneration;
@@ -1067,7 +1071,14 @@ export class Agent {
             if (reviewRangeDown) rangeCanStepDown = await frameRangeDownFocus(state.frames, scope, planned, focusBackendNodeId) === "can_step_down";
             const declaration = await this.inputDeclaration(state, target, scope, command, rangeCanStepDown);
             if (!popups) await this.guard(state);
-            inputMark = await this.epochs.markInput(state.tabId, state.inputAction, frameId, declaration, stampedInput, state.replyDeadline);
+            inputMark = await this.epochs.markInput(state.tabId, state.inputAction, frameId, declaration, stampedInput, state.replyDeadline, stampRetries > 0);
+            if (!inputMark) {
+              stampRetries--;
+              // The repeat starts from the top, so it gets its own group checks.
+              groupChecks = 0;
+              await this.waitForInputStamp(state, frameId);
+              continue;
+            }
           }
           if (current && clickTarget) {
             const { mappings } = await state.frames.read();
