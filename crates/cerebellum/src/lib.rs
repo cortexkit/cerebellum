@@ -4483,10 +4483,9 @@ static PRIVATE_STATE_TIGHTEN_FAILURES: std::sync::atomic::AtomicU64 =
 fn record_private_state_tightening() {
     if let Some(home) = cerebellum_core::platform_dirs::data_home() {
         let root = home.join("cortexkit").join("cerebellum");
-        let failures = cerebellum_core::private_fs::tighten_data_tree(&root);
+        let failures = permission_files::start(root);
         PRIVATE_STATE_TIGHTEN_FAILURES
             .fetch_add(failures as u64, std::sync::atomic::Ordering::Relaxed);
-        permission_files::start(root);
     }
 }
 

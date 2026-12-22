@@ -74,7 +74,7 @@ impl ApprovalKey {
 }
 
 /// The app that a timed takeover card asks about: its cleaned name, and its
-/// code for the publisher line.
+/// code for the publisher and app facts.
 pub(crate) struct TimedApp {
     pub(crate) name: String,
     pub(crate) code: Arc<dyn AppCode>,
@@ -135,8 +135,8 @@ impl Question {
         )
     }
 
-    pub(super) fn provenance(&self) -> Fact {
-        self.app.code.provenance().fact(&self.key.bundle)
+    pub(super) fn provenance(&self) -> [Fact; 2] {
+        self.app.code.provenance().facts(&self.key.bundle)
     }
 
     pub(super) fn app(&self) -> &str {

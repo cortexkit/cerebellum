@@ -930,6 +930,9 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
     } else if let Some(detail) = grant_store_detail {
         degrade_health(&mut report, detail);
     }
+    if let Some(message) = crate::permission_files::were_open_health() {
+        degrade_health(&mut report, message);
+    }
     event_publish::gauges().annotate_health(&mut report);
     report
 }

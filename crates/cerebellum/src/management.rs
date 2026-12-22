@@ -187,7 +187,7 @@ pub trait TargetResolver: Send + Sync {
     }
 
     /// [`Self::display_name`] ready to show: cleaned, and cut if it is long. It
-    /// is the name alone. Facts such as the publisher have a line of their own
+    /// is the name alone. Facts such as the publisher have lines of their own
     /// on the card, see [`AppCode::provenance`].
     fn shown_name(&self, grant: &ProcessGrant) -> Option<String> {
         self.display_name(grant)

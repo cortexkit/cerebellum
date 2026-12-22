@@ -55,9 +55,10 @@ pub(crate) async fn send(
     kept: KeptGrant,
     record: Option<(String, String)>,
 ) -> Result<(), ModuleError> {
-    let Failure::Reply(refusal) = grant_required() else {
+    let Failure::Reply(mut refusal) = grant_required() else {
         unreachable!("a missing permission is a reply")
     };
+    kept.progress.annotate_failure(&mut refusal);
     let refusal = crate::tool_response_frame(ver, channel, epoch, corr, refusal)?;
     let (Some(store), Some(agent)) = (&planes.management.ability_grants, agent(facts)) else {
         return crate::send(writer, refusal).await;

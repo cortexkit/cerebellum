@@ -2910,7 +2910,7 @@ fn question_body_for_scope(
             code,
             ..
         } => {
-            facts.push(code.provenance().fact(bundle_identity));
+            facts.extend(code.provenance().facts(bundle_identity));
             facts.push(Fact::new("Covers", "Reading and acting inside this app."));
         }
         GrantNeed::Takeover => {
@@ -2918,7 +2918,11 @@ fn question_body_for_scope(
             #[cfg(not(takeover_timed_approval_reviewed))]
             let covers = WHOLE_SCREEN.to_owned();
             #[cfg(takeover_timed_approval_reviewed)]
-            facts.extend(timed_takeover.map(timed_takeover::Question::provenance));
+            facts.extend(
+                timed_takeover
+                    .into_iter()
+                    .flat_map(timed_takeover::Question::provenance),
+            );
             #[cfg(takeover_timed_approval_reviewed)]
             let covers = timed_takeover
                 .map(timed_takeover::Question::disclosure)
