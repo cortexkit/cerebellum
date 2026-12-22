@@ -357,23 +357,15 @@ async fn permission_setup_silent_daemon_leaves_the_computer_reply_unchanged() {
 fn permission_status_samples_decode_as_the_published_types() {
     use subc_control::{PermissionStatusReply, PermissionStatusRequest};
 
-    macro_rules! sample {
-        ($name:literal) => {
-            include_str!(concat!(
-                "../../../tests/vectors/permission-status-v1/",
-                $name
-            ))
-        };
-    }
     for request in [
-        sample!("desktop-all-eight-request.json"),
-        sample!("desktop-granted-request.json"),
+        include_str!("../../../tests/vectors/permission-status-v1/desktop-all-eight-request.json"),
+        include_str!("../../../tests/vectors/permission-status-v1/desktop-granted-request.json"),
     ] {
         serde_json::from_str::<PermissionStatusRequest>(request).unwrap();
     }
     for reply in [
-        sample!("desktop-all-eight-response.json"),
-        sample!("desktop-granted-response.json"),
+        include_str!("../../../tests/vectors/permission-status-v1/desktop-all-eight-response.json"),
+        include_str!("../../../tests/vectors/permission-status-v1/desktop-granted-response.json"),
     ] {
         serde_json::from_str::<PermissionStatusReply>(reply).unwrap();
     }

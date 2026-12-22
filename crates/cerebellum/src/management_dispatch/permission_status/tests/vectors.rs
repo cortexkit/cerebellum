@@ -93,46 +93,38 @@ async fn wire_samples() -> BTreeMap<&'static str, Vec<u8>> {
 #[tokio::test]
 async fn permission_status_matches_frozen_wire_vectors() {
     let samples = wire_samples().await;
-    macro_rules! vector {
-        ($name:literal) => {
-            include_bytes!(concat!(
-                "../../../../tests/vectors/permission-status-v1/",
-                $name
-            ))
-        };
-    }
     let frozen: &[(&str, &[u8])] = &[
         (
             "desktop-all-eight-request.json",
-            vector!("desktop-all-eight-request.json"),
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-all-eight-request.json"),
         ),
         (
             "desktop-all-eight-response.json",
-            vector!("desktop-all-eight-response.json"),
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-all-eight-response.json"),
         ),
         (
             "desktop-granted-request.json",
-            vector!("desktop-granted-request.json"),
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-granted-request.json"),
         ),
         (
             "desktop-granted-response.json",
-            vector!("desktop-granted-response.json"),
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-granted-response.json"),
         ),
         (
             "desktop-invalid-request.json",
-            vector!("desktop-invalid-request.json"),
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-invalid-request.json"),
         ),
         (
             "desktop-invalid-response.json",
-            vector!("desktop-invalid-response.json"),
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-invalid-response.json"),
         ),
         (
             "unstamped-direct-refused-request.json",
-            vector!("unstamped-direct-refused-request.json"),
+            include_bytes!("../../../../tests/vectors/permission-status-v1/unstamped-direct-refused-request.json"),
         ),
         (
             "unstamped-direct-refused-response.json",
-            vector!("unstamped-direct-refused-response.json"),
+            include_bytes!("../../../../tests/vectors/permission-status-v1/unstamped-direct-refused-response.json"),
         ),
     ];
     assert_eq!(samples.len(), frozen.len());
@@ -143,5 +135,8 @@ async fn permission_status_matches_frozen_wire_vectors() {
         .iter()
         .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
         .collect();
-    assert_eq!(checksums.as_bytes(), vector!("SHA256SUMS"));
+    assert_eq!(
+        checksums.as_bytes(),
+        include_bytes!("../../../../tests/vectors/permission-status-v1/SHA256SUMS")
+    );
 }
