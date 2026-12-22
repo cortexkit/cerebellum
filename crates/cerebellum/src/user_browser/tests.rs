@@ -109,7 +109,8 @@ pub(crate) struct DoubleState {
     pub(crate) inputs: Vec<String>,
     typed_value: String,
     type_editor_document: Option<String>,
-    type_ignore_clear: bool,
+    type_refill_after_delete: Option<String>,
+    type_unknown_mirror: bool,
     typed_selected: bool,
     typed_caret: usize,
     type_name_after_focus: Option<String>,
@@ -1133,7 +1134,12 @@ fn execute(
                 json!({"result":{"value":true}})
             }
             typing::TYPE_CLEAR_STATE_METHOD | typing::PREPARE_TYPE_CLEAR_METHOD => {
-                let (kind, empty) = if let Some(editor) = &state.type_editor_document {
+                if method == typing::PREPARE_TYPE_CLEAR_METHOD && state.type_unknown_mirror {
+                    return Err("type_clear_not_ready".into());
+                }
+                let (kind, empty) = if state.type_unknown_mirror {
+                    ("mirror", false)
+                } else if let Some(editor) = &state.type_editor_document {
                     (
                         ".cm-editor",
                         editor.is_empty() && state.typed_value.is_empty(),
@@ -1142,7 +1148,16 @@ fn execute(
                     if method == typing::PREPARE_TYPE_CLEAR_METHOD {
                         state.typed_selected = true;
                     }
-                    ("field", state.typed_value.is_empty())
+                    let kind = if state
+                        .dom_override
+                        .as_ref()
+                        .is_some_and(|dom| dom["nodes"][3]["localName"] == "div")
+                    {
+                        "editable"
+                    } else {
+                        "field"
+                    };
+                    (kind, state.typed_value.is_empty())
                 };
                 json!({"result":{"value":{"kind":kind,"empty":empty,"modifiers":2}}})
             }
@@ -1163,6 +1178,9 @@ fn execute(
             "Input.insertText" | "Input.dispatchKeyEvent"
                 if method == "Input.insertText" || type_replacement::is_char(command) =>
             {
+                if command["params"]["clearKind"] == "field" && !state.typed_value.is_empty() {
+                    state.typed_selected = true;
+                }
                 if method == "Input.insertText" {
                     state.inputs.push(method.into());
                 } else if !std::mem::replace(&mut typed_char_plan, true) {
@@ -1186,8 +1204,9 @@ fn execute(
                 if command["params"]["type"] == "keyDown" {
                     match command["params"]["key"].as_str() {
                         Some("a") => state.typed_selected = true,
-                        Some("Backspace") if state.typed_selected && !state.type_ignore_clear => {
-                            state.typed_value.clear();
+                        Some("Backspace") if state.typed_selected => {
+                            state.typed_value =
+                                state.type_refill_after_delete.clone().unwrap_or_default();
                             state.typed_caret = 0;
                             state.typed_selected = false;
                         }

@@ -49,4 +49,4 @@
 // Revision 36 returns one claimed handed tab without closing it.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 37;
+export const EXTENSION_REVISION = 38;

@@ -113,7 +113,7 @@ export function validatePlan(plan) {
       }
       if ("clearKind" in params && (!plan.navigation_guard || !Number.isSafeInteger(params.focusBackendNodeId)
           || !(char || keyEvent && isNeutralEditorKey(params))
-          || !["field", ".CodeMirror", ".cm-editor", ".monaco-editor", ".ace_editor"].includes(params.clearKind))) throw new Refusal("invalid_command");
+          || !["field", "editable", ".CodeMirror", ".cm-editor", ".monaco-editor", ".ace_editor"].includes(params.clearKind))) throw new Refusal("invalid_command");
       if (keyEvent && "commands" in params) {
         const release = plan.commands[index + 1];
         if (!plan.navigation_guard || !isNeutralEditorKey(params)
@@ -1068,8 +1068,8 @@ export class Agent {
             if (clearKind !== undefined) {
               // The page can refill after the clear operation finishes. Sample both
               // focus and emptiness as the final renderer check before typing.
-              const cleared = await frameTypeClearState(state.frames, scope, planned, focusBackendNodeId);
-              if (cleared?.kind !== clearKind || cleared.empty !== true) throw new Refusal("type_clear_not_ready");
+              const cleared = await frameTypeClearState(state.frames, scope, planned, focusBackendNodeId, clearKind === "field" ? "replace" : "read");
+              if (cleared?.kind !== clearKind || !(cleared.empty === true || clearKind === "field" && cleared.selected === true)) throw new Refusal("type_clear_not_ready");
             }
           }
           // Renderer checks are the last awaits before dispatch. A later hint
@@ -1118,6 +1118,7 @@ export class Agent {
         }
         if (clickTarget) command = { ...command, params: mouseParams };
         inputMark?.dispatched();
+        const priorInput = state.input;
         if (kind === "input" && command.method !== FOCUS_EMULATION) state.input = true;
         if (kind === "navigate") {
           state.navigationDispatched = true;
@@ -1137,11 +1138,17 @@ export class Agent {
           let value;
           if (prepareClear) popups?.noteInput();
           try {
-            value = await frameTypeClearState(state.frames, scope, planned, command.params.backendNodeId, prepareClear);
+            value = await frameTypeClearState(state.frames, scope, planned, command.params.backendNodeId, prepareClear ? "prepare" : "read");
           } finally {
             if (prepareClear) popups?.noteInput();
           }
           if (!value) throw new Refusal("type_clear_not_ready");
+          if (prepareClear && value.kind === "mirror") {
+            // The renderer found no document area for this input and did not
+            // select anything. Stop the plan before any clear key is sent.
+            state.input = priorInput;
+            throw new Refusal("type_clear_not_ready", undefined, { input_dispatched: state.input });
+          }
           result = { result: { value } };
         } else if (command.method === "Extension.settle") {
           result = await settlePage(this.chrome, target, command.params, () => this.guard(state),

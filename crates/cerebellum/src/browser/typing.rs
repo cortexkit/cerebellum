@@ -5,6 +5,9 @@ pub(super) fn type_not_ready_remedy(reason_code: &str, command_sent: Option<bool
     if reason_code != "type_clear_not_ready" {
         return "the typing step in detail.reason_code was not ready; snapshot again and inspect the field before retrying, because earlier input may have reached the page".into();
     }
+    if command_sent == Some(false) {
+        return crate::browser_type::CLEAR_NOT_SENT_REMEDY.into();
+    }
     let warning = if command_sent == Some(true) {
         "Clear keys may already have removed text. "
     } else {

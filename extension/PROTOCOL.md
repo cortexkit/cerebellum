@@ -310,8 +310,8 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Extension.settle` (local read-only pseudo-command; extension contract revision 11)
 - `Extension.frameRects` (local read-only screenshot geometry check)
 - `Extension.hasFocus` (frame-scoped keyboard focus check, contract revision 25)
-- `Extension.prepareTypeClear` (guarded scoped native selection or select-all shortcut choice, contract revision 37)
-- `Extension.typeClearState` (frame-scoped empty-field check, contract revision 37)
+- `Extension.prepareTypeClear` (guarded scoped native selection or select-all shortcut choice, requires contract revision 38)
+- `Extension.typeClearState` (frame-scoped empty-field check, requires contract revision 38)
 - `Extension.chooseNativeOption` (frame-scoped input, described below)
 
 `Extension.chooseNativeOption` requires a verified frame scope and exactly
@@ -345,10 +345,12 @@ renderer's select-all modifier, not any of the field text. `Extension.prepareTyp
 takes the same binding and selects only the contents of an ordinary field. A
 `KeyA` pair that references its `result.value.modifiers` is skipped if the
 ordinary field was already selected. Otherwise the editor receives its
-platform's select-all shortcut before Backspace. Guarded
-typing can attach the returned `clearKind` to the first character or neutral
-editor key so the extension refuses with `type_clear_not_ready` if the field
-has refilled or changed kind since the clear. `clearKind` is never sent to CDP.
+platform's select-all shortcut before Backspace. A hidden or tiny field
+outside a recognized editor refuses before any clear keys are sent. Guarded
+typing can attach `clearKind` to its first editing key to recheck focus and
+the field kind. If a visible native control has refilled since Backspace,
+the extension reselects its value in that same check; editor surfaces must
+still be empty. `clearKind` is never sent to CDP.
 
 There is no await between evaluating the returned focus sample (with final
 synchronous guard checks) and submitting the insertion or key-down. Focus can

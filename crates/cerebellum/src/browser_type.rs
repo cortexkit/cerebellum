@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 /// The capability whose registration is protected by this slice's evidence.
 pub const BROWSER_TYPE_TOOL: &str = "browser.type";
 
+pub(crate) const CLEAR_NOT_SENT_REMEDY: &str = "The clear did not change any text; if a fresh read shows the field is empty, type without clear_first.";
+
 /// SHA-256 of the immutable eligibility artifact, populated from the checked-in
 /// artifact and repeated in the capability manifest and source lock.
 pub const BROWSER_EVIDENCE_ELIGIBILITY_SHA256: &str =

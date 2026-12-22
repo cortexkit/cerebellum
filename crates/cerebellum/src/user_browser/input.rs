@@ -69,6 +69,10 @@ pub(super) async fn input(
     )
     .await;
     result.map_err(|mut reply| {
+        if reply["reason"] == "type_clear_not_ready" && reply["input_dispatched"] == false {
+            reply["remedy"] = json!(crate::browser_type::CLEAR_NOT_SENT_REMEDY);
+            return reply;
+        }
         if reply["reason"] == "type_clear_not_ready" || clear_attempted && !text_attempted && !navigation_guard::is_blocked(&reply) {
             if reply["input_dispatched"] == true {
                 reply["outcome"] = json!("outcome_unknown");
@@ -787,7 +791,16 @@ async fn input_inner(
         for step in &mut commands {
             if typing_command_width(step) > 0 {
                 step["params"]["focusBackendNodeId"] = json!(identity.backend_node_id);
-                if let Some(kind) = clear_kind.take() {
+                // The extension omits line breaks in single-line inputs.
+                // Bind the readback to the first key that can actually edit.
+                let clear_check = if classification.effective_input_type.is_some()
+                    && step["params"]["commands"][0] == "insertLineBreak"
+                {
+                    None
+                } else {
+                    clear_kind.take()
+                };
+                if let Some(kind) = clear_check {
                     step["params"]["clearKind"] = json!(kind);
                 }
             } else if step["method"] == "Input.dispatchKeyEvent"
@@ -864,6 +877,14 @@ async fn input_inner(
                 download = result.download.or(download);
             }
             Err(mut reply) => {
+                if clears
+                    && reply["reason"] == "type_clear_not_ready"
+                    && reply["input_dispatched"] == false
+                {
+                    // The preparation refused before sending a clear key. A
+                    // preceding DOM focus did not dispatch any text edit.
+                    return Err(reply);
+                }
                 if reply["reason"] == "type_focus_not_ready" && reply["input_dispatched"] == true {
                     // This plan sent keyboard input, but its focus readback
                     // could not confirm the intended recipient.

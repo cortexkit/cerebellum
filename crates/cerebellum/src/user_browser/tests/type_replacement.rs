@@ -45,8 +45,13 @@ async fn type_clear_first_does_not_insert_into_a_blank_editor_mirror() {
 }
 
 #[tokio::test]
-async fn type_clear_first_requires_plain_fields_to_be_empty_too() {
-    for (tag, ignore_delete) in [("textarea", false), ("div", false), ("textarea", true)] {
+async fn type_clear_first_replaces_plain_fields_that_refill() {
+    for (tag, refill, text) in [
+        ("textarea", None, "new"),
+        ("div", None, "new"),
+        ("input", Some("0"), "25"),
+        ("textarea", Some("__/__/____"), "11/03/2026"),
+    ] {
         let fixture = type_field_fixture("text", "");
         {
             let mut state = fixture.state.lock().unwrap();
@@ -57,7 +62,7 @@ async fn type_clear_first_requires_plain_fields_to_be_empty_too() {
                 target["attributes"] = json!(["contenteditable", "true"]);
             }
             state.ax_override.as_mut().unwrap()["nodes"][2]["role"]["value"] = json!("textbox");
-            state.type_ignore_clear = ignore_delete;
+            state.type_refill_after_delete = refill.map(str::to_owned);
         }
         let tab = fixture.claim(1).await;
         let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
@@ -65,29 +70,46 @@ async fn type_clear_first_requires_plain_fields_to_be_empty_too() {
             .call(
                 1,
                 json!({"browser":"user","action":"type","tab":tab,
-            "ref":reference(&snapshot,"Message"),"text":"new","clear_first":true}),
+            "ref":reference(&snapshot,"Message"),"text":text,"clear_first":true}),
                 "allow_30m",
             )
             .await;
-        assert_eq!(
-            reply["outcome"],
-            if ignore_delete {
-                "outcome_unknown"
-            } else {
-                "ok"
-            },
-            "{tag}: {reply}"
-        );
+        assert_eq!(reply["outcome"], "ok", "{tag} {refill:?}: {reply}");
         let state = fixture.state.lock().unwrap();
-        assert_eq!(state.typed_value, if ignore_delete { "7" } else { "new" });
-        assert_eq!(
-            state
-                .inputs
-                .iter()
-                .any(|method| method == "Input.dispatchKeyEvent(char)"),
-            !ignore_delete
-        );
+        assert_eq!(state.typed_value, text);
     }
+}
+
+#[tokio::test]
+async fn type_clear_first_refuses_an_unknown_mirror_before_any_key() {
+    let fixture = type_field_fixture("text", "");
+    fixture.state.lock().unwrap().type_unknown_mirror = true;
+    let tab = fixture.claim(1).await;
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let (reply, _) = fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"type","tab":tab,
+        "ref":reference(&snapshot,"Message"),"text":"25","clear_first":true}),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["outcome"], "refused", "{reply}");
+    assert_eq!(reply["reason"], "type_clear_not_ready", "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert!(
+        reply["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("if a fresh read shows the field is empty"),
+        "{reply}"
+    );
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.typed_value, "7");
+    assert!(!state
+        .inputs
+        .iter()
+        .any(|method| method.starts_with("Input.")));
 }
 
 fn replacement_fixture(name: &str, role: &str, attrs: Value, frame: &str) -> Fixture {

@@ -83,13 +83,9 @@ struct TypeAdapter<'a, IO: CdpPipeIo> {
 }
 
 impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
-    fn type_clear_state(
-        &mut self,
-        object_id: &str,
-        select_native: bool,
-    ) -> Result<Value, TypeDriverError> {
+    fn type_clear_state(&mut self, object_id: &str, mode: &str) -> Result<Value, TypeDriverError> {
         let declaration = TYPE_CLEAR_SOURCE.trim_start_matches("export default ");
-        let reply = self.command("Runtime.callFunctionOn", serde_json::json!({"objectId":object_id,"functionDeclaration":declaration,"returnByValue":true,"arguments":[{"value":select_native}]}))?;
+        let reply = self.command("Runtime.callFunctionOn", serde_json::json!({"objectId":object_id,"functionDeclaration":declaration,"returnByValue":true,"arguments":[{"value":mode}]}))?;
         reply
             .get("result")
             .and_then(|result| result.get("value"))
@@ -319,11 +315,14 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
             .and_then(|object| object.get("objectId"))
             .and_then(Value::as_str)
             .ok_or_else(|| TypeDriverError::new("cdp_failure"))?;
-        let state = self.type_clear_state(object_id, true)?;
+        let state = self.type_clear_state(object_id, "prepare")?;
         let kind = state["kind"]
             .as_str()
             .expect("type_clear_state validates kind");
-        if kind != "field" {
+        if kind == "mirror" {
+            return Err(TypeDriverError::new("type_clear_not_ready"));
+        }
+        if !matches!(kind, "field" | "editable") {
             let modifiers = state["modifiers"]
                 .as_u64()
                 .filter(|value| matches!(*value, 2 | 4))
@@ -352,15 +351,14 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
         if let Some((clear_object_id, kind)) = self.selected.take() {
             self.command("Input.dispatchKeyEvent", serde_json::json!({"type":"keyDown","key":"Backspace","code":"Backspace","windowsVirtualKeyCode":8}))?;
             self.command("Input.dispatchKeyEvent", serde_json::json!({"type":"keyUp","key":"Backspace","code":"Backspace","windowsVirtualKeyCode":8}))?;
-            if kind != "field"
-                && !crate::browser_type::browser_type_dispatch_eligible(
-                    &self.observe_type_target()?,
-                )
-            {
+            if !crate::browser_type::browser_type_dispatch_eligible(&self.observe_type_target()?) {
                 return Err(TypeDriverError::new("classification_changed"));
             }
-            let readback = self.type_clear_state(&clear_object_id, false)?;
-            if readback["kind"] != kind || readback["empty"] != true {
+            let mode = if kind == "field" { "replace" } else { "read" };
+            let readback = self.type_clear_state(&clear_object_id, mode)?;
+            if readback["kind"] != kind
+                || !(readback["empty"] == true || kind == "field" && readback["selected"] == true)
+            {
                 return Err(TypeDriverError::new("type_clear_not_ready"));
             }
         } else if matches!(

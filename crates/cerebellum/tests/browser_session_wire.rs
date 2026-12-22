@@ -4120,12 +4120,9 @@ impl CdpPipeIo for ChromeLikePipe {
                         self.reply(id, json!({"result":{"value":null}}));
                         return Ok(());
                     }
-                    if page.editor_document.is_none()
-                        && command["params"]["arguments"][0]["value"] == true
-                    {
-                        *page.selected.lock().unwrap() = true;
-                    }
-                    let kind = if page.editor_document.is_some() {
+                    let kind = if page.unknown_mirror {
+                        "mirror"
+                    } else if page.editor_document.is_some() {
                         ".cm-editor"
                     } else {
                         "field"
@@ -4135,9 +4132,15 @@ impl CdpPipeIo for ChromeLikePipe {
                             .editor_document
                             .as_ref()
                             .is_none_or(|document| document.lock().unwrap().is_empty());
+                    let mode = &command["params"]["arguments"][0]["value"];
+                    let selected =
+                        kind == "field" && (*mode == "prepare" || *mode == "replace" && !empty);
+                    if selected {
+                        *page.selected.lock().unwrap() = true;
+                    }
                     self.reply(
                         id,
-                        json!({"result":{"value":{"kind":kind,"empty":empty,"modifiers":2}}}),
+                        json!({"result":{"value":{"kind":kind,"empty":empty && !page.unknown_mirror,"modifiers":2,"selected":selected}}}),
                     );
                     return Ok(());
                 }
@@ -4172,7 +4175,8 @@ impl CdpPipeIo for ChromeLikePipe {
                     && *page.selected.lock().unwrap()
                     && !page.ignore_delete
                 {
-                    page.value.lock().unwrap().clear();
+                    *page.value.lock().unwrap() =
+                        page.refill_after_delete.clone().unwrap_or_default();
                     *page.caret.lock().unwrap() = 0;
                     *page.selected.lock().unwrap() = false;
                 }
@@ -10034,6 +10038,8 @@ struct TypePage {
     caret: Arc<Mutex<usize>>,
     selected: Arc<Mutex<bool>>,
     ignore_delete: bool,
+    refill_after_delete: Option<String>,
+    unknown_mirror: bool,
     fail_clear_probe: bool,
     editor_document: Option<Arc<Mutex<String>>>,
     fail_focus: bool,
@@ -10139,6 +10145,54 @@ async fn wire_type_clear_first_replaces_value() {
         "ok"
     );
     assert_eq!(*value.lock().unwrap(), "replacement");
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn wire_type_clear_first_replaces_native_values_that_refill() {
+    for (refill, text) in [("0", "25"), ("__/__/____", "11/03/2026")] {
+        let page = TypePage {
+            refill_after_delete: Some(refill.into()),
+            ..Default::default()
+        };
+        let value = page.value.clone();
+        *value.lock().unwrap() = "old".into();
+        let (planes, _, _, reference) = type_fixture(page).await;
+        let reply = type_wire(&planes, &reference, text, true).await;
+        assert_eq!(reply["outcome"], "ok", "{refill}: {reply}");
+        assert_eq!(*value.lock().unwrap(), text);
+    }
+}
+
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
+async fn wire_type_clear_first_refuses_an_unknown_mirror_before_any_key() {
+    let page = TypePage {
+        unknown_mirror: true,
+        ..Default::default()
+    };
+    let value = page.value.clone();
+    *value.lock().unwrap() = "search".into();
+    let (planes, _, commands, reference) = type_fixture(page).await;
+    let reply = type_wire(&planes, &reference, "25", true).await;
+    assert_eq!(
+        reply["detail"]["reason_code"], "type_clear_not_ready",
+        "{reply}"
+    );
+    assert_eq!(reply["detail"]["command_sent"], false, "{reply}");
+    assert!(
+        reply["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("if a fresh read shows the field is empty"),
+        "{reply}"
+    );
+    assert_eq!(*value.lock().unwrap(), "search");
+    assert!(!commands
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|method| method.starts_with("Input.")));
 }
 
 #[tokio::test]
@@ -10510,6 +10564,7 @@ async fn wire_type_append_moves_caret_to_end() {
 async fn wire_type_clear_verifies_empty_before_insert() {
     let page = TypePage {
         ignore_delete: true,
+        editor_document: Some(Arc::new(Mutex::new("editor content".into()))),
         ..Default::default()
     };
     let value = page.value.clone();

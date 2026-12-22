@@ -18,8 +18,8 @@ export function frameRangeDownFocus(frames, scope, command, backendNodeId) {
   return readFrameFocus(frames, scope, command, backendNodeId, RANGE_DOWN_FOCUS);
 }
 
-export function frameTypeClearState(frames, scope, command, backendNodeId, selectNative = false) {
-  return readFrameFocus(frames, scope, command, backendNodeId, typeClearState.toString(), [{ value: selectNative }]);
+export function frameTypeClearState(frames, scope, command, backendNodeId, mode = "read") {
+  return readFrameFocus(frames, scope, command, backendNodeId, typeClearState.toString(), [{ value: mode }]);
 }
 
 async function readFrameFocus(frames, { frame, target }, command, backendNodeId, functionDeclaration, args) {

@@ -151,7 +151,7 @@ test("the clear uses a scoped native selection or sends the editor its platform 
     } }));
     f.chrome.debugger.sendCommand = (target, method, params) => {
       if (method === "Runtime.callFunctionOn" && params.functionDeclaration === typeClearState.toString()) {
-        assert.deepEqual(params.arguments, [{ value: true }]);
+        assert.deepEqual(params.arguments, [{ value: "prepare" }]);
         return Promise.resolve({ result: { value: { kind, empty: false, modifiers } } });
       }
       return send(target, method, params);
@@ -159,6 +159,85 @@ test("the clear uses a scoped native selection or sends the editor its platform 
     await act([prepare, ...keys]);
     assert.deepEqual(input(f).map(call => [call[3].type, call[3].modifiers]), modifiers ? [["keyDown", modifiers], ["keyUp", modifiers]] : []);
   }
+});
+
+function renderClearState() {
+  class HTMLInputElement {}
+  class HTMLTextAreaElement {}
+  const sample = runInNewContext(`(${typeClearState})`, {
+    HTMLInputElement, HTMLTextAreaElement, navigator: { platform: "Linux" },
+    getComputedStyle: () => ({ visibility: "visible", opacity: "1" }),
+  });
+  const focus = field => Object.assign(field, {
+    isConnected: true, ownerDocument: { hasFocus: () => true },
+    getRootNode: () => ({ activeElement: field }), matches: () => false,
+    getBoundingClientRect: () => ({ width: 100, height: 20 }),
+  });
+  return { sample, focus, HTMLInputElement };
+}
+
+test("the first character replaces a refilled visible native field", async t => {
+  for (const [initial, text] of [["0", "25"], ["__/__/____", "11/03/2026"]]) {
+    const { f, act } = await guardedKeyboard(t);
+    const { sample, focus, HTMLInputElement } = renderClearState();
+    let selected = false;
+    const field = focus(Object.assign(new HTMLInputElement(), { value: initial, validity: { badInput: false }, select: () => { selected = true; } }));
+    const send = f.chrome.debugger.sendCommand;
+    f.chrome.debugger.sendCommand = (target, method, params) => {
+      if (method === "Runtime.callFunctionOn" && params.functionDeclaration === typeClearState.toString()) {
+        return Promise.resolve({ result: { value: sample.call(field, ...params.arguments.map(arg => arg.value)) } });
+      }
+      if (method === "Input.dispatchKeyEvent" && params.type === "char") {
+        field.value = (selected ? "" : field.value) + params.text;
+        selected = false;
+      }
+      return send(target, method, params);
+    };
+    await act([...text].map((char, index) => ({ method: "Input.dispatchKeyEvent", params: {
+      type: "char", text: char, focusBackendNodeId: 31, ...(index === 0 ? { clearKind: "field" } : {}),
+    } })));
+    assert.equal(field.value, text);
+  }
+});
+
+test("a tiny input outside an editor sends no clear keys", async t => {
+  const { f, act } = await guardedKeyboard(t);
+  const { sample, focus, HTMLInputElement } = renderClearState();
+  const field = focus(Object.assign(new HTMLInputElement(), { value: "search", validity: { badInput: false } }));
+  field.getBoundingClientRect = () => ({ width: 2, height: 20 });
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = (target, method, params) => {
+    if (method === "Runtime.callFunctionOn" && params.functionDeclaration === typeClearState.toString()) {
+      return Promise.resolve({ result: { value: sample.call(field, ...params.arguments.map(arg => arg.value)) } });
+    }
+    return send(target, method, params);
+  };
+  const error = await act([
+    { method: "Extension.prepareTypeClear", params: { backendNodeId: 31 } },
+    ...["keyDown", "keyUp"].map(type => ({ method: "Input.dispatchKeyEvent", params: {
+      type, key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8,
+      ...(type === "keyDown" ? { focusBackendNodeId: 31 } : {}),
+    } })),
+  ]).then(() => null, error => error);
+  assert.equal(input(f).length, 0, "an unidentifiable mirror must not receive Backspace");
+  assert.equal(error?.reason, "type_clear_not_ready");
+  assert.equal(error?.detail.input_dispatched, false);
+});
+
+test("rich-text emptiness ignores only Slate placeholders and zero-width markers", () => {
+  const { sample, focus } = renderClearState();
+  const placeholder = { textContent: "Message #general", innerText: "Message #general", parentElement: { closest: () => null }, closest: () => placeholder };
+  const root = ({ text = "", rendered = text, placeholders = [], hasMention = false, breaks = 1 } = {}) => focus({
+    isContentEditable: true, textContent: text, innerText: rendered,
+    querySelector: () => hasMention ? { closest: () => null } : null,
+    querySelectorAll: selector => selector === "[data-slate-placeholder]" ? placeholders
+      : selector === "br" ? Array.from({ length: breaks }, () => ({ closest: () => null }))
+        : [...placeholders, ...(hasMention ? [{ closest: () => null }] : [])],
+  });
+  assert.equal(sample.call(root({ text: "\uFEFFMessage #general\u200B\u2060", rendered: "Message #general\uFEFF\n", placeholders: [placeholder] })).empty, true, "empty Slate box");
+  assert.equal(sample.call(root({ text: "\uFEFFMessage #general\u200B", placeholders: [placeholder], hasMention: true })).empty, false, "Slate mention without visible text");
+  assert.equal(sample.call(root({ text: "\u200B", rendered: "\u200B\n" })).empty, true, "empty Draft.js block with a BR");
+  assert.equal(sample.call(root({ rendered: "\n" })).empty, true, "empty Quill paragraph with a BR");
 });
 
 test("a blank editor mirror is not sufficient evidence about its document", () => {

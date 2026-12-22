@@ -18,8 +18,8 @@ pub(super) fn clear_plan(identity: &BackendNodeIdentity) -> Vec<Value> {
             json!({"backendNodeId":identity.backend_node_id}),
         ),
     ];
-    // Native controls already have a scoped selection. For a code editor or
-    // a hidden field mirroring editor text, use the renderer's shortcut.
+    // Ordinary fields already have a scoped selection. For a recognized code
+    // editor, use the renderer's shortcut so the editor selects its document.
     for (key, code, vk) in [("a", "KeyA", 65), ("Backspace", "Backspace", 8)] {
         for event in ["keyDown", "keyUp"] {
             let mut params = json!({"type":event,"key":key,"code":code,"windowsVirtualKeyCode":vk});
@@ -36,7 +36,9 @@ pub(super) fn clear_plan(identity: &BackendNodeIdentity) -> Vec<Value> {
 pub(super) fn cleared_kind(results: &[Value]) -> Option<&str> {
     let before = results.get(1)?.pointer("/result/value/kind")?.as_str()?;
     let after = results.last()?.pointer("/result/value")?;
-    (after["kind"] == before && after["empty"] == true).then_some(before)
+    // Native controls can refill a cleared value with a mask or a default.
+    // The extension reselects that value immediately before typing.
+    (after["kind"] == before && (before == "field" || after["empty"] == true)).then_some(before)
 }
 
 pub(super) async fn confirm_focus(
