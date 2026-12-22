@@ -1,5 +1,6 @@
 use super::*;
-use state_text::action_report::{self, Readback, READBACK};
+pub(super) use state_text::action_report::add_to_reply;
+use state_text::action_report::{Readback, READBACK};
 
 pub(super) const METHOD: &str = "Extension.settle";
 
@@ -24,6 +25,28 @@ pub(super) async fn observe(
         .ok_or_else(|| protocol_field_error(METHOD, "settled"))
 }
 
+/// What the page read is for.
+pub(super) enum Purpose {
+    /// The report of an action that ended as `ok`. `result_line` keeps room
+    /// for the line that says what was sent.
+    Report { result_line: bool },
+    /// The page as it is after input that could not be confirmed.
+    Unconfirmed,
+}
+
+/// One read of the page after input, for a reply about that input.
+pub(super) enum Read {
+    /// No page text was requested: the document could not be observed, is not
+    /// covered by an approval, or the person used it.
+    NotReady,
+    /// The page was observed and covered, but its text could not be captured.
+    Failed,
+    Page {
+        page: Value,
+        landed: Box<Document>,
+    },
+}
+
 pub(super) async fn readback(
     context: &Context<'_>,
     tab: &str,
@@ -34,6 +57,36 @@ pub(super) async fn readback(
     reply: &mut Value,
 ) -> bool {
     let input_sent = reply["outcome"] == "ok" && reply["input_dispatched"] == true;
+    let purpose = Purpose::Report {
+        result_line: input_sent,
+    };
+    match read(context, tab, before, once, destinations, purpose).await {
+        Read::NotReady => {
+            add_to_reply(reply, None, false, input_sent);
+            false
+        }
+        Read::Failed => {
+            add_to_reply(reply, None, settled, input_sent);
+            false
+        }
+        Read::Page { page, landed } => {
+            add_to_reply(reply, Some(&page), settled, input_sent);
+            prompts::add(reply, page["needs_person"].clone());
+            settled && !readback_changed(before, &landed, &page)
+        }
+    }
+}
+
+/// Read the page after input, with only the commands a snapshot uses and only
+/// under the approvals passed here.
+pub(super) async fn read(
+    context: &Context<'_>,
+    tab: &str,
+    before: &Document,
+    once: &InvocationGrant,
+    destinations: &BTreeMap<String, InvocationGrant>,
+    purpose: Purpose,
+) -> Read {
     let outline = {
         let state = context.target().state();
         state
@@ -76,28 +129,34 @@ pub(super) async fn readback(
     }
     .await;
     let Ok((landed, grants)) = ready else {
-        action_report::add_to_reply(reply, None, false, input_sent);
-        return false;
+        return Read::NotReady;
+    };
+    let (comparable, result_line) = match purpose {
+        Purpose::Report { result_line } => (true, result_line),
+        // Without the observer that saw the earlier outline, nothing shows
+        // whether the person used the page in between, so a difference is not
+        // evidence about the input. Show the whole page instead.
+        Purpose::Unconfirmed => (
+            landed.observer_continuity == before.observer_continuity,
+            true,
+        ),
     };
     let read = Readback {
-        before: outline,
+        before: outline.filter(|_| comparable),
         navigated: before.committed.loader_id != landed.committed.loader_id,
-        input_sent,
+        input_sent: result_line,
     };
     let read_args = json!({"max_bytes":cerebellum_computer::app_state::render::MAX_DIFF_BYTES});
-    let page = READBACK
+    READBACK
         .scope(
             read,
             capture(context, tab, &read_args, &landed, grants, None),
         )
-        .await;
-    action_report::add_to_reply(reply, page.as_ref().ok(), settled, input_sent);
-    if let Ok(page) = page {
-        prompts::add(reply, page["needs_person"].clone());
-        settled && !readback_changed(before, &landed, &page)
-    } else {
-        false
-    }
+        .await
+        .map_or(Read::Failed, |page| Read::Page {
+            page,
+            landed: Box::new(landed),
+        })
 }
 
 fn readback_changed(before: &Document, landed: &Document, page: &Value) -> bool {
