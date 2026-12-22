@@ -149,6 +149,17 @@ class WindowsReleaseCrtTests(unittest.TestCase):
                                   f"DependentLoadFlags is {shown}, not 0x800", result.stderr)
                     self.assertNotIn("manifest", result.stderr)
 
+    def test_allows_some_system_dlls_only_when_delay_loaded(self):
+        for dll in ("bcrypt.dll", "credui.dll", "crypt32.dll", "D3D11.DLL", "dwmapi.dll", "WINTRUST.dll",
+                    "wtsapi32.dll"):
+            with self.subTest(dll=dll):
+                result = self.check(("helper.exe", pe_image(pe32_plus=True, imports=[dll])))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"helper.exe: may load a system DLL planted beside it: "
+                              f"{dll} must be delay-loaded", result.stderr)
+                result = self.check(("helper.exe", pe_image(pe32_plus=True, delay_imports=[dll])))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_refuses_a_missing_or_unused_manifest(self):
         for pe32_plus in (False, True):
             # Windows ignores a manifest stored under another type or ID.

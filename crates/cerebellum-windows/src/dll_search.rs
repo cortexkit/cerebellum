@@ -1,7 +1,8 @@
 //! Keep DLLs that load at run time from coming out of the program's folder.
 //!
 //! The linker flag in `crates/windows-program-linking.rs` covers the DLLs in
-//! the program's import table. Everything here is about the ones loaded later.
+//! the program's import table. Everything here is about the ones loaded later,
+//! including the imports that the same file makes the linker delay.
 
 use std::io;
 use windows::core::{IInspectable, Result, RuntimeName, HSTRING};

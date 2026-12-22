@@ -207,7 +207,21 @@ fn components_still_start_and_load_nothing_planted() {
         })
         .map(|module| lowercase_name(module))
         .collect();
-    assert!(system.contains("version.dll") && system.contains("dbghelp.dll"));
+    for dll in [
+        "bcrypt.dll",
+        "bcryptprimitives.dll",
+        "credui.dll",
+        "crypt32.dll",
+        "dbghelp.dll",
+        "dwmapi.dll",
+        "dxgi.dll",
+        "msasn1.dll",
+        "version.dll",
+        "wintrust.dll",
+        "wtsapi32.dll",
+    ] {
+        assert!(system.contains(dll), "{dll} is not covered: {system:?}");
+    }
     let folder = Folder::with(PROTECTED);
     for dll in &system {
         folder.plant(dll);

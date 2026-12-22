@@ -16,6 +16,11 @@ VC_RUNTIME = re.compile(
 
 
 LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800
+# These System32 DLLs can load others that Windows looks for in the program's
+# folder first, unless the program loads them after limiting the search in main.
+DELAY_LOAD_ONLY = {
+    "bcrypt.dll", "credui.dll", "crypt32.dll", "d3d11.dll", "dwmapi.dll", "wintrust.dll", "wtsapi32.dll",
+}
 RT_MANIFEST = 24
 # Windows reads a program's own manifest from this resource ID only.
 CREATEPROCESS_MANIFEST_RESOURCE_ID = 1
@@ -169,6 +174,7 @@ def check_exe(binary, data):
     try:
         pe = PEImage(data)
         forbidden = []
+        early = []
         for label, dlls in (
             ("import", pe.dlls(1, "<5I", 3)),
             ("delay import", pe.dlls(13, "<8I", 1, delay=True)),
@@ -178,6 +184,8 @@ def check_exe(binary, data):
                 basename = dll.replace("\\", "/").rsplit("/", 1)[-1]
                 if VC_RUNTIME.fullmatch(basename):
                     forbidden.append(dll)
+                if label == "import" and basename.lower() in DELAY_LOAD_ONLY:
+                    early.append(dll)
         load_flags = pe.dependent_load_flags()
         manifest = pe.manifest()
     except (ValueError, struct.error) as error:
@@ -186,6 +194,10 @@ def check_exe(binary, data):
     refusals = []
     if forbidden:
         refusals.append(f"imports the Visual C++ runtime: {', '.join(forbidden)}")
+    if early:
+        refusals.append(
+            f"may load a system DLL planted beside it: {', '.join(early)} must be delay-loaded"
+        )
     # Any other bit would let Windows search a folder besides System32.
     if load_flags != LOAD_LIBRARY_SEARCH_SYSTEM32:
         refusals.append(
