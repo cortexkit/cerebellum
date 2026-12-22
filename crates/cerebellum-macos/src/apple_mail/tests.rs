@@ -290,7 +290,7 @@ fn account_reads_use_ids_and_recipients_are_scoped_to_the_message() {
     for (class, expected) in [
         (wire::CC, b"crcp"),
         (wire::BCC, b"brcp"),
-        (wire::ATTACHMENT, b"attc"),
+        (wire::ATTACHMENT, b"atts"),
     ] {
         let count = wire::count(PID, wire::message(FIRST).unwrap(), class).unwrap();
         assert_event(&count, b"core", b"cnte");
@@ -917,6 +917,24 @@ fn only_a_true_boolean_with_no_nonzero_error_confirms_send() {
         wire::reply_status(&reply(Some(integer(-1743)), yes())),
         Err(MailError::Reply(-1743))
     );
+}
+
+#[test]
+fn a_question_about_every_signature_is_answered_with_none_when_there_is_none() {
+    use wire::texts_of_every as texts;
+    assert_eq!(texts(Err(MailError::ObjectGone)), Ok(Vec::new()));
+    for error in [MailError::Reply(-1712), MailError::BadReply] {
+        assert_eq!(texts(Err(error)), Err(error));
+    }
+    let reply_with = |value: Desc| {
+        let mut reply = Desc::event(PID, code(b"aevt"), code(b"ansr")).unwrap();
+        reply.put(code(b"----"), &value).unwrap();
+        reply
+    };
+    let work = || Desc::text("Work").unwrap();
+    let names = Desc::list(&[work(), work()]).unwrap();
+    assert_eq!(texts(Ok(reply_with(names))), Ok(vec!["Work".to_owned(); 2]));
+    assert_eq!(texts(Ok(reply_with(work()))), Err(MailError::BadReply));
 }
 
 #[test]

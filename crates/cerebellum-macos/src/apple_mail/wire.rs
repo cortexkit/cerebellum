@@ -25,7 +25,10 @@ pub(super) const BCC: Code = code(b"brcp");
 /// The class that the To, Cc and Bcc recipients share.
 #[cfg(feature = "desk-probe")]
 pub(super) const RECIPIENT: Code = code(b"rcpt");
-pub(super) const ATTACHMENT: Code = code(b"attc");
+/// A file attached to an outgoing message. A received mail's attachments are of
+/// another class, `attc`, and Mail answers with an error when an outgoing
+/// message is asked for those.
+pub(super) const ATTACHMENT: Code = code(b"atts");
 pub(super) const SAVE: (Code, Code) = (code(b"core"), code(b"save"));
 pub(super) const SEND: (Code, Code) = (code(b"emsg"), code(b"send"));
 pub(super) const DELETE: (Code, Code) = (code(b"core"), code(b"delo"));
@@ -204,6 +207,18 @@ pub(super) fn reply_status(reply: &Desc) -> Result<(), MailError> {
 pub(super) fn send_confirmed(reply: &Desc) -> bool {
     reply_status(reply).is_ok()
         && reply.get(DIRECT).ok().and_then(|value| value.as_bool()) == Some(true)
+}
+
+/// The texts that a question about every object of a class got back. Mail says
+/// that it can't find the objects when there is none.
+pub(super) fn texts_of_every(reply: Result<Desc, MailError>) -> Result<Vec<String>, MailError> {
+    match reply {
+        Err(MailError::ObjectGone) => Ok(Vec::new()),
+        reply => {
+            let list = reply?.get(DIRECT).map_err(|_| MailError::BadReply)?;
+            text_list(&list).ok_or(MailError::BadReply)
+        }
+    }
 }
 
 pub(super) fn text_list(desc: &Desc) -> Option<Vec<String>> {

@@ -93,7 +93,7 @@ extern "C" {
         dispose_inputs: u8,
         out: *mut RawDesc,
     ) -> i16;
-    #[cfg(feature = "desk-probe")]
+    #[cfg(any(test, feature = "desk-probe"))]
     fn AEPutDesc(list: *mut RawDesc, index: c_long, value: *const RawDesc) -> i16;
     #[cfg(feature = "desk-probe")]
     fn AESizeOfFlattenedDesc(desc: *const RawDesc) -> c_long;
@@ -228,7 +228,7 @@ impl Desc {
         })
     }
 
-    #[cfg(feature = "desk-probe")]
+    #[cfg(any(test, feature = "desk-probe"))]
     pub(super) fn list(values: &[Self]) -> Result<Self, i32> {
         // SAFETY: no shared list data is supplied (null pointer, zero length),
         // and out points to an initialized empty descriptor.

@@ -307,8 +307,7 @@ impl MailProcess {
             let every = wire::all(wire::root()?, wire::SIGNATURE)?;
             wire::read(self.pid, wire::property(every, wire::NAME)?)
         })();
-        let reply = self.plain_exchange(window, names)?;
-        wire::text_list(&direct(&reply)?).ok_or(MailError::BadReply)
+        wire::texts_of_every(self.plain_exchange(window, names))
     }
 
     /// Add a signature to the person's list. The reply isn't used: a signature
