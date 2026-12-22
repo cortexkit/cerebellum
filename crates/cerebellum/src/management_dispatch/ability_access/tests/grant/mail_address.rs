@@ -1,6 +1,13 @@
 use super::*;
 use crate::ability::MAIL_ADDRESS;
+use crate::mail_address::{
+    fake::{FakeMail, Message, Question},
+    page::{Direction, PageQuery},
+    MailWorker, SourceError, State,
+};
+use crate::test_support::HANG_GUARD;
 use cerebellum_core::format_floor::{read_floors, FORMAT_FLOOR_FILE};
+use std::time::Instant;
 
 const ADDRESS: &str = "O'Neil+Team@Example.com";
 const CASE_CHANGED: &str = "o'neil+team@example.COM";
@@ -47,6 +54,142 @@ async fn confirmed(f: &Fixture, params: Value, summary: &str) -> Value {
     start(f, &writer, 8, params).await;
     allow(f, confirmation(&mut outgoing, summary).await);
     reply(&mut outgoing, 8).await
+}
+
+#[tokio::test]
+async fn choices_only_reports_known_source_problems_for_a_granted_address() {
+    let Some(mut f) = fixture() else { return };
+    let source = FakeMail::new(vec![]);
+    source.set_state(State::NotRunning);
+    f.planes.mail_address = Some(Arc::new(MailWorker::start(source.clone()).unwrap()));
+    let offer = choices(&f, MAIL_ADDRESS).await;
+    assert!(offer.get("source_state").is_none());
+    assert!(source.questions().is_empty());
+    assert_eq!(
+        confirmed(
+            &f,
+            params(&offer, AGENT, ADDRESS),
+            &format!("Turn on {TITLE} for this Fonso: {ADDRESS}")
+        )
+        .await,
+        json!({"result":{"state":"granted"}}),
+    );
+    for (state, reason) in [
+        (State::NotRunning, Some("not_running")),
+        (State::Refused, Some("not_permitted")),
+        (State::NotAskedYet, Some("not_permitted")),
+        (State::Ready, None),
+        (State::Unknown, None),
+    ] {
+        source.set_state(state);
+        let reply = choices(&f, MAIL_ADDRESS).await;
+        assert_eq!(
+            reply.get("source_state").cloned(),
+            reason.map(|r| json!({"reason":r}))
+        );
+    }
+    assert_eq!(source.questions(), [Question::State; 5]);
+
+    let held = source.hold_next(Question::State);
+    let (observed, reply) = tokio::join!(
+        tokio::time::timeout(HANG_GUARD, held.started),
+        choices(&f, MAIL_ADDRESS),
+    );
+    observed.unwrap().unwrap();
+    assert!(reply.get("source_state").is_none());
+    held.release.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn held_mail_does_not_block_browser_or_choices_and_expired_mail_never_starts() {
+    use crate::call_mode_tests::held_reply_tests::{
+        decode, exchange, held_browser_tests::fixture_service,
+    };
+
+    let Some(mut f) = fixture() else { return };
+    let offer = choices(&f, MAIL_ADDRESS).await;
+    assert_eq!(
+        confirmed(
+            &f,
+            params(&offer, AGENT, ADDRESS),
+            &format!("Turn on {TITLE} for this Fonso: {ADDRESS}")
+        )
+        .await,
+        json!({"result":{"state":"granted"}}),
+    );
+
+    // Both routes dispatch against the same Planes; the browser has a ready
+    // in-process session and never starts a browser executable.
+    let consent = crate::tests::ScriptedConsent::new();
+    let (browser, _, _) =
+        fixture_service(&consent, Planes::short_test_browser_config(), None).await;
+    f.planes.sessions = browser.sessions.clone();
+    f.planes
+        .routes
+        .insert(8, 3, browser.routes.get(8, 3).unwrap());
+
+    let source = FakeMail::new(vec![Message::new("account-a", 1, 10, ADDRESS)]);
+    source.set_state(State::NotRunning);
+    let held = source.hold_next(Question::Page);
+    let worker = Arc::new(MailWorker::start(source.clone()).unwrap());
+    f.planes.mail_address = Some(worker.clone());
+    let query = PageQuery {
+        direction: Direction::NewestFirst,
+        oldest_second: None,
+        newest_second: None,
+        after: None,
+        limit: 1,
+    };
+    let first = tokio::spawn({
+        let worker = worker.clone();
+        async move { worker.page(query, Instant::now() + HANG_GUARD).await }
+    });
+    tokio::time::timeout(HANG_GUARD, held.started)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let browser = async {
+        let reply = decode(
+            exchange(
+                &f.planes,
+                8,
+                41,
+                json!({"name":"browser_use","arguments":{"action":"status"}}),
+            )
+            .await,
+        );
+        let result = reply.get("structuredContent").unwrap_or(&reply);
+        assert_eq!(result["outcome"], "ready", "{reply}");
+    };
+    let settings = async {
+        let reply = choices(&f, MAIL_ADDRESS).await;
+        assert!(reply.get("source_state").is_none());
+        assert_eq!(reply["picks"], json!({"address":[ADDRESS]}));
+    };
+    let second = async {
+        let error = worker
+            .page(query, Instant::now() + Duration::from_millis(50))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error, SourceError::Deadline);
+        assert_eq!(error.reply()["reason"], "timeout");
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(browser, settings, second);
+    })
+    .await
+    .unwrap();
+    assert_eq!(source.questions(), [Question::Page]);
+    assert!(!first.is_finished());
+    held.release.send(()).unwrap();
+    assert_eq!(first.await.unwrap().unwrap().looked_at(), 1);
+    assert_eq!(
+        worker.state(Instant::now() + HANG_GUARD).await.unwrap(),
+        State::NotRunning
+    );
+    assert_eq!(source.questions(), [Question::Page, Question::State]);
 }
 
 #[tokio::test]

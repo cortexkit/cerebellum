@@ -150,6 +150,7 @@ pub mod launch_recovery;
 pub mod login_capture;
 mod login_fill_consent;
 pub mod login_import;
+mod mail_address;
 mod mail_handoffs;
 pub mod management;
 mod management_bounds;
@@ -3133,6 +3134,7 @@ pub struct Planes {
     agent_data: Arc<agent_data::Participant>,
     catalog: Option<Arc<ability_catalog::Consumer>>,
     permission_setup: Arc<permission_setup::Signals>,
+    mail_address: Option<Arc<mail_address::MailWorker>>,
     #[cfg(test)]
     route_test_handler: Option<RouteTestHandler>,
     /// A cursor coordinator for the frame loop's end signals, on every

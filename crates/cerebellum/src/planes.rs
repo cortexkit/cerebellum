@@ -378,6 +378,7 @@ impl Planes {
             health,
             catalog: None,
             permission_setup: Arc::default(),
+            mail_address: None,
             agent_data: Arc::new(match journal {
                 JournalPersistence::Durable => crate::agent_data::Participant::production(),
                 JournalPersistence::Isolated => crate::agent_data::Participant::in_memory(),
@@ -567,6 +568,7 @@ impl Clone for Planes {
             agent_data: Arc::clone(&self.agent_data),
             catalog: self.catalog.clone(),
             permission_setup: Arc::clone(&self.permission_setup),
+            mail_address: self.mail_address.clone(),
             image_handles: Arc::clone(&self.image_handles),
             signed_in: Arc::clone(&self.signed_in),
             cancellations: self.cancellations.clone(),

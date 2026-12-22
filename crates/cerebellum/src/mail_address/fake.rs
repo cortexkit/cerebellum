@@ -1,0 +1,275 @@
+//! An in-memory Mail source, with no platform or operator state.
+
+use std::{
+    sync::{mpsc, Arc, Mutex},
+    thread::{self, ThreadId},
+    time::Instant,
+};
+
+use cerebellum_ability::items::{Address, BodyState};
+use tokio::sync::oneshot;
+
+use super::{
+    page::{Direction, Entry},
+    *,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Question {
+    State,
+    Page,
+    Details,
+    One,
+}
+
+struct Hold {
+    question: Question,
+    started: oneshot::Sender<(ThreadId, Instant)>,
+    release: mpsc::Receiver<()>,
+}
+
+pub(crate) struct Held {
+    pub started: oneshot::Receiver<(ThreadId, Instant)>,
+    // Dropping the sender also lets the worker go when a test fails.
+    pub release: mpsc::Sender<()>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Message {
+    pub full: FullMail,
+    pub inbox: bool,
+    pub readable: bool,
+    pub position_readable: bool,
+}
+
+impl Message {
+    pub(crate) fn new(account: &str, number: u64, received_second: i64, to: &str) -> Self {
+        Self {
+            full: FullMail {
+                details: Details {
+                    mail: InboxMail {
+                        key: MailKey {
+                            account: account.into(),
+                            number,
+                            received_second,
+                            message_id: Some(format!("<{account}-{number}@example.com>")),
+                        },
+                        junk: false,
+                        to: vec![Address {
+                            name: None,
+                            address: to.into(),
+                        }],
+                        cc: vec![],
+                    },
+                    from: Some(Address {
+                        name: None,
+                        address: "sender@example.com".into(),
+                    }),
+                    subject: Some(format!("Fictional subject {number}")),
+                    read: false,
+                    attachments: 0,
+                },
+                body: Some("Fictional text.".into()),
+                body_state: BodyState::Ok,
+                attachment_names: vec![],
+            },
+            inbox: true,
+            readable: true,
+            position_readable: true,
+        }
+    }
+
+    pub(crate) fn key(&self) -> &MailKey {
+        &self.full.details.mail.key
+    }
+
+    pub(crate) fn position(&self) -> Position {
+        self.full.details.mail.position()
+    }
+}
+
+struct Data {
+    state: State,
+    messages: Vec<Message>,
+    hold: Option<Hold>,
+    questions: Vec<Question>,
+    fail_page_at: Option<(String, SourceError)>,
+    page_accounts: Vec<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct FakeMail(Arc<Mutex<Data>>);
+
+impl FakeMail {
+    pub(crate) fn new(messages: Vec<Message>) -> Self {
+        Self(Arc::new(Mutex::new(Data {
+            state: State::Ready,
+            messages,
+            hold: None,
+            questions: vec![],
+            fail_page_at: None,
+            page_accounts: vec![],
+        })))
+    }
+
+    pub(crate) fn replace(&self, messages: Vec<Message>) {
+        self.0.lock().unwrap().messages = messages;
+    }
+
+    pub(crate) fn set_state(&self, state: State) {
+        self.0.lock().unwrap().state = state;
+    }
+
+    pub(crate) fn questions(&self) -> Vec<Question> {
+        self.0.lock().unwrap().questions.clone()
+    }
+
+    pub(crate) fn fail_page_at(&self, account: &str, error: SourceError) {
+        self.0.lock().unwrap().fail_page_at = Some((account.into(), error));
+    }
+
+    pub(crate) fn page_accounts(&self) -> Vec<String> {
+        self.0.lock().unwrap().page_accounts.clone()
+    }
+
+    pub(crate) fn hold_next(&self, question: Question) -> Held {
+        let (started, observed) = oneshot::channel();
+        let (release, latch) = mpsc::channel();
+        let mut data = self.0.lock().unwrap();
+        assert!(data.hold.is_none());
+        data.hold = Some(Hold {
+            question,
+            started,
+            release: latch,
+        });
+        Held {
+            started: observed,
+            release,
+        }
+    }
+
+    fn asked(&self, question: Question, deadline: Instant) {
+        let hold = {
+            let mut data = self.0.lock().unwrap();
+            data.questions.push(question);
+            if data
+                .hold
+                .as_ref()
+                .is_some_and(|hold| hold.question == question)
+            {
+                data.hold.take()
+            } else {
+                None
+            }
+        };
+        if let Some(hold) = hold {
+            let _ = hold.started.send((thread::current().id(), deadline));
+            let _ = hold.release.recv_timeout(crate::test_support::HANG_GUARD);
+        }
+    }
+}
+
+impl MailSource for FakeMail {
+    fn state(&mut self, deadline: Instant) -> Result<State, SourceError> {
+        self.asked(Question::State, deadline);
+        Ok(self.0.lock().unwrap().state)
+    }
+
+    fn page(&mut self, query: PageQuery, deadline: Instant) -> Result<Page, SourceError> {
+        self.asked(Question::Page, deadline);
+        let mut data = self.0.lock().unwrap();
+        let mut accounts = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for message in data.messages.iter().filter(|message| message.inbox) {
+            accounts
+                .entry(message.key().account.clone())
+                .or_default()
+                .push(message.clone());
+        }
+        let mut candidates = Vec::new();
+        for (account, messages) in accounts {
+            data.page_accounts.push(account.clone());
+            if let Some((_, error)) = data
+                .fail_page_at
+                .as_ref()
+                .filter(|(name, _)| *name == account)
+            {
+                return Err(*error);
+            }
+            candidates.extend(
+                messages
+                    .into_iter()
+                    .filter(|m| query.includes(m.position())),
+            );
+        }
+        candidates.sort_by_key(Message::position);
+        if query.direction == Direction::NewestFirst {
+            candidates.reverse();
+        }
+        let exhausted = candidates.len() <= query.limit;
+        candidates.truncate(query.limit);
+        let resume = candidates.last().map(Message::position);
+        let entries = candidates
+            .into_iter()
+            .map(|message| {
+                if message.readable {
+                    Entry::Readable(message.full.details.mail)
+                } else {
+                    // The fake models a source that can advance past an item
+                    // without being able to include its position in that slot.
+                    Entry::Unreadable(message.position_readable.then(|| message.position()))
+                }
+            })
+            .collect();
+        Page::new(query, entries, exhausted, resume)
+    }
+
+    fn details(
+        &mut self,
+        keys: &[MailKey],
+        deadline: Instant,
+    ) -> Result<Vec<Option<Details>>, SourceError> {
+        self.asked(Question::Details, deadline);
+        let data = self.0.lock().unwrap();
+        Ok(keys
+            .iter()
+            .map(|key| {
+                data.messages
+                    .iter()
+                    .find(|m| {
+                        m.inbox
+                            && m.readable
+                            && m.key().account == key.account
+                            && m.key().number == key.number
+                    })
+                    .map(|m| m.full.details.clone())
+            })
+            .collect())
+    }
+
+    fn one(&mut self, lookup: Lookup, deadline: Instant) -> Result<Option<FullMail>, SourceError> {
+        self.asked(Question::One, deadline);
+        let data = self.0.lock().unwrap();
+        let mut matches = data.messages.iter().filter(|message| {
+            let key = message.key();
+            message.inbox
+                && match &lookup {
+                    Lookup::Number { account, number } => {
+                        &key.account == account && &key.number == number
+                    }
+                    Lookup::MessageId {
+                        account,
+                        message_id,
+                        received_second,
+                    } => {
+                        &key.account == account
+                            && key.message_id.as_ref() == Some(message_id)
+                            && &key.received_second == received_second
+                    }
+                }
+        });
+        Ok(matches
+            .next()
+            .filter(|m| m.readable && matches.next().is_none())
+            .map(|m| m.full.clone()))
+    }
+}

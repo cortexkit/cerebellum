@@ -1,5 +1,7 @@
 //! The Mail Address settings field takes text, not an id from an approval card.
 
+use std::time::{Duration, Instant};
+
 use cerebellum_ability::{
     mail_address::{valid_mail_address, MAX_MAIL_ADDRESS_BYTES},
     package::{Package, MAIL_ADDRESS},
@@ -8,12 +10,11 @@ use serde_json::{json, Value};
 
 use super::{invalid, AbilityVersion, GrantRow};
 use crate::ability_grants::{card_text, AbilityGrants, Picks, StoreError};
-
-// Provisional settings copy, pending approval.
-const LABEL: &str = "Email address";
-const ITEM_NOUN: &str = "email address";
-const HINT: &str = "The Fonso gets mail to this address when it arrives in Mail.";
-const INVALID: &str = "Enter one email address, such as billing@example.com.";
+use crate::mail_address::{
+    wording::{HINT, INVALID, ITEM_NOUN, LABEL},
+    Unavailable,
+};
+use crate::Planes;
 
 const KEY: &str = "address";
 
@@ -31,10 +32,12 @@ pub(super) fn batch_title(title: &str, address: &str) -> String {
     format!("{title}: {address}")
 }
 
-pub(super) fn choices(
+pub(super) async fn choices(
     package: &Package,
     version: &AbilityVersion,
     saved: Option<&GrantRow>,
+    covering: Option<&GrantRow>,
+    planes: &Planes,
 ) -> Value {
     let address = saved.and_then(|row| row.picks.mail_address.as_deref());
     let options = address.map_or_else(
@@ -56,7 +59,25 @@ pub(super) fn choices(
     if let Some(address) = address {
         result["picks"] = json!({KEY: [address]});
     }
+    if let Some(problem) = source_problem(covering, planes).await {
+        result["source_state"] = json!({"reason": problem.reason()});
+    }
     json!({"result": result})
+}
+
+async fn source_problem(covering: Option<&GrantRow>, planes: &Planes) -> Option<Unavailable> {
+    covering?.picks.mail_address.as_ref()?;
+    let worker = planes.mail_address.as_ref()?;
+    // The source state is optional. Give it a short window and leave time for
+    // the settings reply even if the worker doesn't answer.
+    const PROBE_WINDOW: Duration = Duration::from_millis(100);
+    const REPLY_RESERVE: Duration = Duration::from_millis(20);
+    let limit = Instant::now() + PROBE_WINDOW;
+    let deadline = match crate::call_context::CALL_DEADLINE.try_with(|end| end.into_std()) {
+        Ok(end) => limit.min(end.checked_sub(REPLY_RESERVE)?),
+        Err(_) => limit,
+    };
+    worker.try_state(deadline).await?.problem()
 }
 
 pub(super) fn picks(raw: Option<&Value>) -> Result<Picks, Value> {

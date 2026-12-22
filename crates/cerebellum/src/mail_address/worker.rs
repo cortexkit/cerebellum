@@ -1,0 +1,145 @@
+use std::{
+    sync::{mpsc, Arc},
+    thread,
+    time::Instant,
+};
+
+use tokio::{
+    sync::{oneshot, Semaphore, TryAcquireError},
+    time::timeout_at,
+};
+
+use super::{Details, FullMail, Lookup, MailKey, MailSource, Page, PageQuery, SourceError, State};
+
+type Work = Box<dyn FnOnce(&mut dyn MailSource) + Send>;
+
+/// A separate thread keeps a stuck Mail question out of the async executor
+/// and out of the shared blocking pool used by other abilities and the browser.
+pub(crate) struct MailWorker {
+    sender: mpsc::Sender<Work>,
+    slot: Arc<Semaphore>,
+}
+
+impl MailWorker {
+    pub(crate) fn start(mut source: impl MailSource) -> Result<Self, SourceError> {
+        let (sender, jobs) = mpsc::channel::<Work>();
+        thread::Builder::new()
+            .name("mail-address".into())
+            .spawn(move || {
+                for job in jobs {
+                    job(&mut source);
+                }
+            })
+            .map_err(|_| SourceError::Internal)?;
+        Ok(Self {
+            sender,
+            slot: Arc::new(Semaphore::new(1)),
+        })
+    }
+
+    /// Settings never queue behind other Mail questions.
+    pub(crate) async fn try_state(&self, deadline: Instant) -> Option<State> {
+        self.run(deadline, false, |source, deadline| source.state(deadline))
+            .await
+            .ok()
+    }
+
+    pub(crate) async fn state(&self, deadline: Instant) -> Result<State, SourceError> {
+        self.run(deadline, true, |source, deadline| source.state(deadline))
+            .await
+    }
+
+    pub(crate) async fn page(
+        &self,
+        query: PageQuery,
+        deadline: Instant,
+    ) -> Result<Page, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            let page = source.page(query, deadline)?;
+            if !page.answers(query) {
+                return Err(SourceError::Internal);
+            }
+            Ok(page)
+        })
+        .await
+    }
+
+    pub(crate) async fn details(
+        &self,
+        keys: Vec<MailKey>,
+        deadline: Instant,
+    ) -> Result<Vec<Option<Details>>, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            let details = source.details(&keys, deadline)?;
+            if details.len() != keys.len() {
+                return Err(SourceError::Internal);
+            }
+            Ok(details)
+        })
+        .await
+    }
+
+    pub(crate) async fn one(
+        &self,
+        lookup: Lookup,
+        deadline: Instant,
+    ) -> Result<Option<FullMail>, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            source.one(lookup, deadline)
+        })
+        .await
+    }
+
+    /// Use the same absolute deadline for waiting, running, and accepting the
+    /// answer. The caller chooses it no later than its own call deadline.
+    async fn run<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        wait: bool,
+        question: impl FnOnce(&mut dyn MailSource, Instant) -> Result<T, SourceError> + Send + 'static,
+    ) -> Result<T, SourceError> {
+        if Instant::now() >= deadline {
+            return Err(SourceError::Deadline);
+        }
+        let at = tokio::time::Instant::from_std(deadline);
+        let permit = if wait {
+            timeout_at(at, self.slot.clone().acquire_owned())
+                .await
+                .map_err(|_| SourceError::Deadline)?
+                .map_err(|_| SourceError::Internal)?
+        } else {
+            self.slot
+                .clone()
+                .try_acquire_owned()
+                .map_err(|error| match error {
+                    TryAcquireError::NoPermits => SourceError::Deadline,
+                    TryAcquireError::Closed => SourceError::Internal,
+                })?
+        };
+        let (reply, result) = oneshot::channel();
+        self.sender
+            .send(Box::new(move |source| {
+                // Hold the only permit until the blocking question really returns,
+                // even if its async caller timed out or was cancelled long ago.
+                if reply.is_closed() {
+                    return;
+                }
+                let answer = if Instant::now() >= deadline {
+                    Err(SourceError::Deadline)
+                } else {
+                    question(source, deadline)
+                };
+                drop(permit);
+                let _ = reply.send(answer);
+            }))
+            .map_err(|_| SourceError::Internal)?;
+        let answer = timeout_at(at, result)
+            .await
+            .map_err(|_| SourceError::Deadline)?
+            .map_err(|_| SourceError::Internal)?;
+        if Instant::now() >= deadline {
+            return Err(SourceError::Deadline);
+        }
+        answer
+    }
+}
