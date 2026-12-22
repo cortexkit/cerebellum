@@ -1,13 +1,15 @@
 //! Read-only Mail source and blocking worker for the one-address ability.
 
-// Continuing a list and the automation's check for new mail need the rest of
-// this interface, and no source that asks the real Mail exists yet.
+// The automation's check for new mail needs the rest of this interface, and no
+// source that asks the real Mail exists yet.
 #![allow(
     dead_code,
-    reason = "nothing outside tests starts a worker or continues a list yet"
+    reason = "nothing outside tests starts a worker or looks for new mail yet"
 )]
 
+pub(crate) mod cursor;
 mod id;
+mod list;
 pub(crate) mod page;
 pub(crate) mod reads;
 pub(crate) mod visible;
@@ -16,6 +18,8 @@ mod worker;
 
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(test)]
+mod list_tests;
 #[cfg(test)]
 mod reads_tests;
 #[cfg(test)]

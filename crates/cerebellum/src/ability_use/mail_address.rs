@@ -4,7 +4,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::{ability_grants::InvocationGuard, mail_address::reads::Request};
+use crate::{
+    ability_grants::InvocationGuard,
+    mail_address::{
+        cursor::GrantDigest,
+        reads::{Limits, Reader, Request},
+    },
+};
 
 use super::{refusal, Audit, Call, Failure};
 
@@ -41,14 +47,20 @@ async fn guarded(
         );
     }
     audit.mail_address = Some(Arc::clone(guard));
-    let call_end = call.deadline.map(tokio::time::Instant::into_std);
+    let reader = Reader {
+        worker,
+        address,
+        grant: GrantDigest::new(guard.agent_id(), address, guard.granted_at_ms()),
+        call_end: call.deadline.map(tokio::time::Instant::into_std),
+        limits: Limits::default(),
+    };
     // Dropping the read also gives up its place in front of Mail, so an ended
     // call or a permission taken away never starts another question.
     let result = tokio::select! {
         biased;
         _ = call.gate.watch_reply() => return Err(Failure::Stopped),
         reason = guard.wait_for_refusal() => return Err(reason.into()),
-        result = request.run(worker, address, call_end) => result,
+        result = request.run(&reader) => result,
     };
     guard.check()?;
     result.map_err(|error| Failure::Reply(error.reply()))

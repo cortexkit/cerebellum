@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::{
+    cursor::GrantDigest,
     fake::{FakeMail, Message, Question},
-    reads::Request,
+    reads::{Limits, Reader, Request},
     visible::ReadError,
     *,
 };
@@ -30,8 +31,18 @@ fn get(id: &Value) -> Request {
     }
 }
 
+fn reader(worker: &MailWorker) -> Reader<'_> {
+    Reader {
+        worker,
+        address: ADDRESS,
+        grant: GrantDigest::new("lin", ADDRESS, 1),
+        call_end: None,
+        limits: Limits::default(),
+    }
+}
+
 async fn run(worker: &MailWorker, request: Request) -> Result<Value, ReadError> {
-    request.run(worker, ADDRESS, None).await
+    request.run(&reader(worker)).await
 }
 
 fn dates(reply: &Value) -> Vec<i64> {
@@ -146,30 +157,15 @@ async fn one_failing_account_fails_the_list() {
 }
 
 #[tokio::test]
-async fn a_cursor_is_refused_before_mail_is_asked() {
-    let fake = FakeMail::new(vec![mail(1, 10)]);
-    let worker = MailWorker::start(fake.clone()).unwrap();
-    let request = Request::List {
-        cursor: Some("cursor".into()),
-        limit: 50,
-    };
-    let error = run(&worker, request).await.unwrap_err();
-    assert_eq!(
-        error.reply(),
-        json!({"outcome": "ability_args_invalid", "message": "the ability arguments are invalid"})
-    );
-    assert!(fake.questions().is_empty());
-}
-
-#[tokio::test]
 async fn a_call_leaves_time_to_reply_before_it_ends() {
     let fake = FakeMail::new(vec![mail(1, 10)]);
     let worker = MailWorker::start(fake.clone()).unwrap();
     let call_end = Instant::now() + Duration::from_millis(400);
-    let error = list(50)
-        .run(&worker, ADDRESS, Some(call_end))
-        .await
-        .unwrap_err();
+    let reader = Reader {
+        call_end: Some(call_end),
+        ..reader(&worker)
+    };
+    let error = list(50).run(&reader).await.unwrap_err();
     assert_eq!(error, ReadError::Source(SourceError::Deadline));
     assert!(
         fake.questions().is_empty(),

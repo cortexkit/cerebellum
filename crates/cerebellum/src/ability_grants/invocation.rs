@@ -53,6 +53,7 @@ pub(crate) struct InvocationGuard {
     store: Arc<AbilityGrants>,
     pair: Pair,
     stamp: Stamp,
+    granted_at_ms: u64,
     version: AbilityVersion,
     reach: AllowedReach,
     deadline: Option<Instant>,
@@ -77,6 +78,7 @@ impl InvocationGuard {
             store: Arc::clone(store),
             pair: Pair::from(row),
             stamp,
+            granted_at_ms: row.granted_at_ms,
             version,
             reach,
             deadline,
@@ -99,6 +101,15 @@ impl InvocationGuard {
 
     pub(crate) fn reach(&self) -> &AllowedReach {
         &self.reach
+    }
+
+    pub(crate) fn agent_id(&self) -> &str {
+        &self.pair.agent_id
+    }
+
+    /// When the person saved the row this call runs under.
+    pub(crate) fn granted_at_ms(&self) -> u64 {
+        self.granted_at_ms
     }
 
     /// `Ok(())` is live. Check at the point of use, not at admission to a queue.

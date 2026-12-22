@@ -21,7 +21,10 @@ use crate::{
     },
     test_support::HANG_GUARD,
 };
-use cerebellum_ability::package::{codemode_operation_name, HOST_BUILTINS};
+use cerebellum_ability::{
+    items::Address,
+    package::{codemode_operation_name, HOST_BUILTINS},
+};
 use subc_protocol::call_mode::CallMode;
 
 const ADDRESS: &str = "invoices@example.com";
@@ -105,6 +108,23 @@ impl Rig {
         reply
     }
 
+    /// From now on the route reads tool-result/v1.
+    fn declare_tool_result_reader(&self) {
+        let scope = self.f.planes.routes.get(CHANNEL, 1).unwrap().scope;
+        let mut facts = AcceptedBindFacts::from_bind(
+            &BindIdentity::new("ability-use-fixture", "session"),
+            principal("prefrontal"),
+            None,
+            Some(&[cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.to_string()]),
+            &RouteTarget::ToolProvider {
+                module_id: "cerebellum".into(),
+            },
+        )
+        .with_scope(scope);
+        facts.effective_capability_scope = Some(vec![ABILITY_USE_CAPABILITY.into()]);
+        self.f.planes.routes.insert(CHANNEL, 1, facts);
+    }
+
     async fn list(&self) -> Value {
         self.read("messages.list", json!({}), None).await
     }
@@ -177,19 +197,7 @@ async fn a_program_gets_the_result_object_of_both_operations() {
 async fn a_direct_call_shows_only_done_and_keeps_the_result_for_programs() {
     let Some(rig) = Rig::new() else { return };
     let plain = rig.list().await;
-    let scope = rig.f.planes.routes.get(CHANNEL, 1).unwrap().scope;
-    let mut facts = AcceptedBindFacts::from_bind(
-        &BindIdentity::new("ability-use-fixture", "session"),
-        principal("prefrontal"),
-        None,
-        Some(&[cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.to_string()]),
-        &RouteTarget::ToolProvider {
-            module_id: "cerebellum".into(),
-        },
-    )
-    .with_scope(scope);
-    facts.effective_capability_scope = Some(vec![ABILITY_USE_CAPABILITY.into()]);
-    rig.f.planes.routes.insert(CHANNEL, 1, facts);
+    rig.declare_tool_result_reader();
 
     let id = plain["result"]["items"][0]["id"].clone();
     for (action, input) in [
@@ -205,6 +213,72 @@ async fn a_direct_call_shows_only_done_and_keeps_the_result_for_programs() {
             _ => assert_eq!(structured["result"]["item"]["body"], "Fictional text."),
         }
     }
+}
+
+#[tokio::test]
+async fn a_list_continues_only_under_the_permission_it_began_with() {
+    let Some(rig) = Rig::new() else { return };
+    rig.mail
+        .replace((1..=3).map(|n| message(n, ADDRESS)).collect());
+    let listed = rig.read("messages.list", json!({"limit": 2}), None).await;
+    assert_eq!(listed["result"]["items"].as_array().unwrap().len(), 2);
+    let input = json!({"limit": 2, "cursor": listed["result"]["next_cursor"]});
+    let rest = rig.read("messages.list", input.clone(), None).await;
+    let items = rest["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{rest}");
+    assert_eq!(items[0]["subject"], "Fictional subject 1");
+    assert!(rest["result"].get("next_cursor").is_none());
+
+    change(&rig.grants(), Some(NEW_ADDRESS));
+    let asked = rig.mail.questions();
+    let refused = rig.read("messages.list", input, None).await;
+    assert_eq!(refused, crate::ability::args_invalid());
+    assert_eq!(rig.mail.questions(), asked);
+    let export = rig.f.planes.browser.journal_export_for_test().await;
+    assert!(!export.contains(listed["result"]["next_cursor"].as_str().unwrap()));
+}
+
+#[tokio::test]
+async fn a_list_of_the_largest_mails_never_becomes_too_large_a_result() {
+    let Some(rig) = Rig::new() else { return };
+    let entry = Address {
+        name: Some("n".repeat(300)),
+        address: "a".repeat(300),
+    };
+    rig.mail.replace(
+        (1..=50)
+            .map(|number| {
+                let mut message = message(number, ADDRESS);
+                let details = &mut message.full.details;
+                details.mail.to.extend(vec![entry.clone(); 255]);
+                details.mail.cc = vec![entry.clone(); 256];
+                details.subject = Some(format!("{number} {}", "s".repeat(20_000)));
+                message
+            })
+            .collect(),
+    );
+    rig.declare_tool_result_reader();
+    let mut numbers = Vec::new();
+    let mut input = json!({"limit": 50});
+    loop {
+        let reply = rig.read("messages.list", input.clone(), None).await;
+        let structured = &reply["structuredContent"];
+        assert!(
+            structured.get("outcome").is_none(),
+            "{}",
+            structured["outcome"]
+        );
+        for item in structured["result"]["items"].as_array().unwrap() {
+            let subject = item["subject"].as_str().unwrap();
+            numbers.push(subject.split_once(' ').unwrap().0.parse::<u64>().unwrap());
+        }
+        let Some(cursor) = structured["result"].get("next_cursor") else {
+            break;
+        };
+        assert!(numbers.len() < 50, "the last mail ends the list");
+        input["cursor"] = cursor.clone();
+    }
+    assert_eq!(numbers, (1..=50).rev().collect::<Vec<_>>());
 }
 
 #[tokio::test]

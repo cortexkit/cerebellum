@@ -1,0 +1,148 @@
+//! `messages.list`: a walk through all inboxes, newest first, over many calls.
+
+use std::collections::VecDeque;
+
+use cerebellum_ability::{mail_address::MailItem, page::MAX_PAGE_BYTES};
+use serde_json::{json, Value};
+
+use super::{
+    cursor,
+    page::{Direction, Entry, Page, PageQuery},
+    reads::{mail, Reader},
+    visible::{details, is_visible, ReadError},
+    MailKey, SourceError,
+};
+
+/// A page takes one question for its mails and at least one for the details of
+/// those that match.
+const PAGE_QUESTIONS: u32 = 2;
+
+/// One reply's items. `next_cursor` is left out only when no older mail is
+/// left, so a reply with few or no items can still have one.
+pub(super) async fn list(
+    reader: &Reader<'_>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<Value, ReadError> {
+    let mut after = cursor
+        .map(|cursor| cursor::decode(&reader.grant, cursor).ok_or(ReadError::InvalidCursor))
+        .transpose()?;
+    reader.check_state().await?;
+    let mut items = Items::new(limit);
+    let mut looked_at = 0;
+    loop {
+        let query = PageQuery {
+            direction: Direction::NewestFirst,
+            oldest_second: None,
+            newest_second: None,
+            after,
+            limit: reader.limits.page.min(reader.limits.scan - looked_at),
+        };
+        let page = reader.worker.page(query, reader.next_question()).await?;
+        let processed = take_matches(reader, &page, &mut items).await?;
+        let progress = page.progress(processed)?;
+        if progress.end {
+            return Ok(json!({"items": items.taken}));
+        }
+        after = progress.position;
+        looked_at += page.looked_at();
+        if processed < page.looked_at()
+            || looked_at >= reader.limits.scan
+            || !reader.has_time_for(PAGE_QUESTIONS)
+        {
+            // Every stop is behind a mail with a position or behind a whole
+            // page. Without a position the next call would start all over.
+            let after = after.ok_or(SourceError::Internal)?;
+            return Ok(json!({
+                "items": items.taken,
+                "next_cursor": cursor::encode(&reader.grant, after),
+            }));
+        }
+    }
+}
+
+/// Goes through the page mail by mail and takes the matches. Returns how many
+/// mails it passed: all of them, or those in front of the first match that
+/// didn't fit into this reply.
+async fn take_matches(
+    reader: &Reader<'_>,
+    page: &Page,
+    items: &mut Items,
+) -> Result<usize, SourceError> {
+    let entries = page.entries();
+    let matching = |entry: &Entry| -> Option<MailKey> {
+        match entry {
+            Entry::Readable(mail) if is_visible(mail, reader.address) => Some(mail.key.clone()),
+            _ => None,
+        }
+    };
+    let mut asked = false;
+    let mut found = VecDeque::new();
+    for (place, entry) in entries.iter().enumerate() {
+        if matching(entry).is_none() {
+            continue;
+        }
+        if items.room() == 0 {
+            return Ok(place);
+        }
+        if found.is_empty() {
+            // Only mails that went away since the page was read leave room for
+            // a second question about the same page.
+            if asked && !reader.has_time_for(1) {
+                return Ok(place);
+            }
+            asked = true;
+            let keys: Vec<_> = entries[place..]
+                .iter()
+                .filter_map(matching)
+                .take(items.room())
+                .collect();
+            let deadline = reader.next_question();
+            found = details(reader.worker, reader.address, &keys, deadline)
+                .await?
+                .into();
+        }
+        if let Some(found) = found.pop_front().flatten() {
+            if !items.take(mail(found.id, found.mail).into()) {
+                return Ok(place);
+            }
+        }
+    }
+    Ok(entries.len())
+}
+
+/// The items of one reply, within `limit` and the size every list keeps to.
+struct Items {
+    taken: Vec<MailItem>,
+    limit: usize,
+    /// The size of `taken` as a JSON array.
+    bytes: usize,
+}
+
+impl Items {
+    fn new(limit: usize) -> Self {
+        Self {
+            taken: Vec::new(),
+            limit,
+            bytes: "[]".len(),
+        }
+    }
+
+    fn room(&self) -> usize {
+        self.limit - self.taken.len()
+    }
+
+    /// False, and nothing changed, if the item would make the array too large.
+    fn take(&mut self, item: MailItem) -> bool {
+        let comma = usize::from(!self.taken.is_empty());
+        let size = serde_json::to_vec(&item)
+            .expect("a list item serializes")
+            .len();
+        if self.bytes + comma + size > MAX_PAGE_BYTES {
+            return false;
+        }
+        self.bytes += comma + size;
+        self.taken.push(item);
+        true
+    }
+}

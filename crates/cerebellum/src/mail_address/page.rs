@@ -5,6 +5,7 @@ use super::{InboxMail, MailKey, SourceError};
 
 /// A point in the order, not a reference to a mail that must still exist.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Position {
     pub received_second: i64,
     pub tie_breaker: [u8; 32],
