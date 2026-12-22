@@ -432,10 +432,11 @@ async fn flags_imported_while_the_query_waits_are_in_its_answer() {
 
 #[tokio::test]
 async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
-    use crate::private_content::format_tests::{Scratch, EMPTY_V4};
+    use crate::private_content::format_tests::Scratch;
+    use crate::private_content_marks_tests::FRESH_AND_V4;
     use crate::scope_watch::ScopeKey;
 
-    for action in [
+    let actions = [
         "different parent agent",
         "different child agent",
         "agentless parent",
@@ -444,9 +445,15 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
         "advance",
         "closed",
         "flag",
-    ] {
+    ];
+    for (seed, action) in actions
+        .into_iter()
+        .flat_map(|action| FRESH_AND_V4.map(|seed| (seed, action)))
+    {
         let scratch = Scratch::new();
-        fs::write(scratch.marks(), EMPTY_V4).unwrap();
+        if let Some(seed) = seed {
+            fs::write(scratch.marks(), seed).unwrap();
+        }
         let mut planes = Planes::new(Arc::new(HealthState::new()));
         planes.private_content = Arc::new(PrivateContent::open(scratch.marks()));
         planes
@@ -465,7 +472,12 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
                 )
                 .await;
         }
-        let before = fs::read(scratch.marks()).unwrap();
+        let before = if seed.is_some() || action != "flag" {
+            Some(fs::read(scratch.marks()).unwrap())
+        } else {
+            assert!(!scratch.marks().exists());
+            None
+        };
         let entorhinal = Entorhinal::with(Arc::new({
             let scope = Arc::clone(&planes.scopes);
             let routes = planes.routes.clone();
@@ -537,6 +549,8 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
             .await;
         planes.private_content.wait_for_writer().await;
         let disk = load(&scratch.marks()).unwrap().unwrap();
+        assert_eq!(disk.version, 4, "{action}");
+        assert!(disk.heads.is_empty() && disk.runs.is_empty(), "{action}");
         assert_eq!(entorhinal.asked_about(), [AGENT], "{action}");
         if matches!(action, "flag" | "closed") {
             assert_eq!(
@@ -552,7 +566,11 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
         } else {
             assert_eq!(text(&reply), ALL_SOURCES, "{action}");
             assert!(disk.sessions.heads.is_empty(), "{action}");
-            assert_eq!(fs::read(scratch.marks()).unwrap(), before, "{action}");
+            assert_eq!(
+                fs::read(scratch.marks()).unwrap(),
+                before.unwrap(),
+                "{action}"
+            );
             assert_eq!(
                 text(
                     &planes

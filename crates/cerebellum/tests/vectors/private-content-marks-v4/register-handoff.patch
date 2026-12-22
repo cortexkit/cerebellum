@@ -1,0 +1,10 @@
+diff --git a/crates/cerebellum/tests/support/private_content_marks.rs b/crates/cerebellum/tests/support/private_content_marks.rs
+--- a/crates/cerebellum/tests/support/private_content_marks.rs
++++ b/crates/cerebellum/tests/support/private_content_marks.rs
+@@ -8,3 +8,6 @@
+ use test_support::HANG_GUARD;
+
++#[path = "private_content_handoff.rs"]
++mod handoff;
++
+ const FIXTURE_AGENT: &str = "fixture-agent";

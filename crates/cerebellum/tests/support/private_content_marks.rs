@@ -9,6 +9,24 @@ use test_support::HANG_GUARD;
 
 const FIXTURE_AGENT: &str = "fixture-agent";
 const DAY: u64 = 24 * 60 * 60 * 1000;
+pub(crate) const EMPTY_V4_MARKS: &str = r#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#;
+pub(crate) const FRESH_AND_V4: [Option<&str>; 2] = [None, Some(EMPTY_V4_MARKS)];
+
+pub(crate) fn store_cases<T: Copy>(
+    cases: impl IntoIterator<Item = T>,
+) -> impl Iterator<Item = (Option<&'static str>, T)> {
+    cases.into_iter().flat_map(|case| {
+        [
+            None,
+            Some(r#"{"version":1,"scopes":{}}"#),
+            Some(r#"{"version":2,"heads":{},"runs":{}}"#),
+            Some(r#"{"version":3,"heads":{},"runs":{}}"#),
+            Some(EMPTY_V4_MARKS),
+        ]
+        .into_iter()
+        .map(move |seed| (seed, case))
+    })
+}
 
 #[path = "private_content_recorder.rs"]
 mod recorder;
@@ -739,7 +757,17 @@ async fn content_free_refusals_do_not_mark_a_known_live_scope() {
 /// marks all its runs.
 #[tokio::test]
 async fn run_marks_reach_their_head_and_its_other_runs() {
-    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let scratch = Scratch::new();
+    for scratch in [None, Some(&scratch)] {
+        check_sibling_inheritance(scratch).await;
+    }
+}
+
+async fn check_sibling_inheritance(scratch: Option<&Scratch>) {
+    let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    if let Some(scratch) = scratch {
+        planes.private_content = Arc::new(durable_store(scratch.path()));
+    }
     let first = run(&planes, "run-one", 2);
     let second = run(&planes, "run-two", 3);
     let head = first.codemode_head.as_ref().unwrap().scope.as_ref();
@@ -752,6 +780,10 @@ async fn run_marks_reach_their_head_and_its_other_runs() {
         json!({"state_text":"run app"}),
     )
     .await;
+    assert_eq!(
+        query(&planes, "head").await["sources"],
+        json!(["desktop_app"])
+    );
     assert_eq!(
         query_scopes(&planes, first_stamp, head).await["sources"],
         json!(["desktop_app"])
@@ -784,23 +816,36 @@ async fn run_marks_reach_their_head_and_its_other_runs() {
     assert!(document.0.contains(&"head".to_owned()), "{document:?}");
     assert!(document.1.contains(&"run-one".to_owned()), "{document:?}");
     assert!(!document.1.contains(&"run-two".to_owned()), "{document:?}");
+    if let Some(scratch) = scratch {
+        planes.private_content.wait_for_writer().await;
+        let disk = scratch.document();
+        assert_eq!(disk["version"], 4);
+        assert_eq!(disk["runs"], json!({}));
+        let refs: Vec<_> = disk["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["ref"].as_str().unwrap())
+            .collect();
+        assert_eq!(refs, ["head", "run-one"]);
+    }
 }
 
 /// A supervisor-verified link lets a routeless run's marks reach its head,
 /// and the head's other runs inherit those marks.
 #[tokio::test]
 async fn a_routeless_run_marks_its_verified_parent() {
-    for exact in [false, true] {
+    for (exact, seed) in [(false, None), (true, None), (true, Some(EMPTY_V4_MARKS))] {
         let scratch = Scratch::new();
         let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
         let head = head_stamp("named-head", FIXTURE_AGENT);
         let child = program_stamp("routeless-run", FIXTURE_AGENT, &head);
         let sibling = program_stamp("sibling-run", FIXTURE_AGENT, &head);
         let now = wall_clock_ms();
-        if exact {
-            scratch.seed_v4();
-        } else {
+        if !exact {
             std::fs::write(scratch.path(), json!({"version":3,"heads":{},"runs":{"routeless-run":{"desktop_app":{"at_ms":now,"agent_id":FIXTURE_AGENT}}}}).to_string()).unwrap();
+        } else if let Some(seed) = seed {
+            std::fs::write(scratch.path(), seed).unwrap();
         }
         planes.private_content = Arc::new(durable_store(scratch.path()));
         if exact {
@@ -808,6 +853,12 @@ async fn a_routeless_run_marks_its_verified_parent() {
                 .private_content
                 .mark_exact_at(&child, Retention::Run, Source::DesktopApp, now)
                 .await;
+            let before = scratch.document();
+            assert_eq!(before["version"], 4);
+            let sessions = before["sessions"].as_array().unwrap();
+            assert_eq!(sessions.len(), 1, "no head write before the paired query");
+            assert_eq!(sessions[0]["ref"], "routeless-run");
+            assert_eq!(sessions[0]["retention"], "run");
         }
         let expected = if exact {
             json!(["desktop_app"])
@@ -828,21 +879,31 @@ async fn a_routeless_run_marks_its_verified_parent() {
         assert_eq!(answer["sources"], expected);
         planes.private_content.wait_for_writer().await;
         let document = scratch.document();
+        assert_eq!(document["version"], 4);
+        assert_eq!(document["heads"], json!({}));
+        let parent = &document["sessions"][0];
+        assert_eq!(parent["owner"], "prefrontal");
+        assert_eq!(parent["ref"], "named-head");
+        assert_eq!(parent["scope_epoch"], 1);
+        assert_eq!(parent["retention"], "head");
         if exact {
-            assert_eq!(document["sessions"][0]["ref"], "named-head");
-            assert_eq!(
-                document["sessions"][0]["marks"]["desktop_app"]["agent_id"],
-                FIXTURE_AGENT
-            );
+            assert_eq!(parent["marks"]["desktop_app"]["agent_id"], FIXTURE_AGENT);
+            assert_eq!(parent["vetoes"], json!([]));
+            assert_eq!(document["runs"], json!({}));
+            assert_eq!(document["sessions"].as_array().unwrap().len(), 2);
         } else {
+            assert_eq!(parent["marks"], json!({}));
+            assert_eq!(parent["vetoes"].as_array().unwrap().len(), 1);
+            assert_eq!(parent["vetoes"][0]["agent_id"], FIXTURE_AGENT);
             assert_eq!(
-                document["heads"]["named-head"].as_object().unwrap().len(),
-                1
+                document["runs"],
+                json!({"routeless-run":{"desktop_app":{"at_ms":now,"agent_id":FIXTURE_AGENT}}})
             );
-            assert_eq!(
-                document["heads"]["named-head"]["unattributed"]["agent_id"],
-                FIXTURE_AGENT
-            );
+            let floor = cerebellum_core::format_floor::read_floors(
+                &scratch.path().with_file_name("format-floor.json"),
+            )
+            .unwrap();
+            assert_eq!(floor[private_content::PRIVATE_CONTENT_FORMAT.name], 4);
         }
         planes.private_content.shut_down_cleanly();
         let later = now + 24 * 60 * 60 * 1000 + 1;
@@ -931,7 +992,7 @@ async fn linked_parent_marks_a_run_without_a_cerebellum_route() {
 
 #[tokio::test]
 async fn an_omitted_or_substituted_linked_parent_cannot_receive_marks() {
-    for exact in [false, true] {
+    for (exact, seed) in [(false, None), (true, None), (true, Some(EMPTY_V4_MARKS))] {
         let scratch = Scratch::new();
         let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
         let head = head_stamp("actual-head", FIXTURE_AGENT);
@@ -940,10 +1001,10 @@ async fn an_omitted_or_substituted_linked_parent_cannot_receive_marks() {
         let child_tuple = exact_scope(&child);
         let substitute_tuple = exact_scope(&substitute);
         let now = wall_clock_ms();
-        if exact {
-            scratch.seed_v4();
-        } else {
+        if !exact {
             std::fs::write(scratch.path(), json!({"version":2,"heads":{"substitute-head":{"signed_in_site":now}},"runs":{"routeless-run":{"desktop_app":now}}}).to_string()).unwrap();
+        } else if let Some(seed) = seed {
+            std::fs::write(scratch.path(), seed).unwrap();
         }
         planes.private_content = Arc::new(durable_store(scratch.path()));
         if exact {
@@ -1070,11 +1131,7 @@ impl Scratch {
     }
 
     fn seed_v4(&self) {
-        std::fs::write(
-            self.path(),
-            br#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#,
-        )
-        .unwrap();
+        std::fs::write(self.path(), EMPTY_V4_MARKS).unwrap();
     }
 
     fn document(&self) -> Value {
@@ -1097,9 +1154,9 @@ impl Drop for Scratch {
 
 #[tokio::test]
 async fn marks_survive_reload_and_raise_the_format_floor() {
-    for version in [3, 4] {
+    for seeded_v4 in [false, true] {
         let scratch = Scratch::new();
-        if version == 4 {
+        if seeded_v4 {
             scratch.seed_v4();
         }
         let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
@@ -1118,40 +1175,19 @@ async fn marks_survive_reload_and_raise_the_format_floor() {
             json!(["person_browser"])
         );
         let rows = scratch.document();
-        if version == 4 {
-            assert_eq!(rows["heads"], json!({}));
-            let row = &rows["sessions"][0];
-            assert_eq!(
-                (
-                    &row["owner"],
-                    &row["ref"],
-                    &row["scope_epoch"],
-                    &row["retention"]
-                ),
-                (
-                    &json!("prefrontal"),
-                    &json!("durable"),
-                    &json!(1),
-                    &json!("head")
-                )
-            );
-            assert_eq!(row["marks"]["person_browser"]["agent_id"], FIXTURE_AGENT);
-        } else {
-            assert!(rows.get("sessions").is_none());
-            assert_eq!(
-                rows["heads"]["durable"]["person_browser"]["agent_id"],
-                FIXTURE_AGENT
-            );
-        }
+        assert_eq!(rows["version"], 4);
+        assert_eq!(rows["heads"], json!({}));
+        let row = &rows["sessions"][0];
+        assert_eq!(row["owner"], "prefrontal");
+        assert_eq!(row["ref"], "durable");
+        assert_eq!(row["scope_epoch"], 1);
+        assert_eq!(row["retention"], "head");
+        assert_eq!(row["marks"]["person_browser"]["agent_id"], FIXTURE_AGENT);
         planes.private_content.shut_down_cleanly();
         planes.private_content = Arc::new(durable_store(scratch.path()));
         assert_eq!(
             query(&planes, "durable").await["sources"],
-            if version == 4 {
-                json!(["person_browser"])
-            } else {
-                json!(ALL_SOURCES)
-            }
+            json!(["person_browser"])
         );
         let floor = cerebellum_core::format_floor::read_floors(
             &scratch.0.join("private-content/format-floor.json"),
@@ -1159,7 +1195,7 @@ async fn marks_survive_reload_and_raise_the_format_floor() {
         .unwrap();
         assert_eq!(
             floor.get(private_content::PRIVATE_CONTENT_FORMAT.name),
-            Some(&version)
+            Some(&4)
         );
         assert!(
             durable_formats::readable_formats().contains(&private_content::PRIVATE_CONTENT_FORMAT)
@@ -1188,20 +1224,31 @@ async fn legacy_private_content_mark_answers_for_the_current_prefrontal_session(
         let scratch = Scratch::new();
         if version == 4 {
             scratch.seed_v4();
+        } else {
+            std::fs::write(
+                scratch.path(),
+                json!({"version":3,"heads":{"rename-head":{"person_browser":{
+                    "at_ms":wall_clock_ms(),"agent_id":FIXTURE_AGENT
+                }}},"runs":{}})
+                .to_string(),
+            )
+            .unwrap();
         }
         let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
         planes.private_content = Arc::new(durable_store(scratch.path()));
         let mut stamp = scoped("rename-head", ScopeKind::Head).scope.unwrap();
         // Produce an old-spelling mark without leaving an old route bound.
         stamp.owner = principal("prefrontal-core").unwrap();
-        let old = facts("prefrontal-core").with_scope(Some(stamp.clone()));
-        reply(
-            &planes,
-            &old,
-            ReplyPlane::PersonBrowser,
-            json!({"state_text":"not stored"}),
-        )
-        .await;
+        if version == 4 {
+            let old = facts("prefrontal-core").with_scope(Some(stamp.clone()));
+            reply(
+                &planes,
+                &old,
+                ReplyPlane::PersonBrowser,
+                json!({"state_text":"not stored"}),
+            )
+            .await;
+        }
         let bytes = std::fs::read(scratch.path()).unwrap();
         planes.private_content.shut_down_cleanly();
         planes.private_content = Arc::new(durable_store(scratch.path()));
@@ -1530,10 +1577,14 @@ async fn a_stuck_write_releases_the_reply_at_its_deadline_and_fails_closed() {
         false
     );
     let document: Value = serde_json::from_slice(&std::fs::read(scratch.path()).unwrap()).unwrap();
-    assert!(
-        document["heads"]["second"].get("desktop_app").is_some(),
-        "the repair wrote the mark whose own write timed out: {document}"
-    );
+    assert!(document["heads"].get("second").is_none());
+    let second = &document["sessions"][0];
+    // The repair wrote the exact mark whose own write timed out.
+    assert_eq!(second["owner"], "prefrontal");
+    assert_eq!(second["ref"], "second");
+    assert_eq!(second["scope_epoch"], 1);
+    assert_eq!(second["retention"], "head");
+    assert_eq!(second["marks"]["desktop_app"]["agent_id"], FIXTURE_AGENT);
     // A write failed in this process, so even a clean shutdown leaves the
     // in-use marker and the next start answers everything marked.
     planes.private_content.shut_down_cleanly();
@@ -1624,22 +1675,34 @@ async fn a_corrupt_store_is_never_written_over_and_stays_marked() {
 /// mark it held: the retry merges before writing.
 #[tokio::test]
 async fn a_store_readable_on_retry_keeps_its_marks() {
-    for version in [3, 4] {
+    for (recovered_version, seed) in [(3, None), (4, None), (4, Some(EMPTY_V4_MARKS))] {
         let scratch = Scratch::new();
-        if version == 4 {
-            scratch.seed_v4();
+        if recovered_version == 3 {
+            std::fs::write(
+                scratch.path(),
+                json!({"version":3,"heads":{"earlier":{"person_browser":{
+                    "at_ms":wall_clock_ms(),"agent_id":FIXTURE_AGENT
+                }}},"runs":{}})
+                .to_string(),
+            )
+            .unwrap();
+        } else if let Some(seed) = seed {
+            std::fs::write(scratch.path(), seed).unwrap();
         }
         let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
         planes.private_content = Arc::new(durable_store(scratch.path()));
-        reply(
-            &planes,
-            &scoped("earlier", ScopeKind::Head),
-            ReplyPlane::PersonBrowser,
-            json!({"state_text":"private page"}),
-        )
-        .await;
+        if recovered_version == 4 {
+            reply(
+                &planes,
+                &scoped("earlier", ScopeKind::Head),
+                ReplyPlane::PersonBrowser,
+                json!({"state_text":"private page"}),
+            )
+            .await;
+        }
         planes.private_content.shut_down_cleanly();
         let good = std::fs::read(scratch.path()).unwrap();
+        let recovered: Value = serde_json::from_slice(&good).unwrap();
         std::fs::write(scratch.path(), b"not json").unwrap();
         planes.private_content = Arc::new(durable_store(scratch.path()));
         assert_eq!(planes.private_content.health(), "unreadable");
@@ -1666,40 +1729,35 @@ async fn a_store_readable_on_retry_keeps_its_marks() {
             query(&planes, "unmarked-live").await["private_content"],
             false
         );
-        assert_eq!(
-            query(&planes, "earlier").await["sources"],
-            if version == 4 {
-                json!(["person_browser"])
-            } else {
-                json!(ALL_SOURCES)
-            }
-        );
+        let earlier_sources = if recovered_version == 4 {
+            json!(["person_browser"])
+        } else {
+            json!(ALL_SOURCES)
+        };
+        assert_eq!(query(&planes, "earlier").await["sources"], earlier_sources);
         assert_eq!(
             query(&planes, "later").await["sources"],
             json!(["desktop_app"])
         );
         let document = scratch.document();
-        assert_eq!(document["version"], version);
-        if version == 4 {
-            assert_eq!(document["heads"], json!({}));
-            let later = &document["sessions"][1];
-            assert_eq!(later["owner"], "prefrontal");
-            assert_eq!(later["ref"], "later");
-            assert_eq!(later["scope_epoch"], 1);
-            assert_eq!(later["marks"]["desktop_app"]["agent_id"], FIXTURE_AGENT);
-            let mut next_epoch = head_stamp("later", FIXTURE_AGENT);
-            next_epoch.scope_epoch += 1;
-            assert_eq!(
-                query_scopes(&planes, &next_epoch, None).await["private_content"],
-                false
-            );
-        } else {
-            assert_eq!(
-                document["heads"]["later"]["desktop_app"]["agent_id"],
-                FIXTURE_AGENT
-            );
-            assert!(document.get("sessions").is_none());
+        assert_eq!(document["version"], 4);
+        assert_eq!(document["heads"], recovered["heads"]);
+        if recovered_version == 4 {
+            assert_eq!(document["sessions"][0], recovered["sessions"][0]);
+            assert_eq!(document["sessions"][0]["ref"], "earlier");
         }
+        let later = document["sessions"].as_array().unwrap().last().unwrap();
+        assert_eq!(later["owner"], "prefrontal");
+        assert_eq!(later["ref"], "later");
+        assert_eq!(later["scope_epoch"], 1);
+        assert_eq!(later["retention"], "head");
+        assert_eq!(later["marks"]["desktop_app"]["agent_id"], FIXTURE_AGENT);
+        let mut next_epoch = head_stamp("later", FIXTURE_AGENT);
+        next_epoch.scope_epoch += 1;
+        assert_eq!(
+            query_scopes(&planes, &next_epoch, None).await["private_content"],
+            false
+        );
         planes.private_content.shut_down_cleanly();
         let start = wall_clock_ms();
         planes.private_content = Arc::new(PrivateContent::open_at(scratch.path(), start));
@@ -1707,32 +1765,18 @@ async fn a_store_readable_on_retry_keeps_its_marks() {
         assert_eq!(query(&planes, "later").await["sources"], json!(ALL_SOURCES));
         let reopened = &planes.private_content;
         let after = start + DAY;
-        let later_sources = if version == 4 {
-            json!(["desktop_app"])
-        } else {
-            json!(ALL_SOURCES)
-        };
+        let later_sources = json!(["desktop_app"]);
         assert_eq!(
             reopened.answer_exact_at(&head_stamp("later", FIXTURE_AGENT), after)["sources"],
             later_sources
         );
         assert_eq!(
             reopened.answer_exact_at(&head_stamp("earlier", FIXTURE_AGENT), after)["sources"],
-            if version == 4 {
-                json!(["person_browser"])
-            } else {
-                json!(ALL_SOURCES)
-            }
+            earlier_sources
         );
-        let mut next_epoch = head_stamp("later", FIXTURE_AGENT);
-        next_epoch.scope_epoch += 1;
         assert_eq!(
             reopened.answer_exact_at(&next_epoch, after)["sources"],
-            if version == 4 {
-                json!([])
-            } else {
-                json!(ALL_SOURCES)
-            }
+            json!([])
         );
         assert_eq!(
             reopened.answer_exact_at(&head_stamp("unmarked-live", FIXTURE_AGENT), after)["sources"],
@@ -2480,9 +2524,11 @@ async fn replay_and_withdraw_renew_marks_for_the_receiving_scope() {
     use journal::call_records::{
         Begin, CallScope, DispatchEvidence, ReplayAction, ReplayTool, ScopeIdentity, Settlement,
     };
-    for withdraw in [false, true] {
+    for (seeded_v4, withdraw) in [(true, false), (true, true), (false, false), (false, true)] {
         let scratch = Scratch::new();
-        scratch.seed_v4();
+        if seeded_v4 {
+            scratch.seed_v4();
+        }
         let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
         planes.private_content = Arc::new(durable_store(scratch.path()));
         let original = run(&planes, "original-run", 2);
@@ -2549,6 +2595,9 @@ async fn replay_and_withdraw_renew_marks_for_the_receiving_scope() {
             }
         }
         let document = scratch.document();
+        assert_eq!(document["version"], 4);
+        assert_eq!(document["heads"], json!({}));
+        assert_eq!(document["runs"], json!({}));
         let rows = document["sessions"].as_array().unwrap();
         for (reference, retention) in [("head", "head"), ("original-run", "run")] {
             let row = rows.iter().find(|row| row["ref"] == reference).unwrap();
@@ -2628,25 +2677,58 @@ async fn a_failed_write_still_answers_marked_after_a_restart() {
     }
 }
 
-/// A process that ends without its shutdown teardown may have delivered marks
-/// it never wrote, so the next start answers everything marked for a day.
-#[tokio::test]
-async fn a_crash_after_successful_writes_still_answers_marked() {
-    for version in [3, 4] {
-        let scratch = Scratch::new();
-        if version == 4 {
-            scratch.seed_v4();
+async fn write_head_for_restart_test(scratch: &Scratch, planes: &mut Planes, seed: Option<u64>) {
+    match seed {
+        Some(4) => scratch.seed_v4(),
+        Some(3) => {
+            std::fs::write(
+                scratch.path(),
+                json!({"version":3,"heads":{"written":{"person_browser":{
+                    "at_ms":wall_clock_ms(),"agent_id":FIXTURE_AGENT
+                }}},"runs":{}})
+                .to_string(),
+            )
+            .unwrap();
         }
-        let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
-        planes.private_content = Arc::new(durable_store(scratch.path()));
+        None => {}
+        Some(other) => panic!("unsupported fixture version {other}"),
+    }
+    planes.private_content = Arc::new(durable_store(scratch.path()));
+    if seed == Some(3) {
+        // A bare-ref write exercises persistence without selecting v4.
+        planes
+            .private_content
+            .mark("legacy-control", Retention::Head, Source::SignedInSite)
+            .await;
+        assert_eq!(scratch.document()["version"], 3);
+    } else {
         reply(
-            &planes,
+            planes,
             &scoped("written", ScopeKind::Head),
             ReplyPlane::PersonBrowser,
             json!({"state_text":"private page"}),
         )
         .await;
-        assert_eq!(scratch.document()["version"], version);
+        let document = scratch.document();
+        assert_eq!(document["version"], 4);
+        assert_eq!(document["heads"], json!({}));
+        let row = &document["sessions"][0];
+        assert_eq!(row["owner"], "prefrontal");
+        assert_eq!(row["ref"], "written");
+        assert_eq!(row["scope_epoch"], 1);
+        assert_eq!(row["retention"], "head");
+        assert_eq!(row["marks"]["person_browser"]["agent_id"], FIXTURE_AGENT);
+    }
+}
+
+/// A process that ends without its shutdown teardown may have delivered marks
+/// it never wrote, so the next start answers everything marked for a day.
+#[tokio::test]
+async fn a_crash_after_successful_writes_still_answers_marked() {
+    for seed in [Some(3), Some(4), None] {
+        let scratch = Scratch::new();
+        let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
+        write_head_for_restart_test(&scratch, &mut planes, seed).await;
         assert!(marker(&scratch).exists());
         // No shutdown: the process died.
         let start = wall_clock_ms() + 2 * DAY;
@@ -2672,10 +2754,10 @@ async fn a_crash_after_successful_writes_still_answers_marked() {
         );
         assert_eq!(
             restarted.answer_exact_at(&written, start + DAY)["sources"],
-            if version == 4 {
-                json!(["person_browser"])
-            } else {
+            if seed == Some(3) {
                 json!(ALL_SOURCES)
+            } else {
+                json!(["person_browser"])
             }
         );
     }
@@ -2685,20 +2767,10 @@ async fn a_crash_after_successful_writes_still_answers_marked() {
 /// disk, and the next start answers normally.
 #[tokio::test]
 async fn a_clean_shutdown_removes_the_marker_and_answers_normally() {
-    for version in [3, 4] {
+    for seed in [Some(3), Some(4), None] {
         let scratch = Scratch::new();
-        if version == 4 {
-            scratch.seed_v4();
-        }
         let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
-        planes.private_content = Arc::new(durable_store(scratch.path()));
-        reply(
-            &planes,
-            &scoped("written", ScopeKind::Head),
-            ReplyPlane::PersonBrowser,
-            json!({"state_text":"private page"}),
-        )
-        .await;
+        write_head_for_restart_test(&scratch, &mut planes, seed).await;
         let teardown = ShutdownTeardown::new(&planes, None, None, None);
         teardown.run_or_join().await;
         assert!(!marker(&scratch).exists());
@@ -2711,10 +2783,10 @@ async fn a_clean_shutdown_removes_the_marker_and_answers_normally() {
         );
         assert_eq!(
             query(&planes, "written").await["sources"],
-            if version == 4 {
-                json!(["person_browser"])
-            } else {
+            if seed == Some(3) {
                 json!(ALL_SOURCES)
+            } else {
+                json!(["person_browser"])
             }
         );
     }

@@ -118,11 +118,17 @@ the interval, only flags that reached disk or were recorded again still apply.
 
 ## Reading and saving older files
 
-Opening a file does not convert it. On each save, the compatibility build
-uses the higher of the updated document's version and the minimum version
-recorded in `format-floor.json`. Imported or attributed flags require at
-least version 3. This build writes version 4 only if the existing document or
-the recorded minimum requires it. It refuses to write above version 4.
+Opening a file does not convert it. The first save that includes an exact
+session flag writes version 4. The service keeps older flags separate from
+exact session flags, even when both have the same reference. Older imports
+stored per-agent flags in version 3 of the marks file. Current imports
+activate these flags in the separate agent-data checkpoint and do not write
+the marks file.
+
+Neither this build nor its rollback reader lowers the document version or
+the minimum recorded in `format-floor.json`. The rollback reader writes
+version 4 only if the existing document or the recorded minimum requires it.
+Both builds refuse to write above version 4.
 
 The service records the minimum before replacing the file. An interrupted
 write can therefore leave version 3 data, or no file, with a minimum of 4.
