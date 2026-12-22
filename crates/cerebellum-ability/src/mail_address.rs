@@ -13,15 +13,13 @@ pub const MAX_MAIL_ADDRESS_BYTES: usize = 100;
 /// Whether `text` is one bare email address: at most
 /// [`MAX_MAIL_ADDRESS_BYTES`] of printable ASCII with exactly one `@`,
 /// something on both sides of it, and none of the characters that quote,
-/// separate or wrap addresses.
+/// separate or wrap addresses. An apostrophe is an ordinary character of an
+/// address.
 pub fn valid_mail_address(text: &str) -> bool {
     text.len() <= MAX_MAIL_ADDRESS_BYTES
         && text.bytes().all(|byte| {
             byte.is_ascii_graphic()
-                && !matches!(
-                    byte,
-                    b'"' | b'\'' | b',' | b';' | b'<' | b'>' | b'(' | b')' | b'\\'
-                )
+                && !matches!(byte, b'"' | b',' | b';' | b'<' | b'>' | b'(' | b')' | b'\\')
         })
         && text.split_once('@').is_some_and(|(local, domain)| {
             !local.is_empty() && !domain.is_empty() && !domain.contains('@')
@@ -48,6 +46,8 @@ mod tests {
             "a@b",
             "Ada.Lovelace+notes@Example.com",
             "x_y-z=!#$%&*/?^`{|}~@example.com",
+            // People have addresses with an apostrophe in their name.
+            "grace.o'neil@example.com",
             &longest,
         ] {
             assert!(valid_mail_address(valid), "{valid}");
@@ -77,7 +77,7 @@ mod tests {
         ] {
             assert!(!valid_mail_address(refused), "{refused:?}");
         }
-        for character in ['"', '\'', ',', ';', '<', '>', '(', ')', '\\'] {
+        for character in ['"', ',', ';', '<', '>', '(', ')', '\\'] {
             for refused in [
                 format!("a{character}b@example.com"),
                 format!("ab@example{character}.com"),

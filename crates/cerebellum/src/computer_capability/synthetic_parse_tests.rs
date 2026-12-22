@@ -1,4 +1,3 @@
-
 use super::*;
 
 const ALL_SYNTHETIC_KEYS: [SyntheticKey; 101] = [
