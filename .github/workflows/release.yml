@@ -35,7 +35,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
       - name: Fetch landed main
@@ -55,10 +55,10 @@ jobs:
       host_version: ${{ steps.version.outputs.host_version }}
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: '1.100.0'
       - name: Compare tag against the module crate version
@@ -88,12 +88,12 @@ jobs:
       signed_matrix: ${{ steps.inputs.outputs.signed_matrix }}
       signing_required: ${{ steps.inputs.outputs.signing_required }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.verify.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: '1.100.0'
       - name: Validate release inputs and select the matrix before any target builds
@@ -158,11 +158,11 @@ jobs:
             echo '::error::Missing or unconfigured release-signing environment (requires CEREBELLUM_RELEASE_SIGNING_READY=1 and only the v* tag policy)'
             exit 1
           fi
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.verify.outputs.commit }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: '1.100.0'
       - name: Build the signing tool
@@ -208,7 +208,7 @@ jobs:
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
       BRIDGE_REVIEW: ${{ fromJSON(needs.preflight.outputs.open_platforms)[matrix.os] }}
     steps: &build-steps
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.verify.outputs.commit }}
           fetch-depth: 0
@@ -218,10 +218,10 @@ jobs:
           GIT_CONFIG_COUNT: '1'
           GIT_CONFIG_KEY_0: core.autocrlf
           GIT_CONFIG_VALUE_0: 'false'
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.100.0-${{ matrix.target }}
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         if: runner.os == 'Windows'
         with:
           python-version: '3.13'
@@ -273,7 +273,10 @@ jobs:
 
       # Use the hosted runner's network for fresh, locked dependency downloads.
       # No private checkout credential belongs in the public release build.
+      # The hashes are kept as an output of this step, which later steps can read
+      # but not change.
       - name: Build attested release binaries
+        id: release-build
         shell: bash
         run: |
           if [[ -n "$BRIDGE_REVIEW" ]]; then
@@ -288,6 +291,8 @@ jobs:
           mkdir -- "$release_binaries"
           source scripts/release/clean-env.sh
           release_build --output-dir "$release_binaries"
+          program_hashes=$(bash scripts/release/program-hashes.sh record "$release_binaries")
+          printf 'program_hashes<<EOF\n%s\nEOF\n' "$program_hashes" >> "$GITHUB_OUTPUT"
           printf 'RELEASE_TOOLS_TARGET=%s/tools-target\nRELEASE_BINARIES=%s\n' \
             "$release_tmp" "$release_binaries" >> "$GITHUB_ENV"
 
@@ -342,6 +347,7 @@ jobs:
         env:
           SIGNING_READY: ${{ vars.CEREBELLUM_RELEASE_SIGNING_READY }}
           CEREBELLUM_RELEASE_SIGNING_KEY_PEM: ${{ github.event_name == 'push' && secrets.CEREBELLUM_RELEASE_SIGNING_KEY_PEM || '' }}
+          PROGRAM_HASHES: ${{ steps.release-build.outputs.program_hashes }}
         shell: bash
         run: |
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
@@ -357,6 +363,9 @@ jobs:
           while IFS= read -r line; do [[ -z "$line" ]] || printf '::add-mask::%s\n' "$line"; done <<< "$pem"
           suffix=
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          # Compare the answer too: Git Bash on Windows on Arm can end early with status 0.
+          checked=$(bash scripts/release/program-hashes.sh check "$RELEASE_BINARIES" "$PROGRAM_HASHES")
+          [[ "$checked" == unchanged ]] || { echo '::error::The programs were not checked against the build'; exit 1; }
           for signed in ck-cerebellum:cerebellum ck-cerebellum-native-host:host; do
             printf '%s\n' "$pem" | bash scripts/release/peer-signing.sh "$mode" "$PEER_TRAILER" \
               sign --key-list "$PEER_KEY_LIST" "$BRIDGE_PEER_KEY_ID" \
@@ -411,7 +420,7 @@ jobs:
       # Use one report for all downloads built on this target, including the
       # extension, which has no Cargo manifest of its own.
       - name: Generate third-party notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07 # untagged, 22 Dec 2026
         with:
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
           target: ${{ steps.shipped.outputs.target }}
@@ -464,6 +473,7 @@ jobs:
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
           SHIP_READERS: ${{ steps.shipped.outputs.readers }}
+          PROGRAM_HASHES: ${{ steps.release-build.outputs.program_hashes }}
         shell: bash
         run: |
           mkdir assets
@@ -476,6 +486,8 @@ jobs:
           # check below and scripts/stage.sh also ask.
           source scripts/release/clean-env.sh
           app_commands=$(release_build --app-commands-bound)
+          checked=$(bash scripts/release/program-hashes.sh check "$RELEASE_BINARIES" "$PROGRAM_HASHES")
+          [[ "$checked" == unchanged ]] || { echo '::error::The programs were not checked against the build'; exit 1; }
           for binary in "${binaries[@]}"; do
             entitlements=$(bash scripts/release/signing-inputs.sh entitlements "$app_commands" "$binary")
             bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/$binary" "assets/$binary-$PLATFORM.zip" \
@@ -534,7 +546,7 @@ jobs:
           fi
 
       - name: Check notices in the module ZIP
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07 # untagged, 22 Dec 2026
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -545,7 +557,7 @@ jobs:
 
       - name: Check notices in the native-host ZIP
         if: steps.shipped.outputs.host == 'yes'
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07 # untagged, 22 Dec 2026
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -556,7 +568,7 @@ jobs:
 
       - name: Check notices in the extension ZIP
         if: steps.shipped.outputs.host == 'yes'
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07 # untagged, 22 Dec 2026
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -567,7 +579,7 @@ jobs:
 
       - name: Check notices in the PIM helper ZIP
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07 # untagged, 22 Dec 2026
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -578,7 +590,7 @@ jobs:
 
       - name: Check notices in the FDA helper ZIP
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07 # untagged, 22 Dec 2026
         with:
           mode: check
           manifest-paths: ${{ steps.shipped.outputs.manifests }}
@@ -678,7 +690,7 @@ jobs:
           python -c 'import json, sys; print(json.dumps({"root": open(sys.argv[1]).read(), "key_list": open(sys.argv[2]).read()}))' \
             "$CK_BRIDGE_REHEARSAL_ROOT" "$PEER_KEY_LIST" > assets/bridge-rehearsal-keys.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}' && matrix.platform || format('platform-{0}-{1}', github.run_attempt, matrix.platform) }}
           path: assets/
@@ -704,11 +716,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.verify.outputs.commit }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: platform-${{ github.run_attempt }}-*
           path: platform-assets
@@ -755,7 +767,7 @@ jobs:
             '{$run_id, $run_attempt, $source_revision, $tag, $signing_key_id, $exempt, $open_platforms, $inventory, $executables, $rehearsal_keys}' \
             > candidate/candidate-manifest.json
           jq '{run_id, source_revision, open_platforms, inventory}' candidate/candidate-manifest.json >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-candidate-${{ github.run_attempt }}
           path: candidate/
@@ -770,7 +782,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ needs.verify.outputs.commit }}
           path: cerebellum
@@ -792,7 +804,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: assets
           merge-multiple: true
