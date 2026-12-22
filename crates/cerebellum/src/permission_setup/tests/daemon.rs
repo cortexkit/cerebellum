@@ -62,6 +62,8 @@ impl Connection {
             (frame.header.ty, frame.header.channel, frame.header.epoch),
             (FrameType::Request, 0, 0)
         );
+        // Only then can no other requester take the answer for its own.
+        assert!(crate::scope_watch::CorrelationRange::PermissionSetup.contains(frame.header.corr));
         frame
     }
 
