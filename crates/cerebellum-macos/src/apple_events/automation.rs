@@ -8,7 +8,7 @@ const EVENT_NOT_PERMITTED: i32 = -1743;
 const EVENT_WOULD_REQUIRE_CONSENT: i32 = -1744;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AutomationState {
+pub enum AutomationState {
     Allowed,
     Refused,
     Undecided,

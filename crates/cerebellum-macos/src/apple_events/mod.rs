@@ -1,7 +1,6 @@
 //! Apple Event Manager primitives for the typed app adapters.
 
 // Only Photoshop needs to read Automation state; Mail sends as before.
-#[allow(dead_code, reason = "The Photoshop adapter does not have commands yet")]
 pub(crate) mod automation;
 mod identity;
 pub(crate) mod native;

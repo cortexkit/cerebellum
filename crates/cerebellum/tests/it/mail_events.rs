@@ -23,6 +23,8 @@ const _: () = assert!(
 const NATIVE: &str = "crates/cerebellum-macos/src/apple_events/native.rs";
 const SWITCH: &str = "crates/cerebellum-macos/src/apple_events/mod.rs";
 const SEAM: &str = "crates/cerebellum-macos/src/apple_mail/mod.rs";
+const PHOTOSHOP: &str = "crates/cerebellum-macos/src/photoshop";
+const DICTIONARY: &str = "crates/cerebellum-macos/src/photoshop/dictionary.md";
 const ENTRY: &str = "crates/cerebellum/src/lib.rs";
 const BINARY: &str = "crates/cerebellum/src/main.rs";
 const DESK_CHECK: &str = "crates/cerebellum/src/ability_use/host_command/mail/desk.rs";
@@ -30,11 +32,13 @@ const DESK_CHECK: &str = "crates/cerebellum/src/ability_use/host_command/mail/de
 /// These tests call the module's opener to show that it does nothing.
 const OPENER_TESTS: &[&str] = &[
     "crates/cerebellum-macos/src/apple_mail/tests.rs",
+    "crates/cerebellum-macos/src/photoshop/tests.rs",
     "crates/cerebellum/src/ability_use/host_command/mail/native.rs",
 ];
 
 /// Known ways to script apps or check Automation permission: the script runner,
-/// the Foundation classes, Scripting Bridge and the Carbon calls.
+/// the Foundation classes, Scripting Bridge, the Carbon calls, and Photoshop's
+/// own commands that run a script or an action, by name and by code.
 const OTHER_ROUTES: &[&str] = &[
     "osascript",
     "NSAppleScript",
@@ -43,6 +47,10 @@ const OTHER_ROUTES: &[&str] = &[
     "SBApplication",
     "AESend",
     "AEDeterminePermissionToAutomateTarget",
+    "do javascript",
+    "DjxM",
+    "do action",
+    "DoAc",
 ];
 
 /// Everything the repository ships or runs. The extension's files and the
@@ -50,8 +58,8 @@ const OTHER_ROUTES: &[&str] = &[
 const SCANNED: &[&str] = &["crates", "scripts", "extension", "abilities"];
 
 /// The exact uses of those names, with how often each file has one. Apart from
-/// the shared adapter code, these are examples a person starts by hand that no
-/// build ships.
+/// the shared adapter code and the notes on Photoshop's dictionary, these are
+/// examples a person starts by hand that no build ships.
 const ALLOWED_ROUTES: &[(&str, &str, usize, &str)] = &[
     (
         NATIVE,
@@ -64,6 +72,30 @@ const ALLOWED_ROUTES: &[(&str, &str, usize, &str)] = &[
         "AEDeterminePermissionToAutomateTarget",
         2,
         "the declaration and the one checked read with prompting disabled",
+    ),
+    (
+        DICTIONARY,
+        "do javascript",
+        1,
+        "the list of commands that are never sent",
+    ),
+    (
+        DICTIONARY,
+        "DjxM",
+        1,
+        "the list of commands that are never sent",
+    ),
+    (
+        DICTIONARY,
+        "do action",
+        1,
+        "the list of commands that are never sent",
+    ),
+    (
+        DICTIONARY,
+        "DoAc",
+        1,
+        "the list of commands that are never sent",
     ),
     (
         "crates/cerebellum-macos/examples/observed_stage_cost.rs",
@@ -214,6 +246,55 @@ fn automation_is_read_only_while_open_and_never_prompts() {
         .find("AEDeterminePermissionToAutomateTarget(&target.0, WILDCARD, WILDCARD, 0)")
         .expect("the app-wide check with prompting disabled");
     assert!(checked < called);
+}
+
+/// Every code that the Photoshop module can put into a request, in the order of
+/// its source: what a request can name, the reading and the exporting event, the
+/// export's options, and "every document". A request that activates Photoshop,
+/// changes a document or a setting, or runs a script needs a code that isn't here.
+const PHOTOSHOP_CODES: &[&str] = &[
+    "docu", "pADc", "ID  ", "pnam", "prop", "core", "getd", "8BIM", "Expr", "kfil", "furl", "fltp",
+    "e643", "FmOp", "S4WC", "S4WB", "e006", "e013", "S4W2", "Qlty", "Trpc", "S4W9", "abso", "all ",
+    "indx",
+];
+
+#[test]
+fn photoshop_requests_use_a_fixed_set_of_codes_and_one_checked_send() {
+    let mut sources = Vec::new();
+    files(&workspace().join(PHOTOSHOP), &mut sources);
+    sources.retain(|file| is_rust(file) && !file.ends_with("tests.rs"));
+    sources.sort();
+    let names: Vec<_> = sources.iter().map(|file| relative(file)).collect();
+    let [adapter, replies, requests] = &names[..] else {
+        panic!("a new Photoshop source file needs the checks below: {names:?}");
+    };
+
+    let built = code(requests);
+    let codes: Vec<_> = built.split("b\"").skip(1).map(|rest| &rest[..4]).collect();
+    assert_eq!(codes, PHOTOSHOP_CODES);
+    assert_eq!(built.matches("Desc::event(").count(), 1);
+    // The only outside value is the private folder's path. No request has text.
+    assert!(!built.contains("Desc::text("));
+    assert!(!built.contains(".send("));
+    for other in [adapter, replies] {
+        let other = code(other);
+        for builder in ["Desc::", "code(", "b\""] {
+            assert!(!other.contains(builder), "{builder}");
+        }
+    }
+
+    let adapter = code(adapter);
+    assert_eq!(adapter.matches("send(pid,").count(), 1);
+    assert_eq!(adapter.matches(".send(ticks,").count(), 1);
+    let exchange = function_body(&adapter, "fn checked_exchange<");
+    let order = [
+        "if !same_process()",
+        "if !before()",
+        "limit(Instant::now())",
+        "send(limit)",
+    ]
+    .map(|step| exchange.find(step).expect(step));
+    assert!(order.is_sorted(), "{order:?}");
 }
 
 /// How often each file has one of [`OTHER_ROUTES`], inside longer names, macros
