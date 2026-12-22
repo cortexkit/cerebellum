@@ -389,7 +389,7 @@ fn replies(capability: ComputerCapability) -> Vec<Value> {
         synthetic_wire_envelope(json!({})),
         // These inline serving replies have no separate builder. The private-input
         // refusal is reserved for the platform authentication path as well.
-        json!({"outcome": "not_servable", "remedy": "this capability has no dispatch row; report it"}),
+        json!({"outcome": "not_servable", "remedy": "This build of the tool can't do this action. Repeating the call won't help. Ask the person to do this step."}),
         json!({"outcome": "private_input_auth_failed"}),
         // The config-file refusal and the fronting refusal have no builder
         // yet, so these stand in for them until they do.

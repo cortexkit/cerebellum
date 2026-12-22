@@ -1942,7 +1942,7 @@ where
         let Some(mut row) = self.keyboard_row(capability_id) else {
             return unposted(json!({
                 "outcome": "not_servable",
-                "remedy": "this capability has no dispatch row; report it",
+                "remedy": "This build of the tool can't do this action. Repeating the call won't help. Ask the person to do this step.",
             }));
         };
         if parsed.action_kind == ActionKind::MutateDurable {

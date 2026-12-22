@@ -86,8 +86,9 @@ their `remedy` distinguishes another debugger, a missing tab, a restricted page,
 an error page and an unknown Chrome rejection. Chrome also rejects the attach if
 any document in the tab is a browser page or belongs to another extension. If the
 tab itself shows an HTTP(S) page by then, that is a passing state
-(`page_changing`, `extension_frame`), and the remedy is to retry shortly. An unknown rejection quotes at most 200
-characters of Chrome's message. The attach deadline remains `attach_deadline`,
+(`page_changing`, `extension_frame`), and the remedy is to take a snapshot shortly. The remedy
+of an unknown rejection never quotes Chrome, whose text can hold an address;
+`chrome_message` keeps at most 200 characters of it inside the refusal JSON. The attach deadline remains `attach_deadline`,
 and its remedy names the 5-second deadline rather than suggesting DevTools is
 open. Refusal JSON also carries `attach_failure` (`rejection` or `deadline`) and
 `attach_reason`; cerebellum currently forwards only the reason and remedy.
@@ -838,8 +839,16 @@ epochs happen to coincide. Snapshot/ref scoping must also include route, tab,
 user-browser target and `connection_epoch` in cerebellum's user-browser adapter.
 
 Plan refusals use the bridge's `refused` message. Its `reason` string encodes JSON
-`{"reason":<machine reason>,"remedy":<human remedy>,...}`; stale/continuity failures
-say `read again`. The enclosing terminal frame carries prior-input and detach
+`{"reason":<machine reason>,"remedy":<human remedy>,...}`. `remedy` is present only
+when it says more than the reason: for every other reason cerebellum has one text
+in `crates/cerebellum/src/tool_result/refusal_text.rs`, and a test fails for a reason
+without one. Two reasons name their cause as one fixed word, never as Chrome's own
+text: `cdp_error` carries `cdp_cause` (the words are in `cdp-cause.mjs`; a failed plan
+command carries the same word as `cause` beside its `code` and `message`, and an
+`extension_error` that comes from Chrome carries `cdp_cause` too), and `cancelled`
+carries `cancel_cause` when an event ended the plan: `tab_closed`, `tab_left_group`,
+`tab_replaced`, `debugging_ended_by_person`, `debugger_detached` or `tabs_released`.
+The enclosing terminal frame carries prior-input and detach
 metadata; partial results are never returned on a plan refusal.
 
 ## Popup disposition and explicit limitation

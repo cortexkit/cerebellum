@@ -39,7 +39,7 @@ test("an unresolved observer port failure names the cause without sending the pr
   f.chrome.tabs.sendMessage = async () => { samples++; throw portClosed(); };
   await assert.rejects(f.run(f.input(read.interaction_epoch)), error => {
     assert.equal(error.reason, "observer_unavailable");
-    assert.match(error.detail.remedy, /message port closed/i);
+    assert.deepEqual(error.detail, { observer_problem: "port_closed" });
     return true;
   });
   assert.equal(samples, 2);

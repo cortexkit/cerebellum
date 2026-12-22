@@ -284,7 +284,7 @@ pub(crate) fn unsupported(reply: Value) -> Value {
         detail["ask_id"] = ask.clone();
     }
     json!({"outcome":"held_unsupported", "detail":detail,
-        "remedy":"this codemode step needs a person; the carrier cannot suspend until held-reply is supported"})
+        "remedy":"This step needs the person, and this program can't wait for them. Make this call directly, outside the program."})
 }
 
 #[derive(Debug, PartialEq, Eq)]

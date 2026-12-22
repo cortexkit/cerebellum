@@ -73,10 +73,10 @@ impl QueueRefusal {
 
     pub(crate) fn remedy(&self) -> &'static str {
         match self {
-            Self::WaitExpired => "an earlier action in this conversation is still running; nothing was dispatched for this call; retry",
+            Self::WaitExpired => "An earlier action in this conversation is still running, so this call wasn't started. Wait a few seconds, then call again.",
             Self::TargetBusy { reason: Some(_), .. } => crate::browser_session::HELD_INPUT_REMEDY,
-            Self::TargetBusy { reason: None, .. } => "a browser operation on this session is still running after its call ended; nothing was dispatched for this call; retry later, or close the session",
-            Self::CapacityExhausted { .. } => "every browser worker is busy, some possibly stuck; nothing was dispatched for this call; retry shortly",
+            Self::TargetBusy { reason: None, .. } => "An earlier action in this browser is still running, so this call wasn't started. Wait a few seconds, then call again. If it stays busy, call close and then launch.",
+            Self::CapacityExhausted { .. } => "Too many browser calls are still running, so this one wasn't started. Wait a few seconds, then call again.",
             _ => "the queued browser call ended before authorization or execution",
         }
     }
@@ -601,8 +601,8 @@ mod tests {
         let refusal = queued.await.unwrap().err().unwrap();
         assert_eq!(refusal, QueueRefusal::WaitExpired);
         assert_eq!(refusal.code(), "queue_wait_expired");
-        assert!(refusal.remedy().contains("nothing was dispatched"));
-        assert!(refusal.remedy().contains("retry"));
+        assert!(refusal.remedy().contains("this call wasn't started"));
+        assert!(refusal.remedy().contains("call again"));
         drop(holder);
         assert!(queue.is_empty(), "expired ticket must release its position");
         drop(drain_tx);
@@ -696,7 +696,7 @@ mod tests {
             assert!(body["remedy"]
                 .as_str()
                 .unwrap()
-                .contains("nothing was dispatched"));
+                .contains("this one wasn't started"));
             validate(capability, &body)
                 .unwrap_or_else(|error| panic!("{capability}: {error} in {body}"));
         }

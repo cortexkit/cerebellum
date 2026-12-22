@@ -10,7 +10,7 @@ fn indeterminate_click_reply(remedy: &str) -> Value {
 }
 
 const UNCONFIRMED_SELECTION_REMEDY: &str =
-    "Selection was attempted but could not be confirmed. Read the page again before repeating.";
+    "The option was chosen, but it couldn't be confirmed. Take a snapshot to see what is selected before you repeat it.";
 
 /// Copy only action metadata. Option values, download filenames and embedded
 /// diagnostics belong in the reply, not the durable journal.
@@ -527,7 +527,7 @@ impl BrowserPlane {
         let mut response = match drive_result {
             Ok(outcome) => self.click_reply(identity, outcome).await,
             Err(_) if key_attempted => indeterminate_click_reply(
-                "Read the page again before repeating; the key press may have taken effect.",
+                "The key press may have worked. Take a snapshot to see what happened before you repeat it.",
             ),
             Err(crate::browser_session::ClickDriveError::Intercepted(detail)) => {
                 return Err(BrowserError::Intercepted(detail));

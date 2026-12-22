@@ -2305,7 +2305,7 @@ async fn zoom_without_backend_identity_names_the_older_snapshot_without_retarget
     assert!(zoomed["remedy"]
         .as_str()
         .unwrap()
-        .contains("older snapshot without browser node identity"));
+        .contains("comes from an older snapshot"));
     assert!(zoomed.get("state_text").is_none(), "{zoomed}");
 }
 
@@ -2710,7 +2710,7 @@ async fn navigation_while_launch_is_pending_names_the_pending_launch() {
     assert_eq!(result["detail"]["reason_code"], "browser_launch_pending");
     assert_eq!(
         result["remedy"],
-        "poll status until the session is ready, then retry the browser action"
+        "The Fonso browser is still starting. Call status until it says ready, then call again."
     );
     assert!(plane.operation_log().await.is_empty());
 }

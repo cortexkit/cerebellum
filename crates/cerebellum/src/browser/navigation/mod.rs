@@ -7344,8 +7344,8 @@ mod tests {
         let remedy = reply["remedy"].as_str().unwrap();
         assert!(!remedy.contains("enclosing"), "{remedy}");
         assert!(
-            remedy.contains("frame")
-                && remedy.contains("classification cause")
+            remedy.contains("isn't on it any more")
+                && remedy.contains("Take a new snapshot")
                 && !remedy.contains("read grant"),
             "{remedy}"
         );

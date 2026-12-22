@@ -3,7 +3,7 @@ import { bounded, Refusal } from "./errors.mjs";
 const NON_BLOCKING = new Set(["WebSocket", "EventSource"]);
 
 export class SettleTabReadFailure extends Refusal {
-  constructor() { super("tab_not_in_agent_group", "hand the tab over using the Alfonso extension"); }
+  constructor() { super("tab_not_in_agent_group"); }
 }
 
 export function watchNetwork(chrome, target, includeDocuments = false) {

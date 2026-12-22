@@ -16,20 +16,19 @@ export function attachFailureKind(error) {
 export function attachRefusal(error, kind = attachFailureKind(error)) {
   const detail = { attach_failure: "rejection", attach_reason: kind };
   const remedies = {
-    another_debugger: "Chrome rejected the debugger attach: DevTools or another extension is debugging this tab. Close it, then read again.",
-    active_plan: "Chrome rejected the debugger attach while one of our plans is attached to this tab. Wait for that plan to finish, then read again.",
-    tab_gone: "Chrome rejected the debugger attach because the tab no longer exists. Read status and claim the tab again.",
-    page_changing: "Chrome rejected the debugger attach because this tab was still changing pages. Wait a few seconds, then retry.",
-    extension_frame: "Chrome rejected the debugger attach because another extension has a frame open in this page. Wait a few seconds, then retry. If it happens again, ask the person to close that extension's panel on the page.",
-    error_page: "Chrome rejected the debugger attach because this tab shows an error page. Open the site in a new tab with open_tab, or ask the person to reload this tab.",
-    restricted_page: "Chrome rejected the debugger attach because this page cannot be automated. Use a regular web page instead.",
+    another_debugger: "DevTools or another extension is debugging this tab, so this call couldn't use it. Ask the person to close it, then take a snapshot.",
+    active_plan: "Another call is still using this tab. Wait for that call to finish, then take a snapshot.",
+    tab_gone: "This tab no longer exists. Call status to see which tabs you can use.",
+    page_changing: "This tab was still changing pages. Wait a few seconds, then take a snapshot.",
+    extension_frame: "Another extension has a frame open in this page, so this call couldn't use it. Wait a few seconds, then take a snapshot. If it happens again, ask the person to close that extension's panel on the page.",
+    error_page: "This tab shows an error page, which can't be read or used. Open the site in a new tab with open_tab, or ask the person to reload this tab.",
+    restricted_page: "Chrome doesn't let extensions use this page. Use a regular web page instead.",
   };
   if (error instanceof Refusal && error.reason === "attach_deadline") {
-    return new Refusal("attach_deadline", `Chrome did not answer the debugger attach within ${DEADLINES.attach / 1000} seconds (the attach deadline). Read again.`, { attach_failure: "deadline", attach_reason: "timeout" });
+    return new Refusal("attach_deadline", `Chrome didn't connect to this tab within ${DEADLINES.attach / 1000} seconds. Take a snapshot to try once more. If that fails too, tell the person.`, { attach_failure: "deadline", attach_reason: "timeout" });
   }
   if (remedies[kind]) return new Refusal("debugger_busy", remedies[kind], detail);
-  // Attach errors describe Chrome's target or debugger state, not page content.
-  // Bound only the quoted message so the cause and next action remain complete.
+  // Chrome's text can hold an address, so the remedy never quotes it.
   const message = Array.from(chromeMessage(error)).slice(0, 200).join("");
-  return new Refusal("debugger_busy", `Chrome rejected the debugger attach: ${JSON.stringify(message)}. Read again.`, { ...detail, chrome_message: message });
+  return new Refusal("debugger_busy", "Chrome refused to connect to this tab, and its answer names no cause we know. Take a snapshot to try once more. If it is refused again, tell the person.", { ...detail, chrome_message: message });
 }

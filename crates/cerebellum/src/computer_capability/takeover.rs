@@ -1341,7 +1341,7 @@ where
             return json!({
                 "outcome": "dispatch_failed",
                 "reason": "no_dispatch_row",
-                "remedy": "this build has no dispatch row for the action; report it",
+                "remedy": "This build of the tool can't do this action. Repeating the call won't help. Ask the person to do this step.",
             });
         };
         let at_ms = clock.now().as_nanos() / 1_000_000;

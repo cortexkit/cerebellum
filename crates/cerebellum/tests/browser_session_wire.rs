@@ -3163,7 +3163,7 @@ async fn present_fronts_then_marks_human_in_control() {
     let blocked: Value = serde_json::from_slice(&blocked.body).unwrap();
     assert_eq!(blocked["outcome"], "human_in_control", "{blocked}");
     assert_eq!(
-        blocked["remedy"], "resume, then retry the browser action",
+        blocked["remedy"], "The person is using this page after you called present. Wait until they are done, then call resume before you act on it.",
         "{blocked}"
     );
     assert_eq!(
@@ -6811,7 +6811,7 @@ async fn a_call_on_a_quarantined_session_is_a_target_busy_result_recorded_refuse
         refusal["remedy"]
             .as_str()
             .unwrap()
-            .contains("nothing was dispatched"),
+            .contains("this call wasn't started"),
         "{refusal}"
     );
     let stored = String::from_utf8(storage.contents().unwrap()).unwrap();
@@ -10730,9 +10730,9 @@ async fn navigate_unanswered(method: &'static str, code: &str, sent: bool) {
     let remedy = reply["remedy"].as_str().unwrap();
     assert!(
         if sent {
-            remedy.contains("snapshot first")
+            remedy.contains("Take a snapshot")
         } else {
-            remedy.contains("Page.navigate was not sent")
+            remedy.contains("the navigation wasn't sent")
         },
         "{reply}"
     );

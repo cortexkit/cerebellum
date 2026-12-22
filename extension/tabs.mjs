@@ -37,8 +37,8 @@ const validLoad = load => Number.isInteger(load) && load >= 0 && load < LOADS;
 const loadPrefix = load => `t-${HANDLE_ALPHABET[load >> 5]}${HANDLE_ALPHABET[load & 31]}`;
 // A handle whose load number or record cannot be stored is never minted: a
 // handle without a durable record could later be minted again for another tab.
-const handleStorageFailed = () => new Refusal("extension_error", "the Alfonso extension could not record tab handles in Chrome storage; reload it in chrome://extensions");
-export const notInGroup = () => new Refusal("tab_not_in_agent_group", "hand the tab over using the Alfonso extension");
+const handleStorageFailed = () => new Refusal("extension_error", "The Alfonso extension could not record tab handles in Chrome storage. Ask the person to reload it in chrome://extensions, then call status.");
+export const notInGroup = () => new Refusal("tab_not_in_agent_group");
 
 export class AgentTabs {
   constructor(chrome, onWithdraw = () => {}, onAdopt = async () => {}, onReplace = onWithdraw) {
@@ -661,7 +661,7 @@ export class AgentTabs {
 
   async resolve(handle) {
     const pair = [...this.tabs].find(([, tab]) => tab.handle === handle);
-    if (!pair) throw new Refusal("unknown_tab", "use status to get an eligible tab handle");
+    if (!pair) throw new Refusal("unknown_tab");
     const [tabId, record] = pair;
     await this.eligible(tabId, record);
     if (this.tabs.get(tabId) !== record || record.handle !== handle) throw notInGroup();

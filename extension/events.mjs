@@ -70,6 +70,7 @@ export class BrowserEvents {
     });
     this.chrome.tabs.onRemoved.addListener(tabId => {
       if (this.agent.isGroupHintTab(tabId)) this.tabs.membershipHint();
+      this.agent.noteStop(tabId, "tab_closed");
       this.tabs.withdraw(tabId);
       for (const [windowId, active] of this.activeTabs) if (active === tabId) this.activeTabs.delete(windowId);
     });
@@ -80,6 +81,7 @@ export class BrowserEvents {
       if (this.agent.isGroupHintTab(removedTabId) || this.agent.isGroupHintTab(addedTabId)) this.tabs.membershipHint();
       for (const [windowId, active] of this.activeTabs) if (active === removedTabId) this.activeTabs.delete(windowId);
       if (this.tabs.replace(addedTabId, removedTabId, id => this.agent.claims.has(id), "tabs.onReplaced")) return;
+      this.agent.noteStop(removedTabId, "tab_replaced");
       this.tabs.withdraw(removedTabId);
       void this.tabs.reconcile("tabs.onReplaced").catch(error => this.handoverFailed(removedTabId, error));
     });
@@ -180,11 +182,13 @@ export class BrowserEvents {
     this.chrome.debugger.onEvent.addListener((source, method, params) => {
       if (method === "Page.downloadWillBegin") this.agent.noteClickDownload(source, params);
     });
-    this.chrome.debugger.onDetach.addListener(source => {
+    this.chrome.debugger.onDetach.addListener((source, reason) => {
       for (const state of this.agent.active) {
         if (state.tabId !== source.tabId || state.plan.action === "release_tab") continue;
         state.attached = false;
         if (!state.detaching) {
+          // The person can end every debugger session from the bar Chrome shows.
+          state.cancelCause ??= reason === "canceled_by_user" ? "debugging_ended_by_person" : "debugger_detached";
           state.cancelled = true;
           state.cancelWait?.();
           state.navigationGuard?.cancel();

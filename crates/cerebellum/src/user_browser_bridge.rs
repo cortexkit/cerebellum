@@ -166,13 +166,15 @@ pub struct ActionOutcome {
     pub remedy: Option<&'static str>,
 }
 
+pub(crate) const NOT_CONNECTED_REMEDY: &str = "The Alfonso extension in Chrome isn't connected, so the person's tabs can't be reached. Ask the person to check that Chrome is open and that the Alfonso extension is turned on in chrome://extensions. Then call status.";
+
 impl ActionOutcome {
     fn finish(&mut self, terminal: Terminal, reason: Option<Reason>) {
         self.terminal = terminal;
         self.reason = reason;
         self.remedy = match terminal {
-            Terminal::OutcomeUnknown => Some("The command may already have taken effect, so don't repeat it. Read the tab again."),
-            _ if reason == Some(Reason::NotConnected) => Some("Load the Alfonso extension in Chrome and connect its native host, then use open_tab or claim_tab."),
+            Terminal::OutcomeUnknown => Some("The command may already have taken effect, so don't repeat it. Take a snapshot of the tab to see what happened."),
+            _ if reason == Some(Reason::NotConnected) => Some(NOT_CONNECTED_REMEDY),
             _ => None,
         };
     }

@@ -1973,7 +1973,10 @@ async fn cold_snapshots_after_unsettled_navigation_refuse_empty_or_missing_ax_ch
         let (snapshot, cards) = fixture.snapshot(1, &tab, "allow_30m").await;
         assert!(cards.is_empty());
         assert_eq!(snapshot["reason"], "snapshot_not_ready", "{snapshot}");
-        assert_eq!(snapshot["remedy"], "read again");
+        assert!(snapshot["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("still loading"));
         assert!(snapshot.get("state_text").is_none());
         assert!(snapshot.get("snapshot_id").is_none());
         assert!(fixture.state.lock().unwrap().inputs.is_empty());
@@ -2200,15 +2203,15 @@ async fn classification_failure_is_quiet_until_input_uses_the_ref() {
         .await;
     assert_eq!(reply["reason"], "classification_unavailable", "{reply}");
     assert!(
-        reply["remedy"]
+        reply["detail"]["problem"]
             .as_str()
             .unwrap()
             .contains("target_not_in_document"),
         "{reply}"
     );
-    assert!(
-        reply["remedy"].as_str().unwrap().contains("snapshot"),
-        "{reply}"
+    assert_eq!(
+        reply["remedy"],
+        "The page changed, and this element isn't on it any more. No further input was sent. Take a new snapshot and use a ref from it. The old ref won't work again."
     );
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }
@@ -2405,11 +2408,11 @@ async fn observer_loss_after_a_delivered_click_reports_unknown_and_requires_a_fr
         assert!(clicked["remedy"]
             .as_str()
             .unwrap()
-            .contains("Do not repeat"));
+            .contains("Don't repeat it"));
         assert!(clicked["remedy"]
             .as_str()
             .unwrap()
-            .contains("message port closed"));
+            .contains("part of the page closed before it answered"));
         assert!(cards.is_empty());
         let sent = fixture.state.lock().unwrap().inputs.clone();
         assert_eq!(
@@ -2668,7 +2671,10 @@ async fn human_input_before_click_and_between_typing_steps_stops_all_further_inp
         assert_eq!(reply["reason"], "state_changed_by_person", "{reply}");
         if before {
             assert_eq!(reply["outcome"], "refused");
-            assert_eq!(reply["remedy"], "read again");
+            assert_eq!(
+                reply["remedy"],
+                "The page changed, or the person used it, after your last read. Take a new snapshot and act on what it shows now."
+            );
         } else {
             // Only the focus step ran before the person intervened; the text
             // itself was never inserted, and the remedy says so.
@@ -2893,7 +2899,7 @@ async fn own_success_and_refusal_bytes_match_omitted_and_explicit_own() {
     assert!(reply["remedy"]
         .as_str()
         .unwrap()
-        .contains("open_tab or claim_tab"));
+        .contains("use open_tab for a new tab or claim_tab"));
 }
 
 #[tokio::test]
@@ -4042,9 +4048,10 @@ async fn child_classification_failure_names_step_scheme_node_resolution_and_reme
         assert_eq!(reply["reason"], "classification_unavailable", "{reply}");
         assert_eq!(reply["detail"]["step"], "input.classify_flattened_document");
         let remedy = reply["remedy"].as_str().unwrap();
-        assert!(remedy.contains("frame_url_scheme=https"), "{reply}");
+        let problem = reply["detail"]["problem"].as_str().unwrap();
+        assert!(problem.contains("frame_url_scheme=https"), "{reply}");
         assert!(
-            remedy.contains(if missing {
+            problem.contains(if missing {
                 "node_resolved_in_capture=no"
             } else {
                 "node_resolved_in_capture=yes"
@@ -4052,14 +4059,24 @@ async fn child_classification_failure_names_step_scheme_node_resolution_and_reme
             "{reply}"
         );
         assert!(
-            remedy.contains(if missing {
+            problem.contains(if missing {
                 "target_not_in_document"
             } else {
                 "attributes_missing"
             }),
             "{reply}"
         );
-        assert!(remedy.contains("fresh frame-aware snapshot"));
+        // The agent reads what happened and what to do, not our diagnostic.
+        assert!(
+            remedy.contains(if missing {
+                "this element isn't on it any more"
+            } else {
+                "couldn't be checked what this element does"
+            }),
+            "{reply}"
+        );
+        assert!(remedy.contains("Take a new snapshot"), "{reply}");
+        assert!(!remedy.contains("node_resolved"), "{reply}");
         assert!(!reply.to_string().contains("private"));
         assert!(fixture.state.lock().unwrap().inputs.is_empty());
     }
@@ -4194,7 +4211,7 @@ async fn user_slow_type_and_hanging_last_plan_end_at_the_shared_action_deadline(
         assert_eq!(reply["detail"]["dispatched"], true);
         assert_eq!(
             reply["remedy"],
-            "The action may already have taken effect, so don't repeat it. Read the page again."
+            "The action may already have taken effect, so don't repeat it. Take a snapshot to see what happened."
         );
         assert_eq!(f.state.lock().unwrap().plan_count, 10);
         assert!(start.elapsed() >= Duration::from_millis(allowance));
@@ -4996,7 +5013,7 @@ async fn status_reports_an_outdated_or_newer_extension_before_any_action() {
     assert!(reply["remedy"]
         .as_str()
         .unwrap()
-        .contains("newer than this cerebellum"));
+        .contains("newer than Browser and Computer Use"));
     assert_eq!(
         reply["detail"]["extension_revision"],
         EXTENSION_REVISION + 1

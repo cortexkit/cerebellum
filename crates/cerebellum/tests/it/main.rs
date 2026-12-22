@@ -45,6 +45,7 @@ mod private_data_write_scan;
 mod profile_root_rebind;
 mod readers_review_binding;
 mod readers_review_inventory;
+mod refusal_texts;
 mod session_caller_admission;
 mod support;
 mod tests_never_headed;

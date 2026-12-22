@@ -1,4 +1,5 @@
 import { bounded, DEADLINES, Refusal, releaseUnconfirmed } from "./errors.mjs";
+import { cdpCause } from "./cdp-cause.mjs";
 import { NavigationBlock } from "./navigation-guard.mjs";
 import { EXTENSION_REVISION } from "./revision.mjs";
 
@@ -156,9 +157,14 @@ export class NativeBridge {
         await error.verifyCustody();
         error = error.report();
       }
+      let detail = error.detail ?? {};
+      // Chrome can say what happened to the tab only after the plan has stopped.
+      if (error.reason === "cancelled" && entry.state?.cancelCause) detail = { ...detail, cancel_cause: entry.state.cancelCause };
+      // An error without a reason comes from a Chrome call outside a plan step.
+      if (!error.reason) detail = { ...detail, cdp_cause: cdpCause(error) };
       // Every refusal carries the contract revision, so cerebellum can tell a
       // refusal from a mismatched extension apart from an ordinary one.
-      this.post(entry, { type: "refused", reason: JSON.stringify({ reason: error.reason ?? "extension_error", ...(error.detail ?? { remedy: "read again" }), extension_revision: EXTENSION_REVISION }), input_dispatched: entry.state?.input ?? false, detached: error.detached !== false });
+      this.post(entry, { type: "refused", reason: JSON.stringify({ reason: error.reason ?? "extension_error", ...detail, extension_revision: EXTENSION_REVISION }), input_dispatched: entry.state?.input ?? false, detached: error.detached !== false });
       this.end(entry);
       if (error.detached === false && this.epoch === entry.epoch) this.drop();
     } catch { if (this.epoch === entry.epoch) this.drop(); }
@@ -198,7 +204,7 @@ export class NativeBridge {
     } else {
       const text = JSON.stringify(result);
       const bytes = byteLength(text);
-      if (bytes > MAX_RESULT_BYTES) throw new Refusal("reply_too_large", "request a smaller snapshot or screenshot");
+      if (bytes > MAX_RESULT_BYTES) throw new Refusal("reply_too_large");
       this.post(entry, { type: "reply_start", bytes, input_dispatched: metadata.input_dispatched });
       let sequence = 0;
       for (const data of chunks(text)) {

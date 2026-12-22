@@ -28,6 +28,7 @@ mod url_privacy;
 mod user_result;
 pub(crate) use user_result::validate_user_browser_result;
 pub(crate) mod zoom;
+use crate::tool_result::refusal_text;
 use zoom::zoom_target;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -355,26 +356,27 @@ impl BrowserError {
                 "use browser_use present to hand sign-in or payment input to the person; resume afterward"
             }
             Self::InvalidRequest { field, reason_code: "unsupported_mode" } => return format!("{field} is not accepted in dom_full or ax mode. Use actionable mode or omit {field}."),
-            Self::NavigateNotReady { navigation_sent: false, .. } => "the setup step in detail.reason_code did not become ready before the deadline; Page.navigate was not sent; retry navigation when the browser is ready",
-            Self::NavigateNotReady { navigation_sent: true, .. } => "Page.navigate was sent but its response did not arrive before the deadline; navigation may have completed; snapshot first to inspect the current page, then retry only if needed",
+            Self::NavigateNotReady { navigation_sent: false, .. } => "The browser didn't get ready in time, so the navigation wasn't sent. Call navigate once more. If that fails too, call close and then launch.",
+            Self::NavigateNotReady { navigation_sent: true, .. } => "The navigation was sent, but Chrome didn't confirm it in time, so the page may still load. Take a snapshot to see what the tab shows before you navigate again.",
             Self::TypeNotReady(reason_code, command_sent) => return typing::type_not_ready_remedy(reason_code, *command_sent),
-            Self::CommandTimeout { .. } => "the CDP step in detail.step exceeded its deadline; let the page settle, then retry snapshot; if reads keep failing, use navigate to reload the page, or close then launch if the browser connection is unavailable; inspect the page before retrying input because earlier input may have reached it",
-            Self::CdpStepFailure { .. } | Self::ZoomStepFailure { .. } => "the CDP step in detail.step could not supply a valid response; let the page settle, then retry snapshot; if reads keep failing, use navigate to reload the page, or close then launch if the browser connection is unavailable; report detail.reason_code and detail.step if recovery fails; do not assume earlier input completed",
-            Self::InvalidRequest { .. } => {
-                "correct detail.field according to detail.reason_code, then resubmit the request"
+            Self::CommandTimeout { .. } => "Chrome didn't finish a step of this call in time. If the call clicked or typed, that may have worked, so don't repeat it yet. Take a snapshot to see what the page shows. If snapshots fail too, navigate to the page again, or call close and then launch.",
+            Self::CdpStepFailure { .. } | Self::ZoomStepFailure { .. } => "Chrome didn't carry out a step of this call. If the call clicked or typed, that may have worked, so don't repeat it yet. Take a snapshot to see what the page shows. If snapshots fail too, navigate to the page again, or call close and then launch. If that doesn't help, tell the person.",
+            Self::InvalidRequest { reason_code, .. } => {
+                refusal_text::for_code(reason_code)
+                    .unwrap_or("Correct the argument named below, then call again.")
             }
             Self::SeverityBelowFloor { .. } => {
-                "resubmit with detail.required as the severity; a grant must cover that severity for this target"
+                "The severity you gave is too low for this action. Call again with detail.required as the severity. The person's permission must cover it."
             }
-            Self::NoSession => "launch the browser, then retry the browser action",
+            Self::NoSession => "No Fonso browser is open. Call navigate with the page's address: it starts the browser.",
             Self::BrowserLaunchPending => {
-                "poll status until the session is ready, then retry the browser action"
+                "The Fonso browser is still starting. Call status until it says ready, then call again."
             }
-            Self::HumanInControl { .. } => "resume, then retry the browser action",
+            Self::HumanInControl { .. } => "The person is using this page after you called present. Wait until they are done, then call resume before you act on it.",
             Self::StaleSnapshot {
                 reason_code: "ref_from_older_snapshot",
             } => {
-                "this ref came from an older snapshot without browser node identity; omit zoom to read the current outline"
+                "This ref comes from an older snapshot and can't be used for zoom any more. Take a snapshot without zoom and use its refs."
             }
             Self::StaleSnapshot { reason_code: "classification_changed" } => {
                 crate::classification::CLASSIFICATION_CHANGED_REMEDY
@@ -391,14 +393,14 @@ impl BrowserError {
             Self::RefAmbiguous { .. } => {
                 "take a fresh snapshot and choose a ref that identifies exactly one current element"
             }
-            Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::TargetNotInDocument { .. }) => "the hit node is outside the classified document; take a fresh frame-aware snapshot; if its frame remains unavailable, report the missing frame classification cause",
-            Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::NotCaptured) => "take a new snapshot to capture target classification before clicking",
-            Self::ClassificationUnavailable(_) => "the browser could not supply complete DOM classification; retry a fresh snapshot after the page finishes loading; if it persists, report the named classification cause",
+            Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::TargetNotInDocument { .. }) => "The page changed, and this element isn't on it any more. Take a new snapshot and use a ref from it. The old ref won't work again.",
+            Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::NotCaptured) => "It isn't known yet what this element does. Take a new snapshot, then click a ref from it.",
+            Self::ClassificationUnavailable(_) => "It couldn't be checked what this element does, so it wasn't used. Take a new snapshot once the page has loaded, and use a ref from it. If it's refused again, tell the person.",
             Self::Intercepted(detail) if !detail["hit_role"].is_null() || !detail["hit_name"].is_null() => {
-                "the element described by detail.hit_role and detail.hit_name is at the click position; take a fresh snapshot and choose a ref with a clear click position"
+                "Something else lies over the element: detail.hit_role and detail.hit_name say what. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot."
             }
             Self::ElementIntercepted | Self::Intercepted(_) => {
-                "take a fresh snapshot and choose a ref that currently exposes a clickable position"
+                "Something else on the page lies over the element, for example a dialog, a banner or a menu. Take a snapshot to see what it is. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot."
             }
             Self::OutsideViewportAfterScroll { .. } => {
                 "take a fresh snapshot and choose a ref whose resolved point can enter the visual viewport"
@@ -415,7 +417,7 @@ impl BrowserError {
             // grant must cover is known here, and a retry re-runs selection,
             // whose refusal (if any) names the exact grant to open.
             Self::AuthorizationDenied { .. } => {
-                "retry the browser action; if it is refused again, follow that refusal's remedy"
+                "The person's permission changed while this call was starting, so nothing was done. Call again once. If it's refused again, that reply says what to ask for."
             }
             Self::AuthorizationNoGrantForAction {
                 attempted_origin,
@@ -440,7 +442,7 @@ impl BrowserError {
                 "navigate to an http or https URL allowed by browser policy"
             }
             Self::NavigationFailed { .. } => {
-                "inspect detail.error_text and choose a reachable destination or retry when that browser error is transient"
+                "Chrome couldn't open the page: see detail.error_text. Check the address. If it's right, the site may be down: tell the person."
             }
             Self::PageNavigatedDuringRead { .. } => {
                 "read the page again with snapshot or screenshot; if it stays on detail.live_origin, that read needs open_grant for detail.live_origin first"
@@ -449,13 +451,13 @@ impl BrowserError {
                 "take a snapshot to re-observe the page before depending on its current state"
             }
             Self::BrowserCrashed => {
-                "no caller remedy in v1: this module does not reconnect a crashed browser"
+                "The browser crashed. Call launch to start a new one, then navigate to the page again. If it crashes again on the same page, tell the person."
             }
             Self::Internal { .. } => {
-                "report this module failure with detail.reason_code and do not assume the action completed"
+                "This tool hit an internal error, so it isn't certain what was done. Take a snapshot before you act again. If the same call fails again, stop and tell the person, with the code below."
             }
             Self::SessionStateUnavailable => {
-                "no caller remedy: report this module failure with its stage; the browser session state is unreadable until the module restarts"
+                "The state of the browser can't be read until Browser and Computer Use restarts. Repeating the call won't help. Tell the person to restart it."
             }
             Self::FillRefused(refusal) => refusal.remedy(),
         }.into()
@@ -5158,7 +5160,11 @@ pub(crate) fn user_browser_result_schema(action: &str) -> Value {
                     closed_object(json!({"reason":string_schema()}), &["reason"]),
                     // A cdp_error refusal names the rejected plan command and
                     // Chrome's fixed error code and message, never page text.
-                    closed_object(json!({"method":string_schema(),"step":string_schema(),"code":integer_schema(),"message":string_schema()}), &["method","code","message"]),
+                    // cdp_cause is the extension's fixed word for that answer.
+                    closed_object(json!({"method":string_schema(),"step":string_schema(),"code":integer_schema(),"message":string_schema(),"cdp_cause":string_schema()}), &["method","code","message"]),
+                    // Which event ended a call, in the extension's fixed words.
+                    closed_object(json!({"cdp_cause":string_schema()}), &["cdp_cause"]),
+                    closed_object(json!({"cancel_cause":string_schema()}), &["cancel_cause"]),
                     // An extension_outdated or extension_newer refusal names
                     // the extension's contract revision (null when it sent
                     // none) and the one this build requires.
@@ -6715,19 +6721,19 @@ mod tests {
                     reason_code: "wrong_type",
                 },
                 "invalid_request",
-                "correct detail.field according to detail.reason_code, then resubmit the request",
+                "The argument named here has the wrong type, so nothing was done. Check its type in the tool description, then call again.",
             ),
             (
                 "no_session",
                 BrowserError::NoSession,
                 "no_session",
-                "launch the browser, then retry the browser action",
+                "No Fonso browser is open. Call navigate with the page's address: it starts the browser.",
             ),
             (
                 "browser_launch_pending",
                 BrowserError::BrowserLaunchPending,
                 "browser_launch_pending",
-                "poll status until the session is ready, then retry the browser action",
+                "The Fonso browser is still starting. Call status until it says ready, then call again.",
             ),
             (
                 "stale_snapshot",
@@ -6755,7 +6761,7 @@ mod tests {
                 "element_intercepted",
                 BrowserError::ElementIntercepted,
                 "element_intercepted",
-                "take a fresh snapshot and choose a ref that currently exposes a clickable position",
+                "Something else on the page lies over the element, for example a dialog, a banner or a menu. Take a snapshot to see what it is. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot.",
             ),
             (
                 "coordinates_out_of_bounds",
@@ -6810,7 +6816,7 @@ mod tests {
                 "authorization_denied",
                 BrowserError::AuthorizationDenied { reason: "no_grant" },
                 "authorization_denied",
-                "retry the browser action; if it is refused again, follow that refusal's remedy",
+                "The person's permission changed while this call was starting, so nothing was done. Call again once. If it's refused again, that reply says what to ask for.",
             ),
             (
                 "origin_scope",
@@ -6871,7 +6877,7 @@ mod tests {
                     classification_unavailable: None,
                 },
                 "invalid_request",
-                "resubmit with detail.required as the severity; a grant must cover that severity for this target",
+                "The severity you gave is too low for this action. Call again with detail.required as the severity. The person's permission must cover it.",
             ),
             (
                 "navigation_policy_rejected",
@@ -6887,7 +6893,7 @@ mod tests {
                     error_text: "net::ERR_NAME_NOT_RESOLVED".to_string(),
                 },
                 "navigation_failed",
-                "inspect detail.error_text and choose a reachable destination or retry when that browser error is transient",
+                "Chrome couldn't open the page: see detail.error_text. Check the address. If it's right, the site may be down: tell the person.",
             ),
             (
                 "page_navigated_during_read",
@@ -6922,7 +6928,7 @@ mod tests {
                 "browser_crashed",
                 BrowserError::BrowserCrashed,
                 "browser_crashed",
-                "no caller remedy in v1: this module does not reconnect a crashed browser",
+                "The browser crashed. Call launch to start a new one, then navigate to the page again. If it crashes again on the same page, tell the person.",
             ),
             (
                 "internal_error",
@@ -6930,7 +6936,7 @@ mod tests {
                     reason_code: JournalReasonCode::InternalFailure,
                 },
                 "internal_error",
-                "report this module failure with detail.reason_code and do not assume the action completed",
+                "This tool hit an internal error, so it isn't certain what was done. Take a snapshot before you act again. If the same call fails again, stop and tell the person, with the code below.",
             ),
         ];
         let plane = BrowserPlane::new();

@@ -39,7 +39,7 @@ test("another holder is never retried when the own-session detach probe rejects"
   await assert.rejects(f.fresh(), {
     reason: "debugger_busy",
     detail: {
-      remedy: "Chrome rejected the debugger attach: DevTools or another extension is debugging this tab. Close it, then read again.",
+      remedy: "DevTools or another extension is debugging this tab, so this call couldn't use it. Ask the person to close it, then take a snapshot.",
       attach_failure: "rejection", attach_reason: "another_debugger",
     },
   });
@@ -58,7 +58,7 @@ test("an attached active plan is never detached by a competing prepare", async (
       assert.equal(error.reason, "debugger_busy");
       assert.equal(error.detail.attach_reason, "active_plan");
       assert.equal(error.detail.attach_failure, "rejection");
-      assert.match(error.detail.remedy, /our plans.*Wait for that plan/);
+      assert.match(error.detail.remedy, /Another call.*Wait for that call/);
       return true;
     });
     assert.equal(calls(f, "detach").length, 0);
@@ -78,14 +78,14 @@ test("a busy rejection after the stale-own retry is not retried again", async ()
   assert.equal(calls(f, "detach").length, 1);
 });
 
-test("a missing tab attach rejection tells the caller to read status and claim again", async () => {
+test("a missing tab attach rejection tells the caller to look at status", async () => {
   for (const message of ["No tab with given id 2", "NO TAB WITH ID: 2."]) {
     const f = await setup();
     f.chrome.debugger.attach = async () => { throw new Error(message); };
     await assert.rejects(f.fresh(), {
       reason: "debugger_busy",
       detail: {
-        remedy: "Chrome rejected the debugger attach because the tab no longer exists. Read status and claim the tab again.",
+        remedy: "This tab no longer exists. Call status to see which tabs you can use.",
         attach_failure: "rejection", attach_reason: "tab_gone",
       },
     });
@@ -100,7 +100,7 @@ test("restricted page attach rejections say the page cannot be automated", async
     await assert.rejects(f.fresh(), {
       reason: "debugger_busy",
       detail: {
-        remedy: "Chrome rejected the debugger attach because this page cannot be automated. Use a regular web page instead.",
+        remedy: "Chrome doesn't let extensions use this page. Use a regular web page instead.",
         attach_failure: "rejection", attach_reason: "restricted_page",
       },
     });
@@ -110,8 +110,8 @@ test("restricted page attach rejections say the page cannot be automated", async
 
 test("an attach rejected while the tab shows a website says to retry, not to use another page", async () => {
   for (const [message, reason, remedy] of [
-    ["Cannot access a chrome:// URL", "page_changing", /still changing pages\. Wait a few seconds, then retry\.$/],
-    ["Cannot access a chrome-extension:// URL of different extension", "extension_frame", /another extension has a frame open.*Wait a few seconds, then retry\./],
+    ["Cannot access a chrome:// URL", "page_changing", /still changing pages\. Wait a few seconds, then take a snapshot\.$/],
+    ["Cannot access a chrome-extension:// URL of different extension", "extension_frame", /Another extension has a frame open.*Wait a few seconds, then take a snapshot\./],
   ]) {
     const f = await setup();
     f.chrome.tabData.get(2).url = "https://app.example/";
@@ -135,7 +135,7 @@ test("an attach rejected by an error page names a way out", async () => {
   await assert.rejects(f.fresh(), error => error.detail.attach_reason === "error_page" && /open_tab/.test(error.detail.remedy));
 });
 
-test("an unknown attach rejection quotes only a bounded Chrome message", async () => {
+test("an unknown attach rejection bounds Chrome's message and keeps it out of the remedy", async () => {
   const f = await setup();
   f.chrome.debugger.attach = async () => { throw new Error(`Unexpected Chrome failure\n${"x".repeat(400)}`); };
   await assert.rejects(f.fresh(), error => {
@@ -144,7 +144,8 @@ test("an unknown attach rejection quotes only a bounded Chrome message", async (
     assert.equal(error.detail.attach_reason, "unknown");
     assert.equal(error.detail.chrome_message.length, 200);
     assert.equal(error.detail.chrome_message.includes("\n"), false);
-    assert.equal(error.detail.remedy, `Chrome rejected the debugger attach: ${JSON.stringify(error.detail.chrome_message)}. Read again.`);
+    assert.match(error.detail.remedy, /names no cause we know/);
+    assert.doesNotMatch(error.detail.remedy, /Unexpected Chrome failure/);
     return true;
   });
   assert.equal(calls(f, "detach").length, 0);
@@ -156,7 +157,7 @@ test("a generic restricted-target rejection is not mistaken for a known forbidde
   await assert.rejects(f.fresh(), error => {
     assert.equal(error.detail.attach_reason, "unknown");
     assert.equal(error.detail.chrome_message, "Cannot attach to this target.");
-    assert.match(error.detail.remedy, /Chrome rejected.*"Cannot attach to this target\."\. Read again\.$/);
+    assert.match(error.detail.remedy, /names no cause we know/);
     return true;
   });
 });
@@ -170,7 +171,7 @@ test("the five second attach deadline reports no Chrome answer and cleans up a l
   const rejected = assert.rejects(result, {
     reason: "attach_deadline", detached: false,
     detail: {
-      remedy: "Chrome did not answer the debugger attach within 5 seconds (the attach deadline). Read again.",
+      remedy: "Chrome didn't connect to this tab within 5 seconds. Take a snapshot to try once more. If that fails too, tell the person.",
       attach_failure: "deadline", attach_reason: "timeout",
     },
   });
@@ -188,7 +189,7 @@ test("a pending attach refuses before calling Chrome with a cleanup remedy, not 
   const f = await setup();
   const gate = deferred();
   f.agent.pendingAttaches.add(gate.promise);
-  await assert.rejects(f.fresh(), { reason: "debugger_busy", detail: { remedy: "wait for debugger cleanup, then read again" } });
+  await assert.rejects(f.fresh(), { reason: "debugger_busy", detail: { remedy: "Chrome is still disconnecting from the previous call. Wait a few seconds, then take a snapshot." } });
   assert.equal(calls(f, "attach").length, 0);
 });
 

@@ -115,8 +115,8 @@ export class FrameGeometry {
     if (!root) throw new Refusal("frame_stale");
     if (scope) {
       const current = this.mappings.find(frame => frame.frame_id === scope.frame_id);
-      if (current?.unreadable_reason) throw new Refusal(`frame_${current.unreadable_reason}`, "read again");
-      if (!current || current.loader_id !== scope.loader_id || current.session_id !== scope.session_id) throw new Refusal("frame_stale", "read again");
+      if (current?.unreadable_reason) throw new Refusal(`frame_${current.unreadable_reason}`);
+      if (!current || current.loader_id !== scope.loader_id || current.session_id !== scope.session_id) throw new Refusal("frame_stale");
     }
     if (scope) point = await this.globalPoint(scope, point);
     const viewport = (await this.send(root, "Page.getLayoutMetrics", {})).cssVisualViewport;
@@ -124,7 +124,7 @@ export class FrameGeometry {
     let frame = root;
     let localPoint = point;
     for (let depth = 0; depth < 64; depth++) {
-      if (frame.unreadable_reason) throw new Refusal(`frame_${frame.unreadable_reason}`, "read again");
+      if (frame.unreadable_reason) throw new Refusal(`frame_${frame.unreadable_reason}`);
       const contextId = await this.world(frame);
       if (expected && frame.frame_id === scope.frame_id) {
         const objectId = await this.object(frame, contextId, expected.backendNodeId);
@@ -165,7 +165,7 @@ export class FrameGeometry {
         if (expected) throw new Refusal("element_intercepted");
         return { backendNodeId, frameId: frame.frame_id, frame_point: point };
       }
-      if (next.unreadable_reason) throw new Refusal(`frame_${next.unreadable_reason}`, "read again");
+      if (next.unreadable_reason) throw new Refusal(`frame_${next.unreadable_reason}`);
       localPoint = transformPoint(point, await this.geometry(frame, backendNodeId), true);
       if (next.session_id !== frame.session_id && next.session_id === scope?.session_id) {
         // Check the forward and reverse mappings agreed, but use the original

@@ -5,7 +5,7 @@ use base64::Engine as _;
 
 pub(super) const FRAME_RECTS: &str = "Extension.frameRects";
 const GEOMETRY_REMEDY: &str =
-    "Chrome could not verify the bounds of hidden embedded content. Read a text snapshot instead.";
+    "The page has embedded content that isn't approved, and Chrome couldn't say exactly where it is, so no screenshot was sent. Take a text snapshot instead.";
 
 fn geometry_unavailable() -> Value {
     let mut reply = refusal("screenshot_not_ready");

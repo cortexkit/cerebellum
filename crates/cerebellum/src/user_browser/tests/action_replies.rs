@@ -86,7 +86,7 @@ async fn user_click_reports_a_private_navigation_block_without_origin_or_retry_g
     assert_eq!(reply["reason"], "navigation_blocked", "{reply}");
     assert_eq!(
         reply["remedy"],
-        "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent."
+        "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent."
     );
     assert_eq!(reply["input_dispatched"], true, "{reply}");
     assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
