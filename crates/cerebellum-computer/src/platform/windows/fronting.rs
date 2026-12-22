@@ -1,7 +1,7 @@
 //! Windows foreground observations and HWND-bound activation.
 
 use super::app_state::windows;
-use super::identity::{frame_proof, frame_target_pid, FrameProof};
+use super::identity::{frame_proof, frame_target_pid, reprove_package, FrameProof, IDENTITY_BOUND};
 use super::picture::common_keys;
 use super::*;
 use cerebellum_windows::{
@@ -160,6 +160,16 @@ fn target_process(target: &ProcessGrant) -> Result<Arc<RetainedProcessHandle>, D
         .map_err(|_| {
             DriverError::Unsupported("Windows target process or input desktop unavailable")
         })
+}
+
+/// The target process for an input dispatch. The approval was matched against an
+/// earlier reading of this process, so a packaged program is proven again here,
+/// on the handle that the dispatch keeps until its last event.
+fn dispatch_process(target: &ProcessGrant) -> Result<Arc<RetainedProcessHandle>, DriverError> {
+    let process = target_process(target)?;
+    reprove_package(&process, Instant::now() + IDENTITY_BOUND)
+        .map_err(|_| DriverError::Unsupported("Windows target program could not be proven"))?;
+    Ok(process)
 }
 
 pub(super) fn snapshot(target: &ProcessGrant) -> Result<FrontingSnapshot, DriverError> {

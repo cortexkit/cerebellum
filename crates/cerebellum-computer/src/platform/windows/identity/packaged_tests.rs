@@ -7,11 +7,14 @@ struct Script {
     /// What the handle reports when it is read again, if not the same.
     handle_later: Option<Option<HandlePackage>>,
     registration: Registration,
-    /// What `QueryFullProcessImageNameW` reports.
-    image: String,
-    /// The long form `GetLongPathNameW` gives for a path; any other path has
-    /// no long form and fails to read.
-    long_names: Vec<(String, String)>,
+    /// The name recorded when the process started.
+    start: String,
+    /// The final name of the file that opening `start` finds.
+    program: String,
+    /// The final name of the registered install folder.
+    folder: String,
+    /// What opening `start` finds when it is opened again, if not the same.
+    program_later: Option<String>,
     logon: Result<(), PackageCheckError>,
     asked: Vec<&'static str>,
 }
@@ -20,6 +23,8 @@ const CALCULATOR_FULL_NAME: &str = "Microsoft.WindowsCalculator_11.2502.2.0_arm6
 const CALCULATOR_FAMILY: &str = "Microsoft.WindowsCalculator_8wekyb3d8bbwe";
 const CALCULATOR_FOLDER: &str =
     r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe";
+/// The kernel's name of [`CALCULATOR_FOLDER`].
+const CALCULATOR_NATIVE: &str = r"\Device\HarddiskVolume3\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe";
 const MICROSOFT: &str =
     "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US";
 
@@ -45,10 +50,11 @@ impl Script {
                 external_location: false,
                 mutable_location: false,
                 installed_path: CALCULATOR_FOLDER.into(),
-                effective_path: Some(CALCULATOR_FOLDER.into()),
             },
-            image: format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe"),
-            long_names: Vec::new(),
+            start: format!(r"{CALCULATOR_NATIVE}\CalculatorApp.exe"),
+            program: format!(r"{CALCULATOR_NATIVE}\CalculatorApp.exe"),
+            folder: CALCULATOR_NATIVE.into(),
+            program_later: None,
             logon: Ok(()),
             asked: Vec::new(),
         }
@@ -70,9 +76,15 @@ impl Script {
         script.registration.display_name = "Settings".into();
         script.registration.signature_kind = SIGNATURE_KIND_SYSTEM;
         script.registration.installed_path = r"C:\Windows\ImmersiveControlPanel".into();
-        script.registration.effective_path = Some(r"C:\Windows\ImmersiveControlPanel".into());
-        script.image = r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe".into();
+        script.folder = r"\Device\HarddiskVolume3\Windows\ImmersiveControlPanel".into();
+        script.runs(r"\Device\HarddiskVolume3\Windows\ImmersiveControlPanel\SystemSettings.exe");
         script
+    }
+
+    /// Run the program at `native`, whose name still finds the same file.
+    fn runs(&mut self, native: &str) {
+        self.start = native.into();
+        self.program = native.into();
     }
 
     fn run(&mut self) -> Result<Option<VerifiedPackage>, PackageCheckError> {
@@ -109,18 +121,32 @@ impl PackageReads for Script {
         Ok(self.registration.clone())
     }
 
-    fn image_path(&mut self) -> Result<String, PackageCheckError> {
-        self.asked.push("image_path");
-        Ok(self.image.clone())
+    fn start_name(&mut self) -> Result<String, PackageCheckError> {
+        self.asked.push("start_name");
+        Ok(self.start.clone())
     }
 
-    fn long_path(&mut self, path: &str) -> Result<String, PackageCheckError> {
-        self.asked.push("long_path");
-        self.long_names
-            .iter()
-            .find(|(short, _)| short == path)
-            .map(|(_, long)| long.clone())
-            .ok_or(PackageCheckError::Unreadable)
+    fn compare_program(
+        &mut self,
+        folder: &str,
+        start: &str,
+        compare: fn(&ProgramNames) -> Option<String>,
+    ) -> Result<Option<String>, PackageCheckError> {
+        assert_eq!(
+            Some(folder),
+            plain_drive_folder(&self.registration.installed_path)
+        );
+        assert_eq!(start, self.start);
+        let again = self.asked.contains(&"compare_program");
+        self.asked.push("compare_program");
+        Ok(compare(&ProgramNames {
+            start: start.into(),
+            program: match (&self.program_later, again) {
+                (Some(later), true) => later.clone(),
+                _ => self.program.clone(),
+            },
+            folder: self.folder.clone(),
+        }))
     }
 
     fn console_logon(&mut self) -> Result<(), PackageCheckError> {
@@ -134,13 +160,16 @@ fn refused(reason: PackageRefusal) -> Result<Option<VerifiedPackage>, PackageChe
 }
 
 /// Every reading a verified package takes, in order. None reads its files.
-const VERIFIED_READS: [&str; 8] = [
+const VERIFIED_READS: [&str; 11] = [
     "start_time",
     "handle_package",
     "start_time",
     "registration",
-    "image_path",
+    "start_name",
+    "compare_program",
     "console_logon",
+    "start_name",
+    "compare_program",
     "handle_package",
     "start_time",
 ];
@@ -158,6 +187,10 @@ fn a_store_package_in_windows_apps_is_verified_from_its_registration_alone() {
     assert_eq!(verified.publisher_display_name, "Microsoft Corporation");
     assert_eq!(verified.signature_kind, SIGNATURE_KIND_STORE);
     assert_eq!(verified.generation, 77);
+    assert_eq!(
+        verified.image_path,
+        format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe")
+    );
     assert_eq!(script.asked, VERIFIED_READS);
 }
 
@@ -368,113 +401,70 @@ fn image_outside() -> Result<Option<VerifiedPackage>, PackageCheckError> {
 fn a_program_started_under_the_package_identity_from_outside_its_folder_is_refused() {
     // `Invoke-CommandInDesktopPackage` gives any program the package's
     // identity; the registration and the handle then look like the real app.
-    for image in [
-        r"C:\Users\me\AppData\Local\Temp\lookalike.exe",
-        r"C:\Program Files\WindowsApps\Contoso.Other_1.0.0.0_x64__abcdefghjkmnp\CalculatorApp.exe",
-        r"D:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe\CalculatorApp.exe",
-        r"\\server\share\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe\CalculatorApp.exe",
-        r"\\?\UNC\server\share\CalculatorApp.exe",
-        r"CalculatorApp.exe",
-        // `..` would climb back out of the folder.
-        r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe\..\lookalike.exe",
+    for start in [
+        r"\Device\HarddiskVolume3\Users\me\AppData\Local\Temp\lookalike.exe",
+        &format!(r"{CALCULATOR_NATIVE}Evil\CalculatorApp.exe"),
+        &format!(r"{CALCULATOR_NATIVE}\CalculatorApp.exe").replace("Volume3", "Volume4"),
+        // A folder that another drive letter or a share calls `C:\...`.
+        &format!(
+            r"\Device\HarddiskVolume3\Users\me\fake-c{}\CalculatorApp.exe",
+            &CALCULATOR_FOLDER[2..]
+        ),
         // The folder itself is not a program inside it.
-        CALCULATOR_FOLDER,
-        // A dotless i folds to I only outside ASCII; a folder named this way
-        // is another folder.
-        r"C:\Program Fıles\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe\CalculatorApp.exe",
+        CALCULATOR_NATIVE,
     ] {
         let mut script = Script::calculator();
-        script.image = image.into();
-        assert_eq!(script.run(), image_outside(), "{image}");
-        assert!(!script.asked.contains(&"console_logon"), "{image}");
+        script.runs(start);
+        assert_eq!(script.run(), image_outside(), "{start}");
+        assert!(!script.asked.contains(&"console_logon"), "{start}");
     }
 }
 
 #[test]
-fn a_sibling_folder_that_shares_the_install_folders_name_as_a_prefix_is_outside() {
-    let mut script = Script::calculator();
-    script.image = format!(r"{CALCULATOR_FOLDER}Evil\CalculatorApp.exe");
-    assert_eq!(script.run(), image_outside());
-    let mut script = Script::calculator();
-    script.registration.effective_path = None;
-    script.registration.installed_path = r"C:\Apps\App".into();
-    script.image = r"C:\Apps\AppEvil\App.exe".into();
-    assert_eq!(script.run(), image_outside());
-}
-
-#[test]
-fn a_program_inside_the_install_folder_is_verified_in_every_spelling() {
-    for image in [
-        format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe"),
-        format!(r"{CALCULATOR_FOLDER}\Sub\Folder\Helper.exe"),
-        format!(r"\\?\{CALCULATOR_FOLDER}\CalculatorApp.exe"),
-        format!(r"\??\{CALCULATOR_FOLDER}\CalculatorApp.exe"),
-        format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe").to_lowercase(),
-        format!(r"{CALCULATOR_FOLDER}\\CalculatorApp.exe"),
+fn a_program_that_is_not_on_a_local_volume_is_refused_without_opening_it() {
+    for start in [
+        r"\Device\Mup\server\share\CalculatorApp.exe",
+        r"\\server\share\CalculatorApp.exe",
+        &format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe"),
     ] {
         let mut script = Script::calculator();
-        script.registration.effective_path = None;
-        script.image = image.clone();
-        assert!(matches!(script.run(), Ok(Some(_))), "{image}");
-        assert!(!script.asked.contains(&"long_path"), "{image}");
+        script.runs(start);
+        assert_eq!(script.run(), image_outside(), "{start}");
+        assert!(!script.asked.contains(&"compare_program"), "{start}");
     }
-    // A trailing separator on the recorded folder changes nothing.
-    let mut script = Script::calculator();
-    script.registration.installed_path = format!(r"{CALCULATOR_FOLDER}\");
-    script.registration.effective_path = None;
-    assert!(matches!(script.run(), Ok(Some(_))));
 }
 
 #[test]
-fn a_program_inside_the_effective_folder_is_verified() {
+fn a_link_to_the_real_program_at_the_lookalikes_place_is_refused() {
+    // The lookalike ran from the person's folder, which was then replaced by a
+    // link to the real one. Opening its start name now finds the real program.
     let mut script = Script::calculator();
-    script.registration.installed_path = r"C:\Program Files\WindowsApps\Elsewhere".into();
-    script.registration.effective_path = Some(CALCULATOR_FOLDER.into());
-    assert!(matches!(script.run(), Ok(Some(_))));
-    // Without the effective folder the same program is outside.
-    script = Script::calculator();
-    script.registration.installed_path = r"C:\Program Files\WindowsApps\Elsewhere".into();
-    script.registration.effective_path = None;
+    script.start = r"\Device\HarddiskVolume3\Users\me\link\CalculatorApp.exe".into();
     assert_eq!(script.run(), image_outside());
 }
 
 #[test]
-fn a_short_name_spelling_of_a_program_inside_the_folder_is_verified() {
-    let short = r"C:\PROGRA~1\WINDOW~1\MICROS~1.WIN\CalculatorApp.exe";
-    let mut script = Script::calculator();
-    script.image = format!(r"\\?\{short}");
-    script.long_names = vec![(
-        short.into(),
-        format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe"),
-    )];
-    assert!(matches!(script.run(), Ok(Some(_))));
-    assert!(script.asked.contains(&"long_path"));
-    // Short names on the recorded folder are read the same way.
-    let mut script = Script::calculator();
-    script.registration.installed_path = r"C:\PROGRA~1\WINDOW~1\MICROS~1.WIN".into();
-    script.registration.effective_path = None;
-    script.long_names = vec![(
-        r"C:\PROGRA~1\WINDOW~1\MICROS~1.WIN".into(),
-        CALCULATOR_FOLDER.into(),
-    )];
-    assert!(matches!(script.run(), Ok(Some(_))));
-    // A short name whose long form lies elsewhere is outside.
-    let mut script = Script::calculator();
-    script.image = r"C:\Users\me\LOOKAL~1\CalculatorApp.exe".into();
-    script.long_names = vec![(
-        script.image.clone(),
-        r"C:\Users\me\lookalike folder\CalculatorApp.exe".into(),
-    )];
-    assert_eq!(script.run(), image_outside());
+fn another_spelling_of_the_installed_program_is_refused() {
+    for start in [
+        r"\Device\HarddiskVolume3\PROGRA~1\WINDOW~1\MICROS~1.WIN\CalculatorApp.exe".to_owned(),
+        Script::calculator().start.to_lowercase(),
+    ] {
+        let mut script = Script::calculator();
+        script.start = start.clone();
+        assert_eq!(script.run(), image_outside(), "{start}");
+    }
 }
 
 #[test]
-fn an_unreadable_long_name_or_install_folder_is_unreadable() {
-    let mut script = Script::calculator();
-    script.image = r"C:\PROGRA~1\WINDOW~1\MICROS~1.WIN\CalculatorApp.exe".into();
-    assert_eq!(script.run(), Err(PackageCheckError::Unreadable));
-    assert!(!script.asked.contains(&"console_logon"));
-    for installed in ["", r"C:\", r"\\server\share\App", "relative"] {
+fn an_install_folder_that_is_not_a_plain_drive_path_is_unreadable() {
+    for installed in [
+        "",
+        r"C:\",
+        r"\\server\share\App",
+        r"\\?\C:\App",
+        r"\Device\HarddiskVolume3\App",
+        "relative",
+    ] {
         let mut script = Script::calculator();
         script.registration.installed_path = installed.into();
         assert_eq!(
@@ -482,18 +472,70 @@ fn an_unreadable_long_name_or_install_folder_is_unreadable() {
             Err(PackageCheckError::Unreadable),
             "{installed}"
         );
+        assert!(!script.asked.contains(&"compare_program"), "{installed}");
     }
+}
+
+#[test]
+fn a_program_that_moved_during_the_check_is_not_verified() {
+    let mut script = Script::calculator();
+    script.program_later = Some(format!(r"{CALCULATOR_NATIVE}\Moved.exe"));
+    assert_eq!(script.run(), Err(PackageCheckError::ProcessChanged));
 }
 
 #[test]
 fn the_install_folder_is_checked_after_the_registration_refusals() {
     // A program outside the folder in a package that is refused anyway gets
-    // the registration's own refusal, and its image is never read.
+    // the registration's own refusal, and its program is never opened.
     let mut script = Script::calculator();
     script.registration.external_location = true;
-    script.image = r"C:\Users\me\lookalike.exe".into();
+    script.runs(r"\Device\HarddiskVolume3\Users\me\lookalike.exe");
     assert_eq!(script.run(), refused(PackageRefusal::ExternalLocation));
-    assert!(!script.asked.contains(&"image_path"));
+    assert!(!script.asked.contains(&"start_name"));
+}
+
+#[test]
+fn the_check_before_an_action_makes_the_whole_proof_again() {
+    let mut script = Script::calculator();
+    assert_eq!(reprove_package(&mut script), Ok(()));
+    // Everything a verified package reads, except the console logon.
+    assert_eq!(
+        script.asked,
+        VERIFIED_READS
+            .into_iter()
+            .filter(|read| *read != "console_logon")
+            .collect::<Vec<_>>()
+    );
+
+    type Mutation = (fn(&mut Script), PackageCheckError);
+    let mutations: [Mutation; 4] = [
+        (
+            |script| script.runs(r"\Device\HarddiskVolume3\Users\me\lookalike.exe"),
+            PackageCheckError::Refused(PackageRefusal::ImageOutsidePackage),
+        ),
+        (
+            |script| script.registration.development_mode = true,
+            PackageCheckError::Refused(PackageRefusal::NotStoreSigned),
+        ),
+        (
+            |script| script.registration.status_ok = false,
+            PackageCheckError::Refused(PackageRefusal::StatusBad),
+        ),
+        (
+            |script| script.starts = vec![77, 77, 78],
+            PackageCheckError::ProcessChanged,
+        ),
+    ];
+    for (mutate, expected) in mutations {
+        let mut script = Script::calculator();
+        mutate(&mut script);
+        assert_eq!(reprove_package(&mut script), Err(expected));
+    }
+
+    // A classic program has no package to prove.
+    let mut script = Script::calculator();
+    script.handle = None;
+    assert_eq!(reprove_package(&mut script), Ok(()));
 }
 
 #[test]
@@ -521,7 +563,8 @@ fn a_failed_console_logon_check_ends_the_package_check() {
                 "handle_package",
                 "start_time",
                 "registration",
-                "image_path",
+                "start_name",
+                "compare_program",
                 "console_logon"
             ]
         );
@@ -603,39 +646,4 @@ fn a_frame_without_exactly_one_foreign_core_window_has_no_content_owner() {
     ] {
         assert_eq!(frame_content(10, &children), None, "{children:?}");
     }
-}
-
-#[test]
-fn only_the_system_frame_host_owns_a_frame() {
-    let windows = r"C:\Windows";
-    for image in [
-        r"C:\Windows\System32\ApplicationFrameHost.exe",
-        r"\\?\C:\Windows\System32\ApplicationFrameHost.exe",
-        r"c:\windows\system32\applicationframehost.exe",
-    ] {
-        assert!(frame_host_image(image, windows), "{image}");
-    }
-    assert!(frame_host_image(
-        r"D:\WinNT\System32\ApplicationFrameHost.exe",
-        r"D:\WinNT\"
-    ));
-    for image in [
-        r"C:\Users\me\AppData\Local\Temp\ApplicationFrameHost.exe",
-        r"C:\Windows\SysWOW64\ApplicationFrameHost.exe",
-        r"C:\Windows\System32\Sub\ApplicationFrameHost.exe",
-        r"C:\Windows\System32\ApplicationFrameHost.exe.evil.exe",
-        r"C:\WindowsEvil\System32\ApplicationFrameHost.exe",
-        r"D:\Windows\System32\ApplicationFrameHost.exe",
-        r"C:\Windows\System32\..\Temp\ApplicationFrameHost.exe",
-        r"\\server\share\Windows\System32\ApplicationFrameHost.exe",
-        "ApplicationFrameHost.exe",
-        "",
-    ] {
-        assert!(!frame_host_image(image, windows), "{image}");
-    }
-    // An unreadable Windows folder proves nothing.
-    assert!(!frame_host_image(
-        r"C:\Windows\System32\ApplicationFrameHost.exe",
-        ""
-    ));
 }

@@ -529,7 +529,7 @@ pub struct SpawnedImageReading {
     pub parent_identity: crate::FileIdentity,
 }
 
-fn process_native_path(process: BorrowedHandle<'_>) -> io::Result<String> {
+pub(crate) fn process_native_path(process: BorrowedHandle<'_>) -> io::Result<String> {
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
     // The caller retains the live process object and the buffer is writable.

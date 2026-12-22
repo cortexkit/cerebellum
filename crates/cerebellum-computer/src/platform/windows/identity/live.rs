@@ -4,9 +4,9 @@ use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, Unreadabl
 use cerebellum_windows::{
     desk_note, desk_step, desktop_window_numbers, direct_child_window_owners, file_change_time,
     file_identity, lock_image_file, retain_image_process, retain_process_handle_for_image,
-    system_windows_directory, window_identity_facts, window_owner, AuthenticodeFacts,
-    ChildWindowOwner, FileIdentity, ImageMappingReading, LockedImageFile, ProcessStartTime,
-    RetainedProcessHandle, SignerFields, WindowIdentityFacts,
+    window_identity_facts, window_owner, AuthenticodeFacts, ChildWindowOwner, FileIdentity,
+    ImageMappingReading, LockedImageFile, ProcessStartTime, RetainedProcessHandle, SignerFields,
+    WindowIdentityFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -25,6 +25,7 @@ mod console_logon;
 mod package;
 use super::packaged::{self, PackageRefusal};
 use console_logon::ConsoleLogon;
+pub(in crate::platform::windows) use package::reprove as reprove_package;
 
 /// Read a process's identity: a packaged process through the package check
 /// only, any other process through the classic executable checks. A package
@@ -729,19 +730,10 @@ fn frame_content_window(
         .ok_or(IdentityError::ReadingUnavailable)
 }
 
-/// Whether `pid` runs `System32\ApplicationFrameHost.exe` from the Windows
-/// folder. A reading that fails proves nothing and answers no.
+/// Whether `pid` runs Windows' own frame host.
 fn system_frame_host(pid: u32) -> bool {
-    let Ok(process) = retain_limited(pid) else {
-        return false;
-    };
-    let (Ok(image), Ok(windows)) = (process.image_path(), system_windows_directory()) else {
-        return false;
-    };
-    let (Some(image), Some(windows)) = (image.to_str(), windows.to_str()) else {
-        return false;
-    };
-    process.pid() == pid && packaged::frame_host_image(image, windows)
+    retain_limited(pid)
+        .is_ok_and(|process| process.pid() == pid && package::runs_system_frame_host(&process))
 }
 
 /// The process that owns what a top-level window shows. A frame is

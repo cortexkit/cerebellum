@@ -5,12 +5,13 @@ use super::{
 use crate::app_state::source::{
     ElementFacts, ElementHandle, ElementValue, RawElement, ReadBounds, ReadLimitsHit,
 };
+use crate::platform::windows::identity::{reprove_package, IDENTITY_BOUND};
 use crate::platform::windows::session_lock_state;
 use cerebellum_windows::{
     desk_note, desk_step, root_window_number, window_owner, RetainedProcessHandle, ScopedUia,
     UiaElementRef,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 const MAX_PATH: usize = 64;
 
@@ -261,6 +262,10 @@ impl<'a> UiWindow<'a> {
         if !self.safe_path(found)? || !self.enabled(found)? {
             return Err(ReadError::Unsupported);
         }
+        // The approval was matched against an earlier reading of this process.
+        // Prove the program again on the handle this action holds.
+        reprove_package(self.process, Instant::now() + IDENTITY_BOUND)
+            .map_err(|_| ReadError::NotInspectable)?;
         current(self.process, self.generation)?;
         self.confirm()
     }

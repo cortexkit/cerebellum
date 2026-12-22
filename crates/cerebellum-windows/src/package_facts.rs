@@ -27,10 +27,6 @@ pub struct PackageRegistrationFacts {
     /// `Package.Status.VerifyIsOK()`.
     pub status_ok: bool,
     pub installed_path: PathBuf,
-    /// `Package.EffectivePath`: where Windows runs the package from. It is
-    /// the install folder unless the package declares a mutable or external
-    /// location.
-    pub effective_path: Option<PathBuf>,
     /// `Package.MutablePath`, when the package declares one.
     pub mutable_path: Option<PathBuf>,
     /// The effective, machine and user external locations that are set.
@@ -117,7 +113,6 @@ fn registration_facts(package: &Package) -> io::Result<PackageRegistrationFacts>
             .and_then(|status| status.VerifyIsOK())
             .map_err(os_error)?,
         installed_path: PathBuf::from(text(package.InstalledPath())?),
-        effective_path: optional_path(package.EffectivePath())?,
         mutable_path: optional_path(package.MutablePath())?,
         external_paths,
     })

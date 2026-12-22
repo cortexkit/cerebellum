@@ -11,30 +11,6 @@ pub fn read_normalized_path_order(
     read_order_with(requested, observed, crate::profile_fs::path_order)
 }
 
-/// The long form of `path`: `GetLongPathNameW`, which replaces each 8.3
-/// short name in it with the directory entry's long name. It looks names up
-/// in their folders and reads no file's contents.
-#[cfg(windows)]
-pub fn long_path_name(path: &str) -> io::Result<String> {
-    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
-    if path.contains('\0') {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let input: Vec<u16> = path.encode_utf16().chain([0]).collect();
-    // The longest path Windows accepts, plus its terminator.
-    let mut wide = vec![0u16; 32_768];
-    // The input is NUL-terminated and the output buffer has the supplied capacity.
-    let len =
-        unsafe { GetLongPathNameW(input.as_ptr(), wide.as_mut_ptr(), wide.len() as u32) } as usize;
-    if len == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if len >= wide.len() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    String::from_utf16(&wide[..len]).map_err(io::Error::other)
-}
-
 fn read_order_with(
     requested: impl FnOnce() -> io::Result<String>,
     observed: impl FnOnce() -> io::Result<String>,

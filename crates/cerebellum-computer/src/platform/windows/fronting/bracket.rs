@@ -504,7 +504,7 @@ pub(in crate::platform::windows) fn run_native(
         return refuse(hooks, BracketStop::ObserverUnavailable);
     }
     let picture = matches!(&work, NativeWork::Read(_));
-    let retained = target_process(target)?;
+    let retained = dispatch_process(target)?;
     let end = Instant::now() + Duration::from_millis(bound);
     let candidates = windows::windows(&retained, target.pid, end)
         .map_err(|_| DriverError::Unsupported("Windows target windows unreadable"))?;

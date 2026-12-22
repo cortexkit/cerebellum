@@ -13,12 +13,12 @@ use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_SUCCESS};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, VOLUME_NAME_GUID,
+    VOLUME_NAME_NT,
 };
 use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
 
 use crate::RetainedProcessHandle;
 
@@ -48,7 +48,7 @@ const PATH_CAPACITY: usize = 32_768;
 
 #[derive(Debug)]
 pub enum ImageReadError {
-    QueryImage(u32),
+    StartName(std::io::Error),
     OpenImage(std::io::Error),
     FinalPath(u32),
     SystemDirectory(u32),
@@ -74,25 +74,24 @@ pub enum ImageReadError {
 pub struct OpenedProcessImage {
     file: File,
     final_path: PathBuf,
+    start_name: Option<String>,
 }
 
 impl OpenedProcessImage {
-    /// Query the retained process, then open the file Windows names. This does
-    /// not prove that the named file is the image already mapped in the process.
+    /// Open the file by the name Windows recorded when the process started, a
+    /// `\Device\...` name that no drive letter of this logon session can
+    /// redirect. This does not prove that the file is the image already mapped
+    /// in the process: another file or a link may be there by now. A caller
+    /// that relies on the path must compare [`Self::start_name`] with
+    /// [`Self::final_native_path`].
     pub fn open(process: &RetainedProcessHandle) -> Result<Self, ImageReadError> {
-        let path = measure_image_check("QueryFullProcessImageNameW", || {
-            let mut path = vec![0u16; PATH_CAPACITY];
-            let mut len = path.len() as u32;
-            // SAFETY: the process owns a live handle; path and len are writable.
-            let ok = unsafe {
-                QueryFullProcessImageNameW(process.raw_handle(), 0, path.as_mut_ptr(), &mut len)
-            };
-            if ok == 0 {
-                return Err(ImageReadError::QueryImage(last_error()));
-            }
-            checked_path(&path, len)
-        })?;
-        Self::open_path(&path)
+        let start = measure_image_check("QueryFullProcessImageNameW (native)", || {
+            process.native_start_name()
+        })
+        .map_err(ImageReadError::StartName)?;
+        let mut image = Self::open_path(Path::new(&format!(r"\\?\GLOBALROOT{start}")))?;
+        image.start_name = Some(start);
+        Ok(image)
     }
 
     /// Open a path for image readings without asserting it belongs to a process.
@@ -105,12 +104,28 @@ impl OpenedProcessImage {
                 .map_err(ImageReadError::OpenImage)
         })?;
         let final_path = final_path(&file)?;
-        Ok(Self { file, final_path })
+        Ok(Self {
+            file,
+            final_path,
+            start_name: None,
+        })
     }
 
     /// Return the normalized path read from the open file.
     pub fn final_path(&self) -> &Path {
         &self.final_path
+    }
+
+    /// The name recorded when the process started, when this image was opened
+    /// for a process.
+    pub fn start_name(&self) -> Option<&str> {
+        self.start_name.as_deref()
+    }
+
+    /// The normalized `\Device\...` name of the open file, in the same form as
+    /// [`Self::start_name`].
+    pub fn final_native_path(&self) -> std::io::Result<String> {
+        crate::identity::final_path(&self.file, VOLUME_NAME_NT)
     }
 
     /// Return the existing open file without reopening its path.

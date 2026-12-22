@@ -102,6 +102,23 @@ fn chrome_identity_requires_exact_subject_attributes_and_product() {
 }
 
 #[test]
+fn a_start_name_that_now_leads_elsewhere_is_not_the_started_program() {
+    let chrome = r"\Device\HarddiskVolume3\Program Files\Google\Chrome\Application\chrome.exe";
+    assert!(started_as_opened(chrome, chrome));
+    assert!(started_as_opened(
+        r"\Device\HarddiskVolume3\WINDOWS\system32\cmd.exe",
+        r"\Device\HarddiskVolume3\Windows\System32\cmd.exe"
+    ));
+    for start in [
+        r"\Device\HarddiskVolume3\Users\me\link\chrome.exe",
+        r"\Device\HarddiskVolume4\Program Files\Google\Chrome\Application\chrome.exe",
+        r"\Device\HarddiskVolume3\PROGRA~1\Google\Chrome\Application\chrome.exe",
+    ] {
+        assert!(!started_as_opened(start, chrome), "{start}");
+    }
+}
+
+#[test]
 #[ignore = "requires the disposable GitHub-hosted Windows signer fixtures"]
 fn native_fixture_chain() {
     let path = std::path::PathBuf::from(std::env::var_os("CK_TEST_SIGNED_PE").unwrap());

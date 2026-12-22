@@ -1,5 +1,8 @@
 pub use crate::platform::windows_principal::*;
 
+pub mod installed_program;
+#[cfg(test)]
+mod installed_program_tests;
 #[cfg(windows)]
 mod live;
 pub mod packaged;

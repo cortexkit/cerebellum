@@ -7,14 +7,17 @@
 //!
 //! A packaged app is trusted through Windows' own install records: the
 //! package identity Windows reports for the running process, the current
-//! user's registration of that package, and the path of the program the
-//! process runs. Its install files are never opened: Windows keeps the
-//! Store's `WindowsApps` folder unreadable to ordinary programs. Only a
-//! package that the Microsoft Store or Windows itself signed is accepted, so
-//! a program running as the person can't have registered it under a
-//! lookalike name. Registration alone is not enough, though: Windows lets
-//! any program be started under an installed package's identity, so the
-//! running program must also lie inside the package's install folder.
+//! user's registration of that package, and the name Windows recorded for the
+//! program when the process started. Its install files are never read: Windows
+//! keeps the Store's `WindowsApps` folder unreadable to ordinary programs, and
+//! lets them open the program only for its attributes. Only a package that
+//! the Microsoft Store or Windows itself signed is accepted, so a program
+//! running as the person can't have registered it under a lookalike name.
+//! Registration alone is not enough, though: Windows lets any program be
+//! started under an installed package's identity, so the running program must
+//! also lie inside the package's install folder. `installed_program` explains
+//! why that is decided on kernel names and never on drive paths.
+use super::installed_program::{on_local_volume, plain_drive_folder, ProgramNames};
 use super::Principal;
 
 /// `Windows.ApplicationModel.PackageSignatureKind.Store`.
@@ -27,7 +30,10 @@ pub const SIGNATURE_KIND_SYSTEM: i32 = 4;
 pub const FRAME_CLASS: &str = "ApplicationFrameWindow";
 /// The class of the app's own content window inside such a frame.
 pub const CORE_WINDOW_CLASS: &str = "Windows.UI.Core.CoreWindow";
-/// The program that draws those frames, in the Windows `System32` folder.
+/// The program that draws those frames, in the Windows `System32` folder. Any
+/// program can create a window of the frame's class and place another app's
+/// content window inside it, so a frame is attributed to the app it shows only
+/// when this program owns the frame.
 pub const FRAME_HOST_IMAGE: &str = "ApplicationFrameHost.exe";
 
 /// Why a packaged app that was found running cannot be used.
@@ -118,13 +124,11 @@ pub struct Registration {
     pub mutable_location: bool,
     /// `Package.InstalledPath`: the folder Windows installed the package to.
     pub installed_path: String,
-    /// `Package.EffectivePath`, when Windows reports one.
-    pub effective_path: Option<String>,
 }
 
 /// The readings the package check takes, in the order it needs them. A
-/// check that refuses stops before the next reading is taken. None of them
-/// reads the package's install files.
+/// check that refuses stops before the next reading is taken. Every reading of
+/// the process comes from one handle, and none reads the package's files.
 pub trait PackageReads {
     /// The process start time from the retained handle.
     fn start_time(&mut self) -> Result<u64, PackageCheckError>;
@@ -134,13 +138,18 @@ pub trait PackageReads {
     /// The current user's registration of `full_name`, from Windows'
     /// package manager.
     fn registration(&mut self, full_name: &str) -> Result<Registration, PackageCheckError>;
-    /// `QueryFullProcessImageNameW` on the retained handle: the path of the
-    /// program the process runs.
-    fn image_path(&mut self) -> Result<String, PackageCheckError>;
-    /// The long form of `path`, with every 8.3 short name replaced by its
-    /// long name. Asked only for a path with a name that may be a short
-    /// name.
-    fn long_path(&mut self, path: &str) -> Result<String, PackageCheckError>;
+    /// The name Windows recorded for the program when the process started,
+    /// from the retained handle: `\Device\HarddiskVolumeN\...`.
+    fn start_name(&mut self) -> Result<String, PackageCheckError>;
+    /// Open `folder` through the machine-wide drive letters and the program by
+    /// `start`, both for attributes only, and hand their final names to
+    /// `compare` while both are still open.
+    fn compare_program(
+        &mut self,
+        folder: &str,
+        start: &str,
+        compare: fn(&ProgramNames) -> Option<String>,
+    ) -> Result<Option<String>, PackageCheckError>;
     /// Confirm that the console's signed-in person is the one this process
     /// runs for, the same logon check every app's identity read takes.
     fn console_logon(&mut self) -> Result<(), PackageCheckError>;
@@ -155,6 +164,8 @@ pub struct VerifiedPackage {
     pub display_name: String,
     pub publisher_display_name: String,
     pub signature_kind: i32,
+    /// The running program, as a path below the registered install folder.
+    pub image_path: String,
     /// The process start time the whole check saw.
     pub generation: u64,
 }
@@ -179,137 +190,49 @@ fn full_name_family(full_name: &str) -> Option<String> {
         .then(|| format!("{name}_{publisher_id}"))
 }
 
-/// An absolute path on a drive letter, as the names a folder comparison
-/// needs.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct DrivePath {
-    /// The drive letter, upper-cased.
-    drive: char,
-    /// Every name after the drive's root, without empty names, so a trailing
-    /// separator or a doubled one changes nothing.
-    names: Vec<String>,
-}
-
-impl DrivePath {
-    /// Read `C:\…`, `\\?\C:\…` or `\??\C:\…`; the last two name the same file
-    /// as the first. Anything else (a UNC share, a device path, a relative
-    /// path, `.` or `..` names, `/` separators, or text a lossy conversion
-    /// replaced) is not compared at all, so it can never match.
-    fn parse(path: &str) -> Option<Self> {
-        let rest = path
-            .strip_prefix(r"\\?\")
-            .or_else(|| path.strip_prefix(r"\??\"))
-            .unwrap_or(path);
-        let mut chars = rest.chars();
-        let drive = chars.next().filter(char::is_ascii_alphabetic)?;
-        let rest = chars.as_str().strip_prefix(":\\")?;
-        if rest.contains(['/', '\u{FFFD}', '\0']) {
-            return None;
-        }
-        let names: Vec<String> = rest
-            .split('\\')
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if names.iter().any(|name| name == "." || name == "..") {
-            return None;
-        }
-        Some(Self {
-            drive: drive.to_ascii_uppercase(),
-            names,
-        })
-    }
-
-    /// The plain DOS spelling, for the long-name reading.
-    fn dos(&self) -> String {
-        let mut path = format!("{}:", self.drive);
-        for name in &self.names {
-            path.push('\\');
-            path.push_str(name);
-        }
-        if self.names.is_empty() {
-            path.push('\\');
-        }
-        path
-    }
-
-    /// Whether `self` is a file or folder strictly inside `folder`. Names are
-    /// compared whole, so `…\App` never contains `…\AppEvil\x.exe`. Case is
-    /// folded for ASCII letters only: folding more than Windows does could
-    /// make two different folders equal, while folding less can only refuse.
-    fn inside(&self, folder: &Self) -> bool {
-        self.drive == folder.drive
-            && !folder.names.is_empty()
-            && self.names.len() > folder.names.len()
-            && folder
-                .names
-                .iter()
-                .zip(&self.names)
-                .all(|(folder, name)| folder.eq_ignore_ascii_case(name))
-    }
-}
-
-/// `path` read as a drive path, with any 8.3 short names replaced by their
-/// long names. Only a name with a `~` can be a short name Windows made up,
-/// so a path without one is taken as it is and nothing more is read.
-fn long_drive_path<R: PackageReads>(
-    reads: &mut R,
-    path: &str,
-) -> Result<Option<DrivePath>, PackageCheckError> {
-    let Some(parsed) = DrivePath::parse(path) else {
-        return Ok(None);
-    };
-    if !parsed.names.iter().any(|name| name.contains('~')) {
-        return Ok(Some(parsed));
-    }
-    Ok(DrivePath::parse(&reads.long_path(&parsed.dos())?))
-}
-
-/// Whether the running program lies inside the package's install folder or
-/// the folder Windows runs it from. Windows gives any program the package's
-/// identity when it is started inside the package (for example with
-/// `Invoke-CommandInDesktopPackage`), so the identity alone does not prove
-/// that the package's own code is running. Both paths are Windows' own
-/// records; no file is opened.
-fn image_inside_package<R: PackageReads>(
+/// The path of the running program when it lies inside the package's install
+/// folder. Windows gives any program the package's identity when it is started
+/// inside the package (for example with `Invoke-CommandInDesktopPackage`), so
+/// the identity alone does not prove that the package's own code is running.
+/// Only the registered install folder counts.
+fn program_in_package<R: PackageReads>(
     reads: &mut R,
     registration: &Registration,
-) -> Result<bool, PackageCheckError> {
-    let image = reads.image_path()?;
-    let installed = long_drive_path(reads, &registration.installed_path)?
-        .filter(|folder| !folder.names.is_empty())
-        .ok_or(PackageCheckError::Unreadable)?;
-    let mut folders = vec![installed];
-    if let Some(effective) = registration.effective_path.as_deref() {
-        folders.extend(long_drive_path(reads, effective)?);
+) -> Result<Option<String>, PackageCheckError> {
+    let folder =
+        plain_drive_folder(&registration.installed_path).ok_or(PackageCheckError::Unreadable)?;
+    let start = reads.start_name()?;
+    if !on_local_volume(&start) {
+        return Ok(None);
     }
-    let Some(image) = long_drive_path(reads, &image)? else {
-        return Ok(false);
-    };
-    Ok(folders.iter().any(|folder| image.inside(folder)))
+    let below = reads.compare_program(folder, &start, |names| {
+        names.path_below_folder().map(str::to_owned)
+    })?;
+    Ok(below.map(|below| format!(r"{folder}\{below}")))
 }
 
-/// Verify a packaged process from Windows' own records, in the approved
-/// order:
+/// A process proven to run the installed package it claims.
+struct ProvenPackage {
+    generation: u64,
+    handle: HandlePackage,
+    family: String,
+    application: String,
+    registration: Registration,
+    image_path: String,
+}
+
+/// Prove that the process runs the installed package it claims to be:
 ///
 /// 1. the package identity from the retained handle, with the start time read
 ///    before and after it; the family the application id names must be the
 ///    full name's own family, publisher id included;
 /// 2. the current user's registration of that full name: signed by the Store
 ///    or Windows and not a developer-mode registration, a healthy status, no
-///    external location and no mutable folder; and the running program
-///    inside the registration's install folder;
-/// 3. the publisher, which the approval binds together with the family;
-/// 4. the console logon;
-/// 5. the handle's package identity read again and unchanged, and the same
-///    start time, so the process that was checked is the one acted on.
-///
-/// The family and publisher, never the display name, are what an approval
-/// is later matched against. Every action re-reads the process through this
-/// check. `Ok(None)` means the process has no package identity at all.
-pub fn verify_package<R: PackageReads>(
+///    external location and no mutable folder;
+/// 3. the running program inside the registration's install folder.
+fn prove_package<R: PackageReads>(
     reads: &mut R,
-) -> Result<Option<VerifiedPackage>, PackageCheckError> {
+) -> Result<Option<ProvenPackage>, PackageCheckError> {
     use PackageCheckError::{ProcessChanged, Refused, Unreadable};
 
     // 1. Identity from the handle, bracketed by the start time.
@@ -353,36 +276,89 @@ pub fn verify_package<R: PackageReads>(
     if registration.mutable_location {
         return Err(Refused(PackageRefusal::FilesWritable));
     }
-    if !image_inside_package(reads, &registration)? {
+
+    // 3. The program that runs is the package's own.
+    let Some(image_path) = program_in_package(reads, &registration)? else {
         return Err(Refused(PackageRefusal::ImageOutsidePackage));
-    }
+    };
+    let (family, application) = (family.to_owned(), application.to_owned());
+    Ok(Some(ProvenPackage {
+        generation,
+        handle,
+        family,
+        application,
+        registration,
+        image_path,
+    }))
+}
 
-    // 3. The publisher is part of the identity.
-    if registration.publisher.trim().is_empty() {
-        return Err(Unreadable);
+/// The same process, still running the same program of the same package. Read
+/// last, on the handle the proof was made on.
+fn require_unchanged<R: PackageReads>(
+    reads: &mut R,
+    proven: &ProvenPackage,
+) -> Result<(), PackageCheckError> {
+    if program_in_package(reads, &proven.registration)?.as_ref() != Some(&proven.image_path)
+        || reads.handle_package()?.as_ref() != Some(&proven.handle)
+        || reads.start_time()? != proven.generation
+    {
+        return Err(PackageCheckError::ProcessChanged);
     }
+    Ok(())
+}
 
-    // 4. The console logon.
+/// Verify a packaged process from Windows' own records: the proof that it runs
+/// the installed package it claims, the publisher, which the approval binds
+/// together with the family, and the console logon. Then the process is read
+/// again and must be unchanged, so the process that was checked is the one
+/// that is named.
+///
+/// The family and publisher, never the display name, are what an approval
+/// is later matched against. Every action re-reads the process through this
+/// check. `Ok(None)` means the process has no package identity at all.
+pub fn verify_package<R: PackageReads>(
+    reads: &mut R,
+) -> Result<Option<VerifiedPackage>, PackageCheckError> {
+    let Some(proven) = prove_package(reads)? else {
+        return Ok(None);
+    };
+    // The publisher is part of the identity.
+    if proven.registration.publisher.trim().is_empty() {
+        return Err(PackageCheckError::Unreadable);
+    }
     reads.console_logon()?;
-
-    // 5. The same process, still with the same package identity.
-    if reads.handle_package()?.as_ref() != Some(&handle) {
-        return Err(ProcessChanged);
-    }
-    if reads.start_time()? != generation {
-        return Err(ProcessChanged);
-    }
+    require_unchanged(reads, &proven)?;
+    let ProvenPackage {
+        generation,
+        family,
+        application,
+        registration,
+        image_path,
+        ..
+    } = proven;
     Ok(Some(VerifiedPackage {
         principal: Principal::Packaged {
-            family: family.to_owned(),
-            application: application.to_owned(),
+            family,
+            application,
         },
         publisher: registration.publisher,
         display_name: registration.display_name,
         publisher_display_name: registration.publisher_display_name,
         signature_kind: registration.signature_kind,
+        image_path,
         generation,
     }))
+}
+
+/// Prove the program again on the handle an action holds, right before the
+/// action. The approval was already matched against [`verify_package`]; this
+/// ties the process that is about to be acted on to the same proof. A process
+/// without a package identity has nothing to prove here.
+pub fn reprove_package<R: PackageReads>(reads: &mut R) -> Result<(), PackageCheckError> {
+    match prove_package(reads)? {
+        Some(proven) => require_unchanged(reads, &proven),
+        None => Ok(()),
+    }
 }
 
 /// The package principal a handle claims, for naming a refused package. It
@@ -393,24 +369,6 @@ pub fn claimed_principal(handle: &HandlePackage) -> Option<Principal> {
         family: family.to_owned(),
         application: application.to_owned(),
     })
-}
-
-/// Whether `image` is Windows' own frame host,
-/// `<windows_directory>\System32\ApplicationFrameHost.exe`. Any program can
-/// create a window of the frame's class and place another app's content
-/// window inside it, so a frame is attributed to the app it shows only when
-/// this program owns the frame.
-pub fn frame_host_image(image: &str, windows_directory: &str) -> bool {
-    let (Some(image), Some(windows)) =
-        (DrivePath::parse(image), DrivePath::parse(windows_directory))
-    else {
-        return false;
-    };
-    let depth = windows.names.len();
-    image.names.len() == depth + 2
-        && image.inside(&windows)
-        && image.names[depth].eq_ignore_ascii_case("System32")
-        && image.names[depth + 1].eq_ignore_ascii_case(FRAME_HOST_IMAGE)
 }
 
 /// One direct child window of a frame: its number, owner and class.

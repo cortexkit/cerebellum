@@ -2,9 +2,9 @@
 //!
 //! Every reading here comes from the retained process handle or from the
 //! current user's registration of the package that handle names, as Windows'
-//! package manager records it. The package's install files are never opened:
-//! Windows keeps the Store's `WindowsApps` folder unreadable to ordinary
-//! programs. The order of the checks and the refusals live in
+//! package manager records it. The package's install files are opened only for
+//! their attributes: Windows keeps the Store's `WindowsApps` folder unreadable
+//! to ordinary programs. The order of the checks and the refusals live in
 //! `identity::packaged`.
 
 use super::console_logon::ConsoleLogon;
@@ -12,13 +12,17 @@ use super::{
     current_generation, image_name, remaining, IdentityError, LiveIdentity, PackagePublisher,
     HELD_CATALOG_PROVEN,
 };
+use crate::platform::windows::identity::installed_program::{on_local_volume, ProgramNames};
 use crate::platform::windows::identity::packaged::{
-    claimed_principal, verify_package, HandlePackage, PackageCheckError, PackageReads, Registration,
+    claimed_principal, reprove_package, verify_package, HandlePackage, PackageCheckError,
+    PackageReads, Registration, FRAME_HOST_IMAGE,
 };
 use crate::platform::windows::identity::{protected_surface, shell_image};
 use cerebellum_windows::{
-    current_user_package_registration, desk_note, desk_step, long_path_name, RetainedProcessHandle,
+    current_user_package_registration, desk_note, desk_step, open_machine_folder, open_native_file,
+    system_windows_directory, RetainedProcessHandle,
 };
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Read and verify the package identity of `limited`. `Ok(None)` means the
@@ -36,9 +40,9 @@ pub(super) fn read(
     }
     // Shell surfaces such as the Start menu are packaged too; they stay
     // blocked before any package reading starts.
-    let path = desk_step!("package.QueryFullProcessImageNameW", limited.image_path())
+    let start = desk_step!("package.native_start_name", limited.native_start_name())
         .map_err(|_| IdentityError::ReadingUnavailable)?;
-    let image_name = image_name(&path)?;
+    let image_name = image_name(Path::new(&start))?;
     if shell_image(&image_name) {
         return Err(IdentityError::Shell);
     }
@@ -81,7 +85,7 @@ pub(super) fn read(
     };
     Ok(Some(LiveIdentity {
         principal: verified.principal,
-        image_path: path,
+        image_path: PathBuf::from(verified.image_path),
         image_name,
         original_filename: None,
         display_name,
@@ -93,6 +97,58 @@ pub(super) fn read(
             signature_kind: verified.signature_kind,
         }),
     }))
+}
+
+/// Prove a packaged process again on the handle an action is about to use. The
+/// caller keeps that handle until the action is done. A process without a
+/// package identity passes: its identity was read through the classic checks.
+pub(in crate::platform::windows) fn reprove(
+    process: &RetainedProcessHandle,
+    deadline: Instant,
+) -> Result<(), PackageCheckError> {
+    desk_step!(
+        "package.reprove",
+        reprove_package(&mut LiveReads {
+            limited: process,
+            deadline,
+            handle: None,
+        })
+    )
+}
+
+/// Read the final names of `folder` and of the program started as `start`, and
+/// compare them while both are still open.
+fn compare_program<T>(
+    folder: &str,
+    start: &str,
+    compare: impl FnOnce(&ProgramNames) -> T,
+) -> std::io::Result<T> {
+    let held_folder = open_machine_folder(folder)?;
+    let held_program = open_native_file(start)?;
+    Ok(compare(&ProgramNames {
+        start: start.to_owned(),
+        program: held_program.final_native_path()?,
+        folder: held_folder.final_native_path()?,
+    }))
+}
+
+/// Whether the process runs Windows' own `System32\ApplicationFrameHost.exe`.
+/// A reading that fails proves nothing and answers no.
+pub(super) fn runs_system_frame_host(process: &RetainedProcessHandle) -> bool {
+    let (Ok(start), Ok(windows)) = (process.native_start_name(), system_windows_directory()) else {
+        return false;
+    };
+    let Some(system32) = windows
+        .to_str()
+        .map(|windows| format!(r"{windows}\System32"))
+    else {
+        return false;
+    };
+    on_local_volume(&start)
+        && compare_program(&system32, &start, |names| {
+            names.is_file_in_folder(FRAME_HOST_IMAGE)
+        })
+        .unwrap_or(false)
 }
 
 struct LiveReads<'a> {
@@ -169,22 +225,20 @@ impl PackageReads for LiveReads<'_> {
                 crate::platform::windows::identity::packaged::SIGNATURE_KIND_STORE
                     | crate::platform::windows::identity::packaged::SIGNATURE_KIND_SYSTEM
             ) {
-                format!("{:?} effective={:?}", facts.installed_path, facts.effective_path)
+                format!("{:?}", facts.installed_path)
             } else {
                 "(not shown)".to_owned()
             },
             facts.mutable_path.is_some(),
             facts.external_paths.len()
         );
-        // The registration's paths come from Windows' text fields, so they
-        // are always valid Unicode.
-        let path_text = |path: &std::path::Path| {
-            path.to_str()
-                .map(str::to_owned)
-                .ok_or(PackageCheckError::Unreadable)
-        };
-        let installed_path = path_text(&facts.installed_path)?;
-        let effective_path = facts.effective_path.as_deref().map(path_text).transpose()?;
+        // The registration's path comes from a Windows text field, so it is
+        // always valid Unicode.
+        let installed_path = facts
+            .installed_path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| PackageCheckError::Unreadable)?;
         Ok(Registration {
             full_name: facts.full_name,
             family: facts.family,
@@ -197,27 +251,29 @@ impl PackageReads for LiveReads<'_> {
             external_location: !facts.external_paths.is_empty(),
             mutable_location: facts.mutable_path.is_some(),
             installed_path,
-            effective_path,
         })
     }
 
-    fn image_path(&mut self) -> Result<String, PackageCheckError> {
-        let path = desk_step!(
-            "package.QueryFullProcessImageNameW",
-            self.limited.image_path()
+    fn start_name(&mut self) -> Result<String, PackageCheckError> {
+        desk_step!(
+            "package.native_start_name",
+            self.limited.native_start_name()
         )
-        .map_err(|_| PackageCheckError::Unreadable)?;
-        // A path that is not valid Unicode is never compared after a lossy
-        // conversion, which could make two different paths equal.
-        path.into_os_string()
-            .into_string()
-            .map_err(|_| PackageCheckError::Unreadable)
+        .map_err(|_| PackageCheckError::Unreadable)
     }
 
-    fn long_path(&mut self, path: &str) -> Result<String, PackageCheckError> {
+    fn compare_program(
+        &mut self,
+        folder: &str,
+        start: &str,
+        compare: fn(&ProgramNames) -> Option<String>,
+    ) -> Result<Option<String>, PackageCheckError> {
         time_left(self.deadline)?;
-        desk_step!("package.GetLongPathNameW", long_path_name(path))
-            .map_err(|_| PackageCheckError::Unreadable)
+        desk_step!(
+            "package.compare_program",
+            compare_program(folder, start, compare)
+        )
+        .map_err(|_| PackageCheckError::Unreadable)
     }
 
     fn console_logon(&mut self) -> Result<(), PackageCheckError> {

@@ -70,8 +70,8 @@ Windows desktop control is not enabled in release builds yet. In test builds
 that enable it, a Fonso can read, press and fill in packaged apps such as
 Settings or Calculator after you open them. It can't open them for you.
 Windows must report a healthy Store or System package, not a development
-registration. Browser and Computer Use checks the running program's path
-against the registered install folder and refuses packages that declare
+registration. Browser and Computer Use checks that the running program was
+started from the registered install folder and refuses packages that declare
 external or user-modifiable installation locations. It also refuses Windows
 Security and the protected sign-in and lock screens, even with your approval.
 
