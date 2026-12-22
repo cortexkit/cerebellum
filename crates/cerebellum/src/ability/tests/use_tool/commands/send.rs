@@ -344,14 +344,31 @@ async fn entered(signal: oneshot::Receiver<()>) {
         .unwrap();
 }
 
-fn pause_at(step: Step) -> (Fake, Arc<tokio::sync::Notify>, std::sync::mpsc::Sender<()>) {
+type Paused = (Fake, Arc<tokio::sync::Notify>, std::sync::mpsc::Sender<()>);
+
+fn pause_at(step: Step) -> Paused {
     pause_adapter(step, false)
 }
 
-fn pause_adapter(
-    step: Step,
-    after_issue: bool,
-) -> (Fake, Arc<tokio::sync::Notify>, std::sync::mpsc::Sender<()>) {
+fn pause_adapter(step: Step, after_issue: bool) -> Paused {
+    pause_with(step, |fake, hook| {
+        if after_issue {
+            fake.after_issue = Some(hook);
+        } else {
+            fake.hook = Some(hook);
+        }
+    })
+}
+
+/// Stop the worker where the system could deschedule it: the handoff is
+/// registered and every lock released, but the event is not sent yet.
+fn pause_before_event(step: Step) -> Paused {
+    pause_with(step, |fake, hook| fake.before_event = Some(hook))
+}
+
+type PauseHook = Arc<dyn Fn(Step) -> Option<Change> + std::marker::Send + Sync>;
+
+fn pause_with(step: Step, install: impl FnOnce(&mut Fake, PauseHook)) -> Paused {
     let entering = Arc::new(tokio::sync::Notify::new());
     let (release, pause) = std::sync::mpsc::channel();
     let pause = Mutex::new(pause);
@@ -364,10 +381,6 @@ fn pause_adapter(
         }
         None
     });
-    if after_issue {
-        fake.after_issue = Some(hook);
-    } else {
-        fake.hook = Some(hook);
-    }
+    install(&mut fake, hook);
     (fake, entering, release)
 }

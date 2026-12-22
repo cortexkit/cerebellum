@@ -404,6 +404,69 @@ async fn invalid_pending_is_not_absence_and_is_never_overwritten() {
     assert_eq!(fs::read(&disk.rules).unwrap(), primary);
 }
 
+#[tokio::test]
+async fn deleting_a_corrupt_rules_file_does_not_reopen_sending_before_a_safe_rewrite() {
+    // Whether the damage is found by a rules read or by the last check before
+    // a Send, the store must remember it after the file is gone.
+    for found_at_issue in [false, true] {
+        let disk = Disk::new();
+        let store = Arc::new(disk.open());
+        let rule = add(&store, &RecipientScope::Anyone {}, Effect::Allow).await;
+        let marked = mark_covered(&store).await;
+        let primary = fs::read(&disk.rules).unwrap();
+        fs::write(disk.pending(), b"{broken").unwrap();
+        if found_at_issue {
+            assert_eq!(
+                authorize_issue(&store, &marked).await,
+                Err(Refusal::RulesUnavailable)
+            );
+        } else {
+            assert_eq!(store.list(None).await, Err(Error::Unavailable));
+        }
+        fs::remove_file(disk.pending()).unwrap();
+
+        assert_eq!(
+            authorize_issue(&store, &marked).await,
+            Err(Refusal::RulesUnavailable),
+            "sending resumed because the corrupt file was deleted"
+        );
+        for (path, boundary, stage) in [
+            (disk.pending(), Boundary::Rearm, Stage::Before),
+            (disk.rules.clone(), Boundary::Recovery, Stage::Sync),
+            (disk.pending(), Boundary::RecoveryCleanup, Stage::Sync),
+        ] {
+            fail(&path, boundary, stage);
+            assert_eq!(store.list(None).await, Err(Error::Unavailable));
+            assert_eq!(
+                authorize_issue(&store, &marked).await,
+                Err(Refusal::RulesUnavailable)
+            );
+        }
+        assert_eq!(store.list(None).await.unwrap(), std::slice::from_ref(&rule));
+        assert_eq!(authorize_issue(&store, &marked).await, Ok(()));
+        assert!(!disk.pending().exists());
+        assert_eq!(fs::read(&disk.rules).unwrap(), primary);
+    }
+}
+
+#[tokio::test]
+async fn a_corrupt_primary_stays_refused_after_it_and_its_format_floor_are_deleted() {
+    let disk = Disk::new();
+    let store = Arc::new(disk.open());
+    add(&store, &RecipientScope::Anyone {}, Effect::Block).await;
+    fs::write(&disk.rules, b"{broken").unwrap();
+    assert_eq!(store.list(None).await, Err(Error::Unavailable));
+    fs::remove_file(&disk.rules).unwrap();
+    fs::remove_file(&disk.floor).unwrap();
+    assert_eq!(store.list(None).await, Err(Error::Unavailable));
+    assert_eq!(
+        Store::lock_issue_rules(&store, |store| store, cutoff())
+            .await
+            .map(drop),
+        Err(Refusal::RulesUnavailable)
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn pending_symlinks_are_refused_including_dangling_ones() {

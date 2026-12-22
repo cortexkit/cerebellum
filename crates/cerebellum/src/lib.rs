@@ -2017,7 +2017,7 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     let data_home = cerebellum_core::platform_dirs::data_home().ok_or_else(|| {
         ModuleError::Message("an absolute module data home is required for startup".into())
     })?;
-    let _module_liveness = module_liveness::acquire(&data_home)?;
+    module_liveness::hold_until_exit(&data_home)?;
     record_private_state_tightening();
     record_engram_catalog_write();
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(

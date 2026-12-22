@@ -3,6 +3,13 @@ use std::sync::{Arc, Mutex};
 
 /// Deliver one revoke through the same apply, confirm and ack path as the bus.
 pub(crate) async fn revoke(planes: &Planes, rule_id: &str) -> serde_json::Value {
+    deliver(planes, rule_id)
+        .await
+        .expect("the revoke was confirmed")
+}
+
+/// The confirmation, or `None` when the feed left the revoke outstanding.
+pub(crate) async fn deliver(planes: &Planes, rule_id: &str) -> Option<serde_json::Value> {
     let delivery = Message {
         body: serde_json::to_vec(&serde_json::json!({
             "revoke_id": "mail-fixture-revoke",
@@ -17,12 +24,16 @@ pub(crate) async fn revoke(planes: &Planes, rule_id: &str) -> serde_json::Value 
         message: Some(delivery.clone()),
         confirmation: Arc::clone(&delivery.confirmation),
     };
-    read_one(&mut reader, planes, &Gauges::default())
-        .await
-        .unwrap();
+    let applied = read_one(&mut reader, planes, &Gauges::default()).await;
     let mut result = delivery.confirmation.lock().unwrap();
+    let confirmation = result.0.take();
+    if applied.is_err() {
+        assert!(confirmation.is_none(), "a failed revoke was confirmed");
+        assert!(!result.1, "a failed revoke was acknowledged");
+        return None;
+    }
     assert!(result.1, "the feed was acknowledged after confirmation");
-    result.0.take().unwrap()
+    confirmation
 }
 
 type Settlement = Arc<Mutex<(Option<serde_json::Value>, bool)>>;

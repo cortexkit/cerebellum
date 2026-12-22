@@ -326,6 +326,8 @@ async fn construct_and_send<A: Adapter>(
             .map(|mark| (mark, rules)),
         Err(refusal) => Err(refusal),
     };
+    // This also keeps the agent's call counted as running until the native
+    // work ends, even if the call itself has already answered `uncertain`.
     let send_context = Arc::clone(context);
     let worker = spawn_blocking(move || match authorized {
         Ok((mark, rules)) => work.send(
@@ -372,16 +374,16 @@ impl<A: Adapter> Work<A> {
             let current_self = tokio::time::timeout_at(cutoff, services.computer())
                 .await
                 .map_err(|_| Refusal::new("expired"))?;
-            let covered = rules
+            let handoff = rules
                 .authorize_issue(
                     services.scope(sender, &self.draft),
                     marked_rules,
                     current_self.as_ref(),
                 )
                 .map_err(rule_refusal)?;
-            Ok::<_, Refusal>((rules, mark.prepare_issue(cutoff).await?, covered))
+            Ok::<_, Refusal>((rules, mark.prepare_issue(cutoff).await?, handoff))
         });
-        let (rules, issue, covered) = match authority {
+        let (rules, issue, scope) = match authority {
             Ok(authorized) => authorized,
             Err(refusal) => return self.cleanup(refusal),
         };
@@ -402,7 +404,7 @@ impl<A: Adapter> Work<A> {
                     None
                 };
                 Ok(move || {
-                    let result = issue.issue(deadline, covered);
+                    let result = issue.issue(deadline, Some(scope));
                     drop(ready);
                     drop(rules);
                     let handoff = result.map_err(|why| MailError::IssueRefused(why.code))?;

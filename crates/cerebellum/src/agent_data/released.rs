@@ -25,7 +25,7 @@ use std::{
     collections::BTreeMap,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 /// The file beside the move checkpoint (`cuts.json`) that lists released agents.
@@ -131,12 +131,12 @@ impl Default for Released {
 }
 
 /// Keeps an admitted tool call counted until it ends, flag writes included.
-pub(crate) struct Hold<'a> {
-    released: &'a Released,
+pub(crate) struct Hold {
+    released: Arc<Released>,
     agents: Vec<String>,
 }
 
-impl Drop for Hold<'_> {
+impl Drop for Hold {
     fn drop(&mut self) {
         if self.agents.is_empty() {
             return;
@@ -238,15 +238,12 @@ impl Released {
     /// `path` is read here only when startup did not read it (participants
     /// built for tests); production reads it in `read_at_start`.
     pub(crate) fn admit(
-        &self,
+        self: &Arc<Self>,
         path: Option<&Path>,
         agents: Vec<String>,
-    ) -> Result<Hold<'_>, Refusal> {
+    ) -> Result<Hold, Refusal> {
         if agents.is_empty() {
-            return Ok(Hold {
-                released: self,
-                agents,
-            });
+            return Ok(self.count(&mut self.inner.lock().unwrap(), agents));
         }
         let mut inner = self.inner.lock().unwrap();
         if matches!(inner.known, Known::Unread) {
@@ -264,13 +261,23 @@ impl Released {
                 }
             }
         }
+        Ok(self.count(&mut inner, agents))
+    }
+
+    /// Another hold for work started by a call that is still counted.
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    pub(super) fn extend(self: &Arc<Self>, agents: Vec<String>) -> Hold {
+        self.count(&mut self.inner.lock().unwrap(), agents)
+    }
+
+    fn count(self: &Arc<Self>, inner: &mut Inner, agents: Vec<String>) -> Hold {
         for agent in &agents {
             *inner.running.entry(agent.clone()).or_default() += 1;
         }
-        Ok(Hold {
-            released: self,
+        Hold {
+            released: Arc::clone(self),
             agents,
-        })
+        }
     }
 
     /// The current tombstones, read from the file if they are not known.

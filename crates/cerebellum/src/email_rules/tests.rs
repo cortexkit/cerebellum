@@ -100,10 +100,10 @@ impl Disk {
     }
 
     fn open(&self) -> Store {
-        Store::new(Storage::Filesystem {
-            path: self.rules.clone(),
-            floor: FormatFloor::at(&self.floor),
-        })
+        Store::new(Storage::at(
+            self.rules.clone(),
+            FormatFloor::at(&self.floor),
+        ))
     }
 }
 

@@ -68,7 +68,7 @@ pub(crate) struct Participant {
     directory_synced: Arc<std::sync::atomic::AtomicBool>,
     view_retry: Mutex<checkpoint::ViewRetry>,
     /// Agents released from this computer, whose tool calls are refused.
-    released: released::Released,
+    released: Arc<released::Released>,
     #[cfg(test)]
     before_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -141,7 +141,7 @@ impl Participant {
             waiting: Mutex::new(waiting::Source::Isolated),
             directory_synced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             view_retry: Mutex::default(),
-            released: released::Released::default(),
+            released: Arc::default(),
             #[cfg(test)]
             before_retry_read: Mutex::new(None),
             #[cfg(test)]
@@ -198,11 +198,25 @@ impl Participant {
     pub(crate) fn admit_call(
         &self,
         facts: &AcceptedBindFacts,
-    ) -> Result<released::Hold<'_>, released::Refusal> {
+    ) -> Result<released::Hold, released::Refusal> {
         self.released.admit(
             self.released_path().as_deref(),
             released::call_agents(facts),
         )
+    }
+
+    /// Keep counting an admitted call whose native work can outlive its reply.
+    /// Take this while the call still has its own hold: it isn't checked
+    /// against the released agents again.
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    pub(crate) fn extend_call(&self, facts: &AcceptedBindFacts) -> released::Hold {
+        self.released.extend(released::call_agents(facts))
+    }
+
+    /// Resolves when a release of `agent` would stop waiting for its calls.
+    #[cfg(all(test, app_commands_reviewed))]
+    pub(crate) async fn calls_ended_for_test(&self, agent: &str) {
+        self.released.drained(&[agent.to_owned()]).await;
     }
 
     pub(crate) fn set_door(&self, door: Arc<dyn door::Door>) {

@@ -75,6 +75,9 @@ pub(crate) struct Fake {
     pub(crate) hook: Option<Hook>,
     #[cfg(test)]
     pub(crate) checks: TestChecks,
+    /// Runs once the handoff is registered, before the event is recorded.
+    #[cfg(test)]
+    pub(crate) before_event: Option<Hook>,
     #[cfg(test)]
     pub(crate) after_issue: Option<Hook>,
 }
@@ -403,6 +406,10 @@ impl Adapter for Driver {
             return failure(change);
         }
         let _handoff = issue()?;
+        #[cfg(test)]
+        if let Some(hook) = &self.fake.before_event {
+            hook(Save);
+        }
         self.fake
             .events
             .lock()
@@ -433,6 +440,10 @@ impl Adapter for Driver {
             return failure(change).map(|()| false);
         }
         let _handoff = prepare()?()?;
+        #[cfg(test)]
+        if let Some(hook) = &self.fake.before_event {
+            hook(Send);
+        }
         self.fake
             .events
             .lock()

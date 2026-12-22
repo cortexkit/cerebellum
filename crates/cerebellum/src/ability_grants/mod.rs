@@ -46,6 +46,9 @@ pub enum StoreError {
     Read(io::Error),
     Malformed(serde_json::Error),
     DuplicatePair,
+    /// This computer's id is unknown, so a stored row can't be told apart from
+    /// another computer's and can't be removed.
+    MachineUnknown,
     UnsupportedFormat(u64),
     Write(io::Error),
     RemovalOwed,
@@ -146,8 +149,10 @@ struct ProcessState {
     generations: BTreeMap<Pair, u64>,
     removal_epochs: BTreeMap<String, u64>,
     removal_owed: BTreeMap<String, BTreeSet<String>>,
-    // Keep evidence for notices, not for authority or for confirming durability.
-    unconfirmed_revokes: BTreeSet<Pair>,
+    /// Pairs whose "off" notice is still owed because their withdrawal hasn't
+    /// been confirmed, with the generation of the latest one. This is evidence
+    /// for notices, not for authority or for confirming durability.
+    unconfirmed_revokes: BTreeMap<Pair, u64>,
     offers: turn_on::Offers,
     invocations: BTreeMap<Pair, Vec<Weak<tokio::sync::Notify>>>,
     catalog_commit: Option<String>,
@@ -163,6 +168,14 @@ impl ProcessState {
                 .copied()
                 .unwrap_or_default(),
         }
+    }
+
+    /// Owe the pair's "off" notice to the withdrawal that just advanced its
+    /// generation. An earlier one can then no longer publish it.
+    fn owe_notice(&mut self, pair: Pair) -> u64 {
+        let generation = self.stamp(&pair).generation;
+        self.unconfirmed_revokes.insert(pair, generation);
+        generation
     }
 
     fn bump(&mut self, pair: Pair) {
@@ -368,10 +381,11 @@ impl AbilityGrants {
         if self.machine_uuid.is_some() {
             stored.insert(pair.clone(), row);
             self.save_pair_locked(state, &pair, &stored)?;
-            state.unconfirmed_revokes.remove(&pair);
         } else {
             state.rows.insert(pair.clone(), row);
         }
+        // An "off" notice after this grant's own notice would be wrong.
+        state.unconfirmed_revokes.remove(&pair);
         state.bump(pair.clone());
         Ok(Some(CommittedChange::new(
             pair,
@@ -423,7 +437,7 @@ impl AbilityGrants {
                 stored.remove(&pair);
                 if let Err(error) = self.save_pair_locked(state, &pair, stored) {
                     if matches!(error, ReplaceError::AfterRename(_)) {
-                        state.unconfirmed_revokes.insert(pair);
+                        state.owe_notice(pair);
                     }
                     return Err(error.into());
                 }
@@ -435,7 +449,15 @@ impl AbilityGrants {
             state.rows.remove(&pair).is_some()
         };
         state.bump(pair.clone());
-        let was_unconfirmed = state.unconfirmed_revokes.remove(&pair);
+        if self.machine_uuid.is_none() && stored.contains_key(&pair) {
+            // Access is off in this run, but the stored row works again after
+            // a start that can read the id, so the withdrawal isn't complete.
+            if removed {
+                state.owe_notice(pair);
+            }
+            return Err(StoreError::MachineUnknown);
+        }
+        let was_unconfirmed = state.unconfirmed_revokes.remove(&pair).is_some();
         if !removed && stored.contains_key(&pair) {
             return Ok(None);
         }

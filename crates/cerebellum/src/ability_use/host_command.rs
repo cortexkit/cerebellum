@@ -37,6 +37,10 @@ pub(crate) struct Context {
     handoffs: Arc<crate::mail_handoffs::Registry>,
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     send: Option<mail::SendServices>,
+    /// Releasing the agent to another computer waits for this. The native Mail
+    /// work owns the context, so it is held after an early uncertain reply.
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    _running: crate::agent_data::released::Hold,
     #[cfg(all(test, app_commands_reviewed))]
     pub(crate) test_checks: mail::TestChecks,
 }
@@ -181,6 +185,8 @@ pub(super) async fn invoke(
         handoffs: Arc::clone(&call.planes.management.email_rules.handoffs),
         #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
         send,
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        _running: call.planes.agent_data.extend_call(call.facts),
         #[cfg(all(test, app_commands_reviewed))]
         test_checks: Default::default(),
     };

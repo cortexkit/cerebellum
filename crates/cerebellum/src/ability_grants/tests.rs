@@ -370,24 +370,96 @@ fn no_machine_leaves_stored_rows_inert_even_on_revoke_and_removal() {
     let store = home.store(None);
     assert!(snapshot(&store).row.is_none());
     assert!(store.rows_for_agent(AGENT).unwrap().is_empty());
-    assert!(store.revoke(AGENT, ABILITY).unwrap().is_none());
+    // The stored row can work again after a restart that reads the id, so
+    // neither revoke may answer that access is gone.
+    assert_unavailable(&store.revoke(AGENT, ABILITY).unwrap_err());
     assert_eq!(snapshot(&store).stamp.generation, 1);
     assert!(remove_ability(&store).unwrap().is_empty());
 
     save(&store, row());
     assert!(!snapshot(&store).row.unwrap().durable());
-    let revoked = store.revoke(AGENT, ABILITY).unwrap().unwrap();
-    assert_eq!(revoked.state, AccessState::None);
-    assert!(revoked.row_removed);
+    assert_unavailable(&store.revoke(AGENT, ABILITY).unwrap_err());
     assert!(snapshot(&store).row.is_none());
 
     save(&store, row());
     let removed = remove_ability(&store).unwrap();
-    assert_eq!(removed, [revoked]);
+    assert_eq!(
+        removed,
+        [CommittedChange::new(
+            Pair::new(AGENT, ABILITY),
+            AccessState::None,
+            true
+        )]
+    );
     assert!(snapshot(&store).row.is_none());
     assert_eq!(fs::read(home.path()).unwrap(), bytes);
     drop(store);
     assert_eq!(snapshot(&home.store(Some(MACHINE))).row, Some(row()));
+}
+
+#[test]
+fn a_named_revoke_is_unavailable_only_for_a_stored_pair_it_cannot_identify() {
+    let home = DataHome::new();
+    save(&home.store(Some(MACHINE)), row());
+    let bytes = fs::read(home.path()).unwrap();
+    let store = home.store(None);
+    let revoke = |agent: &str, installed: bool| {
+        store.revoke_named(
+            agent,
+            ABILITY,
+            || Ok::<_, std::convert::Infallible>(installed.then_some(())),
+            |_| Default::default(),
+            |change| panic!("no withdrawal completed: {change:?}"),
+        )
+    };
+    for installed in [true, false] {
+        assert_unavailable(&revoke(AGENT, installed).unwrap_err());
+        assert_eq!(revoke("other-agent", installed).unwrap(), AccessState::None);
+    }
+    assert_eq!(fs::read(home.path()).unwrap(), bytes);
+}
+
+#[test]
+fn the_latest_withdrawal_owes_the_off_notice_until_it_is_claimed_or_access_is_granted() {
+    let home = DataHome::new();
+    for machine in [Some(MACHINE), None] {
+        let store = home.store(machine);
+        let revoke = || {
+            store
+                .revoke_named_then(
+                    AGENT,
+                    ABILITY,
+                    || Ok::<_, std::convert::Infallible>(Some(())),
+                    |_| Default::default(),
+                    |change| panic!("published before it settled: {change:?}"),
+                    || (),
+                )
+                .unwrap()
+                .0
+        };
+        save(&store, row());
+        let first = revoke().expect("the row was removed");
+        let repeat = revoke().expect("the notice is still owed");
+        assert_eq!(store.claim_notice(first.clone()).unwrap(), None);
+        assert_eq!(
+            store.claim_notice(repeat.clone()).unwrap(),
+            Some(CommittedChange::new(
+                Pair::new(AGENT, ABILITY),
+                AccessState::None,
+                true
+            ))
+        );
+        for spent in [first, repeat] {
+            assert_eq!(store.claim_notice(spent).unwrap(), None);
+        }
+        assert!(revoke().is_none(), "the notice was already published");
+
+        save(&store, row());
+        let withdrawn = revoke().unwrap();
+        save(&store, row());
+        assert_eq!(store.claim_notice(withdrawn).unwrap(), None);
+        assert!(revoke().is_some());
+    }
 }
 
 #[test]

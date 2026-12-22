@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cerebellum_core::format_floor::{read_floors, FormatFloor};
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,16 @@ use crate::private_content::{replace_atomically, sync_directory, ReplaceError};
 
 pub(super) enum Storage {
     Memory,
-    Filesystem { path: PathBuf, floor: FormatFloor },
+    Filesystem {
+        path: PathBuf,
+        floor: FormatFloor,
+        /// Set when a rules file is found unreadable or invalid, or the last
+        /// check before a Send finds an unfinished edit. That file can be
+        /// deleted afterwards, and the one that remains then looks healthy
+        /// although the other may have been stricter. Sends stay refused until
+        /// a recovery has rewritten the rules durably and read them back.
+        must_rewrite: AtomicBool,
+    },
     Unavailable,
 }
 
@@ -53,7 +63,31 @@ impl Storage {
         if floor.path().is_none() {
             return Self::Unavailable;
         }
-        Self::Filesystem { path, floor }
+        Self::at(path, floor)
+    }
+
+    pub(super) fn at(path: PathBuf, floor: FormatFloor) -> Self {
+        Self::Filesystem {
+            path,
+            floor,
+            must_rewrite: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn must_rewrite(&self) -> bool {
+        matches!(self, Self::Filesystem { must_rewrite, .. } if must_rewrite.load(Ordering::Acquire))
+    }
+
+    /// Remember this in the store itself: a read before a Send can finish after
+    /// its caller gave up, when nobody is left to act on its result.
+    fn require_rewrite(&self) {
+        if let Self::Filesystem { must_rewrite, .. } = self {
+            must_rewrite.store(true, Ordering::Release);
+        }
+    }
+
+    fn read_rules(&self, path: &Path) -> Result<Option<Vec<Rule>>, Error> {
+        read_document(path).inspect_err(|_| self.require_rewrite())
     }
 
     /// Recover only while the caller owns the store lock. A stopped edit can
@@ -70,19 +104,24 @@ impl Storage {
         match snapshot? {
             Snapshot::Primary(rows, present) => Ok((rows, present)),
             Snapshot::Pending { rows, armed } => {
-                let Self::Filesystem { path, .. } = self else {
+                let Self::Filesystem {
+                    path, must_rewrite, ..
+                } = self
+                else {
                     unreachable!("pending rules are only stored on disk");
                 };
                 state.recovery = Some(rows);
-                restore(path, armed, &mut state.recovery).map(|rows| (rows, true))
+                let rows = restore(path, armed, &mut state.recovery)?;
+                must_rewrite.store(false, Ordering::Release);
+                Ok((rows, true))
             }
         }
     }
 
     fn snapshot(&self, state: &State) -> Result<Snapshot, Error> {
         if let Self::Filesystem { path, .. } = self {
-            let pending = read_document(&pending_path(path))?;
-            if pending.is_some() || state.recovery.is_some() {
+            let pending = self.read_rules(&pending_path(path))?;
+            if pending.is_some() || state.recovery.is_some() || self.must_rewrite() {
                 let (primary, present) = self.read_primary(&state.memory)?;
                 if !present {
                     return Err(Error::Unavailable);
@@ -107,7 +146,8 @@ impl Storage {
     /// that lock, so it must never change either file.
     pub(super) fn read_for_issue(&self, memory: &[Rule]) -> Result<Vec<Rule>, Error> {
         if let Self::Filesystem { path, .. } = self {
-            if has_file(&pending_path(path))? {
+            if !matches!(has_file(&pending_path(path)), Ok(false)) {
+                self.require_rewrite();
                 return Err(Error::Unavailable);
             }
         }
@@ -118,9 +158,9 @@ impl Storage {
         let (path, floor) = match self {
             Self::Memory => return Ok((memory.to_vec(), true)),
             Self::Unavailable => return Err(Error::Unavailable),
-            Self::Filesystem { path, floor } => (path, floor),
+            Self::Filesystem { path, floor, .. } => (path, floor),
         };
-        if let Some(rows) = read_document(path)? {
+        if let Some(rows) = self.read_rules(path)? {
             return Ok((rows, true));
         }
         let floor = floor.path().ok_or(Error::Unavailable)?;
@@ -144,7 +184,7 @@ impl Storage {
                 return Ok(());
             }
             Self::Unavailable => return Err(Error::Unavailable.into()),
-            Self::Filesystem { path, floor } => (path, floor),
+            Self::Filesystem { path, floor, .. } => (path, floor),
         };
         if !present {
             // Until the empty store is durable, a missing file still means

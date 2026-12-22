@@ -361,3 +361,5 @@ async fn mail_read_failures_are_not_empty_successes() {
 
 mod recordings;
 mod saves;
+#[cfg(app_commands_reviewed)]
+mod withdrawals;
