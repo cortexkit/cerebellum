@@ -674,6 +674,43 @@ impl PrivateContent {
         }
     }
 
+    /// Try once more to save marks that did not reach the file. Without this, a
+    /// mark whose write failed, with no later read to write it again, is lost
+    /// once the window that the next start opens has passed. The in-use marker
+    /// still stays, so the next start opens that window either way.
+    ///
+    /// Waits at most one write phase, and never past `end`. The write runs on a
+    /// thread of its own, because the runtime waits for its blocking threads
+    /// when it ends: a hung disk would then hold up the exit.
+    pub(crate) async fn save_before_stop(self: &Arc<Self>, end: tokio::time::Instant) {
+        let failures = {
+            let state = self.state.lock().unwrap();
+            if self.path.is_none() || !state.unpersisted {
+                return;
+            }
+            state.failures
+        };
+        let phase = Duration::from_millis(self.write_deadline_ms.load(Ordering::Relaxed));
+        let end = end.min(tokio::time::Instant::now() + phase);
+        let store = Arc::clone(self);
+        let _ = tokio::time::timeout_at(end, async move {
+            // A write that is still hung holds the permit; don't add another.
+            let permit = store.workers.acquire().await;
+            let (done, finished) = tokio::sync::oneshot::channel();
+            let writer = std::thread::Builder::new().name("private-content-save".into());
+            let started = writer.spawn(move || {
+                let _permit = permit;
+                #[cfg(test)]
+                store.run_write_hook();
+                let _ = done.send(store.persist(failures, crate::wall_clock_ms()));
+            });
+            if started.is_ok() {
+                let _ = finished.await;
+            }
+        })
+        .await;
+    }
+
     /// Called by the draining (SIGTERM) teardown after the last reply. Removes
     /// the in-use marker only when every mark this process made reached the
     /// file and no earlier unclean shutdown's window is still open. With every
@@ -840,6 +877,14 @@ impl PrivateContent {
         })
     }
 
+    #[cfg(test)]
+    fn run_write_hook(&self) {
+        let hook = self.write_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     async fn write(self: &Arc<Self>, failures: u64, now: u64) -> bool {
         // One deadline covers waiting for the single writer permit and the
         // write itself, so a slow or hung disk delays a content reply by at
@@ -856,12 +901,7 @@ impl PrivateContent {
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     #[cfg(test)]
-                    {
-                        let hook = store.write_hook.lock().unwrap().clone();
-                        if let Some(hook) = hook {
-                            hook();
-                        }
-                    }
+                    store.run_write_hook();
                     let written = store.persist(failures, now);
                     if written.is_err() {
                         store.extend_marker(now);

@@ -2150,6 +2150,11 @@ impl ShutdownTeardown {
                 let grants = Arc::clone(&finished.0.agent_grants);
                 let _ =
                     tokio::task::spawn_blocking(move || grants.retry_cleanup_on_shutdown()).await;
+                finished
+                    .0
+                    .private_content
+                    .save_before_stop(resume_deadline)
+                    .await;
                 // Serving has stopped, so no further reply can be delivered:
                 // a clean ending may now tell the next start that every mark
                 // reached disk. A crash never gets here and leaves the marker.
