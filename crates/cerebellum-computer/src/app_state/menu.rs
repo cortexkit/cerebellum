@@ -7,7 +7,11 @@
 //! those commands. The menu is recognised by its place, because its titles are
 //! translated. Outside it, a command that ends the session or empties the Trash
 //! is recognised by its shortcut, on the same list that the keyboard refuses.
+//!
+//! [`is_blocked_menu_item`] is the whole decision. Everything that could choose
+//! a menu command asks it, whether by an accessibility press or with the pointer.
 
+use super::render::is_session_ending_title_for;
 use super::source::{AppStateSource, ElementFacts, ElementHandle};
 use crate::platform::blocked_chord::{blocked_chord, BlockedChord, BlockedChordPlatform};
 use crate::platform::{SyntheticKey, SyntheticKeyModifiers};
@@ -102,10 +106,37 @@ impl MenuBarPlace {
     }
 }
 
+/// Whether an element, as it is now, is a menu command that is never pressed:
+/// one with a session-ending title, anything in the Apple menu, or an item
+/// whose own shortcut the keyboard refuses. Checked when the command would be
+/// chosen as well as when the tree is rendered, because a hit test finds
+/// elements no rendered tree showed and a title can change after a read.
+pub fn is_blocked_menu_item(
+    source: &dyn AppStateSource,
+    facts: &ElementFacts,
+    handle: &ElementHandle,
+) -> bool {
+    has_session_ending_title(
+        facts.role.as_deref(),
+        facts.title.as_deref(),
+        handle.uses_windows_menu_titles(),
+    ) || is_forbidden_menu_command(source, facts, handle)
+}
+
+/// The part of [`is_blocked_menu_item`] that needs only the role and title.
+pub(super) fn has_session_ending_title(
+    role: Option<&str>,
+    title: Option<&str>,
+    windows: bool,
+) -> bool {
+    matches!(role, Some("AXMenuItem" | "AXMenuBarItem"))
+        && title.is_some_and(|title| is_session_ending_title_for(title, windows))
+}
+
 /// Whether the element is a menu command that is never pressed, whatever was
 /// approved: the Apple menu's title, anything in that menu or its submenus, or
 /// an item whose own shortcut is one the keyboard refuses.
-pub fn is_forbidden_menu_command(
+fn is_forbidden_menu_command(
     source: &dyn AppStateSource,
     facts: &ElementFacts,
     handle: &ElementHandle,

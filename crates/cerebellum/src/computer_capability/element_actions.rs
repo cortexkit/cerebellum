@@ -21,9 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cerebellum_computer::app_state::menu::{is_forbidden_menu_command, menu_bar_place};
+use cerebellum_computer::app_state::menu::{is_blocked_menu_item, menu_bar_place};
 use cerebellum_computer::app_state::person::{person_change, PersonChange, Reading, SeenMarks};
-use cerebellum_computer::app_state::render::is_session_ending_title_for;
 use cerebellum_computer::app_state::session::{Adoption, AppStateSessions, SessionRead};
 
 // One reply field name for both planes, so a host lifts browser and computer
@@ -440,7 +439,7 @@ fn focus_moved_line(source: &dyn AppStateSource, now: &SeenMarks) -> String {
 
 /// The refusal for a menu command that is never pressed, whatever was
 /// approved. `title` is the command's own, when it is known.
-fn blocked_menu_item_reply(title: Option<&str>) -> Value {
+pub(super) fn blocked_menu_item_reply(title: Option<&str>) -> Value {
     let label = quoted_title(title).map_or_else(
         || "This menu item".to_owned(),
         |title| format!("The menu item \"{title}\""),
@@ -1192,22 +1191,6 @@ fn describe_actions(actions: &[String]) -> String {
         described.push_str(&format!(" and {custom} custom action(s)"));
     }
     described
-}
-
-/// Whether an element, as it is now, is a menu command that is never pressed:
-/// one with a session-ending title, anything in the Apple menu, or an item
-/// whose own shortcut the keyboard refuses. Checked at press time as well as
-/// when the tree is rendered, because a hit test finds elements no rendered
-/// tree showed and a title can change after a read.
-fn is_blocked_menu_item(
-    source: &dyn AppStateSource,
-    facts: &ElementFacts,
-    handle: &ElementHandle,
-) -> bool {
-    matches!(facts.role.as_deref(), Some("AXMenuItem" | "AXMenuBarItem"))
-        && (facts.title.as_deref().is_some_and(|title| {
-            is_session_ending_title_for(title, handle.uses_windows_menu_titles())
-        }) || is_forbidden_menu_command(source, facts, handle))
 }
 
 fn press_available(
