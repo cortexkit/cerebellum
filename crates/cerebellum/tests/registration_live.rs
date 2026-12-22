@@ -938,8 +938,9 @@ fn claim_consumer_probe() {
         authenticate_client(&mut stream, &connection, HANG_GUARD).await.unwrap();
         assert!(registration::adopt_channel().is_err(), "second take must refuse");
         let before = subc_client_rs::SubcConsumer::connect(&connection_path, Default::default()).await;
-        assert!(matches!(before, Err(subc_client_rs::consumer::ConsumerError::Connect { ref endpoint, ref source, .. })
-            if endpoint == "claim binding" && matches!(source.get_ref().and_then(|error| error.downcast_ref::<ClaimError>()), Some(ClaimError::Unavailable))),
+        // A claim refused after connecting names the connection it was for.
+        assert!(matches!(before, Err(subc_client_rs::consumer::ConsumerError::Connect { ref path, ref endpoint, ref source })
+            if *path == connection_path && !endpoint.is_empty() && matches!(source.get_ref().and_then(|error| error.downcast_ref::<ClaimError>()), Some(ClaimError::Unavailable))),
             "a pre-minter consumer must refuse specifically for the missing claim owner");
         let hello = Frame::build(FrameType::Hello, cerebellum::control_flags(), 0, 0, 1,
             serde_json::to_vec(&json!({"manifest":cerebellum::manifest::build("claim-probe"),"protocol_ver":PROTOCOL_VERSION,"control_ops":["health.check"]})).unwrap()).unwrap();
