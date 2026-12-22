@@ -428,7 +428,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             }
             shape.searchable = true;
         }
-        let labels = card_text::store_options(&choices);
+        let labels = card_text::store_options(token, &choices);
         if !sections.add(
             SectionKind::Store(token, platform),
             shape,

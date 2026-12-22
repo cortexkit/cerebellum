@@ -209,7 +209,7 @@ async fn byte_cut_choice_pages_keep_capped_accounts_and_qualify_labels_on_the_ca
     assert_eq!(choices[last].label, "Work");
     assert_eq!(choices[0].account.as_deref(), Some("Company"));
     assert_eq!(choices[last].account.as_deref(), Some("Personal"));
-    let options = store_options(&choices);
+    let options = store_options(Token::Calendar, &choices);
     assert_eq!(options[0], "Work · Company");
     assert_eq!(options[last], "Work · Personal");
 }

@@ -121,7 +121,7 @@ sections ask for up to all their options.
 ## Picks that changed meaning on macOS
 
 On macOS, Mail picks are accounts (they were mailboxes) and Messages picks are
-people or "All chats" (they were chats). A grant saved before that change
+participant addresses or "All chats" (they were chats). A grant saved before those scope changes
 grants nothing for the changed scope, whatever its saved ids are, until the
 person picks again: `get` and `list` report `none`, `choices` returns an
 explicit empty list for that section in `picks` and no `default` for it, and
@@ -133,24 +133,25 @@ Windows keep their option ids.
 ## Messages
 
 Messages offers one section, `conversation` ("Chats it may read"), with
-"All chats" first (in `default` and `exclusive`), then one option per person
-the Mac has chats with, sorted by name: a Contacts card labelled with its name
-and with the card's matching phone numbers and email addresses in `detail`, or
-a number or address on no card, labelled with itself. The section is
+"All chats" first (in `default` and `exclusive`), then one option per participant
+address, sorted by name. `label` names the matching Contacts cards and `detail`
+shows the address. An address on no card is labelled with itself. Two addresses
+on one card are separate choices. Saved Contacts card ids (`p:`) must be picked
+again; a card never decides which chats are readable. The section is
 `searchable` and its `empty` text is "No chats yet.". `management/messages/`
-records, with synthetic people, a `choices` reply with 300 people, a grant of
-"All chats" (`grant.all`), a grant of three people (`grant.people`), the
-`exclusive_conflict` refusal of "All chats" picked with a person, and an
+records a `choices` reply with 300 synthetic addresses, a grant of
+"All chats" (`grant.all`), a grant of three addresses (`grant.people`), the
+`exclusive_conflict` refusal of "All chats" picked with an address, and an
 old-reader control: `choices.old-reader` is the same reply without
 `default`, `exclusive`, `searchable`, `empty` and `detail`, and
-`grant.old-reader` is a grant of two people built from it, which succeeds.
+`grant.old-reader` is a grant of two addresses built from it, which succeeds.
 `choices.earlier-grant` is the reply when an earlier build saved chats (one
 literally named `all`): `picks` holds an explicit empty `conversation` list and
 the section has no `default`, so "All chats" is preselected only when no grant
 is saved. `grant.earlier-offer` picks "All chats" with its id from before the
 change, byte for byte the earlier `grant.all` request, and is refused as
 `not_offered`. `choices.saved-gone` is the reply for a current grant whose
-saved people are no longer listed: `picks` holds an explicit empty
+saved addresses are no longer listed: `picks` holds an explicit empty
 `conversation` list, and "All chats" is offered but not preselected.
 
 The parameter and pick refusals have request and reply files with the same

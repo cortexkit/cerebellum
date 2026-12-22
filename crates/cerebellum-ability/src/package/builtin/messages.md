@@ -2,13 +2,13 @@
 
 Reads the person's message conversations on this Mac. It can't send or change
 anything. When the person turned Messages on for you, they chose either all
-chats or only chats with people they picked. With picked people you see their
-one-to-one chats, and a group chat only when everyone else in it is someone
-they picked; other conversations never appear. In those chats you see the
-person's own messages and messages from people they picked; messages from
-someone who has left a group, or from an unknown sender, are left out. The
-choice is applied on every call, so a new chat with a picked person shows up
-without asking again.
+chats or individual phone numbers, email addresses, or other handles. Each pick
+covers only the address shown, not other addresses on the same contact card.
+With address picks you see one-to-one chats with those addresses, and a group
+chat only when every other participant's address was picked. In those chats
+you see the person's own messages and messages from picked addresses; messages
+from someone who has left a group, or from an unknown sender, are left out.
+A new chat with a picked address shows up without asking again.
 
 Call it from a codemode program. `tools.messages.<operation>` sends
 `ability_use` with ability `@cortexkit/ability-messages` and the action in
@@ -66,8 +66,8 @@ A failed call throws; `e.code` says why.
 - `ability_out_of_reach`: the person picked nothing for Messages.
 - `ability_item_not_found`: `conversation` is unknown or outside the chats
   you may read. Use ids from `conversations.list`.
-- `ability_scope_stale`: a picked person's contact card is gone. Ask the
-  person to update their picks.
+- `ability_scope_stale`: the saved picks use an older or unrecognized form.
+  Ask the person to choose their addresses again.
 - `ability_input_invalid` or `ability_args_invalid`: fix the input.
 - `ability_source_failed`, `ability_source_timeout`: Messages could not
   answer. Try again later.
