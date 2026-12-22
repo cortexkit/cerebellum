@@ -223,6 +223,69 @@ fn account_reads_use_ids_and_recipients_are_scoped_to_the_message() {
     }
 }
 
+#[cfg(feature = "desk-probe")]
+#[test]
+fn inbox_questions_select_mails_by_range_id_and_date() {
+    use inbox_probe::{question_event, raw_value, MailField, Mails, Question};
+
+    let ask = |question| {
+        let event = question_event(PID, question).unwrap();
+        assert_event(&event, b"core", b"getd");
+        direct_object(&event)
+    };
+    let assert_inbox = |mails: &Desc| {
+        let inbox = assert_property(&mails.get(code(b"from")).unwrap(), b"inmb");
+        assert_eq!(inbox.kind(), code(b"null"));
+    };
+
+    let ids = ask(Question::Inbox(Mails::Range(1, 100), MailField::Id));
+    let mails = assert_property(&ids, b"ID  ");
+    let range = assert_selector(&mails, b"mssg", b"rang");
+    assert_inbox(&mails);
+    for (end, position) in [(b"star", 1), (b"stop", 100)] {
+        let end = range.get(code(end)).unwrap();
+        assert_eq!(
+            assert_selector(&end, b"mssg", b"indx").as_i32(),
+            Some(position)
+        );
+        assert_eq!(end.get(code(b"from")).unwrap().kind(), code(b"ccnt"));
+    }
+
+    for (field, class) in [(MailField::To, b"trcp"), (MailField::Cc, b"crcp")] {
+        let addresses = ask(Question::Inbox(Mails::Id(FIRST), field));
+        let mail = assert_all(&assert_property(&addresses, b"radd"), class);
+        assert_eq!(
+            assert_selector(&mail, b"mssg", b"ID  ").as_i32(),
+            Some(FIRST)
+        );
+        assert_inbox(&mail);
+    }
+
+    let date = 3_900_000_000_i64;
+    let newer = ask(Question::Inbox(
+        Mails::ReceivedAfter(date),
+        MailField::MessageId,
+    ));
+    let mails = assert_property(&newer, b"meid");
+    let test = assert_selector(&mails, b"mssg", b"test");
+    assert_inbox(&mails);
+    assert_eq!(
+        test.get(code(b"relo")).unwrap().as_code(code(b"enum")),
+        Some(code(b">   "))
+    );
+    let examined = assert_property(&test.get(code(b"obj1")).unwrap(), b"rdrc");
+    assert_eq!(examined.kind(), code(b"exmn"));
+    let limit = raw_value(&test.get(code(b"obj2")).unwrap());
+    assert_eq!((&limit.kind, &limit.bytes[..]), (b"ldt ", &date.to_ne_bytes()[..]));
+
+    let count = question_event(PID, Question::InboxCount).unwrap();
+    assert_event(&count, b"core", b"cnte");
+    assert_eq!(
+        count.get(code(b"kocl")).unwrap().as_code(code(b"type")),
+        Some(code(b"mssg"))
+    );
+}
+
 #[test]
 fn only_a_true_boolean_with_no_nonzero_error_confirms_send() {
     let reply = |error: Option<Desc>, body: Option<Desc>| {

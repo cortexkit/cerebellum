@@ -68,6 +68,23 @@ extern "C" {
         out: *mut RawDesc,
     ) -> i16;
     fn AESendMessage(event: *const RawDesc, reply: *mut RawDesc, mode: i32, ticks: c_long) -> i32;
+    #[cfg(feature = "desk-probe")]
+    fn CreateRangeDescriptor(
+        start: *mut RawDesc,
+        stop: *mut RawDesc,
+        dispose_inputs: u8,
+        out: *mut RawDesc,
+    ) -> i16;
+    #[cfg(feature = "desk-probe")]
+    fn CreateCompDescriptor(
+        operator: Code,
+        left: *mut RawDesc,
+        right: *mut RawDesc,
+        dispose_inputs: u8,
+        out: *mut RawDesc,
+    ) -> i16;
+    #[cfg(feature = "desk-probe")]
+    fn AESizeOfFlattenedDesc(desc: *const RawDesc) -> c_long;
 }
 
 /// Closed in every process until its program opens it, so a program that never
@@ -183,6 +200,33 @@ impl Desc {
         })
     }
 
+    /// The elements from `start` to `stop`, both included.
+    #[cfg(feature = "desk-probe")]
+    pub(super) fn range(mut start: Self, mut stop: Self) -> Result<Self, i32> {
+        // SAFETY: both input descriptors are live; disposeInputs=0 leaves them owned here.
+        Self::output(|out| unsafe { CreateRangeDescriptor(&mut start.0, &mut stop.0, 0, out) })
+    }
+
+    /// The test `left operator right` that selects elements by a property.
+    #[cfg(feature = "desk-probe")]
+    pub(super) fn comparison(
+        operator: Code,
+        mut left: Self,
+        mut right: Self,
+    ) -> Result<Self, i32> {
+        // SAFETY: both input descriptors are live; disposeInputs=0 leaves them owned here.
+        Self::output(|out| unsafe {
+            CreateCompDescriptor(operator, &mut left.0, &mut right.0, 0, out)
+        })
+    }
+
+    /// How many bytes this descriptor takes when it is sent.
+    #[cfg(feature = "desk-probe")]
+    pub(super) fn flattened_size(&self) -> usize {
+        // SAFETY: a live descriptor is readable by Apple Event Manager.
+        usize::try_from(unsafe { AESizeOfFlattenedDesc(&self.0) }).unwrap_or(0)
+    }
+
     pub(super) fn send<T>(
         &self,
         timeout: Ticks,
@@ -210,7 +254,7 @@ impl Desc {
         Ok(reply)
     }
 
-    fn bytes(&self, limit: usize) -> Option<Vec<u8>> {
+    pub(super) fn bytes(&self, limit: usize) -> Option<Vec<u8>> {
         // SAFETY: a live descriptor is readable by Apple Event Manager.
         let len = unsafe { AEGetDescDataSize(&self.0) };
         let size = usize::try_from(len).ok().filter(|len| *len <= limit)?;
