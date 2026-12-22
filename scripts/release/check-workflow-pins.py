@@ -7,7 +7,8 @@ tag or a branch could otherwise run new code before the programs are signed. The
 Rust version must be the one that scripts/release-build.sh accepts.
 
 Actions that a pinned step uses inside itself are out of reach of this scan. The
-release compares the programs with their hashes from the build before it signs.
+release compares the programs with their recorded hashes before it signs and
+before it packs them.
 """
 
 import re

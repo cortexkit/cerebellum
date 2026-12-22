@@ -343,6 +343,7 @@ jobs:
       # Sign the finished files: any later change would break the signature. Only
       # Authenticode signing, which this workflow doesn't do, may come after it.
       - name: Sign the Linux or Windows executables
+        id: signed
         if: runner.os != 'macOS' && env.BRIDGE_REVIEW != ''
         env:
           SIGNING_READY: ${{ vars.CEREBELLUM_RELEASE_SIGNING_READY }}
@@ -372,6 +373,8 @@ jobs:
               "$RELEASE_BINARIES/${signed%%:*}$suffix" "${signed#*:}" "$TARGET" "$RELEASE_VERSION"
           done
           unset pem
+          program_hashes=$(bash scripts/release/program-hashes.sh record "$RELEASE_BINARIES")
+          printf 'program_hashes<<EOF\n%s\nEOF\n' "$program_hashes" >> "$GITHUB_OUTPUT"
 
       - name: Remove the throwaway keys
         if: ${{ always() && github.event_name == 'workflow_dispatch' && env.BRIDGE_REVIEW != '' }}
@@ -509,9 +512,13 @@ jobs:
         env:
           SHIP_HOST: ${{ steps.shipped.outputs.host }}
           SHIP_READERS: ${{ steps.shipped.outputs.readers }}
+          # Signing changes the programs, so it records them again.
+          PROGRAM_HASHES: ${{ steps.signed.outputs.program_hashes || steps.release-build.outputs.program_hashes }}
         shell: bash
         run: |
           mkdir assets
+          checked=$(bash scripts/release/program-hashes.sh check "$RELEASE_BINARIES" "$PROGRAM_HASHES")
+          [[ "$checked" == unchanged ]] || { echo '::error::The programs were not checked against the build'; exit 1; }
           binaries=(ck-cerebellum)
           notices=target/release-notices/THIRD-PARTY-NOTICES.md
           if [[ "$SHIP_HOST" == yes ]]; then

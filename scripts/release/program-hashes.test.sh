@@ -32,14 +32,14 @@ fi
 expect 'untouched programs pass' 0 unchanged "${hashes[@]}" check "$programs" "$recorded"
 expect 'missing hashes are refused' 1 'no hashes were recorded' "${hashes[@]}" check "$programs" ''
 printf 'foreign' > "$programs/ck-cerebellum"
-expect 'a replaced program stops the release' 1 'changed between building and signing' \
+expect 'a replaced program stops the release' 1 'changed since they were recorded' \
   "${hashes[@]}" check "$programs" "$recorded"
 printf 'module' > "$programs/ck-cerebellum"
 printf 'extra' > "$programs/extra"
-expect 'an added program stops the release' 1 'changed between building and signing' \
+expect 'an added program stops the release' 1 'changed since they were recorded' \
   "${hashes[@]}" check "$programs" "$recorded"
 rm "$programs/extra" "$programs/ck-cerebellum-native-host"
-expect 'a removed program stops the release' 1 'changed between building and signing' \
+expect 'a removed program stops the release' 1 'changed since they were recorded' \
   "${hashes[@]}" check "$programs" "$recorded"
 mkdir "$programs/ck-cerebellum-native-host"
 expect 'a folder is not a program' 1 'expected only programs' "${hashes[@]}" record "$programs"

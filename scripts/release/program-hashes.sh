@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Show that the programs being signed are the ones the build produced.
+# Show that the programs being signed or packed are the ones the build produced.
 #
 #   program-hashes.sh record DIR          Print the SHA-256 and name of each file in DIR.
 #   program-hashes.sh check DIR RECORDED  Print "unchanged" if DIR still matches.
 #
-# Steps written elsewhere run between building and signing. Without this check, a
-# changed step could replace a program and have it signed.
+# Steps written elsewhere run between building, signing and packing. Without this
+# check, a changed step could replace a program and have it signed or released.
 set -euo pipefail
 
 mode=${1:?usage: program-hashes.sh record DIR | check DIR RECORDED}
@@ -42,7 +42,7 @@ case "$mode:$#" in
     fi
     current=$(hashes)
     if [[ $current != "$3" ]]; then
-      printf 'error: the programs changed between building and signing.\nBuilt:\n%s\nNow:\n%s\n' \
+      printf 'error: the programs changed since they were recorded.\nBuilt:\n%s\nNow:\n%s\n' \
         "$3" "$current" >&2
       exit 1
     fi
