@@ -655,6 +655,9 @@ impl ConsentDesk {
                 .filter(|card| **card == *expected && applicable(card))
                 .ok_or("the pending site offer changed")?;
             card.lifecycle.user_browser_detached = detached;
+            // A call that reclaims the card can cancel it, so no intent stays
+            // on disk; a detached card has its detach recorded.
+            card.lifecycle.program_waits = false;
             card.clone()
         };
         if let Err(error) = self.save_with_website(&website) {
@@ -663,6 +666,7 @@ impl ConsentDesk {
                 .filter(|card| **card == updated)
             {
                 card.lifecycle.user_browser_detached = expected.lifecycle.user_browser_detached;
+                card.lifecycle.program_waits = expected.lifecycle.program_waits;
             }
             return Err(error);
         }
@@ -945,6 +949,7 @@ impl ConsentDesk {
         consumed.lifecycle.settled_at_ms = answered_at;
         consumed.lifecycle.ack_owed = drained;
         consumed.lifecycle.user_browser_detached = false;
+        consumed.lifecycle.program_waits = false;
         drop(registry);
         if let Err(error) = self.save_with_website(&website) {
             let mut registry = lock(&self.registry);

@@ -307,18 +307,27 @@ async fn approve_then_fill(
         &approval.request_id,
     );
     let detached = crate::codemode::active();
+    // A drain must not acknowledge the answer before a program's call is
+    // recorded as held on the card.
+    let serialization = planes.consent.settlement_lock(live.session());
+    let settlement = if crate::codemode::accepts_held() {
+        Some(serialization.lock().await)
+    } else {
+        None
+    };
     let raised = match planes.consent.open_card_for(live.session(), &subject) {
         Some(open) => Ok(open.elicitation_id),
-        None if detached => session.raise_detached(card, &subject).await,
+        None if crate::codemode::ends_on_card() => session.raise_detached(card, &subject).await,
         None => session.raise(card, &subject).await,
     };
     let id = match raised {
         Ok(id) => id,
         Err(ending) => return not_approved(planes, facts, &ending).await,
     };
-    if let Err(ending) = crate::codemode::prepare_consent(&id, CardKind::SecretUse).await {
+    if let Err(ending) = session.hold_for_program(&id, CardKind::SecretUse).await {
         return not_approved(planes, facts, &ending).await;
     }
+    drop(settlement);
     let pending = || {
         let reply = crate::cingulate_client::desk::pending_reply(&id);
         async move { browser.finish_fill_reply(browser.fill_reply(identity, Ok(reply)).await) }

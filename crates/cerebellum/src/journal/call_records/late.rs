@@ -611,6 +611,15 @@ impl CallRecords {
         })
     }
 
+    /// Whether a call is still suspended on this card's answer.
+    pub(crate) fn holds_consent(&self, ask_id: &str) -> bool {
+        self.lock().entries.values().any(|entry| {
+            entry.record.handoff.as_ref().is_some_and(|held| {
+                held.consent.as_deref() == Some(ask_id) && matches!(held.phase, Phase::Pending)
+            })
+        })
+    }
+
     /// A definitive session end removes the cards locally, so no future live
     /// drain can answer these holds. Settle them without contacting Cingulate,
     /// and reject an older request whose custody write arrives after teardown.

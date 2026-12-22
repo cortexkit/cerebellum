@@ -2431,6 +2431,7 @@ impl Context<'_> {
         if session.delivered_grant_ids(&card) != grant_ids {
             return Err(consent_unavailable(&Ending::DeliveryFailed));
         }
+        let mut joined_program = false;
         let expected = match self
             .planes
             .consent
@@ -2449,6 +2450,7 @@ impl Context<'_> {
                 if codemode {
                     existing
                 } else {
+                    joined_program = existing.lifecycle.program_waits;
                     self.planes
                         .consent
                         .reclaim_website_hold(&existing)
@@ -2475,7 +2477,7 @@ impl Context<'_> {
                 let expected = raising
                     .register(&raised, store)
                     .map_err(|_| refusal("grant_storage_unavailable"))?;
-                if codemode {
+                if crate::codemode::ends_on_card() {
                     match session
                         .detach_or_withdraw(&ask_id)
                         .await
@@ -2500,7 +2502,8 @@ impl Context<'_> {
             // The retained grant above is what the session drain mints when
             // the person approves, so the run's retry finds it and asks again
             // for nothing.
-            crate::codemode::prepare_consent(ask_id, CardKind::UserBrowserSite)
+            session
+                .hold_for_program(ask_id, CardKind::UserBrowserSite)
                 .await
                 .map_err(|ending| consent_unavailable(&ending))?;
             crate::codemode::origin(origin);
@@ -2597,7 +2600,14 @@ impl Context<'_> {
             )),
             // No readable answer grants access. A still-pending card returned
             // above remains detached rather than being withdrawn here.
-            ending => return Err(consent_unavailable(ending)),
+            ending => {
+                if joined_program && holding.is_last() {
+                    // This call lost the consent service, not the card. The
+                    // program it joined may still be suspended on it.
+                    self.planes.consent.set_program_waits(ask_id, true);
+                }
+                return Err(consent_unavailable(ending));
+            }
         };
         if let Some(record) = &record {
             self.planes.consent.note_website_answer(&expected, record);

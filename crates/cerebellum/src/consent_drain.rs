@@ -138,6 +138,9 @@ impl ConsentDrain {
         if cards.is_empty() && !owed {
             return Ok(DrainReport::default());
         }
+        // Cards whose answer can still have an effect; the others are withdrawn
+        // here, or were already settled.
+        let mut answerable = Vec::new();
         for card in &cards {
             let Some(adapter) = effects.get(&card.kind) else {
                 // Absence of an adapter is not proof of a lost pending record.
@@ -168,9 +171,11 @@ impl ConsentDrain {
                     }
                     _ => {}
                 }
+                answerable.push(card.clone());
                 continue;
             }
             if card.kind.single_use() || card.lifecycle.deferred_use || adapter.has_pending(card) {
+                answerable.push(card.clone());
                 continue;
             }
             let record = session.get(&card.elicitation_id).await?;
@@ -184,6 +189,11 @@ impl ConsentDrain {
                     }
                 }
             }
+        }
+        if let Some(calls) = calls {
+            // Before the feed is read, so a card answered first is applied in
+            // this pass and one still open is announced when it is answered.
+            session.detach_ended_programs(&answerable, calls).await;
         }
         let mut completions = Vec::new();
         let result = session
@@ -234,6 +244,29 @@ impl ConsentDrain {
     }
 }
 
+/// How long a withdrawal waits for the consent service before it answers its
+/// caller anyway.
+const PROGRAM_DETACH_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Detach the open cards of this session whose programs' calls have all ended.
+/// Opens no route when no such card is left. A failure, or a consent service
+/// that does not answer in time, is retried by the drain that the session's
+/// next call runs.
+pub(crate) async fn detach_ended_programs(planes: &Planes, live: &LiveCall) {
+    let detach = async {
+        let lock = planes.consent.settlement_lock(live.session());
+        let _pass = lock.lock().await;
+        if !planes.consent.owes_program_detach(live, &planes.calls) {
+            return;
+        }
+        if let Ok(mut session) = planes.consent.session(live).await {
+            let cards = planes.consent.unapplied_for(live);
+            session.detach_ended_programs(&cards, &planes.calls).await;
+        }
+    };
+    let _ = tokio::time::timeout(PROGRAM_DETACH_LIMIT, detach).await;
+}
+
 pub(crate) fn forget_session(planes: &Planes, session: &SessionKey) {
     let _ = planes.consent.forget_session(session);
     #[cfg(windows)]
@@ -261,6 +294,15 @@ pub fn live_call(
     facts: &AcceptedBindFacts,
     planes: &Planes,
 ) -> Result<LiveCall, NotLive> {
+    live_call_on(facts, planes, (frame.header.channel, frame.header.epoch))
+}
+
+/// [`live_call`] for the call being served on this route.
+pub(crate) fn live_call_on(
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+    (channel, epoch): (u16, u32),
+) -> Result<LiveCall, NotLive> {
     let stamp = crate::permission_scope::card_stamp(facts);
     let guard = crate::call_context::ROUTE_GUARD
         .try_with(Arc::clone)
@@ -270,8 +312,8 @@ pub fn live_call(
         &guard,
         Arc::new(BoundRoute {
             routes: Arc::clone(&planes.routes),
-            channel: frame.header.channel,
-            epoch: frame.header.epoch,
+            channel,
+            epoch,
             conversation_key: facts.identity.conversation_key.clone(),
         }),
     )

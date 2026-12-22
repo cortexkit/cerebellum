@@ -8,6 +8,7 @@ use subc_protocol::call_mode::CallMode;
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{Flags, FrameType, Priority};
 
+mod program_card;
 mod replay_release;
 
 /// The run route's channel. The fixture binds its head routes on channels 1
@@ -966,17 +967,10 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
         crate::website_access::WebsiteAccessMode::FullSite;
     bind_run(&fixture, true).await;
     let open = json!({"browser":"user","action":"open_tab","url":"https://example.com/start"});
-    script
-        .then(
-            wire::CONSENT_REQUEST,
-            Reply::Result(json!({"elicitation_id":"el_site_run"})),
-        )
-        .then(
-            wire::CONSENT_DETACH,
-            Reply::Result(
-                json!({"elicitation_id":"el_site_run","state":"pending","detached":true}),
-            ),
-        );
+    script.then(
+        wire::CONSENT_REQUEST,
+        Reply::Result(json!({"elicitation_id":"el_site_run"})),
+    );
     let tabs = fixture.state.lock().unwrap().tabs.len();
     let held = fixture
         .finish(start_run(&fixture, open.clone(), Some("run-open")))
@@ -985,16 +979,15 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     assert_eq!(held["held"]["detail"]["ask_id"], "el_site_run", "{held}");
     assert_eq!(held["held"]["detail"]["origin"], "https://example.com");
     assert_ne!(held["isError"], true, "{held}");
-    // Raised to the head's session and detached at once: never parked.
-    assert_eq!(
-        script.methods(),
-        [wire::CONSENT_REQUEST, wire::CONSENT_DETACH]
-    );
+    // Raised to the head's session and never waited on in place. The program
+    // resumes on the answer, so the card isn't detached and says so.
+    assert_eq!(script.methods(), [wire::CONSENT_REQUEST]);
     let saved = crate::cingulate_client::desk::RegistryStore::load(&FileRegistryStore::new(
         fixture.registry.join("registry.json"),
     ))
     .unwrap();
-    assert!(saved[0].lifecycle.user_browser_detached);
+    assert!(!saved[0].lifecycle.user_browser_detached);
+    assert!(saved[0].lifecycle.program_waits);
     let intent = saved[0].lifecycle.user_browser_grant.as_ref().unwrap();
     assert_eq!(intent.severity, Severity::new(4, true, true));
     assert_eq!(intent.hazards, BTreeSet::from(HazardClass::ALL));
@@ -1432,7 +1425,8 @@ async fn a_run_route_goodbye_cancels_its_hanging_plan_and_keeps_the_heads_claims
 async fn a_codemode_site_answer_that_beats_detach_does_not_prove_recovery() {
     let script = ScriptedCingulate::new();
     let fixture = Fixture::scripted(&script);
-    bind_run(&fixture, true).await;
+    // Only a caller that can't suspend still has its card detached at once.
+    bind_run(&fixture, false).await;
     let id = "el_site_settled";
     script
         .then(
@@ -1448,7 +1442,7 @@ async fn a_codemode_site_answer_that_beats_detach_does_not_prove_recovery() {
     let held = fixture
         .finish(start_run(&fixture, open, Some("settled-card")))
         .await;
-    assert_eq!(held["held"]["detail"]["ask_id"], id, "{held}");
+    assert_eq!(held["errorCode"], "held_unsupported", "{held}");
     let live = fixture.planes.consent.raised(id).unwrap();
     assert!(
         live.lifecycle.user_browser_grant.is_some(),
@@ -1738,12 +1732,10 @@ mod waiting_site_card {
             let (fixture, request) = waiting_fixture(&script, case).await;
             bind_run(&fixture, true).await;
             let id = "el_site_held";
-            script
-                .then(
-                    wire::CONSENT_REQUEST,
-                    Reply::Result(json!({"elicitation_id":id})),
-                )
-                .then(wire::CONSENT_DETACH, detached(id));
+            script.then(
+                wire::CONSENT_REQUEST,
+                Reply::Result(json!({"elicitation_id":id})),
+            );
             for key in ["waiting-run", "waiting-run-again"] {
                 if key == "waiting-run-again" {
                     no_answers_yet(&script);

@@ -1,0 +1,162 @@
+//! Cards whose raising call resumes by itself once the person answers.
+//!
+//! A program's call answered with a held reply is still running from its
+//! caller's point of view: the caller keeps reading `late_results`, each read
+//! drains the answers feed, and the answer reaches the program as that call's
+//! result. Detaching its card would make Cingulate tell the agent about an
+//! answer that was already used. The durable hold in the call record therefore
+//! takes the place of the detach reply: it is written while the session's
+//! settlement lock keeps any drain from acknowledging the answer, so an answer
+//! always finds the call it belongs to.
+//!
+//! The detach is only postponed. Once every such call ended with the card
+//! still open, nothing would report the answer any more, so the card is
+//! detached then and the agent hears about a later answer.
+
+use super::{lock, ConsentDesk, DeskSession, Detach, Ending, RaisedCard};
+use crate::cingulate_client::card::CardKind;
+use crate::cingulate_client::live_call::LiveCall;
+use crate::journal::call_records::CallRecords;
+
+/// One call waiting in place on a card, counted until it is dropped. Such a
+/// call takes the answer itself, or detaches the card when it stops waiting.
+pub(super) struct Waiting<'a> {
+    desk: &'a ConsentDesk,
+    id: String,
+}
+
+impl<'a> Waiting<'a> {
+    pub(super) fn enter(desk: &'a ConsentDesk, id: &str) -> Self {
+        *lock(&desk.waiting).entry(id.to_string()).or_default() += 1;
+        Self {
+            desk,
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut waiting = lock(&self.desk.waiting);
+        if let Some(count) = waiting.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                waiting.remove(&self.id);
+            }
+        }
+    }
+}
+
+/// Whether nothing resumes on, or waits in place for, a card kept for
+/// programs' calls.
+fn unheld(desk: &ConsentDesk, card: &RaisedCard, calls: Option<&CallRecords>) -> bool {
+    card.lifecycle.program_waits
+        && !calls.is_some_and(|calls| calls.holds_consent(&card.elicitation_id))
+        && !lock(&desk.waiting).contains_key(&card.elicitation_id)
+}
+
+impl ConsentDesk {
+    pub(crate) fn owes_program_detach(&self, live: &LiveCall, calls: &CallRecords) -> bool {
+        self.unapplied_for(live)
+            .iter()
+            .any(|card| unheld(self, card, Some(calls)))
+    }
+
+    /// The agent hears about the answer from now on, whoever detached the card,
+    /// so nothing is owed. A Your Chrome card keeps the mark until
+    /// `record_website_detach` stores the proof of its detach in the same
+    /// save: its grant intent stays on disk only under one or the other.
+    pub(super) fn note_program_card_detached(&self, id: &str) {
+        if self
+            .raised(id)
+            .is_some_and(|card| card.kind != CardKind::UserBrowserSite)
+        {
+            self.set_program_waits(id, false);
+        }
+    }
+
+    pub(crate) fn set_program_waits(&self, id: &str, waits: bool) {
+        let website = lock(&self.website);
+        let changed = match lock(&self.registry).get_mut(id) {
+            Some(card) if !card.applied && card.lifecycle.program_waits != waits => {
+                card.lifecycle.program_waits = waits;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            // A mark missing from disk only costs the detach after a restart,
+            // and leaves a Your Chrome card without a grant to apply.
+            let _ = self.save_with_website(&website);
+        }
+    }
+}
+
+impl DeskSession<'_> {
+    /// Give the card to the current call, whose caller resumes it by itself
+    /// once the person answers, instead of detaching it. Called under the
+    /// session's settlement lock. Does nothing for any other caller.
+    pub(crate) async fn hold_for_program(
+        &mut self,
+        id: &str,
+        kind: CardKind,
+    ) -> Result<(), Ending> {
+        if !crate::codemode::accepts_held() {
+            return Ok(());
+        }
+        // A Your Chrome card a program raised already carries the mark. One
+        // that an ordinary call is holding must not: the mark keeps its grant
+        // intent on disk, and that call may still cancel the card. The
+        // ordinary call detaches it when it stops waiting.
+        if kind != CardKind::UserBrowserSite {
+            self.desk.set_program_waits(id, true);
+        }
+        let held = crate::codemode::prepare_consent(id, kind).await;
+        if held.is_err() {
+            // The call is refused instead of suspended, so it ends here.
+            let calls = crate::codemode::CALL_RECORDS
+                .try_with(std::sync::Arc::clone)
+                .ok();
+            self.detach_unheld_program_card(id, calls.as_deref()).await;
+        }
+        held
+    }
+
+    /// Detach those of `cards` that are still open and were kept for programs'
+    /// calls, none of which can resume any more: each was cancelled, or its
+    /// program, its scope or this module ended first. Called under the
+    /// session's settlement lock. A failed detach stays owed for the session's
+    /// next call.
+    pub(crate) async fn detach_ended_programs(
+        &mut self,
+        cards: &[RaisedCard],
+        calls: &CallRecords,
+    ) {
+        for card in cards {
+            self.detach_unheld_program_card(&card.elicitation_id, Some(calls))
+                .await;
+        }
+    }
+
+    async fn detach_unheld_program_card(&mut self, id: &str, calls: Option<&CallRecords>) {
+        let Some(card) = self
+            .desk
+            .raised(id)
+            .filter(|card| !card.applied && unheld(self.desk, card, calls))
+        else {
+            return;
+        };
+        match self.detach_or_withdraw(id).await {
+            Ok(Detach::Detached(reply)) if card.kind == CardKind::UserBrowserSite => {
+                let _ = self.desk.record_website_detach(&card, &reply);
+            }
+            // Cingulate no longer has the card, so asking again is pointless.
+            Err(Ending::NoAnswer) => self.desk.set_program_waits(id, false),
+            // A card that had already settled needs no notice: the answers
+            // feed still delivers its answer, and applying it clears the
+            // mark. A card that could not be detached was withdrawn. Any
+            // other failure leaves the detach owed.
+            Ok(_) | Err(_) => {}
+        }
+    }
+}
