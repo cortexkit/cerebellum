@@ -29,6 +29,8 @@ use serde_json::Value;
 #[cfg(organizer_changes_reviewed)]
 mod inspect;
 #[cfg(organizer_changes_reviewed)]
+pub use inspect::readback;
+#[cfg(organizer_changes_reviewed)]
 mod revisions;
 
 type Result<T> = std::result::Result<T, ErrorCode>;
@@ -615,19 +617,25 @@ fn project_event(
         ..Event::default()
     };
     if event.all_day {
-        item.start_date = Some(zone.date_at_ms(start_ms).map_err(|_| FAILED)?.to_string());
-        // EventKit's end can be inside the last day or exactly at the following
-        // midnight. Convert the last occupied instant, then advance a civil day.
-        let last_ms = end_ms.saturating_sub(1).max(start_ms);
-        let end = zone
-            .date_at_ms(last_ms)
-            .map_err(|_| FAILED)?
-            .succ_opt()
-            .ok_or(FAILED)?;
+        let (start, end) = event_dates(zone, start_ms, end_ms)?;
+        item.start_date = Some(start.to_string());
         item.end_date = Some(end.to_string());
     }
     zone.normalize_event(&mut item).map_err(|_| FAILED)?;
     Ok(Item::Event(item))
+}
+
+fn event_dates(zone: SourceTimeZone, start_ms: i64, end_ms: i64) -> Result<(NaiveDate, NaiveDate)> {
+    let start = zone.date_at_ms(start_ms).map_err(|_| FAILED)?;
+    // EventKit's end can be inside the last day or exactly at the following
+    // midnight. Convert the last occupied instant, then advance a civil day.
+    let last_ms = end_ms.saturating_sub(1).max(start_ms);
+    let end = zone
+        .date_at_ms(last_ms)
+        .map_err(|_| FAILED)?
+        .succ_opt()
+        .ok_or(FAILED)?;
+    Ok((start, end))
 }
 
 #[cfg(any(test, not(organizer_changes_reviewed)))]
@@ -702,7 +710,7 @@ fn event_items<I: Iterator<Item = EventReading>>(
     Ok(items)
 }
 
-fn reminder_due(due: DueDateComponents) -> Result<ReminderDue> {
+fn reminder_due(due: &DueDateComponents) -> Result<ReminderDue> {
     fn number(component: Option<isize>) -> Result<u32> {
         component.unwrap_or(0).try_into().map_err(|_| FAILED)
     }
@@ -722,9 +730,9 @@ fn reminder_due(due: DueDateComponents) -> Result<ReminderDue> {
             number(due.nanosecond)?,
         )
         .ok_or(FAILED)?;
-    match due.time_zone {
+    match &due.time_zone {
         Some(name) => {
-            let explicit = SourceTimeZone::from_iana_name(Some(&name)).map_err(|_| FAILED)?;
+            let explicit = SourceTimeZone::from_iana_name(Some(name)).map_err(|_| FAILED)?;
             Ok(ReminderDue::InstantMs(
                 explicit.local_datetime_ms(local).map_err(|_| FAILED)?,
             ))
@@ -734,7 +742,7 @@ fn reminder_due(due: DueDateComponents) -> Result<ReminderDue> {
 }
 
 fn project_reminder(reading: ReminderReading, zone: SourceTimeZone, list: String) -> Result<Item> {
-    let due = reading.due.map(reminder_due).transpose()?;
+    let due = reading.due.as_ref().map(reminder_due).transpose()?;
     Ok(Item::Reminder(Reminder {
         id: reading.identifier,
         list,

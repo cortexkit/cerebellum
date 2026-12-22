@@ -12,6 +12,7 @@ use super::{
 
 mod contacts;
 mod event_kit;
+pub mod readback;
 
 pub(super) type InspectResult<T> = Result<T, ChangeRefusal>;
 

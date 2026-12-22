@@ -8,8 +8,8 @@ use cerebellum_macos::ability_store::{
 
 use super::{
     super::{
-        event_date_bounds, event_identity, occurrence_span, overlaps_window, parse_occurrence_id,
-        project_event, reminder_due, revisions, system_zone, unix_ms, EventReading, Item,
+        event_date_bounds, event_dates, event_identity, occurrence_span, overlaps_window,
+        parse_occurrence_id, reminder_due, revisions, system_zone, unix_ms, EventReading,
         ReminderDue, SourceTimeZone,
     },
     *,
@@ -119,7 +119,7 @@ pub(super) fn event(store: &EventStore, change: &Change) -> InspectResult<Inspec
         event_subject(
             place,
             &selection.id,
-            details,
+            &details,
             system_zone().map_err(|_| ChangeRefusal::HelperUnavailable)?,
         )
     })
@@ -146,18 +146,33 @@ pub(super) fn reminder(store: &EventStore, change: &Change) -> InspectResult<Ins
         {
             return Err(ChangeRefusal::ItemNotFound);
         }
-        reminder_subject(place, &selection.id, details)
+        reminder_subject(place, &selection.id, &details)
     })
 }
 
 pub(super) fn event_subject(
     place: &Place,
     id: &str,
-    details: EventDetails,
+    details: &EventDetails,
     zone: SourceTimeZone,
 ) -> InspectResult<InspectedSubject> {
     let bad = ChangeRefusal::ItemUnverifiable;
-    let revision = revisions::event_digest(&details).ok_or(bad)?;
+    let revision = revisions::event_digest(details).ok_or(bad)?;
+    let (facts, values) = event_values(details, zone)?;
+    Ok(existing(
+        place,
+        id,
+        revision,
+        TargetDetails::Events(facts),
+        ItemValues::Event(values),
+    ))
+}
+
+pub(super) fn event_values(
+    details: &EventDetails,
+    zone: SourceTimeZone,
+) -> InspectResult<(EventFacts, EventValues)> {
+    let bad = ChangeRefusal::ItemUnverifiable;
     let original_start_ms = event_identity(&details.reading)
         .and_then(|(_, start)| WholeSecondMs::new(start))
         .ok_or(bad)?;
@@ -190,22 +205,23 @@ pub(super) fn event_subject(
     };
     let alerts = alerts(&details.alerts)?;
     let recurring = known(details.reading.has_recurrence_rules || details.reading.detached);
-    let reading = details.reading;
+    let reading = &details.reading;
     let title = Text::new(Some(&reading.title));
     let notes = Text::new(reading.notes.as_deref());
     let location = Text::new(reading.location.as_deref());
     let map_place = details.structured_location.is_some();
     let (span_kind, span) = if reading.all_day {
-        let Item::Event(item) =
-            project_event(reading, zone, place.id.clone(), id.to_owned()).map_err(|_| bad)?
-        else {
-            return Err(bad);
-        };
+        let (start, end) = event_dates(
+            zone,
+            unix_ms(reading.start_unix_seconds).ok_or(bad)?,
+            unix_ms(reading.end_unix_seconds).ok_or(bad)?,
+        )
+        .map_err(|_| bad)?;
         (
             SpanKind::Date,
             EventTiming::AllDay {
-                start_date: item.start_date.ok_or(bad)?,
-                end_date: item.end_date.ok_or(bad)?,
+                start_date: start.to_string(),
+                end_date: end.to_string(),
             },
         )
     } else {
@@ -217,17 +233,14 @@ pub(super) fn event_subject(
             },
         )
     };
-    Ok(existing(
-        place,
-        id,
-        revision,
-        TargetDetails::Events(EventFacts {
+    Ok((
+        EventFacts {
             role,
             recurring,
             invitees: has_invitees,
             span_kind,
-        }),
-        ItemValues::Event(EventValues {
+        },
+        EventValues {
             title,
             notes,
             location,
@@ -236,23 +249,43 @@ pub(super) fn event_subject(
             invitees,
             alerts,
             map_place,
-        }),
+        },
     ))
 }
 
 pub(super) fn reminder_subject(
     place: &Place,
     id: &str,
-    details: ReminderDetails,
+    details: &ReminderDetails,
 ) -> InspectResult<InspectedSubject> {
     let bad = ChangeRefusal::ItemUnverifiable;
-    let revision = revisions::reminder_digest(&details).ok_or(bad)?;
-    let reading = details.reading;
+    let revision = revisions::reminder_digest(details).ok_or(bad)?;
+    let (facts, values) = reminder_values(details)?;
+    Ok(existing(
+        place,
+        id,
+        revision,
+        TargetDetails::Reminders(facts),
+        ItemValues::Reminder(values),
+    ))
+}
+
+pub(super) fn reminder_values(
+    details: &ReminderDetails,
+) -> InspectResult<(ReminderFacts, ReminderValues)> {
+    let bad = ChangeRefusal::ItemUnverifiable;
+    let reading = &details.reading;
     let clock = reading
         .due
         .as_ref()
         .map(|value| [value.hour, value.minute, value.second]);
-    let (due, due_kind) = match reading.due.map(reminder_due).transpose().map_err(|_| bad)? {
+    let (due, due_kind) = match reading
+        .due
+        .as_ref()
+        .map(reminder_due)
+        .transpose()
+        .map_err(|_| bad)?
+    {
         None => (WireDue::None, DueKind::None),
         Some(ReminderDue::Date(date)) => (
             WireDue::Date {
@@ -287,23 +320,38 @@ pub(super) fn reminder_subject(
         },
         None => CompletionDate::None,
     };
-    Ok(existing(
-        place,
-        id,
-        revision,
-        TargetDetails::Reminders(ReminderFacts {
+    let due_instant = due_instant(details);
+    Ok((
+        ReminderFacts {
             recurring: known(details.recurring),
             due: due_kind,
-        }),
-        ItemValues::Reminder(ReminderValues {
+        },
+        ReminderValues {
             title: Text::new(Some(&reading.title)),
             notes: Text::new(reading.notes.as_deref()),
             due,
             alerts: alerts(&details.alerts)?,
+            alerts_at_due: details
+                .alerts
+                .iter()
+                .filter(|alert| alert_at_due(alert, due_instant))
+                .count(),
             done: reading.completed,
             completion,
-        }),
+        },
     ))
+}
+
+pub(super) fn due_instant(details: &ReminderDetails) -> Option<f64> {
+    let due = details.reading.due.as_ref()?;
+    let ReminderDue::InstantMs(ms) = reminder_due(due).ok()? else {
+        return None;
+    };
+    Some(ms.div_euclid(1000) as f64 + (due.nanosecond.unwrap_or_default() as f64 / 1e9))
+}
+
+pub(super) fn alert_at_due(alert: &AlertReading, due: Option<f64>) -> bool {
+    alert.location.is_none() && due.is_some() && alert.absolute_unix_seconds == due
 }
 
 fn whole_seconds(seconds: f64) -> InspectResult<WholeSecondMs> {

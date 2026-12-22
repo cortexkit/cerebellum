@@ -4,6 +4,7 @@
 //! framing limit applies to the whole envelope. Transport and dispatcher errors
 //! still use `helper_server::Reply::Error`.
 
+mod expected;
 mod values;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -16,6 +17,7 @@ use crate::{
     Token,
 };
 
+pub use expected::{expected_result, matching_values, move_due_alert};
 pub use values::*;
 
 /// Apply the same restrictions to projected postal parts as to a replacement
@@ -132,10 +134,6 @@ pub enum ExpectedResult {
     Deleted,
 }
 
-// Host validation and native readback will share the projection at
-// `pim_changes::expected_result(change: &Change, inspection: &Inspection)
-// -> Result<ExpectedResult, changes::Refuse>`.
-
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InspectReply {
@@ -155,6 +153,9 @@ pub enum ApplyReply {
             skip_serializing_if = "Option::is_none"
         )]
         revision: Option<String>,
+        /// A default alert appeared in the store on a create that supplied none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        added_alerts: bool,
     },
     Refused {
         code: ChangeRefusal,

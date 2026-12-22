@@ -170,7 +170,7 @@ fn detached_event_uses_native_role_invitees_and_the_reader_revision() {
         ),
     ] {
         let revision = revisions::event_digest(&details).unwrap();
-        let subject = event_kit::event_subject(&place, "event", details, zone).unwrap();
+        let subject = event_kit::event_subject(&place, "event", &details, zone).unwrap();
         let InspectedSubject::Existing { fresh, .. } = &subject else {
             panic!("expected existing event")
         };
@@ -219,7 +219,7 @@ fn reminder_with_clock_but_no_zone_is_floating() {
     };
     let revision = revisions::reminder_digest(&details).unwrap();
     let wire =
-        serde_json::to_value(event_kit::reminder_subject(&place, "reminder", details).unwrap())
+        serde_json::to_value(event_kit::reminder_subject(&place, "reminder", &details).unwrap())
             .unwrap();
     assert_eq!(wire["fresh"]["revision"], revision);
     assert_eq!(
