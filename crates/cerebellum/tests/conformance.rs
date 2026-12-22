@@ -1550,7 +1550,7 @@ async fn start_live_daemon_with_browser(
     // Same reasoning as `wait_for_cerebellum_catalog`: this is a startup race
     // against a real daemon process, not a network operation, so the bound is
     // generous and only decides how long a genuinely broken boot takes to fail.
-    let connection = timeout(HANG_GUARD, async {
+    let connection = timeout(managed_settings::remaining_wait(HANG_GUARD), async {
         loop {
             if let Ok(connection) = connection_file::read(&connection_file_path) {
                 break connection;
@@ -1734,11 +1734,14 @@ async fn send_control_request(
     write_frame(stream, &frame)
         .await
         .expect("write control request to real subc");
-    timeout(HANG_GUARD, read_frame(stream))
-        .await
-        .expect("real subc response deadline")
-        .expect("read real subc response")
-        .expect("real subc connection remains open")
+    timeout(
+        managed_settings::remaining_wait(HANG_GUARD),
+        read_frame(stream),
+    )
+    .await
+    .expect("real subc response deadline")
+    .expect("read real subc response")
+    .expect("real subc connection remains open")
 }
 
 /// Poll until cerebellum registers, not just until its installed entry appears.
@@ -1751,7 +1754,7 @@ async fn send_control_request(
 /// (the loop returns as soon as the module registers) and still fails a genuinely
 /// unregistrable module, just later.
 async fn wait_for_cerebellum_catalog(stream: &mut TcpStream) -> ClientControlResponse {
-    let deadline = std::time::Instant::now() + HANG_GUARD;
+    let deadline = std::time::Instant::now() + managed_settings::remaining_wait(HANG_GUARD);
     for corr in 10.. {
         if std::time::Instant::now() >= deadline {
             break;
@@ -1781,7 +1784,7 @@ async fn wait_for_cerebellum_catalog(stream: &mut TcpStream) -> ClientControlRes
 async fn open_live_route(stream: &mut TcpStream) -> (u16, u32) {
     // Registration makes the module visible in the catalog before it has
     // installed managed settings. Retry only that startup refusal.
-    let response = timeout(HANG_GUARD, async {
+    let response = timeout(managed_settings::remaining_wait(HANG_GUARD), async {
         // Use a separate correlation-ID range from wait_for_cerebellum_catalog.
         const FIRST_BIND_CORR: u64 = 1_u64 << 32;
         let mut corr = FIRST_BIND_CORR;
@@ -1904,11 +1907,14 @@ async fn send_live_tool_request(
     write_frame(stream, &frame)
         .await
         .expect("write live capability request");
-    timeout(HANG_GUARD, read_frame(stream))
-        .await
-        .expect("live capability response deadline")
-        .expect("read live capability response")
-        .expect("real subc connection remains open")
+    timeout(
+        managed_settings::remaining_wait(HANG_GUARD),
+        read_frame(stream),
+    )
+    .await
+    .expect("live capability response deadline")
+    .expect("read live capability response")
+    .expect("real subc connection remains open")
 }
 
 #[cfg(feature = "test-observer")]

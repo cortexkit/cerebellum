@@ -656,7 +656,7 @@ async fn live_daemon_catalog_preserves_registered_flat_definition() {
     request.header.epoch = address.1;
     let corr = request.header.corr;
     write_frame(&mut client, &request).await.unwrap();
-    let response = timeout(HANG_GUARD, async {
+    let response = timeout(managed_settings::remaining_wait(HANG_GUARD), async {
         loop {
             let response = read_frame(&mut client).await.unwrap().unwrap();
             if response.header.corr == corr {
