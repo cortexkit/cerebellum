@@ -1,5 +1,5 @@
-//! Events for the measurement of how Mail sends a reply. They run only on a test
-//! Mac against a made-up account. The program that asks has checked that, and it
+//! Events for the measurement of how Mail sends a reply and how a text gets into
+//! a message. They run only on a test Mac against a made-up account. The program that asks has checked that, and it
 //! checks it again before each `send_outgoing`.
 //!
 //! Each call sends one event and reports what came back and how long it took.
@@ -11,8 +11,8 @@ use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFString, CFType};
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 
 use super::inbox_probe::{mails, raw_value, Mails, RawValue};
-use super::native::{code, Code, Desc, Ticks, DIRECT, ENUM, INTEGER, NOT_FOUND};
-use super::{wire, MailError, MailProcess};
+use super::native::{code, Code, Desc, Ticks, DIRECT, ENUM, INTEGER, NOT_FOUND, TYPE};
+use super::{wire, MailError, MailProcess, OutgoingMessage};
 
 const MESSAGE: Code = code(b"mssg");
 const NAME: Code = code(b"pnam");
@@ -113,6 +113,38 @@ impl Mailbox {
     }
 }
 
+/// A part of rich text that Mail's dictionary lets a program make, set and
+/// count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextElement {
+    Paragraph,
+    Word,
+    Character,
+}
+
+impl TextElement {
+    fn code(self) -> Code {
+        code(match self {
+            Self::Paragraph => b"cpar",
+            Self::Word => b"cwor",
+            Self::Character => b"cha ",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Beginning,
+    End,
+}
+
+/// Mail's two formats for new messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageFormat {
+    Plain,
+    Rich,
+}
+
 /// A question that changes nothing. Outgoing messages, mails and accounts are
 /// named by their ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,13 +166,32 @@ pub enum Reading<'a> {
 /// Everything the measurement does to Mail, except sending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change<'a> {
-    /// Reply to the sender of a mail in the inbox, without opening a window.
-    Reply(i32),
+    /// Reply to the sender of a mail in the inbox.
+    Reply {
+        original: i32,
+        window: bool,
+    },
     /// A new hidden outgoing message.
     Make,
+    /// A new outgoing message that gets its subject and text while it is made.
+    MakeWith {
+        subject: &'a str,
+        content: &'a str,
+        visible: bool,
+    },
+    /// Open a `mailto:` link with the command of Mail's own dictionary.
+    MailTo(&'a str),
+    /// Open a link with the event that macOS sends for a clicked link.
+    OpenLink(&'a str),
     Sender(i32, &'a str),
     Subject(i32, &'a str),
     Content(i32, &'a str),
+    /// Make an element with this text inside a message's content.
+    Insert(i32, TextElement, Place, &'a str),
+    /// Set the first of these elements of a message's content.
+    SetFirst(i32, TextElement, &'a str),
+    /// Set all of these elements of a message's content.
+    SetEvery(i32, TextElement, &'a str),
     /// Set the address of the first To recipient.
     FirstTo(i32, &'a str),
     RemoveEveryTo(i32),
@@ -149,7 +200,13 @@ pub enum Change<'a> {
     AddHeader(i32, &'a str, &'a str),
     /// Close an outgoing message without saving it.
     Close(i32),
+    /// Close one of Mail's windows without saving.
+    CloseWindow(i32),
+    /// Save an outgoing message as a draft.
+    Save(i32),
     EmptyOutbox,
+    /// Mail's setting for the format of new messages.
+    DefaultFormat(MessageFormat),
 }
 
 /// Why an event gave no value, with the text Mail put into its reply.
@@ -175,6 +232,13 @@ pub struct ScreenWindow {
     pub width: u32,
     pub height: u32,
     pub transparent: bool,
+}
+
+impl OutgoingMessage {
+    /// The id Mail gave this message. This asks Mail nothing.
+    pub fn id_for_probe(&self) -> i32 {
+        self.id
+    }
 }
 
 impl MailProcess {
@@ -346,35 +410,93 @@ fn add_header(pid: i32, id: i32, name: &str, content: &str) -> Result<Desc, i32>
     let mut properties = Desc::record()?;
     properties.put(NAME, &Desc::text(name)?)?;
     properties.put(wire::CONTENT, &Desc::text(content)?)?;
-    let mut place = Desc::record()?;
-    place.put(code(b"kobj"), &wire::all(wire::message(id)?, HEADER)?)?;
-    place.put(code(b"kpos"), &Desc::tagged(ENUM, code(b"end "))?)?;
-    let mut make = Desc::event(pid, CORE, code(b"crel"))?;
-    make.put(code(b"kocl"), &Desc::tagged(super::native::TYPE, HEADER)?)?;
+    let headers = wire::all(wire::message(id)?, HEADER)?;
+    let mut make = make_inside(pid, HEADER, headers, Place::End)?;
     make.put(code(b"prdt"), &properties)?;
-    make.put(code(b"insh"), &place.coerce(code(b"insl"))?)?;
     Ok(make)
+}
+
+/// `make new CLASS at beginning of CONTAINER`, or at its end.
+fn make_inside(pid: i32, class: Code, container: Desc, place: Place) -> Result<Desc, i32> {
+    let position = code(match place {
+        Place::Beginning => b"bgng",
+        Place::End => b"end ",
+    });
+    let mut insertion = Desc::record()?;
+    insertion.put(code(b"kobj"), &container)?;
+    insertion.put(code(b"kpos"), &Desc::tagged(ENUM, position)?)?;
+    let mut make = Desc::event(pid, CORE, code(b"crel"))?;
+    make.put(code(b"kocl"), &Desc::tagged(TYPE, class)?)?;
+    make.put(code(b"insh"), &insertion.coerce(code(b"insl"))?)?;
+    Ok(make)
+}
+
+fn set(pid: i32, target: Desc, value: &Desc) -> Result<Desc, i32> {
+    let mut set = command(pid, CORE, code(b"setd"), target)?;
+    set.put(code(b"data"), value)?;
+    Ok(set)
+}
+
+fn close(pid: i32, target: Desc) -> Result<Desc, i32> {
+    let mut close = command(pid, CORE, code(b"clos"), target)?;
+    close.put(code(b"savo"), &Desc::tagged(ENUM, code(b"no  "))?)?;
+    Ok(close)
+}
+
+fn content(id: i32) -> Result<Desc, i32> {
+    wire::property(wire::message(id)?, wire::CONTENT)
+}
+
+fn integer(value: i32) -> Result<Desc, i32> {
+    Desc::data(INTEGER, &value.to_ne_bytes())
 }
 
 pub(super) fn change_event(pid: i32, change: Change<'_>) -> Result<Desc, i32> {
     match change {
-        Change::Reply(original) => {
+        Change::Reply { original, window } => {
             let mut reply = command(pid, MAIL, code(b"rpms"), mails(Mails::Id(original))?)?;
-            reply.put(code(b"ropw"), &Desc::boolean(false)?)?;
+            reply.put(code(b"ropw"), &Desc::boolean(window)?)?;
             reply.put(code(b"rpal"), &Desc::boolean(false)?)?;
             Ok(reply)
         }
         Change::Make => wire::make(pid),
+        Change::MakeWith {
+            subject,
+            content,
+            visible,
+        } => {
+            let mut properties = Desc::record()?;
+            properties.put(wire::SUBJECT, &Desc::text(subject)?)?;
+            properties.put(wire::CONTENT, &Desc::text(content)?)?;
+            properties.put(code(b"pvis"), &Desc::boolean(visible)?)?;
+            let mut make = Desc::event(pid, CORE, code(b"crel"))?;
+            make.put(code(b"kocl"), &Desc::tagged(TYPE, wire::OUTGOING)?)?;
+            make.put(code(b"prdt"), &properties)?;
+            Ok(make)
+        }
+        Change::MailTo(link) => command(pid, MAIL, code(b"emto"), Desc::text(link)?),
+        Change::OpenLink(link) => command(pid, code(b"GURL"), code(b"GURL"), Desc::text(link)?),
         Change::Sender(id, sender) => wire::set_text(pid, id, wire::SENDER, sender),
         Change::Subject(id, subject) => wire::set_text(pid, id, wire::SUBJECT, subject),
         Change::Content(id, content) => wire::set_text(pid, id, wire::CONTENT, content),
+        Change::Insert(id, element, place, text) => {
+            let mut make = make_inside(pid, element.code(), content(id)?, place)?;
+            make.put(code(b"data"), &Desc::text(text)?)?;
+            Ok(make)
+        }
+        Change::SetFirst(id, element, text) => {
+            let first = Desc::object(element.code(), content(id)?, code(b"indx"), integer(1)?)?;
+            set(pid, first, &Desc::text(text)?)
+        }
+        Change::SetEvery(id, element, text) => {
+            let every = wire::all(content(id)?, element.code())?;
+            set(pid, every, &Desc::text(text)?)
+        }
         Change::FirstTo(id, address) => {
-            let first = Desc::data(INTEGER, &1_i32.to_ne_bytes())?;
-            let first = Desc::object(wire::TO, wire::message(id)?, code(b"indx"), first)?;
+            let message = wire::message(id)?;
+            let first = Desc::object(wire::TO, message, code(b"indx"), integer(1)?)?;
             let address_of_first = wire::property(first, wire::ADDRESS)?;
-            let mut set = command(pid, CORE, code(b"setd"), address_of_first)?;
-            set.put(code(b"data"), &Desc::text(address)?)?;
-            Ok(set)
+            set(pid, address_of_first, &Desc::text(address)?)
         }
         Change::RemoveEveryTo(id) => {
             let every = wire::all(wire::message(id)?, wire::TO)?;
@@ -382,10 +504,19 @@ pub(super) fn change_event(pid: i32, change: Change<'_>) -> Result<Desc, i32> {
         }
         Change::AddTo(id, address) => wire::add_to(pid, id, address),
         Change::AddHeader(id, name, content) => add_header(pid, id, name, content),
-        Change::Close(id) => {
-            let mut close = command(pid, CORE, code(b"clos"), wire::message(id)?)?;
-            close.put(code(b"savo"), &Desc::tagged(ENUM, code(b"no  "))?)?;
-            Ok(close)
+        Change::Close(id) => close(pid, wire::message(id)?),
+        Change::CloseWindow(id) => close(
+            pid,
+            Desc::object(WINDOW, wire::root()?, wire::ID, integer(id)?)?,
+        ),
+        Change::Save(id) => wire::command(pid, id, wire::SAVE),
+        Change::DefaultFormat(format) => {
+            let format = code(match format {
+                MessageFormat::Plain => b"dmpt",
+                MessageFormat::Rich => b"dmrt",
+            });
+            let setting = wire::property(wire::root()?, Setting::DefaultFormat.code())?;
+            set(pid, setting, &Desc::tagged(ENUM, format)?)
         }
         Change::EmptyOutbox => {
             let every = wire::all(Mailbox::Outbox.object()?, MESSAGE)?;

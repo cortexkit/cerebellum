@@ -1,4 +1,5 @@
 //! Replies to made-up mail and reports what Mail did. Only a test Mac runs it.
+//! The cases about a message's text, in `text.rs`, use its events and checks.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,11 +14,11 @@ use cerebellum_macos::apple_mail::reply_probe::{
     Change, Failure, Mailbox, OriginalField, OutgoingField, Reading, ServerField, Setting,
     WindowField,
 };
-use cerebellum_macos::apple_mail::{MailError, MailProcess};
+use cerebellum_macos::apple_mail::{EventWindow, MailError, MailProcess, OutgoingMessage};
 
 use crate::cases::{self, Case, Step};
 use crate::decode::{self, Reply, Value};
-use crate::guard::{self, Facts, Permit, Recipients};
+use crate::guard::{self, Envelope, Facts, Permit};
 use crate::run::{failed, reply as copy, virtual_machine, Outcome, Probe, Stop};
 use crate::watch::{ms, Look, Watch, Window};
 use crate::{describe, stats};
@@ -39,7 +40,33 @@ const BETWEEN_LOOKS: Duration = Duration::from_millis(25);
 /// it took, and whether it was answered.
 type NameAnswer = (Instant, Duration, bool);
 
-fn why(failure: &Failure) -> String {
+/// What came of a change.
+pub struct Acted {
+    pub reply: Option<Reply>,
+    pub failed: Option<MailError>,
+}
+
+/// The message to send: by its id, or as the product holds it.
+pub enum Outgoing {
+    Id(i32),
+    Product(OutgoingMessage),
+}
+
+impl Outgoing {
+    pub fn id(&self) -> i32 {
+        match self {
+            Self::Id(id) => *id,
+            Self::Product(message) => message.id_for_probe(),
+        }
+    }
+}
+
+/// Mail didn't answer in time. It keeps the event and still acts on it.
+pub fn timed_out(error: MailError) -> bool {
+    matches!(error, MailError::Transport(-1712) | MailError::Reply(-1712))
+}
+
+pub fn why(failure: &Failure) -> String {
     let text = failure.text.as_ref();
     let text = text.map_or(String::new(), |text| format!(", Mail's text: {text:?}"));
     format!("FAILED: {:?}{text}", failure.error)
@@ -62,14 +89,22 @@ fn look(mail: &MailProcess) -> Look {
     }
 }
 
-/// Mails that reached the made-up server since its folder was emptied. The
-/// server renames each file to this ending when the mail is complete.
-fn arrived() -> Outcome<usize> {
-    let folder = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
-    let Some(folder) = folder else {
-        return failed("the private folder is not set");
-    };
-    let mails = std::fs::read_dir(folder.join("sent"))?
+pub fn private_folder() -> Outcome<PathBuf> {
+    match std::env::var_os("XDG_DATA_HOME") {
+        Some(folder) => Ok(PathBuf::from(folder)),
+        None => failed("the private folder is not set"),
+    }
+}
+
+/// Mails that were sent to the made-up server since its folder was emptied.
+pub fn arrived() -> Outcome<usize> {
+    mails_in("sent")
+}
+
+/// The mails that the server put into one of its folders. It renames each file
+/// to this ending when the mail is complete.
+pub fn mails_in(folder: &str) -> Outcome<usize> {
+    let mails = std::fs::read_dir(private_folder()?.join(folder))?
         .filter_map(Result::ok)
         .filter(|entry| entry.path().extension().is_some_and(|end| end == "eml"));
     Ok(mails.count())
@@ -111,7 +146,7 @@ impl Probe {
     }
 
     /// A question whose answer may be missing. The guard refuses then.
-    fn known(&self, reading: Reading<'_>, end: Instant) -> Option<Value> {
+    pub fn known(&self, reading: Reading<'_>, end: Instant) -> Option<Value> {
         let raw = self.process.read(reading, left(end)?).result.ok()??;
         Some(copy(raw).value())
     }
@@ -121,7 +156,7 @@ impl Probe {
         Some(copy(raw).value())
     }
 
-    fn facts(&self, end: Instant) -> Facts {
+    pub fn facts(&self, end: Instant) -> Facts {
         let account_ids = self.known_account(Question::EveryAccount(AccountField::Id), end);
         let first = match &account_ids {
             Some(Value::List(ids)) => ids.first().and_then(decode::text),
@@ -198,7 +233,7 @@ impl Probe {
         true
     }
 
-    fn outgoing_ids(&self, end: Instant) -> Option<Vec<i32>> {
+    pub fn outgoing_ids(&self, end: Instant) -> Option<Vec<i32>> {
         match self.known(Reading::EveryOutgoingId, end)? {
             Value::List(ids) => ids
                 .iter()
@@ -208,17 +243,18 @@ impl Probe {
         }
     }
 
-    fn original(&self, name: &str) -> Outcome<i32> {
+    /// The mail that this case answers: Mail's own id for it and its message id.
+    pub fn original(&self, name: &str) -> Outcome<(i32, String)> {
         let count = self.inbox_count()?;
         let last = i32::try_from(count).unwrap_or(i32::MAX);
         let every = Mails::Range(1, last);
         let read = |field| self.get(Question::Inbox(every, field));
         let ids = decode::mail_ids(&read(MailField::Id)?, count).map_err(Stop::Failed)?;
         let names = decode::texts(&read(MailField::MessageId)?, count).map_err(Stop::Failed)?;
-        let found = names.iter().zip(ids);
+        let found = names.into_iter().zip(ids);
         let mut found = found.filter(|(id, _)| cases::is_original(name, id));
         match (found.next(), found.next()) {
-            (Some((_, id)), None) => Ok(id),
+            (Some((message_id, id)), None) => Ok((id, message_id)),
             _ => failed("the inbox does not hold exactly one mail for this case"),
         }
     }
@@ -230,29 +266,21 @@ impl Probe {
             return Err(Stop::Refused(format!("there is no case {name}")));
         };
         self.line(format!("\nCase {}: {}", case.name, case.title))?;
-        let original = self.original(name)?;
-        let watch = Mutex::new(Watch::new(look(&self.process)));
+        let (original, _) = self.original(name)?;
         let names = Mutex::new(Vec::new());
-        let done = AtomicBool::new(false);
-        let process = self.process;
         let mut running = Running {
             case,
             original,
             end: Instant::now() + CASE,
             sent: None,
         };
-        let started = Instant::now();
-        let result = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !done.load(Ordering::Acquire) {
-                    let seen = look(&process);
-                    if let Ok(mut watch) = watch.lock() {
-                        watch.add(started.elapsed(), seen);
-                    }
-                    sleep(BETWEEN_LOOKS);
-                }
-            });
-            if case.ask_name {
+        let (result, watch) = self.watched(|probe| {
+            if !case.ask_name {
+                return probe.whole_case(&mut running);
+            }
+            let process = probe.process;
+            let done = AtomicBool::new(false);
+            std::thread::scope(|scope| {
                 scope.spawn(|| {
                     while !done.load(Ordering::Acquire) {
                         let asked = Instant::now();
@@ -264,20 +292,42 @@ impl Probe {
                         sleep(Duration::from_millis(50));
                     }
                 });
-            }
-            let result = self.whole_case(&mut running);
-            done.store(true, Ordering::Release);
-            result
+                let result = probe.whole_case(&mut running);
+                done.store(true, Ordering::Release);
+                result
+            })
         });
-        if let Ok(watch) = watch.into_inner() {
-            for line in watch.lines() {
-                self.line(format!("  {line}"))?;
-            }
+        for line in watch.iter().flat_map(Watch::lines) {
+            self.line(format!("  {line}"))?;
         }
         if case.ask_name {
             self.report_names(names.into_inner().unwrap_or_default(), running.sent)?;
         }
         result
+    }
+
+    /// Do some work while a second thread keeps looking at what Mail shows on
+    /// the screen.
+    pub fn watched<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> (T, Option<Watch>) {
+        let process = self.process;
+        let watch = Mutex::new(Watch::new(look(&process)));
+        let done = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    let seen = look(&process);
+                    if let Ok(mut watch) = watch.lock() {
+                        watch.add(started.elapsed(), seen);
+                    }
+                    sleep(BETWEEN_LOOKS);
+                }
+            });
+            let result = work(self);
+            done.store(true, Ordering::Release);
+            result
+        });
+        (result, watch.into_inner().ok())
     }
 
     fn report_names(&mut self, names: Vec<NameAnswer>, sent: Option<Instant>) -> Outcome<()> {
@@ -324,25 +374,16 @@ impl Probe {
             return failed("the case has no message");
         };
 
-        let started = Instant::now();
-        let permit = self.permit(message, end);
-        let permit = match permit {
-            Ok(permit) => permit,
-            Err(refusal) => {
-                self.line(format!("  NOT SENT, the probe refused: {refusal}"))?;
-                return failed("the message was not sent");
-            }
-        };
-        self.line(format!(
-            "  checks before sending: passed, {}",
-            ms(started.elapsed())
-        ))?;
-        let issued = Instant::now();
-        self.send(permit, message, end)?;
+        let issued = self.checked_send(&mut Outgoing::Id(message), end)?;
         run.sent = Some(Instant::now());
 
         self.outgoing_message("right after send", message, end)?;
-        self.wait_for_arrival(run, issued)?;
+        let limit = if run.case.undeliverable {
+            NO_ARRIVAL
+        } else {
+            ARRIVAL
+        };
+        self.wait_for_arrival(issued, limit, end)?;
         self.filed(run, old_copies.as_deref())?;
         self.outgoing_message("at the end", message, end)?;
         let windows = self.windows("after the case", end)?;
@@ -358,60 +399,121 @@ impl Probe {
         ))
     }
 
+    /// Send a message after the checks. Returns when the sending was asked.
+    pub fn checked_send(&mut self, message: &mut Outgoing, end: Instant) -> Outcome<Instant> {
+        let started = Instant::now();
+        let permit = match self.permit(message.id(), end) {
+            Ok(permit) => permit,
+            Err(refusal) => {
+                self.line(format!("  NOT SENT, the probe refused: {refusal}"))?;
+                return failed(format!("not sent, because {refusal}"));
+            }
+        };
+        self.line(format!(
+            "  checks before sending: passed, {}",
+            ms(started.elapsed())
+        ))?;
+        let issued = Instant::now();
+        self.send(permit, message, end)?;
+        Ok(issued)
+    }
+
     /// All facts are read again here, directly before the sending.
     fn permit(&self, message: i32, end: Instant) -> Result<Permit, String> {
-        let list = |field| self.known(Reading::Outgoing(message, field), end);
-        let recipients = Recipients {
-            to: list(OutgoingField::To),
-            cc: list(OutgoingField::Cc),
-            bcc: list(OutgoingField::Bcc),
+        let read = |field| self.known(Reading::Outgoing(message, field), end);
+        let envelope = Envelope {
+            sender: read(OutgoingField::Sender),
+            to: read(OutgoingField::To),
+            cc: read(OutgoingField::Cc),
+            bcc: read(OutgoingField::Bcc),
         };
-        guard::may_send(&self.facts(end), &recipients)
+        guard::may_send(&self.facts(end), &envelope)
     }
 
     /// The only place that sends. It needs the permit of the guard.
-    fn send(&mut self, _permit: Permit, message: i32, end: Instant) -> Outcome<()> {
+    fn send(&mut self, _permit: Permit, message: &mut Outgoing, end: Instant) -> Outcome<()> {
         let Some(time) = left(end) else {
             return failed("the case's time was over before sending");
         };
-        let answer = self.process.send_outgoing(message, time);
-        let shown = match answer.result {
-            Ok(Some(raw)) => format!("returned {}", describe::reply(&copy(raw))),
-            Ok(None) => "returned no value".into(),
-            Err(failure) => why(&failure),
+        let (shown, elapsed) = match message {
+            Outgoing::Id(id) => {
+                let answer = self.process.send_outgoing(*id, time);
+                let shown = match answer.result {
+                    Ok(Some(raw)) => format!("returned {}", describe::reply(&copy(raw))),
+                    Ok(None) => "returned no value".into(),
+                    Err(failure) => why(&failure),
+                };
+                (shown, answer.elapsed)
+            }
+            Outgoing::Product(message) => {
+                let mut window = EventWindow::new(end, time);
+                let sent = self.process.send(message, &mut window, || Ok(|| Ok(())));
+                let shown = match sent {
+                    Ok(true) => "the product would report it as sent".into(),
+                    Ok(false) => "not confirmed, the product would report it as uncertain".into(),
+                    Err(error) => {
+                        format!("FAILED: {error:?}, the product would report it as uncertain")
+                    }
+                };
+                (shown, window.spent())
+            }
         };
-        self.line(format!("  send: {shown}, {}", ms(answer.elapsed)))
+        self.line(format!("  send: {shown}, {}", ms(elapsed)))
     }
 
     /// Ask for the reply or the new message, and find out its id.
     fn begin(&mut self, step: Step, run: &Running) -> Outcome<i32> {
-        let end = run.end;
-        let old = self.outgoing_ids(end);
         let (label, change) = match step {
             Step::Make => ("make new outgoing message", Change::Make),
-            _ => ("reply", Change::Reply(run.original)),
+            _ => (
+                "reply",
+                Change::Reply {
+                    original: run.original,
+                    window: false,
+                },
+            ),
         };
-        let reply = self.act(label, change, end)?;
-        if let Some(id) = reply.as_ref().and_then(describe::outgoing_id) {
+        self.new_message(label, change, Duration::ZERO, run.end)
+    }
+
+    /// Let Mail make a message and find out its id. When Mail doesn't name it,
+    /// its list is read until it has a new one, for at most `wait`.
+    pub fn new_message(
+        &mut self,
+        label: &str,
+        change: Change<'_>,
+        wait: Duration,
+        end: Instant,
+    ) -> Outcome<i32> {
+        let old = self.outgoing_ids(end);
+        let acted = self.act(label, change, end)?;
+        if let Some(id) = acted.reply.as_ref().and_then(describe::outgoing_id) {
             return Ok(id);
         }
         // Mail may have made the message and only failed to name it.
-        let now = self.outgoing_ids(end);
-        let (Some(old), Some(now)) = (old, now) else {
-            return failed("Mail named no message, and its list could not be read");
-        };
-        let new: Vec<_> = now.into_iter().filter(|id| !old.contains(id)).collect();
-        match new[..] {
-            [id] => {
-                self.line(format!(
-                    "  Mail did not name the message, but its list has one new, id {id}"
-                ))?;
-                Ok(id)
+        let asked = Instant::now();
+        loop {
+            let now = self.outgoing_ids(end);
+            let (Some(old), Some(now)) = (&old, now) else {
+                return failed("Mail named no message, and its list could not be read");
+            };
+            let new: Vec<_> = now.into_iter().filter(|id| !old.contains(id)).collect();
+            match (&new[..], acted.failed) {
+                ([id], _) => {
+                    self.line(format!(
+                        "  Mail did not name the message, but its list has one new, id {id}"
+                    ))?;
+                    return Ok(*id);
+                }
+                ([], Some(error)) => return failed(format!("{label}: {error:?}")),
+                ([], None) if asked.elapsed() < wait => sleep(Duration::from_millis(200)),
+                _ => {
+                    return failed(format!(
+                        "Mail named no message, and {} are new in its list",
+                        new.len()
+                    ))
+                }
             }
-            _ => failed(format!(
-                "Mail named no message, and {} are new in its list",
-                new.len()
-            )),
         }
     }
 
@@ -439,7 +541,7 @@ impl Probe {
                 return self.show("number of header elements", Reading::HeaderCount(id), end);
             }
             Step::Properties => return self.list_properties(id, end),
-            Step::ReadBack => return self.read_back(id, run),
+            Step::ReadBack => return self.read_back(id, run.case.name, end),
             Step::Pause => {
                 sleep(Duration::from_secs(1));
                 return self.line("  waited one second");
@@ -465,7 +567,7 @@ impl Probe {
         self.line(format!("  properties of the outgoing message: {shown}"))
     }
 
-    fn read_back(&mut self, id: i32, run: &Running) -> Outcome<()> {
+    pub fn read_back(&mut self, id: i32, case: &str, end: Instant) -> Outcome<()> {
         self.line("  read back:")?;
         for (field, name) in [
             (OutgoingField::Sender, "  sender"),
@@ -476,9 +578,9 @@ impl Probe {
             (OutgoingField::Visible, "  visible"),
             (OutgoingField::Content, "  content"),
         ] {
-            let value = self.show_value(name, Reading::Outgoing(id, field), run.end)?;
+            let value = self.show_value(name, Reading::Outgoing(id, field), end)?;
             if let (OutgoingField::Content, Some(Value::Text(content))) = (field, value) {
-                let notes = cases::content_notes(run.case.name, &content);
+                let notes = cases::content_notes(case, &content);
                 self.line(format!("    content is {notes}"))?;
             }
         }
@@ -505,13 +607,13 @@ impl Probe {
 
     /// Wait for the server to get the message, and note meanwhile what is in
     /// the outbox.
-    fn wait_for_arrival(&mut self, run: &Running, issued: Instant) -> Outcome<()> {
-        let limit = if run.case.undeliverable {
-            NO_ARRIVAL
-        } else {
-            ARRIVAL
-        };
-        let end = run.end.min(issued + limit);
+    pub fn wait_for_arrival(
+        &mut self,
+        issued: Instant,
+        limit: Duration,
+        case_end: Instant,
+    ) -> Outcome<bool> {
+        let end = case_end.min(issued + limit);
         let (mut outbox, mut arrival) = (None, None);
         let mut next_look = Instant::now();
         while arrival.is_none() && Instant::now() < end {
@@ -533,10 +635,10 @@ impl Probe {
             self.show(
                 "subjects in the outbox",
                 Reading::Subjects(Mailbox::Outbox),
-                run.end,
+                case_end,
             )?;
         }
-        Ok(())
+        Ok(arrival.is_some())
     }
 
     fn note_outbox(
@@ -655,7 +757,7 @@ impl Probe {
 
     /// Mail's own list of windows and whether it says it is in front. Returns
     /// the ids of the windows.
-    fn windows(&mut self, when: &str, end: Instant) -> Outcome<Option<Value>> {
+    pub fn windows(&mut self, when: &str, end: Instant) -> Outcome<Option<Value>> {
         self.line(format!("  Mail's windows {when}:"))?;
         for (name, field) in [
             ("  titles", WindowField::Title),
@@ -696,18 +798,12 @@ impl Probe {
 
     /// Change something and write what came back. A failure is a result, so the
     /// case goes on.
-    fn act(&mut self, name: &str, change: Change<'_>, end: Instant) -> Outcome<Option<Reply>> {
+    pub fn act(&mut self, name: &str, change: Change<'_>, end: Instant) -> Outcome<Acted> {
         let Some(time) = left(end) else {
             return failed(format!("the case's time was over before: {}", name.trim()));
         };
         let answer = self.process.change(change, time);
-        let timed_out = matches!(
-            &answer.result,
-            Err(Failure {
-                error: MailError::Transport(-1712) | MailError::Reply(-1712),
-                ..
-            })
-        );
+        let failed = answer.result.as_ref().err().map(|failure| failure.error);
         let (shown, reply) = match answer.result {
             Ok(Some(raw)) => {
                 let raw = copy(raw);
@@ -717,14 +813,14 @@ impl Probe {
             Err(failure) => (why(&failure), None),
         };
         self.line(format!("  {name}: {shown}, {}", ms(answer.elapsed)))?;
-        if timed_out {
+        if failed.is_some_and(timed_out) {
             // Mail still works on it, and the next event would only wait too.
             self.wait_for_mail(end)?;
         }
-        Ok(reply)
+        Ok(Acted { reply, failed })
     }
 
-    fn wait_for_mail(&mut self, end: Instant) -> Outcome<()> {
+    pub fn wait_for_mail(&mut self, end: Instant) -> Outcome<()> {
         let started = Instant::now();
         while let Some(time) = left(end) {
             if self.process.ask(Question::AppName, time).result.is_ok() {
@@ -750,7 +846,7 @@ struct Running {
 }
 
 /// The time an event may take, or `None` when none is left.
-fn left(end: Instant) -> Option<Duration> {
+pub fn left(end: Instant) -> Option<Duration> {
     let left = end.saturating_duration_since(Instant::now()).min(EVENT);
     (left >= Duration::from_millis(50)).then_some(left)
 }

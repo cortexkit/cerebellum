@@ -33,6 +33,18 @@ pub struct Watch {
     active: Option<Duration>,
     on_top: Option<Duration>,
     new: Vec<Seen>,
+    /// When the last look was, and how long a new window could be seen.
+    last: Duration,
+    visible: Duration,
+}
+
+/// A [`Watch`] in two values, for one row of a table.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Summary {
+    /// How long at least one new window could be seen. It is `None` when no
+    /// look could list the windows.
+    pub visible: Option<Duration>,
+    pub front: &'static str,
 }
 
 impl Watch {
@@ -44,6 +56,8 @@ impl Watch {
             active: None,
             on_top: None,
             new: Vec::new(),
+            last: Duration::ZERO,
+            visible: Duration::ZERO,
         }
     }
 
@@ -59,10 +73,14 @@ impl Watch {
             self.on_top.get_or_insert(at);
         }
         let before = self.before.windows.as_deref().unwrap_or_default();
+        let since_last = at.saturating_sub(self.last);
+        self.last = at;
+        let mut visible = false;
         for window in look.windows.unwrap_or_default() {
             if before.iter().any(|known| known.id == window.id) {
                 continue;
             }
+            visible |= !window.transparent;
             match self.new.iter_mut().find(|seen| seen.window.id == window.id) {
                 Some(seen) => seen.last = at,
                 None => self.new.push(Seen {
@@ -71,6 +89,29 @@ impl Watch {
                     last: at,
                 }),
             }
+        }
+        if visible {
+            // The window came up at some time since the look before.
+            self.visible += since_last;
+        }
+    }
+
+    pub fn summary(&self) -> Summary {
+        let blind = self.looks == self.failed;
+        let front = if self.before.active == Some(true) {
+            "already"
+        } else if self.active.is_some() {
+            "yes"
+        } else if self.before.on_top != Some(true) && self.on_top.is_some() {
+            "on top"
+        } else if blind {
+            "?"
+        } else {
+            "no"
+        };
+        Summary {
+            visible: (!blind).then_some(self.visible),
+            front,
         }
     }
 
@@ -169,6 +210,21 @@ mod tests {
         assert!(lines.contains("before the case: 1; new during it: 1"));
         assert!(lines.contains("600 x 400, layer 0, seen from 20 ms to 30 ms"));
         assert!(lines.contains("looked 4 times, 0 of them incomplete"));
+        let summary = watch.summary();
+        assert_eq!(summary.visible, Some(Duration::from_millis(20)));
+        assert_eq!(summary.front, "yes");
+    }
+
+    #[test]
+    fn a_window_above_the_others_is_not_the_same_as_an_active_app() {
+        let mut above = look(false, &[1]);
+        above.on_top = Some(true);
+        let mut watch = Watch::new(look(false, &[1]));
+        watch.add(Duration::from_millis(10), above.clone());
+        assert_eq!(watch.summary().front, "on top");
+        let mut watch = Watch::new(look(true, &[1]));
+        watch.add(Duration::from_millis(10), above);
+        assert_eq!(watch.summary().front, "already");
     }
 
     #[test]
@@ -184,8 +240,18 @@ mod tests {
         assert!(lines.contains("active app before the case: unknown; during it: unknown"));
         assert!(lines.contains("before the case: an unknown number"));
         assert!(lines.contains("1 of them incomplete"));
+        let unknown = Summary {
+            visible: None,
+            front: "?",
+        };
+        assert_eq!(watch.summary(), unknown);
         let mut quiet = Watch::new(look(false, &[]));
         quiet.add(Duration::from_millis(10), look(false, &[]));
         assert!(quiet.lines()[0].ends_with("before the case: no; during it: no"));
+        let nothing = Summary {
+            visible: Some(Duration::ZERO),
+            front: "no",
+        };
+        assert_eq!(quiet.summary(), nothing);
     }
 }

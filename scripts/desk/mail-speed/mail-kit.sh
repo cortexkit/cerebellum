@@ -1,7 +1,9 @@
 # Shared by the measurements of Apple Mail (run-mail-speed.sh and
 # run-mail-reply.sh): the checks, the made-up server, starting and ending Mail,
 # the report and the cleanup. Source it from a script that has set `kit` to its own
-# folder and `keep_account` to yes or no. Runs on macOS's own bash 3.2.
+# folder and `keep_account` to yes or no. A script that must put something right
+# while Mail and the server still run defines `before_cleanup`. Runs on macOS's own
+# bash 3.2.
 # shellcheck shell=bash disable=SC2154
 
 root=/tmp/cereb-desk
@@ -80,6 +82,7 @@ cleanup() {
   trap - EXIT
   trap '' INT TERM
   progress "Cleaning up"
+  if declare -F before_cleanup >/dev/null; then before_cleanup; fi
   # A Mail that was already open is left to the person, unless the check has
   # shown that it holds nothing but the made-up account.
   if mail_runs; then
@@ -128,13 +131,19 @@ end_mail() {
   while mail_runs; do
     tries=$((tries + 1))
     [ "$tries" -lt 30 ] || return 1
+    [ "$tries" -ne 15 ] || pkill -9 -x Mail
     sleep 1
   done
 }
 
+# With `fresh`, Mail doesn't open the windows again that it had when it ended.
 open_mail() {
   mail_runs || mail_started_here=yes
-  open -g -b com.apple.mail || stop "Mail could not be opened"
+  if [ "${1:-}" = fresh ]; then
+    open -g -F -b com.apple.mail || stop "Mail could not be opened"
+  else
+    open -g -b com.apple.mail || stop "Mail could not be opened"
+  fi
   local tries=0
   until mail_runs; do
     tries=$((tries + 1))
