@@ -98,6 +98,53 @@ async fn choices_only_reports_known_source_problems_for_a_granted_address() {
     observed.unwrap().unwrap();
     assert!(reply.get("source_state").is_none());
     held.release.send(()).unwrap();
+
+    source.set_state(State::NotRunning);
+    let asked = source.questions();
+    call(
+        &f.planes,
+        REVOKE,
+        json!({"agent_id":AGENT, "ability":MAIL_ADDRESS}),
+    )
+    .await;
+    assert_eq!(choices(&f, MAIL_ADDRESS).await, offer);
+    assert_eq!(source.questions(), asked);
+}
+
+#[tokio::test]
+async fn choices_without_time_for_mail_answer_without_asking_it() {
+    let Some(mut f) = fixture() else { return };
+    let source = FakeMail::new(vec![]);
+    source.set_state(State::NotRunning);
+    f.planes.mail_address = Some(Arc::new(MailWorker::start(source.clone()).unwrap()));
+    let offer = choices(&f, MAIL_ADDRESS).await;
+    confirmed(
+        &f,
+        params(&offer, AGENT, ADDRESS),
+        &format!("Turn on {TITLE} for this Fonso: {ADDRESS}"),
+    )
+    .await;
+
+    // Dispatch directly: the wire entry point always gives a call its full time.
+    let (writer, mut outgoing) = mpsc::channel(8);
+    let request = request(json!({"method":CHOICES,
+        "params":{"agent_id":AGENT, "ability":MAIL_ADDRESS}}));
+    crate::call_context::CALL_DEADLINE
+        .scope(
+            tokio::time::Instant::now(),
+            crate::management_dispatch::handle_management_request(
+                request,
+                &writer,
+                &desktop(),
+                &f.planes,
+            ),
+        )
+        .await
+        .unwrap();
+    let shown = &body(&recv(&mut outgoing).await)["result"];
+    assert_eq!(shown["picks"], json!({"address":[ADDRESS]}));
+    assert!(shown.get("source_state").is_none());
+    assert!(source.questions().is_empty());
 }
 
 #[tokio::test]
