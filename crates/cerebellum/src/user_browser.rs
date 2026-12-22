@@ -7,6 +7,7 @@
 //! interaction epoch; the extension rechecks it and group membership atomically
 //! before dispatch. No path in this adapter closes a tab or terminates Chrome.
 
+use crate::tool_result::refusal_text;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -839,7 +840,7 @@ fn refusal(reason: &str) -> Value {
 /// The extension knows no tab under this handle, which says nothing about the
 /// tab itself: a tab gets a new handle, or none, when its claim ends. `status`
 /// lists only handed-over tabs, so a tab the agent opened needs another way back.
-const UNKNOWN_TAB_REMEDY: &str = "This handle is no longer valid, but the tab may still be open. Call status: use claim_tab with the handle of a listed tab. A tab you opened with open_tab isn't listed once your claim on it has ended; open its page again with open_tab, or ask the person to hand the tab over to you.";
+pub(crate) const UNKNOWN_TAB_REMEDY: &str = "This handle is no longer valid, but the tab may still be open. Call status: use claim_tab with the handle of a listed tab. A tab you opened with open_tab isn't listed once your claim on it has ended. Open its page again with open_tab, or ask the person to hand the tab over to you.";
 
 fn type_field_refusal(record: &NonTypeClassificationRecord) -> Option<Value> {
     let reason_code = crate::classification::type_field_reason(record)?;
@@ -874,14 +875,15 @@ fn classification_failure(
         format!("frame_url_scheme={scheme}; node_resolved_in_capture={resolved}; cause={cause}");
     let mut reply = refusal("classification_unavailable");
     reply["detail"] = json!({"step":step,"problem":problem});
-    let advice = if step == CLICK_HIT_CLASSIFICATION_STEP && node_resolved == Some(false) {
-        "The node at the click position was not in the live DOM capture. Take a fresh snapshot and choose a ref with a visible surface, such as the label of a styled checkbox."
+    // The step and cause above are for us; the agent gets what they mean.
+    let advice = if node_resolved != Some(false) {
+        "It couldn't be checked what this element does, so no further input was sent. Take a new snapshot once the page has loaded, and use a ref from it. If it's refused again, ask the person to do this step."
+    } else if step == CLICK_HIT_CLASSIFICATION_STEP {
+        "What lies at the click position isn't part of the page as Chrome lists it, so no further input was sent. Take a new snapshot and choose a ref with a visible surface, such as the label of a styled checkbox."
     } else {
-        "Take a fresh frame-aware snapshot after the frame finishes loading and retry; if it persists, report this step and cause."
+        "The page changed, and this element isn't on it any more. No further input was sent. Take a new snapshot and use a ref from it. The old ref won't work again."
     };
-    reply["remedy"] = json!(format!(
-        "Classification failed at {step}: {problem}. No further input was sent. {advice}"
-    ));
+    reply["remedy"] = json!(advice);
     reply
 }
 
@@ -1039,7 +1041,10 @@ fn decode<T: serde::de::DeserializeOwned>(step: &str, raw: Value) -> Result<T, V
 }
 
 fn read_again(input_dispatched: bool) -> Value {
-    json!({"browser":"user", "outcome":"refused", "reason":"state_changed_by_person", "remedy":"read again", "input_dispatched":input_dispatched})
+    let mut reply = refusal("state_changed_by_person");
+    reply["remedy"] = json!("The page changed, or the person used it, after your last read. Take a new snapshot and act on what it shows now.");
+    reply["input_dispatched"] = json!(input_dispatched);
+    reply
 }
 
 /// The trusted page events the extension's observer (`extension/sentinel.js`)
@@ -1533,7 +1538,22 @@ fn decode_invocation(
         match serde_json::from_str::<Value>(&reason) {
             Ok(detail) if detail["reason"].as_str().is_some() => {
                 reply["reason"] = detail["reason"].clone();
-                if let Some(remedy) = detail["remedy"].as_str() {
+                // What stopped the call, as one word. Only words from our own
+                // closed list pass, so no page text can.
+                if let Some(word) = detail["cancel_cause"]
+                    .as_str()
+                    .filter(|word| refusal_text::cancel_causes().contains(word))
+                {
+                    reply["detail"] = json!({ "cancel_cause": word });
+                }
+                // Older copies of the extension sent "read again" for
+                // every refusal without a remedy, which tells an agent nothing.
+                let remedy = detail["remedy"]
+                    .as_str()
+                    .filter(|remedy| *remedy != "read again")
+                    .map(str::to_owned)
+                    .or_else(|| refusal_text::text(reply.as_object()?));
+                if let Some(remedy) = remedy {
                     reply["remedy"] = json!(remedy);
                 }
                 if reply["reason"] == "observer_unavailable" {
@@ -1542,7 +1562,7 @@ fn decode_invocation(
                         reply["remedy"] = observer::unavailable(Some(problem))["remedy"].clone();
                     }
                 }
-                if reply["reason"] == "cdp_error" {
+                if reply["reason"] == "cdp_error" || reply["reason"] == "extension_error" {
                     if let Some(detail) = command_error(&detail["command_error"]) {
                         reply["detail"] = detail;
                     }
@@ -1563,9 +1583,6 @@ fn decode_invocation(
             .filter(|_| reply["reason"] == "observer_unavailable");
         reply["remedy"] =
             json!(why.map_or_else(|| remedy.to_string(), |why| format!("{remedy} {why}")));
-    }
-    if reply["reason"] == "state_changed_by_person" {
-        reply["remedy"] = json!("read again");
     }
     if reply["reason"] == "unknown_tab" {
         reply["remedy"] = json!(UNKNOWN_TAB_REMEDY);
@@ -1744,7 +1761,7 @@ fn scope_commands(frame: &FrameDocument, mut commands: Vec<Value>) -> Vec<Value>
 /// Longest Chrome error message relayed in a `cdp_error` refusal.
 const MAX_CDP_ERROR_MESSAGE_CHARS: usize = 200;
 
-const CDP_ERROR_REMEDY: &str = "Take a fresh snapshot, then try again.";
+pub(crate) const CDP_ERROR_REMEDY: &str = "Take a fresh snapshot, then try again. If Chrome rejects it again, don't keep repeating it: try another way, or tell the person.";
 
 /// The detail for a command the extension sent on its own, such as one that
 /// sets up the navigation guard, from what the refusal says about it.
@@ -2248,11 +2265,15 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
         return Ok(());
     }
     for (field, value) in object {
-        let schema = fields
-            .get(field)
-            .ok_or_else(|| invalid(field, "unknown_field"))?;
+        let schema = fields.get(field).ok_or_else(|| {
+            let mut reply = invalid(field, "unknown_field");
+            reply["remedy"] = json!(argument_text::unknown(action, field, fields.keys()));
+            reply
+        })?;
         if !matches_schema(value, schema) {
-            return Err(invalid(field, "wrong_type_or_range"));
+            let mut reply = invalid(field, "wrong_type_or_range");
+            reply["remedy"] = json!(argument_text::wrong(action, field, schema));
+            return Err(reply);
         }
     }
     let mut required: Vec<&str> = crate::flat_tools::browser_required_fields(action).to_vec();
@@ -2582,7 +2603,10 @@ impl Context<'_> {
             .consent
             .take_lost_answer(live.session(), &subject)
         {
-            return Err(self.grant_answer_refusal("answer_lost", "The answer was lost; ask again."));
+            return Err(self.grant_answer_refusal(
+                "answer_lost",
+                "The person's answer was lost, so nothing was done. Call again to ask once more.",
+            ));
         }
         // Register the exact offer and its hold before this session can drain
         // an answer. A program that does not wait leaves its offer to the drain.
@@ -2785,7 +2809,7 @@ impl Context<'_> {
             // as consent: nothing can be concluded from it.
             Ending::Granted { .. } | Ending::Declined { .. } => Err(self.grant_answer_refusal(
                 "unrecognized_answer",
-                "The answer could not be read; retry this call to ask again.",
+                "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
             )),
             // No readable answer grants access. A still-pending card returned
             // above remains detached rather than being withdrawn here.
@@ -2937,7 +2961,7 @@ async fn serve_inner(
     let target = bridge.target();
     if matches!(action, "launch" | "import_login" | "capture_login") {
         let mut reply = refusal("unsupported_action");
-        reply["remedy"] = json!("Load the Alfonso extension in Chrome, then use open_tab or claim_tab; login and launch tools apply only to browser:own.");
+        reply["remedy"] = json!("This action works only in the Fonso browser (browser own), not in the person's Chrome. Here, use open_tab for a new tab or claim_tab for one the person handed over.");
         return Err(static_refusal(reply));
     }
     if action == "revoke_access" {
@@ -2989,7 +3013,7 @@ async fn serve_inner(
             ));
         }
         let mut reply = refusal("not_connected");
-        reply["remedy"] = json!("Load the Alfonso extension in Chrome and connect its native host, then use open_tab or claim_tab.");
+        reply["remedy"] = json!(crate::user_browser_bridge::NOT_CONNECTED_REMEDY);
         return Err(static_refusal(reply));
     };
     target.synchronize(connection);
@@ -3563,7 +3587,8 @@ async fn capture(
         let result = capture_attempt(context, tab, args, current, grants, zoom, attempt != 0)
             .await
             .map_err(|mut reply| {
-                if args.get("zoom").is_some() && reply["reason"] == "cdp_error" {
+                // The extension can also refuse with no plan command to name.
+                if args.get("zoom").is_some() && reply["detail"]["method"].is_string() {
                     reply["detail"]["step"] = reply["detail"]["method"].clone();
                 }
                 reply
@@ -3858,7 +3883,7 @@ async fn capture_attempt(
         )
         .map_err(|_| {
             let mut reply = refusal("snapshot_not_ready");
-            reply["remedy"] = json!("read again");
+            reply["remedy"] = json!("Chrome didn't give a complete picture of the page, for example because it's still loading. Take the snapshot again after a moment. If it fails again, tell the person.");
             reply
         });
         let mut observation = match observation {
@@ -4693,6 +4718,7 @@ fn declared_severity(args: &Value) -> Result<Severity, Value> {
 }
 
 mod agent_enforcement;
+mod argument_text;
 mod document_peers;
 use document_peers::PeerScope;
 mod error_page;
@@ -4842,7 +4868,7 @@ async fn verify_click_position(
     let hit = &result.results[1];
     if hit["frameId"] != frame.frame_id {
         let mut reply = refusal("element_intercepted");
-        reply["remedy"] = json!("A different frame is at the click position. Take a frame-aware snapshot before choosing a ref.");
+        reply["remedy"] = json!("An embedded frame lies over the element you chose. Take a new snapshot to see what it holds. Close it, or use scroll to move the element clear of it, then use the element's ref from a new snapshot.");
         return Err(reply);
     }
     let backend = hit["backendNodeId"]
@@ -4875,7 +4901,7 @@ async fn verify_click_position(
             != destination
         {
             let mut reply = refusal("classification_changed");
-            reply["remedy"] = json!("The destination at the click position changed. Take a fresh snapshot before choosing what to click.");
+            reply["remedy"] = json!("The link at this position now leads somewhere else, so it wasn't clicked. Take a new snapshot before you choose what to click.");
             return Err(reply);
         }
         return Ok(json!({"backendNodeId":backend,"rowAncestors":[]}));
@@ -4893,7 +4919,7 @@ async fn verify_click_position(
     } else {
         let mut reply = refusal("element_intercepted");
         if let Some(hit) = hit {
-            reply["remedy"] = json!(format!("{} is at the click position. Take a fresh snapshot and choose a ref with a clear click position.", hit.description));
+            reply["remedy"] = json!(format!("{} is at the click position, over the element you chose. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot.", hit.description));
         }
         Err(reply)
     }
@@ -4909,7 +4935,7 @@ fn prior_input(mut reply: Value, dispatched: bool) -> Value {
 
 /// For a call that ended before the reply about its sent action arrived.
 pub(crate) const UNKNOWN_DISPATCH_REMEDY: &str =
-    "The action may already have taken effect, so don't repeat it. Read the page again.";
+    "The action may already have taken effect, so don't repeat it. Take a snapshot to see what happened.";
 
 fn dispatched_outcome(mut reply: Value) -> Value {
     let dispatched = reply.get("input_dispatched");
@@ -4925,7 +4951,7 @@ fn dispatched_outcome(mut reply: Value) -> Value {
         let warning = if unknown {
             UNKNOWN_DISPATCH_REMEDY
         } else {
-            "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next."
+            "The action reached the page and may have worked. Don't repeat it. Take a snapshot to see what happened before you go on."
         };
         let remedy = if reply["reason"] == "observer_unavailable" {
             format!("{warning} {}", reply["remedy"].as_str().unwrap_or_default())

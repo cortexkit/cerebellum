@@ -660,7 +660,7 @@ async fn flow_scope_admission_blocks_computer_reads_before_consent() {
             assert_eq!(
                 serde_json::from_slice::<Value>(&reply.body).unwrap(),
                 json!({
-                    "outcome":"consent_unavailable", "detail":{"reason":"flow_carrier_not_admitted"}, "remedy":"open the flow route through authorized reserved:basal"
+                    "outcome":"consent_unavailable", "detail":{"reason":"flow_carrier_not_admitted"}, "remedy":"This runs without a person, and it isn't registered as one of their own automations, so it has no permission. Stop here and report this."
                 })
             );
             assert_eq!(reads.load(Ordering::SeqCst), 0);

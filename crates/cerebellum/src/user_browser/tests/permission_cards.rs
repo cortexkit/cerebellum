@@ -585,12 +585,12 @@ async fn check_site_grant_answer_remedy(ending: AnswerRefusal) {
         let reply = fixture.finish_frame(started).await.body;
         assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
         let (reason, remedy) = match (ending, fenced) {
-            (AnswerRefusal::Lost, _) => ("answer_lost", "The answer was lost; ask again."),
+            (AnswerRefusal::Lost, _) => ("answer_lost", "The person's answer was lost, so nothing was done. Call again to ask once more."),
             (AnswerRefusal::LegacyLost, true) => ("consent_unavailable", ""),
             (AnswerRefusal::LegacyLost, false) => ("consent_declined", ""),
             (AnswerRefusal::Unrecognized, _) => (
                 "unrecognized_answer",
-                "The answer could not be read; retry this call to ask again.",
+                "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
             ),
         };
         let mut expected = json!({

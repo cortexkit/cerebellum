@@ -2466,7 +2466,7 @@ async fn an_id_from_before_a_restart_refuses_even_when_its_number_is_live() {
         assert_eq!(reply["outcome"], "stale_element", "{reply}");
         assert_eq!(
             reply["remedy"],
-            "read_state again; ids from before a restart no longer apply"
+            "This element id doesn't work any more, because the app or this tool changed since your last read. Call read_state and use a new id."
         );
     }
     assert!(desk.state().presses.is_empty() && desk.state().writes.is_empty());

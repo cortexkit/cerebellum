@@ -49,10 +49,10 @@ impl InvalidCoordinatesReason {
                  0 <= y < image_height_px"
             }
             Self::NonFiniteMetadata | Self::ConversionFailure => {
-                "take a fresh screenshot: this one's retained geometry cannot be mapped"
+                "Points on this screenshot can't be matched to the page any more. Take a new screenshot and choose the point again."
             }
             Self::NonPositiveDimensions => {
-                "take a fresh screenshot: this one reports no area to address"
+                "This screenshot is empty, so no point on it can be used. Take a new screenshot."
             }
             Self::ImageSizeMismatch => {
                 "send coordinates in the space of the image this module declared, and pass its \

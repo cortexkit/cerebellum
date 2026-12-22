@@ -909,7 +909,7 @@ impl ConsentContext {
             crate::ability_runtime::CommitRefusals::current().record_before_input(refusal);
             ConsentRefusal::Unavailable {
                 reason: "app_identity_unreadable",
-                remedy: "the application changed before dispatch; retry",
+                remedy: "The app restarted or changed just before the action, so nothing was sent. Call read_state, then try again with its new ids.",
             }
         })
     }
@@ -1135,17 +1135,17 @@ impl ConsentRefusal {
                 "remedy": remedy,
             }),
             Self::MissingFlowGrant { detail } => {
-                json!({"outcome":"consent_unavailable", "reason":"unattended_flow", "detail":detail, "remedy":"an unattended flow cannot ask a person; configure its owner's persistent app grant"})
+                json!({"outcome":"consent_unavailable", "reason":"unattended_flow", "detail":detail, "remedy":"This runs without a person, so nobody can be asked. Stop here and report that a lasting permission for this app is missing: the person can give it in the settings of Browser and Computer Use."})
             }
             Self::Draining => json!({
                 "outcome": "module_draining",
-                "remedy": "retry after the module restarts",
+                "remedy": "This tool is restarting, so nothing was done. Wait a few seconds, then call again.",
             }),
             Self::RouteClosed => json!({"outcome": "route_closed"}),
             Self::Cancelled => json!({"outcome": "cancelled"}),
             Self::QueueWaitExpired => json!({
                 "outcome": "queue_wait_expired",
-                "remedy": "an earlier action in this conversation is still running; nothing was dispatched for this call; retry",
+                "remedy": "An earlier action in this conversation is still running, so this call wasn't started. Wait a few seconds, then call again.",
             }),
         };
         if let (Some(bundle_identity), Self::Denied { grant_kind, .. }) = (bundle_identity, self) {
@@ -1761,7 +1761,7 @@ impl ComputerGrants {
         if context.agent_run {
             return Err(ConsentRefusal::Unavailable {
                 reason: "agent_run",
-                remedy: "an agent run cannot ask a person; configure standing grants in an attended session",
+                remedy: "This run can't ask the person. Stop here and report which permission is missing, so that the person can give it beforehand.",
             });
         }
         if context.unattended {
@@ -1920,7 +1920,7 @@ impl ComputerGrants {
                     );
                     return Err(ConsentRefusal::Unavailable {
                         reason: "grant_not_recorded",
-                        remedy: "retry this call",
+                        remedy: "The person's answer couldn't be saved, so nothing was done. Call again to ask once more. If it happens again, tell the person.",
                     });
                 };
                 crate::grant_enforcement::track(&used);
@@ -1945,7 +1945,7 @@ impl ComputerGrants {
             Ending::Settled(Settlement::Login { .. }, _) | Ending::Withdrawn => {
                 Err(ConsentRefusal::Unavailable {
                     reason: "question_withdrawn",
-                    remedy: "retry this call to ask again",
+                    remedy: ASK_AGAIN,
                 })
             }
             Ending::TimedOut => Err(ConsentRefusal::Pending {
@@ -2576,7 +2576,7 @@ impl ComputerGrants {
             CardEnding::NoAnswer => {
                 return Settlement::Ended {
                     reason: "no_answer",
-                    remedy: "The person did not answer in time; retry this call to ask again.",
+                    remedy: "The person didn't answer in time, so nothing was done. Call again to ask once more when they are available.",
                 }
             }
             CardEnding::NotPutToAnyone => {
@@ -2597,13 +2597,13 @@ impl ComputerGrants {
             CardEnding::Withdrawn => {
                 return Settlement::Ended {
                     reason: "question_withdrawn",
-                    remedy: "retry this call to ask again",
+                    remedy: ASK_AGAIN,
                 }
             }
             CardEnding::NoCard(why) => {
                 return Settlement::Ended {
                     reason: why.reason().unwrap_or("cancelled"),
-                    remedy: why.remedy().unwrap_or("retry this call"),
+                    remedy: why.remedy().unwrap_or(NOT_ASKED),
                 }
             }
         };
@@ -2626,7 +2626,7 @@ impl ComputerGrants {
                 }
                 _ => Settlement::Ended {
                     reason: "unrecognized_answer",
-                    remedy: "The answer could not be read; retry this call to ask again.",
+                    remedy: "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
                 },
             },
             Some(ALLOW_ONCE) => Settlement::Once,
@@ -2649,7 +2649,7 @@ impl ComputerGrants {
             }
             _ => Settlement::Ended {
                 reason: "unrecognized_answer",
-                remedy: "The answer could not be read; retry this call to ask again.",
+                remedy: "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
             },
         }
     }
@@ -3095,10 +3095,13 @@ impl ConsentEffects for ComputerGrants {
     }
 }
 
+const ASK_AGAIN: &str = "The question to the person was taken back before they answered, so nothing was done. Call again to ask once more.";
+const NOT_ASKED: &str = "The person couldn't be asked, so nothing was done. Call again once. If it's refused again, tell the person what you need.";
+
 fn no_card(why: NoCard) -> ConsentRefusal {
     ConsentRefusal::Unavailable {
         reason: why.reason().unwrap_or("cancelled"),
-        remedy: why.remedy().unwrap_or("retry this call"),
+        remedy: why.remedy().unwrap_or(NOT_ASKED),
     }
 }
 
@@ -3107,20 +3110,20 @@ fn card_refusal(ending: &CardEnding) -> ConsentRefusal {
         CardEnding::NoCard(why) => return no_card(*why),
         CardEnding::NoAnswer => (
             "no_answer",
-            "The person did not answer in time; retry this call to ask again.",
+            "The person didn't answer in time, so nothing was done. Call again to ask once more when they are available.",
         ),
         CardEnding::NotPutToAnyone => (
             "not_put_to_anyone",
-            "Nobody could be asked; repair the consent answering surface before retrying.",
+            "Nobody could be asked, and asking again reaches no one either. Don't repeat the call. Tell the person what you need.",
         ),
         CardEnding::DeliveryFailed => (
             "undeliverable",
             "The question could not be sent; retry this call.",
         ),
-        CardEnding::Withdrawn => ("question_withdrawn", "retry this call to ask again"),
+        CardEnding::Withdrawn => ("question_withdrawn", ASK_AGAIN),
         CardEnding::Granted { .. } | CardEnding::Declined { .. } => (
             "unrecognized_answer",
-            "The answer could not be read; retry this call to ask again.",
+            "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
         ),
     };
     ConsentRefusal::Unavailable { reason, remedy }

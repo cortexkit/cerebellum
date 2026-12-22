@@ -1957,7 +1957,7 @@ where
         let Some(mut row) = self.keyboard_row(capability_id) else {
             return unposted(json!({
                 "outcome": "not_servable",
-                "remedy": "this capability has no dispatch row; report it",
+                "remedy": "This build of the tool can't do this action. Repeating the call won't help. Ask the person to do this step.",
             }));
         };
         if parsed.action_kind == ActionKind::MutateDurable {
@@ -2558,7 +2558,7 @@ where
         };
         let journaled = audit_thread::list_apps(audit, identity, summary).await;
         if journaled.is_err() {
-            return json!({"outcome":"audit_unavailable","remedy":"the module could not record the listing, so it withheld it; retry shortly"});
+            return json!({"outcome":"audit_unavailable","remedy":"The list of apps couldn't be recorded, so it was held back. Call list_apps again once. If it's refused again, tell the person."});
         }
         if locked {
             return screen_locked_reply();

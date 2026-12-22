@@ -1803,7 +1803,7 @@ async fn a_navigation_between_the_check_and_the_insertion_inserts_nothing() {
     assert!(!reply["remedy"]
         .as_str()
         .unwrap()
-        .contains("some values may have reached it"));
+        .contains("some of it may be on the page"));
     assert!(
         !fixture
             .planes
@@ -2103,7 +2103,7 @@ async fn adopted_owner_frame_is_refused_before_insertion() {
     assert!(!reply["remedy"]
         .as_str()
         .unwrap()
-        .contains("some values may have reached it"));
+        .contains("some of it may be on the page"));
     assert!(
         !fixture
             .planes
@@ -2138,7 +2138,7 @@ async fn refused_live_field_checks_never_ask_the_vault_or_protect_the_page() {
         assert!(!reply["remedy"]
             .as_str()
             .unwrap()
-            .contains("some values may have reached it"));
+            .contains("some of it may be on the page"));
         assert!(
             !fixture
                 .planes
@@ -2214,7 +2214,7 @@ async fn partial_fill_with_failed_cleanup_keeps_protection() {
     assert!(reply["remedy"]
         .as_str()
         .unwrap()
-        .contains("some values may have reached it"));
+        .contains("some of it may be on the page"));
     assert_eq!(fixture.page.value(PASSWORD_NODE), PASSWORD);
     assert!(
         fixture

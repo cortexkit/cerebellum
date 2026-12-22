@@ -64,12 +64,12 @@ pub(super) async fn control(context: &Context<'_>, tab: &str) -> Result<Value, V
                 prompts.handoff = None;
                 json!({"browser":"user","tab":tab,"outcome":"resumed","handoff":"closed_by_caller","input_dispatched":false})
             } else {
-                json!({"browser":"user","tab":tab,"outcome":"no_handoff","remedy":"call present","input_dispatched":false})
+                json!({"browser":"user","tab":tab,"outcome":"no_handoff","remedy":"No tab is with the person now, so there is nothing to resume. Go on, or call present to bring a tab to them.","input_dispatched":false})
             });
         }
         if prompts.active().is_some() {
             return Ok(
-                json!({"browser":"user","tab":tab,"outcome":"handoff_open","remedy":"call resume","input_dispatched":false}),
+                json!({"browser":"user","tab":tab,"outcome":"handoff_open","remedy":"The person already has this tab after an earlier present. Wait until they are done, then call resume.","input_dispatched":false}),
             );
         }
     }
@@ -122,7 +122,7 @@ pub(super) async fn control(context: &Context<'_>, tab: &str) -> Result<Value, V
         if reply["reason"] == "present_failed" {
             reply["outcome"] = json!("present_failed");
             if reply["input_dispatched"] != false {
-                reply["remedy"] = json!("call resume");
+                reply["remedy"] = json!("The tab may already be in front of the person. Don't call present again. Ask them, then call resume.");
             }
         }
         reply
@@ -181,7 +181,7 @@ fn handoff_refusal(tab: &str, expires_in_ms: u64, observation: Option<Value>) ->
     if let Some(needs_person) = observation {
         add(&mut reply, needs_person);
     } else {
-        reply["remedy"] = json!("resume, then retry the browser action");
+        reply["remedy"] = json!("The person is using this tab after you called present. Wait until they are done, then call resume before you act on it.");
     }
     reply
 }

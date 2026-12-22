@@ -558,7 +558,7 @@ pub(crate) fn modifier_chord_refusal() -> Value {
     json!({
         "outcome": "modifier_chord_needs_foreground",
         "reason": "modifier_chord_needs_foreground",
-        "remedy": "background applications do not reliably receive shortcut modifiers; use the equivalent accessibility action or ask for takeover",
+        "remedy": "An app in the background doesn't reliably get shortcuts, so nothing was sent. Use the app's own button or menu item with press_element, or ask the person to press the shortcut.",
     })
 }
 
@@ -1370,7 +1370,7 @@ mod tests {
     }
 
     /// A target the window server does not list gets a remedy that names that
-    /// cause and says to read the state before retrying.
+    /// cause and says to It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first..
     #[test]
     fn a_target_the_window_server_does_not_list_gets_a_remedy_to_read_and_retry() {
         let refusal = DispatchError::SyntheticSequenceFailed {

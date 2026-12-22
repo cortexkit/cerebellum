@@ -215,7 +215,7 @@ async fn undeclared_codemode_route_keeps_held_unsupported() {
                 "origin": "https://example.com",
                 "step": "consent"
             },
-            "remedy": "this codemode step needs a person; the carrier cannot suspend until held-reply is supported"
+            "remedy": "This step needs the person, and this program can't wait for them. Make this call directly, outside the program."
         })
     );
     assert!(!planes.calls.has_pending_consents());
@@ -319,10 +319,10 @@ async fn held_gate_uses_bind_declarations_not_call_mode_and_requires_tool_opt_in
 const HELD_ENVELOPE: &str = r#"{"content":[{"type":"text","text":"Waiting for the person to answer a consent question (ask_id gate)."}],"structuredContent":{"ask_id":"gate","kind":"website_access_in_advance","origin":"https://example.com","outcome":"consent_pending"},"held":{"reason":"consent","detail":{"ask_id":"gate","kind":"website_access_in_advance","origin":"https://example.com"}}}"#;
 
 /// The refusal for a route declaring `tool-result/v1` without `held-reply/v1`.
-const HELD_UNSUPPORTED: &str = r#"{"content":[{"type":"text","text":"Held unsupported.\nThis codemode step needs a person; the carrier cannot suspend until held-reply is supported."}],"structuredContent":{"detail":{"ask_id":"gate","origin":"https://example.com","step":"consent"},"outcome":"held_unsupported","remedy":"this codemode step needs a person; the carrier cannot suspend until held-reply is supported"},"isError":true,"errorCode":"held_unsupported"}"#;
+const HELD_UNSUPPORTED: &str = r#"{"content":[{"type":"text","text":"Held unsupported.\nThis step needs the person, and this program can't wait for them. Make this call directly, outside the program."}],"structuredContent":{"detail":{"ask_id":"gate","origin":"https://example.com","step":"consent"},"outcome":"held_unsupported","remedy":"This step needs the person, and this program can't wait for them. Make this call directly, outside the program."},"isError":true,"errorCode":"held_unsupported"}"#;
 
 /// Routes without a `tool-result/v1` reader get the plain `content/v1` refusal.
-const HELD_UNSUPPORTED_CONTENT: &str = r#"{"detail":{"ask_id":"gate","origin":"https://example.com","step":"consent"},"outcome":"held_unsupported","remedy":"this codemode step needs a person; the carrier cannot suspend until held-reply is supported"}"#;
+const HELD_UNSUPPORTED_CONTENT: &str = r#"{"detail":{"ask_id":"gate","origin":"https://example.com","step":"consent"},"outcome":"held_unsupported","remedy":"This step needs the person, and this program can't wait for them. Make this call directly, outside the program."}"#;
 
 /// CONTRACT §4.1 pairs `held-reply/v1` with `tool-result/v1`: a held envelope
 /// goes only to a route that declared both. Each declaration set gets one keyed

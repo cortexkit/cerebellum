@@ -469,7 +469,7 @@ fn resolve_entries<'a>(
                 }));
             }
             let instances = running(&app.bundle_identity)
-                .map_err(|_| json!({"outcome":"launch_failed", "remedy":"Running applications could not be checked; use list_apps before retrying."}))?;
+                .map_err(|_| json!({"outcome":"launch_failed", "remedy":"The list of running apps couldn't be read, so nothing was opened. Call list_apps, then try once more."}))?;
             match instances.as_slice() {
                 [] => Ok(ResolvedInstalled {
                     app: app.clone(),

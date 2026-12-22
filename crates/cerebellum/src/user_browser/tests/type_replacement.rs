@@ -178,7 +178,7 @@ async fn type_batches_unicode_scalars_and_rechecks_person_input() {
                 reply["remedy"]
                     .as_str()
                     .unwrap()
-                    .contains("take a fresh read"),
+                    .contains("Take a snapshot"),
                 "{reply}"
             );
         } else {

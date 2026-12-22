@@ -119,7 +119,7 @@ async fn windows_browser_headful_present_and_resume_use_verified_foreground() {
             json!({
                 "outcome":"present_failed",
                 "error_text":"Windows kept the browser window behind other windows; its taskbar button is flashing",
-                "remedy":"call present",
+                "remedy":"The browser window didn't come to the front. Call present once more. If that fails too, ask the person to open the browser window.",
             })
         );
         assert!(
@@ -130,7 +130,7 @@ async fn windows_browser_headful_present_and_resume_use_verified_foreground() {
         let resumed = fixture.call("resume", json!({})).await;
         assert_eq!(
             resumed,
-            json!({"outcome":"no_handoff", "remedy":"call present"})
+            json!({"outcome":"no_handoff", "remedy":"The browser isn't with the person now, so there is nothing to resume. Go on, or call present to bring it to them."})
         );
     }
     fixture.close(&session, 1).await;

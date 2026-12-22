@@ -17,12 +17,13 @@ use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 
 mod plain;
+pub(crate) mod refusal_text;
 
 const GENERIC_SUCCESS_FALLBACK: &str = "Done.";
 const UNDESCRIBABLE_REPLY_FALLBACK: &str = "The tool returned a reply this module cannot describe.";
 // A fixed body is the last resort: using it cannot repeat a serialization or
 // validation failure. Its unit test decodes and validates these exact bytes.
-const OUTCOME_UNKNOWN_TOOL_RESULT: &[u8] = br#"{"content":[{"type":"text","text":"Outcome unknown."}],"structuredContent":{"outcome":"outcome_unknown"},"isError":true,"errorCode":"outcome_unknown"}"#;
+const OUTCOME_UNKNOWN_TOOL_RESULT: &[u8] = br#"{"content":[{"type":"text","text":"Outcome unknown.\nThe call ended, but its result couldn't be passed on. The action may have run, so don't repeat it yet. First look at the result: take a snapshot of the page, or call read_state for a desktop app."}],"structuredContent":{"outcome":"outcome_unknown"},"isError":true,"errorCode":"outcome_unknown"}"#;
 static TOOL_RESULT_ENCODING_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 // Closing a session has no useful continuing state; other actions must describe their result.
 #[cfg(test)]
@@ -1053,7 +1054,7 @@ mod tests {
         assert_eq!(result["structuredContent"], reply);
         assert_eq!(
             texts(&result),
-            ["Keys were sent to the app, but their effect couldn't be confirmed.\nRead the app again before retrying."]
+            ["Keys were sent to the app, but their effect couldn't be confirmed.\nCall read_state to see the result before you send them again."]
         );
     }
 
@@ -1084,7 +1085,7 @@ mod tests {
         assert_eq!(result["structuredContent"], reply);
         assert_eq!(
             texts(&result),
-            ["Delivery unconfirmed.\nWhether it took effect is unknown."]
+            ["Delivery unconfirmed.\nThe input was sent, but it couldn't be confirmed that the app took it. Call read_state to see the result before you send it again.\nWhether it took effect is unknown."]
         );
     }
 
@@ -2017,7 +2018,8 @@ mod tests {
     /// is the shape a `type` returns when the epoch moves after its focus step.
     #[test]
     fn a_person_check_reply_names_the_signal_that_moved() {
-        const DISPATCHED_REMEDY: &str = "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next.";
+        const DISPATCHED_REMEDY: &str = "The action reached the page and may have worked. Don't repeat it. Take a snapshot to see what happened before you go on.";
+        const CHANGED_REMEDY: &str = "The page changed, or the person used it, after your last read. Take a new snapshot and act on what it shows now.";
         let epoch = |cause: &str| json!({"check":"interaction_epoch","cause":cause});
         for (outcome, dispatched, remedy, detail, expected) in [
             (
@@ -2036,11 +2038,11 @@ mod tests {
             (
                 "refused",
                 false,
-                "read again",
+                CHANGED_REMEDY,
                 epoch("input.pointerdown.subframe"),
                 vec![
                     "Refused.",
-                    "Read again.",
+                    CHANGED_REMEDY,
                     "Reason: state changed by person.",
                     "Signal: input.pointerdown.subframe (a trusted pointerdown event in a child frame, outside the Fonso's own input).",
                 ],
@@ -2048,11 +2050,11 @@ mod tests {
             (
                 "refused",
                 false,
-                "read again",
+                CHANGED_REMEDY,
                 epoch("navigation.main"),
                 vec![
                     "Refused.",
-                    "Read again.",
+                    CHANGED_REMEDY,
                     "Reason: state changed by person.",
                     "Signal: navigation.main (a navigation of the main frame the Fonso did not start).",
                 ],
@@ -2060,11 +2062,11 @@ mod tests {
             (
                 "refused",
                 false,
-                "read again",
+                CHANGED_REMEDY,
                 epoch("unrecognized"),
                 vec![
                     "Refused.",
-                    "Read again.",
+                    CHANGED_REMEDY,
                     "Reason: state changed by person.",
                     "Signal: unrecognized (the Alfonso extension sent a code outside the known vocabulary).",
                 ],
@@ -2114,7 +2116,7 @@ mod tests {
             "browser":"user","outcome":"ok","tab":"tab-1",
             "read_page":{
                 "browser":"user","outcome":"refused","reason":"state_changed_by_person",
-                "remedy":"read again","input_dispatched":false,
+                "input_dispatched":false,
                 "detail":{"check":"interaction_epoch","cause":"input.wheel.main"}
             }
         }));
@@ -2122,7 +2124,7 @@ mod tests {
             texts(&result),
             [[
                 "The page read was not taken: state changed by person.",
-                "Read again.",
+                "The page changed, or the person used it, after your last read. Take a new snapshot and act on what it shows now.",
                 "Signal: input.wheel.main (a trusted wheel event in the main frame, outside the Fonso's own input).",
                 "tab: tab-1",
             ]
@@ -2560,7 +2562,7 @@ mod tests {
             (
                 refusal(
                     "stale_snapshot",
-                    "the login could not be completely filled; the page remains protected because some values may have reached it; reload or navigate the page itself before retrying",
+                    "The login was only partly filled, and some of it may be on the page, so you can't read the page now. Navigate to it again before you call fill_login again.",
                     json!({"reason_code": "document_changed"}),
                 ),
                 vec!["Stale snapshot.", "Reason: document changed."],
@@ -2576,7 +2578,7 @@ mod tests {
             (
                 refusal(
                     "consent_unavailable",
-                    "the dedicated vault approval could not be filed; update Cingulate or report the refusal before retrying",
+                    "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Cingulate may need an update.",
                     json!({"reason_code": "secret_use_approval_unsupported", "reason": "Cingulate does not advertise secret-use-approval/v1"}),
                 ),
                 vec!["Consent unavailable.", "Reason: Cingulate does not advertise secret-use-approval/v1."],
@@ -2631,7 +2633,7 @@ mod tests {
         );
         assert_eq!(
             texts(&user_refused),
-            ["Invalid request.\nField browser: own browser only."]
+            ["Invalid request.\nThis action, or the argument named here, works only in the Fonso browser, not in the person's Chrome. Call again with browser own, or leave the argument out.\nField browser: own browser only."]
         );
 
         // A read of a tab in its window succeeds with the password replaced.

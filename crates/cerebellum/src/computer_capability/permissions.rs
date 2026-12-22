@@ -203,7 +203,7 @@ fn required_services(capability: ComputerCapability) -> Result<Vec<PermissionSer
         Err(_) => {
             return Err(json!({
                 "outcome": "not_servable",
-                "remedy": "this capability's permission requirements cannot be read; report it",
+                "remedy": "This build of the tool can't do this action. Repeating the call won't help. Ask the person to do this step.",
             }))
         }
     };

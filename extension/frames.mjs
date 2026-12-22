@@ -187,8 +187,8 @@ export class Frames {
   async resolve(command, rootRead = false) {
     const { mappings } = await this.read();
     const frame = mappings.find(frame => frame.frame_id === command.frame_id);
-    if (frame?.unreadable_reason && !(rootRead && !frame.parent_id)) throw new Refusal(`frame_${frame.unreadable_reason}`, "read again");
-    if (!frame || frame.loader_id !== command.loader_id || frame.session_id !== command.session_id) throw new Refusal("frame_stale", "read again");
+    if (frame?.unreadable_reason && !(rootRead && !frame.parent_id)) throw new Refusal(`frame_${frame.unreadable_reason}`);
+    if (!frame || frame.loader_id !== command.loader_id || frame.session_id !== command.session_id) throw new Refusal("frame_stale");
     return { frame, target: frame.session_id === "root" ? { tabId: this.state.tabId } : this.sessions.get(frame.session_id) };
   }
 }

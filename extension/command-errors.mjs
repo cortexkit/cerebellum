@@ -35,5 +35,5 @@ export function commandRefusal(error) {
   const method = error?.commandMethod;
   if (!method) return new Refusal("cdp_error");
   const problem = error instanceof Refusal ? { code: -32000, message: "Chrome didn't answer in time" } : debuggerError(error);
-  return new Refusal("cdp_error", "read again", { command_error: { method, ...problem } });
+  return new Refusal("cdp_error", undefined, { command_error: { method, ...problem } });
 }

@@ -88,7 +88,7 @@ test("native refused replies hide a popup destination if it leaves custody durin
   const refusal = await waitBody(f.port, "refused", 1);
   assert.equal(refusal.input_dispatched, true);
   assert.deepEqual(JSON.parse(refusal.reason), {
-    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.",
+    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.",
     navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
   });
 });
@@ -121,7 +121,7 @@ test("native refused replies hide a popup destination after it leaves and rejoin
   const refusal = await waitBody(f.port, "refused", 1);
   assert.equal(refusal.input_dispatched, true);
   assert.deepEqual(JSON.parse(refusal.reason), {
-    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.",
+    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.",
     navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
   });
 });
@@ -151,7 +151,7 @@ test("native refused replies hide a popup destination after a withdrawal seen on
   const refusal = await waitBody(f.port, "refused", 1);
   assert.equal(refusal.input_dispatched, true);
   assert.deepEqual(JSON.parse(refusal.reason), {
-    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.",
+    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.",
     navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
   });
 });
@@ -197,14 +197,14 @@ for (const rejected of [false, true]) test(`native settle gives no popup details
   assert.equal(refusal.input_dispatched, true);
   if (rejected) {
     assert.deepEqual(JSON.parse(refusal.reason), {
-      reason: "tab_not_in_agent_group", remedy: "hand the tab over using the Alfonso extension",
+      reason: "tab_not_in_agent_group",
       input_dispatched: true, extension_revision: EXTENSION_REVISION,
     });
     assert.ok(f.tabs.custodyGeneration > custodyBefore, "the rejected poll invalidated custody");
     return;
   }
   assert.deepEqual(JSON.parse(refusal.reason), {
-    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.",
+    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.",
     navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
   });
 });
@@ -256,7 +256,7 @@ for (const breakInCustody of ["reuse inventory", "group update hint"]) {
     if (breakInCustody === "reuse inventory") assert.equal(inventories, 2, "the reuse probe was followed by a fresh arm");
     assert.equal(refusal.input_dispatched, true);
     assert.deepEqual(JSON.parse(refusal.reason), {
-      reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.",
+      reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.",
       navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
     });
   });

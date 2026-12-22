@@ -10,6 +10,7 @@
 //! its next call (an id to pass back, why a call was refused, what to do
 //! next) is written out here.
 
+use super::refusal_text;
 use serde_json::{Map, Value};
 
 /// Above this many bytes, the names of installed applications that are not
@@ -629,9 +630,10 @@ pub(super) fn facts(
     let mut lines = Vec::new();
     let outcome = text(object, "outcome");
     let failed = !keys_sent_unconfirmed && outcome.is_some_and(|code| !super::is_success(code));
+    let login_notice_absent = login_notice.is_none();
     if keys_sent_unconfirmed {
         lines.push("Keys were sent to the app, but their effect couldn't be confirmed.".into());
-        lines.push("Read the app again before retrying.".into());
+        lines.push("Call read_state to see the result before you send them again.".into());
     } else if let Some(notice) = login_notice {
         lines.push(notice);
     } else if let Some(line) = outcome.and_then(|code| outcome_line(code, object)) {
@@ -639,6 +641,7 @@ pub(super) fn facts(
     }
     let remedy = text(object, "remedy")
         .filter(|remedy| !remedy.trim().is_empty())
+        .filter(|remedy| *remedy != crate::terminal_arbiter::STOPPED_DISPATCH_REMEDY)
         .filter(|remedy| !lines.iter().any(|line| line == *remedy));
     if let Some(remedy) = remedy {
         // Some remedies are only the next call's name, `close`.
@@ -647,6 +650,15 @@ pub(super) fn facts(
         } else {
             lines.push(format!("Next: {}.", remedy.trim()));
         }
+        // The remedy says what to do. Say what happened too, unless the remedy
+        // already does.
+        if let Some(cause) =
+            refusal_text::cause_line(object).filter(|cause| failed && !remedy.contains(cause))
+        {
+            lines.push(cause.into());
+        }
+    } else if failed && login_notice_absent {
+        lines.extend(refusal_text::text(object));
     }
     if let Some(name) = text(object, "matched_app") {
         lines.push(format!("Using the running app {name}."));
@@ -851,6 +863,8 @@ pub(super) fn facts(
         lines.push(format!("The page read was not taken: {}.", words(why)));
         if let Some(remedy) = text(read, "remedy").filter(|remedy| !remedy.trim().is_empty()) {
             lines.push(sentence(remedy));
+        } else {
+            lines.extend(refusal_text::text(read));
         }
         if let Some(signal) = read
             .get("detail")

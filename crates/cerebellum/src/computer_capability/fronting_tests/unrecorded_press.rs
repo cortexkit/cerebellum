@@ -43,8 +43,9 @@ async fn a_press_that_may_have_landed_is_never_called_unsent() {
             "{answer:?}: {reply}"
         );
         let remedy = reply["remedy"].as_str().unwrap();
-        assert!(!remedy.contains("not sent"), "{answer:?}: {reply}");
-        assert!(remedy.contains("read the state"), "{answer:?}: {reply}");
+        assert!(!remedy.contains("wasn't sent"), "{answer:?}: {reply}");
+        assert!(remedy.contains("Don't repeat it"), "{answer:?}: {reply}");
+        assert!(remedy.contains("Call read_state"), "{answer:?}: {reply}");
     }
 }
 
@@ -54,7 +55,7 @@ async fn a_press_of_an_element_that_was_gone_is_still_called_unsent() {
     let reply = press_as_the_journal_fails(Some(ElementActionError::Gone)).await;
     assert!(reply.get("reason").is_none(), "{reply}");
     assert!(
-        reply["remedy"].as_str().unwrap().contains("not sent"),
+        reply["remedy"].as_str().unwrap().contains("wasn't sent"),
         "{reply}"
     );
 }

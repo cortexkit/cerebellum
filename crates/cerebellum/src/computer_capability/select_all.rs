@@ -58,7 +58,7 @@ where
             match element_actions::person_check_before_action(source.as_ref(), &sessions, &identity.conversation_key, &grant) {
                 Ok(element_actions::PersonCheck::Changed(change)) => return Some(keystrokes::refused_before_posting(element_actions::state_changed_by_person_reply(&name, change))),
                 Ok(element_actions::PersonCheck::Unreadable) => return Some(keystrokes::refused_before_posting(element_actions::person_change_unreadable_reply())),
-                Err(()) => return Some(keystrokes::refused_before_posting(json!({"outcome":"observer_unavailable","reason":"hardware_input_observer_unavailable","remedy":"The input watcher could not confirm whether the person used this app. Nothing was selected; read_state again before retrying."}))),
+                Err(()) => return Some(keystrokes::refused_before_posting(json!({"outcome":"observer_unavailable","reason":"hardware_input_observer_unavailable","remedy":"The input watcher could not confirm whether the person used this app. Nothing was selected. Call read_state before you try again."}))),
                 _ => {}
             }
             let mut seen = SeenMarks::read(source.as_ref(), &grant);
@@ -93,7 +93,7 @@ where
             let outcome = match result { Some(true) => "completed", Some(false) => "delivery_unconfirmed", None => "dispatch_failed" };
             let _ = journal.outcome(token, outcome);
             if journal.finish().is_err() {
-                return Some(json!({"outcome":"audit_unavailable","effect_status":"effect_indeterminate","target_fronted":false,"containment_rung":"semantic_element","posts_returned":0,"remedy":"The selection may have changed, but its result could not be recorded. Nothing was brought forward; read the state before retrying."}));
+                return Some(json!({"outcome":"audit_unavailable","effect_status":"effect_indeterminate","target_fronted":false,"containment_rung":"semantic_element","posts_returned":0,"remedy":"The selection may have changed, but its result could not be recorded. The app stayed in the background. Call read_state to see what is selected before you try again."}));
             }
             result.map(|confirmed| {
                 if confirmed { sessions.remember_seen(&identity.conversation_key, &grant, seen); }
@@ -103,6 +103,6 @@ where
                 }
                 reply
             })
-        }).await.unwrap_or_else(|_| Some(json!({"outcome":"delivery_unconfirmed","effect_status":"effect_indeterminate","target_fronted":false,"containment_rung":"semantic_element","posts_returned":0,"remedy":"The selection result could not be read. Nothing was posted or brought forward; selecting all again is safe."})))
+        }).await.unwrap_or_else(|_| Some(json!({"outcome":"delivery_unconfirmed","effect_status":"effect_indeterminate","target_fronted":false,"containment_rung":"semantic_element","posts_returned":0,"remedy":"The selection result could not be read. No keys were sent, and the app stayed in the background. You can select all again."})))
     }
 }

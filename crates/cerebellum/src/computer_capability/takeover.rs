@@ -528,13 +528,13 @@ fn linux_pointer_refusal(refusal: &DispatchError) -> Value {
             "effect_status": "effect_indeterminate",
             "posts_returned": posts_returned,
             "detail": {"reason": pointer::UNVERIFIABLE, "dispatched": true, "step": "release", "held_state": held_state},
-            "remedy": with_held_warning("read the state before retrying"),
+            "remedy": with_held_warning("It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first."),
         }),
         pointer::NOT_FRONTMOST => return refusal_reply(&DispatchError::TargetFocusMismatch),
-        pointer::UNVERIFIABLE => ("dispatch_failed", "The pointer recipient or button state could not be verified. Read state before retrying."),
-        "user_idle_below_threshold" => ("not_idle", "Wait until the person has stepped away before retrying."),
-        "human_or_ambiguous_input" => ("user_seized_control", "The person or another input source took the seat. Ask before trying again."),
-        _ => ("dispatch_failed", "The pointer sequence stopped. Read state before retrying."),
+        pointer::UNVERIFIABLE => ("dispatch_failed", "The pointer recipient or button state could not be verified. Call read_state before you try again."),
+        "user_idle_below_threshold" => ("not_idle", "The person is using the computer, so nothing was done. Wait until they have stepped away, or ask them."),
+        "human_or_ambiguous_input" => ("user_seized_control", "The person, or another program, used the mouse or keyboard, so the action was stopped. Ask them before you try again."),
+        _ => ("dispatch_failed", "The pointer action stopped before it finished. Call read_state before you try again."),
     };
     json!({"outcome": outcome, "reason": reason, "posts_returned": posts_returned,
         "detail": {"held_state": held_state}, "remedy": with_held_warning(remedy)})
@@ -984,7 +984,7 @@ where
                         .await.unwrap_or(Err("scroll placement worker failed")).map_err(|step| json!({
                             "outcome": "target_not_frontmost",
                             "reason": "point_in_another_window",
-                            "remedy": format!("{step}; nothing was posted. Put the pointer over the named app's window before retrying"),
+                            "remedy": format!("{step}; nothing was sent. Move the pointer over a window of the app you named, then try again"),
                         }))?;
                     return Ok((
                         grant,
@@ -1016,7 +1016,7 @@ where
                         .map_err(|_| json!({
                             "outcome": "target_not_frontmost",
                             "reason": "point_in_another_window",
-                            "remedy": "the real pointer is over another application's window, or its recipient could not be confirmed; nothing was posted. Put the pointer over the named app's window before retrying"
+                            "remedy": "the real pointer is over another application's window, or its recipient could not be confirmed; nothing was sent. Move the pointer over a window of the app you named, then try again"
                         }))?;
                 }
                 return Ok((
@@ -1241,7 +1241,7 @@ where
         use cerebellum_computer::platform::linux::pointer::UNVERIFIABLE;
         let unverifiable = || {
             json!({"outcome":"dispatch_failed", "reason":UNVERIFIABLE,
-            "remedy":"Read state again before retrying. Nothing was posted."})
+            "remedy":"Nothing was sent. Call read_state, then try again with its new ids."})
         };
         let (target, action, window) = match request {
             TakeoverRequest::Scroll {
@@ -1341,7 +1341,7 @@ where
             return json!({
                 "outcome": "dispatch_failed",
                 "reason": "no_dispatch_row",
-                "remedy": "this build has no dispatch row for the action; report it",
+                "remedy": "This build of the tool can't do this action. Repeating the call won't help. Ask the person to do this step.",
             });
         };
         let at_ms = clock.now().as_nanos() / 1_000_000;
@@ -1926,17 +1926,17 @@ mod tests {
             (
                 HeldStateDisposition::Unknown,
                 "unknown",
-                "A button may still be held. read the state before retrying",
+                "A button may still be held. It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first.",
             ),
             (
                 HeldStateDisposition::Released { posts_returned: 1 },
                 "released",
-                "read the state before retrying",
+                "It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first.",
             ),
             (
                 HeldStateDisposition::NoneHeld,
                 "none_held",
-                "read the state before retrying",
+                "It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first.",
             ),
         ] {
             let reply = linux_pointer_refusal(&DispatchError::SyntheticSequenceFailed {

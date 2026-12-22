@@ -7,8 +7,8 @@ const fields = (value, names) => value && typeof value === "object" && !Array.is
 const strings = value => Array.isArray(value) && value.every(item => typeof item === "string" && item.length <= 512);
 const suffixOf = (host, suffix) => host === suffix || host.endsWith(`.${suffix}`);
 export const isNavigationBlock = reason => ["navigation_blocked", "granted_navigation_blocked"].includes(reason);
-const GRANTED_BLOCK_REMEDY = "The navigation guard blocked this approved site, because Chrome can't match its approval exactly. Ask the person to open the page in Chrome and hand the tab over, then read the tab again.";
-const PRIVATE_BLOCK_REMEDY = "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.";
+const GRANTED_BLOCK_REMEDY = "The navigation guard blocked this approved site, because Chrome can't match its approval exactly. Ask the person to open the page in Chrome and hand the tab over, then take a snapshot.";
+const PRIVATE_BLOCK_REMEDY = "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.";
 
 export class NavigationBlock extends Refusal {
   #block;
@@ -33,7 +33,7 @@ export class NavigationBlock extends Refusal {
     }
     const { remedy: _privateRemedy, ...detail } = this.detail;
     return new Refusal(block.granted ? "granted_navigation_blocked" : "navigation_blocked",
-      block.granted ? GRANTED_BLOCK_REMEDY : "read again",
+      block.granted ? GRANTED_BLOCK_REMEDY : undefined,
       { ...detail, origin: block.origin, ...(block.granted ? {} : { approval: block.approval }) });
   }
 }

@@ -711,7 +711,7 @@ impl PlatformLaunchError {
             Self::ResponsibilityDisclaimUnavailable => return serde_json::json!({
                 "outcome": "responsibility_disclaim_unavailable",
                 "reason_code": "responsibility_disclaim_unavailable",
-                "remedy": "restore macOS responsibility disclaim support before retrying the launch",
+                "remedy": "macOS didn't let this tool start the browser safely, so it wasn't started. Repeating the call won't help. Tell the person.",
             }),
             Self::PtraceUnavailable => (
                 "ptrace_unavailable",

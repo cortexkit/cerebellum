@@ -81,7 +81,7 @@ test("a failed cleanup release still detaches and reports unconfirmed input", as
     if (args[2].type === "mousePressed") f.epochs.bump(2);
     return result;
   };
-  await assert.rejects(f.run(f.input(epoch)), { reason: "input_release_unconfirmed", detail: { remedy: "read again", input_dispatched: true } });
+  await assert.rejects(f.run(f.input(epoch)), { reason: "input_release_unconfirmed", detail: { input_dispatched: true } });
   assert.equal(f.agent.active.size, 0);
   assert.equal(f.chrome.calls.filter(call => call[0] === "detach").length, 2);
 });

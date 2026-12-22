@@ -34,8 +34,8 @@ pub(super) const MINIMUM_EXTENSION_REVISION: u64 = 4;
 /// The oldest revision that handles native option selection in an isolated world.
 pub(super) const NATIVE_SELECT_MIN_REVISION: u64 = 8;
 
-const EXTENSION_OUTDATED_REMEDY: &str = "The Alfonso extension in Chrome is out of date. Ask the person to reload it in chrome://extensions, then retry.";
-const EXTENSION_NEWER_REMEDY: &str = "The Alfonso extension in Chrome is newer than this cerebellum. Ask the person to load the extension copy installed with this cerebellum and reload it in chrome://extensions, or update cerebellum, then retry.";
+const EXTENSION_OUTDATED_REMEDY: &str = "The Alfonso extension in Chrome is out of date. Ask the person to reload it in chrome://extensions, then call status.";
+const EXTENSION_NEWER_REMEDY: &str = "The Alfonso extension in Chrome is newer than Browser and Computer Use. Ask the person to update Browser and Computer Use, or to load the extension copy installed with it and reload that in chrome://extensions. Then call status.";
 
 /// Refuse an extension older than `required`, and return the revision found.
 pub(super) async fn require_revision(context: &Context<'_>, required: u64) -> Result<u64, Value> {

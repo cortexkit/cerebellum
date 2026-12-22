@@ -2,9 +2,9 @@ import { Refusal } from "./errors.mjs";
 import { domainAllow, EXACT_GRANT_PRIORITY, exceedsPublicRuleLabel, publicSiteRules } from "./dnr-grants.mjs";
 import { navigationMatcher, policyLevel } from "./navigation-guard.mjs";
 
-const unavailable = () => new Refusal("cdp_error", "reload the Alfonso extension in chrome://extensions and read again");
+const unavailable = () => new Refusal("cdp_error", "The Alfonso extension couldn't set up the rules that keep an action on approved sites. Take a snapshot before you decide what to do. If this happens again, ask the person to reload the Alfonso extension in chrome://extensions.");
 export const navigationGuardBusy = () => new Refusal("navigation_guard_busy",
-  "Chrome is still protecting the previous action. Wait a few seconds, then read the tab again before retrying.");
+  "The rules that keep the previous action on approved sites are still active. Wait a few seconds, then take a snapshot before you act again.");
 
 // Chrome's transient user activation can open a popup after the tab settles.
 const USER_ACTIVATION_MS = 5000;

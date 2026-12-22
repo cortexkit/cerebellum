@@ -195,7 +195,7 @@ async fn windows_launch_elevation_required_survives_wire_validation() {
     assert_eq!(reply["detail"]["reason"], "target_elevated", "{reply}");
     assert_eq!(
         reply["remedy"],
-        "The application requires elevation. Nothing was started."
+        "This app needs administrator rights, so it wasn't started. Repeating the call won't help. Ask the person to open it."
     );
     assert!(reply.get("pid").is_none(), "{reply}");
 }
@@ -212,7 +212,7 @@ async fn windows_launch_identity_mismatch_survives_wire_validation() {
         reply["detail"]["reason"], "identity_indeterminate",
         "{reply}"
     );
-    assert_eq!(reply["remedy"], "The launched application identity could not be confirmed. A process may have started; use list_apps before retrying.");
+    assert_eq!(reply["remedy"], "It couldn't be confirmed that the app that started is the approved one. Call list_apps to see what runs before you open it again.");
     assert!(reply.get("pid").is_none(), "{reply}");
 }
 

@@ -397,7 +397,7 @@ async fn an_unclassified_click_hit_names_the_missing_hit_not_a_loading_frame() {
     assert_eq!(reply["input_dispatched"], false);
     let remedy = reply["remedy"].as_str().unwrap();
     assert!(
-        remedy.contains("node at the click position") && !remedy.contains("frame finishes loading"),
+        remedy.contains("lies at the click position") && !remedy.contains("page has loaded"),
         "{reply}"
     );
     assert!(fixture.state.lock().unwrap().inputs.is_empty());

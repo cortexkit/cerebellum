@@ -108,7 +108,7 @@ fn without_page() -> Value {
         "browser":"user", "outcome":"outcome_unknown", "reason":"observer_unavailable",
         "input_dispatched":true,
         "remedy":format!(
-            "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next. {}",
+            "The action reached the page and may have worked. Don't repeat it. Take a snapshot to see what happened before you go on. {}",
             observer::unavailable(Some(serde_json::from_value(json!("baseline_changed")).unwrap()))["remedy"].as_str().unwrap()
         ),
         "state_text":"Sent, but not confirmed. Don't repeat the action; read the page again.\n",

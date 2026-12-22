@@ -79,7 +79,7 @@ fn open_app_launch_replies_match_the_published_schema() {
             assert!(reply["remedy"]
                 .as_str()
                 .unwrap()
-                .contains("activation effect is unknown"));
+                .contains("Call list_apps before you open it again"));
         }
         validate_capability_result(ACTION, &reply).unwrap();
     }

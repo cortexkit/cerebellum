@@ -536,7 +536,7 @@ mod wire {
         let result = task.await.unwrap();
         assert_eq!(result.terminal, Terminal::OutcomeUnknown);
         assert_eq!(result.input_dispatched, None);
-        assert!(result.remedy.unwrap().contains("again"));
+        assert!(result.remedy.unwrap().contains("don't repeat it"));
         let (mut new_extension, new_epoch) = fixture.connect().await;
         assert_ne!(old_epoch, new_epoch);
         assert!(
