@@ -372,6 +372,11 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # export in this script can bind it for release; preflight checks the ancestor.
 # Mail address review binding (leave unbound until reviewed).
 
+# Photoshop export is compiled in but neither offered nor served unless its
+# review key is set. Only an export in this script can bind it for release;
+# preflight checks the ancestor.
+# Photoshop export review binding (leave unbound until reviewed).
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but
@@ -404,11 +409,13 @@ if [[ $# == 1 && $1 == --readers-bound ]]; then
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi
-# Whether this build carries the Mail commands, for the scripts that sign
-# ck-cerebellum: only such a build is signed with the Apple Events
-# entitlement (scripts/release/signing-inputs.sh).
+# Whether this build offers any ability that sends commands to another app
+# (Mail or Photoshop), for the scripts that sign ck-cerebellum: only such a
+# build is signed with the Apple Events entitlement
+# (scripts/release/signing-inputs.sh).
 if [[ $# == 1 && $1 == --app-commands-bound ]]; then
-  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-} ]]; then echo yes; else echo no; fi
+  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-} ||
+        -n ${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION:-} ]]; then echo yes; else echo no; fi
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi

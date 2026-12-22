@@ -432,7 +432,7 @@ async fn revoke_invalidates_the_old_invocation_before_confirmation_and_regrant()
     assert_eq!(unconfirmed.stamp.generation, before.stamp.generation + 1);
     assert_eq!(unconfirmed.stamp.removal_epoch, before.stamp.removal_epoch);
     assert_eq!(guard.check(), Err(GuardRefusal::GrantChanged));
-    #[cfg(any(mail_command_worker, app_commands_reviewed))]
+    #[cfg(any(mail_command_worker, any_app_commands_reviewed))]
     assert_eq!(
         guard.with_checked_grant::<()>(|_| panic!("a stale stamp cannot issue")),
         Err(GuardRefusal::GrantChanged)

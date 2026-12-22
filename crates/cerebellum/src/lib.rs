@@ -12,6 +12,12 @@
 // disagreed, so rustc aborted with "unstable fingerprints for
 // evaluate_obligation" until the cache was cleaned.
 #![recursion_limit = "256"]
+// Mail and Photoshop share one worker, but only the Mail tests call its Mail
+// half, and those need Mail's own review key.
+#![cfg_attr(
+    all(test, photoshop_export_reviewed, not(app_commands_reviewed)),
+    allow(dead_code)
+)]
 
 mod control;
 mod management_dispatch;

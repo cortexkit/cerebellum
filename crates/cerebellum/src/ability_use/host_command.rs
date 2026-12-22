@@ -10,7 +10,7 @@ use crate::{ability_grants::InvocationGuard, call_context, CancelHandle, Termina
 
 use super::{audit_identity, refusal, Audit, Call, Failure};
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 pub(crate) mod mail;
 
 // Spawned tasks do not inherit task-locals. Pass the original arbiter so the
@@ -27,21 +27,21 @@ pub(crate) struct Context {
     pub(crate) request: (u16, u32, u64),
     pub(crate) terminal: Arc<TerminalArbiter>,
     pub(crate) guard: Arc<InvocationGuard>,
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     bind: mail::Bind,
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     commit: mail::Commit,
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     handoff: crate::mail_handoffs::Signal,
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     handoffs: Arc<crate::mail_handoffs::Registry>,
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     send: Option<mail::SendServices>,
     /// Releasing the agent to another computer waits for this. The native Mail
     /// work owns the context, so it is held after an early uncertain reply.
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     _running: crate::agent_data::released::Hold,
-    #[cfg(all(test, app_commands_reviewed))]
+    #[cfg(all(test, any_app_commands_reviewed))]
     pub(crate) test_checks: mail::TestChecks,
 }
 
@@ -61,11 +61,11 @@ pub(crate) enum Outcome {
     Sent,
     Uncertain,
     Refused(&'static str),
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     DraftUncertain,
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     SendUncertain,
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     MailRefused(mail::Refusal),
 }
 
@@ -76,15 +76,15 @@ impl Outcome {
             Self::Sent => "sent",
             Self::Uncertain => "uncertain",
             Self::Refused(code) => code,
-            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::DraftUncertain | Self::SendUncertain => "uncertain",
-            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::MailRefused(refusal) => refusal.code,
         }
     }
 
     fn residual_message(&self) -> bool {
-        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         if let Self::MailRefused(refusal) = self {
             return refusal.residual_message;
         }
@@ -100,17 +100,17 @@ impl Outcome {
                 false,
             ),
             Self::Created | Self::Sent => (json!({"result": {"status": code}}), false),
-            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::DraftUncertain => (
                 json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": "A draft may exist in Apple Mail."}),
                 false,
             ),
-            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::SendUncertain => (
                 json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": "The email may have gone out from Apple Mail."}),
                 false,
             ),
-            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::MailRefused(refusal) => (refusal.reply(), true),
         };
         if !recorded {
@@ -131,7 +131,8 @@ pub(super) async fn invoke(
     guard: &Arc<InvocationGuard>,
     audit: &mut Audit,
 ) -> Result<Value, Failure> {
-    if !crate::ability::app_commands_reviewed(call.planes.management.abilities.platform) {
+    let platform = call.planes.management.abilities.platform;
+    if !crate::ability::app_command_reviewed(platform, command.command()) {
         guard.end("ability_unknown");
         return Err(refusal("ability_unknown"));
     }
@@ -163,9 +164,9 @@ pub(super) async fn invoke(
     let adapter = fixture.invoke_app_command.clone();
 
     let h = &call.frame.header;
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     let send = matches!(&args, CommandArgs::MailSend(_)).then(|| mail::SendServices::new(call));
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     let review_id = send.as_ref().map(|send| Arc::clone(&send.review_id));
     let context = Context {
         key: call.ingress.key.map(str::to_owned),
@@ -175,19 +176,19 @@ pub(super) async fn invoke(
         request: (h.channel, h.epoch, h.corr),
         terminal: Arc::clone(&call.gate),
         guard: Arc::clone(guard),
-        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         bind: mail::Bind::new(call),
-        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         commit: Default::default(),
-        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         handoff: Default::default(),
-        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         handoffs: Arc::clone(&call.planes.management.email_rules.handoffs),
-        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         send,
-        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         _running: call.planes.agent_data.extend_call(call.facts),
-        #[cfg(all(test, app_commands_reviewed))]
+        #[cfg(all(test, any_app_commands_reviewed))]
         test_checks: Default::default(),
     };
     let browser = Arc::clone(&call.planes.browser);
@@ -215,7 +216,7 @@ pub(super) async fn invoke(
             guard.end(outcome.code());
             let worker_audit = Audit {
                 residual_message: outcome.residual_message(),
-                #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+                #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
                 review_id: review_id.and_then(|id| id.get().cloned()),
                 ..worker_audit
             };

@@ -120,7 +120,7 @@ impl Commit {
         }
         let before = Arc::clone(context);
         bounded_read(cutoff, move || {
-            #[cfg(all(test, app_commands_reviewed))]
+            #[cfg(all(test, any_app_commands_reviewed))]
             if let Some(hook) = &before.test_checks.read_grant {
                 hook();
             }
@@ -144,10 +144,10 @@ impl Commit {
             return Err(Refusal::new("cancelled"));
         }
         let terminal = Arc::clone(&context.terminal);
-        #[cfg(all(test, app_commands_reviewed))]
+        #[cfg(all(test, any_app_commands_reviewed))]
         let before_mark_check = context.test_checks.before_mark_check.clone();
         let checked = bounded_read(cutoff, move || {
-            #[cfg(all(test, app_commands_reviewed))]
+            #[cfg(all(test, any_app_commands_reviewed))]
             if let Some(hook) = before_mark_check {
                 hook();
             }
@@ -155,7 +155,7 @@ impl Commit {
             Ok(terminal.check_mutation(cutoff))
         })
         .await?;
-        #[cfg(all(test, app_commands_reviewed))]
+        #[cfg(all(test, any_app_commands_reviewed))]
         if let Some(hook) = &context.test_checks.after_mark_check {
             hook();
         }
@@ -179,7 +179,7 @@ impl MarkedCommit {
     ) -> Result<AuthorizedCommit, Refusal> {
         let context = Arc::clone(context);
         bounded_read(cutoff, move || {
-            #[cfg(all(test, app_commands_reviewed))]
+            #[cfg(all(test, any_app_commands_reviewed))]
             if let Some(hook) = &context.test_checks.after_mark {
                 hook();
             }
@@ -264,7 +264,7 @@ async fn bounded_read<T: Send + 'static>(
     }
 }
 
-#[cfg(all(test, app_commands_reviewed))]
+#[cfg(all(test, any_app_commands_reviewed))]
 #[derive(Clone, Default)]
 pub(crate) struct TestChecks {
     pub(crate) read_grant: Option<Arc<dyn Fn() + Send + Sync>>,

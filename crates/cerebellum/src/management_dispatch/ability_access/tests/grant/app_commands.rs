@@ -4,7 +4,9 @@ use crate::ability_use::host_command::Outcome;
 use crate::{ability::MAIL_DRAFTS, flat_tools};
 #[cfg(app_commands_reviewed)]
 use cerebellum_ability::app_command::{AppCommand, CommandArgs};
-use cerebellum_ability::package::{builtin_mail_drafts_manifest, HOST_BUILTINS, PHOTOSHOP_EXPORT};
+use cerebellum_ability::package::builtin_mail_drafts_manifest;
+#[cfg(not(photoshop_export_reviewed))]
+use cerebellum_ability::package::{HOST_BUILTINS, PHOTOSHOP_EXPORT};
 
 #[cfg(app_commands_reviewed)]
 const READER: &str = "@cortexkit/ability-mail";
@@ -155,18 +157,13 @@ async fn app_command_review_key_and_platform_control_listing_and_resolution() {
     }
 }
 
+#[cfg(not(photoshop_export_reviewed))]
 #[tokio::test]
 async fn unbound_photoshop_is_hidden_even_with_a_saved_grant() {
     let builtin = HOST_BUILTINS
         .iter()
         .find(|row| row.name == PHOTOSHOP_EXPORT)
         .unwrap();
-    if env!("CEREBELLUM_BOUND_HOST_BUILTINS")
-        .split(',')
-        .any(|key| key == builtin.review_key)
-    {
-        return;
-    }
     let f = fixture(Platform::MacOs);
     let saved = stored_version(&f, builtin.manifest);
     for (operation, section) in [(LIST, "abilities"), (GUIDES, "guides")] {

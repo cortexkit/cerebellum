@@ -2,9 +2,9 @@
 # Proofs that ck-cerebellum is signed with exactly the entitlements its build
 # calls for and embeds no Info.plist, and that check-placed-hardening.sh
 # refuses anything else:
-#   - with the app-commands key bound, the Apple Events entitlement is
-#     required;
-#   - with the key unbound, no entitlement is allowed;
+#   - with an app-commands key bound (Mail's or Photoshop's), the Apple Events
+#     entitlement is required;
+#   - with neither bound, no entitlement is allowed;
 #   - either way the module may not embed an Info.plist. Only the PIM and FDA
 #     helpers may, through --allow-info-plist, which allows nothing else.
 #
@@ -113,13 +113,38 @@ sys.exit(0 if ok and type(e["com.apple.security.automation.apple-events"]) is bo
 expect "stage.sh signs the module with the identifier ck-cerebellum" 0 "" \
   grep -q '^DEPLOYED_NAME="ck-cerebellum"$' "$STAGE"
 
-# release-build.sh answers the question the signers ask from the key it binds.
+# release-build.sh answers the question the signers ask from the keys it binds.
 source "$SCRIPT_DIR/release/clean-env.sh"
-bound_line="$(grep -c '^export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=' "$REPO/scripts/release-build.sh" || true)"
+mail_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
+photoshop_key=CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
+expect_lines "Photoshop export is not bound" 0 \
+  awk -v key="$photoshop_key" 'index($0, "export " key "=") == 1 { n++ } END { print n + 0 }' \
+  "$REPO/scripts/release-build.sh"
+bound_line="$(grep -cE "^export ($mail_key|$photoshop_key)=" "$REPO/scripts/release-build.sh" || true)"
 want=no
 [ "$bound_line" = 0 ] || want=yes
-expect_lines "release-build.sh --app-commands-bound follows the key it binds" "$want"$'\n'"$RELEASE_SUCCESS_MARKER" \
+expect_lines "release-build.sh --app-commands-bound follows the keys it binds" "$want"$'\n'"$RELEASE_SUCCESS_MARKER" \
   env -i PATH="$PATH" HOME="$HOME" bash --noprofile --norc "$REPO/scripts/release-build.sh" --app-commands-bound
+
+# The same script with neither key, either one, or both.
+mkdir -p "$TMP_DIR/keys/scripts/release"
+cp "$REPO/scripts/release/clean-env.sh" "$TMP_DIR/keys/scripts/release/"
+for keys in "" "$mail_key" "$photoshop_key" "$mail_key $photoshop_key"; do
+  awk -v keys="$keys" -v mail="$mail_key" -v photoshop="$photoshop_key" '
+    index($0, "export " mail "=") == 1 || index($0, "export " photoshop "=") == 1 { next }
+    { print }
+    $0 == "# Photoshop export review binding (leave unbound until reviewed)." {
+      n = split(keys, bound, " ")
+      for (i = 1; i <= n; i++) print "export " bound[i] "=fixture-review/v1@0123abcd"
+    }
+  ' "$REPO/scripts/release-build.sh" > "$TMP_DIR/keys/scripts/release-build.sh"
+  want=no
+  [ -z "$keys" ] || want=yes
+  expect_lines "release-build.sh --app-commands-bound with ${keys:-neither key}" \
+    "$want"$'\n'"$RELEASE_SUCCESS_MARKER" \
+    env -i PATH="$PATH" HOME="$HOME" bash --noprofile --norc \
+    "$TMP_DIR/keys/scripts/release-build.sh" --app-commands-bound
+done
 
 # --- The signature proofs, on macOS. ---
 
