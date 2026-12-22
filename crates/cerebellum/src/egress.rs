@@ -1,5 +1,7 @@
 //! Request delivery deadlines and bounded write-and-flush batches.
 
+use std::future::Future;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -8,6 +10,7 @@ use sha2::{Digest, Sha256};
 use subc_protocol::{Frame, FrameType};
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::ability_catalog::marker_watch::Triggers;
 use crate::budgets::EGRESS_SEND_MS;
@@ -244,8 +247,8 @@ where
 
 /// [`drain_writer`] for a connection whose shutdown owns its egress. Once
 /// `closing` resolves the queue stops admitting frames, even while a detached
-/// worker still holds a sender, and what is already queued gets one final
-/// write and flush bounded by [`EGRESS_SEND_MS`].
+/// worker still holds a sender. Draining the queue and completing any pending
+/// write or flush share the final [`EGRESS_SEND_MS`] budget.
 fn drain_writer_until<W>(
     write_half: W,
     rx: mpsc::Receiver<Frame>,
@@ -275,49 +278,97 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut writer = BufWriter::new(write_half);
-    let mut closing = std::pin::pin!(closing);
-    let mut final_flush = None;
-    loop {
-        let frame = tokio::select! {
-            frame = queue.rx.recv() => frame,
-            () = &mut closing, if final_flush.is_none() => {
-                queue.rx.close();
-                final_flush = Some(tokio::time::Instant::now() + Duration::from_millis(EGRESS_SEND_MS));
-                continue;
-            }
-        };
-        let Some(frame) = frame else {
-            break;
-        };
+    let closing = pin!(closing);
+    let mut drain = WriterDrain::new(&mut queue.rx, closing);
+    while let Some(frame) = drain.recv().await? {
         let deadlines = &queue.lifetime.0;
         let delivery = deadlines.attachments.take(&frame);
-        bounded(
-            final_flush,
-            write_batch(&mut writer, frame, delivery, &mut queue.rx, deadlines),
-        )
-        .await?;
+        write_batch_until(&mut writer, frame, delivery, &mut drain, deadlines).await?;
     }
-    bounded(final_flush, async {
-        writer
-            .flush()
-            .await
-            .map_err(|e| ModuleError::Message(e.to_string()))
-    })
-    .await
+    drain.io(writer.flush()).await
 }
 
-async fn bounded(
-    end: Option<tokio::time::Instant>,
-    work: impl std::future::Future<Output = Result<(), ModuleError>>,
-) -> Result<(), ModuleError> {
+struct WriterDrain<'a, F> {
+    rx: &'a mut mpsc::Receiver<Frame>,
+    closing: Pin<&'a mut F>,
+    end: Option<Instant>,
+}
+
+impl<'a, F: Future<Output = ()>> WriterDrain<'a, F> {
+    fn new(rx: &'a mut mpsc::Receiver<Frame>, closing: Pin<&'a mut F>) -> Self {
+        Self {
+            rx,
+            closing,
+            end: None,
+        }
+    }
+
+    fn close(&mut self) {
+        self.end = Some(Instant::now() + Duration::from_millis(EGRESS_SEND_MS));
+        self.rx.close();
+    }
+
+    async fn recv(&mut self) -> Result<Option<Frame>, ModuleError> {
+        if self.end.is_none() {
+            tokio::select! {
+                biased;
+                () = self.closing.as_mut() => self.close(),
+                frame = self.rx.recv() => return Ok(frame),
+            }
+        }
+        // An outstanding permit can keep recv pending even after close.
+        let frame = bounded(self.end, self.rx.recv()).await?;
+        self.before_next_frame(frame)
+    }
+
+    fn try_recv(&mut self) -> Result<Option<Frame>, ModuleError> {
+        let frame = self.rx.try_recv().ok();
+        self.before_next_frame(frame)
+    }
+
+    fn before_next_frame(&self, frame: Option<Frame>) -> Result<Option<Frame>, ModuleError> {
+        // EOF can proceed to a ready final flush at the cutoff, but a queue
+        // with ready frames must not keep starting writes past the deadline.
+        if frame.is_some() && self.end.is_some_and(|end| Instant::now() >= end) {
+            return Err(final_flush_deadline());
+        }
+        Ok(frame)
+    }
+
+    async fn io<E: std::fmt::Display>(
+        &mut self,
+        work: impl Future<Output = Result<(), E>>,
+    ) -> Result<(), ModuleError> {
+        // Closing must not cancel an in-flight write or flush. Keep polling
+        // the same future, now under the same cutoff used for recv.
+        let mut work = pin!(work);
+        if self.end.is_none() {
+            tokio::select! {
+                biased;
+                () = self.closing.as_mut() => self.close(),
+                result = &mut work => return result.map_err(|e| ModuleError::Message(e.to_string())),
+            }
+        }
+        bounded(self.end, work)
+            .await?
+            .map_err(|e| ModuleError::Message(e.to_string()))
+    }
+}
+
+async fn bounded<T>(end: Option<Instant>, work: impl Future<Output = T>) -> Result<T, ModuleError> {
     let Some(end) = end else {
-        return work.await;
+        return Ok(work.await);
     };
     tokio::time::timeout_at(end, work)
         .await
-        .map_err(|_| ModuleError::Message("final egress flush exceeded its deadline".into()))?
+        .map_err(|_| final_flush_deadline())
 }
 
+fn final_flush_deadline() -> ModuleError {
+    ModuleError::Message("final egress flush exceeded its deadline".into())
+}
+
+#[cfg(test)]
 async fn write_batch<W>(
     writer: &mut BufWriter<W>,
     frame: Frame,
@@ -327,6 +378,22 @@ async fn write_batch<W>(
 ) -> Result<(), ModuleError>
 where
     W: AsyncWrite + Unpin,
+{
+    let closing = pin!(std::future::pending());
+    let mut drain = WriterDrain::new(rx, closing);
+    write_batch_until(writer, frame, delivery, &mut drain, deadlines).await
+}
+
+async fn write_batch_until<W, F>(
+    writer: &mut BufWriter<W>,
+    frame: Frame,
+    delivery: Option<TerminalDelivery>,
+    drain: &mut WriterDrain<'_, F>,
+    deadlines: &ConnectionDeadlines,
+) -> Result<(), ModuleError>
+where
+    W: AsyncWrite + Unpin,
+    F: Future<Output = ()>,
 {
     let mut delivered = Vec::new();
     let mut displays = Vec::new();
@@ -347,25 +414,21 @@ where
         }
     };
     prepare(&frame, delivery);
-    write_frame(writer, &frame)
-        .await
-        .map_err(|e| ModuleError::Message(e.to_string()))?;
+    drain.io(write_frame(writer, &frame)).await?;
     // Flush after at most one buffer's worth of frames, even if producers
     // continuously replenish the queue. A terminal reply that holds a slot
     // waits behind at most this batch plus one channel buffer.
     for _ in 1..EGRESS_BUFFER {
-        let Ok(frame) = rx.try_recv() else {
+        let Some(frame) = drain.try_recv()? else {
             break;
         };
         let delivery = deadlines.attachments.take(&frame);
         prepare(&frame, delivery);
-        write_frame(writer, &frame)
-            .await
-            .map_err(|e| ModuleError::Message(e.to_string()))?;
+        drain.io(write_frame(writer, &frame)).await?;
     }
-    flush_receipt::flush(writer, reply_flushes)
-        .await
-        .map_err(|e| ModuleError::Message(e.to_string()))?;
+    drain
+        .io(flush_receipt::flush(writer, reply_flushes))
+        .await?;
     deadlines.delivered(&delivered);
     for triggers in ready_prefetches {
         triggers.prefetch_sent();
@@ -449,7 +512,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::{Context, Poll, Waker};
     use subc_protocol::{Flags, Priority};
+    use tokio::io::AsyncReadExt;
+    use tokio::sync::oneshot;
+    use tokio::time::{advance, timeout};
+
+    const SHUTDOWN_BUDGET: Duration = Duration::from_millis(EGRESS_SEND_MS);
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    fn assert_final_flush_deadline(result: Result<(), ModuleError>) {
+        assert!(
+            matches!(&result, Err(ModuleError::Message(message)) if message == "final egress flush exceeded its deadline"),
+            "expected the final egress flush deadline, got {result:?}"
+        );
+    }
 
     fn frame(ty: FrameType, corr: u64) -> Frame {
         Frame::build(
@@ -572,5 +652,147 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reply.header.corr, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_bounds_receive_with_a_held_permit() {
+        let (tx, rx) = mpsc::channel(EGRESS_BUFFER);
+        let permit = tx.try_reserve().unwrap();
+        let start = Instant::now();
+        let writer = drain_writer_until(tokio::io::sink(), rx, Arc::default(), async {}, None);
+
+        let result = timeout(2 * SHUTDOWN_BUDGET, writer)
+            .await
+            .expect("a held permit kept the closed writer waiting past its shutdown deadline");
+        assert_final_flush_deadline(result);
+        assert_eq!(start.elapsed(), SHUTDOWN_BUDGET);
+        drop(permit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_bounds_a_write_blocked_before_close() {
+        let (mut peer, socket) = tokio::io::duplex(1);
+        let (tx, rx) = mpsc::channel(EGRESS_BUFFER);
+        let (close, closing) = oneshot::channel();
+        tx.try_send(frame(FrameType::Push, 3)).unwrap();
+        let mut writer = pin!(drain_writer_until(
+            socket,
+            rx,
+            Arc::default(),
+            async { closing.await.unwrap() },
+            None,
+        ));
+
+        assert!(poll_once(writer.as_mut()).is_pending());
+        // The socket has accepted the first byte, but not the rest of the frame.
+        assert!(matches!(
+            poll_once(pin!(peer.read_u8())),
+            Poll::Ready(Ok(_))
+        ));
+        advance(2 * SHUTDOWN_BUDGET).await;
+        assert!(poll_once(writer.as_mut()).is_pending());
+        assert!(!tx.is_closed());
+
+        let start = Instant::now();
+        close.send(()).unwrap();
+        let result = timeout(2 * SHUTDOWN_BUDGET, writer)
+            .await
+            .expect("a write already in progress was not bounded by shutdown");
+        assert_final_flush_deadline(result);
+        assert_eq!(start.elapsed(), SHUTDOWN_BUDGET);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drains_a_partial_write_without_restarting_it() {
+        let (mut peer, socket) = tokio::io::duplex(1);
+        let (tx, rx) = mpsc::channel(EGRESS_BUFFER);
+        let (close, closing) = oneshot::channel();
+        let outgoing = frame(FrameType::Push, 4);
+        let mut expected = Vec::new();
+        write_frame(&mut expected, &outgoing).await.unwrap();
+        tx.try_send(outgoing).unwrap();
+        let mut writer = pin!(drain_writer_until(
+            socket,
+            rx,
+            Arc::default(),
+            async { closing.await.unwrap() },
+            None,
+        ));
+
+        assert!(poll_once(writer.as_mut()).is_pending());
+        close.send(()).unwrap();
+        assert!(poll_once(writer.as_mut()).is_pending());
+        assert!(
+            tx.is_closed(),
+            "closing must stop admission during the write"
+        );
+
+        let mut received = Vec::new();
+        let (result, read) = timeout(2 * SHUTDOWN_BUDGET, async {
+            tokio::join!(writer, peer.read_to_end(&mut received))
+        })
+        .await
+        .expect("draining with a live peer must succeed");
+        result.unwrap();
+        read.unwrap();
+        assert_eq!(received, expected);
+    }
+
+    async fn release_last_sender_at_shutdown_deadline(
+        socket: impl AsyncWrite + Unpin,
+    ) -> Result<(), ModuleError> {
+        let (tx, rx) = mpsc::channel(EGRESS_BUFFER);
+        let permit = tx.try_reserve_owned().unwrap();
+        let mut writer = pin!(drain_writer_until(
+            socket,
+            rx,
+            Arc::default(),
+            async {},
+            None
+        ));
+
+        let start = Instant::now();
+        assert!(poll_once(writer.as_mut()).is_pending());
+        advance(SHUTDOWN_BUDGET).await;
+        // The writer is not spawned, so its next poll sees both EOF and the
+        // elapsed deadline together.
+        drop(permit);
+        let result = timeout(SHUTDOWN_BUDGET, writer)
+            .await
+            .expect("the final flush got more time after EOF at the deadline");
+        assert_eq!(start.elapsed(), SHUTDOWN_BUDGET);
+        result
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_deadline_allows_ready_eof_and_flush() {
+        release_last_sender_at_shutdown_deadline(tokio::io::sink())
+            .await
+            .unwrap();
+    }
+
+    struct PendingFlush;
+
+    impl AsyncWrite for PendingFlush {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_deadline_bounds_pending_flush_after_ready_eof() {
+        assert_final_flush_deadline(release_last_sender_at_shutdown_deadline(PendingFlush).await);
     }
 }

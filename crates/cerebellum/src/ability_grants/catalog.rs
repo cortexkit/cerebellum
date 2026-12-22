@@ -31,6 +31,7 @@ impl AbilityGrants {
             // A poisoned store has already signaled its invocations and refuses rechecks.
             return;
         };
+        let _publishing = self.publishing();
         let affected: Vec<_> = state
             .generations
             .keys()
@@ -76,6 +77,7 @@ impl AbilityGrants {
             return Ok(());
         }
         let mut stored = self.load_locked(&mut state)?;
+        let _publishing = self.publishing();
         let rows = if self.machine_uuid.is_some() {
             &mut stored
         } else {

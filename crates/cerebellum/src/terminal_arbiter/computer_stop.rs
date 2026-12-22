@@ -1,5 +1,57 @@
-use super::{rebuild_body, Frame, FrameType, Planes, TerminalCause, Value};
+use super::{
+    rebuild_body, unknown_dispatch_reply, Frame, FrameType, Planes, TerminalCause, TerminalState,
+    Value,
+};
 use crate::{computer::audit::ComputerCapability, computer_capability::Servable, flat_tools};
+
+impl TerminalState {
+    pub(super) fn stop_open_app_launch(&mut self) -> Option<bool> {
+        let launch = self.open_app_launch.as_ref()?;
+        let dispatched = launch.stop();
+        #[cfg(any(windows, test))]
+        if self.daemon_creation {
+            use super::windows_launch::{CreationCleanup, WindowsLaunch};
+            if matches!(
+                self.creation_cleanup,
+                CreationCleanup::NotStarted | CreationCleanup::Pending
+            ) && !launch.creation_committed()
+            {
+                // Once stopped, the create cannot commit. Record the proof
+                // without waiting for the worker's reservation to drop.
+                self.creation_cleanup = CreationCleanup::Released(tokio::time::Instant::now());
+            }
+            if self.windows_launch == WindowsLaunch::ResumeFailed {
+                return Some(false);
+            }
+        }
+        Some(dispatched)
+    }
+
+    pub(super) fn stop_refusal_fixed(&self) -> bool {
+        #[cfg(any(windows, test))]
+        if self.daemon_creation {
+            return true;
+        }
+        self.reply_finalized || self.possibly_dispatched
+    }
+
+    pub(super) fn unknown_stop_dispatch_reply(&self, cause: TerminalCause) -> Value {
+        let reply = unknown_dispatch_reply(Some(cause), self.step, self.release.is_some());
+        #[cfg(any(windows, test))]
+        if self.daemon_creation {
+            return uncertain_open_app_reply(reply);
+        }
+        reply
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn uncertain_open_app_reply(mut reply: Value) -> Value {
+    reply["remedy"] = Value::String(
+        "The initial thread may have run; read the current application state.".into(),
+    );
+    reply
+}
 
 pub(super) fn computer_stop_capability(request: &Value) -> Option<Servable> {
     let name = request["name"].as_str()?;

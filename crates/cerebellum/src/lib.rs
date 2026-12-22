@@ -231,7 +231,7 @@ use subc_protocol::{
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
 };
-use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+use subc_transport::{read_frame, write_frame};
 use tokio::io::AsyncRead;
 #[cfg(test)]
 use tokio::io::AsyncWrite;
@@ -1953,7 +1953,7 @@ fn consent_context(
     )
 }
 
-/// The binary entry point: read the registration environment and run the module.
+/// The binary entry point: take the registration handoff and run the module.
 ///
 /// It also decides how the process ends: a SIGTERM ending does not return at
 /// all, because the process re-raises the signal once teardown has finished.
@@ -2493,32 +2493,6 @@ impl Drop for ConsentShutdown {
     }
 }
 
-async fn connect_to_subc(
-    connection_file_path: &PathBuf,
-    registration: Option<registration::Stream>,
-) -> Result<registration::Stream, ModuleError> {
-    let conn = connection_file::read(connection_file_path)
-        .map_err(|e| ModuleError::Message(format!("reading connection file: {e}")))?;
-    let mut stream = if let Some(stream) = registration {
-        stream
-    } else {
-        let endpoint = conn
-            .endpoints
-            .first()
-            .ok_or_else(|| ModuleError::Message("connection file has no endpoints".into()))?;
-        let addr = format!("{}:{}", endpoint.host, endpoint.port);
-        let stream = TcpStream::connect(&addr)
-            .await
-            .map_err(|e| ModuleError::Message(format!("connect {addr}: {e}")))?;
-        configure_tcp_keepalive(&stream)?;
-        Box::new(stream) as registration::Stream
-    };
-    authenticate_client(&mut stream, &conn, std::time::Duration::from_secs(5))
-        .await
-        .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
-    Ok(stream)
-}
-
 /// Enable keepalive soon enough to detect an idle peer that disappears without
 /// sending FIN or RST. A healthy idle connection sends at most one probe after
 /// each quiet minute; only an unresponsive peer incurs four retries at 15-second
@@ -2699,7 +2673,7 @@ where
     Next: Fn(R) -> F,
 {
     planes.scopes.control.connect(&writer);
-    let _registration = registration::connect(&writer)?;
+    let _registration = registration::connect(connection_control.origin, &writer)?;
     #[cfg(not(test))]
     planes
         .calls
@@ -3002,13 +2976,19 @@ async fn send_hello(
     send(writer, frame).await
 }
 
+#[cfg(test)]
 async fn expect_hello_ack<R>(reader: &mut R) -> Result<ModuleHelloAckBody, ModuleError>
 where
     R: AsyncRead + Unpin,
 {
-    let frame = read_frame(reader)
-        .await
-        .map_err(|e| ModuleError::Message(e.to_string()))?
+    decode_hello_ack(read_frame(reader).await.map_err(|e| e.to_string()))
+}
+
+fn decode_hello_ack(
+    frame: Result<Option<Frame>, String>,
+) -> Result<ModuleHelloAckBody, ModuleError> {
+    let frame = frame
+        .map_err(ModuleError::Message)?
         .ok_or_else(|| ModuleError::Message("connection closed before HELLO_ACK".into()))?;
     match frame.header.ty {
         FrameType::HelloAck => serde_json::from_slice(&frame.body).map_err(ModuleError::Json),

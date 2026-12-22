@@ -928,7 +928,29 @@ impl AppStateSource for WindowsAppStateSource {
             "launch.pre_create.admitted_launch_inventory",
             self.launch.as_ref().ok_or(OpenAppError::Failed)
         )?;
-        super::launch::open(inventory, app, bounds, self.app_blocked, gate)
+        super::launch::open(
+            inventory,
+            app,
+            bounds,
+            self.app_blocked,
+            super::launch::Launch::InJob(gate),
+        )
+    }
+
+    fn open_app_with_daemon(
+        &self,
+        app: &InstalledApp,
+        bounds: OpenAppBounds,
+        create: crate::app_state::source::DaemonCreate<'_>,
+    ) -> Result<OpenedApp, OpenAppError> {
+        let inventory = self.launch.as_ref().ok_or(OpenAppError::Failed)?;
+        super::launch::open(
+            inventory,
+            app,
+            bounds,
+            self.app_blocked,
+            super::launch::Launch::Daemon(create),
+        )
     }
 
     fn opened_running_app(

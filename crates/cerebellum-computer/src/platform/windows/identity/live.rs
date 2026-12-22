@@ -185,6 +185,17 @@ pub(in crate::platform::windows) fn retained_identity(
     })
 }
 
+/// A newly launched classic app already has a retained process reference with
+/// query and mapping rights. Use it for both reads without reopening the PID.
+pub(in crate::platform::windows) fn retained_launch_identity(
+    process: std::sync::Arc<RetainedProcessHandle>,
+    deadline: Instant,
+) -> Result<LiveIdentity, IdentityError> {
+    within_deadline(deadline, move || {
+        owner_identity(&process, deadline, || read_identity(&process, deadline))
+    })
+}
+
 pub fn live_identity(pid: u32, deadline: Instant) -> Result<LiveIdentity, IdentityError> {
     within_deadline(deadline, move || read_live_identity(pid, deadline))
 }

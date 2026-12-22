@@ -1,7 +1,7 @@
 //! Apply the rows from one browser answer without ordering them by delivery.
 
 use super::{
-    lock, upsert_row, AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget,
+    upsert_row, AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget,
     ClassificationUpgrade, GrantHolder, GrantSubject, WebsiteDeadline,
 };
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
@@ -46,9 +46,9 @@ impl AgentGrants {
         subject: &GrantSubject,
         target: BrowserTarget,
     ) -> Result<Option<AgentGrant>, AgentGrantStoreError> {
-        let state = lock(&self.state);
+        let state = self.state.lock();
         Ok(state
-            .stored
+            .stored()
             .as_ref()
             .map_err(Clone::clone)?
             .grants
@@ -69,8 +69,8 @@ impl AgentGrants {
         if !self.temporary_here(row) {
             return Some(row.granted_at_ms);
         }
-        let mut state = lock(&self.state);
-        if state.stored.is_err() {
+        let mut state = self.state.lock();
+        if state.stored().is_err() {
             return None;
         }
         state.websites.refresh(self);
@@ -203,9 +203,9 @@ impl AgentGrants {
             return Err(AgentGrantStoreError::NoMachineIdentity);
         }
 
-        let mut state = lock(&self.state);
+        let mut state = self.state.write();
         self.recover_for_write(&mut state)?;
-        let current = state.stored.as_ref().map_err(Clone::clone)?;
+        let current = state.stored().as_ref().map_err(Clone::clone)?;
         let mut already_applied = 0;
         for (row, admission) in &candidates {
             let existing = current.grants.iter().find(|old| old.same_identity(row));

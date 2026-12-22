@@ -1,5 +1,5 @@
 use super::classification::{ClassificationUse, Issuance};
-use super::{lock, AgentGrant, AgentGrants, BrowserTarget, GrantUse};
+use super::{AgentGrant, AgentGrants, BrowserTarget, GrantUse};
 use std::sync::{Arc, Weak};
 
 /// A selected issuance, without a strong reference to the store or live call.
@@ -66,14 +66,14 @@ impl WebsiteReleaseUse {
         store: &AgentGrants,
         check: impl FnOnce(&dyn Fn(&[Self]) -> bool) -> T,
     ) -> T {
-        let mut state = lock(&store.state);
+        let mut state = store.state.lock();
         store.revoke_drain.while_checking_ready(|ready| {
             if !ready {
                 return check(&|_| false);
             }
             state.websites.refresh(store);
             let now = store.now_ms();
-            let Ok(stored) = &state.stored else {
+            let Ok(stored) = state.stored() else {
                 return check(&|_| false);
             };
             check(&|uses| {

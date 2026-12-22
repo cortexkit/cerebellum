@@ -23,6 +23,13 @@ mod browser_image;
 mod browser_session_facts;
 #[cfg(windows)]
 mod capture_facts;
+#[cfg(windows)]
+mod daemon_app_facts;
+#[cfg(windows)]
+pub use daemon_app_facts::{
+    clone_daemon_process, daemon_app_handle_facts, resume_daemon_thread, terminate_daemon_process,
+    wait_for_daemon_process_exit, DaemonAppHandleFacts,
+};
 #[cfg(all(windows, feature = "desk-probe", not(debug_assertions)))]
 compile_error!("desk-probe is forbidden in Windows release builds");
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
@@ -79,6 +86,8 @@ mod input_facts;
 mod junction_fixture;
 #[cfg(windows)]
 mod launch_facts;
+#[cfg(any(windows, test))]
+mod launch_reply_slots;
 #[cfg(windows)]
 mod named_pipe;
 #[cfg(windows)]
@@ -95,6 +104,17 @@ mod pointer_facts;
 pub mod process;
 #[cfg(windows)]
 mod process_readings;
+#[cfg(windows)]
+mod registration;
+#[cfg(windows)]
+pub use registration::{
+    LaunchReplies, LaunchSupport, PreparedCreate, RegistrationHandoff, RegistrationReader,
+    SentCreate, SettlementFrame,
+};
+#[cfg(windows)]
+pub use subc_client_rs::app_launch::SuspendedApp;
+#[cfg(windows)]
+pub use subc_protocol::session::AppLaunchOutcome;
 #[cfg(windows)]
 pub mod profile_fs;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]

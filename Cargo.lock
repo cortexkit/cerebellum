@@ -455,6 +455,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "subc-os",
+ "subc-protocol",
+ "subc-transport",
  "tokio",
  "unicode-segmentation",
  "xkeysym",
@@ -525,7 +527,12 @@ dependencies = [
 name = "cerebellum-windows"
 version = "0.1.0"
 dependencies = [
+ "cortexkit-lease",
+ "serde_json",
+ "subc-client-rs",
  "subc-os",
+ "subc-protocol",
+ "subc-transport",
  "tokio",
  "windows",
  "windows-sys 0.61.2",

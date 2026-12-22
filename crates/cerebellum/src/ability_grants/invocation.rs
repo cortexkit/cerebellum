@@ -129,6 +129,35 @@ impl InvocationGuard {
         }
     }
 
+    /// For a launch: the store's publication count, read before the full
+    /// `check` so any grant publication after this read refuses the launch at
+    /// `hold_final`. `None` if the count is poisoned.
+    #[cfg(any(windows, test))]
+    pub(crate) fn launch_publication(&self) -> Option<u64> {
+        self.store.publications.lock().ok().map(|count| *count)
+    }
+
+    /// The last admission step for a launch after `check` succeeded. The
+    /// caller may hold a lock other threads wait on, so this never reads the
+    /// grant store, never waits and never notifies. It refuses when a grant
+    /// publication is in progress, has completed since `publication` was read
+    /// or left the count poisoned, and when the invocation has ended, been
+    /// cancelled or passed its deadline. On success no publication can start
+    /// until the returned value is dropped.
+    #[cfg(any(windows, test))]
+    pub(crate) fn hold_final(&self, publication: u64) -> Option<impl Sized + '_> {
+        let count = self.store.publications.try_lock().ok()?;
+        (*count == publication && self.lifetime_open()).then_some(count)
+    }
+
+    /// `check_lifetime` without recording or announcing a cancellation.
+    #[cfg(any(windows, test))]
+    fn lifetime_open(&self) -> bool {
+        !self.cancel.as_ref().is_some_and(CancelHandle::is_cancelled)
+            && self.ending.get().is_none()
+            && self.deadline.is_none_or(|end| Instant::now() < end)
+    }
+
     fn check_grant(&self) -> Result<(), GuardRefusal> {
         let current = self
             .store
@@ -155,6 +184,26 @@ impl InvocationGuard {
             .filter(|(sites, origin)| sites.iter().any(|site| site == origin))
             .map(|_| ())
             .ok_or(CommitRefused::OutOfReach)
+    }
+}
+
+#[cfg(test)]
+impl AbilityGrants {
+    /// Lets a test read-lock the store, as an ordinary reader does, while a
+    /// launch makes its final check.
+    pub(crate) fn hold_process_for_test(&self) -> impl Sized + '_ {
+        self.process.lock().unwrap()
+    }
+
+    /// The next publication signals `started` once it holds the publication
+    /// count, then waits until `release` is dropped.
+    pub(crate) fn pause_next_publication_for_test(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (started, in_publication) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *self.pause_publication.lock().unwrap() = Some((started, released));
+        (in_publication, release)
     }
 }
 

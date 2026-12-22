@@ -4,7 +4,7 @@
 
 use super::{GrantDemand, GrantUse};
 use crate::agent_grants::{
-    lock, AgentGrant, AgentGrants, BrowserTarget, GrantState, WebsiteDeadline, WebsiteLeases,
+    AgentGrant, AgentGrants, BrowserTarget, GrantState, WebsiteDeadline, WebsiteLeases,
 };
 use crate::authorization::{HazardClass, Severity, OBSERVE};
 use crate::CancelHandle;
@@ -85,7 +85,7 @@ impl ClassificationUse {
     fn live(&self, state: &GrantState, now: u64, row: &AgentGrant, issued: &Issuance) -> bool {
         self.predecessor.inner.store.usable_row(row, now)
             && state
-                .stored
+                .stored()
                 .as_ref()
                 .is_ok_and(|stored| stored.grants.contains(row))
             && issued.matches(&state.websites, row)
@@ -93,7 +93,7 @@ impl ClassificationUse {
 
     pub(crate) fn is_live(&self) -> bool {
         let store = &self.predecessor.inner.store;
-        let mut state = lock(&store.state);
+        let mut state = store.state.lock();
         let now = store.now_ms();
         // The store publishes the successor and the proof under the same lock.
         // A watcher that no longer finds the predecessor can already see its

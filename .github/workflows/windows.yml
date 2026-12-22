@@ -15,8 +15,7 @@ jobs:
     defaults:
       run:
         shell: pwsh
-    # The Arm runner can take 75 minutes on a slow day with every test passing
-    # (run 49577965653 was cancelled in its final case check).
+    # Leave room for the final case checks. On Arm, passing tests alone can take 75 minutes.
     timeout-minutes: 95
     strategy: &windows-targets
       fail-fast: false
@@ -136,7 +135,7 @@ jobs:
           ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--features', 'cerebellum-windows/spawn-test-fixtures') | Tee-Object (Join-Path $env:RUNNER_TEMP 'bound.log')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Check executed Windows browser cases
+      - name: Check executed Windows browser and native launch cases
         env:
           CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
@@ -151,10 +150,16 @@ jobs:
             throw 'The bound workspace tests must build the production ck-cerebellum.exe'
           }
           $prefixes = @{ real = 'windows_browser_real_'; headful = 'windows_browser_headful_' }
+          $launchTargets = [ordered]@{
+            'launch-handles' = @('-p', 'cerebellum-windows', '--test', 'native_registration_launch')
+            'launch-slots' = @('-p', 'cerebellum-windows', '--lib')
+            'launch-guard' = @('-p', 'cerebellum-computer', '--lib')
+            'launch-wire' = @('-p', 'cerebellum', '--lib')
+          }
           $expected = @{}
           foreach ($line in Get-Content .github/windows-executed-cases.txt) {
             if ($line -match '^\s*(#|$)') { continue }
-            if ($line -cnotmatch '^(unbound|bound|real|headful|lifecycle|desk-x64|desk-arm64) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
+            if ($line -cnotmatch '^(unbound|bound|real|headful|lifecycle|desk-x64|desk-arm64|launch-handles|launch-slots|launch-guard|launch-wire|launch-policy) ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$') {
               throw "Invalid Windows case: $line"
             }
             $phase, $case = $Matches[1], $Matches[2]
@@ -164,18 +169,24 @@ jobs:
             if ($expected[$phase] -ccontains $case) { throw "Duplicate case: $line" }
             $expected[$phase] += @($case)
           }
-          foreach ($phase in 'unbound', 'bound', 'real') {
+          foreach ($phase in (@('unbound', 'bound', 'real') + @($launchTargets.Keys))) {
             if (-not $expected[$phase]) { throw "No $phase cases in the checked-in file" }
           }
           if ($expected.lifecycle.Count -ne 6) { throw 'Expected six launch-attempt lifecycle cases' }
           $report = Join-Path $env:RUNNER_TEMP 'windows-executed-cases.txt'
           New-Item -ItemType File -Path $report | Out-Null
           # The native Windows test matrix in tests.yml checks the desk phases.
-          foreach ($phase in 'unbound', 'bound', 'lifecycle', 'real', 'headful') {
+          foreach ($phase in (@('unbound', 'bound', 'lifecycle', 'real', 'headful') + @($launchTargets.Keys))) {
             if (-not $expected.ContainsKey($phase)) { continue }
             $log = Join-Path $env:RUNNER_TEMP "$phase.log"
             if ($phase -eq 'lifecycle') {
               ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '-p', 'cerebellum', '--features', 'cerebellum-windows/spawn-test-fixtures', '--lib', 'tool_dispatch::browser_lifecycle_tests::') | Tee-Object $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } elseif ($launchTargets.Contains($phase)) {
+              # Run only the named cases, separately from the broad workspace
+              # runs. A binary compiling to zero tests is not native evidence.
+              $argsForTest = @('--locked', '--features', 'cerebellum-windows/spawn-test-fixtures') + $launchTargets[$phase]
+              ./scripts/windows-cargo-test.ps1 -CargoArgs $argsForTest -TestArgs ($expected[$phase] + @('--exact')) | Tee-Object $log
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } elseif ($prefixes.ContainsKey($phase)) {
               $captureFixture = $null
@@ -200,11 +211,55 @@ jobs:
               if ($line -cmatch '^test (\S+) \.\.\. ok\s*$') { $Matches[1] }
             })
             if ($passed.Count -eq 0) { throw "No $phase tests executed successfully" }
+            if ($launchTargets.Contains($phase) -and $passed.Count -ne $expected[$phase].Count) {
+              throw "Expected $($expected[$phase].Count) exact $phase cases, ran $($passed.Count)"
+            }
             $passed | Sort-Object -Unique | ForEach-Object { "$phase $_" } | Add-Content -LiteralPath $report
             foreach ($case in $expected[$phase]) {
               if ($passed -cnotcontains $case) { throw "Missing executed Windows case: $phase $case" }
             }
           }
+
+      - name: Check native daemon launch image policy and cleanup
+        shell: pwsh
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          $workspace = cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Test-Executable($package, $kind, $target, $selector) {
+            $member = @($workspace.packages | Where-Object { $_.name -ceq $package })
+            if ($member.Count -ne 1) { throw "Expected one workspace package named $package" }
+            $build = @(cargo test --locked --target $env:RUST_TARGET -p $package @selector --no-run --message-format=json)
+            if ($LASTEXITCODE -ne 0) { throw "Failed to build $package/$target" }
+            $executables = @($build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+              $_.reason -ceq 'compiler-artifact' -and $_.package_id -ceq $member[0].id -and
+                $_.target.name -ceq $target -and $_.target.kind -ccontains $kind -and
+                $_.profile.test -eq $true -and $_.executable
+            } | ForEach-Object { $_.executable })
+            if ($executables.Count -ne 1 -or -not (Test-Path -LiteralPath $executables[0] -PathType Leaf)) {
+              throw "Expected one executable from Cargo for $package/$target"
+            }
+            return $executables[0]
+          }
+          $consumer = 'platform::windows::launch::daemon::native_policy::windows_daemon_policy_refuses_mapped_image_before_resume'
+          $supervisor = 'windows_daemon_policy_fixture_supervisor'
+          $expected = @(Get-Content .github/windows-executed-cases.txt | Where-Object { $_ -cmatch '^launch-policy ' })
+          if ($expected.Count -ne 2 -or $expected -cnotcontains "launch-policy $consumer" -or $expected -cnotcontains "launch-policy $supervisor") {
+            throw 'The launch-policy inventory must name the supervisor and its exact consumer test'
+          }
+          $env:CK_TEST_DAEMON_POLICY_CONSUMER_EXE = Test-Executable 'cerebellum-computer' 'lib' 'cerebellum_computer' @('--lib')
+          $fixture = Test-Executable 'cerebellum-windows' 'test' 'native_daemon_policy' @('--test', 'native_daemon_policy')
+          $out = @(& $fixture $supervisor --exact --ignored --show-output --format=pretty --test-threads=1)
+          $status = $LASTEXITCODE
+          $out | Write-Host
+          $passed = @($out | Where-Object { $_ -cmatch '^test \S+ \.\.\. ok\s*$' })
+          $receipt = @($out | Where-Object { $_ -ceq "verified isolated policy consumer: $consumer" })
+          if ($status -ne 0 -or $passed.Count -ne 1 -or $passed[0] -cne "test $supervisor ... ok" -or $receipt.Count -ne 1) {
+            throw 'Both exact native daemon policy cases must pass on the same isolated inherited connection'
+          }
+          $report = Join-Path $env:RUNNER_TEMP 'windows-executed-cases.txt'
+          @("launch-policy $supervisor", "launch-policy $consumer") | Add-Content -LiteralPath $report
 
       - name: Remove capture-login fixture trust
         if: always()

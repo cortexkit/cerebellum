@@ -1377,6 +1377,8 @@ pub(crate) struct TerminalState {
     #[cfg(any(windows, test))]
     creation_cleanup: windows_launch::CreationCleanup,
     #[cfg(any(windows, test))]
+    daemon_creation: bool,
+    #[cfg(any(windows, test))]
     launch_generation: u64,
     #[cfg(ability_package_host_reviewed)]
     ability_blocks: Option<ability_blocks::Blocks>,
@@ -1511,6 +1513,8 @@ impl TerminalArbiter {
                 windows_launch: windows_launch::WindowsLaunch::OtherCall,
                 #[cfg(any(windows, test))]
                 creation_cleanup: windows_launch::CreationCleanup::NotStarted,
+                #[cfg(any(windows, test))]
+                daemon_creation: false,
                 #[cfg(any(windows, test))]
                 launch_generation: 0,
                 #[cfg(ability_package_host_reviewed)]
@@ -1839,7 +1843,7 @@ impl TerminalArbiter {
             state.stored = None;
         }
         state.agent_data_outcome = false;
-        let open_app_possible = state.open_app_launch.as_ref().map(|launch| launch.stop());
+        let open_app_possible = state.stop_open_app_launch();
         let browser_release_possible = state
             .browser_release
             .as_ref()
@@ -1900,8 +1904,7 @@ impl TerminalArbiter {
                 // starts a mutation. The gate/witness is stronger evidence:
                 // never describe a possibly dispatched action as still queued
                 // or waiting for permission.
-                let mut reply =
-                    unknown_dispatch_reply(Some(cause), state.step, state.release.is_some());
+                let mut reply = state.unknown_stop_dispatch_reply(cause);
                 if browser_release_possible == Some(true) {
                     reply["remedy"] = json!(crate::user_browser::RELEASE_TAB_STATUS_REMEDY);
                 }
@@ -1999,8 +2002,8 @@ impl TerminalArbiter {
     /// Whether a Cancel frame for this call has already chosen its reply.
     ///
     /// A Cancel picks the reply here, synchronously, before the call's own
-    /// work can see that it was cancelled. Until cleanup ends, a worker reply
-    /// with the same stop outcome can still replace that body (see
+    /// work can see that it was cancelled. For calls without daemon creation,
+    /// a worker reply with the same stop outcome can replace that body (see
     /// `preserve_stop_refusal`). A call parked on a consent card that ends
     /// because of the Cancel checks this and sends no reply of its own, so
     /// the bytes on the wire cannot depend on whether its reply would have
@@ -2029,7 +2032,7 @@ impl TerminalArbiter {
 
     fn preserve_stop_refusal(&self, reply: Frame) {
         let mut state = self.state.lock().unwrap();
-        if state.silent.is_some() || state.reply_finalized || state.possibly_dispatched {
+        if state.silent.is_some() || state.stop_refusal_fixed() {
             return;
         }
         let Some(cause) = state.cause else {
@@ -2151,7 +2154,7 @@ fn unknown_dispatch_reply(cause: Option<TerminalCause>, step: CallStep, release:
 
 #[cfg(any(windows, test))]
 pub(crate) fn unknown_open_app_dispatch_reply() -> Value {
-    unknown_dispatch_reply(None, CallStep::Dispatch, false)
+    computer_stop::uncertain_open_app_reply(unknown_dispatch_reply(None, CallStep::Dispatch, false))
 }
 fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
     // A panic payload can itself have a panicking destructor. Do not let

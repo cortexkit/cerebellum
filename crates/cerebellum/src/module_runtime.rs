@@ -65,6 +65,7 @@ fn missing_daemon_features(ack: &ModuleHelloAckBody, expect_settings: bool) -> S
 #[derive(Clone, Copy, Default)]
 pub(super) struct ConnectionControl<'a> {
     pub(super) settings: Option<&'a Session>,
+    pub(super) origin: registration::Origin,
     missing_features: &'a str,
     #[cfg(not(test))]
     shared_bus: Option<&'a shared_bus::SharedBus>,
@@ -89,17 +90,21 @@ pub(super) async fn run(
     config: ModuleConfig,
     prepare: impl FnOnce(&mut Planes) + Send + 'static,
     real_module: bool,
-    registration: Option<registration::Stream>,
+    handoff: Option<registration::Handoff>,
 ) -> ModuleEnding {
     // A SIGTERM arriving during connection or startup is held until the
     // module can act on it and join any recovery work it already started.
     #[cfg(unix)]
     let mut sigterm = listen_for_sigterm();
-    let stream = match connect_to_subc(&config.connection_file_path, registration).await {
-        Ok(stream) => stream,
-        Err(error) => return ModuleEnding::Disconnected(Err(error)),
-    };
-    let (mut read_half, write_half) = tokio::io::split(stream);
+    let connection =
+        match registration::Authenticated::connect(&config.connection_file_path, handoff).await {
+            Ok(connection) => connection,
+            Err(error) => return ModuleEnding::Disconnected(Err(error)),
+        };
+    let (origin, reader, write_half) = connection.split();
+    #[cfg(windows)]
+    let launch_replies = real_module.then(|| reader.launch_replies()).flatten();
+    let mut incoming = Incoming::new(reader, registration::Reader::read_one);
     let deadlines = Arc::new(ConnectionDeadlines::default());
     let mut preparing: Option<JoinHandle<Preparation>> = None;
     let mut ready: Option<Prepared> = None;
@@ -113,7 +118,15 @@ pub(super) async fn run(
             .and_then(settings::config_declaration);
         let can_declare = declaration.is_some();
         send_hello(&writer, &config, real_module, can_declare).await?;
-        let ack = expect_hello_ack(&mut read_half).await?;
+        let ack = decode_hello_ack(incoming.read().await)?;
+        #[cfg(windows)]
+        let launch_route = registration::LaunchRoute::negotiate(
+            real_module && origin == registration::Origin::Inherited,
+            &ack.subc_capabilities,
+            &ack.subc_ops,
+            launch_replies,
+            writer.clone(),
+        );
         let managed = can_declare
             && ack
                 .subc_capabilities
@@ -123,11 +136,11 @@ pub(super) async fn run(
         let missing_features = missing_daemon_features(&ack, real_module);
         let connection_control = ConnectionControl {
             settings: session.as_ref(),
+            origin,
             missing_features: &missing_features,
             #[cfg(not(test))]
             shared_bus: None,
         };
-        let mut incoming = Incoming::new(&mut read_half, read_one);
         let mut waiting = VecDeque::new();
         let module_id = config.module_id.clone();
         let startup = prepare_startup(
@@ -138,6 +151,10 @@ pub(super) async fn run(
             preparing_slot,
             move |config, live| {
                 let mut prepared = prepare_module(config, prepare, real_module);
+                #[cfg(windows)]
+                if let Ok(plane) = &prepared.planes.computer {
+                    plane.install_launch_route(launch_route);
+                }
                 deadlines.install_display(Arc::clone(&prepared.planes.routes.display));
                 prepared.planes.egress_deadlines = deadlines;
                 if real_module {

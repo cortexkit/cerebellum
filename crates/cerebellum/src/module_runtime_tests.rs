@@ -53,6 +53,7 @@ async fn missing_hello_ack_op_degrades_health_without_blocking_startup() {
     let connection_control = ConnectionControl {
         settings: Some(&session),
         missing_features: &missing,
+        ..Default::default()
     };
 
     let mut incoming = Incoming::new(&mut reader, read_one);
@@ -275,6 +276,164 @@ async fn settings_startup_serves_review_and_waits_for_the_effective_view() {
     assert_eq!(report.generation, 12);
     assert_eq!(report.attempt, 34);
     assert!(report.result.is_ack());
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_holds_four_binds_but_answers_health_after_config_get() {
+    let (mut reader, mut daemon) = tokio::io::duplex(4096);
+    let mut incoming = Incoming::new(&mut reader, read_one);
+    let (writer, mut sent) = mpsc::channel(8);
+    let session = Session::new(PROTOCOL_VERSION);
+    let connection_control = ConnectionControl {
+        settings: Some(&session),
+        ..Default::default()
+    };
+    let (view_received, begin_setup) = tokio::sync::oneshot::channel();
+    let (finish_setup, setup_held) = tokio::sync::oneshot::channel();
+    let server = async {
+        let mut waiting = VecDeque::new();
+        let (settings, _) = wait_for_startup(
+            &mut incoming,
+            &writer,
+            connection_control,
+            "cerebellum",
+            &mut waiting,
+            async {
+                let initial = session.initial(&writer, declaration()).await;
+                view_received.send(()).unwrap();
+                setup_held.await.unwrap();
+                session.mark_applied();
+                Ok(initial)
+            },
+        )
+        .await
+        .unwrap()
+        .expect("startup completes after setup is released");
+        let config = ModuleConfig {
+            connection_file_path: PathBuf::new(),
+            module_id: "cerebellum".into(),
+            health: settings.health,
+            agent_cursor: false,
+            browser: browser_choice::BrowserSettings::default(),
+        };
+        let planes = Planes::with_browser_config_journaling(
+            Arc::new(HealthState::with_config(config.health)),
+            None,
+            JournalPersistence::Isolated,
+        );
+        serve_registered(
+            incoming,
+            waiting,
+            writer,
+            &config,
+            planes,
+            connection_control,
+        )
+        .await
+        .unwrap();
+    };
+    let daemon = async move {
+        let declare = next_settings_request(&mut sent, "config.declare").await;
+        write_frame(
+            &mut daemon,
+            &frame(
+                FrameType::Response,
+                0,
+                0,
+                declare.header.corr,
+                json!({"op":"config.declare"}),
+            ),
+        )
+        .await
+        .unwrap();
+        let get = next_settings_request(&mut sent, "config.get").await;
+        write_frame(
+            &mut daemon,
+            &frame(
+                FrameType::Response,
+                0,
+                0,
+                get.header.corr,
+                settings_view(None),
+            ),
+        )
+        .await
+        .unwrap();
+        begin_setup.await.unwrap();
+
+        // All four requests are in flight before we read any response.
+        for channel in 1..=4 {
+            let bind = ModuleControlRequest::RouteBind {
+                role_versions: None,
+                call_mode: None,
+                route_channel: channel,
+                epoch: 1,
+                target: subc_protocol::RouteTarget::ToolProvider {
+                    module_id: "cerebellum".into(),
+                },
+                identity: subc_protocol::BindIdentity::new(
+                    "startup-test",
+                    format!("head-{channel}"),
+                ),
+                principal: Some(subc_protocol::Principal::Direct),
+                consumer_capabilities: None,
+                admission_facts: None,
+                scope: None,
+            };
+            write_frame(
+                &mut daemon,
+                &frame(
+                    FrameType::Request,
+                    0,
+                    0,
+                    u64::from(channel),
+                    serde_json::to_value(bind).unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        write_frame(
+            &mut daemon,
+            &frame(FrameType::Request, 0, 0, 5, json!({"op":"health.check"})),
+        )
+        .await
+        .unwrap();
+        let health = sent.recv().await.unwrap();
+        assert_eq!(health.header.corr, 5, "health overtakes the queued binds");
+        assert_eq!(health.header.ty, FrameType::Response);
+        let ModuleControlResponse::HealthCheck { status, detail, .. } =
+            serde_json::from_slice(&health.body).unwrap()
+        else {
+            panic!("expected a typed health response");
+        };
+        assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+        assert_eq!(
+            detail.as_deref(),
+            Some("settings_view_missing; check `ck config status`.")
+        );
+
+        // Beyond the live test's two-second budget, but before startup refuses
+        // early work. No real delay is needed to exercise the queue.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(matches!(
+            sent.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        finish_setup.send(()).unwrap();
+        for corr in 1..=4 {
+            let ack = sent.recv().await.unwrap();
+            assert_eq!(ack.header.corr, corr, "startup drains binds in order");
+            assert_eq!(ack.header.ty, FrameType::Response);
+            assert!(matches!(
+                serde_json::from_slice::<ModuleControlResponse>(&ack.body).unwrap(),
+                ModuleControlResponse::RouteBindAck {}
+            ));
+        }
+    };
+    tokio::time::timeout(STARTUP_WAIT, async { tokio::join!(server, daemon) })
+        .await
+        .unwrap();
 }
 
 /// The next frame the module sends other than a config.get, which it repeats
