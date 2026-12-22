@@ -789,6 +789,9 @@ pub struct DeskState {
     /// What an application-scoped hit test finds, and what a system-wide one
     /// finds: an element token and the pid that owns it.
     pub application_hit: Option<(u64, Option<u32>)>,
+    /// What the application's own hit test finds at particular points, instead
+    /// of `application_hit` there.
+    pub application_hits_at: Vec<((f64, f64), DeskHit)>,
     pub system_wide_hit: Option<(u64, Option<u32>)>,
     /// System-wide hits at particular desktop points, which take the place
     /// of `system_wide_hit` there. How a test puts two applications under
@@ -902,6 +905,7 @@ impl Desk {
             focus: DeskFocus::Nothing,
             frontmost: Some(grant().pid),
             application_hit: None,
+            application_hits_at: Vec::new(),
             system_wide_hit: None,
             system_wide_hits_at: Vec::new(),
             element_windows: std::collections::HashMap::new(),
@@ -1386,15 +1390,15 @@ impl AppStateSource for Desk {
     ) -> Result<Option<(ElementHandle, Option<u32>)>, ElementActionError> {
         let mut state = self.state();
         state.hit_scopes.push(scope);
-        let hit = match scope {
-            HitScope::Application { .. } => state.application_hit,
-            HitScope::SystemWide => state
-                .system_wide_hits_at
-                .iter()
-                .find(|(at, _)| (at.0 - point.0).abs() < 0.5 && (at.1 - point.1).abs() < 0.5)
-                .map(|(_, hit)| *hit)
-                .or(state.system_wide_hit),
+        let (hits_at, anywhere) = match scope {
+            HitScope::Application { .. } => (&state.application_hits_at, state.application_hit),
+            HitScope::SystemWide => (&state.system_wide_hits_at, state.system_wide_hit),
         };
+        let hit = hits_at
+            .iter()
+            .find(|(at, _)| (at.0 - point.0).abs() < 0.5 && (at.1 - point.1).abs() < 0.5)
+            .map(|(_, hit)| *hit)
+            .or(anywhere);
         Ok(hit.map(|(token, pid)| (fixture_handle(token), pid)))
     }
 

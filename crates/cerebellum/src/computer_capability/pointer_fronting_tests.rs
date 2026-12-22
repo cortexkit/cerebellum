@@ -11,6 +11,8 @@ use cerebellum_computer::platform::GlobalPointerGuard;
 const WINDOW: u32 = 77;
 const COVER: u32 = 88;
 
+#[path = "pointer_fronting_menu_tests.rs"]
+mod menu_commands;
 #[cfg(target_os = "macos")]
 #[path = "pointer_fronting_native_tests.rs"]
 mod native_composed;
