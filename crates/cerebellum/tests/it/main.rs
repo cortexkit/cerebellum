@@ -30,9 +30,9 @@ mod crash_report_health;
 mod disclaimed_binary_paths;
 mod image_resolve_v2;
 mod insulated_health;
-#[cfg(not(windows))] // Needs Windows present/resume for the held handoff fixtures.
 #[cfg(target_os = "macos")]
 mod keyboard_layout_copy;
+#[cfg(not(windows))] // Needs Windows present/resume for the held handoff fixtures.
 mod late_results;
 mod launch_outcome_vocabulary;
 mod mail_events;
