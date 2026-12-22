@@ -3310,41 +3310,18 @@ mod desk {
             .await;
         }
         let image = if pointer_arm {
-            let started = Instant::now();
-            println!("WAITING up to {} s for a visible scratch image; keep the original app in front and move its window away from the scratch window", COVER_WAIT.as_secs());
-            let mut last_image = Value::Null;
-            // macOS 27 keeps a clear Dock window over the display, and then a
-            // picture of an app in the background needs the app in front for a
-            // moment. An agent gets its picture the same way.
-            let mut bring_to_front = false;
-            loop {
-                if !safe_to_start() || started.elapsed() > COVER_WAIT {
-                    eprintln!(
-                        "UNMEASURABLE: no visible image of the owned scratch window after {:?}; front is {}; last image reply {last_image}",
-                        started.elapsed(), front_description(cerebellum_macos::frontmost_process_id())
-                    );
-                    return 2;
-                }
-                let reply = serve(
-                    "computer.read_state",
-                    json!({"target": TEXTEDIT_BUNDLE, "include_image": true, "bring_to_front": bring_to_front}),
-                )
-                .await;
-                if let Some(image) = attended_app_probe::PointerImage::from_reply(&reply) {
-                    // Let the fronting that took the picture settle before the
-                    // arm measures its own.
-                    tokio::time::sleep(HOLD_FRONT).await;
-                    break Some(image);
-                }
-                bring_to_front =
-                    reply["image_unavailable"]["reason"] == "window_covered_may_be_stale";
-                last_image = json!({
-                    "outcome": reply["outcome"], "reason": reply["reason"],
-                    "image_unavailable": reply["image_unavailable"]["reason"],
-                    "width": reply["image"]["width_px"], "height": reply["image"]["height_px"],
-                });
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
+            println!("WAITING up to {} s for a visible scratch image; keep the original app in front and move its window away from the scratch window", attended_app_probe::PICTURE_WAIT.as_secs());
+            let Some(image) = attended_app_probe::first_picture(safe_to_start, |arguments| {
+                serve("computer.read_state", arguments)
+            })
+            .await
+            else {
+                return 2;
+            };
+            // Let the fronting that took the picture settle before the arm
+            // measures its own.
+            tokio::time::sleep(HOLD_FRONT).await;
+            Some(image)
         } else {
             None
         };
