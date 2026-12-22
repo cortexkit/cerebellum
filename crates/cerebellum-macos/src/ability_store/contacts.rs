@@ -1,5 +1,6 @@
+use std::cell::RefCell;
 use std::ptr::NonNull;
-use std::sync::mpsc;
+use std::rc::Rc;
 
 use block2::RcBlock;
 use objc2::rc::{autoreleasepool, Retained};
@@ -17,7 +18,14 @@ use super::{wait_for_access_request, AccessCompletion, AccessRequestError, Frame
 #[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
 mod details;
 #[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
-pub use details::{ContactDetails, ContactNameDetails, MembershipPlace, PostalAddressReading};
+pub use details::{
+    ContactDetails, ContactItem, ContactNameDetails, MembershipPlace, PostalAddressReading,
+};
+
+#[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
+mod changes;
+#[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
+pub use changes::{ContactGroup, ContactWrite};
 
 pub struct ContactsStore(Retained<CNContactStore>);
 
@@ -139,16 +147,18 @@ impl ContactsStore {
         })
     }
 
-    fn fetch_contacts<T: Send + 'static>(
+    fn fetch_contacts<T: 'static>(
         &self,
         request: &CNContactFetchRequest,
-        read: impl Fn(&CNContact) -> T + Send + Sync + 'static,
+        read: impl Fn(&CNContact) -> T + 'static,
     ) -> Result<Vec<T>, Option<FrameworkError>> {
-        let (sender, receiver) = mpsc::channel();
+        // Contacts calls the block only on this thread, before it returns.
+        let readings = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&readings);
         let block = RcBlock::new(move |contact: NonNull<CNContact>, _: NonNull<Bool>| {
             // SAFETY: Contacts supplies a live contact for this call.
             let reading = read(unsafe { contact.as_ref() });
-            let _ = sender.send(reading);
+            sink.borrow_mut().push(reading);
         });
         let mut error = None;
         // SAFETY: the request contains a Contacts predicate and keys; the
@@ -160,7 +170,7 @@ impl ContactsStore {
                 &block,
             )
         } {
-            Ok(receiver.try_iter().collect())
+            Ok(readings.take())
         } else {
             Err(error.as_deref().map(FrameworkError::read))
         }

@@ -1,4 +1,8 @@
 //! Post-save verification over complete native readings, without a write API.
+//!
+//! What iCloud, Google or Exchange accounts do to an item after it was saved,
+//! such as adding an alert, is not verified: this compares only what the
+//! frameworks report on this computer right after the save.
 
 use std::collections::BTreeSet;
 
@@ -304,7 +308,11 @@ fn participant(person: &ParticipantReading) -> Value {
 }
 
 fn location(value: &StructuredLocationReading) -> Value {
-    json!([Text::new(value.title.as_deref()), value.radius.to_bits()])
+    json!([
+        Text::new(value.title.as_deref()),
+        value.radius.to_bits(),
+        value.coordinates.map(|(a, b)| [a.to_bits(), b.to_bits()]),
+    ])
 }
 
 fn alarm(alert: &AlertReading, seconds: Option<f64>) -> Value {

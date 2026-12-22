@@ -10,6 +10,7 @@ use super::{
     permission, BoundScope, ContactsStore, EventStore, PermissionStatus, PimFramework, Token,
 };
 
+pub(super) mod apply;
 mod contacts;
 mod event_kit;
 pub mod readback;
@@ -39,11 +40,25 @@ pub(super) fn open_and_inspect(change: &Change, scope: &BoundScope) -> InspectRe
     // Never use the cached reader stores for approval facts. These handles
     // last only for this request, and none of these methods can save or prompt.
     match scope.token() {
-        Token::Calendar => event_kit::event(&EventStore::open(), change),
-        Token::Reminders => event_kit::reminder(&EventStore::open(), change),
-        Token::Contacts => contacts::inspect(&ContactsStore::open(), change, scope),
+        Token::Calendar => {
+            event_kit::event(&EventStore::open(), change).map(|resolved| resolved.inspection)
+        }
+        Token::Reminders => {
+            event_kit::reminder(&EventStore::open(), change).map(|resolved| resolved.inspection)
+        }
+        Token::Contacts => contacts::resolve(&ContactsStore::open(), change, scope)
+            .map(|resolved| resolved.inspection),
         _ => Err(ChangeRefusal::InvalidRequest),
     }
+}
+
+/// The facts of one change together with the native object they were read from.
+struct Resolved<T> {
+    inspection: Inspection,
+    /// The complete reading of the existing item; absent for a create.
+    before: Option<readback::NativeItem>,
+    /// The object itself, or the place in which to create a new one.
+    target: T,
 }
 
 fn known(value: bool) -> KnownBool {

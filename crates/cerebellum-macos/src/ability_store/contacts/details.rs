@@ -5,6 +5,8 @@ use objc2_contacts::{
     CNContactPreviousFamilyNameKey,
 };
 
+use objc2::Message;
+
 use super::*;
 
 pub enum MembershipPlace<'a> {
@@ -41,6 +43,17 @@ pub struct PostalAddressReading {
     pub postal_code: String,
     pub country: String,
     pub iso_country_code: String,
+}
+
+/// One fetched individual record, retained so that a save changes the same
+/// object whose fields were read.
+pub struct ContactItem(pub(super) Retained<CNContact>);
+
+impl ContactItem {
+    /// `None` when the fetch didn't supply every requested field.
+    pub fn details(&self) -> Option<ContactDetails> {
+        read_details(&self.0)
+    }
 }
 
 impl ContactsStore {
@@ -86,22 +99,25 @@ impl ContactsStore {
         &self,
         ids: &[&str],
     ) -> Result<Vec<ContactDetails>, Option<FrameworkError>> {
+        let items = self.contact_items(ids)?;
+        Ok(items.iter().filter_map(ContactItem::details).collect())
+    }
+
+    /// Fetch the individual records themselves, with the same fields.
+    pub fn contact_items(&self, ids: &[&str]) -> Result<Vec<ContactItem>, Option<FrameworkError>> {
         autoreleasepool(|_| {
-            let ids: Vec<_> = ids.iter().map(|id| NSString::from_str(id)).collect();
-            // SAFETY: the predicate takes an array of live NSStrings; the other
-            // values are Contacts' documented key descriptors.
-            let request = unsafe {
-                let predicate = CNContact::predicateForContactsWithIdentifiers(
-                    &NSArray::from_retained_slice(&ids),
-                );
-                let mut keys = reading_keys().to_vec();
-                keys.extend(extra_keys());
-                individual_request(&keys, &predicate)
-            };
-            self.fetch_contacts(&request, read_details)
-                .map(|details| details.into_iter().flatten().collect())
+            let mut keys = reading_keys().to_vec();
+            keys.extend(extra_keys());
+            let request = individual_request(&keys, &id_predicate(ids));
+            self.fetch_contacts(&request, |contact| ContactItem(contact.retain()))
         })
     }
+}
+
+pub(super) fn id_predicate(ids: &[&str]) -> Retained<NSPredicate> {
+    let ids: Vec<_> = ids.iter().map(|id| NSString::from_str(id)).collect();
+    // SAFETY: the public Contacts predicate takes an array of live NSStrings.
+    unsafe { CNContact::predicateForContactsWithIdentifiers(&NSArray::from_retained_slice(&ids)) }
 }
 
 fn extra_keys() -> [&'static NSString; 10] {
@@ -122,7 +138,7 @@ fn extra_keys() -> [&'static NSString; 10] {
     }
 }
 
-fn read_details(contact: &CNContact) -> Option<ContactDetails> {
+pub(super) fn read_details(contact: &CNContact) -> Option<ContactDetails> {
     autoreleasepool(|_| {
         // SAFETY: the fetch explicitly requested all the reading keys and
         // postal addresses. Check their availability before using the getters.

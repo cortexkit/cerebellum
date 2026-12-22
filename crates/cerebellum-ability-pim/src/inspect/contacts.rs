@@ -3,32 +3,72 @@ use std::collections::{BTreeMap, BTreeSet};
 use cerebellum_ability::helper_server::pim_changes::{
     postal_addresses_fit_request, Address, ContactValues, LabeledValue,
 };
-use cerebellum_macos::ability_store::{ContactDetails, MembershipPlace, PostalAddressReading};
+use cerebellum_macos::ability_store::{
+    ContactDetails, ContactItem, MembershipPlace, PostalAddressReading,
+};
 use serde_json::{json, Value};
 
 use super::{
     super::{contact_containers, revisions, ContactContainer, ContactSource},
+    readback::NativeItem,
     *,
 };
 
-pub(super) fn inspect(
+/// The object to change, or where to create a contact.
+pub(super) enum ContactTarget<T> {
+    Existing(T),
+    /// The owning account and the group, both without their kind prefix.
+    New {
+        account: String,
+        group: Option<String>,
+    },
+}
+
+pub(super) fn resolve(
     store: &ContactsStore,
     change: &Change,
     scope: &BoundScope,
-) -> InspectResult<Inspection> {
-    inspect_source(store, change, scope, |id| store.unified_identifier(id).ok())
+) -> InspectResult<Resolved<ContactTarget<ContactItem>>> {
+    resolve_source(
+        store,
+        change,
+        scope,
+        |id| store.unified_identifier(id).ok(),
+        |id| fetch(store, id),
+    )
 }
 
-pub(super) fn inspect_source(
+/// `None` when the store can't supply the one complete record with this id.
+pub(super) fn fetch(store: &ContactsStore, id: &str) -> Option<(ContactDetails, ContactItem)> {
+    let mut items = store.contact_items(&[id]).ok()?;
+    let item = items.pop()?;
+    if !items.is_empty() {
+        return None;
+    }
+    Some((item.details()?, item))
+}
+
+/// Read the current places of a saved contact, and its fields, by its own
+/// identifier. The requested place must be one of them.
+pub(super) fn read_saved<T>(
     source: &impl ContactSource,
     change: &Change,
-    scope: &BoundScope,
+    id: &str,
     unified_identifier: impl FnOnce(&str) -> Option<String>,
-) -> InspectResult<Inspection> {
-    if !scope.contains(change.place()) {
-        return Err(ChangeRefusal::PlaceUnavailable);
-    }
-    let all: Vec<_> = contact_containers(source)
+    fetch: impl FnOnce(&str) -> Option<(ContactDetails, T)>,
+) -> InspectResult<NativeItem> {
+    let all = places(source)?;
+    let place = requested_place(&all, change)?;
+    let record = read_record(source, &all, place, id, unified_identifier, fetch)?;
+    Ok(NativeItem::Contact {
+        details: Box::new(record.details),
+        location: record.location,
+        linked: record.linked,
+    })
+}
+
+fn places(source: &impl ContactSource) -> InspectResult<Vec<Place>> {
+    Ok(contact_containers(source)
         .map_err(|_| ChangeRefusal::HelperUnavailable)?
         .map(|container| {
             let id = container.id();
@@ -69,46 +109,51 @@ pub(super) fn inspect_source(
                 sharing: Sharing::Unknown,
             }
         })
-        .collect();
+        .collect())
+}
+
+pub(super) fn resolve_source<T>(
+    source: &impl ContactSource,
+    change: &Change,
+    scope: &BoundScope,
+    unified_identifier: impl FnOnce(&str) -> Option<String>,
+    fetch: impl FnOnce(&str) -> Option<(ContactDetails, T)>,
+) -> InspectResult<Resolved<ContactTarget<T>>> {
+    if !scope.contains(change.place()) {
+        return Err(ChangeRefusal::PlaceUnavailable);
+    }
+    let all = places(source)?;
     let place = requested_place(&all, change)?;
     let display = place.display(&all);
 
-    let (affected, subject) = if let Some(selection) = change.existing() {
-        let not_found = ChangeRefusal::ItemNotFound;
-        let id = selection.id.as_str();
-        // Prove membership from identifiers before fetching any personal fields.
-        if !is_member(source, place, id)? {
-            return Err(not_found);
-        }
-        let mut affected = BTreeSet::from([place.id.clone()]);
-        for other in all.iter().filter(|row| row.id != place.id) {
-            if is_member(source, other, id)? && !affected.insert(other.id.clone()) {
-                return Err(ChangeRefusal::ContactOutOfScope);
-            }
-        }
-        let location = contact_location(&affected, &all).ok_or(ChangeRefusal::ContactOutOfScope)?;
-        let mut readings = source
-            .details(&[id])
-            .map_err(|_| ChangeRefusal::ItemUnverifiable)?
-            .into_iter();
-        // Contacts cannot combine the individual-id and membership predicates.
-        // Recheck the requested membership before returning the selected detail.
-        if !is_member(source, place, id)? {
-            return Err(not_found);
-        }
-        let details = readings.next().ok_or(ChangeRefusal::ItemUnverifiable)?;
-        if readings.next().is_some() || details.reading.identifier != id {
-            return Err(ChangeRefusal::ItemUnverifiable);
-        }
-        let linked = match unified_identifier(id) {
-            Some(unified) if unified == id => LinkedContacts::AllInScope,
-            // The revision covers only the selected Contacts record. If the
-            // unified lookup identifies a different record, the other records
-            // must not be fetched or changed under that revision.
-            _ => LinkedContacts::Unknown,
+    let (affected, subject, before, target) = if let Some(selection) = change.existing() {
+        let record = read_record(
+            source,
+            &all,
+            place,
+            &selection.id,
+            unified_identifier,
+            fetch,
+        )?;
+        let subject = contact_subject(
+            place,
+            &selection.id,
+            &record.affected,
+            record.location.clone(),
+            record.linked,
+            &record.details,
+        );
+        let before = NativeItem::Contact {
+            details: Box::new(record.details),
+            location: record.location,
+            linked: record.linked,
         };
-        let subject = contact_subject(place, id, &affected, location, linked, details);
-        (affected, subject)
+        (
+            record.affected,
+            subject,
+            Some(before),
+            ContactTarget::Existing(record.object),
+        )
     } else {
         let owner = place
             .source
@@ -116,11 +161,23 @@ pub(super) fn inspect_source(
             .ok_or(ChangeRefusal::PlaceUnavailable)?;
         let affected = BTreeSet::from([place.id.clone(), owner.clone()]);
         let projected = contact_location(&affected, &all).ok_or(ChangeRefusal::PlaceUnavailable)?;
+        let raw = |id: &str| id.get(2..).map(str::to_owned);
+        let target = ContactTarget::New {
+            account: raw(owner).ok_or(ChangeRefusal::PlaceUnavailable)?,
+            group: (place.kind == ResolvedPlaceKind::ContactGroup)
+                .then(|| raw(&place.id).ok_or(ChangeRefusal::PlaceUnavailable))
+                .transpose()?,
+        };
         let destination = Destination::Contacts {
             owning_account: Some(owner.clone()),
             projected: Some(projected),
         };
-        (affected, InspectedSubject::Create { destination })
+        (
+            affected,
+            InspectedSubject::Create { destination },
+            None,
+            target,
+        )
     };
 
     let facts = affected
@@ -134,10 +191,68 @@ pub(super) fn inspect_source(
                 .ok_or(ChangeRefusal::ContactOutOfScope)
         })
         .collect::<InspectResult<Vec<_>>>()?;
-    Ok(Inspection {
-        store: TargetStore::Readable(facts),
-        subject,
-        place: display,
+    Ok(Resolved {
+        inspection: Inspection {
+            store: TargetStore::Readable(facts),
+            subject,
+            place: display,
+        },
+        before,
+        target,
+    })
+}
+
+/// One individual record with every place that contains it.
+struct Record<T> {
+    affected: BTreeSet<String>,
+    location: ContactLocation,
+    linked: LinkedContacts,
+    details: ContactDetails,
+    object: T,
+}
+
+fn read_record<T>(
+    source: &impl ContactSource,
+    all: &[Place],
+    place: &Place,
+    id: &str,
+    unified_identifier: impl FnOnce(&str) -> Option<String>,
+    fetch: impl FnOnce(&str) -> Option<(ContactDetails, T)>,
+) -> InspectResult<Record<T>> {
+    let not_found = ChangeRefusal::ItemNotFound;
+    // Prove membership from identifiers before fetching any personal fields.
+    if !is_member(source, place, id)? {
+        return Err(not_found);
+    }
+    let mut affected = BTreeSet::from([place.id.clone()]);
+    for other in all.iter().filter(|row| row.id != place.id) {
+        if is_member(source, other, id)? && !affected.insert(other.id.clone()) {
+            return Err(ChangeRefusal::ContactOutOfScope);
+        }
+    }
+    let location = contact_location(&affected, all).ok_or(ChangeRefusal::ContactOutOfScope)?;
+    let fetched = fetch(id);
+    // Contacts cannot combine the individual-id and membership predicates.
+    // Recheck the requested membership before returning the selected detail.
+    if !is_member(source, place, id)? {
+        return Err(not_found);
+    }
+    let (details, object) = fetched
+        .filter(|(details, _)| details.reading.identifier == id)
+        .ok_or(ChangeRefusal::ItemUnverifiable)?;
+    let linked = match unified_identifier(id) {
+        Some(unified) if unified == id => LinkedContacts::AllInScope,
+        // The revision covers only the selected Contacts record. If the
+        // unified lookup identifies a different record, the other records
+        // must not be fetched or changed under that revision.
+        _ => LinkedContacts::Unknown,
+    };
+    Ok(Record {
+        affected,
+        location,
+        linked,
+        details,
+        object,
     })
 }
 
@@ -184,16 +299,16 @@ fn contact_location(affected: &BTreeSet<String>, all: &[Place]) -> Option<Contac
     })
 }
 
-fn contact_subject(
+pub(super) fn contact_subject(
     place: &Place,
     id: &str,
     affected: &BTreeSet<String>,
     location: ContactLocation,
     linked: LinkedContacts,
-    details: ContactDetails,
+    details: &ContactDetails,
 ) -> InspectedSubject {
-    let revision = revisions::contact_digest(&details, affected);
-    let before = contact_values(&details, &location);
+    let revision = revisions::contact_digest(details, affected);
+    let before = contact_values(details, &location);
     let item = &details.reading;
     let name = |field: &str| (!field.is_empty()).then(|| field.to_owned());
     let facts = ContactFacts {

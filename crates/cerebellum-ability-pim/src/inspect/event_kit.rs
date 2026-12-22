@@ -3,7 +3,8 @@ use cerebellum_ability::helper_server::pim_changes::{
     ReminderDue as WireDue, ReminderValues, WholeSecondMs,
 };
 use cerebellum_macos::ability_store::{
-    AlertReading, CalendarDetails, EventDetails, ReminderDetails,
+    AlertReading, CalendarDetails, EventCalendar, EventDetails, EventOccurrence, ReminderDetails,
+    ReminderItem, ReminderList,
 };
 
 use super::{
@@ -12,8 +13,18 @@ use super::{
         parse_occurrence_id, reminder_due, revisions, system_zone, unix_ms, EventReading,
         ReminderDue, SourceTimeZone,
     },
+    readback::NativeItem,
     *,
 };
+
+pub(super) enum EventKitTarget<'store> {
+    Event(EventOccurrence<'store>),
+    NewEvent(EventCalendar<'store>),
+    Reminder(ReminderItem<'store>),
+    NewReminder(ReminderList<'store>),
+}
+
+type Subject<T> = (InspectedSubject, Option<NativeItem>, T);
 
 struct CalendarPlace {
     place: Place,
@@ -42,11 +53,11 @@ impl CalendarPlace {
     }
 }
 
-fn calendar_inspection(
+fn calendar_inspection<T>(
     change: &Change,
     entries: Vec<CalendarPlace>,
-    subject: impl FnOnce(usize, &Place) -> InspectResult<InspectedSubject>,
-) -> InspectResult<Inspection> {
+    subject: impl FnOnce(usize, &Place) -> InspectResult<Subject<T>>,
+) -> InspectResult<Resolved<T>> {
     let (all, unsupported): (Vec<_>, Vec<_>) = entries
         .into_iter()
         .map(|entry| (entry.place, entry.unsupported))
@@ -56,19 +67,26 @@ fn calendar_inspection(
         .iter()
         .position(|row| row.id == place.id)
         .expect("requested place is in the catalogue");
-    let subject = subject(index, place)?;
+    let (subject, before, target) = subject(index, place)?;
     if unsupported[index] {
         return Err(ChangeRefusal::KindMismatch);
     }
-    Ok(Inspection {
-        store: TargetStore::Readable(vec![place.fact()]),
-        subject,
-        place: place.display(&all),
+    Ok(Resolved {
+        inspection: Inspection {
+            store: TargetStore::Readable(vec![place.fact()]),
+            subject,
+            place: place.display(&all),
+        },
+        before,
+        target,
     })
 }
 
-pub(super) fn event(store: &EventStore, change: &Change) -> InspectResult<Inspection> {
-    let calendars = store.event_calendars();
+pub(super) fn event<'store>(
+    store: &'store EventStore,
+    change: &Change,
+) -> InspectResult<Resolved<EventKitTarget<'store>>> {
+    let mut calendars = store.event_calendars();
     let all = calendars
         .iter()
         .map(|calendar| CalendarPlace::new(calendar.details(), ResolvedPlaceKind::Calendar))
@@ -76,13 +94,15 @@ pub(super) fn event(store: &EventStore, change: &Change) -> InspectResult<Inspec
     calendar_inspection(change, all, |index, place| {
         let Some(selection) = change.existing() else {
             // The input shape supplies no recurrence, organizer or attendees.
-            return Ok(InspectedSubject::Create {
+            let subject = InspectedSubject::Create {
                 destination: Destination::Events(Some(EventProjection {
                     recurring: KnownBool::No,
                     role: EventRole::Organizer,
                     invitees: KnownBool::No,
                 })),
-            });
+            };
+            let calendar = calendars.swap_remove(index);
+            return Ok((subject, None, EventKitTarget::NewEvent(calendar)));
         };
         let (series, original) =
             parse_occurrence_id(&selection.id).map_err(|_| ChangeRefusal::ItemNotFound)?;
@@ -116,37 +136,45 @@ pub(super) fn event(store: &EventStore, change: &Change) -> InspectResult<Inspec
         if !matches(&details.reading) {
             return Err(ChangeRefusal::ItemNotFound);
         }
-        event_subject(
-            place,
-            &selection.id,
-            &details,
-            system_zone().map_err(|_| ChangeRefusal::HelperUnavailable)?,
-        )
+        let zone = system_zone().map_err(|_| ChangeRefusal::HelperUnavailable)?;
+        let subject = event_subject(place, &selection.id, &details, zone)?;
+        let before = NativeItem::Event {
+            details: Box::new(details),
+            zone,
+        };
+        Ok((subject, Some(before), EventKitTarget::Event(occurrence)))
     })
 }
 
-pub(super) fn reminder(store: &EventStore, change: &Change) -> InspectResult<Inspection> {
-    let lists = store.reminder_lists();
+pub(super) fn reminder<'store>(
+    store: &'store EventStore,
+    change: &Change,
+) -> InspectResult<Resolved<EventKitTarget<'store>>> {
+    let mut lists = store.reminder_lists();
     let all = lists
         .iter()
         .map(|list| CalendarPlace::new(list.details(), ResolvedPlaceKind::List))
         .collect();
     calendar_inspection(change, all, |index, place| {
         let Some(selection) = change.existing() else {
-            return Ok(InspectedSubject::Create {
+            let subject = InspectedSubject::Create {
                 destination: Destination::Reminders,
-            });
+            };
+            let list = lists.swap_remove(index);
+            return Ok((subject, None, EventKitTarget::NewReminder(list)));
         };
-        let details = lists[index]
-            .reminder_details(&selection.id)
-            .ok_or(ChangeRefusal::ItemNotFound)?
-            .ok_or(ChangeRefusal::ItemUnverifiable)?;
+        let item = lists[index]
+            .reminder_item(&selection.id)
+            .ok_or(ChangeRefusal::ItemNotFound)?;
+        let details = item.details().ok_or(ChangeRefusal::ItemUnverifiable)?;
         if details.reading.identifier != selection.id
             || details.reading.calendar_identifier.as_deref() != Some(place.id.as_str())
         {
             return Err(ChangeRefusal::ItemNotFound);
         }
-        reminder_subject(place, &selection.id, &details)
+        let subject = reminder_subject(place, &selection.id, &details)?;
+        let before = NativeItem::Reminder(Box::new(details));
+        Ok((subject, Some(before), EventKitTarget::Reminder(item)))
     })
 }
 
@@ -209,7 +237,12 @@ pub(super) fn event_values(
     let title = Text::new(Some(&reading.title));
     let notes = Text::new(reading.notes.as_deref());
     let location = Text::new(reading.location.as_deref());
-    let map_place = details.structured_location.is_some();
+    // EventKit reports a location typed as plain text as a structured location
+    // too. Only one with coordinates is a map place that an edit would lose.
+    let map_place = details
+        .structured_location
+        .as_ref()
+        .is_some_and(|location| location.coordinates.is_some());
     let (span_kind, span) = if reading.all_day {
         let (start, end) = event_dates(
             zone,

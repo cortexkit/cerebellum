@@ -59,6 +59,15 @@ trait PimFramework: 'static {
         change: &cerebellum_ability::changes::Change,
         scope: &BoundScope,
     ) -> inspect::InspectResult<cerebellum_ability::helper_server::pim_changes::Inspection>;
+
+    #[cfg(organizer_changes_reviewed)]
+    fn apply(
+        &self,
+        change: &cerebellum_ability::changes::Change,
+        scope: &BoundScope,
+        args: &cerebellum_ability::helper_server::pim_changes::ApplyArgs,
+        deadline: Instant,
+    ) -> cerebellum_ability::helper_server::pim_changes::ApplyReply;
 }
 
 impl Framework {
@@ -83,6 +92,17 @@ impl PimFramework for Framework {
         scope: &BoundScope,
     ) -> inspect::InspectResult<cerebellum_ability::helper_server::pim_changes::Inspection> {
         inspect::open_and_inspect(change, scope)
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    fn apply(
+        &self,
+        change: &cerebellum_ability::changes::Change,
+        scope: &BoundScope,
+        args: &cerebellum_ability::helper_server::pim_changes::ApplyArgs,
+        deadline: Instant,
+    ) -> cerebellum_ability::helper_server::pim_changes::ApplyReply {
+        inspect::apply::open_and_apply(change, scope, args, deadline)
     }
 
     fn authorization_status(&self, token: Token) -> Option<isize> {
@@ -119,7 +139,7 @@ fn permission(framework: &impl PimFramework, token: Token) -> PermissionStatus {
 
 impl<F: PimFramework> Store for PimStore<F> {
     #[cfg(organizer_changes_reviewed)]
-    const SUPPORTS_INSPECT: bool = true;
+    const SUPPORTS_CHANGES: bool = true;
 
     #[cfg(organizer_changes_reviewed)]
     fn inspect(
@@ -128,6 +148,15 @@ impl<F: PimFramework> Store for PimStore<F> {
         _: Instant,
     ) -> cerebellum_ability::helper_server::pim_changes::InspectReply {
         inspect::request(&self.0, request)
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    fn apply(
+        &mut self,
+        request: cerebellum_ability::helper_server::pim_changes::PimChangeRequest,
+        deadline: Instant,
+    ) -> cerebellum_ability::helper_server::pim_changes::ApplyReply {
+        inspect::apply::request(&self.0, request, deadline)
     }
 
     fn status(&mut self, tokens: &[Token], _: Instant) -> Result<Vec<TokenStatus>> {
@@ -969,6 +998,17 @@ mod contacts_setup_tests {
             panic!("the reader fixture does not inspect organizer changes")
         }
 
+        #[cfg(organizer_changes_reviewed)]
+        fn apply(
+            &self,
+            _: &cerebellum_ability::changes::Change,
+            _: &BoundScope,
+            _: &cerebellum_ability::helper_server::pim_changes::ApplyArgs,
+            _: Instant,
+        ) -> cerebellum_ability::helper_server::pim_changes::ApplyReply {
+            panic!("the reader fixture does not apply organizer changes")
+        }
+
         fn event_store(&mut self) -> &EventStore {
             panic!("synthetic tests must not open EventKit")
         }
@@ -1032,7 +1072,10 @@ mod contacts_setup_tests {
     }
 
     fn send(client: &mut UnixStream, request: Request) {
-        let body = serde_json::to_vec(&request).unwrap();
+        send_body(client, serde_json::to_vec(&request).unwrap());
+    }
+
+    fn send_body(client: &mut UnixStream, body: Vec<u8>) {
         client
             .write_all(&(body.len() as u32).to_be_bytes())
             .unwrap();
@@ -1045,6 +1088,68 @@ mod contacts_setup_tests {
         let mut body = vec![0; u32::from_be_bytes(length) as usize];
         client.read_exact(&mut body).unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    fn change_frame(method: &str) -> Vec<u8> {
+        let input = json!({"list":"picked", "id":"task", "revision":"seen"});
+        let mut frame = json!({
+            "method": method, "token": Token::Reminders, "op": "reminders.delete",
+            "args": input, "scope": {"list":["picked"]}
+        });
+        if method == "apply" {
+            frame["args"] = json!({
+                "input": input, "expected": {"kind":"deleted"},
+                "approved": {
+                    "store": {"readable":[]},
+                    "place": {"name":"List", "account":"", "name_unique":"yes"},
+                    "subject": {"kind":"create", "destination":"reminders"}
+                }
+            });
+        }
+        serde_json::to_vec(&frame).unwrap()
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    #[test]
+    fn changes_need_a_granted_permission_and_never_prompt_for_it() {
+        for method in ["inspect", "apply"] {
+            for status in [0, 2, 4] {
+                let framework = FixtureFramework::new(status);
+                let trace = framework.contacts.trace.clone();
+                let (mut client, server) = serve(framework);
+                send_body(&mut client, change_frame(method));
+                assert_eq!(
+                    read_reply(&mut client),
+                    json!({"type":"result", "value":{
+                        "status":"refused", "code":"helper_unavailable"
+                    }})
+                );
+                drop(client);
+                server.join().unwrap();
+                assert_eq!(
+                    *trace.lock().unwrap(),
+                    [ReadOp::Authorization(Token::Reminders)]
+                );
+            }
+        }
+    }
+
+    #[cfg(not(organizer_changes_reviewed))]
+    #[test]
+    fn a_helper_built_without_the_key_ends_the_session_on_a_change_as_on_any_unknown_request() {
+        for body in [
+            change_frame("inspect"),
+            change_frame("apply"),
+            br#"{"method":"invented"}"#.to_vec(),
+        ] {
+            let framework = FixtureFramework::new(3);
+            let trace = framework.contacts.trace.clone();
+            let (mut client, server) = serve(framework);
+            send_body(&mut client, body);
+            assert_eq!(client.read(&mut [0]).unwrap(), 0);
+            server.join().unwrap();
+            assert!(trace.lock().unwrap().is_empty());
+        }
     }
 
     #[test]

@@ -354,7 +354,11 @@ fn participant(person: &ParticipantReading) -> Value {
 }
 
 fn location(value: &StructuredLocationReading) -> Value {
-    json!([value.title, value.radius.to_bits()])
+    json!([
+        value.title,
+        value.radius.to_bits(),
+        value.coordinates.map(|(a, b)| [a.to_bits(), b.to_bits()]),
+    ])
 }
 
 fn alert(value: &AlertReading) -> Value {

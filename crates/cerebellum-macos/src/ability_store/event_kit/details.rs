@@ -1,3 +1,4 @@
+use objc2::{encode::Encoding, msg_send, runtime::AnyObject, Encode};
 use objc2_event_kit::{
     EKAlarm, EKCalendarItem, EKCalendarType, EKParticipant, EKStructuredLocation,
 };
@@ -36,16 +37,21 @@ impl Calendar<'_> {
 
 /// A retained occurrence, used on its store worker after the page is chosen.
 pub struct EventOccurrence<'store> {
-    event: Retained<EKEvent>,
-    _store: &'store EventStore,
+    pub(super) event: Retained<EKEvent>,
+    #[cfg_attr(not(feature = "organizer-changes"), allow(dead_code))]
+    pub(super) store: &'store EventStore,
 }
 
-impl EventCalendar<'_> {
+impl<'store> EventCalendar<'store> {
     pub fn details(&self) -> CalendarDetails {
         self.0.details()
     }
 
-    pub fn occurrences_for_revision(&self, start_ms: i64, end_ms: i64) -> Vec<EventOccurrence<'_>> {
+    pub fn occurrences_for_revision(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Vec<EventOccurrence<'store>> {
         autoreleasepool(|_| {
             let store = &self.0.store.0;
             let start = NSDate::dateWithTimeIntervalSince1970(start_ms as f64 / 1000.0);
@@ -63,7 +69,7 @@ impl EventCalendar<'_> {
                     .iter()
                     .map(|event| EventOccurrence {
                         event,
-                        _store: self.0.store,
+                        store: self.0.store,
                     })
                     .collect()
             }
@@ -102,7 +108,7 @@ impl EventOccurrence<'_> {
                 if event.hasAttendees() && invitees.is_empty() {
                     return None;
                 }
-                let alerts = alerts(event)?;
+                let alerts = read_alerts(alarms(event)?.iter());
                 let item_identifier = event.calendarItemIdentifier().to_string();
                 let modified_unix_seconds = event
                     .lastModifiedDate()
@@ -134,58 +140,79 @@ pub struct ReminderDetails {
     pub alerts: Vec<AlertReading>,
 }
 
-impl EventStore {
-    pub fn reminder_details(&self, id: &str) -> Option<ReminderDetails> {
-        self.read_reminder_details(id, None).flatten()
+/// A retained reminder and its alarms, in the order `details` reports them.
+pub struct ReminderItem<'store> {
+    pub(super) reminder: Retained<EKReminder>,
+    /// `None` when the reminder has alarms that EventKit didn't supply.
+    pub(super) alarms: Option<Vec<Retained<EKAlarm>>>,
+    #[cfg_attr(not(feature = "organizer-changes"), allow(dead_code))]
+    pub(super) store: &'store EventStore,
+}
+
+impl<'store> ReminderItem<'store> {
+    pub(super) fn new(reminder: Retained<EKReminder>, store: &'store EventStore) -> Self {
+        Self {
+            alarms: alarms(&reminder),
+            reminder,
+            store,
+        }
     }
 
-    fn read_reminder_details(
-        &self,
-        id: &str,
-        list: Option<&str>,
-    ) -> Option<Option<ReminderDetails>> {
+    pub fn details(&self) -> Option<ReminderDetails> {
         autoreleasepool(|_| {
-            // SAFETY: EventKit looks up an item for a live string, then the
-            // downcast checks that the returned calendar item is a reminder.
-            let item = unsafe { self.0.calendarItemWithIdentifier(&NSString::from_str(id)) }?;
-            let reminder = item.downcast::<EKReminder>().ok()?;
+            let reminder = &self.reminder;
+            let alerts = read_alerts(self.alarms.as_ref()?.iter());
             // SAFETY: the reminder belongs to this live store and its returned
             // properties are copied before they leave the pool.
             unsafe {
-                if let Some(list) = list {
-                    let calendar = reminder.calendar()?;
-                    if calendar.calendarIdentifier().to_string() != list {
-                        return None;
-                    }
-                }
-                let Some(alerts) = alerts(&reminder) else {
-                    return Some(None);
-                };
-                let modified_unix_seconds = reminder
-                    .lastModifiedDate()
-                    .map(|date| date.timeIntervalSince1970());
-                let recurring = reminder.hasRecurrenceRules();
-                Some(Some(ReminderDetails {
-                    reading: read_reminder(&reminder),
-                    modified_unix_seconds,
-                    recurring,
+                Some(ReminderDetails {
+                    reading: read_reminder(reminder),
+                    modified_unix_seconds: reminder
+                        .lastModifiedDate()
+                        .map(|date| date.timeIntervalSince1970()),
+                    recurring: reminder.hasRecurrenceRules(),
                     alerts,
-                }))
+                })
             }
         })
     }
 }
 
-impl ReminderList<'_> {
+impl EventStore {
+    pub fn reminder_details(&self, id: &str) -> Option<ReminderDetails> {
+        self.reminder_item(id).flatten()?.details()
+    }
+
+    /// Look up a reminder by its identifier. The outer `None` is EventKit's
+    /// nil, which it returns for a miss and for a store it can't read alike;
+    /// the inner `None` is an item that isn't a reminder.
+    pub fn reminder_item(&self, id: &str) -> Option<Option<ReminderItem<'_>>> {
+        autoreleasepool(|_| {
+            // SAFETY: EventKit looks up an item for a live string, then the
+            // downcast checks that the returned calendar item is a reminder.
+            let item = unsafe { self.0.calendarItemWithIdentifier(&NSString::from_str(id)) }?;
+            Some(
+                item.downcast::<EKReminder>()
+                    .ok()
+                    .map(|reminder| ReminderItem::new(reminder, self)),
+            )
+        })
+    }
+}
+
+impl<'store> ReminderList<'store> {
     pub fn details(&self) -> CalendarDetails {
         self.0.details()
     }
 
-    /// Outer None is a miss in this list; inner None is an incomplete reading.
-    pub fn reminder_details(&self, id: &str) -> Option<Option<ReminderDetails>> {
-        self.0
-            .store
-            .read_reminder_details(id, Some(&self.reading().identifier))
+    /// `None` is a miss in this list.
+    pub fn reminder_item(&self, id: &str) -> Option<ReminderItem<'store>> {
+        let item = self.0.store.reminder_item(id).flatten()?;
+        autoreleasepool(|_| {
+            // SAFETY: the reminder and its list are retained for this read.
+            let list = unsafe { item.reminder.calendar()?.calendarIdentifier().to_string() };
+            (list == self.reading().identifier).then_some(item)
+        })
     }
 }
 
@@ -218,14 +245,42 @@ fn read_participant(participant: &EKParticipant) -> ParticipantReading {
 pub struct StructuredLocationReading {
     pub title: Option<String>,
     pub radius: f64,
+    /// Latitude and longitude. EventKit also reports a location typed as plain
+    /// text as a structured location, with a title but no coordinates.
+    pub coordinates: Option<(f64, f64)>,
 }
 
-fn read_location(location: &EKStructuredLocation) -> StructuredLocationReading {
+/// Core Location's coordinate struct. The Core Location bindings are not a
+/// dependency, because EventKit itself loads the framework.
+#[repr(C)]
+struct Coordinate {
+    latitude: f64,
+    longitude: f64,
+}
+
+// SAFETY: this is the layout and name of `CLLocationCoordinate2D`, which holds
+// two doubles.
+unsafe impl Encode for Coordinate {
+    const ENCODING: Encoding =
+        Encoding::Struct("CLLocationCoordinate2D", &[f64::ENCODING, f64::ENCODING]);
+}
+
+pub(super) fn read_location(location: &EKStructuredLocation) -> StructuredLocationReading {
     // SAFETY: the structured location is retained for these reads.
+    // `geoLocation` returns a CLLocation or nil, and `coordinate` returns its
+    // coordinate struct.
     unsafe {
+        let place: Option<Retained<AnyObject>> = msg_send![location, geoLocation];
         StructuredLocationReading {
             title: location.title().map(|title| title.to_string()),
             radius: location.radius(),
+            coordinates: place.map(|place| {
+                let Coordinate {
+                    latitude,
+                    longitude,
+                } = msg_send![&*place, coordinate];
+                (latitude, longitude)
+            }),
         }
     }
 }
@@ -240,21 +295,23 @@ pub struct AlertReading {
     pub sound_name: Option<String>,
 }
 
-fn alerts(item: &EKCalendarItem) -> Option<Vec<AlertReading>> {
-    // SAFETY: this is a live EventKit item and the returned array retains its
-    // alarms until their fields have been copied.
+fn alarms(item: &EKCalendarItem) -> Option<Vec<Retained<EKAlarm>>> {
+    // SAFETY: this is a live EventKit item, and each alarm is retained.
     unsafe {
-        let alerts: Vec<_> = item
+        let alarms: Vec<_> = item
             .alarms()
             .iter()
             .flat_map(|array| array.iter())
-            .map(|alarm| read_alert(&alarm))
             .collect();
-        (!item.hasAlarms() || !alerts.is_empty()).then_some(alerts)
+        (!item.hasAlarms() || !alarms.is_empty()).then_some(alarms)
     }
 }
 
-fn read_alert(alarm: &EKAlarm) -> AlertReading {
+fn read_alerts<'a>(alarms: impl Iterator<Item = &'a Retained<EKAlarm>>) -> Vec<AlertReading> {
+    alarms.map(|alarm| read_alert(alarm)).collect()
+}
+
+pub(super) fn read_alert(alarm: &EKAlarm) -> AlertReading {
     // SAFETY: the alarm is live and no returned framework object escapes.
     unsafe {
         AlertReading {
