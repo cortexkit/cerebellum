@@ -1,4 +1,4 @@
-import { cdpCause, cdpError } from "./cdp-cause.mjs";
+import { commandFailed, commandRefusal } from "./command-errors.mjs";
 import { bounded, Refusal } from "./errors.mjs";
 import { BLOCKED_BY_CLIENT } from "./error-page.mjs";
 
@@ -140,7 +140,7 @@ export class NavigationGuard {
           // Chrome's navigation error, which has no method, can arrive first.
           if (this.blocked?.origin === url.origin) this.blocked.approval = approval;
         }
-        if (!allow && !url) this.fail();
+        if (!allow && !url) this.failed = true;
       })().catch(error => {
         if (this.sessions.has(source.sessionId) && !this.stopping) this.fail(error);
       }).finally(() => this.pending.delete(task));
@@ -179,8 +179,14 @@ export class NavigationGuard {
     else this.blocked ??= block;
   }
 
-  send(target, method, params = {}) {
-    return bounded(this.chrome.debugger.sendCommand(target, method, params), "cancel");
+  fail(error) {
+    this.failed = true;
+    this.failure ??= error;
+  }
+
+  async send(target, method, params = {}) {
+    try { return await bounded(this.chrome.debugger.sendCommand(target, method, params), "cancel"); }
+    catch (error) { throw commandFailed(method, error); }
   }
 
   async arm(target) {
@@ -197,14 +203,11 @@ export class NavigationGuard {
     }
   }
 
-  // The first failure is the cause; later ones often only follow from it.
-  fail(error) { this.failed ??= cdpCause(error); }
-
   forget(sessionId) { this.sessions.delete(sessionId); }
 
   check(navigationDispatched = false) {
     if (this.stopped) throw new NavigationBlock(this.blocked ?? this.grantedBlocked, navigationDispatched);
-    if (this.failed) throw cdpError(undefined, this.failed);
+    if (this.failed) throw commandRefusal(this.failure);
   }
 
   async drain() {

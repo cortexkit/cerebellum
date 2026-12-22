@@ -7,8 +7,9 @@ cover_ready_limit=8
 
 arm_limit() {
     case $1 in
-        --takeover-timing|--cancel-drag) echo 120 ;;
-        --typing-timing|--cancel-type|--fronted-press|--first-chord-cold|--first-chord-restart) echo 90 ;;
+        # These two may wait 150 s for their first picture.
+        --takeover-timing|--cancel-drag) echo 240 ;;
+        --typing-timing|--cancel-type|--fronted-press|--first-chord-cold|--first-chord-restart|--keyboard-layout|--menu-keys) echo 90 ;;
         --covered-picture) echo 180 ;;
         *) return 1 ;;
     esac

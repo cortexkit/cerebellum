@@ -44,7 +44,6 @@ const REPLY_MODULES: &[&str] = &[
 /// Codes whose reply gets its words from another place than the table or the
 /// same `json!`, with that place.
 const WORDED_ELSEWHERE: &[(&str, &str)] = &[
-    ("cdp_error", "refusal_text::CDP_CAUSES has a text per cause"),
     (
         "refused",
         "the outcome beside every reason code; it says no reason itself",

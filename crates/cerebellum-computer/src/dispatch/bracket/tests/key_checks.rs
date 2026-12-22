@@ -3,6 +3,7 @@
 //! posts, not only once before the unit.
 
 use super::*;
+use crate::platform::open_menu::OpenMenus;
 use crate::platform::{
     post_event_sequence_fronted, FinalPostCheck, PerProcessEventTransport, PostCallFailure,
     PostCallMade, ProcessEventRefusal, ProcessEventTarget, ProcessGenerationReading, SyntheticStep,
@@ -225,6 +226,7 @@ fn post_with(
         steps,
         &mut Transport(keyboard),
         visibility,
+        OpenMenus::Allow,
         cancelled,
         &mut checks,
     )
@@ -319,6 +321,7 @@ fn a_stop_during_the_listing_read_refuses_the_post() {
         vec![press("a down"), release("a up")],
         &mut Watching(&keyboard, &listed),
         &mut VisibilityMemo::uncached(),
+        OpenMenus::Allow,
         &|| listed.get(),
         &mut checks,
     )
@@ -543,6 +546,7 @@ fn key_commit_reads_nothing_between_the_generation_check_and_the_post() {
         }],
         &mut Ordered(&keyboard, &order),
         &mut VisibilityMemo::uncached(),
+        OpenMenus::Allow,
         &|| {
             order.borrow_mut().push("stop");
             false

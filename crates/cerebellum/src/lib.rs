@@ -167,6 +167,11 @@ mod permission_scope;
 mod permission_setup;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
+pub use computer_capability::keyboard_layout::{
+    keyboard_layout_entry, keyboard_layout_from_copy, keyboard_layout_reader,
+};
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
 pub use permission_setup::restart::preflight_entry;
 mod permissions;
 mod private_content;
@@ -4257,6 +4262,8 @@ fn tool_response_frame(
 ) -> Result<Frame, ModuleError> {
     let held = codemode::held(&body);
     let mut body = if held.is_some() {
+        let mut body = body;
+        codemode::word_held_consent(&mut body);
         body
     } else {
         codemode::unsupported(body)

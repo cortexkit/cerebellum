@@ -77,6 +77,7 @@ const TEXTS: &[(&str, &str)] = &[
     ("connection_lost", "The connection to the Alfonso extension in Chrome was lost, so the call was stopped. Call status. Once it says connected, claim your tab again with claim_tab and take a snapshot."),
     ("connection_busy", EXTENSION_BUSY),
     ("action_busy", EXTENSION_BUSY),
+    ("cdp_error", crate::user_browser::CDP_ERROR_REMEDY),
     ("debugger_busy", "Chrome refused to connect to this tab. Another program may be debugging it. Take a snapshot to try once more. If it's refused again, tell the person."),
     ("queue_deadline", "Earlier calls in the person's Chrome took too long, so this one never started. Wait a few seconds, then call again."),
     ("attach_deadline", "Chrome didn't connect to this tab in time, so nothing was done. Take a snapshot to try once more. If that fails too, tell the person."),
@@ -270,21 +271,6 @@ const TEXTS: &[(&str, &str)] = &[
     ("internal_failure", MODULE_FAULT),
 ];
 
-/// Why Chrome didn't carry out a step: the extension's word
-/// (`extension/cdp-cause.mjs`), what happened, and what to do.
-#[rustfmt::skip]
-const CDP_CAUSES: &[(&str, &str, &str)] = &[
-    ("element_gone", "The page changed, and this element isn't on it any more.", "Take a new snapshot and use a ref from it. The old ref won't work again."),
-    ("element_hidden", "The element is on the page but has no visible place there. It may be hidden or inside something that's closed.", "Take a snapshot, open what contains the element, then use its ref from a new snapshot."),
-    ("element_not_focusable", "This element can't take the keyboard focus.", "Take a snapshot and choose the text field or control itself."),
-    ("tab_closed", "The tab was closed during the call.", "Call status to see which tabs you still have. Open the page again with open_tab if you need it."),
-    ("debugger_detached", "Chrome ended this tool's connection to the tab during the call.", "Take a snapshot to connect again. If that's refused too, stop and tell the person."),
-    ("frame_gone", "The embedded frame that holds this element was removed or replaced.", "Take a new snapshot and use a ref from it."),
-    ("page_loading", "The page was loading or was just being replaced.", "Wait a moment, then take a new snapshot and act on that."),
-    ("time_limit", "Chrome didn't answer in time.", "Take a snapshot to see what the page shows. If that fails too, stop and tell the person that the page doesn't respond."),
-    ("other", "Chrome didn't carry out a step of this call, and its answer names no cause we know.", "Take a new snapshot. If the same call fails again, don't keep repeating it: try another way, or tell the person."),
-];
-
 /// Why the extension stopped a call: its word (`cancelCause` in
 /// `extension/agent.mjs`), what happened, and what to do.
 #[rustfmt::skip]
@@ -297,19 +283,9 @@ const CANCEL_CAUSES: &[(&str, &str, &str)] = &[
     ("tabs_released", "Your tabs were given back during the call.", "Call status, then claim_tab for the tab you need."),
 ];
 
-/// The words a refusal's `detail` may name its cause with, under `cdp_cause` or
-/// `cancel_cause`.
-pub(crate) fn cause_words(key: &str) -> Vec<&'static str> {
-    let causes = match key {
-        "cdp_cause" => CDP_CAUSES,
-        "cancel_cause" => CANCEL_CAUSES,
-        _ => &[],
-    };
-    causes.iter().map(|(word, _, _)| *word).collect()
-}
-
-pub(crate) fn knows_cause(key: &str, word: &str) -> bool {
-    cause_words(key).contains(&word)
+/// The words a refusal's `detail.cancel_cause` may hold.
+pub(crate) fn cancel_causes() -> Vec<&'static str> {
+    CANCEL_CAUSES.iter().map(|(word, _, _)| *word).collect()
 }
 
 fn of<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -323,27 +299,17 @@ pub(crate) fn for_code(code: &str) -> Option<&'static str> {
         .find_map(|(known, text)| (*known == code).then_some(*text))
 }
 
-/// The specific cause a reply names beside its reason code. An extension copy
-/// from before the causes sends none, and a word this build doesn't know says
-/// no more than that.
+/// The event that stopped a call, if the reply names one. Older copies of the
+/// extension name none.
 fn cause(object: &Map<String, Value>) -> Option<(&'static str, &'static str)> {
-    let detail = object.get("detail").and_then(Value::as_object);
-    let word = |key| detail.and_then(|detail| of(detail, key));
-    let find = |causes: &'static [(&str, &str, &str)], word: &str| {
-        causes
-            .iter()
-            .find_map(|(known, what, next)| (*known == word).then_some((*what, *next)))
-    };
-    match of(object, "reason") {
-        Some("cdp_error") => find(CDP_CAUSES, word("cdp_cause").unwrap_or("other"))
-            .or_else(|| find(CDP_CAUSES, "other")),
-        // `other` would hide the reason's own text, which says more.
-        Some("extension_error") => word("cdp_cause")
-            .filter(|word| *word != "other")
-            .and_then(|word| find(CDP_CAUSES, word)),
-        Some("cancelled") => word("cancel_cause").and_then(|word| find(CANCEL_CAUSES, word)),
-        _ => None,
-    }
+    let word = object
+        .get("detail")
+        .and_then(Value::as_object)
+        .and_then(|detail| of(detail, "cancel_cause"))
+        .filter(|_| of(object, "reason") == Some("cancelled"))?;
+    CANCEL_CAUSES
+        .iter()
+        .find_map(|(known, what, next)| (*known == word).then_some((*what, *next)))
 }
 
 /// What ended the call, for a reply that already says what to do next.

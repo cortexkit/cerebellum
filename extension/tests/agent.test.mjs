@@ -366,7 +366,7 @@ test("CDP errors stop at the first error and the debugger always detaches", asyn
   const f = await setup();
   f.chrome.debugger.sendCommand = async () => { throw Object.assign(new Error("private Chrome error"), { code: -32123 }); };
   const result = await f.run(f.cdp([read, read]));
-  assert.deepEqual(result.results, [{ error: { code: -32123, message: "Chrome debugger command failed", cause: "other" } }]);
+  assert.deepEqual(result.results, [{ error: { code: -32123, message: "Chrome debugger command failed" } }]);
   assert.ok(f.chrome.calls.some(call => call[0] === "detach"));
 });
 
@@ -376,11 +376,11 @@ test("Chrome's CDP error code and fixed message are relayed without its data", a
   const cdp = JSON.stringify({ code: -32000, message: "DOM agent hasn't been enabled", data: "extra detail" });
   f.chrome.debugger.sendCommand = async () => { throw new Error(cdp); };
   const result = await f.run(f.cdp([read, read]));
-  assert.deepEqual(result.results, [{ error: { code: -32000, message: "DOM agent hasn't been enabled", cause: "other" } }]);
+  assert.deepEqual(result.results, [{ error: { code: -32000, message: "DOM agent hasn't been enabled" } }]);
   for (const message of ["x".repeat(201), "line one\nline two"]) {
     f.chrome.debugger.sendCommand = async () => { throw new Error(JSON.stringify({ code: -32000, message })); };
     const replaced = await f.run(f.cdp([read]));
-    assert.deepEqual(replaced.results, [{ error: { code: -32000, message: "Chrome debugger command failed", cause: "other" } }]);
+    assert.deepEqual(replaced.results, [{ error: { code: -32000, message: "Chrome debugger command failed" } }]);
   }
 });
 

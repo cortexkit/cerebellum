@@ -74,7 +74,16 @@ static TERMINAL_READ_ONLY_METHODS: std::sync::LazyLock<Vec<String>> =
 
 pub(super) fn mutating_plan(command: &Value) -> bool {
     match command["action"].as_str() {
-        Some("status") => false,
+        // Ending the emulated focus of a finished call sends nothing to the page.
+        Some("status" | "release_focus") => false,
+        // Giving a page focus before its element is looked up is not the
+        // action. A call stopped after it can say that nothing was sent.
+        Some("cdp") if command["focus_hold"] == "begin" => {
+            command["commands"].as_array().is_none_or(|commands| {
+                let method = input::focus_emulation()["method"].clone();
+                commands.iter().any(|command| command["method"] != method)
+            })
+        }
         Some("cdp") => command["commands"]
             .as_array()
             .is_none_or(|commands| mutating_commands(commands)),
@@ -115,6 +124,7 @@ struct ExecutionState {
     quarantined: bool,
     held: bool,
     observer_continuity: Option<u64>,
+    focus_hold: focus_hold::FocusHold,
 }
 
 // Permission waits pause work only for time actually spent waiting. An unused
@@ -164,6 +174,8 @@ impl UserExecution {
     }
 
     fn park(self: &Arc<Self>) -> ConsentPark {
+        // The page must not keep a made-up focus while a person decides.
+        debug_assert!(!self.state.lock().unwrap().focus_hold.is_open());
         self.clock.lock().unwrap().parking = Some(tokio::time::Instant::now());
         self.clock_changed.notify_one();
         ConsentPark(Arc::clone(self))
@@ -278,8 +290,6 @@ struct Claimed {
 struct CdpError {
     code: i64,
     message: String,
-    /// The extension's fixed word for the answer, absent from an older copy.
-    cause: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1429,7 +1439,12 @@ async fn invoke(
             .is_some_and(|commands| commands.iter().any(|command| command["method"] == method))
     };
     // An outdated refusal names the revision this operation needs.
-    let (minimum_revision, required_revision) = if command.get("navigation_guard").is_some() {
+    let (minimum_revision, required_revision) = if focus_hold::needed(&command) {
+        (
+            revision::FOCUS_HOLD_MIN_REVISION,
+            revision::FOCUS_HOLD_MIN_REVISION,
+        )
+    } else if command.get("navigation_guard").is_some() {
         (
             revision::NAVIGATION_GUARD_MIN_REVISION,
             revision::NAVIGATION_GUARD_MIN_REVISION,
@@ -1523,15 +1538,13 @@ fn decode_invocation(
         match serde_json::from_str::<Value>(&reason) {
             Ok(detail) if detail["reason"].as_str().is_some() => {
                 reply["reason"] = detail["reason"].clone();
-                // What ended the call, as one word. Only words from our own
-                // closed lists pass, so no page text can.
-                for key in ["cdp_cause", "cancel_cause"] {
-                    if let Some(word) = detail[key]
-                        .as_str()
-                        .filter(|word| refusal_text::knows_cause(key, word))
-                    {
-                        reply["detail"][key] = json!(word);
-                    }
+                // What stopped the call, as one word. Only words from our own
+                // closed list pass, so no page text can.
+                if let Some(word) = detail["cancel_cause"]
+                    .as_str()
+                    .filter(|word| refusal_text::cancel_causes().contains(word))
+                {
+                    reply["detail"] = json!({ "cancel_cause": word });
                 }
                 // Older copies of the extension sent "read again" for
                 // every refusal without a remedy, which tells an agent nothing.
@@ -1547,6 +1560,11 @@ fn decode_invocation(
                     if let Ok(problem) = serde_json::from_value(detail["observer_problem"].clone())
                     {
                         reply["remedy"] = observer::unavailable(Some(problem))["remedy"].clone();
+                    }
+                }
+                if reply["reason"] == "cdp_error" || reply["reason"] == "extension_error" {
+                    if let Some(detail) = command_error(&detail["command_error"]) {
+                        reply["detail"] = detail;
                     }
                 }
                 if navigation_guard::is_blocked(&reply) {
@@ -1643,11 +1661,15 @@ async fn plan(
     if let Some(epoch) = interaction {
         command["interaction_epoch"] = json!(epoch);
     }
+    focus_hold::mark(&mut command);
     let (raw, input_acknowledged) = invoke(bridge, route, cancel, "cdp", command, Some(connection))
         .await
-        .map_err(|reply| match navigation_policy {
-            Some(policy) => policy.explain_block(reply),
-            None => reply,
+        .map_err(|reply| {
+            focus_hold::forget();
+            match navigation_policy {
+                Some(policy) => policy.explain_block(reply),
+                None => reply,
+            }
         })?;
     // The extension prepares and sends native selection in one step. If the
     // step fails, only its final reply can confirm that no input was sent.
@@ -1677,6 +1699,7 @@ async fn plan(
                 let mut refusal = refusal("cdp_error");
                 refusal["detail"] = cdp_error_detail(&methods[index], failure.error);
                 refusal["input_dispatched"] = json!(dispatched);
+                refusal["remedy"] = json!(CDP_ERROR_REMEDY);
                 return Err(refusal);
             }
         }
@@ -1738,6 +1761,64 @@ fn scope_commands(frame: &FrameDocument, mut commands: Vec<Value>) -> Vec<Value>
 /// Longest Chrome error message relayed in a `cdp_error` refusal.
 const MAX_CDP_ERROR_MESSAGE_CHARS: usize = 200;
 
+pub(crate) const CDP_ERROR_REMEDY: &str = "Take a fresh snapshot, then try again. If Chrome rejects it again, don't keep repeating it: try another way, or tell the person.";
+
+/// The detail for a command the extension sent on its own, such as one that
+/// sets up the navigation guard, from what the refusal says about it.
+fn command_error(error: &Value) -> Option<Value> {
+    let method = error["method"].as_str().filter(|method| {
+        method.len() <= 64
+            && method
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
+    })?;
+    Some(cdp_error_detail(
+        method,
+        CdpError {
+            code: error["code"].as_i64()?,
+            message: error["message"].as_str()?.to_owned(),
+        },
+    ))
+}
+
+/// Take addresses and quoted text out of a Chrome message. Chrome quotes its
+/// own command and parameter names too, and those stay.
+fn withhold_page_text(message: &str) -> String {
+    let mut clean = String::new();
+    let mut rest = message;
+    while let Some(start) = rest.find(['"', '\'']) {
+        let quote = &rest[start..=start];
+        let (before, quoted) = (&rest[..start], &rest[start + 1..]);
+        clean.push_str(before);
+        clean.push_str(quote);
+        rest = quoted;
+        // An apostrophe inside a word, as in "wasn't", quotes nothing.
+        if quote == "'" && before.ends_with(char::is_alphanumeric) {
+            continue;
+        }
+        if let Some(end) = quoted.find(quote) {
+            let own = quoted[..end]
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '.');
+            clean.push_str(if own { &quoted[..end] } else { "…" });
+            clean.push_str(quote);
+            rest = &quoted[end + 1..];
+        }
+    }
+    clean.push_str(rest);
+    clean
+        .split(' ')
+        .map(|word| {
+            if word.contains("://") || word.starts_with("www.") {
+                "[address]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Which plan command Chrome rejected, with Chrome's own error code and
 /// message, so a refused plan says what failed. CDP error messages are fixed
 /// protocol strings such as "DOM agent hasn't been enabled" and carry no page
@@ -1749,18 +1830,11 @@ fn cdp_error_detail(method: &str, error: CdpError) -> Value {
     let message = if error.message.chars().count() <= MAX_CDP_ERROR_MESSAGE_CHARS
         && !error.message.chars().any(char::is_control)
     {
-        error.message
+        withhold_page_text(&error.message)
     } else {
         "Chrome debugger command failed".into()
     };
-    let mut detail = json!({"method":method, "code":error.code, "message":message});
-    if let Some(cause) = error
-        .cause
-        .filter(|cause| refusal_text::knows_cause("cdp_cause", cause))
-    {
-        detail["cdp_cause"] = json!(cause);
-    }
-    detail
+    json!({"method":method, "code":error.code, "message":message})
 }
 
 /// The flattened DOM read used to classify and re-verify input targets.
@@ -2647,8 +2721,33 @@ impl Context<'_> {
         if !matches!(&ended, InCall::Settled(Ending::Granted { .. })) {
             drop(upgrade.take());
         }
+        // A program's call may still be suspended on the card. Then this call
+        // leaves the card and its grant intent alone. The intent goes back on
+        // disk only with the last waiting call: no other can cancel it then.
+        // Run this only under the settlement lock. A joining call takes that
+        // lock too, so it can't join between the check and the save.
+        let leave_to_program = || {
+            let held = crate::codemode::program_holds(ask_id);
+            if held && holding.is_last() {
+                self.planes.consent.set_program_waits(ask_id, true);
+            }
+            held
+        };
+        if matches!(&ended, InCall::Cancelled | InCall::RouteClosed) {
+            let _settlement = serialization.lock().await;
+            if !leave_to_program() {
+                self.planes.consent.void_grant_intent(ask_id);
+            }
+        }
         let ending = match ended {
             InCall::Settled(ending) => ending,
+            InCall::LeftToProgram(ending) => {
+                let _settlement = serialization.lock().await;
+                if !leave_to_program() && joined_program && holding.is_last() {
+                    self.planes.consent.set_program_waits(ask_id, true);
+                }
+                return Err(consent_unavailable(&ending));
+            }
             InCall::Cancelled if *self.planes.drain_signal.borrow() => {
                 return Err(refusal("module_draining"))
             }
@@ -2660,9 +2759,10 @@ impl Context<'_> {
             InCall::RouteClosed => return Err(refusal("route_closed")),
             InCall::Pending { ask_id } => {
                 let _settlement = serialization.lock().await;
-                if !session.is_held()
-                    || self.cancel.is_cancelled()
-                    || *self.planes.drain_signal.borrow()
+                if !crate::codemode::program_holds(&ask_id)
+                    && (!session.is_held()
+                        || self.cancel.is_cancelled()
+                        || *self.planes.drain_signal.borrow())
                 {
                     self.planes.consent.void_grant_intent(&ask_id);
                 } else if let Some(reply) = record.as_ref().filter(|_| holding.is_last()) {
@@ -2679,7 +2779,9 @@ impl Context<'_> {
         };
         let _settlement = serialization.lock().await;
         if !session.is_held() || self.cancel.is_cancelled() {
-            self.planes.consent.void_grant_intent(ask_id);
+            if !leave_to_program() {
+                self.planes.consent.void_grant_intent(ask_id);
+            }
             return Err(refusal("consent_unavailable"));
         }
         let decided = match &ending {
@@ -2714,7 +2816,7 @@ impl Context<'_> {
             ending => {
                 if joined_program && holding.is_last() {
                     // This call lost the consent service, not the card. The
-                    // program it joined may still be suspended on it.
+                    // program it joined ended meanwhile, so a detach is owed.
                     self.planes.consent.set_program_waits(ask_id, true);
                 }
                 return Err(consent_unavailable(ending));
@@ -2745,7 +2847,10 @@ impl Context<'_> {
         policy: Option<&navigation_guard::Policy>,
     ) -> Result<Plan, Value> {
         let browser = &self.planes.browser;
-        if mutating_commands(&commands) {
+        // The audit row for a dispatch also makes a stopped call report that
+        // its action may have run. Giving the page focus is not that yet.
+        let only_focus = focus_hold::begins();
+        if !only_focus && mutating_commands(&commands) {
             browser
                 .journal_user_browser_dispatch(&self.facts.identity, self.action, self.key, || {
                     prompts::guard_dispatch(self, tab)
@@ -2767,6 +2872,9 @@ impl Context<'_> {
                 )
                 .await
                 .map_err(|_| refusal("journal_unavailable"))?;
+            if only_focus {
+                prompts::guard_dispatch(self, tab)?;
+            }
         }
         plan(
             self.bridge(),
@@ -4614,12 +4722,15 @@ mod argument_text;
 mod document_peers;
 use document_peers::PeerScope;
 mod error_page;
+mod focus_hold;
+pub(crate) use focus_hold::needed as needs_focus_hold;
 pub(crate) mod functions;
 use revision::{
     extension_revision_mismatch, MINIMUM_EXTENSION_REVISION, NATIVE_SELECT_MIN_REVISION,
 };
 pub(crate) use revision::{
-    EXTENSION_REVISION, NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
+    EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION,
+    RELEASE_TAB_MIN_REVISION,
 };
 mod release_tab;
 pub(crate) use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;
@@ -4629,9 +4740,11 @@ mod session_claims;
 use session_claims::SessionClaims;
 mod frame_privacy;
 mod input;
+mod landing;
 mod navigation_guard;
 mod observer;
 mod prompts;
+mod replacement;
 mod screenshot;
 mod scroll;
 use scroll::{device_pixels_per_css_pixel, scroll};

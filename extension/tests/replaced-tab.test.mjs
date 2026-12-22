@@ -189,16 +189,76 @@ test("a restarted worker keeps a replaced tab, but adopts one replaced while it 
   assert.notEqual(later.tabs.get(41).handle, f.opened.handle);
 });
 
-test("a read loads a discarded tab in the background, and input never does", async () => {
+// How a read loads a discarded tab: from its history, or by a reload where that
+// does nothing or can't be trusted to load this tab's page.
+const HISTORY = [["Page.navigateToHistoryEntry", 8]];
+for (const [name, { id = 40, prepare, loads }] of Object.entries({
+  "from its history": { loads: () => HISTORY },
+  "by a reload if it kept its id": { id: 2, loads: id => [["reload", id]] },
+  "by a reload if the history loads nothing": {
+    prepare: f => {
+      const tab = f.chrome.tabData.get(40), frames = f.chrome.webNavigation.getAllFrames;
+      delete tab.frameless;
+      f.chrome.webNavigation.getAllFrames = async query => tab.discarded ? [] : frames(query);
+    },
+    loads: id => [...HISTORY, ["reload", id]],
+  },
+  "by a reload if Chrome refuses its history": {
+    prepare: f => { f.chrome.debugger.fail = method => method === "Page.getNavigationHistory"; }, loads: id => [["reload", id]],
+  },
+  "by a reload if its history names another page": {
+    prepare: f => { f.chrome.debugger.answer = { currentIndex: 0, entries: [{ id: 8, url: "https://other.example/" }] }; }, loads: id => [["reload", id]],
+  },
+})) {
+  test(`a read loads a discarded tab ${name}, in the background, and input never does`, async () => {
+    const f = await twoTabs();
+    f.chrome.tabData.get(2).url = "https://example.com/";
+    const saved = await f.fresh();
+    f.chrome.discardTab(2, id);
+    await settle();
+    const send = f.chrome.debugger.sendCommand;
+    const readAt = [];
+    f.chrome.debugger.sendCommand = async (target, method, params) => {
+      if (method === read.method) readAt.push(f.chrome.tabData.get(target.tabId).status);
+      const reply = await send(target, method, params);
+      if (f.chrome.debugger.fail?.(method)) throw new Error("refused");
+      return method === "Page.getNavigationHistory" ? f.chrome.debugger.answer ?? reply : reply;
+    };
+    prepare?.(f);
+    f.chrome.calls.length = 0;
+    const loaded = () => f.chrome.calls.flatMap(([call, target, method, params]) => call === "reload" ? [[call, target]]
+      : method === "Page.navigateToHistoryEntry" ? [[method, params.entryId]] : []);
+    const refusesSavedInput = reason => assert.rejects(f.run({ ...f.input(saved.interaction_epoch), observer_continuity: saved.observer_continuity }), { reason });
+    await refusesSavedInput("observer_unavailable");
+    assert.deepEqual(loaded(), []);
+    assert.equal(f.chrome.tabData.get(id).discarded, true);
+    assert.equal((await f.readTab(f.handed.handle)).observer_available, true);
+    assert.deepEqual(loaded(), loads(id));
+    assert.deepEqual(readAt, ["complete"], "the read waited for the page");
+    await f.readTab(f.handed.handle);
+    assert.deepEqual(loaded(), loads(id), "a loaded page is not loaded again");
+    await refusesSavedInput("fresh_read_required");
+    assert.equal(f.chrome.calls.some(call => call[0] === "cdp" && call[2].startsWith("Input.")), false);
+    const attachments = name => f.chrome.calls.filter(call => call[0] === name).length;
+    assert.equal(attachments("detach"), attachments("attach"));
+    assert.deepEqual(f.failures, []);
+  });
+}
+
+test("a discarded tab the person takes back while its history is read is neither loaded nor read", async () => {
   const f = await twoTabs();
-  const { interaction_epoch, observer_continuity } = await f.fresh();
-  f.chrome.replaceTab(2, 40, { discarded: true, status: "unloaded" });
+  f.chrome.tabData.get(2).url = "https://example.com/";
+  f.chrome.discardTab(2, 40);
   await settle();
-  const reloads = () => f.chrome.calls.filter(call => call[0] === "reload").map(call => call[1]);
-  await assert.rejects(f.run({ ...f.input(interaction_epoch), observer_continuity }));
-  assert.deepEqual(reloads(), []);
-  assert.equal((await f.readTab(f.handed.handle)).observer_available, true);
-  assert.deepEqual(reloads(), [40]);
-  await f.readTab(f.handed.handle);
-  assert.deepEqual(reloads(), [40], "a loaded page is not loaded again");
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    const reply = await send(target, method, params);
+    if (method === "Page.getNavigationHistory") f.chrome.tabData.get(40).groupId = -1;
+    return reply;
+  };
+  f.chrome.calls.length = 0;
+  await assert.rejects(f.readTab(f.handed.handle), { reason: "tab_not_in_agent_group" });
+  await settle();
+  assert.deepEqual(f.chrome.calls.filter(call => call[0] === "reload" || call[0] === "cdp").map(call => call[2]), ["Page.getNavigationHistory"]);
+  assert.equal(f.chrome.calls.filter(call => call[0] === "detach").length, 1);
 });

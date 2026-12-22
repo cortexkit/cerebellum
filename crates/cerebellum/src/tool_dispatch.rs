@@ -2699,6 +2699,7 @@ async fn serve_browser_with_consent_inner(
                 InCall::Cancelled if draining => "module_draining",
                 InCall::Cancelled => "cancelled",
                 InCall::RouteClosed => "route_closed",
+                InCall::LeftToProgram(ending) => in_call_grant_decision(ending),
                 InCall::Pending { .. } => unreachable!(),
             };
             reply["detail"]["decision"] = json!(decision);

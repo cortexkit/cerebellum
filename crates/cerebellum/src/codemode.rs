@@ -228,6 +228,30 @@ pub(crate) fn ends_on_card() -> bool {
     active() && !accepts_held()
 }
 
+/// Whether a program's call is still suspended on this card. False outside a
+/// tool call, where no call records are in scope.
+pub(crate) fn program_holds(ask_id: &str) -> bool {
+    CALL_RECORDS
+        .try_with(|calls| calls.holds_consent(ask_id))
+        .unwrap_or(false)
+}
+
+/// Settle every program's call still suspended on a card that can no longer
+/// be answered, so its program goes on now instead of at its own time limit.
+pub(crate) fn end_program_holds(ask_id: &str, ending: crate::journal::call_records::ConsentEnding) {
+    let _ =
+        CALL_RECORDS.try_with(|calls| calls.finish_consent(ask_id, ending, crate::wall_clock_ms()));
+}
+
+/// Give a suspended program the same next step whatever card it waits for.
+/// The flows word their pending replies for a call that is over: the agent is
+/// woken and calls again. A held call does neither, it goes on by itself.
+pub(crate) fn word_held_consent(reply: &mut Value) {
+    if reply["outcome"] == "consent_pending" && reply["remedy"].is_string() {
+        reply["remedy"] = json!(crate::management::website_offer::WEBSITE_PENDING_REMEDY);
+    }
+}
+
 /// Called while the consent desk's session lock is held, including when joining
 /// an existing card. A competing inbound drain cannot acknowledge the answer
 /// before this call's durable obligation exists. Callers go through

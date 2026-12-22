@@ -2803,6 +2803,10 @@ async fn a_programs_saved_login_card_is_detached_only_when_the_program_ends() {
         .await;
         let held: Value = serde_json::from_slice(&held.body).unwrap();
         assert_eq!(held["held"]["reason"], "consent", "{held}");
+        assert_eq!(
+            held["structuredContent"]["remedy"],
+            "Wait for the person's answer. If the request was stopped, re-read before acting."
+        );
         let ask_id = held["held"]["detail"]["ask_id"].as_str().unwrap();
         let detaches = || {
             fixture

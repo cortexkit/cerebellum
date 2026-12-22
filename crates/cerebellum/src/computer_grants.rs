@@ -1951,6 +1951,7 @@ impl ComputerGrants {
             Ending::TimedOut => Err(ConsentRefusal::Pending {
                 ask_id: waiter.ask_id.clone(),
             }),
+            Ending::LeftToProgram(ending) => Err(card_refusal(&ending)),
             Ending::Draining => {
                 self.leave(waiter, true);
                 Err(ConsentRefusal::Draining)
@@ -2203,6 +2204,7 @@ impl ComputerGrants {
                     }
                     return LoginConsent::Ended(outcome);
                 }
+                Ending::LeftToProgram(ending) => return failed(ending),
                 Ending::TimedOut => {
                     return LoginConsent::Pending {
                         ask_id: waiter.ask_id.clone(),
@@ -2306,6 +2308,7 @@ impl ComputerGrants {
             Some(InCall::Pending { .. }) => return Ending::TimedOut,
             Some(InCall::Cancelled) => return Ending::Cancelled,
             Some(InCall::RouteClosed) => return Ending::Cancelled,
+            Some(InCall::LeftToProgram(ending)) => return Ending::LeftToProgram(ending),
             None => {}
         }
         let result = settled.borrow().clone();
@@ -2695,11 +2698,11 @@ impl ComputerGrants {
     }
 
     /// Take a waiting call off its question, and withdraw the question when
-    /// asked to and no other call is waiting on it.
+    /// asked to and no other call is waiting on it, in place or suspended.
     fn leave(&self, waiter: Waiter<'_>, withdraw: bool) {
         let ask_id = waiter.ask_id.clone();
         drop(waiter);
-        if !withdraw {
+        if !withdraw || crate::codemode::program_holds(&ask_id) {
             return;
         }
         let mut state = lock(&self.state);
@@ -3017,6 +3020,9 @@ enum Ending {
     TimedOut,
     Draining,
     Cancelled,
+    /// This call ends unanswered. The question stays, since a program's call
+    /// is still suspended on it.
+    LeftToProgram(CardEnding),
 }
 
 #[cfg(test)]

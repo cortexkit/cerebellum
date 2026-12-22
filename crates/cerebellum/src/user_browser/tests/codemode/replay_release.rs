@@ -1097,9 +1097,9 @@ async fn an_approval_withdrawn_after_the_page_was_read_keeps_it_out_of_the_reply
     for confirmed in [true, false] {
         let (fixture, store, _) = fixture();
         let (row, args) = page_click(&fixture, confirmed, None).await;
-        // The last document read follows the capture. A confirmed click also
-        // reads the document once for its landing check.
-        let reads = if confirmed { 3 } else { 2 };
+        // The last document read follows the capture. The first one checks where
+        // the click landed, or whether it replaced the top page.
+        let reads = 3;
         let revoke = move || assert!(store.revoke(&row.id, store.now_ms()).unwrap());
         fixture.state.lock().unwrap().after_click.on_document_read =
             Some((reads, Box::new(revoke)));

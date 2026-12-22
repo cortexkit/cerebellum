@@ -62,8 +62,11 @@
 // extension has an icon. status also names each tab's site, and refusals call
 // this the Alfonso extension, as Chrome lists it. A tab that Chrome gives a new
 // id, as when it discards one to save memory, keeps its handle and claim, and a
-// read loads a discarded tab. The site is an optional field, so no action
-// requires this revision.
+// read loads a discarded tab. The site is an optional field.
+// It can also keep its debugger attached between the plans of one click or
+// typing call, so a background page gets focus once and not again just before
+// the input, and it names the command Chrome rejected while the navigation guard
+// was set up. Older copies still click and type, one attachment per plan.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
 export const EXTENSION_REVISION = 39;

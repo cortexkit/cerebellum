@@ -40,6 +40,8 @@ Goodbye uses `id:0`. Bodies follow `user_browser_bridge.rs`:
    will not happen. Terminal replies report whether a modifying step was sent.
 5. One terminal result: `completed`, `refused`, `cancelled`, or chunked completion.
    Each terminal acknowledgement has `input_dispatched` and `detached:true`.
+   A plan whose attachment is kept (see Focus holds) reports `detached:true`
+   too: nothing of the plan still runs, and the extension ends the hold itself.
 
 `cancel` stops attaching, further commands/input and chunk production; it never
 undoes input. A dispatched mouse press or key-down has a release-only cleanup
@@ -120,7 +122,7 @@ unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
 asking the person to reload the extension in `chrome://extensions`. Guarded plans
 require revision 38 at Attach, before Dispatch; `release_tab` requires revision
-36. Raise both
+36, and `focus_hold` and `release_focus` require revision 39. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes, or a fix must reach the person's
 Chrome; a test compares them. `scripts/extension-revision-check.sh` fails when
@@ -135,8 +137,9 @@ The result tables below omit `extension_revision`.
 | `open_tab` | optional `url` (HTTP(S), default `about:blank`), optional `opener_tab` (claimed handle from this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `claim_tab` | required `tab` (unclaimed handed handle, or already claimed by this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `release_tab` | required nonempty `tab` (handed handle claimed by this route) | `{tab, connection_epoch}` |
+| `release_focus` | required `tab` | `{tab, connection_epoch}` |
 | `close` | none | `{connection_epoch}` |
-| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean, error_page?:"blocked" or "not_loaded"}` |
+| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans), optional `focus_hold` (`begin`, `keep` or `end`) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean, error_page?:"blocked" or "not_loaded"}` |
 
 `tab` is a short handle, never a Chrome tab id: `t-`, two characters naming the
 extension load and six random characters, all lowercase base32 (`a`-`z`,
@@ -159,7 +162,13 @@ tab to save memory. The handle, the kind (handed or opened) and the claim then
 move to the new id, once Chrome confirms that it is in a recorded group;
 otherwise the tab is withdrawn. Everything about the old page ends: an action in
 progress, its debugger attachment, and saved reads. A read of a discarded tab
-first loads it in the background. A tab replaced while no worker ran is adopted
+first loads it in the background from the tab's history, as Chrome does when the
+person opens the tab, so the page may be a cached copy. A form is never sent
+again: if its answer isn't cached, the read reports Chrome's "Confirm Form
+Resubmission" page as an error page. Chrome can also discard a page and keep the
+tab's id (its `WebContentsDiscard` feature, off by default in Chrome 159). The
+history can't load such a tab, so the read reloads it. Limit: if its page came
+from a sent form, Chrome then brings the tab and its window to the front. A tab replaced while no worker ran is adopted
 as an unclaimed handed tab with a new handle, because the stored record names
 only its old id.
 
@@ -278,8 +287,41 @@ An iframe owner in the parent AX tree whose child was not included (including
 undiscovered, failed, empty or bounded captures) is also marked unreadable and
 cannot retain an actionable ref, even if discovery returned no child entry.
 Only descendants of this attachment are addressable; caller-supplied raw sessions
-or target attach commands are not admitted. Detaching the tab after every plan
+or target attach commands are not admitted. Detaching the tab after a plan
 detaches its children too; nothing is retained across actions except ref identity.
+
+### Focus holds
+
+Focus emulation ends with the debugger attachment. If every plan had its own, a
+background page would lose focus and become hidden after each plan, and get both
+back with the next one, the last time just before the input. Pages that load
+their data again on `focus` or `visibilitychange` then replace the element that
+was just checked. From revision 39 the plans of one click or typing call can
+share an attachment, so the page gets focus once:
+
+- `focus_hold:"begin"` attaches as usual. The adapter sends it with the plan that
+  only enables focus emulation. The settle wait after it counts every request
+  the page starts, instead of tolerating one that stays open.
+- `focus_hold:"keep"` runs on the kept attachment and keeps it further.
+- `focus_hold:"end"` runs on it too and detaches afterwards. The adapter sends it
+  with the call's last plan, the one with the press and release.
+
+A plan's `Fetch` guard, network watch, popup attribution and input marks end with
+that plan, as they do without a hold. Only the attachment, its child sessions and
+focus emulation stay. Every check still runs for each plan. A `keep` or `end`
+plan without a matching hold refuses as `fresh_read_required` before any command;
+it never attaches again, because that would change the page's focus after it was
+checked. The adapter may then start over with `begin`, once.
+
+A CDP error entry in the results does not end the hold, because the adapter looks
+for a replaced element in the same view of the page. A refused or cancelled plan
+does. So do a plan on that tab without `focus_hold`, `release_focus`, returning
+or withdrawing the tab, closing it, `close`, Goodbye, connection loss, and Chrome
+reporting the debugger detached. Another tab's plans do not, because agents can
+work side by side. `release_focus` is how the adapter ends a call that stopped
+between two plans; without it a hold ends after two seconds without a plan, and
+at the latest twenty seconds after the first one. No hold spans an approval card:
+the adapter has every approval before it sends `begin`.
 
 Frame-aware `DOM.getNodeForLocation` returns an additional `frame_point:{x,y}`
 in the resolved frame session's input coordinates. From revision 13, it uses
@@ -301,15 +343,18 @@ and fixed protocol message (for example `-32000`, "DOM agent hasn't been
 enabled"), which name the failure and carry no page content. Chrome's `data`
 field is dropped. A message over 200 characters or containing control
 characters, and any rejection that is not a CDP error object, becomes "Chrome
-debugger command failed". Cerebellum reports the failing method, code and
-message as the `detail` of its `cdp_error` refusal. Group/claim,
+debugger command failed"; one that says the debugger is gone becomes "The debugger
+was detached from the tab". Cerebellum reports the failing method, code and
+message as the `detail` of its `cdp_error` refusal, without addresses and quoted
+text other than Chrome's own names. If a command that the extension sent on its
+own fails while it sets up the navigation guard, the `cdp_error` refusal carries
+`command_error:{method,code,message}`. Group/claim,
 stale interaction, method allowlist and debugger-busy failures are **plan-level
 refusals**, never a successful result containing an error entry.
 
 ### Result references within one attachment
 
-To use a node/object resolved by an earlier command without keeping the debugger
-attached between plans, a parameter value may be
+To use a node/object resolved by an earlier command of the same plan, a parameter value may be
 `{"$result":<earlier zero-based command index>,"path":[<string or integer>,...]}`.
 It is substituted from that entry's `result` before dispatch. It cannot refer
 forward, traverse a prototype, or include other fields. For example:
@@ -602,7 +647,8 @@ const CHOOSE_OPTION = "function() { if (!(this instanceof HTMLOptionElement)) { 
 
 `Emulation.setFocusEmulationEnabled` emulates document focus for clicking and
 typing, not tab/window activation. A mouse gesture's plan enables it before the
-press/release pair; the debugger detaches between plans. `DOM.focus` focuses the typed element;
+press/release pair. The debugger detaches between plans unless a focus hold keeps
+it. `DOM.focus` focuses the typed element;
 both methods are input-guarded. The browser adapter's `scroll` action is also a
 `cdp` plan, not a separate extension action: a ref scroll sends
 `DOM.scrollIntoViewIfNeeded` for that node in its verified frame, and a page
@@ -842,12 +888,11 @@ Plan refusals use the bridge's `refused` message. Its `reason` string encodes JS
 `{"reason":<machine reason>,"remedy":<human remedy>,...}`. `remedy` is present only
 when it says more than the reason: for every other reason cerebellum has one text
 in `crates/cerebellum/src/tool_result/refusal_text.rs`, and a test fails for a reason
-without one. Two reasons name their cause as one fixed word, never as Chrome's own
-text: `cdp_error` carries `cdp_cause` (the words are in `cdp-cause.mjs`; a failed plan
-command carries the same word as `cause` beside its `code` and `message`, and an
-`extension_error` that comes from Chrome carries `cdp_cause` too), and `cancelled`
-carries `cancel_cause` when an event ended the plan: `tab_closed`, `tab_left_group`,
-`tab_replaced`, `debugging_ended_by_person`, `debugger_detached` or `tabs_released`.
+without one. `cancelled` names the event that ended the plan as `cancel_cause`, if
+it is known: `tab_closed`, `tab_left_group`, `tab_replaced`,
+`debugging_ended_by_person`, `debugger_detached` or `tabs_released`. An
+`extension_error` from a command that the extension sent on its own carries
+`command_error`, like `cdp_error`.
 The enclosing terminal frame carries prior-input and detach
 metadata; partial results are never returned on a plan refusal.
 
@@ -889,4 +934,5 @@ The complete escaped native JSON envelope must fit 1 MiB. Larger results use
 UTF-8 data, are split at Unicode scalar boundaries, and their **escaped envelope**
 is checked against 1 MiB too. Aggregate result JSON is at most 16 MiB. Transfer
 yields between chunks so Cancel/withdrawal can stop it; no partial reply is valid
-without reply_end. The debugger is detached before reply transfer.
+without reply_end. The debugger is detached before reply transfer, unless a focus
+hold keeps it.

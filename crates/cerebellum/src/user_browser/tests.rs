@@ -3,6 +3,7 @@ use super::*;
 pub(crate) mod click_regressions;
 mod press_key;
 mod prompts;
+mod redraw_on_focus;
 mod refusal_texts;
 mod release_tab;
 mod tool_call;
@@ -113,6 +114,7 @@ const CLEARED_TYPING: [&str; 6] = [
 #[derive(Default)]
 pub(crate) struct DoubleState {
     release: release_tab::Script,
+    redraw: redraw_on_focus::Script,
     settled: bool,
     attempted_navigation_after_click: Option<action_replies::BlockedNavigation>,
     click_landing: Option<String>,
@@ -499,7 +501,7 @@ impl Fixture {
                             },
                         });
                         let body = match result {
-                            Ok(_) if input && state.after_click.refusal.is_some() => state.after_click.refuse(&state),
+                            Ok(_) if input && state.after_click.refuses(&command) => state.after_click.refuse(&state),
                              Ok(_) if input && action_replies::blocked_by_policy(&state, &command) =>
                                  action_replies::blocked_reply(&state),
                             Ok(_) if input && state.observer_unavailable && state.observer_refusal_after_click => MessageBody::Refused {

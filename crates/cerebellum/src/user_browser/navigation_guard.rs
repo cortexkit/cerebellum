@@ -224,6 +224,12 @@ impl Context<'_> {
 }
 
 impl Policy {
+    /// Wait at most `ms` for the page to get quiet after this plan.
+    pub(super) fn settle_within(mut self, ms: u64) -> Self {
+        self.settle.ms = self.settle.ms.min(ms);
+        self
+    }
+
     /// Name what `site` lacked for a request this policy stopped.
     /// `blocked_reply` left the extension's level in the detail.
     pub(super) fn explain_block(&self, mut reply: Value) -> Value {

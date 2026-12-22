@@ -36,28 +36,6 @@ fn a_remedy_of_its_own_wins_over_the_table() {
 }
 
 #[test]
-fn a_chrome_failure_names_its_cause_and_never_chromes_own_text() {
-    let detail = |cause: &str| json!({"method":"DOM.getContentQuads", "code":-32000, "message":"private text", "cdp_cause":cause});
-    let text = told(refused("cdp_error", detail("element_gone")));
-    assert_eq!(
-        text,
-        "Refused.\nThe page changed, and this element isn't on it any more. Take a new snapshot and use a ref from it. The old ref won't work again.\nReason: cdp error."
-    );
-    // An older extension copy sends no cause, and a newer one can send a word
-    // this build doesn't know.
-    for detail in [
-        json!({"method":"DOM.focus", "code":-32000, "message":"private text"}),
-        detail("some_new_word"),
-    ] {
-        let text = told(refused("cdp_error", detail));
-        assert!(text.contains("names no cause we know"), "{text}");
-        assert!(text.contains("don't keep repeating it"), "{text}");
-        assert!(!text.contains("private text"), "{text}");
-        assert!(!text.contains("some_new_word"), "{text}");
-    }
-}
-
-#[test]
 fn a_stopped_call_says_what_stopped_it() {
     for (word, what, next) in CANCEL_CAUSES {
         let text = told(refused("cancelled", json!({"cancel_cause":word})));
@@ -137,9 +115,8 @@ fn an_ability_refusal_keeps_its_own_words() {
 /// its tools, so our own words for parts of this program mean nothing there.
 #[test]
 fn every_text_is_plain_and_ends_as_a_sentence() {
-    let causes = CDP_CAUSES
+    let causes = CANCEL_CAUSES
         .iter()
-        .chain(CANCEL_CAUSES)
         .flat_map(|(word, what, next)| [(*word, *what), (*word, *next)]);
     for (code, text) in TEXTS.iter().copied().chain(causes) {
         assert!(text.ends_with('.'), "{code}: {text}");

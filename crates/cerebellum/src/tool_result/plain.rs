@@ -418,6 +418,10 @@ fn detail_lines(detail: &Map<String, Value>, remedy: Option<&str>, lines: &mut V
     if let Some(reason) = text(detail, "reason") {
         lines.push(format!("Reason: {}.", words(reason)));
     }
+    if let (Some(method), Some(message)) = (text(detail, "method"), text(detail, "message")) {
+        let message = message.trim_end_matches('.');
+        lines.push(format!("Chrome rejected {method}: {message}."));
+    }
     if let Some(signal) = signal_line(detail) {
         lines.push(signal);
     }

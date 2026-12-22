@@ -1,5 +1,5 @@
 import { bounded, DEADLINES, Refusal, releaseUnconfirmed } from "./errors.mjs";
-import { cdpCause } from "./cdp-cause.mjs";
+import { debuggerError } from "./command-errors.mjs";
 import { NavigationBlock } from "./navigation-guard.mjs";
 import { EXTENSION_REVISION } from "./revision.mjs";
 
@@ -160,8 +160,8 @@ export class NativeBridge {
       let detail = error.detail ?? {};
       // Chrome can say what happened to the tab only after the plan has stopped.
       if (error.reason === "cancelled" && entry.state?.cancelCause) detail = { ...detail, cancel_cause: entry.state.cancelCause };
-      // An error without a reason comes from a Chrome call outside a plan step.
-      if (!error.reason) detail = { ...detail, cdp_cause: cdpCause(error) };
+      // An error without a reason comes from Chrome, outside the plan's own steps.
+      if (!error.reason && error.commandMethod) detail = { ...detail, command_error: { method: error.commandMethod, ...debuggerError(error) } };
       // Every refusal carries the contract revision, so cerebellum can tell a
       // refusal from a mismatched extension apart from an ordinary one.
       this.post(entry, { type: "refused", reason: JSON.stringify({ reason: error.reason ?? "extension_error", ...detail, extension_revision: EXTENSION_REVISION }), input_dispatched: entry.state?.input ?? false, detached: error.detached !== false });

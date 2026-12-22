@@ -1451,6 +1451,10 @@ where
                 return reply;
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Some(reply) = super::keystrokes::key_refusal(refusal, bracket, _chord) {
+            return reply;
+        }
         super::keystrokes::dispatch_refusal_reply(refusal, bracket)
     }
 

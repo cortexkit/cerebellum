@@ -12,6 +12,14 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(2);
 const QUIET: Duration = Duration::from_millis(cerebellum::budgets::LATE_ACTIVATION_WATCH_MS + 100);
 const TYPE_CHARS: usize = 240;
 const DRAG_POSTS: u64 = 3;
+/// How long the ruler may take to appear in a read after its press.
+const RULER_LIMIT: Duration = Duration::from_secs(3);
+const REPORT_BYTES: usize = 300;
+/// After a restore that took too long, the module measures the next one only
+/// once a minute, and refuses a picture that needs the front until then. This
+/// leaves room for two such measurements.
+pub(super) const PICTURE_WAIT: Duration = Duration::from_secs(150);
+const PICTURE_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(super) fn large_document() -> String {
     let paragraph = "A scratch paragraph created for the TextEdit change-report check.\\par\n";
@@ -54,7 +62,7 @@ fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
-fn reply_evidence(reply: &Value) -> Value {
+pub(super) fn reply_evidence(reply: &Value) -> Value {
     json!({
         "outcome": reply["outcome"], "reason": reply["reason"],
         "effect_status": reply["effect_status"], "posts_returned": reply["posts_returned"],
@@ -83,6 +91,26 @@ fn cancelled_midstream(reply: &Value, full_posts: u64) -> bool {
         && reply["posts_returned"]
             .as_u64()
             .is_some_and(|posts| (1..full_posts).contains(&posts))
+}
+
+/// A typing call that ended as stopped, with `chars` of the text in the
+/// document. A stop after the first key event can't say what the application
+/// received, so its outcome is unknown and its remedy gives the count.
+fn cancelled_typing(reply: &Value, chars: usize) -> bool {
+    if reply["outcome"] == "cancelled" {
+        return chars == 0 && reply["posts_returned"].as_u64().unwrap_or(0) == 0;
+    }
+    let sent = reply["remedy"].as_str().and_then(|remedy| {
+        let (_, rest) = remedy.split_once("was stopped after ")?;
+        let (count, rest) = rest.split_once(' ')?;
+        rest.starts_with("key event").then_some(())?;
+        count.parse::<usize>().ok()
+    });
+    reply["outcome"] == "dispatch_outcome_unknown"
+        && reply["detail"]["reason"] == "cancelled"
+        && reply["detail"]["held_state"] == "none_held"
+        && sent.is_some_and(|sent| (1..2 * TYPE_CHARS).contains(&sent))
+        && chars < TYPE_CHARS
 }
 
 fn finish_cancel(witnessed: bool, confirmed: bool, released: bool) -> i32 {
@@ -132,8 +160,7 @@ pub(super) async fn cancel_type<F: Future<Output = Value>>(
     );
     finish_cancel(
         at_cancel.is_some(),
-        cancelled_midstream(&reply, 2 * TYPE_CHARS as u64)
-            && final_length.is_some_and(|len| (1..TYPE_CHARS).contains(&len)),
+        final_length.is_some_and(|chars| cancelled_typing(&reply, chars)),
         clear(&after),
     )
 }
@@ -163,6 +190,48 @@ impl PointerImage {
     fn click(&self) -> Value {
         json!({"image_id": self.id, "x": self.width / 2, "y": self.height / 2})
     }
+}
+
+/// Wait for a picture of the scratch window that shows it, asking at most every
+/// [`PICTURE_INTERVAL`]. `None` when none came or the desk changed.
+pub(super) async fn first_picture<F: Future<Output = Value>>(
+    safe_to_start: impl Fn() -> bool,
+    call: impl Fn(Value) -> F,
+) -> Option<PointerImage> {
+    let started = tokio::time::Instant::now();
+    // macOS 27 keeps a clear Dock window over the display, and then a picture
+    // of an app in the background needs the app in front for a moment. An agent
+    // gets its picture the same way.
+    let mut bring_to_front = false;
+    let mut refusals: Vec<Value> = Vec::new();
+    while safe_to_start() && started.elapsed() <= PICTURE_WAIT {
+        let asked = tokio::time::Instant::now();
+        let reply = call(
+            json!({"target": TARGET, "include_image": true, "bring_to_front": bring_to_front}),
+        )
+        .await;
+        if let Some(image) = PointerImage::from_reply(&reply) {
+            return Some(image);
+        }
+        let unavailable = &reply["image_unavailable"]["reason"];
+        bring_to_front = unavailable == "window_covered_may_be_stale";
+        let refusal = json!({
+            "outcome": reply["outcome"], "reason": reply["reason"],
+            "image_unavailable": unavailable,
+            "not_fronted_reason": reply["fronting"]["not_fronted_reason"],
+            "width": reply["image"]["width_px"], "height": reply["image"]["height_px"],
+        });
+        if !refusals.contains(&refusal) {
+            println!("Picture refused after {:?}: {refusal}", started.elapsed());
+            refusals.push(refusal);
+        }
+        tokio::time::sleep_until(asked + PICTURE_INTERVAL).await;
+    }
+    eprintln!(
+        "UNMEASURABLE: no visible image of the owned scratch window after {:?}",
+        started.elapsed()
+    );
+    None
 }
 
 pub(super) async fn cancel_drag<F: Future<Output = Value>>(
@@ -202,7 +271,7 @@ pub(super) async fn cancel_drag<F: Future<Output = Value>>(
     )
 }
 
-fn control_id(outline: &str, role: &str, title: &str) -> Option<String> {
+pub(super) fn control_id(outline: &str, role: &str, title: &str) -> Option<String> {
     let mut ids = outline.lines().filter_map(|line| {
         let (id, description) = line.trim_start().split_once(' ')?;
         let label = description.strip_prefix(role)?.strip_prefix(' ')?;
@@ -331,6 +400,37 @@ async fn hidden_ruler_baseline<F: Future<Output = Value>>(
     Some((id, before))
 }
 
+/// The first bytes of a report, whole characters only.
+fn report_start(reply: &Value) -> Option<&str> {
+    let text = reply["state_text"].as_str()?;
+    let mut end = text.len().min(REPORT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(&text[..end])
+}
+
+/// How long after `pressed` the ruler was first in a read, and which read that
+/// was: the press's own, or one of the reads that follow it at once.
+async fn ruler_first_seen<F: Future<Output = Value>>(
+    pressed: tokio::time::Instant,
+    press: &Value,
+    safe_to_start: &impl Fn() -> bool,
+    call: &impl Fn(&'static str, Value) -> F,
+) -> Value {
+    if ruler_element(press).is_some() {
+        return json!({"ms": millis(pressed.elapsed()), "read": "press_report"});
+    }
+    while pressed.elapsed() < RULER_LIMIT && safe_to_start() {
+        let read = call("computer.read_state", json!({"target": TARGET})).await;
+        if ruler_element(&read).is_some() {
+            return json!({"ms": millis(pressed.elapsed()), "read": "read_state"});
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Value::Null
+}
+
 pub(super) async fn fronted_press<F: Future<Output = Value>>(
     pid: u32,
     safe_to_start: impl Fn() -> bool,
@@ -344,11 +444,14 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
         return 2;
     }
     let _ = cerebellum::desk_probe::take_fronting_timings();
+    let pressed = tokio::time::Instant::now();
     let press = call(
         "computer.press_element",
         json!({"target": TARGET, "element_id": id}),
     )
     .await;
+    let press_call_ms = millis(pressed.elapsed());
+    let first_seen = ruler_first_seen(pressed, &press, &safe_to_start, &call).await;
     tokio::time::sleep(QUIET).await;
     let front = take_timing(pid);
     if !safe_to_start() {
@@ -370,6 +473,8 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
             "report_truncation": press["truncation"], "baseline_lines": read_state_outline(&before).map(|s| s.lines().count()),
             "ruler_in_press_report": ruler_in_report, "ruler_in_complete_followup": full_effect,
             "followup_outcome": after["outcome"], "followup_ruler_element": ruler_element(&after),
+            "press_call_ms": press_call_ms, "ruler_first_seen": first_seen,
+            "report_start": report_start(&press),
         })
     );
     if front_ms.is_none() || press["outcome"] != "completed" || !full_effect {
@@ -558,6 +663,91 @@ mod tests {
             );
         }
         assert!(!cancelled_midstream(&json!({"outcome": "cancelled"}), 3));
+    }
+
+    #[test]
+    fn a_stopped_typing_call_counts_its_key_events_or_sent_none() {
+        let stopped = |sent: &str| {
+            json!({
+                "outcome": "dispatch_outcome_unknown",
+                "detail": {"reason": "cancelled", "held_state": "none_held"},
+                "remedy": format!("The typing was stopped {sent}, counting presses and releases."),
+            })
+        };
+        assert!(cancelled_typing(
+            &stopped("after 14 key events were sent"),
+            7
+        ));
+        assert!(cancelled_typing(&stopped("after 1 key event was sent"), 0));
+        for (reply, chars) in [
+            (stopped("after 14 key events were sent"), TYPE_CHARS),
+            (stopped("after 480 key events were sent"), 7),
+            (stopped("before any key event was sent"), 0),
+            (json!({"outcome": "dispatch_outcome_unknown"}), 7),
+            (json!({"outcome": "completed"}), 7),
+            (json!({"outcome": "cancelled"}), 7),
+            (json!({"outcome": "cancelled", "posts_returned": 14}), 0),
+        ] {
+            assert!(!cancelled_typing(&reply, chars), "{reply} {chars}");
+        }
+        for (field, value) in [("reason", "expired"), ("held_state", "unknown")] {
+            let mut reply = stopped("after 14 key events were sent");
+            reply["detail"][field] = json!(value);
+            assert!(!cancelled_typing(&reply, 7), "{reply}");
+        }
+        assert!(cancelled_typing(&json!({"outcome": "cancelled"}), 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_picture_is_asked_for_every_five_seconds() {
+        let picture = json!({"outcome": "completed",
+            "image": {"image_id": "i1", "width_px": 400, "height_px": 400}});
+        let covered = json!({"outcome": "completed",
+            "image_unavailable": {"reason": "window_covered_may_be_stale"}});
+        let asked = std::cell::RefCell::new(Vec::new());
+        let started = tokio::time::Instant::now();
+        let image = first_picture(
+            || true,
+            |arguments| {
+                let mut asked = asked.borrow_mut();
+                asked.push((
+                    started.elapsed().as_secs(),
+                    arguments["bring_to_front"] == true,
+                ));
+                std::future::ready(if asked.len() == 14 {
+                    picture.clone()
+                } else {
+                    covered.clone()
+                })
+            },
+        )
+        .await;
+        assert_eq!(image.map(|image| image.id).as_deref(), Some("i1"));
+        assert_eq!(asked.borrow()[..3], [(0, false), (5, true), (10, true)]);
+        assert_eq!(asked.borrow()[13], (65, true));
+
+        let started = tokio::time::Instant::now();
+        assert!(
+            first_picture(|| true, |_| std::future::ready(covered.clone()))
+                .await
+                .is_none()
+        );
+        assert!(started.elapsed() >= PICTURE_WAIT);
+        assert!(
+            first_picture(|| false, |_| std::future::ready(picture.clone()))
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_report_starts_with_whole_characters() {
+        let text = format!("{}é and more", "x".repeat(REPORT_BYTES - 1));
+        assert_eq!(
+            report_start(&json!({"state_text": text})),
+            Some("x".repeat(REPORT_BYTES - 1).as_str())
+        );
+        assert_eq!(report_start(&json!({"state_text": "short"})), Some("short"));
     }
 
     #[tokio::test(start_paused = true)]

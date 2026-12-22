@@ -69,17 +69,34 @@ fn a_named_cause_reaches_the_agent_as_words_and_other_text_never_does() {
     );
 
     let reply = refused(
-        json!({"reason":"cdp_error","cdp_cause":"tab_closed"}),
-        false,
-    );
-    assert_eq!(reply["detail"], json!({"cdp_cause":"tab_closed"}));
-    assert!(told(&reply).contains("The tab was closed"), "{reply}");
-
-    let reply = refused(
-        json!({"reason":"cdp_error","cdp_cause":"https://private.example/"}),
+        json!({"reason":"cancelled","cancel_cause":"https://private.example/"}),
         false,
     );
     assert!(!reply.to_string().contains("private"), "{reply}");
+    assert!(
+        told(&reply).contains("stopped before it finished"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn a_command_the_extension_sent_itself_is_named_with_a_next_step() {
+    let error = json!({"method":"Target.setAutoAttach","code":-32000,"message":"Not allowed"});
+    for reason in ["cdp_error", "extension_error"] {
+        let reply = refused(json!({"reason":reason,"command_error":error}), false);
+        let text = told(&reply);
+        assert!(
+            text.contains("Chrome rejected Target.setAutoAttach: Not allowed."),
+            "{text}"
+        );
+        assert!(
+            text.contains("tell the person") || text.contains("ask the person"),
+            "{text}"
+        );
+    }
+    // Nothing is known about the command in a bare refusal.
+    let text = told(&refused(json!({"reason":"cdp_error"}), false));
+    assert!(text.contains(CDP_ERROR_REMEDY), "{text}");
 }
 
 #[test]

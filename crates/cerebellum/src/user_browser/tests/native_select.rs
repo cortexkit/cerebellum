@@ -43,7 +43,7 @@ fn fixture() -> Fixture {
     fixture
 }
 
-fn configure_select(fixture: &Fixture) {
+pub(super) fn configure_select(fixture: &Fixture) {
     let mut state = fixture.state.lock().unwrap();
     state.top_level_only = true;
     state.dom_override = Some(json!({"nodes":[
@@ -59,7 +59,7 @@ fn configure_select(fixture: &Fixture) {
     ]}));
 }
 
-async fn prepare(fixture: &Fixture) -> (String, Value, Value) {
+pub(super) async fn prepare(fixture: &Fixture) -> (String, Value, Value) {
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");

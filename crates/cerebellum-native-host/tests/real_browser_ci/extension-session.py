@@ -4,6 +4,7 @@
 import base64
 import contextlib
 import ctypes
+from functools import partial
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -427,6 +428,22 @@ def drive_tab_return(call, root, base, exited):
     finally:
         call("Target.detachFromTarget", {"sessionId": worker})
     (root / "tab-return-verified").touch()
+    print("Real Chrome returned only the requested handed tab.", flush=True)
+
+
+def drive_discarded_tabs(call, root, site, exited):
+    from discarded_tabs import CASES, drive
+
+    base, requests = site
+    # The extension's worker runs once a plan of the listener has been answered.
+    wait_for("signed listener to open its first tab", (root / f"discard-{CASES[0]}-opened").exists, exited, 45)
+    worker = attach_target(call, fixture_target(call, "service_worker",
+                                                f"chrome-extension://{EXTENSION_ID}/service-worker.mjs"))
+    try:
+        drive(root, base, requests, exited, wait_for=wait_for,
+              evaluate=lambda expression: evaluate(call, worker, expression))
+    finally:
+        call("Target.detachFromTarget", {"sessionId": worker})
 
 
 def report_open_tab_error(call):
@@ -930,11 +947,11 @@ def own_style_control(call, url, exited):
         call("Target.closeTarget", {"targetId": target})
 
 
-def exercise(browser, method, root, env, profile, extension, listener, navigation, peer_url, *, tab_return_url=None):
+def exercise(browser, method, root, env, profile, extension, listener, navigation, peer_url, *, drive=None, chrome_args=()):
     download_url = None if WINDOWS else peer_url
     # Serve ck-peer.example.net and 127.0.0.1 from the same disposable local fixture.
     args = [str(browser), f"--user-data-dir={profile}", "--site-per-process",
-            "--host-resolver-rules=MAP ck-peer.example.net 127.0.0.1", "--no-proxy-server"]
+            "--host-resolver-rules=MAP ck-peer.example.net 127.0.0.1", "--no-proxy-server", *chrome_args]
     if WINDOWS:
         args.extend(["--enable-logging=stderr", "--no-first-run"])
     with contextlib.ExitStack() as stack:
@@ -982,17 +999,16 @@ def exercise(browser, method, root, env, profile, extension, listener, navigatio
             if refusal.exists() and refusal.stat().st_size:
                 raise RuntimeError("native host refused its real browser parent; see parent-refusal.json")
 
-        if tab_return_url is not None:
+        if drive is not None:
             def listener_finished():
                 check_refusal()
                 return listener.poll() is not None
 
-            drive_tab_return(call, root, tab_return_url, lambda: listener_finished() or exited())
-            wait_for("signed tab return listener to finish", listener_finished, exited, 15)
-            assert listener.returncode == 0, f"signed tab return listener exited with {listener.returncode}"
+            drive(call, root, exited=lambda: listener_finished() or exited())
+            wait_for("signed listener to finish", listener_finished, exited, 15)
+            assert listener.returncode == 0, f"signed listener exited with {listener.returncode}"
             if WINDOWS:
                 assert_windows_stdio(root / "windows-stdio.json", pid)
-            print("Real Chrome returned only the requested handed tab.", flush=True)
             return
 
         trace = None
@@ -1070,7 +1086,7 @@ def private_folder(path):
     return path
 
 
-def fixture(browser, method, signer, host_image, listener_image, extension, root, *, tab_return_only=False):
+def fixture(browser, method, signer, host_image, listener_image, extension, root, *, session="real"):
     from navigation_site import navigation_site
 
     check_extension_key(extension)
@@ -1153,12 +1169,25 @@ fixture.bridge.refuse = (entry, error) => {
     with contextlib.ExitStack() as stack:
         stack.enter_context(registration(host, env, manifest))
         log = stack.enter_context((root / "listener.log").open("wb"))
-        navigation = peer_url = tab_return_url = None
-        if tab_return_only:
+        navigation = peer_url = drive = None
+        chrome_args = []
+        for name in ("CK_BRIDGE_CI_TAB_RETURN_URL", "CK_BRIDGE_CI_DISCARD_URL"):
+            listener_env.pop(name, None)
+        if session == "return":
             tab_return_url = stack.enter_context(tab_return_site())
             listener_env["CK_BRIDGE_CI_TAB_RETURN_URL"] = tab_return_url
+            drive = partial(drive_tab_return, base=tab_return_url)
+        elif session in ("discard", "discard-in-place"):
+            from discarded_tabs import discard_site
+
+            site = stack.enter_context(discard_site())
+            listener_env["CK_BRIDGE_CI_DISCARD_URL"] = site[0]
+            drive = partial(drive_discarded_tabs, site=site)
+            if session == "discard-in-place":
+                # Chrome is moving to discards that keep the tab and its id. A
+                # version without this feature ignores the name.
+                chrome_args.append("--enable-features=WebContentsDiscard")
         else:
-            listener_env.pop("CK_BRIDGE_CI_TAB_RETURN_URL", None)
             navigation = stack.enter_context(navigation_site(root))
             peer_url = stack.enter_context(download_site(root))
             listener_env["CK_BRIDGE_CI_NAVIGATION_URL"], listener_env["CK_BRIDGE_CI_NAVIGATION_DENIED"] = navigation
@@ -1178,7 +1207,7 @@ fixture.bridge.refuse = (entry, error) => {
                 wait_for("signed listener to bind", (root / "listener-ready").exists,
                          lambda: child.poll() is not None, 15)
                 exercise(browser, method, root, browser_env, profile, extension, child, navigation, peer_url,
-                         tab_return_url=tab_return_url)
+                         drive=drive, chrome_args=chrome_args)
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -1287,11 +1316,11 @@ def main(args):
         assert os.geteuid() != 0 and os.environ.get("DISPLAY"), "use an unprivileged user under Xvfb"
     base = os.environ["RUNNER_TEMP"] if WINDOWS else "/tmp"
     # Navigation guards and input observations must not share a profile,
-    # extension worker, or listener with the single-tab return scenario.
-    for tab_return_only in (False, True):
-        root = Path(tempfile.mkdtemp(prefix="ck-return-" if tab_return_only else "ck-real-", dir=base))
+    # extension worker, or listener with the tab return and discard scenarios.
+    for session in ("real", "return", "discard", "discard-in-place"):
+        root = Path(tempfile.mkdtemp(prefix=f"ck-{session}-", dir=base))
         try:
-            fixture(browser, method, signer, host, listener, extension, root, tab_return_only=tab_return_only)
+            fixture(browser, method, signer, host, listener, extension, root, session=session)
         except Exception:
             print_evidence(root)
             raise
