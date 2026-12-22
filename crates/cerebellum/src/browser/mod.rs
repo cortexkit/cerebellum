@@ -5161,10 +5161,10 @@ pub(crate) fn user_browser_result_schema(action: &str) -> Value {
                     // A cdp_error refusal names the rejected plan command and
                     // Chrome's fixed error code and message, never page text.
                     // cdp_cause is the extension's fixed word for that answer.
-                    closed_object(json!({"method":string_schema(),"step":string_schema(),"code":integer_schema(),"message":string_schema(),"cdp_cause":string_schema()}), &["method","code","message"]),
+                    closed_object(json!({"method":string_schema(),"step":string_schema(),"code":integer_schema(),"message":string_schema(),"cdp_cause":enum_schema(&refusal_text::cause_words("cdp_cause"))}), &["method","code","message"]),
                     // Which event ended a call, in the extension's fixed words.
-                    closed_object(json!({"cdp_cause":string_schema()}), &["cdp_cause"]),
-                    closed_object(json!({"cancel_cause":string_schema()}), &["cancel_cause"]),
+                    closed_object(json!({"cdp_cause":enum_schema(&refusal_text::cause_words("cdp_cause"))}), &["cdp_cause"]),
+                    closed_object(json!({"cancel_cause":enum_schema(&refusal_text::cause_words("cancel_cause"))}), &["cancel_cause"]),
                     // An extension_outdated or extension_newer refusal names
                     // the extension's contract revision (null when it sent
                     // none) and the one this build requires.

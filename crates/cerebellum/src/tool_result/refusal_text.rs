@@ -109,7 +109,7 @@ const TEXTS: &[(&str, &str)] = &[
     ("extension_origin_mismatch", UNVERIFIED_CONNECTOR),
 
     // Reading a page, and what a read still allows afterwards.
-    ("fresh_read_required", "This page must be read again before you can act on it: it changed, the person used it, or it wasn't read yet. Take a snapshot, then act on it."),
+    ("fresh_read_required", "You can only act on a page as you last read it. This one changed, was used by the person, or wasn't read yet. Take a snapshot, then act on it."),
     ("state_changed_by_person", PAGE_USED),
     ("interaction_epoch_changed", PAGE_USED),
     ("interaction_continuity_lost", "It couldn't be confirmed that the person left the page alone since your last read, so nothing more was sent. Take a new snapshot before you act."),
@@ -296,6 +296,21 @@ const CANCEL_CAUSES: &[(&str, &str, &str)] = &[
     ("debugger_detached", "Chrome ended this tool's connection to the tab during the call. That happens when the tab closes or goes to a page that extensions can't use.", "Call status to see whether the tab is still there, then take a snapshot. If that's refused too, stop and tell the person."),
     ("tabs_released", "Your tabs were given back during the call.", "Call status, then claim_tab for the tab you need."),
 ];
+
+/// The words a refusal's `detail` may name its cause with, under `cdp_cause` or
+/// `cancel_cause`.
+pub(crate) fn cause_words(key: &str) -> Vec<&'static str> {
+    let causes = match key {
+        "cdp_cause" => CDP_CAUSES,
+        "cancel_cause" => CANCEL_CAUSES,
+        _ => &[],
+    };
+    causes.iter().map(|(word, _, _)| *word).collect()
+}
+
+pub(crate) fn knows_cause(key: &str, word: &str) -> bool {
+    cause_words(key).contains(&word)
+}
 
 fn of<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     object.get(key).and_then(Value::as_str)

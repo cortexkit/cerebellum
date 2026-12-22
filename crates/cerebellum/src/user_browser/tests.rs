@@ -3,6 +3,7 @@ use super::*;
 pub(crate) mod click_regressions;
 mod press_key;
 mod prompts;
+mod refusal_texts;
 mod release_tab;
 mod tool_call;
 mod unconfirmed_read;

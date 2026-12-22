@@ -7,6 +7,7 @@
 //! interaction epoch; the extension rechecks it and group membership atomically
 //! before dispatch. No path in this adapter closes a tab or terminates Chrome.
 
+use crate::tool_result::refusal_text;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -1522,10 +1523,13 @@ fn decode_invocation(
         match serde_json::from_str::<Value>(&reason) {
             Ok(detail) if detail["reason"].as_str().is_some() => {
                 reply["reason"] = detail["reason"].clone();
-                // Which event ended the call, as one fixed word. Every word is
-                // checked on its way to text, so an unknown one says nothing.
+                // What ended the call, as one word. Only words from our own
+                // closed lists pass, so no page text can.
                 for key in ["cdp_cause", "cancel_cause"] {
-                    if let Some(word) = detail[key].as_str().filter(|word| fixed_word(word)) {
+                    if let Some(word) = detail[key]
+                        .as_str()
+                        .filter(|word| refusal_text::knows_cause(key, word))
+                    {
                         reply["detail"][key] = json!(word);
                     }
                 }
@@ -1535,7 +1539,7 @@ fn decode_invocation(
                     .as_str()
                     .filter(|remedy| *remedy != "read again")
                     .map(str::to_owned)
-                    .or_else(|| crate::tool_result::refusal_text::text(reply.as_object()?));
+                    .or_else(|| refusal_text::text(reply.as_object()?));
                 if let Some(remedy) = remedy {
                     reply["remedy"] = json!(remedy);
                 }
@@ -1750,19 +1754,13 @@ fn cdp_error_detail(method: &str, error: CdpError) -> Value {
         "Chrome debugger command failed".into()
     };
     let mut detail = json!({"method":method, "code":error.code, "message":message});
-    if let Some(cause) = error.cause.filter(|cause| fixed_word(cause)) {
+    if let Some(cause) = error
+        .cause
+        .filter(|cause| refusal_text::knows_cause("cdp_cause", cause))
+    {
         detail["cdp_cause"] = json!(cause);
     }
     detail
-}
-
-/// Whether the extension's `word` has the form of a fixed word, so that no
-/// page text or address can pass for one.
-fn fixed_word(word: &str) -> bool {
-    word.len() <= 40
-        && word
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
 }
 
 /// The flattened DOM read used to classify and re-verify input targets.

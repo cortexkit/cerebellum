@@ -1180,6 +1180,9 @@ pub(crate) const BROWSER_METADATA_FIELDS: &[&str] = &[
     // Names from a closed enum of classification record fields, never values.
     "detail.changed_fields.[]",
     "detail.cause",
+    // Words from two closed lists in `tool_result::refusal_text`.
+    "detail.cdp_cause",
+    "detail.cancel_cause",
     "detail.history_entry_changed",
     "detail.history_index_changed",
     "detail.history_length_changed",
