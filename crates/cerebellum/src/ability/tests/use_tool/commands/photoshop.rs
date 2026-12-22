@@ -3,8 +3,12 @@
 //! it asks before each request and gives up at the request's time limit.
 
 use super::*;
-use crate::photoshop_export::command::{
-    self, Automation, Ended, Photoshop, RequestError, RequestTime, Surroundings, Why,
+use crate::{
+    journal::call_records::{CallRecords, CallState, InMemoryCallRecordStorage, RETENTION},
+    photoshop_export::command::{
+        self, Automation, Ended, Moment, Photoshop, RequestError, RequestTime, Surroundings, Why,
+    },
+    TerminalCause,
 };
 use cerebellum_ability::{
     app_command::{CommandArgs, PhotoshopFormat},
@@ -15,9 +19,9 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, mpsc as blocking},
-    time::{Duration, Instant as Clock},
+    time::{Duration, Instant as Clock, SystemTime},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 const PLENTY: Duration = HANG_GUARD;
 const OPERATIONS: [&str; 2] = ["documents", "export"];
@@ -215,9 +219,7 @@ impl Photoshop for Copy {
     }
 }
 
-/// Width, height and size of a picture that reached the last step, and the
-/// file name it would get.
-type Finished = Vec<((u32, u32, u64), String)>;
+type Watch = Arc<dyn Fn(Moment) + Send + Sync>;
 
 struct Desk {
     f: Fixture,
@@ -226,7 +228,11 @@ struct Desk {
     /// The time each new call gets.
     time: Arc<Mutex<Duration>>,
     entered: Arc<AtomicUsize>,
-    finished: Arc<Mutex<Finished>>,
+    /// Looks at every export, and may hold it or let it crash.
+    watch: Arc<Mutex<Option<Watch>>>,
+    turn: Arc<Semaphore>,
+    /// The next worker, or the one that is running, panics.
+    lose_worker: Arc<Notify>,
 }
 
 fn desk(open: &[(i32, &str)]) -> Desk {
@@ -253,18 +259,21 @@ fn desk(open: &[(i32, &str)]) -> Desk {
     });
     let time = Arc::new(Mutex::new(PLENTY));
     let entered = Arc::new(AtomicUsize::new(0));
-    let finished = Arc::new(Mutex::new(Finished::new()));
+    let watch = Arc::new(Mutex::new(None::<Watch>));
+    let turn = Arc::new(Semaphore::new(1));
+    let lose_worker = Arc::new(Notify::new());
     let surroundings = Surroundings {
         temporary: person.join("temporary"),
         home: person.join("home"),
-        turn: Arc::new(Semaphore::new(1)),
+        turn: turn.clone(),
         time: PLENTY,
-        before_finish: Some(Arc::new({
-            let finished = finished.clone();
-            let alfonso = person.join("home/Pictures/Alfonso");
-            move |picture, name| {
-                assert_eq!(entries(&alfonso).len(), 1, "the staged picture");
-                finished.lock().unwrap().push((picture, name));
+        watch: Some(Arc::new({
+            let watch = watch.clone();
+            move |moment| {
+                let look = watch.lock().unwrap().clone();
+                if let Some(look) = look {
+                    look(moment);
+                }
             }
         })),
     };
@@ -275,6 +284,7 @@ fn desk(open: &[(i32, &str)]) -> Desk {
         &mut f,
         Arc::new({
             let (app, time, entered) = (app.clone(), time.clone(), entered.clone());
+            let lose_worker = lose_worker.clone();
             move |context, args| {
                 let copy = Copy(app.clone());
                 let find = move |_| match *copy.0.not_found.lock().unwrap() {
@@ -292,10 +302,14 @@ fn desk(open: &[(i32, &str)]) -> Desk {
                             time,
                             ..surroundings.clone()
                         };
+                        let lost = lose_worker.clone();
                         Box::pin(async move {
-                            Outcome::Photoshop(
-                                command::export(context, export, surroundings, find).await,
-                            )
+                            tokio::select! {
+                                answer = command::export(context, export, surroundings, find) => {
+                                    Outcome::Photoshop(answer)
+                                }
+                                () = lost.notified() => panic!("the worker is lost"),
+                            }
                         })
                     }
                     #[cfg(app_commands_reviewed)]
@@ -316,7 +330,9 @@ fn desk(open: &[(i32, &str)]) -> Desk {
         person,
         time,
         entered,
-        finished,
+        watch,
+        turn,
+        lose_worker,
     }
 }
 
@@ -340,11 +356,18 @@ fn entries(folder: &Path) -> Vec<PathBuf> {
 }
 
 fn request(action: &str, input: &Value) -> String {
-    json!({
+    keyed_request(action, input, None)
+}
+
+fn keyed_request(action: &str, input: &Value, key: Option<&str>) -> String {
+    let mut request = json!({
         "name": ABILITY_USE,
         "arguments": {"ability": PHOTOSHOP_EXPORT, "action": action, "input": input},
-    })
-    .to_string()
+    });
+    if let Some(key) = key {
+        request["call_key"] = json!(key);
+    }
+    request.to_string()
 }
 
 /// The input of `documents`, and of an `export` whose first request reads the
@@ -369,16 +392,58 @@ impl Desk {
         self.call("documents", json!({})).await["result"].clone()
     }
 
+    async fn keyed_export(&self, key: &str, input: Value) -> Value {
+        let request = keyed_request("export", &input, Some(key));
+        wire_call(&self.f, request).await.1
+    }
+
     /// Start a call and leave it running. Its reply arrives at the receiver.
     async fn start(&self, corr: u64, action: &str) -> mpsc::Receiver<Frame> {
+        self.start_keyed(corr, action, None).await
+    }
+
+    async fn start_keyed(
+        &self,
+        corr: u64,
+        action: &str,
+        key: Option<&str>,
+    ) -> mpsc::Receiver<Frame> {
         let entered = self.entered.load(Ordering::SeqCst);
         let (writer, outgoing) = mpsc::channel(8);
-        let frame = raw(CHANNEL, corr, request(action, &input(action)));
+        let frame = raw(CHANNEL, corr, keyed_request(action, &input(action), key));
         crate::handle_frame_for_test(frame, &writer, &self.f.planes)
             .await
             .unwrap();
         until(async || self.entered.load(Ordering::SeqCst) > entered).await;
         outgoing
+    }
+
+    /// Start a call that has its own, earlier deadline. The task ends when the
+    /// call and its worker have.
+    fn start_until(
+        &self,
+        action: &str,
+        end: Instant,
+    ) -> (mpsc::Receiver<Frame>, tokio::task::JoinHandle<()>) {
+        let frame = raw(CHANNEL, 7, request(action, &input(action)));
+        let terminal = Arc::new(TerminalArbiter::new(frame.clone()));
+        let planes = self.f.planes.clone();
+        let cancellation = planes.cancellations.register((CHANNEL, 1, 7));
+        let guard = Arc::new(planes.health.enter_request());
+        let (proxy, frames) = mpsc::channel(8);
+        let (writer, outgoing) = mpsc::channel(8);
+        let route = tokio::spawn(crate::run_arbitrated_route(
+            async move { crate::handle_keyed_tool_request(frame, &proxy, &planes).await },
+            frames,
+            writer,
+            self.f.planes.clone(),
+            cancellation,
+            guard,
+            terminal,
+            end,
+            end,
+        ));
+        (outgoing, route)
     }
 
     /// The outcomes in the journal once `calls` workers have ended.
@@ -392,6 +457,26 @@ impl Desk {
 
     fn alfonso(&self) -> PathBuf {
         self.person.join("home/Pictures/Alfonso")
+    }
+
+    /// The names in Pictures › Alfonso, the staging files included.
+    fn pictures(&self) -> Vec<String> {
+        if !self.alfonso().exists() {
+            return Vec::new();
+        }
+        let mut names: Vec<_> = entries(&self.alfonso())
+            .iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The `result` of an export that saved the test picture under this name.
+    fn saved(&self, name: &str) -> Value {
+        let file = self.alfonso().join(name);
+        assert_eq!(std::fs::read(&file).unwrap(), self.app.picture);
+        json!({"file": file, "width": 3, "height": 2, "bytes": self.app.picture.len()})
     }
 
     fn private_folders(&self) -> Vec<PathBuf> {
@@ -411,6 +496,65 @@ impl Desk {
             Act::Answer
         });
         (at_export, release)
+    }
+
+    fn watch(&self, look: impl Fn(Moment) + Send + Sync + 'static) {
+        *self.watch.lock().unwrap() = Some(Arc::new(look));
+    }
+
+    /// Hold the next export at this moment until the returned sender is
+    /// dropped.
+    fn hold_at(&self, moment: Moment) -> (blocking::Receiver<()>, blocking::Sender<()>) {
+        let (reached, at_moment) = blocking::channel();
+        let (release, held) = blocking::channel::<()>();
+        let held = Mutex::new(Some(held));
+        self.watch(move |now| {
+            if now == moment {
+                if let Some(held) = held.lock().unwrap().take() {
+                    let _ = reached.send(());
+                    let _ = held.recv_timeout(HANG_GUARD);
+                }
+            }
+        });
+        (at_moment, release)
+    }
+
+    /// End the running call 7. `time` waits for the end of the export's time.
+    async fn end(&self, cause: &str) {
+        let planes = &self.f.planes;
+        match cause {
+            "permission" => {
+                let revoked = self.f.store().revoke(AGENT, PHOTOSHOP_EXPORT);
+                revoked.unwrap().unwrap();
+            }
+            "stop" => planes.cancellations.get((CHANNEL, 1, 7)).unwrap().cancel(),
+            "connection" => {
+                drop(planes.routes.remove(CHANNEL, 1).unwrap());
+                planes.cancellations.cancel_route(CHANNEL, 1);
+            }
+            "time" => {
+                let deadline = self.app.sent.lock().unwrap()[0].1.deadline;
+                tokio::time::sleep_until(deadline.into()).await;
+            }
+            _ => panic!("{cause}"),
+        }
+    }
+
+    /// Wait until no export is doing file work.
+    async fn file_work_ended(&self) {
+        until(async || self.turn.available_permits() == 1).await;
+    }
+
+    /// Keep the call records in the returned storage.
+    fn keep_records(&mut self) -> InMemoryCallRecordStorage {
+        let storage = InMemoryCallRecordStorage::new();
+        self.open_records(&storage, crate::wall_clock_ms());
+        storage
+    }
+
+    fn open_records(&mut self, storage: &InMemoryCallRecordStorage, now_ms: u64) {
+        let records = CallRecords::open(Box::new(storage.clone()), now_ms);
+        self.f.planes.calls = Arc::new(records);
     }
 }
 
@@ -488,7 +632,7 @@ async fn at_most_fifty_documents_are_listed_and_a_closed_one_is_not_replaced() {
 }
 
 #[tokio::test]
-async fn an_export_names_its_document_by_number_and_reaches_the_last_step() {
+async fn an_export_names_its_document_by_number_and_answers_with_the_saved_file() {
     let desk = desk(&[(4, "cover.psd"), (5, "cover.psd")]);
     let app = Arc::downgrade(&desk.app);
     desk.app.on_request(move |sent| {
@@ -505,18 +649,9 @@ async fn an_export_names_its_document_by_number_and_reaches_the_last_step() {
             "a.b.png",
         ),
     ] {
-        // Nothing publishes a picture yet, so even a complete one is refused.
-        assert_eq!(
-            desk.call("export", input).await,
-            json!({"outcome": "internal_error"})
-        );
-        let size = desk.app.picture.len() as u64;
-        assert_eq!(
-            *desk.finished.lock().unwrap(),
-            [((3, 2, size), first_name.to_owned())]
-        );
-        desk.finished.lock().unwrap().clear();
-        assert!(entries(&desk.alfonso()).is_empty());
+        let reply = desk.call("export", input).await;
+        assert_eq!(reply["result"], desk.saved(first_name), "{reply}");
+        assert!(reply.get("effect_status").is_none());
         assert!(desk.private_folders().is_empty());
     }
     assert_eq!(
@@ -524,6 +659,7 @@ async fn an_export_names_its_document_by_number_and_reaches_the_last_step() {
         [Name(5), Export(5, PNG), Export(5, PNG)],
         "the name is read only if none is given"
     );
+    assert_eq!(desk.pictures(), ["a.b.png", "cover.png"]);
 }
 
 #[tokio::test]
@@ -586,7 +722,6 @@ async fn nothing_more_is_sent_or_written_once_the_call_may_not_go_on() {
                 assert_eq!(desk.app.sent(), requests[..=at], "{case}");
                 assert!(!desk.alfonso().exists(), "{case}");
                 assert!(desk.private_folders().is_empty(), "{case}");
-                assert!(desk.finished.lock().unwrap().is_empty(), "{case}");
             }
         }
     }
@@ -754,8 +889,7 @@ async fn an_undecided_permission_gives_the_first_request_the_rest_of_the_time() 
             Act::Answer
         });
         let reply = desk.call(action, input(action)).await;
-        let complete = action == "documents" || !desk.finished.lock().unwrap().is_empty();
-        assert!(complete, "{reply}");
+        assert!(reply.get("result").is_some(), "{reply}");
         let sent = desk.app.sent.lock().unwrap();
         let asked: Vec<_> = sent
             .iter()
@@ -915,10 +1049,9 @@ async fn a_second_export_waits_and_nothing_else_does() {
     }
 
     drop(release);
-    for outgoing in [&mut first, &mut second] {
-        assert_eq!(receive(outgoing).await.1["outcome"], "internal_error");
+    for (outgoing, name) in [(&mut first, "cover.png"), (&mut second, "cover 2.png")] {
+        assert_eq!(receive(outgoing).await.1["result"], desk.saved(name));
     }
-    assert_eq!(desk.finished.lock().unwrap().len(), 2);
     assert_eq!(desk.app.sent(), [&one[..], &listed, &one].concat());
     let folders = desk.app.folders.lock().unwrap();
     assert_ne!(folders[0], folders[1]);
@@ -930,7 +1063,7 @@ const MAIL: &str = r#"{"from":"From@example.net","to":["test@example.com"],"subj
 #[tokio::test]
 async fn an_export_that_ends_while_it_waits_asks_nothing() {
     for (cause, outcomes) in [
-        ("stop", ["cancelled", "internal_error"]),
+        ("stop", ["cancelled", "ok"]),
         // The export that runs has the same permission.
         ("permission", ["withdrawn", "withdrawn"]),
     ] {
@@ -989,18 +1122,32 @@ async fn what_photoshop_does_after_the_time_limit_changes_nothing() {
 
     // The system call is still blocked, and the next export has the turn.
     desk.give(PLENTY);
-    desk.call("export", input("export")).await;
-    assert_eq!(desk.finished.lock().unwrap().len(), 1);
+    let reply = desk.call("export", input("export")).await;
+    assert_eq!(reply["result"], desk.saved("cover.png"));
     assert_eq!(desk.private_folders(), old, "the new folder is gone");
 
     let sent = desk.app.sent();
     drop(release);
     reached(written).await;
     assert_eq!(desk.app.sent(), sent);
-    assert_eq!(desk.finished.lock().unwrap().len(), 1);
-    assert!(entries(&desk.alfonso()).is_empty());
+    assert_eq!(desk.pictures(), ["cover.png"]);
     assert_eq!(desk.private_folders(), old);
-    assert_eq!(desk.outcomes(2).await, ["expired", "internal_error"]);
+    assert_eq!(desk.outcomes(2).await, ["expired", "ok"]);
+
+    // The next export after an hour removes the folder and doesn't use it.
+    set_old(&old[0].join("export.png"));
+    set_old(&old[0]);
+    desk.call("export", input("export")).await;
+    assert!(desk.private_folders().is_empty());
+    assert_eq!(desk.pictures(), ["cover 2.png", "cover.png"]);
+}
+
+fn set_old(path: &Path) {
+    let before = SystemTime::now() - Duration::from_secs(3601);
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1020,25 +1167,8 @@ async fn an_earlier_deadline_of_the_call_ends_it_with_the_routes_answer() {
             let _ = held.lock().unwrap().recv_timeout(HANG_GUARD);
             Act::Hang
         });
-        let frame = raw(CHANNEL, 7, request(action, &input(action)));
-        let terminal = Arc::new(TerminalArbiter::new(frame.clone()));
-        let planes = desk.f.planes.clone();
-        let cancellation = planes.cancellations.register((CHANNEL, 1, 7));
-        let guard = Arc::new(planes.health.enter_request());
-        let (proxy, frames) = mpsc::channel(8);
-        let (writer, mut outgoing) = mpsc::channel(8);
         let end = Instant::now() + Duration::from_secs(1);
-        let route = tokio::spawn(crate::run_arbitrated_route(
-            async move { crate::handle_keyed_tool_request(frame, &proxy, &planes).await },
-            frames,
-            writer,
-            desk.f.planes.clone(),
-            cancellation,
-            guard,
-            terminal,
-            end,
-            end,
-        ));
+        let (mut outgoing, route) = desk.start_until(action, end);
         let (_, reply) = receive(&mut outgoing).await;
         assert_eq!(reply["outcome"], "action_deadline_exceeded", "{reply}");
         assert_eq!(desk.app.sent.lock().unwrap()[0].1.deadline, end.into_std());
@@ -1051,4 +1181,421 @@ async fn an_earlier_deadline_of_the_call_ends_it_with_the_routes_answer() {
             .unwrap()
             .unwrap();
     }
+}
+
+/// The route's own answer to a call that was ended after its gate. Nobody can
+/// receive it on a closed connection, so there only the call record has it.
+async fn answered_as_unknown(desk: &Desk, cause: &str, outgoing: &mut mpsc::Receiver<Frame>) {
+    if cause != "connection" {
+        let reply = receive(outgoing).await.1;
+        assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
+    }
+    until(async || snapshot(&desk.f, "ended").state == CallState::Unknown).await;
+}
+
+/// The call has ended completely, and sent nothing more.
+async fn no_answer(outgoing: &mut mpsc::Receiver<Frame>) {
+    let ended = tokio::time::timeout(HANG_GUARD, outgoing.recv()).await;
+    assert!(ended.unwrap().is_none());
+}
+
+/// While an export has no more to ask Photoshop for, but hasn't committed.
+#[tokio::test]
+async fn what_ends_the_call_before_the_gate_leaves_nothing_in_pictures() {
+    for moment in [Moment::BeforeBlock, Moment::Staged] {
+        for (cause, outcome) in [
+            ("permission", "withdrawn"),
+            ("time", "expired"),
+            ("stop", "cancelled"),
+            ("connection", "withdrawn"),
+        ] {
+            let desk = desk(&[(1, "cover.psd")]);
+            if cause == "time" {
+                desk.give(Duration::from_secs(2));
+            }
+            let (at_moment, release) = desk.hold_at(moment.clone());
+            let mut outgoing = desk.start_keyed(7, "export", Some("early")).await;
+            reached(at_moment).await;
+            assert_eq!(desk.pictures().len(), 1, "the staging file");
+            desk.end(cause).await;
+            drop(release);
+
+            let case = format!("{cause} at {moment:?}");
+            if cause == "connection" {
+                no_answer(&mut outgoing).await;
+            } else {
+                let reply = receive(&mut outgoing).await.1;
+                assert_eq!(reply, json!({"outcome": outcome}), "{case}");
+                assert_eq!(snapshot(&desk.f, "early").state, CallState::Refused);
+            }
+            assert_eq!(desk.outcomes(1).await, [outcome], "{case}");
+            assert_eq!(desk.pictures(), [""; 0], "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn between_gate_and_mark_only_a_withdrawal_or_the_time_prevents_the_picture() {
+    for (cause, outcome) in [("permission", "withdrawn"), ("time", "expired")] {
+        let desk = desk(&[(1, "cover.psd")]);
+        if cause == "time" {
+            desk.give(Duration::from_secs(2));
+        }
+        let (at_gate, release) = desk.hold_at(Moment::GateTaken);
+        let mut outgoing = desk.start(7, "export").await;
+        reached(at_gate).await;
+        desk.end(cause).await;
+        drop(release);
+        let reply = receive(&mut outgoing).await.1;
+        assert_eq!(reply, json!({"outcome": outcome}));
+        assert_eq!(desk.pictures(), [""; 0], "{cause}");
+        assert_eq!(desk.outcomes(1).await, [outcome]);
+    }
+
+    for cause in ["stop", "connection"] {
+        let desk = desk(&[(1, "cover.psd")]);
+        let (at_gate, release) = desk.hold_at(Moment::GateTaken);
+        let mut outgoing = desk.start_keyed(7, "export", Some("ended")).await;
+        reached(at_gate).await;
+        desk.end(cause).await;
+        // The route doesn't wait for the worker.
+        answered_as_unknown(&desk, cause, &mut outgoing).await;
+        assert_eq!(desk.pictures().len(), 1, "the staging file");
+        drop(release);
+        assert_eq!(desk.outcomes(1).await, ["ok"], "{cause}");
+        desk.saved("cover.png");
+        assert_eq!(desk.pictures(), ["cover.png"], "{cause}");
+        no_answer(&mut outgoing).await;
+        assert_eq!(snapshot(&desk.f, "ended").state, CallState::Unknown);
+    }
+}
+
+#[tokio::test]
+async fn after_the_mark_the_picture_is_published_whatever_ends_the_call() {
+    for moment in [Moment::Marked, Moment::Renaming("cover 2.png".into())] {
+        for cause in ["permission", "time", "stop", "connection"] {
+            let desk = desk(&[(1, "cover.psd")]);
+            std::fs::create_dir(desk.alfonso()).unwrap();
+            std::fs::write(desk.alfonso().join("cover.png"), "old").unwrap();
+            if cause == "time" {
+                desk.give(Duration::from_secs(2));
+            }
+            let (at_moment, release) = desk.hold_at(moment.clone());
+            let mut outgoing = desk.start_keyed(7, "export", Some("ended")).await;
+            reached(at_moment).await;
+            desk.end(cause).await;
+            let case = format!("{cause} at {moment:?}");
+            if matches!(cause, "stop" | "connection") {
+                answered_as_unknown(&desk, cause, &mut outgoing).await;
+                drop(release);
+            } else {
+                drop(release);
+                let reply = receive(&mut outgoing).await.1;
+                assert_eq!(reply["result"], desk.saved("cover 2.png"), "{case}");
+            }
+            assert_eq!(desk.outcomes(1).await, ["ok"], "{case}");
+            desk.saved("cover 2.png");
+            assert_eq!(desk.pictures(), ["cover 2.png", "cover.png"], "{case}");
+            let old = std::fs::read(desk.alfonso().join("cover.png")).unwrap();
+            assert_eq!(old, b"old", "{case}");
+            no_answer(&mut outgoing).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_calls_own_deadline_after_the_gate_is_answered_by_the_route() {
+    for (moment, outcome, pictures) in [
+        (Moment::GateTaken, "expired", &[][..]),
+        (Moment::Marked, "ok", &["cover.png"][..]),
+    ] {
+        let desk = desk(&[(1, "cover.psd")]);
+        let (at_moment, release) = desk.hold_at(moment);
+        let end = Instant::now() + Duration::from_secs(2);
+        let (mut outgoing, route) = desk.start_until("export", end);
+        reached(at_moment).await;
+        let reply = receive(&mut outgoing).await.1;
+        assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
+        drop(release);
+        assert_eq!(desk.outcomes(1).await, [outcome]);
+        assert_eq!(desk.pictures(), pictures);
+        assert!(outgoing.try_recv().is_err());
+        tokio::time::timeout(HANG_GUARD, route)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+fn uncertain() -> Value {
+    json!({
+        "result": {"status": "uncertain"},
+        "effect_status": "effect_indeterminate",
+        "message": "The picture may be in Pictures › Alfonso. Look there before exporting again.",
+    })
+}
+
+/// A successful reply without the members that name the ability.
+fn without_ability(mut reply: Value) -> Value {
+    for member in ["ability", "version", "action"] {
+        reply.as_object_mut().unwrap().remove(member);
+    }
+    reply
+}
+
+#[tokio::test]
+async fn a_lost_worker_leaves_no_mark_or_an_uncertain_answer() {
+    let mut uncertain = uncertain();
+    uncertain["recorded"] = json!(false);
+    let refused = json!({"outcome": "internal_error"});
+    for (moment, expected, pictures) in [
+        (Moment::Staged, &refused, &[][..]),
+        (Moment::GateTaken, &refused, &[][..]),
+        (Moment::Marked, &uncertain, &["cover.png"][..]),
+    ] {
+        let desk = desk(&[(1, "cover.psd")]);
+        let (at_moment, release) = desk.hold_at(moment.clone());
+        let mut outgoing = desk.start(7, "export").await;
+        reached(at_moment).await;
+        desk.lose_worker.notify_one();
+        // The answer comes while the file work is still held.
+        let reply = without_ability(receive(&mut outgoing).await.1);
+        assert_eq!(reply, *expected, "{moment:?}");
+        assert_eq!(desk.turn.available_permits(), 0);
+        drop(release);
+        desk.file_work_ended().await;
+        assert_eq!(desk.pictures(), pictures, "{moment:?}");
+        assert!(audit(&desk.f).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn after_a_lost_worker_photoshop_is_asked_nothing_more() {
+    let desk = desk(&[(1, "cover.psd")]);
+    let (wait, held) = blocking::channel::<()>();
+    let (asked, name_asked) = blocking::channel();
+    let held = Mutex::new(held);
+    desk.app.on_request(move |_| {
+        let _ = asked.send(());
+        let _ = held.lock().unwrap().recv_timeout(HANG_GUARD);
+        Act::Answer
+    });
+    let mut outgoing = desk.start(7, "export").await;
+    reached(name_asked).await;
+    desk.lose_worker.notify_one();
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(reply, json!({"outcome": "internal_error"}));
+    drop(wait);
+    desk.file_work_ended().await;
+    assert_eq!(desk.app.sent(), [Name(1)]);
+}
+
+#[tokio::test]
+async fn lost_file_work_is_uncertain_only_after_the_mark() {
+    let refused = json!({"outcome": "internal_error"});
+    for (moment, expected, outcome) in [
+        (Moment::BeforeBlock, &refused, "internal_error"),
+        (Moment::GateTaken, &refused, "internal_error"),
+        (Moment::Marked, &uncertain(), "uncertain"),
+        (
+            Moment::Renaming("cover.png".into()),
+            &uncertain(),
+            "uncertain",
+        ),
+    ] {
+        let desk = desk(&[(1, "cover.psd")]);
+        let crash_at = moment.clone();
+        desk.watch(move |now| assert_ne!(now, crash_at, "the file work is lost"));
+        let reply = desk.call("export", input("export")).await;
+        assert_eq!(without_ability(reply), *expected, "{moment:?}");
+        assert_eq!(desk.outcomes(1).await, [outcome], "{moment:?}");
+        assert_eq!(desk.pictures(), [""; 0], "{moment:?}");
+
+        // The turn was given back.
+        desk.watch(|_| {});
+        let reply = desk.call("export", input("export")).await;
+        assert_eq!(reply["result"], desk.saved("cover.png"));
+    }
+}
+
+#[cfg(app_commands_reviewed)]
+#[tokio::test]
+async fn a_lost_mail_worker_keeps_its_answers() {
+    for (marked, expected) in [
+        (false, json!({"outcome": "internal_error"})),
+        (
+            true,
+            json!({
+                "result": {"status": "uncertain"},
+                "effect_status": "effect_indeterminate",
+                "recorded": false,
+            }),
+        ),
+    ] {
+        let mut f = rig();
+        seed(&f);
+        let adapter: TestAdapter = Arc::new(move |context, _| {
+            if marked {
+                assert!(context.terminal.gate.begin_mutation());
+                context.terminal.witness.mark_committed();
+            }
+            panic!("the worker is lost")
+        });
+        with_adapter(&mut f, adapter);
+        let (_, reply) = wire_call(&f, command("create_draft", MAIL, "", None)).await;
+        assert_eq!(without_ability(reply), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_key_never_exports_twice_while_its_answer_is_kept() {
+    let desk = desk(&[(1, "cover.psd")]);
+    let (at_block, release) = desk.hold_at(Moment::BeforeBlock);
+    let mut outgoing = desk.start_keyed(7, "export", Some("once")).await;
+    reached(at_block).await;
+    let again = raw(
+        CHANNEL,
+        8,
+        keyed_request("export", &input("export"), Some("once")),
+    );
+    let (_, reply) = exchange(&desk.f, again).await;
+    assert_eq!(reply["code"], "call_in_flight", "{reply}");
+    drop(release);
+    let first = receive(&mut outgoing).await.1;
+    assert_eq!(first["result"], desk.saved("cover.png"));
+    assert_eq!(desk.keyed_export("once", input("export")).await, first);
+
+    desk.end("permission").await;
+    for turned_on_again in [false, true] {
+        if turned_on_again {
+            let builtin = crate::ability::host_builtin(PHOTOSHOP_EXPORT).unwrap();
+            seed_builtin(&desk.f, builtin.manifest);
+        }
+        let reply = desk.keyed_export("once", input("export")).await;
+        assert_eq!(reply["outcome"], "ability_grant_required", "{reply}");
+    }
+    assert_eq!(desk.pictures(), ["cover.png"]);
+
+    // Without a key, each call is an export of its own.
+    for name in ["cover 2.png", "cover 3.png"] {
+        let reply = desk.call("export", input("export")).await;
+        assert_eq!(reply["result"], desk.saved(name));
+    }
+}
+
+#[tokio::test]
+async fn after_a_restart_a_repeated_key_reports_its_record_until_that_ages_out() {
+    let open = [(1, "cover.psd")];
+    let mut first = desk(&open);
+    let records = first.keep_records();
+    let reply = first.keyed_export("saved", input("export")).await;
+    assert_eq!(reply["result"], first.saved("cover.png"));
+    let closed = json!({"document": 9, "format": "png"});
+    let reply = first.keyed_export("refused", closed.clone()).await;
+    assert_eq!(reply["outcome"], "document_not_open");
+    first.watch(|now| assert_ne!(now, Moment::Marked, "the file work is lost"));
+    let reply = first.keyed_export("uncertain", input("export")).await;
+    assert_eq!(reply["result"]["status"], "uncertain");
+    // As if the host were lost after the mark: nothing records an outcome.
+    let (at_mark, release) = first.hold_at(Moment::Marked);
+    let _outgoing = first.start_keyed(7, "export", Some("held")).await;
+    reached(at_mark).await;
+
+    let mut second = desk(&open);
+    second.open_records(&records, crate::wall_clock_ms());
+    for (key, input, code) in [
+        ("saved", input("export"), "call_result_not_retained"),
+        ("refused", closed, "call_result_not_retained"),
+        ("uncertain", input("export"), "call_outcome_unknown"),
+        ("held", input("export"), "call_outcome_unknown"),
+    ] {
+        let reply = second.keyed_export(key, input).await;
+        assert_eq!(reply["code"], code, "{key}: {reply}");
+    }
+    assert!(second.app.sent().is_empty());
+    assert_eq!(second.pictures(), [""; 0]);
+
+    let aged_out = crate::wall_clock_ms() + RETENTION.as_millis() as u64 + 1;
+    second.open_records(&records, aged_out);
+    let reply = second.keyed_export("saved", input("export")).await;
+    assert_eq!(reply["result"], second.saved("cover.png"));
+    drop(release);
+}
+
+#[test]
+fn the_clean_up_at_the_start_removes_only_what_is_old() {
+    let person = ScratchDir::new("photoshop-clean-up");
+    let (temporary, home) = (person.join("temporary"), person.join("home"));
+    let alfonso = home.join("Pictures/Alfonso");
+    std::fs::create_dir_all(&alfonso).unwrap();
+    std::fs::create_dir(&temporary).unwrap();
+    for (digit, old) in [("a", true), ("b", false)] {
+        let random = digit.repeat(32);
+        let folder = temporary.join(format!("alfonso-photoshop-export-{random}"));
+        let staging = alfonso.join(format!(".photoshop-export-{random}.partial"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&staging, "").unwrap();
+        if old {
+            set_old(&folder);
+            set_old(&staging);
+        }
+    }
+    let ended = command::clean_up(temporary.clone(), home).unwrap().join();
+    ended.unwrap();
+    for folder in [&temporary, &alfonso] {
+        let left = entries(folder);
+        assert_eq!(left.len(), 1);
+        assert!(left[0].to_str().unwrap().contains(&"b".repeat(32)));
+    }
+}
+
+/// `main` ends the module by dropping its runtime, as this does.
+#[test]
+fn the_end_of_the_module_waits_for_no_export_and_publishes_nothing() {
+    for moment in [None, Some(Moment::Staged), Some(Moment::GateTaken)] {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (desk, release) = runtime.block_on(async {
+            let desk = desk(&[(1, "cover.psd")]);
+            let (held, release) = match moment.clone() {
+                // Photoshop hangs, and answers after the module has ended.
+                None => desk.hold_exports(),
+                Some(moment) => desk.hold_at(moment),
+            };
+            let _outgoing = desk.start(7, "export").await;
+            reached(held).await;
+            (desk, release)
+        });
+        let began = Clock::now();
+        drop(runtime);
+        assert!(began.elapsed() < Duration::from_secs(1), "{moment:?}");
+
+        drop(release);
+        let end = Clock::now() + HANG_GUARD;
+        while desk.turn.available_permits() == 0 {
+            assert!(Clock::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(desk.pictures(), [""; 0], "{moment:?}");
+        assert_eq!(desk.alfonso().exists(), moment.is_some());
+    }
+}
+
+/// A stop from the daemon, as when it shuts the module down, is a stop like
+/// any other: before the gate it ends the export.
+#[tokio::test]
+async fn a_draining_module_stops_an_export_that_has_not_committed() {
+    let desk = desk(&[(1, "cover.psd")]);
+    let (at_staged, release) = desk.hold_at(Moment::Staged);
+    let _outgoing = desk.start(7, "export").await;
+    reached(at_staged).await;
+    desk.f
+        .planes
+        .cancellations
+        .stop_all(TerminalCause::Draining);
+    drop(release);
+    assert_eq!(desk.outcomes(1).await, ["cancelled"]);
+    assert_eq!(desk.pictures(), [""; 0]);
 }

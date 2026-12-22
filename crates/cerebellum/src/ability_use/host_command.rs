@@ -43,6 +43,9 @@ pub(crate) struct Context {
     /// work owns the context, so it is held after an early uncertain reply.
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     _running: crate::agent_data::released::Hold,
+    /// Only an export uses this.
+    #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+    pub(crate) mark_right: Arc<photoshop::MarkRight>,
     #[cfg(all(test, any_app_commands_reviewed))]
     pub(crate) test_checks: mail::TestChecks,
 }
@@ -59,6 +62,10 @@ impl Context {
 
     /// The same without the permission. This reads no file.
     pub(crate) fn check_connected(&self) -> Result<(), &'static str> {
+        // The worker that would have answered is gone.
+        if self.mark_right.is_taken_away() {
+            return Err("internal_error");
+        }
         self.check_pre_make().map_err(|refusal| refusal.code)
     }
 }
@@ -212,9 +219,13 @@ pub(super) async fn invoke(
         send,
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         _running: call.planes.agent_data.extend_call(call.facts),
+        #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+        mark_right: Default::default(),
         #[cfg(all(test, any_app_commands_reviewed))]
         test_checks: Default::default(),
     };
+    #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+    let mark_right = Arc::clone(&context.mark_right);
     let browser = Arc::clone(&call.planes.browser);
     let identity = audit_identity(call.facts);
     let started = call.started;
@@ -253,6 +264,13 @@ pub(super) async fn invoke(
         .await;
     match reply {
         Ok(reply) => reply,
+        // The thread that saves a picture can outlive the worker. If it hasn't
+        // committed yet, this keeps it from ever doing so. No other command
+        // uses this right, so taking it away changes nothing for them.
+        #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+        Err(_) if !mark_right.take_away() => {
+            Outcome::Photoshop(photoshop::Answer::Uncertain).reply(false)
+        }
         // A failed worker cannot say a write never happened after it marked
         // the witness. Report the unknown effect even without its audit row.
         Err(_) if call.gate.witness.committed() => Outcome::Uncertain.reply(false),

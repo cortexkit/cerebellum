@@ -13,11 +13,8 @@
 
 #![cfg(unix)]
 #![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "only macOS builds export, and nothing publishes a picture yet"
-    )
+    not(any(test, target_os = "macos")),
+    allow(dead_code, reason = "only macOS builds export pictures")
 )]
 
 use std::{
@@ -333,14 +330,15 @@ pub(super) struct StagedPicture {
 
 /// A picture that has its final name.
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct PublishedPicture {
+pub(crate) struct PublishedPicture {
     /// The full path in Pictures › Alfonso.
     pub(super) path: PathBuf,
     pub(super) picture: Picture,
 }
 
 impl StagedPicture {
-    pub(super) fn picture(&self) -> Picture {
+    #[cfg(test)]
+    fn picture(&self) -> Picture {
         self.picture
     }
 
