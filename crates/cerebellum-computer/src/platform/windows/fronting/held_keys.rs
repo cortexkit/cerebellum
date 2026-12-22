@@ -1,0 +1,280 @@
+//! Which keys the input hook has let down, and when Windows counts them as up.
+//!
+//! A key that stays down belongs to the whole session: it turns the person's
+//! next letters into shortcuts, whichever window they type into. The hook and
+//! the release path take their decisions from here, so every host can test them.
+
+use crate::platform::process_event::HeldStateDisposition;
+use std::sync::atomic::{AtomicU64, Ordering::*};
+
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONUP: u32 = 0x0208;
+const WM_XBUTTONUP: u32 = 0x020C;
+
+/// Whether a mouse message releases a button.
+pub(super) fn is_button_release(message: u32) -> bool {
+    matches!(
+        message,
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP
+    )
+}
+
+/// The virtual keys this process pressed through the hook and hasn't released.
+/// The hook thread is the only writer, and a hook may never wait for a lock.
+#[derive(Default)]
+pub(super) struct HeldKeys([AtomicU64; 4]);
+
+impl HeldKeys {
+    fn slot(&self, key: u32) -> Option<(&AtomicU64, u64)> {
+        let word = self.0.get(usize::try_from(key / 64).ok()?)?;
+        Some((word, 1 << (key % 64)))
+    }
+
+    /// Whether the hook lets one of our own key events through.
+    ///
+    /// A press needs `may_press`: the addressed window in front, and nothing
+    /// from the person. A release needs only a press that went through before
+    /// it. The window that got the press can be gone by then, because Alt+F4
+    /// closes it on F4's press, and a release alone types nothing in the
+    /// window that comes next. An app has to be quick for that: in 120 shortcuts
+    /// on an idle machine every release still found its window in front.
+    pub(super) fn let_through(&self, key: u32, up: bool, may_press: bool) -> bool {
+        let Some((word, bit)) = self.slot(key) else {
+            return false;
+        };
+        if up {
+            word.fetch_and(!bit, AcqRel) & bit != 0
+        } else {
+            if may_press {
+                word.fetch_or(bit, AcqRel);
+            }
+            may_press
+        }
+    }
+
+    pub(super) fn holds(&self, key: u8) -> bool {
+        self.slot(u32::from(key))
+            .is_some_and(|(word, bit)| word.load(Acquire) & bit != 0)
+    }
+
+    pub(super) fn any(&self) -> bool {
+        self.0.iter().any(|word| word.load(Acquire) != 0)
+    }
+}
+
+/// The session's keyboard as Windows counts it.
+pub(super) trait SessionKeys {
+    /// Whether `down` can be believed right now. Windows answers "up" for every
+    /// key while another desktop has the input, as on the lock screen, or while
+    /// a program with more rights is in front.
+    fn readable(&self) -> bool;
+    fn down(&self, key: u8) -> bool;
+    /// Let some time pass. False once the time for this check is over.
+    fn wait(&self) -> bool;
+}
+
+/// Wait until Windows counts every key in `keys` as up, sending `release` for
+/// each one that is down until a release of it is accepted. Returns how many
+/// releases were accepted, or `None` if the keys could not be shown to be up.
+pub(super) fn release_until_up(
+    session: &impl SessionKeys,
+    keys: &[u8],
+    mut release: impl FnMut(u8) -> bool,
+) -> Option<u64> {
+    let mut released = Vec::new();
+    loop {
+        if session.readable() {
+            let down: Vec<u8> = keys
+                .iter()
+                .copied()
+                .filter(|key| session.down(*key))
+                .collect();
+            // The desktop can switch between the two calls above, and then
+            // every key read as up.
+            if session.readable() {
+                if down.is_empty() {
+                    return Some(released.len() as u64);
+                }
+                for key in down {
+                    if !released.contains(&key) && release(key) {
+                        released.push(key);
+                    }
+                }
+            }
+        }
+        if !session.wait() {
+            return None;
+        }
+    }
+}
+
+/// What a batch left held. `confirmed_up` runs only when nothing else already
+/// says that a key may be down.
+pub(super) fn held_after_batch(
+    accepted: usize,
+    fenced: bool,
+    still_held: bool,
+    releases_sent: usize,
+    confirmed_up: impl FnOnce() -> bool,
+) -> HeldStateDisposition {
+    if accepted == 0 {
+        HeldStateDisposition::NoneHeld
+    } else if !fenced || still_held || !confirmed_up() {
+        HeldStateDisposition::Unknown
+    } else if releases_sent != 0 {
+        HeldStateDisposition::Released {
+            posts_returned: releases_sent as u64,
+        }
+    } else {
+        HeldStateDisposition::NoneHeld
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    const ALT: u8 = 0xA4;
+    const F4: u8 = 0x73;
+
+    #[test]
+    fn windows_hook_lets_a_release_through_after_the_shortcut_closed_its_window() {
+        let held = HeldKeys::default();
+        assert!(held.let_through(u32::from(ALT), false, true));
+        assert!(held.let_through(u32::from(F4), false, true));
+        // F4's press closed the window, so nothing may be pressed any more.
+        assert!(held.let_through(u32::from(F4), true, false));
+        assert!(held.holds(ALT) && !held.holds(F4) && held.any());
+        assert!(held.let_through(u32::from(ALT), true, false));
+        assert!(!held.any());
+    }
+
+    #[test]
+    fn windows_hook_swallows_the_release_of_a_press_it_swallowed() {
+        let held = HeldKeys::default();
+        assert!(!held.let_through(u32::from(F4), false, false));
+        assert!(!held.any());
+        assert!(!held.let_through(u32::from(F4), true, true));
+        // No such virtual key exists.
+        assert!(!held.let_through(256, false, true));
+    }
+
+    #[test]
+    fn windows_every_mouse_button_release_is_recognized_and_nothing_else() {
+        for up in [0x0202, 0x0205, 0x0208, 0x020C] {
+            assert!(is_button_release(up));
+        }
+        // Move, the button presses, and both wheels.
+        for other in [
+            0x0200, 0x0201, 0x0204, 0x0207, 0x020B, 0x020A, 0x020E, 0x0203,
+        ] {
+            assert!(!is_button_release(other));
+        }
+    }
+
+    /// A keyboard whose desktop is taken away for the first `away` readings.
+    struct Keyboard {
+        down: RefCell<Vec<u8>>,
+        away: Cell<u32>,
+        rounds: Cell<u32>,
+    }
+
+    impl Keyboard {
+        fn new(down: &[u8], away: u32) -> Self {
+            Self {
+                down: RefCell::new(down.to_vec()),
+                away: Cell::new(away),
+                rounds: Cell::new(5),
+            }
+        }
+
+        fn lift(&self, key: u8) {
+            self.down.borrow_mut().retain(|down| *down != key);
+        }
+    }
+
+    impl SessionKeys for Keyboard {
+        fn readable(&self) -> bool {
+            let away = self.away.get();
+            self.away.set(away.saturating_sub(1));
+            away == 0
+        }
+        fn down(&self, key: u8) -> bool {
+            self.away.get() == 0 && self.down.borrow().contains(&key)
+        }
+        fn wait(&self) -> bool {
+            self.rounds.set(self.rounds.get() - 1);
+            self.rounds.get() != 0
+        }
+    }
+
+    #[test]
+    fn windows_release_is_sent_only_for_keys_that_are_down_and_then_checked() {
+        let keyboard = Keyboard::new(&[ALT], 0);
+        let mut sent = Vec::new();
+        let released = release_until_up(&keyboard, &[ALT, F4], |key| {
+            sent.push(key);
+            keyboard.lift(key);
+            true
+        });
+        assert_eq!((released, sent), (Some(1), vec![ALT]));
+    }
+
+    #[test]
+    fn windows_accepted_release_that_changes_nothing_is_not_confirmed() {
+        let keyboard = Keyboard::new(&[ALT], 0);
+        let mut sent = 0;
+        let released = release_until_up(&keyboard, &[ALT], |_| {
+            sent += 1;
+            true
+        });
+        assert_eq!((released, sent), (None, 1));
+    }
+
+    #[test]
+    fn windows_refused_release_is_sent_again() {
+        let keyboard = Keyboard::new(&[ALT], 0);
+        let mut tries = 0;
+        let released = release_until_up(&keyboard, &[ALT], |key| {
+            tries += 1;
+            if tries == 2 {
+                keyboard.lift(key);
+            }
+            tries == 2
+        });
+        assert_eq!((released, tries), (Some(1), 2));
+    }
+
+    #[test]
+    fn windows_lock_screen_never_confirms_a_key_as_up() {
+        let locked = Keyboard::new(&[ALT], u32::MAX);
+        assert_eq!(
+            release_until_up(&locked, &[ALT], |_| panic!("sent to the lock screen")),
+            None
+        );
+        // Unlocked again: the key is still down, so its release goes out now.
+        let unlocked = Keyboard::new(&[ALT], 2);
+        let released = release_until_up(&unlocked, &[ALT], |key| {
+            unlocked.lift(key);
+            true
+        });
+        assert_eq!(released, Some(1));
+    }
+
+    #[test]
+    fn windows_batch_counts_as_released_only_when_windows_confirms_it() {
+        use HeldStateDisposition::*;
+        let unasked = || panic!("an open question needs no reading");
+        assert_eq!(held_after_batch(0, false, false, 0, unasked), NoneHeld);
+        assert_eq!(held_after_batch(4, false, false, 0, unasked), Unknown);
+        assert_eq!(held_after_batch(4, true, true, 0, unasked), Unknown);
+        assert_eq!(held_after_batch(4, true, false, 0, || false), Unknown);
+        assert_eq!(held_after_batch(4, true, false, 0, || true), NoneHeld);
+        assert_eq!(
+            held_after_batch(2, true, false, 1, || true),
+            Released { posts_returned: 1 }
+        );
+    }
+}
