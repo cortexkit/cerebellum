@@ -1,4 +1,7 @@
-"""Reject Windows release ZIPs containing executables that import the Visual C++ runtime."""
+"""Reject Windows release ZIPs containing executables that import the Visual C++
+runtime, or that a DLL or manifest file planted beside them could change.
+
+crates/windows-program-linking.rs sets the linker options for the last two."""
 
 import re
 import struct
@@ -10,6 +13,12 @@ VC_RUNTIME = re.compile(
     r"(?:vcruntime.*|msvcp.*|msvcr[0-9]+|concrt.*|vcomp.*|vccorlib.*|ucrtbased)\.dll",
     re.IGNORECASE | re.ASCII,
 )
+
+
+LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800
+RT_MANIFEST = 24
+# Windows reads a program's own manifest from this resource ID only.
+CREATEPROCESS_MANIFEST_RESOURCE_ID = 1
 
 
 class PEImage:
@@ -31,8 +40,10 @@ class PEImage:
         magic, = struct.unpack_from("<H", data, optional)
         if magic == 0x10B:  # PE32
             directory_start, base_offset, base_type = 96, 28, "<I"
+            self.dependent_load_flags_offset = 54
         elif magic == 0x20B:  # PE32+
             directory_start, base_offset, base_type = 112, 24, "<Q"
+            self.dependent_load_flags_offset = 78
         else:
             raise ValueError("unsupported PE optional header")
         if optional_size < directory_start:
@@ -64,6 +75,64 @@ class PEImage:
                 return file_offset + rva - start, file_offset + size
         raise ValueError(f"unmapped PE RVA 0x{rva:x}")
 
+    def directory(self, index):
+        """Return a data directory's relative virtual address and size, or None when it is absent."""
+        if index >= len(self.directories) or self.directories[index] == (0, 0):
+            return None
+        return self.directories[index]
+
+    def dependent_load_flags(self):
+        """Return where Windows may look for the DLLs in the import table (0: anywhere)."""
+        config = self.directory(10)
+        if config is None:
+            return 0
+        start, limit = self.file_span(config[0])
+        # The structure states its own size. The directory's size can differ.
+        size, = struct.unpack_from("<I", self.data, start)
+        if start + size > limit:
+            raise ValueError("truncated PE load configuration")
+        offset = self.dependent_load_flags_offset
+        if size < offset + 2:
+            return 0
+        return struct.unpack_from("<H", self.data, start + offset)[0]
+
+    def resource_entries(self, root, limit, table):
+        """Yield the ID and offset field of each numbered entry in a resource table."""
+        table += root
+        if table + 16 > limit:
+            raise ValueError("truncated PE resource table")
+        named, numbered = struct.unpack_from("<HH", self.data, table + 12)
+        entries = table + 16 + 8 * named
+        if entries + 8 * numbered > limit:
+            raise ValueError("truncated PE resource table")
+        yield from struct.iter_unpack("<II", self.data[entries:entries + 8 * numbered])
+
+    def manifest(self):
+        """Return the program's embedded manifest, or None when it has none."""
+        resources = self.directory(2)
+        if resources is None:
+            return None
+        root, limit = self.file_span(resources[0])
+        subtable = 0x80000000
+        table = 0
+        for wanted in (RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID):
+            offset = dict(self.resource_entries(root, limit, table)).get(wanted)
+            if offset is None:
+                return None
+            if not offset & subtable:
+                raise ValueError("unexpected PE manifest resource layout")
+            table = offset & ~subtable
+        # The last level lists languages.
+        for _, offset in self.resource_entries(root, limit, table):
+            if offset & subtable or root + offset + 16 > limit:
+                raise ValueError("unexpected PE manifest resource layout")
+            rva, size = struct.unpack_from("<II", self.data, root + offset)
+            start, end = self.file_span(rva)
+            if start + size > end:
+                raise ValueError("truncated PE manifest")
+            return bytes(self.data[start:start + size])
+        return None
+
     def dll_name(self, rva):
         start, limit = self.file_span(rva)
         end = self.data.find(b"\0", start, limit)
@@ -72,9 +141,9 @@ class PEImage:
         return self.data[start:end].decode("ascii")
 
     def dlls(self, directory, descriptor, name_field, *, delay=False):
-        if directory >= len(self.directories) or self.directories[directory] == (0, 0):
+        if self.directory(directory) is None:
             return
-        rva, size = self.directories[directory]
+        rva, size = self.directory(directory)
         start, limit = self.file_span(rva)
         end = start + size
         descriptor_size = struct.calcsize(descriptor)
@@ -109,12 +178,27 @@ def check_exe(binary, data):
                 basename = dll.replace("\\", "/").rsplit("/", 1)[-1]
                 if VC_RUNTIME.fullmatch(basename):
                     forbidden.append(dll)
+        load_flags = pe.dependent_load_flags()
+        manifest = pe.manifest()
     except (ValueError, struct.error) as error:
         print(f"{binary}: cannot check PE imports: {error}", file=sys.stderr)
         return 2
+    refusals = []
     if forbidden:
-        print(f"{binary}: imports the Visual C++ runtime: {', '.join(forbidden)}", file=sys.stderr)
+        refusals.append(f"imports the Visual C++ runtime: {', '.join(forbidden)}")
+    # Any other bit would let Windows search a folder besides System32.
+    if load_flags != LOAD_LIBRARY_SEARCH_SYSTEM32:
+        refusals.append(
+            f"may load a system DLL planted beside it: DependentLoadFlags is 0x{load_flags:x}, "
+            f"not 0x{LOAD_LIBRARY_SEARCH_SYSTEM32:x}"
+        )
+    if not manifest:
+        refusals.append("may use a manifest file planted beside it: it embeds no manifest")
+    for refusal in refusals:
+        print(f"{binary}: {refusal}", file=sys.stderr)
+    if refusals:
         return 1
+    print(f"{binary}: loads imports from System32 only and embeds a manifest")
     return 0
 
 

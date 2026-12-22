@@ -20,6 +20,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, IsIconic};
 
+use crate::dll_search::require_registered_class;
+
 mod jpeg;
 mod readback;
 #[cfg(test)]
@@ -73,6 +75,7 @@ impl Drop for Apartment {
 
 pub fn capture_support() -> Option<bool> {
     let _apartment = Apartment::enter().ok()?;
+    require_registered_class::<GraphicsCaptureSession>().ok()?;
     GraphicsCaptureSession::IsSupported().ok()
 }
 
@@ -181,6 +184,8 @@ fn first_window_frame(
     if Instant::now() >= deadline || !may_acquire() {
         return Ok(None);
     }
+    require_registered_class::<GraphicsCaptureItem>()?;
+    require_registered_class::<Direct3D11CaptureFramePool>()?;
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let hwnd = HWND(window as usize as *mut core::ffi::c_void);
     let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };

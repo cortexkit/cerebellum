@@ -15,9 +15,14 @@ mod readers_review_binding;
 mod readers_review_paths;
 #[path = "../release-cargo-config.rs"]
 mod release_cargo_config;
+#[path = "../windows-program-linking.rs"]
+mod windows_program_linking;
 
 fn main() {
     release_cargo_config::refuse_repository_cargo_config();
+    for arg in windows_program_linking::program_link_args() {
+        println!("cargo:rustc-link-arg-bins={arg}");
+    }
     bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();

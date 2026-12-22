@@ -13,7 +13,6 @@ path = "src/lib.rs"
 [features]
 desk-probe = [
     "windows-sys/Win32_Graphics_Gdi",
-    "windows-sys/Win32_System_LibraryLoader",
     "windows-sys/Win32_UI_Input",
 ]
 bridge-test-identities = []
@@ -25,6 +24,24 @@ spawn-test-fixtures = [
 [[bin]]
 name = "ckdev-windows-spawn-child"
 path = "tests/support/spawn_child.rs"
+required-features = ["spawn-test-fixtures"]
+test = false
+bench = false
+doc = false
+
+# build.rs links this one like the released programs, and its unprotected twin
+# with the default options.
+[[bin]]
+name = "ckdev-dll-search-protected"
+path = "tests/support/dll_search_protected.rs"
+required-features = ["spawn-test-fixtures"]
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "ckdev-dll-search-unprotected"
+path = "tests/support/dll_search_unprotected.rs"
 required-features = ["spawn-test-fixtures"]
 test = false
 bench = false
@@ -73,6 +90,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Registry",
@@ -91,4 +109,4 @@ windows-sys = { version = "=0.61.2", features = [
 # disposable window class, and the child-window reading test registers hidden
 # frame and content window classes. Only tests need these bindings.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Graphics_Gdi"] }

@@ -64,6 +64,8 @@ macro_rules! desk_note {
 #[cfg(windows)]
 mod devtools_pipe;
 #[cfg(windows)]
+mod dll_search;
+#[cfg(windows)]
 mod file_identity;
 #[cfg(windows)]
 mod foreground_events;
@@ -160,6 +162,8 @@ pub use capture_facts::{
 pub use devtools_pipe::{
     DevToolsMailboxWake, DevToolsPipeReader, DevToolsReadiness, PreparedDevToolsPipe,
 };
+#[cfg(windows)]
+pub use dll_search::search_dlls_in_system32_only;
 #[cfg(windows)]
 pub use file_identity::{file_change_time, file_identity, FileIdentity};
 #[cfg(windows)]

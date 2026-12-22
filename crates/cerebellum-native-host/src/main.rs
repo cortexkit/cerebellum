@@ -39,6 +39,11 @@ fn refuse(reason: &str) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // First, so that a DLL planted beside this program is never loaded.
+    #[cfg(windows)]
+    if cerebellum_windows::search_dlls_in_system32_only().is_err() {
+        return ExitCode::FAILURE;
+    }
     // Setup probes the executable without Chrome. These exact one-shot
     // invocations finish before native messaging reserves stdout for frames.
     // Anything after the program name that starts with `-` is a flag; anything
