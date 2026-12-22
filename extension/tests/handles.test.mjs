@@ -67,8 +67,11 @@ test("a re-minted handle never repeats one a tab held before", async () => {
   await f.agent.finish(open);
   assert.equal(opened.tab, `${FIRST}aaaaaa`);
   const tabId = [...f.tabs.tabs].find(([, record]) => record.handle === opened.tab)[0];
-  // Closing the route rotates the opened tab's handle. The first draw repeats
-  // its retired handle and the second the handed tab's current one.
+  // Closing the route takes the opened tab out of its group. When Chrome
+  // refuses that, the tab keeps its group and gets a new handle. The first draw
+  // repeats its retired handle and the second the handed tab's current one.
+  const ungroup = f.chrome.tabs.ungroup;
+  f.chrome.tabs.ungroup = async id => { if (id === tabId) throw new Error("synthetic rejection"); return ungroup(id); };
   script(f.tabs, `${FIRST}aaaaaa`, f.record.handle, `${FIRST}bbbbbb`);
   await f.agent.release(`${route.channel}:${route.epoch}`);
   assert.equal(f.tabs.tabs.get(tabId).handle, `${FIRST}bbbbbb`);
@@ -178,8 +181,9 @@ test("a handle whose record cannot be written is never handed out", async () => 
   f.chrome.tabData.set(30, { id: 30, windowId: 3, groupId: 7, active: false });
   await assert.rejects(f.run({ version: 2, action: "status" }), refusedForStorage);
   assert.equal(f.tabs.tabs.has(30), false);
-  // Closing the route cannot rotate an agent-opened tab's handle, so the tab
-  // leaves custody and its old handle names nothing.
+  // Closing the route can neither ungroup this agent-opened tab nor rotate its
+  // handle, so the tab leaves custody and its old handle names nothing.
+  f.chrome.tabs.ungroup = async () => { throw new Error("synthetic rejection"); };
   f.record.kind = "opened";
   const old = f.record.handle;
   await f.run({ version: 2, action: "close" });

@@ -29,7 +29,7 @@ Goodbye uses `id:0`. Bodies follow `user_browser_bridge.rs`:
 1. `attach`: `{type:"attach", route:{channel,epoch}, command:<plan>}`.
    Route channel is u16; route epoch is u32. The extension validates the **whole**
    plan, checks that the named tab is claimed by the route and belongs to the
-   recorded Agent group, and attaches a debugger for CDP plans only. It
+   recorded Fonso groups, and attaches a debugger for CDP plans only. It
    does not run any CDP commands or input in this phase.
 2. `attached`: `{type:"attached", extension_revision:<positive integer>}` as
    of revision 20. For a guarded plan or `release_tab`, cerebellum cancels and waits for cleanup
@@ -49,7 +49,7 @@ matching key-up without text, on the original debugger target. It never sends
 another press or resumes the plan. The matching key-up is owed without a new
 focus check, including on an interrupted path. The terminal reply still reports
 `input_dispatched:true` when cleanup succeeds after input.
-For guarded input, the extension queries the live Agent group before the final
+For guarded input, the extension queries the live Fonso groups before the final
 renderer hit test and dispatch. A mismatch with the installed inventory refreshes
 the session rules and repeats the input checks. A mismatch with recorded handovers
 invalidates blocked-destination details even when the installed rules are current.
@@ -62,7 +62,7 @@ the group check, hit test and command atomic: an unobserved membership change
 can still race dispatch.
 A matching release owed during cleanup refreshes a stale guard before sending.
 If the refresh fails or its live check is invalidated, the extension tries to
-apply the same rules without exempting already-open tabs outside the Agent group
+apply the same rules without exempting already-open tabs outside the Fonso groups
 and popup tree. It sends the release even if Chrome cannot confirm that update
 and does not reuse that scope for more input.
 The extension tries to mark an owed cleanup release with the observer. If the
@@ -148,15 +148,18 @@ or retired, and each tab's current handle in `storage.session`, so a restarted
 worker keeps every tab's handle and never mints a retired one; a draw that
 repeats one is drawn again. A handle is handed out only after it is stored. If
 the extension cannot store its load count or a new handle, it mints none and
-refuses with `extension_error`; an agent-opened tab whose handle cannot be
-rotated on close leaves custody instead. Lookup is by exact match only.
+refuses with `extension_error`; an agent-opened tab that Chrome won't ungroup on
+close keeps its group and gets a new handle, or leaves custody if none can be
+stored. Lookup is by exact match only.
 Revision 34 and earlier minted UUIDs. Status lists only this route's
 claims and unclaimed handed tabs, not another route's claims or unclaimed
-agent-opened tabs. Closing drops/rotates old handles. Agent-opened tabs remain in
-the group; handed tabs are ungrouped. No close path closes Chrome or a tab.
+agent-opened tabs. Closing drops old handles and ungroups both the route's handed
+tabs and its agent-opened tabs. Goodbye ungroups only the agent-opened ones; handed
+tabs stay grouped, unclaimed and with their handles. No close path closes Chrome or
+a tab.
 
 `release_tab` leaves the named tab open and returns only that route's claim on
-that handed tab. The extension checks the exact handle and Agent group membership
+that handed tab. The extension checks the exact handle and Fonso group membership
 before checking route ownership, then checks whether the tab was handed over.
 It uses no debugger and dispatches no page input. A rejected ungroup with the
 original tab still in custody reports `tab_release_refused` without a remedy.
@@ -223,7 +226,7 @@ An unscoped `Page.getFrameTree` returns a composite tree including OOPIF trees.
 Its `cdp` reply also includes `frame_mappings:[{frame_id, parent_id?, loader_id,
 session_id, url, web_navigation_frame_id?, document_id?, unreadable_reason?, remote_ip_address?}]`.
 Revision 12 adds `remote_ip_address`, a literal server IP, when an unambiguous
-HTTP(S) document request was observed while the tab belonged to the Agent group.
+HTTP(S) document request was observed while the tab belonged to a Fonso group.
 The extension binds the address at commit to the Chrome document id, discards
 it on tab withdrawal, and does not persist it. Missing addresses (including
 older extensions, cache hits, and responses without a peer) mean unknown.
@@ -436,7 +439,7 @@ and its iframe targets before dispatch. Each redirect hop is checked
 independently. On cancellation the guard fails paused requests it has not
 already approved until the debugger detaches, without waiting for settle.
 Revision 17 also installs Chrome session rules for popup and frame document
-requests. They exclude existing tabs outside the Agent group and the handed
+requests. They exclude existing tabs outside the Fonso groups and the handed
 tab's opener-descendant chain, and match initiator hosts
 from the tab's frame inventory, granted hosts and continued document requests.
 The rules allow exact origins, HTTPS domain grants and sites covered by the
@@ -445,7 +448,7 @@ size limit forces a conservative bound on DNS label length for public-sites
 rules. Revision 18 removes the DNS root dot from domain match keys, not exact
 grants. The five-second input activation window does not require the debugger
 to stay attached. Membership checks and reuse wait for a pending rule write.
-Reuse requires the same policy and tab and frame inventory, including Agent group
+Reuse requires the same policy and tab and frame inventory, including Fonso group
 membership, as the rules Chrome confirmed. Otherwise the plan waits for Chrome
 to confirm removal, or refuses with `navigation_guard_busy` at its deadline.
 The extension refuses if a required web initiator cannot be represented as a
@@ -471,7 +474,7 @@ found during navigation finish or cleanup:
 
 A block raised before a settle poll or focus refusal still stops the plan.
 When a block is reported, only if the route holds the tab's claim and the tab
-is still handed over in the Agent group does the refusal include its HTTP(S)
+is still handed over in a Fonso group does the refusal include its HTTP(S)
 `origin` (never its path) or use `granted_navigation_blocked` for a covered
 destination Chrome blocked. A named `navigation_blocked` refusal also carries
 `approval`, the level the destination lacked: `load` or `action`. Chrome's
@@ -599,7 +602,13 @@ responsibility, not raw-CDP permission conferred by a plan.
 
 ## Group and interaction boundaries
 
-Membership is the extension's recorded **group id**, not a matching title. A
+Membership is one of the extension's recorded **group ids**, not a matching
+title. The extension makes at most one group in each window, for the tabs handed
+over there, and never moves a handed tab to another window. A membership event is
+a reason to look the tab up, not a verdict: a tab found in any recorded group
+stays handed over with its handle and claim, and one found in none is withdrawn,
+even if it then lands in another recorded group. Plans wait for such a lookup. A
+group the person moves to another window keeps its id and stays recorded. A
 new background tab remains ineligible until `tabs.group` succeeds. The extension
 rechecks group and route before attach, before every modifying step, after every
 command, before returning content, and before every reply chunk. Withdrawal
@@ -822,17 +831,20 @@ metadata; partial results are never returned on a plan refusal.
 Prefer `open_tab` with `url` and `opener_tab` for links known to open a new tab.
 It uses `tabs.create({active:false,openerTabId,windowId})` followed by
 `tabs.group({groupId,tabIds})`; `groupId` is not a tabs.create property. This path
-does not activate a tab/window.
+does not activate a tab/window. The group is the opener's. Without `opener_tab` it is
+the group of the tab this route used last, else the group used last by anyone. If no
+group is recorded, Chrome picks the window and the tab gets a new group there.
 
 Script-created popups that an agent's input on a claimed opener causes are caught
-through `tabs.onCreated`/`webNavigation.onCreatedNavigationTarget`, grouped
-immediately, and inherit the claim of the route whose input opened them, only
+through `tabs.onCreated`/`webNavigation.onCreatedNavigationTarget`, put into the opener's
+group immediately, which moves a popup in a window of its own to the opener's
+window, and inherit the claim of the route whose input opened them, only
 while that route still holds the opener. The extension attributes a new tab to
 the agent only when Chrome reports it while a CDP plan from the claiming route
 has dispatched input to the opener and is still attached. A tab the person opens
 from a group member (a link click, "open in new tab") never inherits a claim and
 is not grouped, activated or restored by the extension; if Chrome itself places
-it in the Agent group, it is adopted as an unclaimed handed tab, and an agent
+it in a Fonso group, it is adopted as an unclaimed handed tab, and an agent
 must `claim_tab` it. If a popup activates, the extension restores the
 remembered active **tab/window ids only** and returns
 `popup_activated_briefly:true` on the opener's next CDP reply. It remembers the
