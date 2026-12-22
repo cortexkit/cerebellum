@@ -695,30 +695,29 @@ async fn dispatch_keyed_tool_request(
         Begin::AbilityReplay(reply, kept) => {
             let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
             if let Some(body) = reply.result() {
-                let result =
-                    match crate::ability_use::check_replay(planes, agent, &body, kept.as_ref())
-                        .await
-                    {
-                        Ok(Some(refusal)) => refusal,
-                        Ok(None) => {
-                            let mut result = body.get("structuredContent").cloned().unwrap_or(body);
-                            crate::permission_cards::finalize_fenced_reply(
-                                &mut result,
-                                planes.management.agent_grants(),
-                                crate::permission_cards::GrantReply::OtherConsent,
-                            );
-                            result
-                        }
-                        Err(error) => {
-                            return crate::tool_provider::send_error(
-                                error,
-                                (ver, channel, epoch, corr),
-                                writer,
-                            )
-                            .await
-                        }
-                    };
-                return send_tool_response(writer, ver, channel, epoch, corr, result).await;
+                let address = (ver, channel, epoch, corr);
+                match crate::ability_use::check_delivery(planes, agent, &body, kept.as_ref()).await
+                {
+                    Ok(Some(refusal)) => {
+                        return send_tool_response(writer, ver, channel, epoch, corr, refusal)
+                            .await;
+                    }
+                    Ok(None) => {
+                        let mut result = body.get("structuredContent").cloned().unwrap_or(body);
+                        crate::permission_cards::finalize_fenced_reply(
+                            &mut result,
+                            planes.management.agent_grants(),
+                            crate::permission_cards::GrantReply::OtherConsent,
+                        );
+                        return Box::pin(crate::ability_use::send_replay(
+                            planes, &facts, writer, address, result, kept, call_key,
+                        ))
+                        .await;
+                    }
+                    Err(error) => {
+                        return crate::tool_provider::send_error(error, address, writer).await;
+                    }
+                }
             }
             return send(writer, reply.readdressed(ver, channel, epoch, corr)).await;
         }
