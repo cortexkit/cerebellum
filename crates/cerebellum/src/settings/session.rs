@@ -16,11 +16,9 @@ use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::time::Instant;
 
 use super::{config_apply, config_review, LiveSettings, StartupSettings};
-use crate::scope_watch::{ControlAnswer, ControlRequests};
+use crate::scope_watch::{ControlAnswer, ControlRequests, CorrelationRange};
 use crate::{control_flags, ModuleError};
 
-// Separate from scope queries, registration claims, and operator confirmation.
-const FIRST_CONFIG_CORR: u64 = 1 << 56;
 const CONTROL_DEADLINE: Duration = Duration::from_secs(5);
 /// The first wait before repeating a settings exchange that got no usable
 /// reply, doubling up to `RETRY_MAX`, so a lost reply delays a refresh rather
@@ -84,7 +82,7 @@ enum SettingsHealth {
 impl Session {
     pub(crate) fn new(version: u8) -> Self {
         Self {
-            requests: ControlRequests::starting_at(FIRST_CONFIG_CORR),
+            requests: ControlRequests::new(CorrelationRange::Config),
             changed: Notify::new(),
             version,
             health: Mutex::new(SettingsHealth::Waiting(None)),
@@ -160,7 +158,7 @@ impl Session {
         }
         match frame.header.ty {
             FrameType::Response | FrameType::Error
-                if frame.header.corr >= FIRST_CONFIG_CORR && frame.header.corr < (1 << 63) =>
+                if CorrelationRange::Config.contains(frame.header.corr) =>
             {
                 if let Ok(body) = serde_json::from_slice(&frame.body) {
                     let answer = if frame.header.ty == FrameType::Response {
@@ -500,4 +498,51 @@ fn is_op(frame: &Frame, expected: &str) -> bool {
         op: &'a str,
     }
     serde_json::from_slice::<Op<'_>>(&frame.body).is_ok_and(|body| body.op == expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn config_correlation_boundary_refuses_without_sending() {
+        let last = (1 << 63) - 1;
+        let mut session = Session::new(subc_protocol::PROTOCOL_VERSION);
+        session.requests.seed_last_allocated(last - 1);
+        let (writer, mut outgoing) = mpsc::channel(4);
+
+        let waiting = session.get(&writer, Some(CONTROL_DEADLINE));
+        tokio::pin!(waiting);
+        let request = tokio::select! {
+            _ = &mut waiting => panic!("the last available correlation should be sent"),
+            frame = outgoing.recv() => frame.unwrap(),
+        };
+        assert_eq!(request.header.corr, last);
+        assert!(is_op(&request, "config.get"));
+        for _ in 0..2 {
+            assert!(matches!(
+                session.get(&writer, Some(CONTROL_DEADLINE)).await,
+                Err(None)
+            ));
+            assert!(matches!(
+                outgoing.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+        let response = |corr| {
+            Frame::build(
+                FrameType::Response,
+                control_flags(),
+                0,
+                0,
+                corr,
+                serde_json::to_vec(&ConfigGetReply::new(None, None)).unwrap(),
+            )
+            .unwrap()
+        };
+        assert!(!session.take(&response(last + 1)));
+        assert!(session.take(&response(last)));
+        assert!(waiting.await.is_ok());
+        assert_eq!(session.requests.outstanding(), 0);
+    }
 }

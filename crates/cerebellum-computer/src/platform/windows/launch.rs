@@ -2,13 +2,14 @@
 //! to select a classic executable and verify the window it opens.
 //! The job check accepts any job; the supervisor's job forbids breakaway.
 
+mod daemon;
 mod inventory;
 mod reap;
 mod windows;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
-pub use inventory::installed_for_open_app_test;
+pub use inventory::{installed_for_open_app_test, installed_launch_fixture};
 
 #[cfg(all(feature = "desk-probe", not(debug_assertions)))]
 compile_error!("desk-probe is forbidden in Windows release builds");
@@ -19,7 +20,7 @@ pub mod desk_probe;
 pub use inventory::InstalledWindowsEntry;
 pub(super) use inventory::LaunchInventory;
 pub use reap::pending_reap_count;
-pub(super) use windows::{observe_running, open};
+pub(super) use windows::{observe_running, open, Launch};
 
 use super::identity::{Principal, IDENTITY_BOUND};
 use crate::app_state::source::{AppStateReadError, BundleSignature, InstalledApp};

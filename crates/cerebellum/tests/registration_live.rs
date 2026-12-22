@@ -37,7 +37,12 @@ use subc_control::{
     CatalogState, ClientControlRequest, ClientControlResponse, ConsumerIdentity,
     RegistrationMethod, SupervisorModuleProvenance, SupervisorModuleProvenanceExt,
 };
+use subc_os::registration_channel::{
+    registration_refusal, RegistrationChannelError, RegistrationRefusal, DAEMON_PID_ENV,
+    REGISTRATION_FD_ENV,
+};
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeRecord, ScopeSelector};
+use subc_protocol::session::HealthStatus;
 use subc_protocol::{BindIdentity, Frame, FrameType, Principal, RouteTarget, PROTOCOL_VERSION};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
@@ -63,15 +68,41 @@ const ANSWER_BUDGET: Duration = Duration::from_secs(2);
 /// three seconds of the reply; it now only announces the record on the bus.
 const DISPLAY_QUIET: Duration = Duration::from_secs(3);
 
+// Keep diagnostics independent of peer-supplied error text and reply bodies.
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeError {
+    MissingEndpoint,
+    Connect,
+    Authenticate,
+    Write,
+    Read,
+    ReplyTimeout,
+    Disconnected,
+    UnexpectedReply,
+    NotReady,
+    ModuleTimeout,
+    TargetUnavailable,
+    OtherRefusal,
+}
+
 async fn connect(connection: &subc_transport::ConnectionInfo) -> TcpStream {
-    let endpoint = connection.endpoints.first().expect("an endpoint");
+    try_connect(connection)
+        .await
+        .expect("connect to the daemon")
+}
+
+async fn try_connect(connection: &subc_transport::ConnectionInfo) -> Result<TcpStream, ProbeError> {
+    let endpoint = connection
+        .endpoints
+        .first()
+        .ok_or(ProbeError::MissingEndpoint)?;
     let mut stream = TcpStream::connect(format!("{}:{}", endpoint.host, endpoint.port))
         .await
-        .expect("connect to the daemon");
+        .map_err(|_| ProbeError::Connect)?;
     authenticate_client(&mut stream, connection, HANG_GUARD)
         .await
-        .expect("authenticate");
-    stream
+        .map_err(|_| ProbeError::Authenticate)?;
+    Ok(stream)
 }
 
 async fn next_frame(stream: &mut TcpStream) -> Frame {
@@ -83,6 +114,16 @@ async fn next_frame(stream: &mut TcpStream) -> Frame {
 }
 
 async fn client_request(stream: &mut TcpStream, corr: u64, request: ClientControlRequest) -> Frame {
+    try_client_request(stream, corr, request)
+        .await
+        .expect("daemon control reply")
+}
+
+async fn try_client_request(
+    stream: &mut TcpStream,
+    corr: u64,
+    request: ClientControlRequest,
+) -> Result<Frame, ProbeError> {
     let frame = Frame::build(
         FrameType::Request,
         cerebellum::control_flags(),
@@ -92,12 +133,40 @@ async fn client_request(stream: &mut TcpStream, corr: u64, request: ClientContro
         serde_json::to_vec(&request).unwrap(),
     )
     .unwrap();
-    write_frame(stream, &frame).await.expect("write request");
-    loop {
-        let reply = next_frame(stream).await;
-        if reply.header.channel == 0 && reply.header.corr == corr {
-            return reply;
+    timeout(HANG_GUARD, async {
+        write_frame(stream, &frame)
+            .await
+            .map_err(|_| ProbeError::Write)?;
+        loop {
+            let reply = read_frame(stream)
+                .await
+                .map_err(|_| ProbeError::Read)?
+                .ok_or(ProbeError::Disconnected)?;
+            if reply.header.channel == 0 && reply.header.corr == corr {
+                return Ok(reply);
+            }
         }
+    })
+    .await
+    .map_err(|_| ProbeError::ReplyTimeout)?
+}
+
+fn control_response(reply: Frame) -> Result<ClientControlResponse, ProbeError> {
+    match reply.header.ty {
+        FrameType::Response => {
+            serde_json::from_slice(&reply.body).map_err(|_| ProbeError::UnexpectedReply)
+        }
+        FrameType::Error => {
+            let error: subc_protocol::ErrorBody =
+                serde_json::from_slice(&reply.body).map_err(|_| ProbeError::UnexpectedReply)?;
+            Err(match error.code.as_str() {
+                "not_ready" => ProbeError::NotReady,
+                "module_timeout" => ProbeError::ModuleTimeout,
+                "target_unavailable" => ProbeError::TargetUnavailable,
+                _ => ProbeError::OtherRefusal,
+            })
+        }
+        _ => Err(ProbeError::UnexpectedReply),
     }
 }
 
@@ -305,6 +374,43 @@ struct Fixture {
     ckbus: Registered,
 }
 
+struct Timed<T> {
+    request_started: Option<Instant>,
+    elapsed: Duration,
+    result: Result<T, ProbeError>,
+}
+
+impl<T> Timed<T> {
+    fn map_reply<U>(self, decode: impl FnOnce(T) -> Result<U, ProbeError>) -> Timed<U> {
+        Timed {
+            request_started: self.request_started,
+            elapsed: self.elapsed,
+            result: self.result.and_then(decode),
+        }
+    }
+}
+
+struct ProbeHealth {
+    status: HealthStatus,
+    detail: Option<String>,
+    metrics: Option<Value>,
+}
+
+impl ProbeHealth {
+    fn has_detail(&self, marker: &str) -> bool {
+        self.detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains(marker))
+    }
+
+    fn serving_report(&self) -> bool {
+        // The normal dispatcher adds this metric; the startup loop does not.
+        self.metrics
+            .as_ref()
+            .is_some_and(|metrics| metrics.get("privateContentStore").is_some())
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.daemon.abort();
@@ -331,7 +437,7 @@ impl Fixture {
         registration_channel: bool,
         homes: &Path,
         queue_age_stale_ms: Option<u64>,
-    ) -> Self {
+    ) -> (Self, Instant) {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let directory = ScratchDir::new("cerebellum-registration-live");
         let module_env = support::fenced_module_env(homes);
@@ -500,15 +606,15 @@ impl Fixture {
             display,
             ckbus,
         };
-        fixture
+        let running_observed = fixture
             .await_registration(registration_channel, &program)
             .await;
-        fixture
+        (fixture, running_observed)
     }
 
     /// Wait for the live registration, then check the daemon's launch and registration records.
-    async fn await_registration(&self, registration_channel: bool, program: &Path) {
-        timeout(HANG_GUARD, async {
+    async fn await_registration(&self, registration_channel: bool, program: &Path) -> Instant {
+        let running_observed = timeout(HANG_GUARD, async {
             loop {
                 let mut probe = connect(&self.connection).await;
                 let catalog = client_request(
@@ -526,7 +632,7 @@ impl Fixture {
                         entry.module_id == "cerebellum"
                             && entry.state == Some(CatalogState::Running)
                     }) {
-                        break;
+                        break Instant::now();
                     }
                 }
                 sleep(Duration::from_millis(20)).await;
@@ -574,15 +680,40 @@ impl Fixture {
             fs::canonicalize(program).unwrap(),
             "the daemon spawned the configured executable: {entry}"
         );
+        running_observed
+    }
+
+    async fn measure_request(
+        &self,
+        corr: u64,
+        request: ClientControlRequest,
+    ) -> Timed<(TcpStream, ClientControlResponse)> {
+        let connecting = Instant::now();
+        let mut client = match try_connect(&self.connection).await {
+            Ok(client) => client,
+            Err(error) => {
+                return Timed {
+                    request_started: None,
+                    elapsed: connecting.elapsed(),
+                    result: Err(error),
+                }
+            }
+        };
+        let started = Instant::now();
+        let reply = try_client_request(&mut client, corr, request).await;
+        Timed {
+            request_started: Some(started),
+            elapsed: started.elapsed(),
+            result: reply
+                .and_then(control_response)
+                .map(|response| (client, response)),
+        }
     }
 
     /// Open a head route to cerebellum as the scope's owner, the way an agent's
     /// session does, and return how long the daemon took to answer.
-    async fn open_head(&self, session: usize) -> (Duration, Result<(TcpStream, u16, u32), String>) {
-        let mut client = connect(&self.connection).await;
-        let started = Instant::now();
-        let reply = client_request(
-            &mut client,
+    async fn open_head(&self, session: usize) -> Timed<(TcpStream, u16, u32)> {
+        self.measure_request(
             7,
             ClientControlRequest::RouteOpen {
                 busy_refusals: None,
@@ -603,43 +734,39 @@ impl Fixture {
                 scope: Some(ScopeSelector::new(reserved(OWNER), SCOPE_REF, Some(1))),
             },
         )
-        .await;
-        let elapsed = started.elapsed();
-        if reply.header.ty != FrameType::Response {
-            return (
-                elapsed,
-                Err(String::from_utf8_lossy(&reply.body).into_owned()),
-            );
-        }
-        match serde_json::from_slice::<ClientControlResponse>(&reply.body).unwrap() {
+        .await
+        .map_reply(|(client, reply)| match reply {
             ClientControlResponse::RouteOpen {
                 route_channel,
                 route_epoch,
                 ..
-            } => (elapsed, Ok((client, route_channel, route_epoch))),
-            other => (
-                elapsed,
-                Err(format!("unexpected route.open reply {other:?}")),
-            ),
-        }
+            } => Ok((client, route_channel, route_epoch)),
+            _ => Err(ProbeError::UnexpectedReply),
+        })
     }
 
     /// Ask the daemon to send cerebellum `health.check` now.
-    async fn health(&self) -> (Duration, Value) {
-        let mut client = connect(&self.connection).await;
-        let started = Instant::now();
-        let reply = client_request(
-            &mut client,
+    async fn health(&self) -> Timed<ProbeHealth> {
+        self.measure_request(
             9,
             ClientControlRequest::SupervisorHealthProbe {
                 module_id: "cerebellum".into(),
             },
         )
-        .await;
-        let elapsed = started.elapsed();
-        let mut body: Value = serde_json::from_slice(&reply.body).unwrap_or_default();
-        body["frame"] = json!(format!("{:?}", reply.header.ty));
-        (elapsed, body)
+        .await
+        .map_reply(|(_, reply)| match reply {
+            ClientControlResponse::SupervisorHealthProbe {
+                status,
+                detail,
+                metrics,
+                ..
+            } => Ok(ProbeHealth {
+                status,
+                detail,
+                metrics,
+            }),
+            _ => Err(ProbeError::UnexpectedReply),
+        })
     }
 }
 
@@ -648,7 +775,8 @@ async fn serves_binds_health_and_outbound_routes(test: &str, registration_channe
     let Some(homes) = managed_settings::fenced_home(test, HANG_GUARD).await else {
         return;
     };
-    let fixture = std::sync::Arc::new(Fixture::start(registration_channel, &homes, None).await);
+    let (fixture, running_observed) = Fixture::start(registration_channel, &homes, None).await;
+    let fixture = std::sync::Arc::new(fixture);
     let path = if registration_channel {
         "channel"
     } else {
@@ -659,48 +787,95 @@ async fn serves_binds_health_and_outbound_routes(test: &str, registration_channe
     let mut opens = tokio::task::JoinSet::new();
     for session in 0..HEADS {
         let fixture = std::sync::Arc::clone(&fixture);
-        opens.spawn(async move { fixture.open_head(session).await });
+        opens.spawn(async move { (session, fixture.open_head(session).await) });
     }
     let probe = {
         let fixture = std::sync::Arc::clone(&fixture);
         tokio::spawn(async move {
             // Give the binds time to reach the module before probing its health.
             sleep(Duration::from_millis(100)).await;
-            let (elapsed, health) = fixture.health().await;
-            // Log here so a slow bind cannot hide an already answered probe.
-            eprintln!(
-                "{path} launch: health.check during the binds answered in {elapsed:?}: frame={}, status={}, detail={}",
-                health["frame"], health["status"], health["detail"]
-            );
-            (elapsed, health)
+            fixture.health().await
         })
     };
-    let mut routes = Vec::new();
+    let mut burst = Vec::new();
     while let Some(opened) = opens.join_next().await {
-        let (elapsed, result) = opened.unwrap();
-        let route = result
-            .unwrap_or_else(|error| panic!("a head route.open failed after {elapsed:?}: {error}"));
-        eprintln!("{path} launch: head route.bind acknowledged in {elapsed:?}");
+        burst.push(opened);
+    }
+    let probe = probe.await;
+
+    // Catalog Running is registration, not readiness. Use its observation as
+    // the local origin for request times, not as the daemon's registration time.
+    let since_running = |started: Option<Instant>| started.map(|at| at - running_observed);
+    let first_open = burst
+        .iter()
+        .filter_map(|opened| opened.as_ref().ok()?.1.request_started)
+        .min();
+    eprintln!(
+        "{path} launch: running_observed_to_first_open={:?}",
+        since_running(first_open)
+    );
+    for opened in &burst {
+        match opened {
+            Ok((session, opened)) => eprintln!(
+                "{path} launch: route.open session={session} request_after_running={:?} elapsed={:?} result={:?}",
+                since_running(opened.request_started), opened.elapsed, opened.result.as_ref().map(|_| ())
+            ),
+            Err(_) => eprintln!("{path} launch: route.open task_failed"),
+        }
+    }
+    match &probe {
+        Ok(probe) => {
+            let started = since_running(probe.request_started);
+            let elapsed = probe.elapsed;
+            match &probe.result {
+                Ok(health) => eprintln!(
+                    "{path} launch: first health.check request_after_running={started:?} elapsed={elapsed:?} status={:?} serving_report={} settings_view_missing={} settings_declaration_refused={} startup_in_progress={}",
+                    health.status, health.serving_report(), health.has_detail("settings_view_missing"),
+                    health.has_detail("settings_declaration_refused"), health.has_detail("startup_in_progress")
+                ),
+                Err(error) => eprintln!(
+                    "{path} launch: first health.check request_after_running={started:?} elapsed={elapsed:?} error={error:?}"
+                ),
+            }
+        }
+        Err(_) => eprintln!("{path} launch: first health.check task_failed"),
+    }
+
+    // Assert only after emitting evidence for the entire cold burst and probe.
+    let mut routes = Vec::new();
+    for opened in burst {
+        let (
+            _,
+            Timed {
+                elapsed, result, ..
+            },
+        ) = opened.expect("head route.open task");
+        let route = result.unwrap_or_else(|error| {
+            panic!("a head route.open failed after {elapsed:?}: {error:?}")
+        });
         assert!(
             elapsed < ANSWER_BUDGET,
-            "cerebellum acknowledged a head route.bind only after {elapsed:?}; concurrent health probe finished: {}",
-            probe.is_finished()
+            "cerebellum acknowledged a head route.bind only after {elapsed:?}"
         );
         routes.push(route);
     }
-    let (elapsed, health) = probe.await.unwrap();
-    assert_eq!(health["frame"], "Response", "{health}");
+    let Timed {
+        elapsed, result, ..
+    } = probe.expect("first health.check task");
+    result.expect("first health.check returns a health response");
     assert!(
         elapsed < ANSWER_BUDGET,
-        "health.check answered only after {elapsed:?}: {health}"
+        "health.check answered only after {elapsed:?}"
     );
 
     // Health once more after the binds, as the daemon's periodic probe does.
-    let (elapsed, health) = fixture.health().await;
-    assert_eq!(health["frame"], "Response", "{health}");
+    let Timed {
+        elapsed, result, ..
+    } = fixture.health().await;
+    result.expect("health.check after the binds returns a health response");
     assert!(
         elapsed < ANSWER_BUDGET,
-        "health.check answered only after {elapsed:?}: {health}"
+        "health.check answered only after {elapsed:?}"
     );
 
     // A tool call on one head route. After its reply, cerebellum stores the
@@ -859,40 +1034,39 @@ async fn check_managed_settings(test: &str, queue_age_stale_ms: u64, refusal: Op
         return;
     };
 
-    let fixture = Fixture::start(false, &homes, Some(queue_age_stale_ms)).await;
-    let (_, route) = fixture.open_head(0).await;
-    let (_, health) = fixture.health().await;
-    assert_eq!(health["frame"], "Response", "{health}");
+    let (fixture, _) = Fixture::start(false, &homes, Some(queue_age_stale_ms)).await;
+    let route = fixture.open_head(0).await.result;
+    let health = fixture.health().await.result.expect("a health response");
     assert_eq!(
-        health["status"],
-        if refusal.is_some() { "degraded" } else { "ok" },
-        "{health}"
+        health.status,
+        if refusal.is_some() {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Ok
+        },
     );
     if let Some(refusal) = refusal {
         assert!(
-            health["detail"].as_str().is_some_and(
-                |detail| detail.contains(refusal) && detail.contains("ck config status")
-            ),
-            "{health}"
+            health.has_detail(refusal) && health.has_detail("ck config status"),
+            "health names the settings refusal and points to config status"
         );
     }
     // Health reports the module's effective threshold, not the file's value.
-    let threshold = &health["metrics"]["queueAgeThresholdSecs"];
+    let threshold = &health.metrics.as_ref().expect("health metrics")["queueAgeThresholdSecs"];
     if refusal.is_some() {
         assert_ne!(
             threshold,
             &(queue_age_stale_ms / 1_000),
-            "a refused declaration must not apply the legacy threshold: {health}"
+            "a refused declaration must not apply the legacy threshold"
         );
         let refusal = route.expect_err("no route may bind without accepted settings");
-        assert!(refusal.contains("not_ready"), "{refusal}");
+        assert_eq!(refusal, ProbeError::NotReady);
         return;
     } else {
         // The former threshold setting loads but is ignored: the threshold is fixed.
         assert_eq!(
             threshold,
-            &(cerebellum_core::config::DEFAULT_QUEUE_AGE_STALE_MS / 1_000),
-            "{health}"
+            &(cerebellum_core::config::DEFAULT_QUEUE_AGE_STALE_MS / 1_000)
         );
     }
     let (mut client, channel, epoch) = route.expect("startup must reach tool serving");
@@ -902,21 +1076,94 @@ async fn check_managed_settings(test: &str, queue_age_stale_ms: u64, refusal: Op
     assert_eq!(body["outcome"], "no_session", "{body}");
 }
 
+const UNREGISTERED_PROBE: &str = "CEREBELLUM_UNREGISTERED_PROBE";
+const UNREGISTERED_PROBE_DONE: &str = "CEREBELLUM_UNREGISTERED_PROBE_DONE";
+
+async fn check_unregistered_decisions(directory: &Path) {
+    // The daemon already staged this test executable under /tmp. Each child
+    // starts with its own SDK decision cache, without editing our environment.
+    let exe = std::env::current_exe().unwrap();
+    for mode in ["missing", "refused"] {
+        let witness = directory.join(format!("unregistered-{mode}-{}-done", std::process::id()));
+        assert!(!witness.exists(), "{mode} probe witness must be fresh");
+        let mut command = tokio::process::Command::new(&exe);
+        command
+            .args(["--exact", "claim_consumer_probe"])
+            .env(UNREGISTERED_PROBE, mode)
+            .env(UNREGISTERED_PROBE_DONE, &witness)
+            .env_remove("CEREBELLUM_CLAIM_PROBE")
+            .env_remove("CEREBELLUM_CLAIM_PROBE_DONE")
+            .env_remove(REGISTRATION_FD_ENV)
+            .env_remove(DAEMON_PID_ENV)
+            .kill_on_drop(true);
+        if mode == "refused" {
+            command
+                .env(REGISTRATION_FD_ENV, "not-a-descriptor")
+                .env(DAEMON_PID_ENV, std::process::id().to_string());
+        }
+        let output = timeout(HANG_GUARD, command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{mode} registration probe failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let completed = fs::read_to_string(&witness)
+            .unwrap_or_else(|error| panic!("{mode} probe did not report completion: {error}"));
+        assert_eq!(
+            completed, mode,
+            "registration probe completed the wrong mode"
+        );
+    }
+}
+
 /// This exact test is also the daemon-launched, process-isolated SDK probe.
 #[test]
 fn claim_consumer_probe() {
+    use subc_client_rs::registration::{self, RegistrationError};
+
+    if let Ok(mode) = std::env::var(UNREGISTERED_PROBE) {
+        assert!(!subc_os::supervised());
+        assert_eq!(
+            registration_refusal(),
+            match mode.as_str() {
+                "missing" => None,
+                "refused" => Some(RegistrationRefusal::Malformed),
+                _ => panic!("unknown probe mode"),
+            }
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert!(registration::adopt_channel().unwrap().is_none());
+            });
+        let witness =
+            std::env::var_os(UNREGISTERED_PROBE_DONE).expect("parent supplies witness path");
+        fs::write(witness, mode).unwrap();
+        return;
+    }
     let Some(connection_path) = std::env::var_os("CEREBELLUM_CLAIM_PROBE") else {
         return;
     };
-    let done =
-        std::env::var_os("CEREBELLUM_CLAIM_PROBE_DONE").expect("parent supplies completion path");
-    let failure = PathBuf::from(&done).with_extension("failed");
+    let done = PathBuf::from(
+        std::env::var_os("CEREBELLUM_CLAIM_PROBE_DONE").expect("parent supplies completion path"),
+    );
+    let failure = done.with_extension("failed");
     std::panic::set_hook(Box::new(move |info| {
         let _ = fs::write(&failure, info.to_string());
     }));
+    assert!(
+        subc_os::supervised(),
+        "the handoff is valid before Tokio starts"
+    );
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         use std::sync::Arc;
-        use subc_client_rs::registration::{self, ClaimError, ClaimMinter};
+        use subc_client_rs::registration::{ClaimError, ClaimMinter};
         use subc_protocol::claim::{ClaimMintReply, ClaimMintRequest};
         struct Minter(tokio::sync::Mutex<Box<dyn subc_client_rs::ModuleStream>>);
         #[subc_client_rs::async_trait]
@@ -936,7 +1183,7 @@ fn claim_consumer_probe() {
         let connection_path = PathBuf::from(connection_path);
         let connection = connection_file::read(&connection_path).unwrap();
         authenticate_client(&mut stream, &connection, HANG_GUARD).await.unwrap();
-        assert!(registration::adopt_channel().is_err(), "second take must refuse");
+        assert!(matches!(registration::adopt_channel(), Err(RegistrationError::Channel(RegistrationChannelError::AlreadyTaken))), "second take must refuse");
         let before = subc_client_rs::SubcConsumer::connect(&connection_path, Default::default()).await;
         assert!(matches!(before, Err(subc_client_rs::consumer::ConsumerError::Connect { ref endpoint, ref source, .. })
             if endpoint == "claim binding" && matches!(source.get_ref().and_then(|error| error.downcast_ref::<ClaimError>()), Some(ClaimError::Unavailable))),
@@ -951,6 +1198,7 @@ fn claim_consumer_probe() {
         let result = consumer.call(RouteTarget::ManagementSurface { module_id:"ckbus".into() }, BindIdentity::new("probe", "claim-probe"),
             serde_json::to_vec(&json!({"method":"ckbus.credential","params":{}})).unwrap(), Default::default()).await;
         assert!(matches!(result, Err(subc_client_rs::consumer::CallError::Module(ref body)) if body.code == "test_bus_unavailable"), "fixture must receive the claimed SDK call: {result:?}");
+        check_unregistered_decisions(done.parent().unwrap()).await;
         fs::write(done, b"passed").unwrap();
     });
 }

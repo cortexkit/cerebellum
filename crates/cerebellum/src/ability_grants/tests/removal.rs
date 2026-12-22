@@ -29,14 +29,11 @@ fn deletion_reports_not_installed_once_and_restoration_has_no_grant() {
         || resolve_folder(&folder),
         |name| {
             assert_eq!(name, ability);
-            assert!(store.process.try_lock().is_err());
+            assert!(store.grants.is_locked());
             BTreeSet::new()
         },
         |change| {
-            assert!(
-                store.process.try_lock().is_ok(),
-                "publication must run unlocked"
-            );
+            assert!(!store.grants.is_locked(), "publication must run unlocked");
             assert!(store.snapshot(AGENT, ability).unwrap().row.is_none());
             let disk: Value = serde_json::from_slice(&fs::read(home.path()).unwrap()).unwrap();
             assert_eq!(disk["rows"], json!([]));
@@ -188,7 +185,7 @@ fn owed_cleanup_blocks_every_named_lookup_and_revoke_even_after_restoration() {
     let waiting = snapshot(&store).stamp;
     let mut pending = BTreeSet::from([AGENT.into()]);
     let no_publish = |_| panic!("a failed cleanup must not publish");
-    store.storage.fault = Some(Fault::Rename);
+    store.grants.storage_mut().fault = Some(Fault::Rename);
     let call = store.resolve_named(
         AGENT,
         ABILITY,
@@ -222,7 +219,7 @@ fn owed_cleanup_blocks_every_named_lookup_and_revoke_even_after_restoration() {
     assert_eq!(fs::read(home.path()).unwrap(), before);
     assert_eq!(snapshot(&store).stamp, guard.stamp);
 
-    store.storage.fault = None;
+    store.grants.storage_mut().fault = None;
     let mut published = Vec::new();
     let restored = store
         .resolve_named(
@@ -266,7 +263,7 @@ fn retry_can_report_not_installed_for_a_pair_with_only_an_invalidated_offer() {
     let home = DataHome::new();
     let mut store = home.store(Some(MACHINE));
     save(&store, row());
-    store.storage.fault = Some(Fault::Write);
+    store.grants.storage_mut().fault = Some(Fault::Write);
     let missing = || Ok::<Option<()>, Infallible>(None);
     assert_unavailable(
         &store
@@ -279,7 +276,7 @@ fn retry_can_report_not_installed_for_a_pair_with_only_an_invalidated_offer() {
             )
             .unwrap_err(),
     );
-    store.storage.fault = None;
+    store.grants.storage_mut().fault = None;
     let mut published = Vec::new();
     assert_eq!(
         store

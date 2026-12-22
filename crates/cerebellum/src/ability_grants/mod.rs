@@ -5,6 +5,7 @@ pub mod card_text;
 mod catalog;
 mod coverage;
 pub(crate) mod invocation;
+mod publication;
 mod removal;
 mod row;
 mod scope_keys;
@@ -21,11 +22,12 @@ pub use removal::{MissingAbility, NamedResolution};
 pub use row::{AppReach, GrantRow, LinuxIdentity, MacosIdentity, Picks, Reach, WindowsIdentity};
 pub(crate) use storage::ABILITY_GRANTS_FORMAT;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, Weak};
 
+use publication::{GrantCell, ProcessState, Publishing};
 use storage::Filesystem;
 
 pub const STORE_FILE: &str = "ability-grants.json";
@@ -136,87 +138,36 @@ impl CommittedChange {
     }
 }
 
-#[derive(Default)]
-struct ProcessState {
-    rows: Rows,
-    generations: BTreeMap<Pair, u64>,
-    removal_epochs: BTreeMap<String, u64>,
-    removal_owed: BTreeMap<String, BTreeSet<String>>,
-    offers: turn_on::Offers,
-    invocations: BTreeMap<Pair, Vec<Weak<tokio::sync::Notify>>>,
-    catalog_commit: Option<String>,
-}
-
-impl ProcessState {
-    fn stamp(&self, pair: &Pair) -> Stamp {
-        Stamp {
-            generation: self.generations.get(pair).copied().unwrap_or_default(),
-            removal_epoch: self
-                .removal_epochs
-                .get(&pair.ability)
-                .copied()
-                .unwrap_or_default(),
-        }
-    }
-
-    fn bump(&mut self, pair: Pair) {
-        let generation = self.generations.entry(pair.clone()).or_default();
-        *generation = generation.wrapping_add(1);
-        self.signal_invocations(|key| key == &pair);
-    }
-
-    fn signal_invocations(&mut self, matches: impl Fn(&Pair) -> bool) {
-        self.invocations.retain(|pair, signals| {
-            signals.retain(|signal| {
-                let Some(signal) = signal.upgrade() else {
-                    return false;
-                };
-                if matches(pair) {
-                    signal.notify_waiters();
-                }
-                true
-            });
-            !signals.is_empty()
-        });
-    }
-}
-
 /// The lock serializes reading the current file, comparing stamps and committing
 /// mutations. Keep one store per process. No event transport runs under the lock.
 pub struct AbilityGrants {
-    storage: Filesystem,
+    grants: GrantCell,
     machine_uuid: Option<String>,
-    process: Mutex<ProcessState>,
     filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl AbilityGrants {
     #[cfg(test)]
     pub(crate) fn load_count(&self) -> u64 {
-        self.storage
-            .loads
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.grants.load_count()
     }
 
     /// How many times the grant file was written, failed writes included.
     #[cfg(test)]
     pub(crate) fn save_count(&self) -> u64 {
-        self.storage
-            .saves
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.grants.save_count()
     }
 
     /// Fail every later save just before the new file replaces the old one.
     #[cfg(test)]
     pub(crate) fn fail_saves(&mut self) {
-        self.storage.fault = Some(storage::Fault::Rename);
+        self.grants.storage_mut().fault = Some(storage::Fault::Rename);
     }
 
     pub(crate) fn in_memory() -> Self {
         Self {
-            storage: Filesystem::in_memory(),
+            grants: GrantCell::new(Filesystem::in_memory()),
             machine_uuid: None,
-            process: Mutex::default(),
             filings: Mutex::default(),
         }
     }
@@ -225,9 +176,8 @@ impl AbilityGrants {
         let path = cerebellum_core::journal::journal_data_path(STORE_FILE)
             .map_err(|_| StoreError::DataHomeUnavailable)?;
         Ok(Self {
-            storage: Filesystem::new(path),
+            grants: GrantCell::new(Filesystem::new(path)),
             machine_uuid: crate::computer_grants::this_machine_uuid(),
-            process: Mutex::default(),
             filings: Mutex::default(),
         })
     }
@@ -241,9 +191,8 @@ impl AbilityGrants {
             .join("journal")
             .join(STORE_FILE);
         Self {
-            storage: Filesystem::new(path),
+            grants: GrantCell::new(Filesystem::new(path)),
             machine_uuid,
-            process: Mutex::default(),
             filings: Mutex::default(),
         }
     }
@@ -256,7 +205,7 @@ impl AbilityGrants {
         platform: cerebellum_ability::Platform,
     ) -> Self {
         let mut store = Self::at_data_home(data_home, machine_uuid);
-        store.storage.set_platform(platform);
+        store.grants.storage_mut().set_platform(platform);
         store
     }
 
@@ -281,7 +230,7 @@ impl AbilityGrants {
         let snapshot = self.snapshot_locked(state, stored, pair);
         // Track the pair before its caller can bind an invocation to this stamp.
         if snapshot.row.is_some() {
-            state.generations.entry(pair.clone()).or_default();
+            state.track(pair);
         }
         snapshot
     }
@@ -294,7 +243,7 @@ impl AbilityGrants {
         let rows = if self.machine_uuid.is_some() {
             stored
         } else {
-            &state.rows
+            state.rows()
         };
         Snapshot {
             row: rows
@@ -306,7 +255,7 @@ impl AbilityGrants {
     }
 
     fn row_is_usable(&self, state: &ProcessState, row: &GrantRow) -> bool {
-        row.machine_uuid == self.machine_uuid && !state.removal_owed.contains_key(&row.ability)
+        row.machine_uuid == self.machine_uuid && !state.removal_owed(&row.ability)
     }
 
     /// Rows for one agent on this machine, before checking coverage of a version.
@@ -316,7 +265,7 @@ impl AbilityGrants {
         let rows = if self.machine_uuid.is_some() {
             &stored
         } else {
-            &state.rows
+            state.rows()
         };
         Ok(rows
             .values()
@@ -383,7 +332,7 @@ impl AbilityGrants {
             .map(|(row, expected)| {
                 let pair = Pair::from(row);
                 // An ability still owed cleanup was removed after its stamp was taken.
-                state.removal_owed.contains_key(&pair.ability) || state.stamp(&pair) != *expected
+                state.removal_owed(&pair.ability) || state.stamp(&pair) != *expected
             })
             .collect();
         if !admit(&stale) || stale.contains(&true) {
@@ -401,7 +350,7 @@ impl AbilityGrants {
     ) -> Result<Option<CommittedChange>, StoreError> {
         let stored = self.load_locked(state)?;
         let pair = Pair::from(&row);
-        if state.removal_owed.contains_key(&pair.ability) {
+        if state.removal_owed(&pair.ability) {
             return Err(StoreError::RemovalOwed);
         }
         if state.stamp(&pair) != expected {
@@ -419,6 +368,7 @@ impl AbilityGrants {
         mut stored: Rows,
         mut rows: Vec<GrantRow>,
     ) -> Result<Vec<CommittedChange>, StoreError> {
+        let mut publishing = self.grants.publish(state);
         for row in &mut rows {
             row.machine_uuid.clone_from(&self.machine_uuid);
         }
@@ -426,14 +376,14 @@ impl AbilityGrants {
         let rows = pairs.iter().cloned().zip(rows);
         if self.machine_uuid.is_some() {
             stored.extend(rows);
-            self.save_pairs_locked(state, &pairs, &stored)?;
+            Self::save_pairs(&mut publishing, &pairs, &stored)?;
         } else {
-            state.rows.extend(rows);
+            publishing.rows_mut().extend(rows);
         }
         Ok(pairs
             .into_iter()
             .map(|pair| {
-                state.bump(pair.clone());
+                publishing.bump(pair.clone());
                 CommittedChange::new(pair, AccessState::Granted, false)
             })
             .collect())
@@ -459,22 +409,23 @@ impl AbilityGrants {
         stored: &mut Rows,
         pair: Pair,
     ) -> Result<Option<CommittedChange>, StoreError> {
-        if state.removal_owed.contains_key(&pair.ability) {
+        if state.removal_owed(&pair.ability) {
             return Err(StoreError::RemovalOwed);
         }
+        let mut publishing = self.grants.publish(state);
         let removed = if self.machine_uuid.is_some() {
             let belongs_here = stored
                 .get(&pair)
                 .is_some_and(|row| row.machine_uuid == self.machine_uuid);
             if belongs_here {
                 stored.remove(&pair);
-                self.save_pairs_locked(state, std::slice::from_ref(&pair), stored)?;
+                Self::save_pairs(&mut publishing, std::slice::from_ref(&pair), stored)?;
             }
             belongs_here
         } else {
-            state.rows.remove(&pair).is_some()
+            publishing.rows_mut().remove(&pair).is_some()
         };
-        state.bump(pair.clone());
+        publishing.bump(pair.clone());
         if !removed && stored.contains_key(&pair) {
             return Ok(None);
         }
@@ -482,28 +433,21 @@ impl AbilityGrants {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, ProcessState>, StoreError> {
-        self.process.lock().map_err(|mut poisoned| {
-            poisoned.get_mut().signal_invocations(|_| true);
-            StoreError::Poisoned
-        })
+        self.grants.lock()
     }
 
     fn load_locked(&self, state: &mut ProcessState) -> Result<Rows, StoreError> {
-        self.storage.load().inspect_err(|_| {
-            // Unreadable bytes invalidate the file, not just the requested pair.
-            state.signal_invocations(|_| true);
-        })
+        self.grants.load(state)
     }
 
-    fn save_pairs_locked(
-        &self,
-        state: &mut ProcessState,
+    fn save_pairs(
+        publishing: &mut Publishing<'_>,
         pairs: &[Pair],
         rows: &Rows,
     ) -> Result<(), StoreError> {
-        self.storage.save(rows).inspect_err(|_| {
+        publishing.save(rows).inspect_err(|_| {
             // The waiter rechecks the old authority; a failed write did not change it.
-            state.signal_invocations(|key| pairs.contains(key));
+            publishing.signal_invocations(|key| pairs.contains(key));
         })
     }
 }

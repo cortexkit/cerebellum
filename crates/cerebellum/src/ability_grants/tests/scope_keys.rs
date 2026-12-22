@@ -143,6 +143,9 @@ fn an_unrelated_save_on_macos_keeps_earlier_rows_and_other_machines_rows_unchang
     // Reading never writes.
     store.rows_for_agent(AGENT).unwrap();
     assert_eq!(fs::read(home.path()).unwrap(), EARLIER_MACOS);
+    // Giving earlier picks their inactive name is no grant change either, so it
+    // refuses no launch.
+    assert_eq!(store.grants.publication(), Some(0));
 
     let mut contacts = messages_row(&["family"]);
     contacts.ability = "@cortexkit/ability-contacts".into();

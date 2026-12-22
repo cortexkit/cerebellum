@@ -4,13 +4,14 @@
 //! authority; a missing connection or any other reply fails closed.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use subc_protocol::session::{OperatorConfirmReply, OperatorConfirmRequest};
 use subc_protocol::{ErrorBody, Frame, FrameType};
 use tokio::sync::{mpsc, oneshot};
+
+use crate::scope_watch::{CorrelationRange, Correlations};
 
 pub(crate) const CONFIRM_LIMIT: Duration = Duration::from_secs(290);
 
@@ -59,15 +60,14 @@ impl Failure {
 }
 
 pub(crate) struct Wire {
-    next_corr: AtomicU64,
+    correlations: Correlations,
     pending: Mutex<HashMap<u64, oneshot::Sender<Frame>>>,
 }
 
 impl Default for Wire {
     fn default() -> Self {
         Self {
-            // Scope-description requests use IDs starting at 1 << 40.
-            next_corr: AtomicU64::new(1 << 63),
+            correlations: Correlations::new(CorrelationRange::Operator),
             pending: Mutex::new(HashMap::new()),
         }
     }
@@ -90,7 +90,7 @@ impl Wire {
     ) -> Result<(), Cause> {
         let body = serde_json::to_vec(&OperatorConfirmRequest::new(summary, route.0, route.1))
             .map_err(|_| Cause::SummaryInvalid)?;
-        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+        let corr = self.correlations.allocate().ok_or(Cause::RouteClosed)?;
         let request = Frame::build(FrameType::Request, crate::control_flags(), 0, 0, corr, body)
             .map_err(|_| Cause::RouteClosed)?;
         let cancel = Frame::build(

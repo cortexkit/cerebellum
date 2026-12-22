@@ -58,9 +58,7 @@ impl TerminalArbiter {
     ) -> (bool, bool) {
         let (cards, launch, dispatched, guarded_launch) = {
             let mut state = self.state.lock().unwrap();
-            if let Some(latch) = &state.open_app_launch {
-                latch.stop();
-            }
+            state.stop_open_app_launch();
             let launch_dispatch = state.block_launch_dispatch();
             let dispatched = launch_dispatch.unwrap_or(progress_dispatched);
             let guarded_launch = launch_dispatch.is_some();
@@ -83,6 +81,7 @@ impl TerminalArbiter {
                 use super::windows_launch::{CreationCleanup, WindowsLaunch};
                 state.windows_launch = WindowsLaunch::OtherCall;
                 state.creation_cleanup = CreationCleanup::NotStarted;
+                state.daemon_creation = false;
                 state.launch_generation += 1;
             }
             let blocks = state.ability_blocks.as_mut().expect("host block started");

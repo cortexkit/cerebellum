@@ -6,6 +6,7 @@
 //! the wall clock can be set forward or back at any time, and an answer's wall
 //! stamp only orders answers and shows the person a time.
 
+use super::publication::HeldPublications;
 use super::{AgentGrant, AgentGrantStoreError, AgentGrants};
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 #[cfg(not(test))]
@@ -232,8 +233,11 @@ impl WebsiteLeases {
             .is_some_and(|current| current.as_ptr() == Arc::as_ptr(witness))
     }
 
+    /// Issuing a lease changes which grants are in force, so it needs the count
+    /// that only a grant writer holds.
     pub(super) fn publish(
         &mut self,
+        _writer: &HeldPublications<'_>,
         rows: &[AgentGrant],
         written: &[String],
         deadline: Option<&WebsiteDeadline>,
@@ -269,7 +273,7 @@ impl WebsiteLeases {
 
 impl AgentGrants {
     pub(crate) fn observe_website_time(&self) -> WebsiteTime {
-        super::lock(&self.state).websites.sample(self)
+        self.state.lock().websites.sample(self)
     }
 
     /// The elapsed clock this store's temporary website permissions run on,
