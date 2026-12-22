@@ -23,8 +23,8 @@
 //! refusal would not show that the attack was really in place. With
 //! `--with-identity` it stops while `C:` is redirected, prints the Windows
 //! PowerShell command that starts the copy under the package's identity, and
-//! runs the full proof on the PID typed in. Killing the probe while `C:` is
-//! redirected leaves the letter redirected until the person signs out.
+//! runs the full proof on the PID typed in. The redirection ends with the probe,
+//! even when the probe is killed.
 //!
 //! Each line is one step: its name, whether it passed, and what was read. Exit
 //! 0 means the expected result (a proven app, or a refused attack and a restored

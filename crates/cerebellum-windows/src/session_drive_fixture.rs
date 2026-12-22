@@ -3,19 +3,44 @@
 //!
 //! Tests use a free letter and the desk probe, in a disposable machine, uses
 //! `C:`, to show that the program checks don't follow the redirected letter.
+//!
+//! The letter is made directly as an object of the session. Windows refuses to
+//! let an ordinary account redefine `C:` with `DefineDosDeviceW`, but it doesn't
+//! stop the same account from creating this object (measured on build 26300).
 
 use std::io;
-use windows_sys::Win32::Storage::FileSystem::{
-    DefineDosDeviceW, DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM, DDD_RAW_TARGET_PATH,
-    DDD_REMOVE_DEFINITION,
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::ptr::null_mut;
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Win32::Foundation::{
+    RtlNtStatusToDosError, HANDLE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 
-/// A redirected drive letter. Dropping it puts the letter back.
+/// From winnt.h.
+const SYMBOLIC_LINK_ALL_ACCESS: u32 = 0x000F_0001;
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateSymbolicLinkObject(
+        link: *mut HANDLE,
+        access: u32,
+        attributes: *const OBJECT_ATTRIBUTES,
+        target: *const UNICODE_STRING,
+    ) -> i32;
+}
+
+/// A redirected drive letter. The redirection lasts as long as this handle, so
+/// the letter comes back when the value is dropped or the program is ended.
 #[derive(Debug)]
-pub struct SessionDriveLetter {
-    device: [u16; 3],
-    target: Vec<u16>,
-    defined: bool,
+pub struct SessionDriveLetter(OwnedHandle);
+
+fn unicode_string(text: &mut [u16]) -> io::Result<UNICODE_STRING> {
+    let bytes = u16::try_from(size_of_val(text)).map_err(|_| io::ErrorKind::InvalidInput)?;
+    Ok(UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: text.as_mut_ptr(),
+    })
 }
 
 impl SessionDriveLetter {
@@ -25,47 +50,33 @@ impl SessionDriveLetter {
         if !letter.is_ascii_alphabetic() || !target.starts_with('\\') || target.contains('\0') {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut drive = Self {
-            device: [letter as u16, u16::from(b':'), 0],
-            target: target.encode_utf16().chain([0]).collect(),
-            defined: false,
+        let mut name: Vec<u16> = format!(r"\??\{letter}:").encode_utf16().collect();
+        let mut target: Vec<u16> = target.encode_utf16().collect();
+        let name = unicode_string(&mut name)?;
+        let target = unicode_string(&mut target)?;
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            ObjectName: &name,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            ..Default::default()
         };
-        drive.change(0)?;
-        drive.defined = true;
-        Ok(drive)
-    }
-
-    fn change(&self, action: u32) -> io::Result<()> {
-        // Both strings are NUL-terminated and live through the call.
-        let ok = unsafe {
-            DefineDosDeviceW(
-                action | DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM,
-                self.device.as_ptr(),
-                self.target.as_ptr(),
-            )
+        let mut link = null_mut();
+        // The strings and the attributes live through the call, and `link` is
+        // written only on success.
+        let status = unsafe {
+            NtCreateSymbolicLinkObject(&mut link, SYMBOLIC_LINK_ALL_ACCESS, &attributes, &target)
         };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
+        if status < 0 {
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::from_raw_os_error(code as i32));
         }
+        // The call succeeded, so this process owns the new handle.
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(link) }))
+    }
+
+    /// Put the letter back. Callers check the letter afterwards.
+    pub fn restore(self) -> io::Result<()> {
+        drop(self.0);
         Ok(())
-    }
-
-    /// Remove exactly the definition this value made and report a failure.
-    pub fn restore(mut self) -> io::Result<()> {
-        self.remove()
-    }
-
-    fn remove(&mut self) -> io::Result<()> {
-        if self.defined {
-            self.change(DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE)?;
-            self.defined = false;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for SessionDriveLetter {
-    fn drop(&mut self) {
-        let _ = self.remove();
     }
 }
