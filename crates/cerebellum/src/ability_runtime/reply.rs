@@ -55,21 +55,42 @@ impl Progress {
         if self.host_calls != 0 {
             reply["ability_progress"] = json!({"host_calls": self.host_calls, "acted": self.acted});
             if self.acted {
-                reply["remedy"] = json!(ACTED_REMEDY);
+                reply["remedy"] = json!(match reply["remedy"].as_str() {
+                    Some(remedy) => format!("{ACTED_REMEDY} {remedy}"),
+                    None => ACTED_REMEDY.into(),
+                });
             }
         }
     }
 }
 
-#[cfg(any(ability_package_host_reviewed, test))]
+#[cfg(ability_package_host_reviewed)]
 fn cap(text: &str) -> String {
     text.chars().take(256).collect()
+}
+
+pub(crate) fn guest_text(text: &str) -> String {
+    text.chars()
+        .take(256)
+        .filter(|&c| !cerebellum_ability::label::is_invisible(c))
+        .filter_map(|c| {
+            if c.is_whitespace() {
+                Some(' ')
+            } else if c.is_control() {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 #[cfg(any(ability_package_host_reviewed, test))]
 pub(crate) fn guest_failed(code: &str, message: &str) -> Failure {
     Failure::Reply(json!({"outcome": "ability_failed", "detail": {
-        "code": cap(code), "message": cap(message),
+        "code": guest_text(code), "message": guest_text(message),
     }}))
 }
 

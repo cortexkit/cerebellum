@@ -13,6 +13,7 @@ const CANCELLATION_INTERVAL: Duration = Duration::from_millis(10);
 #[derive(Clone, Copy)]
 pub(crate) enum Refusal {
     Cancelled,
+    Deadline,
     NotInstalled,
     Unverified,
     LateMismatch,
@@ -22,6 +23,11 @@ impl Refusal {
     pub(crate) fn as_json(self) -> Value {
         match self {
             Self::Cancelled => json!({"outcome": "launch_cancelled"}),
+            Self::Deadline => json!({
+                "outcome": "identity_unverifiable",
+                "reason_code": "deadline_expired",
+                "remedy": "Try starting the browser again. If it still times out, ask an operator to check Browser and Computer Use health.",
+            }),
             Self::NotInstalled => json!({"outcome": "executable_missing"}),
             Self::Unverified => {
                 json!({"outcome": "identity_unverifiable", "reason_code": "executable_probe_failed"})
@@ -37,7 +43,8 @@ impl From<ResolutionFailure> for Refusal {
     fn from(error: ResolutionFailure) -> Self {
         match error {
             ResolutionFailure::NotInstalled => Self::NotInstalled,
-            ResolutionFailure::Unverified | ResolutionFailure::Expired => Self::Unverified,
+            ResolutionFailure::Unverified => Self::Unverified,
+            ResolutionFailure::Expired => Self::Deadline,
         }
     }
 }
@@ -97,7 +104,7 @@ impl<'a> LaunchAttempt<'a> {
         }
         self.budget()
             .remaining_at(self.now(), Duration::MAX)
-            .ok_or(Refusal::Unverified)
+            .ok_or(Refusal::Deadline)
     }
 
     pub(crate) fn check(&self) -> Result<(), Refusal> {

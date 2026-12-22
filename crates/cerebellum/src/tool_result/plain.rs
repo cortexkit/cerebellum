@@ -85,6 +85,49 @@ fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
     });
     Some(match code {
         "ok" | "completed" | "ready" => return None,
+        "ability_failed" => {
+            let detail = object.get("detail");
+            let field = |key| {
+                detail.and_then(|detail| text_of(detail, key))
+                    .map(crate::ability_runtime::guest_text)
+                    .filter(|value| !value.is_empty())
+            };
+            let message = field("message");
+            let code = field("code");
+            match (message, code) {
+                (Some(message), Some(code)) => format!("The ability reported: {message:?} ({code:?})."),
+                (Some(message), None) => format!("The ability reported: {message:?}."),
+                (None, Some(code)) => format!("The ability reported error code {code:?}."),
+                (None, None) => "Ability failed.".into(),
+            }
+        }
+        "ability_deadline" => {
+            crate::ability_catalog::wording::refusal_text(code)?.message.into()
+        }
+        "ability_out_of_reach" if object.get("detail").and_then(|d| text_of(d, "kind")) == Some("site") => {
+            "The ability is not allowed to use that site.".into()
+        }
+        "action_deadline_exceeded" => "The browser action ran out of time.".into(),
+        _ if object.get("detail").and_then(|d| text_of(d, "kind")) == Some("browser_launch") => {
+            let stage = object.get("detail").and_then(|d| {
+                if text_of(d, "reason_code") == Some("deadline_expired") {
+                    return Some("deadline_expired");
+                }
+                text_of(d, "launch_stage").or_else(|| text_of(d, "cause")).or_else(|| text_of(d, "reason_code")).or_else(|| text_of(d, "stage"))
+            });
+            match stage {
+                Some("handshake_deadline" | "deadline_expired") => "The ability's browser did not start in time.".into(),
+                Some("handshake_pipe_closed" | "pipe_closed") => "The browser connection closed before the ability's browser was ready.".into(),
+                Some("handshake_child_exit" | "child_exit") => "The ability's browser exited before it was ready.".into(),
+                Some("spawn") => "Browser and Computer Use could not start the browser process for this ability.".into(),
+                Some("verify_image" | "verify_install") => "Browser and Computer Use could not verify the browser for this ability.".into(),
+                Some(stage) => format!("The ability's browser did not start: {} ({}).", words(code), words(stage)),
+                None => format!("The ability's browser did not start: {}.", words(code)),
+            }
+        }
+        "identity_unverifiable" if text(object, "reason_code") == Some("deadline_expired") => {
+            "The browser did not start in time.".into()
+        }
         "identity_unverifiable" | "executable_identity_mismatch" => UNVERIFIED_MESSAGE.into(),
         "executable_missing" => match text(object, "reason") {
             Some(reason @ (OFF_MESSAGE | STABLE_ABSENT_MESSAGE | UNVERIFIED_MESSAGE)) => reason.into(),

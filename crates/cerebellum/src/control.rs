@@ -716,6 +716,7 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
     } = &mut report
     {
         let counts = browser_crash_reports::leftover_counts();
+        crate::browser_launch::diagnostics::add_health_metrics(metrics);
         metrics.insert(
             "auditReservationCleanupFailures".into(),
             json!(cerebellum_computer::audit::audit_reservation_cleanup_failures()),

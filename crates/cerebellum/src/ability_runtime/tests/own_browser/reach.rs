@@ -1,6 +1,9 @@
 use super::*;
 use crate::ability_runtime::{
-    bridge::browser_block_for_test, own_browser::BrowserRun, reply::packaged::Answer, PlaneCall,
+    bridge::browser_block_for_test,
+    own_browser::BrowserRun,
+    reply::packaged::{Answer, Ending},
+    PlaneCall,
 };
 use crate::browser_session::{
     BrowserClickOutcome, BrowserClickPosition, BrowserInputEvent, ClickDriveError, ClickNavigation,
@@ -145,10 +148,9 @@ fn assert_site_failure(failure: Failure) {
     let Failure::Reply(value) = failure else {
         panic!("expected a terminal site reply, got {failure:?}");
     };
-    assert_eq!(
-        value,
-        json!({"outcome":"ability_out_of_reach","detail":{"kind":"site"}})
-    );
+    assert_eq!(value["outcome"], "ability_out_of_reach");
+    assert_eq!(value["detail"], json!({"kind":"site"}));
+    assert!(value["remedy"].as_str().unwrap().contains("site access"));
 }
 
 struct Blocks {
@@ -346,7 +348,8 @@ fn navigate_waiting_for_a_launch_worker_cannot_launch_after_its_deadline() {
             worker.await.unwrap();
             let (answer, dispatched, delivered) = call.await;
             assert!(
-                matches!(answer, Answer::Error(ref error) if error["code"] == "launch_cancelled"),
+                matches!(answer, Answer::Abort(Ending { code: "ability_deadline", failure: Failure::Reply(ref error) })
+                    if error["outcome"] == "ability_deadline" && error["remedy"].is_string()),
                 "{answer:?}"
             );
             assert!(!dispatched && !delivered);
