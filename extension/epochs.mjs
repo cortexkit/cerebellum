@@ -51,7 +51,7 @@ export class InteractionEpochs {
   }
 
   record(tabId) {
-    if (!this.records.has(tabId)) this.records.set(tabId, { epoch: 0, continuity: 0, documents: new Map(), lastInputStamps: new Map(), available: false, coverageLost: false, installAttempts: new Map(), navigationGeneration: 0, confirmedDocuments: new Map(), errorDocuments: new Map(), loadBlocked: false, cause: undefined });
+    if (!this.records.has(tabId)) this.records.set(tabId, { epoch: 0, continuity: 0, documents: new Map(), lastInputStamps: new Map(), available: false, coverageLost: false, installAttempts: new Map(), navigationGeneration: 0, confirmedDocuments: new Map(), errorDocuments: new Map(), loadBlocked: false, requestBlockedAt: undefined, cause: undefined });
     return this.records.get(tabId);
   }
 

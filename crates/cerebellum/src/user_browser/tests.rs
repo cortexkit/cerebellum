@@ -97,6 +97,17 @@ pub(crate) struct DoubleTab {
     interaction: u64,
 }
 
+/// The inputs of one `clear_first` typing call: focus, the select-all and
+/// Backspace key pairs, then the first character.
+const CLEARED_TYPING: [&str; 6] = [
+    "DOM.focus",
+    "Input.dispatchKeyEvent",
+    "Input.dispatchKeyEvent",
+    "Input.dispatchKeyEvent",
+    "Input.dispatchKeyEvent",
+    "Input.dispatchKeyEvent(char)",
+];
+
 #[derive(Default)]
 pub(crate) struct DoubleState {
     release: release_tab::Script,

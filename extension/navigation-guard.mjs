@@ -102,7 +102,7 @@ export function navigationMatcher({ origins, domains, public_sites: sites }) {
 }
 
 export class NavigationGuard {
-  constructor(chrome, tabId, policy, popups, captureCustody) {
+  constructor(chrome, tabId, policy, popups, captureCustody, onRequestBlocked = () => {}) {
     this.chrome = chrome;
     this.tabId = tabId;
     const load = policyLevel(policy, "load");
@@ -134,6 +134,7 @@ export class NavigationGuard {
           requestId: params.requestId, ...(allow ? {} : { errorReason: "BlockedByClient" }),
         });
         if (!allow && !scopeFailed && url) {
+          onRequestBlocked(url.origin);
           this.noteBlock(url, custody, { approval });
           // Chrome's navigation error, which has no method, can arrive first.
           if (this.blocked?.origin === url.origin) this.blocked.approval = approval;

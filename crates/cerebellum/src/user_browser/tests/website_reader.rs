@@ -584,7 +584,7 @@ async fn public_browse_and_named_site_edit_remain_independent() {
     assert_eq!(cards[0]["facts"][1], json!({"label":"Site","value":ORIGIN}));
     {
         let mut state = fixture.state.lock().unwrap();
-        assert_eq!(state.inputs, ["DOM.focus", "Input.dispatchKeyEvent(char)"]);
+        assert_eq!(state.inputs, CLEARED_TYPING);
         assert_eq!(state.typed_value, "sample");
         let chars = state
             .commands
@@ -1941,10 +1941,7 @@ async fn rollback_writer_browse_does_not_authorize_typing_but_mixed_public_edit_
         if types {
             assert_eq!(reply["outcome"], "ok", "{reply}");
             assert!(cards.is_empty());
-            assert_eq!(
-                fixture.state.lock().unwrap().inputs,
-                ["DOM.focus", "Input.dispatchKeyEvent(char)"]
-            );
+            assert_eq!(fixture.state.lock().unwrap().inputs, CLEARED_TYPING);
         } else {
             assert_eq!(reply["reason"], "consent_declined", "{reply}");
             assert_eq!(cards.len(), 1);
@@ -2335,10 +2332,7 @@ async fn restart_cannot_prove_a_legacy_card_was_first_after_a_revocation_with_no
     assert_eq!(rows(&store)[0].max_level, 4);
     let (typed, _) = fixture.call(1, type_message(&tab, &snapshot), "deny").await;
     assert_eq!(typed["outcome"], "ok", "{typed}");
-    assert_eq!(
-        fixture.state.lock().unwrap().inputs,
-        ["DOM.focus", "Input.dispatchKeyEvent(char)"]
-    );
+    assert_eq!(fixture.state.lock().unwrap().inputs, CLEARED_TYPING);
 }
 
 #[tokio::test]
@@ -2425,10 +2419,7 @@ async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_reg
             assert_eq!(still_live["outcome"], "ok", "{still_live}");
             assert_eq!(rows(&store), granted);
         }
-        assert_eq!(
-            fixture.state.lock().unwrap().inputs,
-            ["DOM.focus", "Input.dispatchKeyEvent(char)"]
-        );
+        assert_eq!(fixture.state.lock().unwrap().inputs, CLEARED_TYPING);
     }
 }
 
@@ -3226,7 +3217,7 @@ async fn an_older_chrome_card_cannot_replace_a_named_always_permission_after_res
         }
         assert_eq!(
             fixture.state.lock().unwrap().inputs,
-            ["DOM.focus", "Input.dispatchKeyEvent(char)"],
+            CLEARED_TYPING,
             "{form}"
         );
     }

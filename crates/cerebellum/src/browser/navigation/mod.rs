@@ -9466,11 +9466,13 @@ mod tests {
 
     /// Every `functionDeclaration` the typing path sends, read from its source
     /// so the classification below cannot drift from what is actually sent.
+    /// The clear check is the one function it shares with the extension.
     fn typing_function_declarations() -> Vec<&'static str> {
         include_str!("typing.rs")
             .split("\"functionDeclaration\":\"")
             .skip(1)
             .map(|rest| rest.split("\",\"").next().unwrap())
+            .chain([typing::TYPE_CLEAR_SOURCE.trim_start_matches("export default ")])
             .collect()
     }
 
@@ -9486,10 +9488,11 @@ mod tests {
     #[test]
     fn typing_selection_calls_are_gated_mutations_and_its_checks_are_reads() {
         let declarations = typing_function_declarations();
-        assert_eq!(declarations.len(), 4, "{declarations:?}");
+        assert_eq!(declarations.len(), 3, "{declarations:?}");
         for function in declarations {
-            // The focus check and the empty check only read the page.
-            let read = function.contains("hasFocus") || function.contains("length === 0");
+            // Only the focus check never touches the page. The clear check can
+            // select the field's text, so it's gated in every mode.
+            let read = function.starts_with("function() { return this.ownerDocument.hasFocus()");
             let params = function_call(function);
             let effect = command_effect(
                 "Runtime.callFunctionOn",

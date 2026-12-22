@@ -143,7 +143,7 @@ export class BrowserEvents {
     this.chrome.webNavigation.onCommitted.addListener(info => {
       if (!this.tabs.tabs.has(info.tabId)) return;
       this.agent.noteClickCommit(info);
-      if (info.frameId === 0) this.epochs.record(info.tabId).loadBlocked = false;
+      if (info.frameId === 0) Object.assign(this.epochs.record(info.tabId), { loadBlocked: false, requestBlockedAt: undefined });
       const navigation = this.agent.navigation.get(info.tabId);
       if (navigation?.started && navigation.state.epoch === this.agent.connectionEpoch && navigation.deadline >= Date.now() && navigation.frameId === info.frameId) this.agent.navigation.delete(info.tabId);
       // A commit invalidates document continuity, not proof of a person's input.
@@ -156,7 +156,9 @@ export class BrowserEvents {
       // A cancelled navigation leaves the page as it was. Outside the time our
       // rules are installed, something else blocked the person's own page.
       if (info.frameId === 0 && info.error !== "net::ERR_ABORTED" && this.tabs.tabs.has(info.tabId)) {
-        this.epochs.record(info.tabId).loadBlocked = info.error === BLOCKED_BY_CLIENT && !!this.agent.popupNavigationRules.active;
+        const record = this.epochs.record(info.tabId);
+        record.loadBlocked = info.error === BLOCKED_BY_CLIENT && !!this.agent.popupNavigationRules.active;
+        if (info.error !== BLOCKED_BY_CLIENT) record.requestBlockedAt = undefined;
       }
     });
     this.chrome.runtime.onMessage.addListener((message, sender) => {

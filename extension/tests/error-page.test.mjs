@@ -101,6 +101,34 @@ test("a page read says whether the error page came from a block", async () => {
   assert.equal((await f.run(f.cdp(metadata))).error_page, "not_loaded");
 });
 
+test("a block stays named when Chrome reports it after our rules are gone", async () => {
+  const f = await setup();
+  const seen = await f.fresh();
+  const send = f.chrome.debugger.sendCommand;
+  f.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === "Page.navigate") {
+      f.chrome.debugger.onEvent.emit(target, "Fetch.requestPaused", {
+        requestId: "hop", resourceType: "Document", request: { method: "GET", url: blocked },
+      });
+      return {};
+    }
+    return send(target, method, params);
+  };
+  await assert.rejects(f.run({
+    ...f.cdp([navigate]), interaction_epoch: seen.interaction_epoch, observer_continuity: seen.observer_continuity,
+    navigation_guard: guardPolicy({ settle: { ms: 250, quiet_ms: 60 } }),
+  }), { reason: "navigation_blocked" });
+  assert.equal(f.agent.popupNavigationRules.active, null);
+  f.chrome.debugger.sendCommand = send;
+  f.showErrorPage("net::ERR_BLOCKED_BY_CLIENT");
+  assert.equal((await f.run(f.cdp(metadata))).error_page, "blocked");
+  // A later failure of the same address has its own cause.
+  f.showErrorPage("net::ERR_NAME_NOT_RESOLVED");
+  assert.equal((await f.run(f.cdp(metadata))).error_page, "not_loaded");
+  f.showErrorPage("net::ERR_BLOCKED_BY_CLIENT");
+  assert.equal((await f.run(f.cdp(metadata))).error_page, "not_loaded");
+});
+
 test("only an error page is exempt: an unobserved website still refuses navigation", async () => {
   const f = await setup();
   await assert.rejects(f.leave(), { reason: "observer_unavailable" });

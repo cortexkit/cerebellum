@@ -4,7 +4,7 @@ use crate::browser_type::{
     RecordingAuthorizer, RecordingJournal, TypeDispatch, TypeDriverError, TypeGeometry, TypeTarget,
 };
 
-const TYPE_CLEAR_SOURCE: &str = include_str!("../../../../../extension/type-clear.mjs");
+pub(super) const TYPE_CLEAR_SOURCE: &str = include_str!("../../../../../extension/type-clear.mjs");
 
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     pub fn type_classified(

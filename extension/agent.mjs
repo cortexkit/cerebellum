@@ -10,7 +10,7 @@ import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, fra
 import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
 import { isErrorPage } from "./error-page.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
-import { isNavigationBlock, NavigationGuard, validateNavigationPolicy } from "./navigation-guard.mjs";
+import { isNavigationBlock, NavigationGuard, validateNavigationPolicy, webOrigin } from "./navigation-guard.mjs";
 import { navigationGuardBusy, PopupNavigationRules } from "./popup-navigation-rules.mjs";
 import { isMember, notInGroup } from "./tabs.mjs";
 
@@ -518,6 +518,13 @@ export class Agent {
     return attachRefusal(error, kind === "browser_page" ? "page_changing" : "extension_frame");
   }
 
+  // Chrome can report a block after the plan has removed its rules, when the
+  // report no longer shows whose block it was. The guard's own record does.
+  loadBlocked(tabId, frame) {
+    const { loadBlocked, requestBlockedAt } = this.epochs.record(tabId);
+    return loadBlocked || !!requestBlockedAt && webOrigin(frame.unreachableUrl)?.origin === requestBlockedAt;
+  }
+
   async detach(state) {
     state.cancelWait?.();
     if (state.cancelled) state.navigationGuard?.cancel();
@@ -853,7 +860,8 @@ export class Agent {
       }, this.tabs.group?.id);
       try { this.alive(state); } catch (error) { await popups.release(); throw error; }
       state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy, popups,
-        tabId => this.captureNavigationCustody(state, tabId));
+        tabId => this.captureNavigationCustody(state, tabId),
+        origin => { this.epochs.record(state.tabId).requestBlockedAt = origin; });
       state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
       await popups.arm();
       await state.frames.guardNavigations(state.navigationGuard);
@@ -1175,7 +1183,7 @@ export class Agent {
           const observed = await state.frames.read();
           result = { frameTree: observed.tree, frame_coverage_complete: observed.coverageComplete };
           frameMappings = observed.mappings;
-          errorPage = isErrorPage(observed.tree.frame) && (this.epochs.record(state.tabId).loadBlocked ? "blocked" : "not_loaded");
+          errorPage = isErrorPage(observed.tree.frame) && (this.loadBlocked(state.tabId, observed.tree.frame) ? "blocked" : "not_loaded");
         } else if (command.method === "DOM.getNodeForLocation") {
           const { mappings } = await state.frames.read();
           result = await new FrameGeometry(state.frames, mappings).hit({ x: command.params.x, y: command.params.y }, scope?.frame);
