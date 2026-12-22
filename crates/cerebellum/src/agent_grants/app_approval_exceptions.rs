@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::path::PathBuf;
 
 use cerebellum_core::format_floor::DurableFormat;
@@ -46,7 +45,7 @@ impl AppApprovalExceptions {
 
     pub(super) fn beside_grants(grants: &std::path::Path) -> Self {
         let path = grants.with_file_name("app-approval-exceptions.json");
-        let state = match File::open(&path) {
+        let state = match crate::permission_files::open(&path) {
             Ok(file) => serde_json::from_reader::<_, State>(file)
                 .map_err(|error| AgentGrantStoreError::Corrupt {
                     detail: error.to_string(),

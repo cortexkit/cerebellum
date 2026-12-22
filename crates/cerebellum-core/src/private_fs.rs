@@ -3,6 +3,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+pub mod permission_file;
+
 /// Flush changes to the directory's entries, including a same-directory rename.
 #[cfg(not(windows))]
 pub fn sync_directory(path: &Path) -> io::Result<()> {
@@ -1004,5 +1006,35 @@ mod windows_tests {
             assert_protected_owner_only(path, false);
         }
         assert_eq!(read_acl(&chrome), chrome_before);
+    }
+
+    #[test]
+    fn permission_file_windows_checks_write_access_on_the_folder_and_file() {
+        use super::permission_file::{read, untrusted_entry};
+
+        let scratch = Scratch::broad("permission-file");
+        let root = scratch.0.join("module");
+        let directory = root.join("journal");
+        create_dir_all(&directory).unwrap();
+        let path = directory.join("ability-grants.json");
+        drop(create_new_file(&path).unwrap());
+
+        assert!(icacls(&directory, &["/grant:r", "*S-1-1-0:(OI)(CI)RX"]));
+        // A normal file can inherit read access from the directory and still
+        // be trusted. Inheritance is not itself a grant to another account.
+        let inherited = directory.join("inherited");
+        fs::write(&inherited, b"permissions").unwrap();
+        assert_eq!(read(&root, &inherited).unwrap(), b"permissions");
+
+        assert!(icacls(&directory, &["/grant:r", "*S-1-1-0:W"]));
+        let error = read(&root, &path).unwrap_err();
+        assert_eq!(untrusted_entry(&error), Some(directory.as_path()));
+        assert_eq!(tighten_data_tree(&root), 0);
+        assert_eq!(read(&root, &path).unwrap(), b"");
+
+        assert!(icacls(&path, &["/grant:r", "*S-1-1-0:W"]));
+        let error = read(&root, &path).unwrap_err();
+        assert_eq!(untrusted_entry(&error), Some(path.as_path()));
+        assert_eq!(fs::read(&path).unwrap(), b"");
     }
 }

@@ -1190,30 +1190,48 @@ fn is_blocked_menu_item(facts: &ElementFacts, handle: &ElementHandle) -> bool {
         })
 }
 
+/// Whether an element is a command of the application's menu bar, directly in
+/// a menu or in a submenu at any depth.
 fn is_menu_bar_command(
     source: &dyn AppStateSource,
     facts: &ElementFacts,
     handle: &ElementHandle,
 ) -> bool {
+    /// Far deeper than real menus. It bounds the reads of a malformed tree.
+    const MAX_MENUS: usize = 8;
     if facts.role.as_deref() != Some("AXMenuItem") {
         return false;
     }
+    let owner = |current: &ElementHandle| {
+        let parent = source.element_parent(current).ok()??;
+        let parent_facts = source.element_facts(&parent).ok()?;
+        let same_process = !matches!(
+            (facts.pid, parent_facts.pid),
+            (Some(item), Some(owner)) if item != owner
+        );
+        same_process.then_some((parent, parent_facts.role?))
+    };
     let mut current = handle.clone();
-    for role in ["AXMenu", "AXMenuBarItem", "AXMenuBar"] {
-        let Ok(Some(parent)) = source.element_parent(&current) else {
+    for _ in 0..MAX_MENUS {
+        let Some((menu, role)) = owner(&current) else {
             return false;
         };
-        let Ok(parent_facts) = source.element_facts(&parent) else {
-            return false;
-        };
-        if parent_facts.role.as_deref() != Some(role)
-            || matches!((facts.pid, parent_facts.pid), (Some(item), Some(owner)) if item != owner)
-        {
+        if role != "AXMenu" {
             return false;
         }
-        current = parent;
+        let Some((opener, role)) = owner(&menu) else {
+            return false;
+        };
+        match role.as_str() {
+            // The item that opens a submenu; its own menu comes next.
+            "AXMenuItem" => current = opener,
+            "AXMenuBarItem" => {
+                return owner(&opener).is_some_and(|(_, role)| role == "AXMenuBar");
+            }
+            _ => return false,
+        }
     }
-    true
+    false
 }
 
 fn press_available(

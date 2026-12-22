@@ -23,7 +23,7 @@ env:
   # The signing key's ID in CortexKit's signed key list, where it must be active.
   BRIDGE_PEER_KEY_ID: "cerebellum-peer-1"
   # Oldest core that installs the message bus; review this floor with the release.
-  REQUIRES_CORE: "0.24.8"
+  REQUIRES_CORE: "0.25.12"
 
 jobs:
   gate:

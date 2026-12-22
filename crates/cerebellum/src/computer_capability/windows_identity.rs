@@ -267,10 +267,12 @@ pub(crate) fn name_to_check(grant: &ProcessGrant) -> Option<String> {
 
 fn checked_name(identity: &LiveIdentity) -> String {
     match (&identity.package, &identity.principal) {
-        (Some(package), Principal::Packaged { family, .. }) => format!(
-            "{} ({family}, {}, {})",
-            identity.display_name, package.publisher_display_name, package.publisher
-        ),
+        (Some(package), Principal::Packaged { family, .. }) => {
+            format!(
+                "{} ({family}, {})",
+                identity.display_name, package.publisher
+            )
+        }
         _ => describe(identity, &identity.display_name),
     }
 }

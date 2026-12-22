@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::passive_permissions::read_setup_permissions;
+use super::passive_permissions::{read_setup_permissions, setup_attribution_matches};
 pub use super::passive_permissions::{SetupPermission, SetupPermissionStatus};
 #[cfg(test)]
 use super::PermissionLivenessProbe;
@@ -34,6 +34,19 @@ use cerebellum_macos::InputMonitoringAccess;
 /// discard every real grant it has.
 pub fn responsible_process() -> Option<String> {
     cerebellum_macos::responsible_process()
+}
+
+/// Whether startup attribution still names this process and its executable.
+/// This checks the running attribution, not the signature of the file on disk.
+pub fn setup_attribution_is_current(expected: &str) -> bool {
+    let self_pid = std::process::id();
+    setup_attribution_matches(
+        expected,
+        responsible_process().as_deref(),
+        cerebellum_macos::is_off_main_thread(),
+        cerebellum_macos::responsible_pid(self_pid),
+        self_pid,
+    )
 }
 
 /// Read only the requested setup permissions, without prompting or observation.

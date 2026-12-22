@@ -591,6 +591,20 @@ pub fn bundle_code_signing_identity(
     })
 }
 
+/// Validate the installed code and read its signing identifier and code hash.
+/// This synchronous framework call belongs on a bounded worker.
+pub fn installed_image_identity(path: &Path) -> Option<crate::ExecutedImageIdentity> {
+    let code = static_code(path).ok()?;
+    // SAFETY: the code object is live. A null requirement checks its signature
+    // against its contents without applying an additional caller policy.
+    let status = unsafe { SecStaticCodeCheckValidity(code.get(), 0, std::ptr::null()) };
+    if status != 0 {
+        return None;
+    }
+    // SAFETY: the live code object passed static validation above.
+    unsafe { crate::launch::image_signing_information(code.get()) }.ok()
+}
+
 pub fn bundle_code_satisfies_requirement(
     path: &std::path::Path,
     requirement: &str,

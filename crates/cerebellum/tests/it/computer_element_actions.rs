@@ -422,19 +422,32 @@ async fn a_hidden_menu_item_must_belong_to_the_menu_bar_to_be_pressed() {
         facts: facts("AXMenuItem", &["AXPress"]),
         ..DeskElement::default()
     };
-    let desk = desk().with_element(35, item()).with_element(52, item());
+    let desk = desk()
+        .with_element(35, item())
+        .with_element(52, item())
+        .with_element(55, item());
     {
         let mut state = desk.state();
         state.press_frame = None;
         state.roots[0]
             .children
             .push(RawElement::fixture(52, "AXMenuItem").titled("Window command"));
+        let file_menu = &mut state.roots[1].children[1].children[0];
+        assert_eq!(file_menu.role.as_deref(), Some("AXMenu"));
+        file_menu.children.push(
+            RawElement::fixture(53, "AXMenuItem")
+                .titled("Text")
+                .with_children(vec![RawElement::fixture(54, "AXMenu").with_children(vec![
+                    RawElement::fixture(55, "AXMenuItem").titled("Show Ruler"),
+                ])]),
+        );
     }
     let plane = plane(&desk);
     let management = granted_management().await;
     let tree = read(&plane, &management).await;
     let menu = id_of(&tree, " menu item Save");
     let in_window = id_of(&tree, " menu item Window command");
+    let in_submenu = id_of(&tree, " menu item Show Ruler");
     let reply = serve(
         &plane,
         &management,
@@ -452,15 +465,17 @@ async fn a_hidden_menu_item_must_belong_to_the_menu_bar_to_be_pressed() {
     );
     assert!(desk.state().presses.is_empty());
 
-    let reply = serve(
-        &plane,
-        &management,
-        "computer.press_element",
-        json!({"element_id": menu}),
-    )
-    .await;
-    assert_eq!(reply["outcome"], "completed", "{reply}");
-    assert_eq!(desk.state().presses, vec![35]);
+    for (id, pressed) in [(menu, vec![35]), (in_submenu, vec![35, 55])] {
+        let reply = serve(
+            &plane,
+            &management,
+            "computer.press_element",
+            json!({"element_id": id}),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        assert_eq!(desk.state().presses, pressed);
+    }
     assert!(desk.state().shown_menus.is_empty());
 }
 

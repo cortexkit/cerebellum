@@ -15,6 +15,8 @@ use tokio::{sync::mpsc, time::Instant};
 use crate::{AcceptedBindFacts, RouteSurface};
 
 mod daemon;
+#[cfg(target_os = "macos")]
+pub(crate) mod restart;
 
 /// Switches both the advertisement and the requests to the daemon.
 pub(crate) const SETUP_BACKEND_AVAILABLE: bool = true;

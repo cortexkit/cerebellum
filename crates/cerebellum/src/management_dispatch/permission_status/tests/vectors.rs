@@ -27,6 +27,18 @@ async fn wire_samples() -> BTreeMap<&'static str, Vec<u8>> {
         serde_json::from_slice::<Value>(POSITIVE_RESPONSE).unwrap()
     );
 
+    let restart_request = request(POSITIVE_REQUEST);
+    let restart = exchange(
+        &restart_request,
+        &trusted,
+        &["computer-use"],
+        |rows| async move {
+            assert_eq!(rows, [Accessibility]);
+            Ok(vec![reading(Accessibility, State::Granted, Some(true))])
+        },
+    )
+    .await;
+
     let all_request = request(ALL_EIGHT);
     let all_eight = exchange(&all_request, &trusted, ALL_FEATURES, |rows| async move {
         assert_eq!(
@@ -78,6 +90,8 @@ async fn wire_samples() -> BTreeMap<&'static str, Vec<u8>> {
     BTreeMap::from([
         ("desktop-granted-request.json", granted_request.body),
         ("desktop-granted-response.json", granted.body),
+        ("desktop-granted-restart-request.json", restart_request.body),
+        ("desktop-granted-restart-response.json", restart.body),
         ("desktop-all-eight-request.json", all_request.body),
         ("desktop-all-eight-response.json", all_eight.body),
         ("desktop-invalid-request.json", invalid_request.body),
@@ -109,6 +123,14 @@ async fn permission_status_matches_frozen_wire_vectors() {
         (
             "desktop-granted-response.json",
             include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-granted-response.json"),
+        ),
+        (
+            "desktop-granted-restart-request.json",
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-granted-restart-request.json"),
+        ),
+        (
+            "desktop-granted-restart-response.json",
+            include_bytes!("../../../../tests/vectors/permission-status-v1/desktop-granted-restart-response.json"),
         ),
         (
             "desktop-invalid-request.json",

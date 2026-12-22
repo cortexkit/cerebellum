@@ -398,6 +398,17 @@ mod wire {
             );
             let remedy = reply["remedy"].as_str().unwrap();
             if state == PermissionLiveness::GrantedPendingRelaunch {
+                assert!(
+                    crate::computer_capability::setup_observation(
+                        cerebellum_computer::audit::ComputerCapability::Type,
+                        &reply,
+                    )
+                    .is_none(),
+                    "a pending restart must not ask the person to grant access again"
+                );
+                #[cfg(target_os = "macos")]
+                assert_eq!(remedy, "You have already allowed this. Browser and Computer Use has to restart before it can use it. Tell the person and don't repeat the action until it restarts.");
+                #[cfg(not(target_os = "macos"))]
                 assert_eq!(
                     remedy,
                     "restart cerebellum to use the permission already granted to ck-cerebellum"
