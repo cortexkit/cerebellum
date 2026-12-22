@@ -73,6 +73,9 @@ enum Shape {
     /// The items are directly beneath their title, and only while the menu is
     /// open, as in some Windows applications.
     WithoutMenus,
+    /// The items are directly beneath their title, a selected `menu` while it
+    /// is open, and always in the tree, as Linux applications have them.
+    Linux,
 }
 
 fn item(token: u64, title: &str, open: bool) -> RawElement {
@@ -117,6 +120,11 @@ fn tree(moment: Moment, shape: Shape, expand: bool) -> RawAppState {
         Shape::Mac => {
             title.selected = moment.view_open;
             vec![menu(11, moment.view_open, expand, items)]
+        }
+        Shape::Linux => {
+            title.role = Some("menu".into());
+            title.selected = moment.view_open;
+            items
         }
         Shape::WithoutMenus if moment.view_open => items,
         Shape::WithoutMenus => Vec::new(),
@@ -536,30 +544,51 @@ fn a_pop_up_button_reports_its_items_and_then_its_choice() {
     }
 }
 
-/// Such a menu doesn't say whether it is open, and its items leave the tree
-/// when it closes.
+/// Such a menu may not say whether it is open, and its items may leave the
+/// tree when it closes.
 #[test]
 fn items_directly_beneath_a_title_are_left_out_too() {
     let ruler = Moment {
         ruler: true,
         ..CLOSED
     };
-    for script in [
-        vec![OPEN, CLOSED, ruler],
-        vec![Moment {
-            ruler: true,
-            ..OPEN
-        }],
-    ] {
-        let (reply, _) = Press {
-            before: OPEN,
-            shape: Shape::WithoutMenus,
-            fronted: false,
-            ..Press::new(SHOW_RULER, script)
+    for shape in [Shape::WithoutMenus, Shape::Linux] {
+        for script in [
+            vec![OPEN, CLOSED, ruler],
+            vec![Moment {
+                ruler: true,
+                ..OPEN
+            }],
+        ] {
+            let (reply, _) = Press {
+                before: OPEN,
+                shape,
+                fronted: false,
+                ..Press::new(SHOW_RULER, script)
+            }
+            .reply_then_nothing(ruler);
+            assert_only_the_ruler(&reply);
         }
-        .reply_then_nothing(ruler);
-        assert_only_the_ruler(&reply);
     }
+}
+
+/// An item that stays in the tree when its menu closes has a line to show.
+#[test]
+fn a_changed_item_of_a_closed_linux_menu_is_shown() {
+    let changed = Moment {
+        item: "Hide Ruler",
+        ..CLOSED
+    };
+    let (reply, _) = Press {
+        before: OPEN,
+        shape: Shape::Linux,
+        fronted: false,
+        ..Press::new(SHOW_RULER, vec![OPEN, changed])
+    }
+    .reply_then_nothing(changed);
+    assert_eq!(text(&reply).lines().count(), 1, "{reply}");
+    assert!(text(&reply).starts_with("~ "), "{reply}");
+    assert!(text(&reply).contains("Hide Ruler"), "{reply}");
 }
 
 /// The next read adopts only the closing: a menu that it shows open was opened
