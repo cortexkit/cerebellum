@@ -4,9 +4,13 @@
 
 use cerebellum_bridge_protocol::peer_trailer_v2::{self, PeerRole};
 use cerebellum_bridge_protocol::{key_list_data_dir, peer_trust};
-use cortexkit_trust::{FileStore, KeyListState, Purpose, TrustRoot, VerifiedKeyList};
+use cortexkit_trust::{
+    check_successor, verify, FileStore, KeyListState, Purpose, TrustError, TrustRoot,
+    VerifiedKeyList, MAX_ENVELOPE_BYTES,
+};
 use ed25519_dalek::{pkcs8::DecodePrivateKey, SigningKey, VerifyingKey};
 use std::{
+    collections::{btree_map::Entry, BTreeMap},
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -25,7 +29,7 @@ mod rehearsal;
 mod tests;
 
 const MAX_PEM_LEN: usize = 4096;
-const USAGE: &str = "usage: peer-trailer trust-root | check-key --key-list FILE KEY_ID | check-private-key --key-list FILE KEY_ID | sign --key-list FILE KEY_ID PATH ROLE TRIPLE VERSION | verify --key-list FILE PATH ROLE TRIPLE | assert-unsigned PATH";
+const USAGE: &str = "usage: peer-trailer trust-root | newest-key-list OUT FILE... | check-key --key-list FILE KEY_ID | check-private-key --key-list FILE KEY_ID | sign --key-list FILE KEY_ID PATH ROLE TRIPLE VERSION | verify --key-list FILE PATH ROLE TRIPLE | assert-unsigned PATH";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -33,7 +37,13 @@ fn main() -> ExitCode {
     if let Some(result) = rehearsal::run(&args) {
         return finish(result);
     }
-    finish(run(&args, &root(), io::stdin().lock(), io::stdout()))
+    finish(run(
+        &args,
+        &root(),
+        io::stdin().lock(),
+        io::stdout(),
+        io::stderr().lock(),
+    ))
 }
 
 fn finish(result: io::Result<()>) -> ExitCode {
@@ -47,15 +57,24 @@ fn finish(result: io::Result<()>) -> ExitCode {
 }
 
 /// A key list, and with it every signing key, counts only under this root.
-struct Root {
+struct Root<'a> {
     /// The release scripts compare this word, so that a tool that trusts another
     /// root can't sign or check a release.
     name: &'static str,
     key: io::Result<TrustRoot>,
+    bundled: &'a [&'a [u8]],
+}
+
+impl Root<'_> {
+    fn trusted_key(&self) -> io::Result<&TrustRoot> {
+        self.key
+            .as_ref()
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
 }
 
 #[cfg(not(feature = "bridge-test-identities"))]
-fn root() -> Root {
+fn root() -> Root<'static> {
     Root {
         name: "production",
         key: cerebellum_bridge_protocol::production_root().ok_or_else(|| {
@@ -63,23 +82,34 @@ fn root() -> Root {
                 "this build has no CortexKit root key, so Linux and Windows releases can't be signed or checked",
             )
         }),
+        bundled: peer_trust::BUNDLED_LISTS,
     }
 }
 
 #[cfg(feature = "bridge-test-identities")]
-fn root() -> Root {
+fn root() -> Root<'static> {
     Root {
         name: "throwaway",
         key: rehearsal::root(),
+        bundled: &[],
     }
 }
 
-fn run(args: &[OsString], root: &Root, stdin: impl Read, mut stdout: impl Write) -> io::Result<()> {
+fn run(
+    args: &[OsString],
+    root: &Root<'_>,
+    stdin: impl Read,
+    mut stdout: impl Write,
+    stderr: impl Write,
+) -> io::Result<()> {
     let [cmd, args @ ..] = args else {
         return Err(input_error(USAGE));
     };
     match (cmd.to_str(), args) {
         (Some("trust-root"), []) => writeln!(stdout, "{}", root.name),
+        (Some("newest-key-list"), [out, files @ ..]) if !files.is_empty() => {
+            newest_key_list(root, Path::new(out), files, stderr)
+        }
         (Some("check-key"), [flag, list, key_id]) if flag == "--key-list" => {
             active_key(&read_list(root, list)?, field(key_id)?).map(drop)
         }
@@ -121,14 +151,62 @@ fn run(args: &[OsString], root: &Root, stdin: impl Read, mut stdout: impl Write)
     }
 }
 
-/// Check the list in `file` and remember it in this computer's key list store, so
-/// that an older list is refused from then on. On a new build runner the store is
-/// empty, and nothing here can tell whether `file` is the newest list.
-fn read_list(root: &Root, file: &OsStr) -> io::Result<VerifiedKeyList> {
-    let root = root
-        .key
-        .as_ref()
-        .map_err(|error| io::Error::other(error.to_string()))?;
+fn newest_key_list(
+    root: &Root<'_>,
+    out: &Path,
+    files: &[OsString],
+    mut stderr: impl Write,
+) -> io::Result<()> {
+    let trusted_key = root.trusted_key()?;
+    let mut verified = BTreeMap::new();
+    for file in files {
+        let path = Path::new(file);
+        let candidate = read_candidate(path)
+            .and_then(|bytes| verify(&bytes, trusted_key).map_err(io::Error::other));
+        let list = match candidate {
+            Ok(list) => list,
+            Err(error) => {
+                writeln!(stderr, "peer-trailer: skipping {path:?}: {error}")?;
+                continue;
+            }
+        };
+        let seq = list.seq();
+        match verified.entry(seq) {
+            Entry::Vacant(slot) => {
+                slot.insert(list);
+            }
+            Entry::Occupied(slot) if slot.get().envelope_bytes() != list.envelope_bytes() => {
+                return Err(io::Error::other(format!(
+                    "downloaded key lists disagree at number {seq}: {} ({path:?})",
+                    TrustError::ConflictingList
+                )));
+            }
+            Entry::Occupied(_) => (),
+        }
+    }
+    let (_, newest) = verified
+        .last_key_value()
+        .ok_or_else(|| input_error("no downloaded key list verified"))?;
+    // Installed programs must be able to advance from the list shipped with them.
+    for bytes in root.bundled {
+        verify(bytes, trusted_key)
+            .and_then(|bundled| check_successor(&bundled, newest))
+            .map_err(|error| io::Error::other(format!("bundled key list check failed: {error}")))?;
+    }
+    fs::write(out, newest.envelope_bytes())
+}
+
+fn read_candidate(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_ENVELOPE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Remember an accepted list so that an older list is refused from then on.
+fn read_list(root: &Root<'_>, file: &OsStr) -> io::Result<VerifiedKeyList> {
+    let trusted_key = root.trusted_key()?;
     let list = fs::read(Path::new(file))
         .map_err(|_| input_error("could not read the file with the signed key list"))?;
     let refused = |error: &dyn std::fmt::Display| {
@@ -136,10 +214,10 @@ fn read_list(root: &Root, file: &OsStr) -> io::Result<VerifiedKeyList> {
     };
     let data_dir = key_list_data_dir()?;
     fs::create_dir_all(&data_dir)?;
-    let store = FileStore::new(data_dir, root.clone(), Duration::from_secs(5))
+    let store = FileStore::new(data_dir, trusted_key.clone(), Duration::from_secs(5))
         .map_err(|error| refused(&error))?;
-    let mut state =
-        KeyListState::open(root.clone(), store, &[]).map_err(|error| refused(&error))?;
+    let mut state = KeyListState::open(trusted_key.clone(), store, root.bundled)
+        .map_err(|error| refused(&error))?;
     state.accept(&list).map_err(|error| refused(&error))?;
     let current = state.current().map_err(|error| refused(&error))?;
     current
@@ -158,7 +236,7 @@ fn active_key(list: &VerifiedKeyList, key_id: &str) -> io::Result<VerifyingKey> 
 }
 
 fn signing_key(
-    root: &Root,
+    root: &Root<'_>,
     list: &OsStr,
     key_id: &str,
     stdin: impl Read,

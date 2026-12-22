@@ -165,26 +165,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
-      # A new runner has no key list of its own. This step is the only one that
-      # knows where the list comes from. The list is signed, so the variable needs
-      # no protection, but nothing here can tell whether it is the newest one. With
-      # a stale variable, a withdrawn key still looks active: the release would be
-      # signed, and computers with a newer list would refuse it. So update
-      # CORTEXKIT_KEY_LIST before every release.
-      - name: Write CortexKit's signed key list
-        if: needs.preflight.outputs.signing_required == 'true'
-        env:
-          KEY_LIST: ${{ vars.CORTEXKIT_KEY_LIST }}
-        shell: bash
-        run: |
-          if [[ -z "$KEY_LIST" ]]; then
-            echo '::error::The repository variable CORTEXKIT_KEY_LIST is empty. Set it to the current signed CortexKit key list.'
-            exit 1
-          fi
-          printf '%s' "$KEY_LIST" > "$RUNNER_TEMP/key-list.json"
-          printf 'PEER_KEY_LIST=%s/key-list.json\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build the signing tool
         run: cargo build --locked --release -p cerebellum-bridge-protocol --bin peer-trailer
+      - name: Fetch CortexKit's signed key list
+        if: needs.preflight.outputs.signing_required == 'true'
+        shell: bash
+        run: |
+          key_list="$RUNNER_TEMP/key-list.json"
+          bash scripts/release/fetch-key-list.sh target/release/peer-trailer "$key_list"
+          printf 'PEER_KEY_LIST=%s\n' "$key_list" >> "$GITHUB_ENV"
       - name: Require an active listed signing key before any target builds
         env:
           CEREBELLUM_RELEASE_SIGNING_KEY_PEM: ${{ secrets.CEREBELLUM_RELEASE_SIGNING_KEY_PEM }}
@@ -323,24 +312,13 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           printf '%s\n' "PEER_TRAILER=$RELEASE_TOOLS_TARGET/release/peer-trailer$suffix" "PEER_MODE=$mode" >> "$GITHUB_ENV"
 
-      # A new runner has no key list of its own. This step is the only one that
-      # knows where the list comes from. The list is signed, so the variable needs
-      # no protection, but nothing here can tell whether it is the newest one. With
-      # a stale variable, a withdrawn key still looks active: the release would be
-      # signed, and computers with a newer list would refuse it. So update
-      # CORTEXKIT_KEY_LIST before every release.
-      - name: Write CortexKit's signed key list
+      - name: Fetch CortexKit's signed key list
         if: github.event_name == 'push' && env.BRIDGE_REVIEW != ''
-        env:
-          KEY_LIST: ${{ vars.CORTEXKIT_KEY_LIST }}
         shell: bash
         run: |
-          if [[ -z "$KEY_LIST" ]]; then
-            echo '::error::The repository variable CORTEXKIT_KEY_LIST is empty. Set it to the current signed CortexKit key list.'
-            exit 1
-          fi
-          printf '%s' "$KEY_LIST" > "$RUNNER_TEMP/key-list.json"
-          printf 'PEER_KEY_LIST=%s/key-list.json\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          key_list="$RUNNER_TEMP/key-list.json"
+          bash scripts/release/fetch-key-list.sh "$PEER_TRAILER" "$key_list"
+          printf 'PEER_KEY_LIST=%s\n' "$key_list" >> "$GITHUB_ENV"
 
       - name: Make a throwaway root, signing key and key list for the rehearsal
         if: github.event_name == 'workflow_dispatch' && env.BRIDGE_REVIEW != ''

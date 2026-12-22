@@ -3,7 +3,7 @@
 //! Every new peer's program is checked against the newest key list on this
 //! computer. While a peer is connected, the list is read again about once a
 //! minute, and all open peers are checked again whenever a newer list turns up,
-//! whichever peer or recheck found it. Nothing here fetches a list or writes one.
+//! whichever peer or recheck found it. Nothing here fetches a list.
 //!
 //! The rechecks run on a thread that exists only while a peer is open. The bridge
 //! itself exchanges nothing at regular intervals that they could use instead.
@@ -28,9 +28,12 @@ const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Checking a peer has a deadline of one second in total, so waiting for another
 /// program to finish writing the list may take only a part of that.
 const LOCK_TIMEOUT: Duration = Duration::from_millis(250);
-/// Key lists shipped inside the program, tried when the stored one is older.
-/// There are none: a computer without a stored list refuses every peer.
-const BUNDLED_LISTS: &[&[u8]] = &[];
+/// Production lists shipped inside the program, tried when the stored one is older.
+#[cfg(not(feature = "bridge-test-identities"))]
+pub const BUNDLED_LISTS: &[&[u8]] = &[
+    // When the first production list is available, add:
+    // include_bytes!("../resources/cortexkit-keys.json"),
+];
 
 /// Look up a peer that is already installed: retired keys still count.
 pub fn installed_peer_key(
@@ -54,6 +57,7 @@ type Folder = Box<dyn Fn() -> io::Result<PathBuf> + Send + Sync>;
 
 struct Shared {
     root: Option<TrustRoot>,
+    bundled: &'static [&'static [u8]],
     data_dir: Folder,
     #[cfg(any(target_os = "linux", windows))]
     install_folder: Folder,
@@ -107,6 +111,10 @@ impl PeerTrust {
     pub fn for_build(enter_thread: fn()) -> Self {
         Self::new(
             trust_root::bridge_root(),
+            #[cfg(not(feature = "bridge-test-identities"))]
+            BUNDLED_LISTS,
+            #[cfg(feature = "bridge-test-identities")]
+            &[],
             Box::new(trust_root::key_list_data_dir),
             #[cfg(any(target_os = "linux", windows))]
             Box::new(crate::install_place::own_folder),
@@ -117,6 +125,7 @@ impl PeerTrust {
 
     fn new(
         root: Option<TrustRoot>,
+        bundled: &'static [&'static [u8]],
         data_dir: Folder,
         #[cfg(any(target_os = "linux", windows))] install_folder: Folder,
         interval: Duration,
@@ -124,6 +133,7 @@ impl PeerTrust {
     ) -> Self {
         Self(Arc::new(Shared {
             root,
+            bundled,
             data_dir,
             #[cfg(any(target_os = "linux", windows))]
             install_folder,
@@ -145,6 +155,7 @@ impl PeerTrust {
     ) -> Self {
         Self::new(
             Some(crate::test_identities::root()),
+            &[],
             Box::new(move || Ok(data_dir.clone())),
             #[cfg(any(target_os = "linux", windows))]
             Box::new(move || Ok(install_folder.clone())),
@@ -323,7 +334,7 @@ impl Keys {
             Some(state) => state
                 .reload()
                 .map(|reloaded| matches!(reloaded, Reloaded::Advanced { .. })),
-            None => open_store(root, &shared.data_dir).map(|state| {
+            None => open_store(root, &shared.data_dir, shared.bundled).map(|state| {
                 self.state = Some(state);
                 true
             }),
@@ -355,6 +366,7 @@ impl Keys {
 fn open_store(
     root: &TrustRoot,
     data_dir: impl Fn() -> io::Result<PathBuf>,
+    bundled: &[&[u8]],
 ) -> Result<KeyListState<FileStore>, TrustError> {
     let store = data_dir()
         .map_err(|_| TrustError::LocalStateDamaged)
@@ -362,7 +374,7 @@ fn open_store(
             FileStore::new(dir, root.clone(), LOCK_TIMEOUT)
                 .map_err(|_| TrustError::LocalStateDamaged)
         })?;
-    KeyListState::open(root.clone(), store, BUNDLED_LISTS)
+    KeyListState::open(root.clone(), store, bundled)
 }
 
 /// A checked peer. Keep it for as long as the connection is open.

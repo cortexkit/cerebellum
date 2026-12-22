@@ -1,6 +1,6 @@
 use super::*;
 use crate::peer_trailer_v2::Refusal;
-use crate::test_identities::{install_key_list, key, KeyState, TEST_SIGNER};
+use crate::test_identities::{install_key_list, key, root, sign_key_list, KeyState, TEST_SIGNER};
 use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::Path;
@@ -139,6 +139,29 @@ fn a_new_peer_is_judged_by_the_state_of_its_key() {
 }
 
 #[test]
+fn a_bundled_list_starts_an_empty_store_but_never_replaces_a_newer_list() {
+    let data = DataDir::new();
+    let root = root();
+    let bundled = sign_key_list(
+        &root.key_id,
+        &key(&root.key_id),
+        1,
+        &[(TEST_SIGNER, key(TEST_SIGNER).verifying_key(), Active)],
+    );
+    let open = || open_store(&root, || Ok(data.0.clone()), &[&bundled]).unwrap();
+    assert_eq!(open().current().unwrap().unwrap().seq(), 1);
+
+    data.list(2, &[(TEST_SIGNER, Compromised)]);
+    let reopened = open();
+    let newest = reopened.current().unwrap().unwrap();
+    assert_eq!(newest.seq(), 2);
+    assert_eq!(
+        newest.for_installed_peer(TEST_SIGNER).unwrap_err().kind,
+        RefusalKind::Compromised
+    );
+}
+
+#[test]
 fn a_missing_damaged_or_foreign_list_refuses_every_peer() {
     let data = DataDir::new();
     let refused = |trust: &PeerTrust| connect(trust, TEST_SIGNER).err();
@@ -160,6 +183,7 @@ fn a_missing_damaged_or_foreign_list_refuses_every_peer() {
 
     let without_root = PeerTrust::new(
         None,
+        &[],
         Box::new(|| panic!("without a root there is nothing to look for")),
         #[cfg(any(target_os = "linux", windows))]
         Box::new(|| panic!("not used here")),

@@ -12,7 +12,7 @@ const IMAGE: &[u8] = b"image";
 /// The tool as a release runs it, but with a root made for the test. That root
 /// plays the production root: the code doesn't treat the two differently.
 struct Release {
-    root: Root,
+    root: Root<'static>,
     folder: PathBuf,
 }
 
@@ -35,6 +35,7 @@ impl Release {
                     key_id: root_id.into(),
                     public_key: key(root_id).verifying_key(),
                 }),
+                bundled: &[],
             },
             folder,
         }
@@ -56,9 +57,27 @@ impl Release {
         self.file(&format!("{root_id}-{seq}.json"), &list)
     }
 
+    fn newest(&self, lists: &[&OsStr], bundled: &[&[u8]]) -> (Result<(), String>, String) {
+        let out: OsString = self.folder.join("selected.json").into();
+        let root = Root {
+            name: self.root.name,
+            key: Ok(self.root.key.as_ref().unwrap().clone()),
+            bundled,
+        };
+        let args = [OsStr::new("newest-key-list"), &out]
+            .into_iter()
+            .chain(lists.iter().copied())
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let mut diagnostics = Vec::new();
+        let result = run(&args, &root, io::empty(), io::sink(), &mut diagnostics)
+            .map_err(|error| error.to_string());
+        (result, String::from_utf8(diagnostics).unwrap())
+    }
+
     fn run(&self, stdin: &[u8], args: &[&OsStr]) -> Result<(), String> {
         let args: Vec<_> = args.iter().map(OsString::from).collect();
-        run(&args, &self.root, stdin, io::sink()).map_err(|error| error.to_string())
+        run(&args, &self.root, stdin, io::sink(), io::sink()).map_err(|error| error.to_string())
     }
 
     fn sign(&self, list: &OsStr, key_id: &str, pem: &[u8]) -> (OsString, Result<(), String>) {
@@ -100,6 +119,110 @@ impl Release {
 fn pem(key_id: &str) -> Vec<u8> {
     let pem = key(key_id).to_pkcs8_pem(Default::default()).unwrap();
     pem.as_bytes().to_vec()
+}
+
+#[test]
+fn newest_list_skips_invalid_signatures_and_writes_the_highest_verified_list() {
+    let id = "newest-highest";
+    let release = Release::new(id);
+    let old = release.list(id, 1, &[("peer-1", KeyState::Active)]);
+    let newest = release.list(id, 2, &[("peer-1", KeyState::Retired)]);
+    let invalid = release.file(
+        "bad-signature.json",
+        &sign_key_list(
+            id,
+            &key("other-root"),
+            3,
+            &[("peer-1", key("peer-1").verifying_key(), KeyState::Retired)],
+        ),
+    );
+    let (result, log) = release.newest(&[&newest, &invalid, &old, &newest], &[]);
+    result.unwrap();
+    assert!(log.contains("bad-signature.json"), "{log}");
+    assert!(log.contains("invalid_signature"), "{log}");
+    assert_eq!(
+        fs::read(release.folder.join("selected.json")).unwrap(),
+        fs::read(newest).unwrap()
+    );
+}
+
+#[test]
+fn newest_list_refuses_when_no_download_verifies_even_with_a_bundled_list() {
+    let id = "newest-none-verified";
+    let release = Release::new(id);
+    let bundled = fs::read(release.list(id, 1, &[("peer-1", KeyState::Active)])).unwrap();
+    let invalid = release.file("invalid.json", b"not a key list");
+    let (result, _) = release.newest(&[&invalid], &[&bundled]);
+    assert_eq!(result, Err("no downloaded key list verified".into()));
+    assert!(!release.folder.join("selected.json").exists());
+}
+
+#[test]
+fn newest_list_refuses_different_envelopes_at_the_same_number_below_the_highest() {
+    let id = "newest-conflicting";
+    let release = Release::new(id);
+    let old = release.list(id, 1, &[("peer-1", KeyState::Active)]);
+    let newest = release.list(id, 2, &[("peer-1", KeyState::Retired)]);
+    let mut different_bytes = fs::read(&old).unwrap();
+    different_bytes.push(b'\n');
+    let other = release.file("same-number.json", &different_bytes);
+    let (result, _) = release.newest(&[&newest, &old, &other], &[]);
+    let error = result.unwrap_err();
+    assert!(error.contains("conflicting_list"), "{error}");
+    assert!(!release.folder.join("selected.json").exists());
+}
+
+#[test]
+fn newest_list_refuses_a_download_older_than_the_bundled_list() {
+    let id = "newest-older-than-bundle";
+    let release = Release::new(id);
+    let bundled = fs::read(release.list(id, 2, &[("peer-1", KeyState::Retired)])).unwrap();
+    let old = release.list(id, 1, &[("peer-1", KeyState::Active)]);
+    let (result, _) = release.newest(&[&old], &[&bundled]);
+    let error = result.unwrap_err();
+    assert!(error.contains("older_list"), "{error}");
+    assert!(!release.folder.join("selected.json").exists());
+}
+
+#[test]
+fn newest_list_refuses_a_newer_download_that_reassigns_a_bundled_key() {
+    let id = "newest-breaks-continuity";
+    let release = Release::new(id);
+    let bundled = fs::read(release.list(id, 1, &[("peer-1", KeyState::Active)])).unwrap();
+    let reassigned = release.file(
+        "reassigned.json",
+        &sign_key_list(
+            id,
+            &key(id),
+            2,
+            &[(
+                "peer-1",
+                key("other-peer").verifying_key(),
+                KeyState::Active,
+            )],
+        ),
+    );
+    let (result, _) = release.newest(&[&reassigned], &[&bundled]);
+    let error = result.unwrap_err();
+    assert!(error.contains("key_reassigned"), "{error}");
+    assert!(!release.folder.join("selected.json").exists());
+}
+
+#[test]
+fn newest_list_accepts_equal_and_newer_successors_to_the_bundled_list() {
+    let id = "newest-valid-successor";
+    let release = Release::new(id);
+    let same = release.list(id, 1, &[("peer-1", KeyState::Active)]);
+    let bundled = fs::read(&same).unwrap();
+    let newer = release.list(id, 2, &[("peer-1", KeyState::Retired)]);
+    for candidate in [same, newer] {
+        let (result, _) = release.newest(&[&candidate], &[&bundled]);
+        result.unwrap();
+        assert_eq!(
+            fs::read(release.folder.join("selected.json")).unwrap(),
+            fs::read(candidate).unwrap()
+        );
+    }
 }
 
 #[test]
