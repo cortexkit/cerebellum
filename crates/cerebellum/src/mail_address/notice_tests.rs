@@ -493,7 +493,7 @@ async fn a_check_asks_for_another_page_only_while_it_has_time_for_one() {
 
 #[tokio::test]
 async fn a_failure_on_a_later_page_fails_the_check() {
-    let mut checks = Checks::begun(5, 1_000).await;
+    let checks = Checks::begun(5, 1_000).await;
     checks.mail.replace(mails(12, START + 1, 1));
     let cursor = checks.cursor.clone();
     let started = |question| async {
