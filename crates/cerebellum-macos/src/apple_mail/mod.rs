@@ -2,7 +2,11 @@
 //! belong on a blocking worker. The caller owns consent, message comparison,
 //! cleanup and the decision to save or send.
 
+#[cfg(feature = "desk-probe")]
+pub mod inbox_probe;
 mod native;
+#[cfg(feature = "desk-probe")]
+pub mod reply_probe;
 mod wire;
 
 use std::collections::HashSet;
@@ -61,9 +65,11 @@ pub fn open_events_for_module() {
     }
 }
 
-/// Let this process send Mail events from the attended desk check, which is a
-/// Cargo example and so is built with the test features. Its caller has checked
-/// that the person approved the run.
+/// Let this process send Mail events from an attended desk program: the draft
+/// check or the probe that measures the inbox and replies. Both are Cargo
+/// examples and so are built with the test features. Their callers have checked
+/// that the person approved the run, and the measuring probe also that it runs
+/// in a virtual machine.
 #[cfg(feature = "desk-probe")]
 pub fn open_events_for_attended_check() {
     native::open_events();
