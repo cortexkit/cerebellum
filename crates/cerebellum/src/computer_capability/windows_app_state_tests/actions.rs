@@ -338,7 +338,7 @@ async fn a_background_app_whose_marks_cannot_be_read_is_refused_until_the_next_r
                 let (reply, _) =
                     wire_with_decision(&planes, action, arguments, "allow_30m", || {}).await;
                 let case = format!("{unreadable}/{missing_when_shown}/{row}: {reply}");
-                assert_eq!(reply["outcome"], "secure_field_refused", "{case}");
+                assert_eq!(reply["outcome"], "observer_unavailable", "{case}");
                 assert_eq!(reply["reason"], "focus_unreadable", "{case}");
                 assert_eq!(fixture.mutations.load(Ordering::SeqCst), 0, "{case}");
 

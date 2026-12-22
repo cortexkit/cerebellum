@@ -153,14 +153,16 @@ fn maybe_sent_reply(call: &str) -> Value {
     })
 }
 
-/// The refusal for an action on an application whose focus could not be read:
-/// nothing says a secure field is there or that the person changed something,
-/// only that neither could be ruled out, so the remedy is a new read.
-pub(super) fn focus_unreadable_reply() -> Value {
+/// The refusal for an action on an application whose focus, window or window
+/// list could not be read. Nothing says that the person changed something, only
+/// that it could not be ruled out, so the remedy is a new read.
+pub(super) fn person_change_unreadable_reply() -> Value {
     json!({
-        "outcome": "secure_field_refused",
+        "outcome": "observer_unavailable",
         "reason": "focus_unreadable",
-        "remedy": "read the application again before retrying, or use a readable non-sensitive element",
+        "remedy": "The application did not answer in time, so the module could not tell whether \
+                   the person changed something in it. Nothing was sent. Call read_state again \
+                   before retrying.",
     })
 }
 
@@ -3132,7 +3134,7 @@ where
                 &management.application_name(grant),
                 change,
             )),
-            Ok(Ok(PersonCheck::Unreadable)) => Some(focus_unreadable_reply()),
+            Ok(Ok(PersonCheck::Unreadable)) => Some(person_change_unreadable_reply()),
             Ok(Ok(PersonCheck::Unchanged)) => None,
             Ok(Ok(PersonCheck::AppMovedFocus(line))) => {
                 super::quarantine::CallWork::current().disclose(line);

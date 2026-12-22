@@ -883,7 +883,9 @@ impl Desk {
             cursor_poll_minimized: false,
             press_frame: Some([10.0, 10.0, 30.0, 20.0]),
             displays: Some(vec![[0.0, 0.0, 1920.0, 1080.0]]),
-            visible_windows: None,
+            // Readable, because an action on a background app on Windows needs
+            // every reading. No test window has a number by default.
+            visible_windows: Some(Vec::new()),
             on_app_read: None,
             cursor_frames: std::collections::HashMap::new(),
             on_cursor_frame: None,
