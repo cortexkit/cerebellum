@@ -11,6 +11,8 @@
 
 #[path = "../build-provenance.rs"]
 mod build_provenance;
+#[path = "../cerebellum-ability/organizer-changes-review.rs"]
+mod organizer_changes_review;
 mod picture_text_review;
 mod readers_review_binding;
 mod readers_review_paths;
@@ -41,6 +43,7 @@ fn main() {
         picture: review_env(picture_text_review::KEY),
     };
     bind_macos_ability_readers_review(&mac_reviews);
+    organizer_changes_review::bind();
     bind_macos_picture_text_review(&mac_reviews);
 
     build_provenance::bind();

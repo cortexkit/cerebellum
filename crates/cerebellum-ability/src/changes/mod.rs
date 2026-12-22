@@ -11,6 +11,8 @@ pub mod target;
 mod tests;
 
 pub use input::decode;
+#[cfg(any(organizer_changes_reviewed, test))]
+pub(crate) use input::organizer_actions;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Ability {

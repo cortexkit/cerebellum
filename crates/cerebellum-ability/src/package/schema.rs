@@ -74,6 +74,24 @@ struct DefaultValue<'a> {
 pub(super) struct Defaults<'a>(Vec<DefaultValue<'a>>);
 
 impl<'a> Defaults<'a> {
+    // Only the compiled-in organizer operations can declare distinct success
+    // and refusal envelopes at the root. Package schemas retain the same grammar.
+    pub(super) fn check_change_output(
+        &mut self,
+        schema: &'a Value,
+        field: &str,
+    ) -> Result<CheckedSchema, PackageError> {
+        let branches = schema
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid(field, SchemaType))?;
+        if !branches.iter().all(|branch| branch["type"] == "object") {
+            return Err(invalid(field, SchemaType));
+        }
+        self.check_node(schema, field, 1, false, Location::Other)?;
+        Ok(CheckedSchema::from_checked(schema.clone(), "output"))
+    }
+
     pub(super) fn check_root(
         &mut self,
         schema: &'a Value,

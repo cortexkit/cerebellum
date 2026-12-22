@@ -214,6 +214,15 @@ pub fn ability_turn_on(
     let (publisher, _) = ability.split_once('/').expect("validated publisher scope");
     let acts = ability_acts(package);
     let mut prompt = card_text::prompt(publisher, version, acts);
+    #[cfg(organizer_changes_reviewed)]
+    if manifest["operations"]
+        .as_array()
+        .expect("validated operations")
+        .iter()
+        .any(|operation| operation["changes"] == true)
+    {
+        prompt.push(card_text::ORGANIZER_READ_ONLY.into());
+    }
     if offer.covers_a_whole_store() {
         prompt.push(card_text::specific_picks_line(title));
     }

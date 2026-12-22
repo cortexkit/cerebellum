@@ -3,6 +3,7 @@
 mod choices;
 mod dispatch;
 mod framing;
+pub mod pim_changes;
 #[cfg(unix)]
 mod unix;
 

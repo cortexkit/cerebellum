@@ -25,6 +25,11 @@ pub const DECLINE: &str = "Decline";
 pub const BUSY_REMEDY: &str = "A turn-on card for this ability is already waiting. Answer it, or turn the ability on in this Fonso's settings.";
 pub const SETUP_REMEDY: &str = "Finish setting this up on the computer, then try again.";
 
+/// Provisional wording for a read grant to an ability with change operations.
+#[cfg(organizer_changes_reviewed)]
+pub(crate) const ORGANIZER_READ_ONLY: &str =
+    "This gives the Fonso read access only. Making changes is a separate setting.";
+
 /// Shown on the settings page when Messages lists nobody to pick beyond the
 /// option covering every chat.
 pub(super) const NO_CHATS: &str = "No chats yet.";

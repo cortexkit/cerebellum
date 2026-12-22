@@ -4,6 +4,8 @@ use std::{env, path::PathBuf};
 
 #[path = "../build-provenance.rs"]
 mod build_provenance;
+#[path = "../cerebellum-ability/organizer-changes-review.rs"]
+mod organizer_changes_review;
 #[path = "../release-cargo-config.rs"]
 mod release_cargo_config;
 
@@ -14,6 +16,7 @@ fn main() {
     );
     release_cargo_config::refuse_repository_cargo_config();
     build_provenance::bind();
+    organizer_changes_review::bind();
     println!("cargo:rerun-if-changed=Info.plist");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let plist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Info.plist");
