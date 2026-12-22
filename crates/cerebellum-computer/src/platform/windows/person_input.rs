@@ -1,12 +1,17 @@
 //! Windows foreground guards prove the passive stream with one on-demand marker.
+//!
+//! The marker shows only that keyboard and mouse input arrives. Touch, pen and
+//! the touch keyboard may never reach the stream, so Windows' last-input time is
+//! compared with it as well.
 
 use super::super::windows_input_coverage::Coverage;
 use super::person_input_reading::{
-    coverage_generation, echo_after_post, instant_at, read_coverage, GapCounters,
+    coverage_generation, echo_after_post, input_unseen, instant_at, read_coverage, GapCounters,
 };
 use cerebellum_windows::{
-    current_process_token_facts, performance_counter, performance_frequency, post_input,
-    RawInputKeys, RawInputPost, RawInputReadings, RawInputSink,
+    current_process_token_facts, input_tick, last_input_tick, last_raw_input_tick,
+    performance_counter, performance_frequency, post_input, RawInputKeys, RawInputPost,
+    RawInputReadings, RawInputSink,
 };
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -19,11 +24,69 @@ pub mod attended;
 pub(super) const MARKER_KEY: u16 = 0xE8;
 const ECHO_WAIT: Duration = Duration::from_millis(50);
 const START_WAIT: Duration = Duration::from_millis(150);
+/// How far the Raw Input thread may be behind before input it hasn't recorded
+/// counts as missing. A heartbeat gives up on the thread after the same time.
+pub(super) const PUMP_LAG: Duration = ECHO_WAIT;
 static ACTIVE_MARKER: AtomicU32 = AtomicU32::new(0);
-static HOOK_GAP: AtomicU64 = AtomicU64::new(0);
+/// Input from someone else that Raw Input didn't deliver: the routing hook
+/// swallowed it, or it came from a device the sink isn't registered for.
+static UNSEEN_INPUT: AtomicU64 = AtomicU64::new(0);
+/// Input up to this `GetTickCount` time needs no explanation: this process sent
+/// it, or it is counted in `UNSEEN_INPUT`. Stored plus one; 0 means "never".
+static ACCOUNTED_INPUT: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn note_swallowed_foreign_input() {
-    HOOK_GAP.fetch_add(1, AcqRel);
+    UNSEEN_INPUT.fetch_add(1, AcqRel);
+}
+
+fn account_for_input_until(tick: u32) {
+    ACCOUNTED_INPUT.store(u64::from(tick) + 1, Release);
+}
+
+/// Count a coverage gap if Windows has registered input that neither the Raw
+/// Input sink recorded nor this process sent. `wait` is how long the sink may
+/// take to catch up first.
+pub(super) fn note_unseen_input(wait: Duration) {
+    let started = Instant::now();
+    loop {
+        let accounted = ACCOUNTED_INPUT.load(Acquire);
+        let last = last_input_tick();
+        let seen = last_raw_input_tick();
+        let accounted_ms = accounted.checked_sub(1).map(|tick| tick as u32);
+        // Read the current tick last, so that no reading lies ahead of it.
+        if !input_unseen(last, seen, accounted_ms, input_tick()) {
+            return;
+        }
+        if last.is_none() || started.elapsed() >= wait {
+            UNSEEN_INPUT.fetch_add(1, AcqRel);
+            if let Some(last) = last {
+                // Count it once. A failed exchange means that we have posted
+                // since, which accounts for more than this.
+                let _ = ACCOUNTED_INPUT.compare_exchange(
+                    accounted,
+                    u64::from(last) + 1,
+                    AcqRel,
+                    Acquire,
+                );
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Send our own input. It moves Windows' last-input time, so a touch that came
+/// before it has to be found now.
+pub(super) fn post_own(post: impl FnOnce() -> usize) -> usize {
+    note_unseen_input(Duration::ZERO);
+    account_for_post(post)
+}
+
+fn account_for_post(post: impl FnOnce() -> usize) -> usize {
+    account_for_input_until(input_tick());
+    let posted = post();
+    account_for_input_until(input_tick());
+    posted
 }
 
 pub(super) fn process_input_tag() -> u32 {
@@ -114,6 +177,8 @@ impl PersonInputWatch {
             active_marker: &ACTIVE_MARKER,
         })
         .ok()?;
+        // Coverage begins with a later heartbeat, so older input is no gap in it.
+        account_for_input_until(input_tick());
         Some(Self {
             pump,
             frequency,
@@ -126,7 +191,7 @@ impl PersonInputWatch {
         coverage_generation(
             self.own_integrity_rid,
             &gap_counters(&self.pump.readings()),
-            HOOK_GAP.load(Acquire),
+            UNSEEN_INPUT.load(Acquire),
         )
     }
 
@@ -146,6 +211,8 @@ impl PersonInputWatch {
         foreground_on_default: impl Fn() -> bool,
     ) -> Option<(Instant, Option<Instant>)> {
         let mut coverage = self.coverage.try_lock().ok()?;
+        // Ask before the heartbeat, which moves Windows' last-input time itself.
+        note_unseen_input(PUMP_LAG);
         let generation = self.coverage_generation();
         let sample = self.on_demand_person_input_heartbeat(foreground_on_default);
         let last = self.last_input();
@@ -174,7 +241,7 @@ impl PersonInputWatch {
             up: true,
             extended: false,
         };
-        if post_input(marker as usize, &[key_up]) != 1 {
+        if account_for_post(|| post_input(marker as usize, &[key_up])) != 1 {
             return None;
         }
         loop {

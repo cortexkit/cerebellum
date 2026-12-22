@@ -4,6 +4,12 @@
 //! stack, sorted by its extra-information tag, and stored as a
 //! `QueryPerformanceCounter` tick or a counter in atomics. Callers read those
 //! atomics when an action asks whether the person touched anything.
+//!
+//! Only keyboards and mice are registered. Touch and pen contacts arrive here
+//! only when Windows turns them into mouse input, which it doesn't do for an
+//! app that handles them itself, and text from the touch keyboard may not
+//! arrive at all. Windows' own last-input time does move on a touch that gives no
+//! packet here, so callers compare it with these readings.
 
 #[cfg(all(feature = "desk-probe", debug_assertions))]
 mod meter;
@@ -105,6 +111,12 @@ thread_local! {
 }
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// `GetTickCount` when the sink last received keyboard or mouse input that this
+/// process didn't tag as its own, or `None` if it has received none.
+pub fn last_raw_input_tick() -> Option<u32> {
+    READINGS.last_untagged_ms()
+}
 
 /// Owns the sole per-process mouse and keyboard Raw Input registration.
 pub struct RawInputSink {
@@ -445,7 +457,7 @@ unsafe extern "system" fn window_proc(
             let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
             match &packet {
                 Some((facts, sorted)) => {
-                    READINGS.record(*sorted, tick);
+                    READINGS.record(*sorted, tick, crate::input_tick());
                     if facts.probe_key_down {
                         READINGS.record_probe_key_down();
                     }

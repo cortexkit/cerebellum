@@ -373,7 +373,8 @@ impl WindowsAppStateSource {
         Ok(self)
     }
 
-    /// Start watching for the person's keyboard and mouse input. Call this
+    /// Start watching for the person's keyboard and mouse input. Touch and pen
+    /// input isn't seen directly: it counts as a gap in the watch. Call this
     /// only in a build whose release keys admit input to the front app, and
     /// only when the startup check found that input can be observed.
     pub fn with_person_input_watch(mut self) -> Self {

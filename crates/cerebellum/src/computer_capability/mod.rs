@@ -2005,7 +2005,11 @@ where
             }
             _ => None,
         };
-        let held_press = held_input::HeldPress::per_process(&grant, &parsed.action);
+        let held_press = if D::uses_windows_input_bracket() {
+            held_input::HeldPress::for_session(&grant, &parsed.action)
+        } else {
+            held_input::HeldPress::per_process(&grant, &parsed.action)
+        };
         let mut request = DispatchRequest::new(
             row,
             mode,

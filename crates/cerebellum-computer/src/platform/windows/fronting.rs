@@ -8,7 +8,7 @@ use super::picture::common_keys;
 use super::*;
 use cerebellum_windows::{
     foreground_window_number, last_input_tick, retain_image_process, set_foreground_window,
-    window_routing_facts, ProcessStartTime, RetainedProcessHandle, TokenFacts,
+    window_owner, window_routing_facts, ProcessStartTime, RetainedProcessHandle, TokenFacts,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -26,6 +26,7 @@ pub(super) use observer::trial_install;
 pub use observer::untagged_mouse_echo_count;
 use observer::NativeObserver;
 pub use pieces::chord_supported;
+pub(super) use pieces::release_held;
 pub use takeover::WINDOWS_DOWN_GESTURE_RECOVERY_MEASURED;
 pub(super) use takeover::{dispatch_takeover, physical_pointer_pixel};
 
@@ -183,6 +184,15 @@ impl Binding {
 fn desktop_safe() -> bool {
     WindowsElevation::read_current_process() == WindowsElevation::Medium
         && windows::is_default_desktop()
+}
+
+/// Whether the window in front belongs to a program with no more rights than
+/// ours. Windows hides the keyboard from us while a stronger one is in front.
+fn foreground_safe() -> bool {
+    foreground_window_number()
+        .and_then(|number| window_owner(number).ok())
+        .and_then(|(pid, _)| retain_image_process(pid).ok())
+        .is_some_and(|owner| readable_integrity(&owner))
 }
 
 fn target_process(target: &ProcessGrant) -> Result<Arc<RetainedProcessHandle>, DriverError> {
