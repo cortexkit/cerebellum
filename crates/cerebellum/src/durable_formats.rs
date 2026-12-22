@@ -20,6 +20,9 @@ use std::path::PathBuf;
 
 use cerebellum_core::format_floor::{floor_path, DurableFormat, FLOOR_TREES};
 
+pub(crate) const ABILITY_CHANGES_FORMAT: DurableFormat =
+    DurableFormat::new(cerebellum_core::format_floor::ABILITY_CHANGES_TREE, 1);
+
 #[cfg(any(test, windows))]
 pub(crate) const WINDOWS_REBIND_PENDING_FORMAT: DurableFormat =
     DurableFormat::new("windows-profile-root-rebind-pending", 1);
@@ -59,6 +62,7 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::private_content::PRIVATE_CONTENT_FORMAT,
         crate::agent_data::CHECKPOINT_READ_FORMAT,
         cerebellum_computer::dispatch::RESTORE_LATENCY_FORMAT,
+        ABILITY_CHANGES_FORMAT,
     ]
 }
 

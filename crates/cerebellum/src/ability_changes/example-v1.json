@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "highest_generation": 19,
+  "opt_ins": [
+    {
+      "agent_id": "head",
+      "ability": "calendar",
+      "generation": 12,
+      "grant_digest": "sha256:test-grant"
+    }
+  ],
+  "rules": [
+    {
+      "id": "change-rule-example",
+      "rule_version": 17,
+      "created_at_ms": 20,
+      "key": {
+        "caller": {
+          "computer": "test-computer",
+          "agent_id": "head"
+        },
+        "ability": "calendar",
+        "operation": "events.edit",
+        "place": "calendar-id",
+        "generation": 12,
+        "sharing": {
+          "calendar-id": {
+            "verified_private": {
+              "identity": "owner-id",
+              "revision": "sharing-revision"
+            }
+          }
+        }
+      },
+      "labels": {
+        "place": "Test calendar",
+        "account": "Local account"
+      }
+    }
+  ]
+}
