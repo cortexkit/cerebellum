@@ -9,6 +9,7 @@ pub(crate) mod browser_answer;
 mod enforcement;
 mod legacy;
 mod storage;
+mod store_version;
 mod website_lease;
 mod write;
 pub(crate) use enforcement::classification::{ClassificationUpgrade, ClassificationUse};
@@ -32,6 +33,7 @@ pub(crate) use storage::{
 pub use storage::{AgentGrantStorage, FilesystemAgentGrantStorage, InMemoryAgentGrantStorage};
 #[doc(hidden)]
 pub use storage::{GrantWriteDirection, GrantWriteFailure, PendingGrantHealth};
+pub use store_version::AGENT_GRANT_STORE_FORMAT;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -42,7 +44,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub(crate) use cerebellum_core::clock::SystemClock as WebsiteClock;
 #[cfg(test)]
 pub(crate) type WebsiteClock = dyn cerebellum_core::clock::MonotonicClock + Send + Sync;
-use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 
 use crate::authorization::HazardClass;
@@ -54,7 +55,6 @@ pub(crate) use app_approval_exceptions::APP_APPROVAL_EXCEPTIONS_FORMAT;
 use website_lease::WebsiteLeases;
 
 pub const AGENT_GRANT_STORE_FILE: &str = "agent-grants.json";
-pub const AGENT_GRANT_STORE_FORMAT: DurableFormat = DurableFormat::new("agent-grants", 1);
 pub(crate) const PENDING_GRANT_RECOVERY_REMEDY: &str = "Restart to retry recovery of \
     agent-grants.json.pending. If grants are still unavailable after restart, keep the grant \
     store and its marker as they are and ask for help.";
@@ -215,7 +215,7 @@ pub struct AgentGrantStoreState {
 impl Default for AgentGrantStoreState {
     fn default() -> Self {
         Self {
-            version: AGENT_GRANT_STORE_FORMAT.version,
+            version: store_version::FIRST_STORE_VERSION,
             grants: Vec::new(),
         }
     }
@@ -223,7 +223,7 @@ impl Default for AgentGrantStoreState {
 
 impl AgentGrantStoreState {
     fn check(&self) -> Result<(), AgentGrantStoreError> {
-        if self.version != AGENT_GRANT_STORE_FORMAT.version {
+        if !store_version::readable(self.version) {
             return Err(AgentGrantStoreError::UnknownVersion {
                 found: self.version,
             });
@@ -596,7 +596,7 @@ impl AgentGrants {
         if exact_withdrawal && removed.is_empty() {
             // Save before confirming absence. This also records the current
             // grant state when no grant file has been written yet.
-            self.save_transition(&mut current, &mut next)?;
+            self.save_transition(&mut current, &mut next, &[])?;
         } else {
             let result = self.publish(&mut current, next, now_ms, &[], None);
             let projection = current
@@ -647,7 +647,7 @@ impl AgentGrants {
         next.grants
             .retain(|row| self.temporary_here(row) || row.unexpired(now_ms));
         next.check()?;
-        self.save_transition(state, &mut next)?;
+        self.save_transition(state, &mut next, written)?;
         let ready = enforcement::classification::prepare(
             self,
             state,

@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cerebellum_core::format_floor::FormatFloor;
+use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
 
 use super::{
-    lock, AgentGrantStoreError, AgentGrantStoreState, AGENT_GRANT_STORE_FILE,
+    lock, store_version, AgentGrantStoreError, AgentGrantStoreState, AGENT_GRANT_STORE_FILE,
     AGENT_GRANT_STORE_FORMAT,
 };
 
@@ -205,8 +205,16 @@ impl FilesystemAgentGrantStorage {
         }
         // Staging must know this format is present before any grant bytes are
         // written; a failed floor raise must leave even the temp file absent.
+        // Raise it to the version of this image, not the highest one this build
+        // reads: a version 1 file must stay open to older builds. If the
+        // process stops before a version 2 image is installed, the floor says 2
+        // beside a version 1 file, which only keeps older builds out early. The
+        // other order could let one stage over a file it can't read.
         self.floor
-            .raise(AGENT_GRANT_STORE_FORMAT)
+            .raise(DurableFormat::new(
+                AGENT_GRANT_STORE_FORMAT.name,
+                state.version,
+            ))
             .map_err(write_failed)?;
         let directory = directory_of(&self.path);
         if before.is_none() && floor_directory != Some(directory) {
@@ -248,7 +256,7 @@ fn decode_state(bytes: &[u8]) -> Result<AgentGrantStoreState, AgentGrantStoreErr
         .ok_or_else(|| AgentGrantStoreError::Corrupt {
             detail: "missing unsigned version".into(),
         })?;
-    if version != AGENT_GRANT_STORE_FORMAT.version {
+    if !store_version::readable(version) {
         return Err(AgentGrantStoreError::UnknownVersion { found: version });
     }
     let state: AgentGrantStoreState =

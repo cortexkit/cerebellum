@@ -1,6 +1,6 @@
 use super::{
-    lock, AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, GrantState,
-    GrantSubject, GrantWriteDirection, GrantWriteFailure, PendingGrantHealth,
+    lock, store_version, AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants,
+    GrantState, GrantSubject, GrantWriteDirection, GrantWriteFailure, PendingGrantHealth,
 };
 
 impl AgentGrants {
@@ -29,8 +29,9 @@ impl AgentGrants {
         &self,
         state: &mut GrantState,
         next: &mut AgentGrantStoreState,
+        answered: &[String],
     ) -> Result<(), AgentGrantStoreError> {
-        let result = self.save_transition_locked(state, next);
+        let result = self.save_transition_locked(state, next, answered);
         self.refresh_durable_health(state);
         result
     }
@@ -39,9 +40,12 @@ impl AgentGrants {
         &self,
         state: &mut GrantState,
         next: &mut AgentGrantStoreState,
+        answered: &[String],
     ) -> Result<(), AgentGrantStoreError> {
         use GrantWriteDirection::{Narrowing, Widening};
         let current = state.stored.as_ref().map_err(Clone::clone)?;
+        next.version =
+            store_version::version_to_save(current, next, answered, |row| self.is_durable(row));
         let (narrows, widens) = self.durable_changes(current, next);
         if !widens {
             if let Err(failure) = self.save_without_temporary_websites(next, Narrowing) {
@@ -194,7 +198,9 @@ impl AgentGrants {
             })
             .collect();
         AgentGrantStoreState {
-            version: current.version,
+            // This can already hold a Browse row the answer is writing, and it
+            // is what stays on disk if the save after it fails.
+            version: next.version,
             grants,
         }
     }

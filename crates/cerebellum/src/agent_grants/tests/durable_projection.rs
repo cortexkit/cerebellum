@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
-use crate::authorization::{Severity, COMPOSE};
+use crate::authorization::{Severity, COMPOSE, MUTATE_REVERSIBLE};
 use crate::browser_standing_grants::ManualWallClock;
 use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 use cerebellum_core::format_floor::FormatFloor;
@@ -120,7 +120,9 @@ fn website(
         granted_at_ms: 0,
         expires_at_ms: None,
         card_ref: Some(card.into()),
-        max_level: COMPOSE,
+        // An Always row at the Browse level would move the file to version 2,
+        // which the earlier releases these tests stand in for refuse to read.
+        max_level: MUTATE_REVERSIBLE,
         hazards: Vec::new(),
         team_id: None,
         designated_requirement: None,

@@ -82,9 +82,11 @@ impl PendingMarker {
     }
 
     pub(super) fn load(path: &Path) -> Result<Option<Self>, AgentGrantStoreError> {
-        // The supported rollback target is the backup website reader, which
-        // reconciles this marker before loading grants. Older readers ignore
-        // the sidecar and may load a write that was never confirmed.
+        // Builds that predate this marker ignore it and read only the live
+        // file. If that file is version 1 they may load a write that was never
+        // confirmed; they refuse version 2 outright. Builds that know the
+        // marker but only version 1 refuse the store if either image is
+        // version 2, and leave both files as they are.
         match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => {}
             Ok(_) => return Err(corrupt_marker("marker is not a regular file")),

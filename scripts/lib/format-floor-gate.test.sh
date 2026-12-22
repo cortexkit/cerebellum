@@ -31,7 +31,21 @@ new_data_home() {
 }
 
 check_floor() {
-  XDG_DATA_HOME="$1" "$FORMAT_VERSIONS_BIN" | "$GATE" "$TMP_DIR/versions.json"
+  XDG_DATA_HOME="$1" "$FORMAT_VERSIONS_BIN" | as_older_build | "$GATE" "$TMP_DIR/versions.json"
+}
+
+# Set older_format to make the report look like one from a build that reads
+# only version 1 of that format.
+older_format=""
+as_older_build() {
+  python3 -c '
+import json, sys
+report = json.load(sys.stdin)
+if sys.argv[1]:
+    assert report["supported"][sys.argv[1]] > 1
+    report["supported"][sys.argv[1]] = 1
+json.dump(report, sys.stdout)
+' "$older_format"
 }
 
 # expect <case> <exit status> <data home> [text the output must contain]
@@ -131,6 +145,18 @@ new_data_home
 floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{"open-app-launch-history": 2}'
 expect "a newer launch-history floor refuses staging by name" 1 "$home" \
   "open-app-launch-history: on disk at version 2, this build reads up to 1"
+
+# Version 2 of the grant store marks a Browse approval, which a build that
+# reads only version 1 would take as permission to type.
+new_data_home
+floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{"agent-grants": 2}'
+expect "this build reads a grant store at version 2" 0 "$home"
+older_format=agent-grants
+expect "a build that reads only version 1 grants is refused once the floor is 2" 1 "$home" \
+  "agent-grants: on disk at version 2, this build reads up to 1"
+floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{"agent-grants": 1}'
+expect "the same build still stages while the grant floor is 1" 0 "$home"
+older_format=""
 
 new_data_home
 printf '{"version": 1, "floors": {"a-format-no-build-reads": 1}}' \

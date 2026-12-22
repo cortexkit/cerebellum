@@ -15,6 +15,7 @@ mod durable_projection;
 mod elapsed_only;
 #[cfg(unix)]
 mod pending_write;
+mod store_version;
 
 const NOW: u64 = 1_000;
 const MACHINE: &str = "this-machine";
@@ -387,7 +388,8 @@ fn durable_store_raises_registered_floor_and_uses_private_permissions() {
     let floors = cerebellum_core::format_floor::read_floors(&floor_path).unwrap();
     assert_eq!(
         floors.get(AGENT_GRANT_STORE_FORMAT.name),
-        Some(&AGENT_GRANT_STORE_FORMAT.version)
+        Some(&1),
+        "a store without a new Browse approval stays open to older builds"
     );
     assert_eq!(storage.load().unwrap().unwrap().grants.len(), 1);
     #[cfg(unix)]
