@@ -62,12 +62,10 @@ pub(super) async fn readback(
             destinations: Some(destinations),
         };
         let origin = origin(&landed.committed.url)?;
-        if !grants.covers(context, &origin) {
-            return Err(refusal("landing_site_not_authorized"));
-        }
-        let grant = destinations.get(&origin).unwrap_or(once);
+        // The page may have navigated since the landing check, or that check may
+        // not have run at all, so authorize the document read here.
         let peer = context.peer_scope(&origin, landed.root_network());
-        if context.restrict_frames(grant) && peer != PeerScope::Eligible {
+        if !grants.covers_with_peer(context, &origin, peer) {
             return Err(peer.refusal());
         }
         bind_observer_continuity(landed.observer_continuity);

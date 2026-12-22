@@ -258,6 +258,169 @@ async fn worker_catalog_does_not_settle_consent_without_resolving_its_head() {
     assert!(!card.applied && !card.lifecycle.acked);
 }
 
+/// A worker known only by its parent, whose agent has moved away while one of
+/// the worker's finished calls still waits to be collected and a login
+/// question is still unanswered on this computer.
+struct MovedWorker {
+    planes: Planes,
+    service: Arc<ScriptedCingulate>,
+    cards: Arc<FileRegistryStore>,
+    descriptions: Arc<std::sync::Mutex<Vec<Value>>>,
+    grants: Vec<crate::agent_grants::AgentGrant>,
+    _scratch: Scratch,
+}
+
+const CARRIER: &str = "reserved:prefrontal";
+const FINISHED_CALL: &str = "worker-finished-login";
+
+impl MovedWorker {
+    async fn new() -> Self {
+        use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
+        use crate::journal::call_records::HandoffEnding;
+        let scratch = Scratch::new();
+        let worker = worker();
+        let stamp = worker.scope.clone().unwrap();
+        let cards = pending_login(&scratch, &stamp);
+        let service = ScriptedCingulate::new();
+        service
+            .then(
+                wire::CONSENT_ANSWERS,
+                Reply::Result(json!({"records":[{
+                    "elicitation_id":"el_pending_login", "state":"answered", "answered_choice_id":"allow"
+                }], "cursor":1})),
+            )
+            .then(wire::CONSENT_ACK, Reply::Result(json!({})));
+        let planes = planes(&Arc::new(FakeDoor::default()))
+            .with_synthetic_browser_dispatch()
+            .with_cingulate(Arc::new(service.clone()), cards.clone());
+        let store = planes.management.agent_grants();
+        let now = store.now_ms();
+        store
+            .seed_grant(
+                AgentGrant {
+                    id: String::new(),
+                    holder: GrantHolder::Head {
+                        agent_id: AGENT.into(),
+                    },
+                    subject: GrantSubject::Domain("example.com".into()),
+                    browser_target: Some(BrowserTarget::UserBrowser),
+                    machine_uuid: store.machine_uuid().unwrap().into(),
+                    granted_at_ms: now,
+                    expires_at_ms: None,
+                    card_ref: Some("fixture-grant".into()),
+                    max_level: 3,
+                    hazards: vec![],
+                    team_id: None,
+                    designated_requirement: None,
+                },
+                now,
+            )
+            .unwrap();
+        let grants = store.live_rows(None, now).unwrap();
+        assert_eq!(grants.len(), 1);
+        let conversation = worker.identity.conversation_key.clone();
+        let scope = crate::journal::call_records::ScopeIdentity::from_stamp(&stamp);
+        let started = crate::wall_clock_ms();
+        let _ = planes.calls.begin_scoped(
+            CARRIER,
+            FINISHED_CALL,
+            &conversation,
+            Some(scope.clone()),
+            started,
+        );
+        planes
+            .calls
+            .hold_handoff(
+                CARRIER,
+                FINISHED_CALL,
+                &conversation,
+                scope,
+                "https://login.example",
+                started,
+            )
+            .unwrap();
+        planes
+            .calls
+            .finish_handoff(
+                CARRIER,
+                FINISHED_CALL,
+                HandoffEnding::LoginObserved,
+                started,
+            )
+            .unwrap();
+        planes.routes.insert(CHANNEL, EPOCH, worker);
+        let (_, descriptions) = describe(&planes, worker_head());
+        prepare_export(&planes).await;
+        release(&planes).await;
+        Self {
+            planes,
+            service,
+            cards,
+            descriptions,
+            grants,
+            _scratch: scratch,
+        }
+    }
+
+    async fn pull(&self, corr: u64) -> Value {
+        let (kind, reply) = invoke(
+            &self.planes,
+            corr,
+            json!({"name":"late_results", "arguments":{"since":null}}),
+        )
+        .await;
+        assert_eq!(kind, FrameType::Response, "{reply}");
+        reply
+    }
+
+    /// The operation neither looked up the parent nor touched a permission,
+    /// and the same route still can't start work for the moved agent.
+    async fn assert_nothing_else_happened(&self, corr: u64) {
+        assert!(self.descriptions.lock().unwrap().is_empty());
+        assert_eq!(self.service.opens(), 0, "the operation reached Approvals");
+        let card = self.cards.load().unwrap().pop().unwrap();
+        assert!(!card.applied && !card.lifecycle.acked);
+        let store = self.planes.management.agent_grants();
+        assert_eq!(store.live_rows(None, store.now_ms()).unwrap(), self.grants);
+        assert_moved(invoke(&self.planes, corr, browser_status()).await);
+        assert_eq!(self.descriptions.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_moved_parent_only_worker_can_still_pull_its_finished_result() {
+    let moved = MovedWorker::new().await;
+    let first = moved.pull(1).await;
+    let entries = first["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{first}");
+    assert_eq!(entries[0]["call_key"], FINISHED_CALL, "{first}");
+    assert_eq!(entries[0]["result"]["outcome"], "login_observed", "{first}");
+    assert_eq!(
+        moved.pull(2).await,
+        first,
+        "a pull must not consume a result"
+    );
+    moved.assert_nothing_else_happened(3).await;
+}
+
+#[tokio::test]
+async fn a_moved_parent_only_worker_can_still_acknowledge_its_finished_result() {
+    let moved = MovedWorker::new().await;
+    let pulled = moved.pull(1).await;
+    assert_eq!(pulled["entries"].as_array().unwrap().len(), 1, "{pulled}");
+    let (kind, reply) = invoke(
+        &moved.planes,
+        2,
+        json!({"name":"late_results.ack", "arguments":{"through":pulled["cursor"]}}),
+    )
+    .await;
+    assert_eq!(kind, FrameType::Response, "{reply}");
+    assert_eq!(reply, json!({}));
+    let after = moved.pull(3).await;
+    assert_eq!(after["entries"], json!([]), "{after}");
+    moved.assert_nothing_else_happened(4).await;
+}
+
 #[tokio::test]
 async fn discovery_leaves_answers_for_the_next_ordinary_head_call() {
     let scratch = Scratch::new();

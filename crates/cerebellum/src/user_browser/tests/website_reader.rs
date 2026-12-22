@@ -993,7 +993,7 @@ async fn detach_and_rejoin_change_only_the_durable_custody_of_the_site_offer() {
         ("el_upgrade", true, false, false),
         ("el_upgrade", true, true, true),
     ] {
-        let (store, _) = store_at(T + 2);
+        let (store, clock) = store_at(T + 2);
         let earlier = earlier_browse_receipt_for(&store, PORT_ORIGIN).await;
         let script = ScriptedCingulate::new().accept_execution_reports();
         let fixture = Fixture::with_saved_cards(
@@ -1029,7 +1029,8 @@ async fn detach_and_rejoin_change_only_the_durable_custody_of_the_site_offer() {
             detach_id == "el_upgrade"
         );
 
-        let upgrade = answer("el_upgrade", ALWAYS, Some(T + 1));
+        clock.advance_ms(1);
+        let upgrade = answer("el_upgrade", ALWAYS, Some(T + 3));
         if join {
             script
                 .then(
@@ -1081,7 +1082,7 @@ async fn detach_and_rejoin_change_only_the_durable_custody_of_the_site_offer() {
             assert_eq!(upgrade.id, prior[0].id);
             assert_eq!(upgrade.card_ref.as_deref(), Some("el_upgrade"));
             assert_eq!(upgrade.max_level, 3);
-            assert_eq!(upgrade.granted_at_ms, T + 1);
+            assert_eq!(upgrade.granted_at_ms, T + 3);
             assert_eq!(upgrade.expires_at_ms, None);
         } else {
             assert_eq!(after, prior);
@@ -1271,7 +1272,7 @@ async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_can
 async fn a_settled_desk_offer_refuses_a_late_classification_waiter_with_a_live_read() {
     tokio::time::timeout(HANG_GUARD, async {
         const ID: &str = "el_edit_before_late_join";
-        let (store, clock) = store_at(T + 2);
+        let (store, clock) = store_at(T);
         let browse = saved_card(
             "el_domain_read",
             ORIGIN,
@@ -1279,6 +1280,7 @@ async fn a_settled_desk_offer_refuses_a_late_classification_waiter_with_a_live_r
             &[ALWAYS],
         );
         let earlier = detach_offers(&store, &[browse], None).await;
+        clock.advance_ms(2);
         drain(&earlier, vec![answer("el_domain_read", ALWAYS, Some(T))]).await;
         let [old] = rows(&store).try_into().unwrap();
         assert_eq!(old.subject, GrantSubject::Domain("example.com".into()));
@@ -1964,7 +1966,7 @@ async fn rollback_rejects_mismatched_offer_id_record_id_and_missing_recovery_sta
         "no answer time",
         "no card",
     ] {
-        let (store, _) = store_at(T + 1);
+        let (store, _) = store_at(T);
         let card = saved_card(
             "el_writer",
             ORIGIN,
@@ -2435,7 +2437,7 @@ async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_reg
 async fn newer_receipt_blocks_earlier_always_after_revoke_prune_and_restart() {
     const PORT_ORIGIN: &str = "https://example.com:8443";
     for remove in ["no removal", "revoke", "expire and prune"] {
-        let (store, clock, uptime) = timed_store_at(T + 2);
+        let (store, clock, uptime) = timed_store_at(T);
         let mut older = saved_card("el_older", PORT_ORIGIN, WebsiteAccessOffer::Full, &[ALWAYS]);
         older.session.scope_ref = "other-head".into();
         let newer = saved_card("el_newer", PORT_ORIGIN, WebsiteAccessOffer::Browse, &[SITE]);
@@ -2459,6 +2461,7 @@ async fn newer_receipt_blocks_earlier_always_after_revoke_prune_and_restart() {
             initial.push(unrelated);
         }
         let before = detach_offers(&store, &initial, None).await;
+        clock.advance_ms(2);
         drain(
             &before,
             vec![answer_accepted(&store, "el_newer", SITE, Some(T + 1))],
@@ -2562,7 +2565,7 @@ async fn only_a_strictly_later_answer_in_the_same_walk_replaces_a_recovered_row(
         (T + 1, true, false, 4),
         (T + 1, false, true, 4),
     ] {
-        let (store, _) = store_at(T + 2);
+        let (store, clock) = store_at(T);
         let old = saved_card("el_old", PORT_ORIGIN, WebsiteAccessOffer::Full, &[ALWAYS]);
         let new = saved_card("el_next", PORT_ORIGIN, WebsiteAccessOffer::Browse, &[SITE]);
         let unrelated = saved_card(
@@ -2572,6 +2575,7 @@ async fn only_a_strictly_later_answer_in_the_same_walk_replaces_a_recovered_row(
             &[SITE],
         );
         let fixture = detach_offers(&store, &[old, new, unrelated], None).await;
+        clock.advance_ms(2);
         let first = answer("el_old", ALWAYS, Some(T));
         let second = answer_accepted(&store, "el_next", SITE, Some(time));
         let mut next = vec![
@@ -2609,13 +2613,14 @@ async fn only_a_strictly_later_answer_in_the_same_walk_replaces_a_recovered_row(
 async fn pagination_keeps_order_only_until_the_end_of_the_same_answers_walk() {
     const PORT_ORIGIN: &str = "https://example.com:8443";
     for duplicate in [false, true] {
-        let (store, _) = store_at(T + 2);
+        let (store, clock) = store_at(T);
         let old = saved_card("el_old", PORT_ORIGIN, WebsiteAccessOffer::Full, &[ALWAYS]);
         let next = saved_card("el_next", PORT_ORIGIN, WebsiteAccessOffer::Browse, &[SITE]);
         let script = ScriptedCingulate::new()
             .accept_execution_reports()
             .advertise_answer_uptime();
         let fixture = detach_offers(&store, &[old, next], Some(&script)).await;
+        clock.advance_ms(2);
         let old_answer = answer("el_old", ALWAYS, Some(T));
         let next_answer = answer_accepted(&store, "el_next", SITE, Some(T + 1));
         script
@@ -2656,10 +2661,11 @@ async fn a_held_edit_revalidates_the_replaced_row_ceiling_and_expiry_before_disp
         (WebsiteAccessOffer::Browse, false),
         (WebsiteAccessOffer::Edit, true),
     ] {
-        let (store, clock, uptime) = timed_store_at(T + 2);
+        let (store, clock, uptime) = timed_store_at(T);
         let old = saved_card("el_full", PORT_ORIGIN, WebsiteAccessOffer::Full, &[ALWAYS]);
         let next = saved_card("el_next", PORT_ORIGIN, level, &[SITE]);
         let fixture = detach_offers(&store, &[old, next], None).await;
+        clock.advance_ms(2);
         let approved_full = answer("el_full", ALWAYS, Some(T));
         drain(&fixture, vec![approved_full.clone()]).await;
         let previous = rows(&store).pop().unwrap();
@@ -2938,7 +2944,7 @@ async fn always_on_a_trailing_dot_host_covers_the_page_that_asked() {
             GrantSubject::Domain("example.com".into()),
         ),
     ] {
-        let (store, _clock) = store_at(T + 2);
+        let (store, _) = store_at(T);
         let offer = saved_card("el_always", origin, WebsiteAccessOffer::Browse, &[ALWAYS]);
         let fixture = detach_offers(&store, &[offer], None).await;
         drain(&fixture, vec![answer("el_always", ALWAYS, Some(T))]).await;

@@ -1783,11 +1783,9 @@ fn collect_frames(
     if let Some(reason) = reason {
         unreadable.insert(id.clone(), reason);
     }
-    // Sandboxed documents can have an opaque origin even at an HTTPS URL.
-    // Reads and input both use Chrome's effective origin, not just the URL.
-    let frame_origin = if let Some(security_origin) = frame["securityOrigin"].as_str() {
-        origin(security_origin).unwrap_or_else(|_| "null".into())
-    } else if matches!(url.as_str(), "about:blank" | "about:srcdoc") {
+    // The only origins a frame at this URL can have: the URL's own, the
+    // parent's for a blank or srcdoc frame, or an opaque one ("null").
+    let url_origin = if matches!(url.as_str(), "about:blank" | "about:srcdoc") {
         parent_id
             .as_ref()
             .and_then(|id| frames.iter().find(|frame| &frame.frame_id == id))
@@ -1795,6 +1793,15 @@ fn collect_frames(
             .unwrap_or_else(|| "null".into())
     } else {
         origin(&url).unwrap_or_else(|_| "null".into())
+    };
+    // `securityOrigin` comes from the page's renderer. It can show that a
+    // sandboxed document is opaque, but a compromised renderer could also name
+    // a site the person approved. Treat any other origin as opaque: no site
+    // approval matches "null", so the frame is hidden and the page still reads.
+    let frame_origin = match frame["securityOrigin"].as_str().map(origin) {
+        None => url_origin,
+        Some(Ok(reported)) if reported == url_origin => url_origin,
+        Some(_) => "null".into(),
     };
     frames.push(FrameDocument {
         network: crate::browser::document_network::DocumentNetwork {
@@ -3387,6 +3394,9 @@ async fn capture_attempt(
     let mut zoom_notice = String::new();
     let mut omitted_frames = 0;
     let top_origin = origin(&document.committed.url)?;
+    // `hidden` covers only child frames, so the top document's own connected
+    // address has to be checked separately.
+    let top_peer = context.peer_scope(&top_origin, document.root_network());
     let hidden = frame_privacy::hidden(context, document, grants);
     let mut excluded = BTreeSet::new();
     let mut prompt_page = None;
@@ -3425,14 +3435,8 @@ async fn capture_attempt(
         if records.len() >= crate::snapshot_store::MAX_REFS {
             refs_truncated = true;
         }
-        if !grants.covers(context, &top_origin) {
-            return Err(refusal("landing_site_not_authorized"));
-        }
-        if context.restrict_frames(grants.primary) {
-            let peer = context.peer_scope(&top_origin, document.root_network());
-            if peer != PeerScope::Eligible {
-                return Err(peer.refusal());
-            }
+        if !grants.covers_with_peer(context, &top_origin, top_peer) {
+            return Err(top_peer.refusal());
         }
         let denied = hidden.get(frame.frame_id.as_str()).and_then(Option::as_ref);
         let owner_index = {
@@ -3881,20 +3885,17 @@ async fn capture_attempt(
     if observed.committed != document.committed || observed.interaction != document.interaction {
         return Err(read_again(false));
     }
-    if context.restrict_frames(grants.primary) {
-        let peer = context.peer_scope(&top_origin, observed.root_network());
-        if peer != PeerScope::Eligible {
-            return Err(peer.refusal());
-        }
+    // The permission can end, and the reported address can change, while the
+    // page is being read.
+    let observed_peer = context.peer_scope(&top_origin, observed.root_network());
+    if !grants.covers_with_peer(context, &top_origin, observed_peer) {
+        return Err(observed_peer.refusal());
     }
-    if !grants.covers(context, &top_origin)
-        || !document
-            .frames
-            .iter()
-            .filter(|frame| {
-                frame.parent_id.is_some() && !excluded.contains(frame.frame_id.as_str())
-            })
-            .all(|frame| grants.covers_frame(context, frame))
+    if !document
+        .frames
+        .iter()
+        .filter(|frame| frame.parent_id.is_some() && !excluded.contains(frame.frame_id.as_str()))
+        .all(|frame| grants.covers_frame(context, frame))
     {
         return Err(refusal("frame_tree_changed"));
     }

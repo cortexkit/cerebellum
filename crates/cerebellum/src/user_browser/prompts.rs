@@ -220,11 +220,15 @@ pub(super) async fn probe(
 ) -> Option<Value> {
     document.check_observer(None).ok()?;
     let site = origin(&document.committed.url).ok()?;
-    if !context.granted(
+    // The page is read here before the refused action's own site check runs, so
+    // its connected address has not been checked by anything else yet.
+    let peer = context.peer_scope(&site, document.root_network());
+    if !context.granted_with_peer(
         &site,
         Severity::new(1, false, false),
         &BTreeSet::new(),
         once,
+        peer,
     ) {
         return None;
     }
