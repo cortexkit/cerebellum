@@ -6,6 +6,7 @@
 pub mod app_command;
 pub mod canonical;
 pub mod caps;
+pub mod changes;
 pub mod contacts;
 pub mod cursor;
 pub mod emlx;
