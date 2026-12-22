@@ -320,6 +320,37 @@ impl AppStateSource for MacAppStateSource {
             .map(handle))
     }
 
+    fn has_macos_menu_bar(&self) -> bool {
+        true
+    }
+
+    fn first_child(
+        &self,
+        element: &ElementHandle,
+    ) -> Result<Option<ElementHandle>, ElementActionError> {
+        Ok(cerebellum_macos::element_first_child(retained(element)?)
+            .map_err(action_error)?
+            .map(handle))
+    }
+
+    fn menu_shortcut(&self, item: &ElementHandle) -> Option<super::menu::MenuShortcut> {
+        let shortcut = cerebellum_macos::menu_item_shortcut(retained(item).ok()?)?;
+        Some(super::menu::MenuShortcut {
+            character: shortcut.character,
+            virtual_key: shortcut.virtual_key,
+            glyph: shortcut.glyph,
+            modifiers: shortcut.modifiers,
+        })
+    }
+
+    fn menu_is_open(&self, title: &ElementHandle) -> Option<bool> {
+        cerebellum_macos::element_selected(retained(title).ok()?)
+    }
+
+    fn cancel_menu(&self, menu: &ElementHandle) -> Result<(), ElementActionError> {
+        cerebellum_macos::cancel_element(retained(menu)?).map_err(action_error)
+    }
+
     fn press(&self, element: &ElementHandle) -> Result<(), ElementActionError> {
         cerebellum_macos::press_element(retained(element)?).map_err(action_error)
     }

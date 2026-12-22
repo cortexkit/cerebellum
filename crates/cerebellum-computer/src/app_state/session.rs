@@ -879,6 +879,29 @@ impl AppStateSessions {
             .filter(|_| entry.in_baseline && !entry.refusing)
     }
 
+    /// The label of an element this conversation's reads keep out of their
+    /// text because it is never pressed, so a refusal can name the command.
+    pub fn refused_label(&self, conversation_key: &str, element_id: &str) -> Option<String> {
+        fn find<'a>(nodes: &'a [ObservedNode], id: &str) -> Option<&'a ObservedNode> {
+            nodes.iter().find_map(|node| {
+                if node.element_id.as_deref() == Some(id) {
+                    Some(node)
+                } else {
+                    find(&node.children, id)
+                }
+            })
+        }
+        let (_, number) = parse_element_id(element_id)?;
+        let state = self.lock();
+        let key = state
+            .owners
+            .get(&number)
+            .filter(|key| key.conversation_key == conversation_key)?;
+        let latest = state.sessions.get(key)?.latest.as_ref()?;
+        let node = find(&latest.roots, element_id).filter(|node| node.hazard)?;
+        Some(node.description.label.clone())
+    }
+
     /// Where an element id leads, for the conversation holding it.
     pub fn resolve(&self, conversation_key: &str, element_id: &str) -> ElementResolution {
         let Some((tag, number)) = parse_element_id(element_id) else {

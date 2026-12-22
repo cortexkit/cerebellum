@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cerebellum_computer::app_state::menu::{is_forbidden_menu_command, menu_bar_place};
 use cerebellum_computer::app_state::person::{person_change, PersonChange, Reading, SeenMarks};
 use cerebellum_computer::app_state::render::is_session_ending_title_for;
 use cerebellum_computer::app_state::session::{Adoption, AppStateSessions, SessionRead};
@@ -437,16 +438,39 @@ fn focus_moved_line(source: &dyn AppStateSource, now: &SeenMarks) -> String {
     format!("Focus moved to {element} on its own since your last read.")
 }
 
-fn blocked_menu_item_reply() -> Value {
+/// The refusal for a menu command that is never pressed, whatever was
+/// approved. `title` is the command's own, when it is known.
+fn blocked_menu_item_reply(title: Option<&str>) -> Value {
+    let label = quoted_title(title).map_or_else(
+        || "This menu item".to_owned(),
+        |title| format!("The menu item \"{title}\""),
+    );
     json!({
         "outcome": "blocked_menu_item",
-        "remedy": "this menu item ends or suspends the person's session, or empties the Trash; \
-                   no grant admits pressing it, so ask the person to do it themselves",
+        "remedy": format!(
+            "{label} is in the Apple menu, or it ends or suspends the person's session or empties \
+             the Trash. No approval admits pressing it, so nothing was pressed; the person has to \
+             do it themselves, so ask them"
+        ),
     })
 }
 
-/// The longest element title an `element_disabled` remedy quotes.
-const DISABLED_LABEL_CHARS: usize = 60;
+/// The longest element title a remedy quotes.
+const QUOTED_TITLE_CHARS: usize = 60;
+
+/// An element's title as a remedy quotes it: one line, cut short when long.
+/// `None` when it has none.
+fn quoted_title(title: Option<&str>) -> Option<String> {
+    let title = title
+        .map(cerebellum_computer::app_state::render::one_line)
+        .filter(|title| !title.is_empty())?;
+    Some(if title.chars().count() > QUOTED_TITLE_CHARS {
+        let cut: String = title.chars().take(QUOTED_TITLE_CHARS).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        title
+    })
+}
 
 /// The refusal for a press on an element the application reports disabled.
 /// Nothing was sent. The element is named by its title when it has one, made
@@ -458,17 +482,7 @@ pub(crate) fn element_disabled_reply(
     element_id: &str,
     background: bool,
 ) -> Value {
-    let title = title
-        .map(cerebellum_computer::app_state::render::one_line)
-        .filter(|title| !title.is_empty());
-    let label = match title {
-        Some(title) if title.chars().count() > DISABLED_LABEL_CHARS => {
-            let cut: String = title.chars().take(DISABLED_LABEL_CHARS).collect();
-            format!("{}…", cut.trim_end())
-        }
-        Some(title) => title,
-        None => format!("Element {element_id}"),
-    };
+    let label = quoted_title(title).unwrap_or_else(|| format!("Element {element_id}"));
     let background = if background {
         " A background app's window buttons can stay disabled until the app is active."
     } else {
@@ -1180,58 +1194,20 @@ fn describe_actions(actions: &[String]) -> String {
     described
 }
 
-/// Whether an element, as it is now, is a session-ending menu item. Checked
-/// at press time as well as when the tree is rendered, because a hit test
-/// finds elements no rendered tree showed and a title can change after a read.
-fn is_blocked_menu_item(facts: &ElementFacts, handle: &ElementHandle) -> bool {
-    matches!(facts.role.as_deref(), Some("AXMenuItem" | "AXMenuBarItem"))
-        && facts.title.as_deref().is_some_and(|title| {
-            is_session_ending_title_for(title, handle.uses_windows_menu_titles())
-        })
-}
-
-/// Whether an element is a command of the application's menu bar, directly in
-/// a menu or in a submenu at any depth.
-fn is_menu_bar_command(
+/// Whether an element, as it is now, is a menu command that is never pressed:
+/// one with a session-ending title, anything in the Apple menu, or an item
+/// whose own shortcut the keyboard refuses. Checked at press time as well as
+/// when the tree is rendered, because a hit test finds elements no rendered
+/// tree showed and a title can change after a read.
+fn is_blocked_menu_item(
     source: &dyn AppStateSource,
     facts: &ElementFacts,
     handle: &ElementHandle,
 ) -> bool {
-    /// Far deeper than real menus. It bounds the reads of a malformed tree.
-    const MAX_MENUS: usize = 8;
-    if facts.role.as_deref() != Some("AXMenuItem") {
-        return false;
-    }
-    let owner = |current: &ElementHandle| {
-        let parent = source.element_parent(current).ok()??;
-        let parent_facts = source.element_facts(&parent).ok()?;
-        let same_process = !matches!(
-            (facts.pid, parent_facts.pid),
-            (Some(item), Some(owner)) if item != owner
-        );
-        same_process.then_some((parent, parent_facts.role?))
-    };
-    let mut current = handle.clone();
-    for _ in 0..MAX_MENUS {
-        let Some((menu, role)) = owner(&current) else {
-            return false;
-        };
-        if role != "AXMenu" {
-            return false;
-        }
-        let Some((opener, role)) = owner(&menu) else {
-            return false;
-        };
-        match role.as_str() {
-            // The item that opens a submenu; its own menu comes next.
-            "AXMenuItem" => current = opener,
-            "AXMenuBarItem" => {
-                return owner(&opener).is_some_and(|(_, role)| role == "AXMenuBar");
-            }
-            _ => return false,
-        }
-    }
-    false
+    matches!(facts.role.as_deref(), Some("AXMenuItem" | "AXMenuBarItem"))
+        && (facts.title.as_deref().is_some_and(|title| {
+            is_session_ending_title_for(title, handle.uses_windows_menu_titles())
+        }) || is_forbidden_menu_command(source, facts, handle))
 }
 
 fn press_available(
@@ -1240,8 +1216,8 @@ fn press_available(
     handle: &ElementHandle,
     capability: ComputerCapability,
 ) -> Result<&'static str, Value> {
-    if is_blocked_menu_item(facts, handle) {
-        return Err(blocked_menu_item_reply());
+    if is_blocked_menu_item(source, facts, handle) {
+        return Err(blocked_menu_item_reply(facts.title.as_deref()));
     }
     // On ordinary content AXShowMenu opens a context menu, not the element's
     // primary action. Use it only for controls whose role is to open a menu.
@@ -1269,7 +1245,8 @@ fn press_available(
         && source.reports_screen_geometry()
         && !super::action_effects::has_screen_position(source, handle)
         // Closed menu bar commands have no position but still accept AXPress.
-        && !is_menu_bar_command(source, facts, handle)
+        && !(facts.role.as_deref() == Some("AXMenuItem")
+            && menu_bar_place(source, facts, handle).is_some())
     {
         return Err(json!({
             "outcome": "no_press_action",
@@ -1815,6 +1792,7 @@ pub(crate) fn hit_test(
 
 /// Give a hit element an id in the session so the diff can name it.
 pub(crate) fn adopt(
+    source: &dyn AppStateSource,
     sessions: &AppStateSessions,
     conversation_key: &str,
     grant: &ProcessGrant,
@@ -1822,7 +1800,13 @@ pub(crate) fn adopt(
 ) -> Result<String, Value> {
     match sessions.adopt(conversation_key, grant, handle) {
         Adoption::Numbered(id) => Ok(id),
-        Adoption::Refusing => Err(blocked_menu_item_reply()),
+        Adoption::Refusing => Err(blocked_menu_item_reply(
+            source
+                .element_facts(handle)
+                .ok()
+                .and_then(|facts| facts.title)
+                .as_deref(),
+        )),
         // Still pressable; it just cannot be named in the diff.
         Adoption::Full | Adoption::NoSession => Ok("unnumbered".to_string()),
     }
@@ -2604,7 +2588,11 @@ where
                     process_generation,
                 } => (handle, bundle_identity, pid, process_generation),
                 cerebellum_computer::app_state::session::ElementResolution::Refusing => {
-                    return PressDone::alone(blocked_menu_item_reply())
+                    return PressDone::alone(blocked_menu_item_reply(
+                        sessions
+                            .refused_label(&conversation_key, &element_id)
+                            .as_deref(),
+                    ))
                 }
                 cerebellum_computer::app_state::session::ElementResolution::Stale => {
                     return PressDone::alone(stale_element_reply())
@@ -3314,7 +3302,7 @@ where
                                 Err(another_window())
                             }
                             PointHit::Element(handle) => {
-                                adopt(&sessions, &identity.conversation_key, &grant, &handle)
+                                adopt(source.as_ref(), &sessions, &identity.conversation_key, &grant, &handle)
                                     .map(|id| (id, handle))
                             }
                             PointHit::Nothing => Err(json!({
@@ -3662,6 +3650,8 @@ where
     }
 }
 
+#[path = "fronted_menu.rs"]
+mod fronted_menu;
 #[path = "fronted_press.rs"]
 mod fronted_press;
 use fronted_press::{FrontedEnding, FrontedPress, PressStep};
