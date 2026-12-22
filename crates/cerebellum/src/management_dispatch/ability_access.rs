@@ -2,6 +2,7 @@
 
 mod grant;
 mod listing;
+mod mail_address;
 #[cfg(feature = "test-support")]
 mod packaged;
 
@@ -151,7 +152,12 @@ struct Params<'a> {
 
 struct GrantParams<'a> {
     reach_digest: &'a str,
-    picks: BTreeMap<String, Vec<String>>,
+    picks: RequestedPicks<'a>,
+}
+
+enum RequestedPicks<'a> {
+    Options(BTreeMap<String, Vec<String>>),
+    MailAddress(Option<&'a Value>),
 }
 
 /// One ability of a grant in the `items` form, shaped like the single form.
@@ -207,7 +213,7 @@ impl<'a> Params<'a> {
             ability
         };
         let grant = (method == GRANT)
-            .then(|| GrantParams::parse(params, ""))
+            .then(|| GrantParams::parse(params, "", ability))
             .transpose()?;
         Ok(Self {
             agent_id,
@@ -244,7 +250,7 @@ impl<'a> GrantItem<'a> {
             if !valid_ability(ability) || parsed.iter().any(|seen| seen.ability == ability) {
                 return Err(invalid(path, "invalid_value"));
             }
-            let grant = GrantParams::parse(item, &prefix)?;
+            let grant = GrantParams::parse(item, &prefix, ability)?;
             parsed.push(Self { ability, grant });
         }
         Ok(parsed)
@@ -254,13 +260,21 @@ impl<'a> GrantItem<'a> {
 impl<'a> GrantParams<'a> {
     /// `prefix` is the JSON pointer of the object holding the members: empty
     /// for the single form, `/items/N` for an item.
-    fn parse(params: &'a Map<String, Value>, prefix: &str) -> Result<Self, Value> {
+    fn parse(params: &'a Map<String, Value>, prefix: &str, ability: &str) -> Result<Self, Value> {
         let reach_digest = member(
             params,
             "reach_digest",
             &format!("{prefix}/reach_digest"),
             Value::as_str,
         )?;
+        if ability == cerebellum_ability::package::MAIL_ADDRESS {
+            // Resolve the ability first, so an unknown ability is refused
+            // before its typed address is validated.
+            return Ok(Self {
+                reach_digest,
+                picks: RequestedPicks::MailAddress(params.get("picks")),
+            });
+        }
         let picks_path = format!("{prefix}/picks");
         let picks = member(params, "picks", &picks_path, Value::as_object)?;
         let picks = picks
@@ -282,7 +296,7 @@ impl<'a> GrantParams<'a> {
             .collect::<Result<_, Value>>()?;
         Ok(Self {
             reach_digest,
-            picks,
+            picks: RequestedPicks::Options(picks),
         })
     }
 }
@@ -705,6 +719,13 @@ async fn dispatch(
         let mut result = json!({"state": state(row).as_str()});
         mark_withdrawal(planes, params.agent_id, params.ability, row, &mut result);
         return Ok(Some(json!({"result": result})));
+    }
+    if version.reach.mail_address {
+        return Ok(Some(mail_address::choices(
+            package,
+            &version,
+            grant.row.as_ref(),
+        )));
     }
     let request = match caller {
         Caller::Desktop => PickRequest::DesktopChoices,

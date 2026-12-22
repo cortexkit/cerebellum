@@ -1,6 +1,6 @@
 use super::{
-    catalog_refusal, invalid, pick_refusal, refusal, resolve_local, resolve_named, GrantItem,
-    GrantParams, ResolvedPackage,
+    catalog_refusal, invalid, mail_address, pick_refusal, refusal, resolve_local, resolve_named,
+    GrantItem, GrantParams, RequestedPicks, ResolvedPackage,
 };
 use crate::ability_catalog::reconcile::{self, CatalogIdentity, Reconciler, SelectionError};
 use crate::ability_grants::{
@@ -13,7 +13,7 @@ use crate::management_dispatch::operator_confirmation::{self, Check, Subject};
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
 use cerebellum_ability::package::Package;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 use std::sync::Arc;
 use subc_protocol::Frame;
 use tokio::sync::mpsc;
@@ -43,7 +43,7 @@ struct CheckedItem<'r> {
     ability: &'r str,
     resolved: ResolvedPackage,
     stamp: Stamp,
-    requested: BTreeMap<String, Vec<String>>,
+    requested: RequestedPicks<'r>,
     checked: Checked,
 }
 
@@ -83,10 +83,21 @@ impl Call<'_> {
         if request.reach_digest != version.reach_digest {
             return Err(Some(refusal("ability_changed")));
         }
+        let selections = match &request.picks {
+            RequestedPicks::Options(selections) => selections,
+            RequestedPicks::MailAddress(raw) => {
+                let picks = mail_address::picks(*raw).map_err(Some)?;
+                return Ok(Checked {
+                    version,
+                    picks,
+                    saved,
+                });
+            }
+        };
         let offer = match self.choices(&version, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => {
-                let reason = if request.picks.is_empty() {
+                let reason = if selections.is_empty() {
                     "no_picks"
                 } else {
                     "not_offered"
@@ -95,7 +106,7 @@ impl Call<'_> {
             }
             Err(error) => return Err(pick_refusal(error)),
         };
-        match map_picks(&offer, &request.picks) {
+        match map_picks(&offer, selections) {
             Ok(picks) => Ok(Checked {
                 version,
                 picks,
@@ -112,7 +123,12 @@ impl Call<'_> {
     /// by its title. A batch whose titles don't all fit is refused before
     /// anyone is asked. `Err(None)` means the request stopped during the
     /// confirmation.
-    async fn confirm(&self, subject: Subject<'_>, titles: &[&str]) -> Result<(), Option<Value>> {
+    async fn confirm(
+        &self,
+        subject: Subject<'_>,
+        titles: &[&str],
+        single_address: Option<&str>,
+    ) -> Result<(), Option<Value>> {
         let name = match self.planes.management.ability_fleet_identity() {
             Some(fleet) => fleet.name(subject.agent_id).await,
             None => None,
@@ -126,7 +142,11 @@ impl Call<'_> {
             reply["detail"]["max"] = json!(fits);
             return Err(Some(reply));
         }
-        let summary = summary(titles, name.as_deref());
+        let summary = if let Some(address) = single_address {
+            mail_address::confirmation(titles[0], name.as_deref(), address, CONFIRM_SUMMARY_LIMIT)
+        } else {
+            summary(titles, name.as_deref())
+        };
         match operator_confirmation::confirm(
             self.frame,
             self.writer,
@@ -154,7 +174,7 @@ impl Call<'_> {
             picks,
             saved,
         }: &Checked,
-        requested: &BTreeMap<String, Vec<String>>,
+        requested: &RequestedPicks<'_>,
     ) -> Result<AbilityVersion, Option<Value>> {
         let changed = || Err(Some(refusal("ability_changed")));
         // Rechecking a confirmed request must not clean up rows or publish a
@@ -171,12 +191,17 @@ impl Call<'_> {
         if current.reach_digest != version.reach_digest || current.acts != version.acts {
             return changed();
         }
+        let RequestedPicks::Options(selections) = requested else {
+            // Typed text doesn't come from a changing offer. Only the package
+            // and the address's availability can change during confirmation.
+            return Ok(current);
+        };
         let offer = match self.choices(&current, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => return changed(),
             Err(error) => return Err(pick_refusal(error)),
         };
-        if !map_picks(&offer, requested).is_ok_and(|fresh| fresh == *picks) {
+        if !map_picks(&offer, selections).is_ok_and(|fresh| fresh == *picks) {
             return changed();
         }
         Ok(current)
@@ -233,7 +258,7 @@ impl Call<'_> {
         stamp: Stamp,
         identity: Option<&CatalogIdentity>,
         checked: Checked,
-        requested: &BTreeMap<String, Vec<String>>,
+        requested: &RequestedPicks<'_>,
     ) -> Result<Option<Value>, StoreError> {
         let current = match self.recheck(identity, &checked, requested).await {
             Ok(current) => current,
@@ -252,10 +277,16 @@ impl Call<'_> {
             }
             refused = verify_catalog(catalog, identity, &ability).err();
             refused.is_none()
-        })?;
+        });
         if let Some(error) = refused {
             return Ok(Some(catalog_refusal(error.code())));
         }
+        let committed = match committed {
+            Err(StoreError::AddressTaken { agent_id }) => {
+                return Ok(Some(mail_address::taken(agent_id)));
+            }
+            other => other?,
+        };
         match committed {
             GrantCommit::Saved(change) => {
                 let state = change.state.as_str();
@@ -284,12 +315,22 @@ impl Call<'_> {
             Ok(checked) => checked,
             Err(reply) => return Ok(reply),
         };
+        if let Some(reply) = mail_address::conflict(store, agent_id, &checked.picks)? {
+            return Ok(Some(reply));
+        }
         let ability = checked.version.ability.clone();
         let subject = Subject {
             agent_id,
             abilities: &[&ability],
         };
-        if let Err(reply) = self.confirm(subject, &[title(package)]).await {
+        if let Err(reply) = self
+            .confirm(
+                subject,
+                &[title(package)],
+                checked.picks.mail_address.as_deref(),
+            )
+            .await
+        {
             return Ok(reply);
         }
         let result = self
@@ -318,8 +359,19 @@ impl Call<'_> {
                 };
             let item = match self.check(resolved.package(), snapshot.row, &grant).await {
                 Ok(item) => item,
-                Err(reply) => return Ok(reply.map(|reply| naming(reply, ability))),
+                Err(reply) => {
+                    return Ok(reply.map(|reply| {
+                        if reply["detail"]["reason"] == "address_invalid" {
+                            mail_address::name_in_batch(reply)
+                        } else {
+                            naming(reply, ability)
+                        }
+                    }))
+                }
             };
+            if let Some(reply) = mail_address::conflict(store, agent_id, &item.picks)? {
+                return Ok(Some(mail_address::name_in_batch(reply)));
+            }
             checked.push(CheckedItem {
                 ability,
                 resolved,
@@ -331,14 +383,21 @@ impl Call<'_> {
 
         let titles: Vec<_> = checked
             .iter()
-            .map(|item| title(item.resolved.package()))
+            .map(|item| {
+                let title = title(item.resolved.package());
+                match item.checked.picks.mail_address.as_deref() {
+                    Some(address) => Cow::Owned(mail_address::batch_title(title, address)),
+                    None => Cow::Borrowed(title),
+                }
+            })
             .collect();
+        let titles: Vec<_> = titles.iter().map(|title| title.as_ref()).collect();
         let abilities: Vec<_> = checked.iter().map(|item| item.ability).collect();
         let subject = Subject {
             agent_id,
             abilities: &abilities,
         };
-        if let Err(reply) = self.confirm(subject, &titles).await {
+        if let Err(reply) = self.confirm(subject, &titles, None).await {
             return Ok(reply);
         }
         let result = self.commit_items(store, agent_id, checked).await;
@@ -400,10 +459,18 @@ impl Call<'_> {
                 }
             }
             live && refusals.iter().all(Option::is_none)
-        })?;
+        });
         if !live {
             return Ok(None);
         }
+        let committed = match committed {
+            Err(StoreError::AddressTaken { agent_id }) => {
+                return Ok(Some(mail_address::name_in_batch(mail_address::taken(
+                    agent_id,
+                ))));
+            }
+            other => other?,
+        };
         let Some(changes) = committed else {
             let refused = items
                 .iter()

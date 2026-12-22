@@ -25,6 +25,7 @@ pub use row::{
 };
 pub(crate) use storage::ABILITY_GRANTS_FORMAT;
 
+use cerebellum_ability::mail_address::same_mail_address;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -49,6 +50,9 @@ pub enum StoreError {
     Read(io::Error),
     Malformed(serde_json::Error),
     DuplicatePair,
+    AddressTaken {
+        agent_id: String,
+    },
     /// This computer's id is unknown, so a stored row can't be told apart from
     /// another computer's and can't be removed.
     MachineUnknown,
@@ -63,6 +67,7 @@ impl StoreError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::CatalogCommitting => "unavailable",
+            Self::AddressTaken { .. } => "address_taken",
             _ => "ability_grants_unavailable",
         }
     }
@@ -267,6 +272,41 @@ impl AbilityGrants {
         row.machine_uuid == self.machine_uuid && !state.removal_owed(&row.ability)
     }
 
+    /// Check before asking the operator. The write repeats the check with the
+    /// store locked, since another writer can save while the operator decides.
+    pub(crate) fn mail_address_owner(
+        &self,
+        agent_id: &str,
+        address: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let mut state = self.lock()?;
+        let stored = self.load_locked(&mut state)?;
+        Ok(self
+            .address_rows(&state, &stored)
+            .values()
+            .find(|row| row.agent_id != agent_id && self.owns_mail_address(row, address))
+            .map(|row| row.agent_id.clone()))
+    }
+
+    fn address_rows<'a>(&self, state: &'a ProcessState, stored: &'a Rows) -> &'a Rows {
+        if self.machine_uuid.is_some() {
+            stored
+        } else {
+            state.rows()
+        }
+    }
+
+    fn owns_mail_address(&self, row: &GrantRow, address: &str) -> bool {
+        // Even a row currently shown as off cannot share an address: the disk
+        // reader would reject the whole file, not just the two rows.
+        row.machine_uuid == self.machine_uuid
+            && row
+                .picks
+                .mail_address
+                .as_deref()
+                .is_some_and(|saved| same_mail_address(saved, address))
+    }
+
     /// Rows for one agent on this machine, before checking coverage of a version.
     pub fn rows_for_agent(&self, agent_id: &str) -> Result<Vec<GrantRow>, StoreError> {
         let mut state = self.lock()?;
@@ -377,11 +417,36 @@ impl AbilityGrants {
         mut stored: Rows,
         mut rows: Vec<GrantRow>,
     ) -> Result<Vec<CommittedChange>, StoreError> {
-        let mut publishing = self.grants.publish(state);
         for row in &mut rows {
             row.machine_uuid.clone_from(&self.machine_uuid);
         }
         let pairs: Vec<_> = rows.iter().map(Pair::from).collect();
+        for (pair, row) in pairs.iter().zip(&rows) {
+            if let Some(address) = row.picks.mail_address.as_deref() {
+                let owner = self
+                    .address_rows(state, &stored)
+                    .iter()
+                    .filter(|(pair, _)| !pairs.contains(pair))
+                    .chain(pairs.iter().zip(&rows).filter(|(other, _)| *other != pair))
+                    .map(|(_, row)| row)
+                    .find(|other| self.owns_mail_address(other, address));
+                if let Some(owner) = owner {
+                    if owner.agent_id == row.agent_id {
+                        // Only the Mail Address ability writes an address.
+                        // If another ability's row names one, never write an
+                        // unreadable file or report that another agent owns it.
+                        return Err(StoreError::Write(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "two grants have the same mail address",
+                        )));
+                    }
+                    return Err(StoreError::AddressTaken {
+                        agent_id: owner.agent_id.clone(),
+                    });
+                }
+            }
+        }
+        let mut publishing = self.grants.publish(state);
         let rows = pairs.iter().cloned().zip(rows);
         if self.machine_uuid.is_some() {
             stored.extend(rows);
