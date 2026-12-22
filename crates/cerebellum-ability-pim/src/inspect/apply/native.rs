@@ -7,11 +7,11 @@ use super::{
         contacts::{self, ContactTarget},
         event_kit::{self, EventKitTarget},
         readback::{Lookup, NativeItem},
-        system_zone, BoundScope, ChangeRefusal, ContactsStore, EventStore, InspectResult, Resolved,
-        Token,
+        BoundScope, ChangeRefusal, ContactsStore, EventStore, InspectResult, Resolved, Token,
     },
     Change, ChangeStore, Write,
 };
+use crate::system_zone;
 
 /// Marks these saves in the Contacts change history.
 const TRANSACTION_AUTHOR: &str = "ck-cerebellum-pim";

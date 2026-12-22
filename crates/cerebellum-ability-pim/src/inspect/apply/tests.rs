@@ -37,12 +37,12 @@ impl FakeStore {
 impl ChangeStore for FakeStore {
     type Target<'store> = ();
 
-    fn resolve<'store>(&'store self, _: &Change, _: &BoundScope) -> InspectResult<Resolved<()>> {
+    fn resolve(&self, _: &Change, _: &BoundScope) -> InspectResult<Resolved<()>> {
         self.record("resolve");
         (self.0.resolve)()
     }
 
-    fn save<'store>(&'store self, (): (), write: Write) -> Result<String, SaveError> {
+    fn save(&self, (): (), write: Write) -> Result<String, SaveError> {
         self.record("save");
         (self.0.save)(write)
     }

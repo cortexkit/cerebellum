@@ -9,8 +9,9 @@ the result with a reading from another new store. Two limits remain.
    only if it is still in the state that was read. Another program can still
    change the item between the helper's fetch and its save. For Contacts, the
    last save wins.
-2. **Synced accounts are unverified.** The desk driver exercises real saves only
-   in a local source that syncs with nothing. What iCloud, Google or Exchange
+2. **Synced accounts are unverified.** Automated tests never open a real store.
+   The desk driver, a program a person starts by hand to try real saves, uses
+   only a local source that syncs with nothing. What iCloud, Google or Exchange
    accounts do to a saved item stays unverified, including alerts they add. A
    passing desk run is no proof for them.
 

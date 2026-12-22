@@ -242,7 +242,7 @@ fn read_record<T>(
         .ok_or(ChangeRefusal::ItemUnverifiable)?;
     let linked = match unified_identifier(id) {
         Some(unified) if unified == id => LinkedContacts::AllInScope,
-        // The revision covers only the selected Contacts record. If the
+        // An item's revision is a digest of this one Contacts record. If the
         // unified lookup identifies a different record, the other records
         // must not be fetched or changed under that revision.
         _ => LinkedContacts::Unknown,

@@ -7,8 +7,9 @@
 //! - EventKit and Contacts have no compare-and-save. Another program can still
 //!   change the item between the fetch in this request and its save.
 //! - What iCloud, Google or Exchange accounts do to a saved item, added alerts
-//!   included, is unverified. The desk driver that exercises these saves uses
-//!   only a local source, so a passing desk run is no proof for them.
+//!   included, is unverified. The desk driver, a program a person starts by
+//!   hand to try real saves, uses only a local source that syncs with nothing,
+//!   so a passing run is no proof for those accounts.
 
 use std::time::Instant;
 
