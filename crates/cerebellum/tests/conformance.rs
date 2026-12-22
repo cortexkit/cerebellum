@@ -1174,7 +1174,15 @@ async fn live_module_starts_and_reports_folders_it_cannot_make_private() {
     let mut client = connect_client(&connection).await;
     managed_settings::record_phase("waiting for module registration in the catalog");
     wait_for_cerebellum_catalog(&mut client).await;
-    assert_eq!(private_state_failures(&mut client).await, folders.len());
+    let failures = private_state_failures(&mut client).await;
+    // An elevated user can still make some of them private, so look at the
+    // folders themselves for the number that health must give.
+    let open = folders
+        .iter()
+        .filter(|folder| cortexkit_lease::verify_private(folder).is_err())
+        .count();
+    assert!(open > 0, "the setup must keep a folder from being private");
+    assert_eq!(failures, open);
 
     managed_settings::record_phase("saving a permission");
     let store = FilesystemAgentGrantStorage::production().unwrap();
@@ -1219,14 +1227,14 @@ async fn live_module_starts_with_a_start_lock_it_cannot_make_private() {
     let access = ["/inheritance:r", "/grant:r", &user, "*S-1-1-0:RX"];
     assert!(change_access(&lock, &access));
     if !given {
-        // Giving a file away needs an elevated token. Without one, take the
-        // right to change the access list from the user as the owner instead.
         managed_settings::record_phase(&format!(
-            "{}NOT VERIFIED: a start lock owned by Administrators",
+            "{}NOT VERIFIED: a start lock owned by Administrators, which needs an elevated token",
             managed_settings::DIAGNOSTIC_PREFIX
         ));
-        assert!(change_access(&lock, &["/grant", "*S-1-3-4:RX"]));
     }
+    // An owner may always change the list, and an elevated user counts as one for
+    // a file that belongs to Administrators. This entry takes that right away.
+    assert!(change_access(&lock, &["/grant", "*S-1-3-4:RX"]));
 
     let (mut daemon, connection) = start_live_daemon_with_browser(false, home).await;
     let mut client = connect_client(&connection).await;
