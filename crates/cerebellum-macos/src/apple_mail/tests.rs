@@ -1,8 +1,8 @@
 //! On-wire descriptor fixtures transcribed from Mail.sdef and the Apple Event
 //! Manager record layout. All events are built or decoded locally, never sent.
 
-use super::native::{code, Desc, Ticks};
 use super::*;
+use crate::apple_events::native::{self, code, Desc, Ticks};
 
 const PID: i32 = 172;
 const FIRST: i32 = 13;
@@ -291,15 +291,9 @@ fn full_recipient_reserve_fits_and_timeouts_round_down() {
 #[test]
 fn stale_handles_and_exhausted_windows_do_not_reach_the_issue_notification() {
     // Stale or closed handles and an exhausted window need no process lookup or event.
-    let mail = MailProcess {
-        pid: PID,
-        started: 12,
-    };
+    let mail = MailProcess(RunningProcess::fixture(BUNDLE, PID, 12));
     let mut stale = OutgoingMessage {
-        process: MailProcess {
-            pid: PID,
-            started: 11,
-        },
+        process: MailProcess(RunningProcess::fixture(BUNDLE, PID, 11)),
         id: FIRST,
         gone: false,
     };

@@ -2,23 +2,23 @@
 
 use std::ffi::{c_long, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::MailError;
+use super::events_open;
 
-pub(super) type Code = u32;
-pub(super) const fn code(bytes: &[u8; 4]) -> Code {
+pub(crate) type Code = u32;
+pub(crate) const fn code(bytes: &[u8; 4]) -> Code {
     u32::from_be_bytes(*bytes)
 }
 
-pub(super) const NULL: Code = code(b"null");
-pub(super) const OBJECT: Code = code(b"obj ");
-pub(super) const TYPE: Code = code(b"type");
-pub(super) const ENUM: Code = code(b"enum");
-pub(super) const INTEGER: Code = code(b"long");
-pub(super) const DIRECT: Code = code(b"----");
-pub(super) const NOT_FOUND: i32 = -1701;
+pub(crate) const NULL: Code = code(b"null");
+pub(crate) const OBJECT: Code = code(b"obj ");
+pub(crate) const TYPE: Code = code(b"type");
+pub(crate) const ENUM: Code = code(b"enum");
+pub(crate) const INTEGER: Code = code(b"long");
+pub(crate) const DIRECT: Code = code(b"----");
+pub(crate) const NOT_FOUND: i32 = -1701;
+pub(crate) const SEND_TIMEOUT_STATUS: i32 = -1712;
 
 const WILDCARD: Code = code(b"****");
 const UTF8: Code = code(b"utf8");
@@ -68,21 +68,28 @@ extern "C" {
         out: *mut RawDesc,
     ) -> i16;
     fn AESendMessage(event: *const RawDesc, reply: *mut RawDesc, mode: i32, ticks: c_long) -> i32;
+    fn AEDeterminePermissionToAutomateTarget(
+        target: *const RawDesc,
+        event_class: Code,
+        event_id: Code,
+        ask_user_if_needed: u8,
+    ) -> i32;
 }
 
-/// Closed in every process until its program opens it, so a program that never
-/// does, such as a test, can't send Mail an event whatever code it reaches.
-static EVENTS_OPEN: AtomicBool = AtomicBool::new(false);
-
-pub(super) fn open_events() {
-    EVENTS_OPEN.store(true, Ordering::Release);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendError {
+    Closed,
+    TimedOut,
+    Status(i32),
 }
 
-pub(super) fn events_open() -> bool {
-    EVENTS_OPEN.load(Ordering::Acquire)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyError {
+    Malformed,
+    Status(i32),
 }
 
-pub(super) struct Desc(RawDesc);
+pub(crate) struct Desc(RawDesc);
 
 impl Drop for Desc {
     fn drop(&mut self) {
@@ -113,65 +120,69 @@ impl Desc {
         Ok(out)
     }
 
-    pub(super) fn data(kind: Code, bytes: &[u8]) -> Result<Self, i32> {
+    pub(crate) fn data(kind: Code, bytes: &[u8]) -> Result<Self, i32> {
         // SAFETY: the manager copies exactly `len` initialized bytes.
         Self::output(|out| unsafe {
             AECreateDesc(kind, bytes.as_ptr().cast(), bytes.len() as c_long, out)
         })
     }
 
-    pub(super) fn kind(&self) -> Code {
+    pub(crate) fn kind(&self) -> Code {
         self.0.kind
     }
 
-    pub(super) fn text(value: &str) -> Result<Self, i32> {
+    pub(crate) fn text(value: &str) -> Result<Self, i32> {
         Self::data(UTF8, value.as_bytes())
     }
 
-    pub(super) fn tagged(kind: Code, value: Code) -> Result<Self, i32> {
+    pub(crate) fn tagged(kind: Code, value: Code) -> Result<Self, i32> {
         Self::data(kind, &value.to_ne_bytes())
     }
 
-    pub(super) fn boolean(value: bool) -> Result<Self, i32> {
+    pub(crate) fn boolean(value: bool) -> Result<Self, i32> {
         Self::data(BOOLEAN, &[u8::from(value)])
     }
 
-    pub(super) fn record() -> Result<Self, i32> {
+    pub(crate) fn record() -> Result<Self, i32> {
         // SAFETY: no shared list data is supplied (null pointer, zero length),
         // and out points to an initialized empty descriptor.
         Self::output(|out| unsafe { AECreateList(ptr::null(), 0, 1, out) })
     }
 
-    pub(super) fn coerce(&self, kind: Code) -> Result<Self, i32> {
+    pub(crate) fn coerce(&self, kind: Code) -> Result<Self, i32> {
         // SAFETY: the input is live and the output slot is initialized.
         Self::output(|out| unsafe { AECoerceDesc(&self.0, kind, out) })
     }
 
-    pub(super) fn put(&mut self, key: Code, value: &Self) -> Result<(), i32> {
+    pub(crate) fn put(&mut self, key: Code, value: &Self) -> Result<(), i32> {
         // SAFETY: both descriptors are live; Apple Event Manager copies value into the record.
         status(i32::from(unsafe {
             AEPutParamDesc(&mut self.0, key, &value.0)
         }))
     }
 
-    pub(super) fn get(&self, key: Code) -> Result<Self, i32> {
+    pub(crate) fn get(&self, key: Code) -> Result<Self, i32> {
         // SAFETY: the getter creates a copy and writes it into the initialized out descriptor.
         Self::output(|out| unsafe { AEGetParamDesc(&self.0, key, WILDCARD, out) })
     }
 
     #[cfg(test)]
-    pub(super) fn attribute(&self, key: Code) -> Result<Self, i32> {
+    pub(crate) fn attribute(&self, key: Code) -> Result<Self, i32> {
         // SAFETY: the getter creates an owned copy in the initialized out descriptor.
         Self::output(|out| unsafe { AEGetAttributeDesc(&self.0, key, WILDCARD, out) })
     }
 
-    pub(super) fn event(pid: i32, class: Code, kind: Code) -> Result<Self, i32> {
-        let target = Self::data(code(b"kpid"), &pid.to_ne_bytes())?;
+    fn process_address(pid: i32) -> Result<Self, i32> {
+        Self::data(code(b"kpid"), &pid.to_ne_bytes())
+    }
+
+    pub(crate) fn event(pid: i32, class: Code, kind: Code) -> Result<Self, i32> {
+        let target = Self::process_address(pid)?;
         // SAFETY: target is live; -1 selects an automatic return id; out receives ownership.
         Self::output(|out| unsafe { AECreateAppleEvent(class, kind, &target.0, -1, 0, out) })
     }
 
-    pub(super) fn object(
+    pub(crate) fn object(
         class: Code,
         mut container: Self,
         form: Code,
@@ -183,16 +194,16 @@ impl Desc {
         })
     }
 
-    pub(super) fn send<T>(
+    pub(crate) fn send<T, E: From<SendError>>(
         &self,
         timeout: Ticks,
-        on_issue: impl FnOnce() -> Result<T, MailError>,
-    ) -> Result<Self, MailError> {
-        // Wait for a reply, without requesting interaction, switching layers, reconnecting,
-        // or recording the event in a script recorder.
+        on_issue: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Self, E> {
+        // Wait for a reply without asking the app to interact with the user or
+        // giving it permission to come to the front. Do not reconnect or record the event.
         const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
         if !events_open() {
-            return Err(MailError::EventsClosed);
+            return Err(SendError::Closed.into());
         }
         let mut reply = Self::empty();
         let handoff = on_issue()?;
@@ -200,13 +211,7 @@ impl Desc {
         // asks for a synchronous reply and timeout cannot be zero or an unbounded sentinel.
         let result = unsafe { AESendMessage(&self.0, &mut reply.0, MODE, timeout.0) };
         drop(handoff);
-        status(result).map_err(|status| {
-            if status == -1728 {
-                MailError::ObjectGone
-            } else {
-                MailError::Transport(status)
-            }
-        })?;
+        send_status(result)?;
         Ok(reply)
     }
 
@@ -219,7 +224,7 @@ impl Desc {
         (unsafe { AEGetDescData(&self.0, output.as_mut_ptr().cast(), len) } == 0).then_some(output)
     }
 
-    pub(super) fn as_text(&self) -> Option<String> {
+    pub(crate) fn as_text(&self) -> Option<String> {
         const MAX_TEXT_BYTES: usize = 512 * 1024;
         match self.kind() {
             UTF8 => String::from_utf8(self.bytes(MAX_TEXT_BYTES)?).ok(),
@@ -232,22 +237,22 @@ impl Desc {
         }
     }
 
-    pub(super) fn as_code(&self, kind: Code) -> Option<Code> {
+    pub(crate) fn as_code(&self, kind: Code) -> Option<Code> {
         self.fixed_data(kind).map(Code::from_ne_bytes)
     }
 
-    pub(super) fn fixed_data<const N: usize>(&self, kind: Code) -> Option<[u8; N]> {
+    pub(crate) fn fixed_data<const N: usize>(&self, kind: Code) -> Option<[u8; N]> {
         if self.kind() != kind {
             return None;
         }
         self.bytes(N)?.try_into().ok()
     }
 
-    pub(super) fn as_i32(&self) -> Option<i32> {
+    pub(crate) fn as_i32(&self) -> Option<i32> {
         self.fixed_data(INTEGER).map(i32::from_ne_bytes)
     }
 
-    pub(super) fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self.kind() {
             BOOLEAN => match self.fixed_data(BOOLEAN)? {
                 [0] => Some(false),
@@ -260,7 +265,7 @@ impl Desc {
         }
     }
 
-    pub(super) fn items(&self) -> Option<impl Iterator<Item = Option<Self>> + '_> {
+    pub(crate) fn items(&self) -> Option<impl Iterator<Item = Option<Self>> + '_> {
         if self.kind() != LIST {
             return None;
         }
@@ -277,10 +282,46 @@ impl Desc {
     }
 }
 
-pub(super) struct Ticks(c_long);
+fn send_status(status: i32) -> Result<(), SendError> {
+    match status {
+        0 => Ok(()),
+        SEND_TIMEOUT_STATUS => Err(SendError::TimedOut),
+        n => Err(SendError::Status(n)),
+    }
+}
+
+pub(crate) fn reply_status(reply: &Desc) -> Result<(), ReplyError> {
+    if reply.kind() != code(b"aevt") {
+        return Err(ReplyError::Malformed);
+    }
+    match reply.get(code(b"errn")) {
+        Err(NOT_FOUND) => Ok(()),
+        Ok(number) => match number.as_i32() {
+            Some(0) => Ok(()),
+            Some(n) => Err(ReplyError::Status(n)),
+            None => Err(ReplyError::Malformed),
+        },
+        Err(_) => Err(ReplyError::Malformed),
+    }
+}
+
+pub(super) fn automation_status(pid: i32, deadline: Instant) -> Result<i32, Option<i32>> {
+    if !events_open() {
+        return Err(None);
+    }
+    let target = Desc::process_address(pid).map_err(Some)?;
+    if Instant::now() >= deadline {
+        return Err(None);
+    }
+    // SAFETY: target owns the live process address. Wildcards read the app-wide
+    // permission rather than the permission for a particular event; 0 forbids a prompt.
+    Ok(unsafe { AEDeterminePermissionToAutomateTarget(&target.0, WILDCARD, WILDCARD, 0) })
+}
+
+pub(crate) struct Ticks(c_long);
 
 impl Ticks {
-    pub(super) fn within(timeout: Duration) -> Option<Self> {
+    pub(crate) fn within(timeout: Duration) -> Option<Self> {
         // Apple's timeout units are 1/60 s. Round down so an event can never
         // borrow time from the caller's cleanup window. Zero is not bounded.
         let ticks = c_long::try_from(timeout.as_nanos() * 60 / 1_000_000_000).ok()?;
@@ -288,7 +329,25 @@ impl Ticks {
     }
 
     #[cfg(test)]
-    pub(super) fn count(self) -> c_long {
+    pub(crate) fn count(self) -> c_long {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_send_timeout_is_not_a_reply_timeout_or_another_transport_error() {
+        let mut reply =
+            Desc::event(std::process::id() as i32, code(b"aevt"), code(b"ansr")).unwrap();
+        let error = Desc::data(INTEGER, &(-1712_i32).to_ne_bytes()).unwrap();
+        reply.put(code(b"errn"), &error).unwrap();
+
+        assert_eq!(send_status(-1712), Err(SendError::TimedOut));
+        assert_eq!(reply_status(&reply), Err(ReplyError::Status(-1712)));
+        assert_eq!(send_status(-600), Err(SendError::Status(-600)));
+        assert_eq!(send_status(0), Ok(()));
     }
 }
