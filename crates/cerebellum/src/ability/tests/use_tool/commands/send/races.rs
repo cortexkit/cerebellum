@@ -556,6 +556,45 @@ async fn a_matching_block_waits_for_a_send_approved_once() {
 }
 
 #[tokio::test]
+async fn a_block_waits_for_any_one_recipient_whatever_the_letter_case_of_its_domain() {
+    const TO: &str = r#"{"from":"From@example.net","to":["first@example.org","Other@Example.COM"],"subject":"Subject","body":"Body"}"#;
+    let (fake, paused, release) = pause_before_event(Send);
+    let f = rig_for(&fake, false);
+    add(&f, Effect::Allow).await;
+    let (_writer, mut outgoing) = start(&f, TO).await;
+    tokio::time::timeout(HANG_GUARD, paused.notified())
+        .await
+        .unwrap();
+
+    let mut waiting = Vec::new();
+    for (kind, value, matches) in [
+        ("exact", "first@EXAMPLE.org", true),
+        ("exact", "Other@example.com", true),
+        ("domain", "EXAMPLE.com", true),
+        // The part before the @ keeps its letter case, as for the send itself.
+        ("exact", "other@example.com", false),
+        ("domain", "example.net", false),
+    ] {
+        let recipients = RecipientScope::parse(kind, Some(value)).unwrap();
+        let f = &f;
+        let mut block = Box::pin(async move { add_for(f, Effect::Block, &recipients).await });
+        assert_eq!(
+            poll_once(block.as_mut()).await.is_pending(),
+            matches,
+            "{kind} {value}"
+        );
+        if matches {
+            waiting.push(block);
+        }
+    }
+    release.send(()).unwrap();
+    for block in waiting {
+        tokio::time::timeout(HANG_GUARD, block).await.unwrap();
+    }
+    assert_eq!(receive(&mut outgoing).await.1["result"]["status"], "sent");
+}
+
+#[tokio::test]
 async fn a_grant_withdrawn_while_the_message_is_built_stops_the_next_write() {
     for action in ["create_draft", "send"] {
         for (stage, before) in [
