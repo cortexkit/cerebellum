@@ -1103,9 +1103,12 @@ where
             // Linux already checked permissions against the current session.
             None
         } else {
-            self.permissions
-                .refusal(capability.capability(), &self.serializer.permits)
-                .await
+            Box::pin(self.permissions.refusal(
+                capability.capability(),
+                &self.serializer.permits,
+                &context.cancel,
+            ))
+            .await
         };
         if let Some(reply) = permission_refusal {
             let reply = match capability.0 {

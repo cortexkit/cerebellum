@@ -1,7 +1,10 @@
 //! Only the module's own passive readings have running-image evidence.
 
 use super::{Reading, Row, State};
-use crate::computer_capability::RunningComputerPlane;
+use crate::{
+    computer_capability::RunningComputerPlane,
+    permission_setup::restart::{fresh_grants, Grants},
+};
 use cerebellum_computer::platform::native::{SetupPermission as Need, SetupPermissionStatus};
 use std::{collections::BTreeMap, future::Future};
 
@@ -31,41 +34,63 @@ pub(super) async fn probe(
     plane: Option<&RunningComputerPlane>,
     rows: Vec<Row>,
 ) -> Result<Vec<Reading>, ()> {
-    read(rows, |needs| async move {
-        match plane {
-            Some(plane) => plane.setup_readings(needs).await,
-            None => Ok(needs
-                .into_iter()
-                .map(|need| (need, SetupPermissionStatus::Unknown))
-                .collect()),
-        }
-    })
+    read(
+        rows,
+        |needs| async move {
+            match plane {
+                Some(plane) => plane.setup_readings(needs).await,
+                None => Ok(needs
+                    .into_iter()
+                    .map(|need| (need, SetupPermissionStatus::Unknown))
+                    .collect()),
+            }
+        },
+        || async { fresh_grants(plane?.setup_attribution()?).await },
+    )
     .await
 }
 
-async fn read<F>(rows: Vec<Row>, check: impl FnOnce(Vec<Need>) -> F) -> Result<Vec<Reading>, ()>
+async fn read<F, G>(
+    rows: Vec<Row>,
+    check: impl FnOnce(Vec<Need>) -> F,
+    fresh: impl FnOnce() -> G,
+) -> Result<Vec<Reading>, ()>
 where
     F: Future<Output = Result<BTreeMap<Need, SetupPermissionStatus>, ()>>,
+    G: Future<Output = Option<Grants>>,
 {
     let needs: Vec<_> = rows.iter().copied().filter_map(need).collect();
     let mut readings = if needs.is_empty() {
         BTreeMap::new()
     } else {
-        check(needs).await?
+        check(needs.clone()).await?
+    };
+    if readings.len() != needs.len() || !needs.iter().all(|need| readings.contains_key(need)) {
+        return Err(());
+    }
+    let copy = if readings
+        .values()
+        .any(|status| *status != SetupPermissionStatus::Granted)
+    {
+        fresh().await
+    } else {
+        None
     };
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
+        let (state, relaunch_required) = match need(row) {
+            Some(key) => match readings.remove(&key).ok_or(())? {
+                SetupPermissionStatus::Granted => (State::Granted, Some(false)),
+                _ if copy.is_some_and(|grants| grants.allows(key)) => (State::Granted, Some(true)),
+                running => (state(running), None),
+            },
+            None => (State::Unknown, None),
+        };
         result.push(Reading {
             row,
-            state: match need(row) {
-                Some(key) => state(readings.remove(&key).ok_or(())?),
-                None => State::Unknown,
-            },
-            relaunch_required: None,
+            state,
+            relaunch_required,
         });
-    }
-    if !readings.is_empty() {
-        return Err(());
     }
     Ok(result)
 }
@@ -125,21 +150,25 @@ mod tests {
                 Row::ScreenRecording,
             ],
             |rows| {
-                read(rows, |needs| async move {
-                    assert_eq!(
-                        needs,
-                        [
-                            Need::InputMonitoring,
-                            Need::Accessibility,
-                            Need::ScreenRecording
-                        ]
-                    );
-                    Ok(BTreeMap::from([
-                        (Need::Accessibility, SetupPermissionStatus::Granted),
-                        (Need::ScreenRecording, SetupPermissionStatus::Unknown),
-                        (Need::InputMonitoring, SetupPermissionStatus::NotRequested),
-                    ]))
-                })
+                read(
+                    rows,
+                    |needs| async move {
+                        assert_eq!(
+                            needs,
+                            [
+                                Need::InputMonitoring,
+                                Need::Accessibility,
+                                Need::ScreenRecording
+                            ]
+                        );
+                        Ok(BTreeMap::from([
+                            (Need::Accessibility, SetupPermissionStatus::Granted),
+                            (Need::ScreenRecording, SetupPermissionStatus::Unknown),
+                            (Need::InputMonitoring, SetupPermissionStatus::NotRequested),
+                        ]))
+                    },
+                    || async { None },
+                )
             },
         )
         .await
@@ -149,21 +178,83 @@ mod tests {
             json!({"result":{"rows":[
                 {"feature":"computer-use","permission":"input-monitoring","state":"not_requested"},
                 {"feature":"calendar","permission":"calendars","state":"unknown"},
-                {"feature":"computer-use","permission":"accessibility","state":"granted"},
+                {"feature":"computer-use","permission":"accessibility","state":"granted","relaunch_required":false},
                 {"feature":"computer-use","permission":"screen-recording","state":"unknown"}
             ]}})
         );
         for extra in [false, true] {
-            let result = read(vec![Row::Accessibility], |_| async move {
-                let mut readings = BTreeMap::new();
-                if extra {
-                    readings.insert(Need::Accessibility, SetupPermissionStatus::Granted);
-                    readings.insert(Need::InputMonitoring, SetupPermissionStatus::Denied);
-                }
-                Ok(readings)
-            })
+            let result = read(
+                vec![Row::Accessibility],
+                |_| async move {
+                    let mut readings = BTreeMap::new();
+                    if extra {
+                        readings.insert(Need::Accessibility, SetupPermissionStatus::Granted);
+                        readings.insert(Need::InputMonitoring, SetupPermissionStatus::Denied);
+                    }
+                    Ok(readings)
+                },
+                || async { panic!("a malformed provider reply must not start a copy") },
+            )
             .await;
             assert!(result.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_grant_only_visible_to_the_copy_is_reported_as_pending_restart() {
+        let response = collect_status(
+            vec![
+                Row::Accessibility,
+                Row::ScreenRecording,
+                Row::InputMonitoring,
+            ],
+            |rows| {
+                read(
+                    rows,
+                    |_| async {
+                        Ok(BTreeMap::from([
+                            (Need::Accessibility, SetupPermissionStatus::Denied),
+                            (Need::ScreenRecording, SetupPermissionStatus::Granted),
+                            (Need::InputMonitoring, SetupPermissionStatus::NotRequested),
+                        ]))
+                    },
+                    || async { Grants::decode(b"CP1100\n") },
+                )
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response,
+            json!({"result":{"rows":[
+                {"feature":"computer-use","permission":"accessibility","state":"granted","relaunch_required":true},
+                {"feature":"computer-use","permission":"screen-recording","state":"granted","relaunch_required":false},
+                {"feature":"computer-use","permission":"input-monitoring","state":"not_requested"}
+            ]}})
+        );
+    }
+
+    #[tokio::test]
+    async fn already_granted_rows_do_not_start_a_copy() {
+        let response = collect_status(vec![Row::Accessibility], |rows| {
+            read(
+                rows,
+                |_| async {
+                    Ok(BTreeMap::from([(
+                        Need::Accessibility,
+                        SetupPermissionStatus::Granted,
+                    )]))
+                },
+                || async { panic!("a running grant needs no fresh copy") },
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            response,
+            json!({"result":{"rows":[
+                {"feature":"computer-use","permission":"accessibility","state":"granted","relaunch_required":false}
+            ]}})
+        );
     }
 }
