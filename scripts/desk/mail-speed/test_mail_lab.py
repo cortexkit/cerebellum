@@ -427,14 +427,16 @@ class LabTest(unittest.TestCase):
 
         self.seen("word", ended="stopped", why="make the element: Reply(-1708)")
         self.keep_row("word")
+        pathlib.Path(self.folder, "case-running").write_text("character", encoding="utf-8")
         table = mail_lab.text_table(self.folder)
         self.assertEqual(len([line for line in table if line.endswith("not run")]),
-                         len(mail_lab.TEXT_CASES) - 3)
+                         len(mail_lab.TEXT_CASES) - 4)
         rows = {line.split()[0]: line.split() for line in table if line}
         self.assertEqual(rows["product"][1:], ["yes", "yes", "no", "120", "on", "top", "sent"])
         self.assertEqual(rows["reply-paragraph"][1:], ["yes", "no", "yes", "none", "no", "sent"])
         self.assertEqual(rows["word"][1:6], ["no", "-", "-", "none", "no"])
         self.assertIn("Reply(-1708)", " ".join(rows["word"]))
+        self.assertEqual(rows["character"][-1], "interrupted")
 
     def test_a_saved_draft_is_kept_for_the_probe_and_the_last_one_counts(self):
         name = "product-draft"

@@ -1913,10 +1913,17 @@ def text_table(folder):
         columns % ("form", "arrived", "as a quote", "In-Reply-To", "window ms", "took front", "note")
     ]
     titles = []
+    try:
+        # The run script keeps the name of a case here while the case runs.
+        with open(os.path.join(folder, "case-running"), encoding="utf-8") as file:
+            interrupted = file.read()
+    except OSError:
+        interrupted = None
     for name in TEXT_CASES:
         row = _read_json(os.path.join(folder, "row-%s.json" % name), None)
         if row is None:
-            lines.append(columns % (name, "-", "-", "-", "-", "-", "not run"))
+            note = "interrupted" if name == interrupted else "not run"
+            lines.append(columns % (name, "-", "-", "-", "-", "-", note))
             continue
         window = "?" if row["window_ms"] is None else row["window_ms"] or "none"
         note = row["ended"] + (": " + row["why"] if row["why"] else "")

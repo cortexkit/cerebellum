@@ -10,7 +10,7 @@
 #
 #   --only replies    only how Mail sends a reply
 #   --only text       only the ways of putting a text into a message; this brings
-#                     Finder and Mail to the front and ends after an hour at most
+#                     Finder and Mail to the front and takes 70 minutes at most
 #   --remove-account  remove the made-up account afterwards; without this it stays
 #
 # mail-kit.sh, the probe, its launcher and mail_lab.py must lie next to this
@@ -25,10 +25,10 @@ texts=yes
 # No case of the replies starts after this many minutes of the run.
 minutes=60
 # No case of the texts starts after this many minutes of that part.
-text_minutes=40
+text_minutes=50
 # After this many minutes that part is ended, whatever it is doing. Cleaning up
 # comes on top.
-text_limit=50
+text_limit=60
 texts_started=no
 watchdog=
 # shellcheck source=mail-kit.sh
@@ -177,7 +177,7 @@ run_text_case() {
     # With a window of its own, so that Finder also has the topmost window.
     *) open -a Finder "$scratch" ;;
   esac || note "  the app for the front could not be opened"
-  : >"$scratch/case-running"
+  printf '%s' "$name" >"$scratch/case-running"
   probe text "$name" || note "  Case $name ended without a result"
   rm -f "$scratch/case-running"
   lab text-result "$name" >>"$report" || note "  what the server received could not be read"
