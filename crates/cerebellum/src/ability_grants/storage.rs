@@ -66,6 +66,10 @@ impl Filesystem {
         }
     }
 
+    pub(super) fn platform(&self) -> Platform {
+        self.platform
+    }
+
     pub(super) fn load(&self) -> Result<Rows, StoreError> {
         #[cfg(test)]
         self.loads.fetch_add(1, Ordering::Relaxed);

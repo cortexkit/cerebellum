@@ -19,11 +19,11 @@
 //!
 //! A participant no card matches exactly is offered by its handle.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cerebellum_ability::{
     ids::MAX_ID_BYTES,
-    label::{clean_label, is_label},
+    label::{clean_label, is_address_label},
     page::ScopeChoice,
 };
 
@@ -128,17 +128,36 @@ pub(crate) struct Participant {
     pub(crate) last_date: Option<i64>,
 }
 
-/// "All chats", then one option per distinct address. Keep the latest
-/// activity across all handles for an address when applying the list cap.
-pub(crate) fn choices(names: &ContactNames, participants: Vec<Participant>) -> Vec<ScopeChoice> {
-    let mut activity = HashMap::new();
+/// Whether an address is shown exactly as it is, and so can be offered. A cut
+/// or cleaned address, or one with an invisible character, can look like a
+/// different address even though its hidden id would grant the original.
+fn is_offerable(address: &Address) -> bool {
+    let canonical = address.canonical();
+    is_address_label(canonical) && HANDLE.len() + canonical.len() <= MAX_ID_BYTES
+}
+
+/// "All chats", then one option per distinct address: every address in `saved`
+/// (the ids already granted), whether or not a chat still names it, then the
+/// most recently active ones up to the list cap. The latest activity across all
+/// handles for an address counts.
+pub(crate) fn choices(
+    names: &ContactNames,
+    participants: Vec<Participant>,
+    saved: &[String],
+) -> Vec<ScopeChoice> {
+    let saved: HashSet<_> = saved
+        .iter()
+        .filter_map(|id| id.strip_prefix(HANDLE))
+        .map(Address::parse)
+        .filter(is_offerable)
+        .collect();
+    let mut activity: HashMap<_, _> = saved
+        .iter()
+        .map(|address| (address.clone(), None))
+        .collect();
     for Participant { handle, last_date } in participants {
         let address = Address::parse(&handle);
-        let canonical = address.canonical();
-        // The address must be shown exactly as it is. A cut or cleaned one can
-        // look like a different address, even though its hidden id would grant
-        // the original, so an address that can't be shown is not offered.
-        if !is_label(canonical) || HANDLE.len() + canonical.len() > MAX_ID_BYTES {
+        if !is_offerable(&address) {
             continue;
         }
         let date = activity.entry(address).or_insert(last_date);
@@ -147,8 +166,10 @@ pub(crate) fn choices(names: &ContactNames, participants: Vec<Participant>) -> V
     let mut addresses: Vec<_> = activity.into_iter().collect();
     if addresses.len() > MAX_PEOPLE {
         addresses.sort_unstable_by(|(a, date_a), (b, date_b)| {
-            date_b
-                .cmp(date_a)
+            saved
+                .contains(b)
+                .cmp(&saved.contains(a))
+                .then_with(|| date_b.cmp(date_a))
                 .then_with(|| a.canonical().cmp(b.canonical()))
         });
         addresses.truncate(MAX_PEOPLE);
@@ -220,16 +241,17 @@ impl Rule {
         let mut addresses = HashMap::new();
         for id in ids {
             let handle = id.strip_prefix(HANDLE).ok_or(Unresolved::Stale)?;
-            // A legacy blank pick grants nothing, just like a blank member in
-            // chat.db, but does not invalidate other picks in the same grant.
-            if handle.trim().is_empty() {
+            let address = Address::parse(handle);
+            // A saved address that can't be offered, such as a blank one or
+            // one with an invisible character, grants nothing: the settings
+            // page could not show that it does. Other picks in the same grant
+            // stay valid.
+            if !is_offerable(&address) {
                 continue;
             }
             // Legacy raw spellings can resolve to the same address. Keep the
             // first saved id (in sorted order) as the id covering that address.
-            addresses
-                .entry(Address::parse(handle))
-                .or_insert_with(|| id.clone());
+            addresses.entry(address).or_insert_with(|| id.clone());
         }
         Ok(Self::Addresses(addresses))
     }

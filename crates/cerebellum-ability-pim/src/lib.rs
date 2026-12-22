@@ -130,7 +130,7 @@ impl<F: PimFramework> Store for PimStore<F> {
         )
     }
 
-    fn choices(&mut self, token: Token, _: Instant) -> Result<Vec<ScopeChoice>> {
+    fn choices(&mut self, token: Token, _: &[String], _: Instant) -> Result<Vec<ScopeChoice>> {
         if permission(&self.0, token) != PermissionStatus::Granted {
             return Err(FAILED);
         }
@@ -904,6 +904,7 @@ mod contacts_setup_tests {
                 key: "group".into(),
                 limit: None,
                 cursor: None,
+                saved: Vec::new(),
             },
         );
         assert_eq!(
@@ -1106,7 +1107,7 @@ mod contacts_setup_tests {
             }
             if raw != 3 {
                 assert!(matches!(
-                    store.choices(Token::Contacts, now),
+                    store.choices(Token::Contacts, &[], now),
                     Err(ErrorCode::AbilitySourceFailed)
                 ));
                 assert!(matches!(

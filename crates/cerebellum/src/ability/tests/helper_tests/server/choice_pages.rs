@@ -131,6 +131,7 @@ async fn offer(choices: Vec<ScopeChoice>) -> (Result<Vec<ScopeChoice>, PickError
             Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
             Token::Calendar,
             PickRequest::Grant,
+            Vec::new(),
         )
         .await;
     (result, calls)
@@ -226,6 +227,7 @@ async fn an_account_longer_than_a_label_is_cut_so_the_choice_still_fits_a_page()
             key: "calendar".into(),
             limit: Some(1),
             cursor: None,
+            saved: Vec::new(),
         }],
         Arc::from([choice("a", "Work", Some(account))]),
     )
@@ -266,6 +268,7 @@ fn contacts_choices(key: &str, limit: Option<usize>, cursor: Option<String>) -> 
         key: key.into(),
         limit,
         cursor,
+        saved: Vec::new(),
     }
 }
 

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cerebellum_ability::package::Package;
+use cerebellum_ability::{package::Package, Platform};
 use cerebellum_core::format_floor::{module_directory, DurableFormat};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -160,24 +160,35 @@ impl Pending {
     }
 }
 
-pub(super) struct Records(PathBuf);
+pub(super) struct Records {
+    directory: PathBuf,
+    /// The system whose saved store names the pending record's grant rows use.
+    platform: Platform,
+}
 
 const USE_LEDGER_FILE: &str = "use-ledger.json";
 pub(crate) const USE_LEDGER_FORMAT: DurableFormat = DurableFormat::new("ability-use-ledger", 1);
 
 impl Records {
-    pub(super) fn at_data_home(home: &Path) -> Self {
-        Self(module_directory(home).join("abilities"))
+    pub(super) fn at_data_home(home: &Path, platform: Platform) -> Self {
+        Self {
+            directory: module_directory(home).join("abilities"),
+            platform,
+        }
     }
 
     pub(super) fn load(&self) -> io::Result<(AppliedSnapshot, Option<Pending>)> {
-        let directory = match Directory::open(&self.0, false) {
+        let directory = match Directory::open(&self.directory, false) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
             other => other?,
         };
+        let mut pending: Option<Pending> = read(&directory, PENDING_FILE, PENDING_FORMAT)?;
+        if let Some(effects) = pending.as_mut().and_then(|p| p.committing.as_mut()) {
+            effects.load(self.platform).map_err(io::Error::other)?;
+        }
         Ok((
             read(&directory, APPLIED_FILE, APPLIED_FORMAT)?.unwrap_or_default(),
-            read(&directory, PENDING_FILE, PENDING_FORMAT)?,
+            pending,
         ))
     }
 
@@ -186,11 +197,18 @@ impl Records {
     }
 
     pub(super) fn write_pending(&self, pending: &Pending) -> io::Result<()> {
-        self.write(PENDING_FILE, PENDING_FORMAT, pending)
+        let saved = Pending {
+            committing: pending
+                .committing
+                .as_ref()
+                .map(|effects| effects.saved_form(self.platform)),
+            ..pending.clone()
+        };
+        self.write(PENDING_FILE, PENDING_FORMAT, &saved)
     }
 
     pub(super) fn withdrawn(&self) -> io::Result<std::collections::BTreeSet<GrantPair>> {
-        let directory = match Directory::open(&self.0, false) {
+        let directory = match Directory::open(&self.directory, false) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
             other => other?,
         };
@@ -205,7 +223,7 @@ impl Records {
     }
 
     pub(super) fn use_ledger(&self) -> io::Result<super::reporting::Ledger> {
-        let directory = match Directory::open(&self.0, false) {
+        let directory = match Directory::open(&self.directory, false) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
             other => other?,
         };
@@ -226,7 +244,7 @@ impl Records {
                 "ability installation record exceeds its size limit",
             ));
         }
-        let directory = Directory::open(&self.0, true)?;
+        let directory = Directory::open(&self.directory, true)?;
         let mut nonce = [0; 16];
         getrandom::getrandom(&mut nonce)
             .map_err(|_| io::Error::other("could not name temporary installation record"))?;
@@ -242,7 +260,7 @@ impl Records {
     }
 
     pub(super) fn remove_pending(&self) -> io::Result<()> {
-        let directory = match Directory::open(&self.0, false) {
+        let directory = match Directory::open(&self.directory, false) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             other => other?,
         };

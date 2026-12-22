@@ -1,6 +1,7 @@
+use cerebellum_ability::Platform;
 use serde::{Deserialize, Serialize};
 
-use super::{turn_on::AbilityVersion, AbilityGrants, GrantRow, Pair, StoreError};
+use super::{scope_keys, turn_on::AbilityVersion, AbilityGrants, GrantRow, Pair, StoreError};
 
 pub(crate) use super::Pair as GrantPair;
 
@@ -8,6 +9,28 @@ pub(crate) use super::Pair as GrantPair;
 pub(crate) enum CatalogRowEffect {
     Remove(GrantPair),
     Narrow(Box<GrantRow>),
+}
+
+impl CatalogRowEffect {
+    /// The form an installation record saves: its row is named as in the grant
+    /// file, so no other build reads its picks with another meaning.
+    pub(crate) fn saved_form(&self, platform: Platform) -> Self {
+        match self {
+            Self::Remove(pair) => Self::Remove(pair.clone()),
+            Self::Narrow(row) => {
+                Self::Narrow(Box::new(scope_keys::saved_form(row, platform).into_owned()))
+            }
+        }
+    }
+
+    /// Turn an effect as saved into its in-memory form. A row an older build
+    /// saved under the public name becomes inactive, as in the grant file.
+    pub(crate) fn load(&mut self, platform: Platform) -> Result<(), &'static str> {
+        match self {
+            Self::Remove(_) => Ok(()),
+            Self::Narrow(row) => scope_keys::load(row, platform),
+        }
+    }
 }
 
 impl GrantRow {
@@ -25,6 +48,11 @@ impl GrantRow {
 }
 
 impl AbilityGrants {
+    /// The system whose saved store names this store uses.
+    pub(crate) fn platform(&self) -> Platform {
+        self.storage.platform()
+    }
+
     /// Invalidate issued stamps without reading or changing the saved grants.
     pub(crate) fn invalidate_catalog(&self, matches: impl Fn(&str) -> bool) {
         let Ok(mut state) = self.lock() else {

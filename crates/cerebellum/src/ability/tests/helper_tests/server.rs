@@ -232,7 +232,12 @@ impl Store for TestStore {
         })
     }
 
-    fn choices(&mut self, _: Token, _: Instant) -> Result<Vec<ScopeChoice>, ErrorCode> {
+    fn choices(
+        &mut self,
+        _: Token,
+        _: &[String],
+        _: Instant,
+    ) -> Result<Vec<ScopeChoice>, ErrorCode> {
         self.record("choices");
         Ok(self.choices.to_vec())
     }

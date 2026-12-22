@@ -66,6 +66,11 @@ pub enum Request {
         key: String,
         limit: Option<usize>,
         cursor: Option<String>,
+        /// Ids already saved for this token when they are addresses. The
+        /// listing always includes them, whatever it leaves out to stay
+        /// within its size.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        saved: Vec<String>,
     },
     Call {
         token: Token,

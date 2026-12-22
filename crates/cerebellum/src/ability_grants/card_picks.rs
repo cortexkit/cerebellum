@@ -9,7 +9,7 @@ use cerebellum_ability::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{card_text, card_text::SectionKind, scope_keys, Reach};
+use super::{card_text, card_text::SectionKind, scope_keys, GrantRow, Reach};
 use crate::{
     cingulate_client::desk::DeskSession, terminal_arbiter::TerminalArbiter, AcceptedBindFacts,
     Planes,
@@ -192,6 +192,7 @@ impl OfferedPicks {
                 gate,
                 reach,
                 PickRequest::AttendedCall,
+                None,
                 installed_name,
             )
             .await
@@ -201,18 +202,21 @@ impl OfferedPicks {
     /// Build an offer for an authorized settings operation. Attended calls
     /// use `read_attended_miss` to check the peer before reading any stores.
     /// Match installed app names by full identity, not just the app title.
+    /// `saved` is this agent's grant, if any: the addresses it picked are
+    /// offered even when the store would leave them out of its listing.
     pub async fn read(
         planes: &Planes,
         facts: &AcceptedBindFacts,
         gate: Arc<TerminalArbiter>,
         reach: &Reach,
         request: PickRequest,
+        saved: Option<&GrantRow>,
         installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
     ) -> Result<Self, PickError> {
         if request == PickRequest::AttendedCall {
             return Err(PickError::CardUnsupported);
         }
-        Self::read_from_source(planes, facts, gate, reach, request, installed_name).await
+        Self::read_from_source(planes, facts, gate, reach, request, saved, installed_name).await
     }
 
     async fn read_from_source(
@@ -221,6 +225,7 @@ impl OfferedPicks {
         gate: Arc<TerminalArbiter>,
         reach: &Reach,
         request: PickRequest,
+        saved: Option<&GrantRow>,
         installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
     ) -> Result<Self, PickError> {
         if gate.gate.stopped() {
@@ -234,6 +239,7 @@ impl OfferedPicks {
         };
         let result = build(reach, plane.platform, surface, installed_name, |token| {
             let gate = gate.clone();
+            let saved = saved_addresses(saved, reach, token);
             async move {
                 match surface {
                     Surface::Card => {
@@ -243,7 +249,7 @@ impl OfferedPicks {
                     }
                     Surface::Settings => {
                         plane
-                            .offer_choices(&planes.browser, facts, gate, token, request)
+                            .offer_choices(&planes.browser, facts, gate, token, request, saved)
                             .await
                     }
                 }
@@ -255,6 +261,18 @@ impl OfferedPicks {
         }
         result
     }
+}
+
+/// The addresses a saved grant picked for `token`, if its picks are addresses.
+/// A pick saved with an earlier meaning is not one.
+fn saved_addresses(saved: Option<&GrantRow>, reach: &Reach, token: Token) -> Vec<String> {
+    let (Some(row), Some(all)) = (saved, token.info().scope_check.covering_id()) else {
+        return Vec::new();
+    };
+    row.preselected_picks(reach, |_, id| id != all)
+        .stores
+        .remove(token.as_str())
+        .unwrap_or_default()
 }
 
 // Store ids may be too long or use characters Cingulate refuses. Both the
@@ -487,11 +505,17 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             SectionKind::Store(token),
             shape,
             choices.into_iter().zip(labels).map(|(choice, label)| {
+                // The labels are settled first: this line is the same for
+                // every unmatched address, so it tells none of them apart.
+                let unmatched = covering.is_some_and(|all| choice.id != all);
+                let detail = choice
+                    .detail
+                    .or_else(|| unmatched.then(|| card_text::NOT_IN_CONTACTS.to_owned()));
                 (
                     PickOption {
                         id: store_option_id(token, platform, &choice.id),
                         label,
-                        detail: choice.detail,
+                        detail,
                     },
                     Target::Store {
                         token,
