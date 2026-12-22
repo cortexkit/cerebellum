@@ -26,7 +26,10 @@ export function start(chrome) {
   const tabs = new AgentTabs(chrome, (tabId, record) => {
     peers.withdraw(tabId);
     agent?.withdraw(tabId, record);
-  }, tabId => epochs.install(tabId));
+  }, tabId => epochs.install(tabId), (removedId, record, addedId) => {
+    peers.withdraw(removedId);
+    agent?.replace(addedId, removedId, record);
+  });
   const peers = new DocumentPeers(chrome, tabs);
   peers.listen();
   const epochs = new InteractionEpochs(chrome, tabs);

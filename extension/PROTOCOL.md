@@ -151,7 +151,18 @@ the extension cannot store its load count or a new handle, it mints none and
 refuses with `extension_error`; an agent-opened tab that Chrome won't ungroup on
 close keeps its group and gets a new handle, or leaves custody if none can be
 stored. Lookup is by exact match only.
-Revision 34 and earlier minted UUIDs. Status lists only this route's
+Revision 34 and earlier minted UUIDs.
+
+Chrome can give an open tab a new id. It does so when it discards a background
+tab to save memory. The handle, the kind (handed or opened) and the claim then
+move to the new id, once Chrome confirms that it is in a recorded group;
+otherwise the tab is withdrawn. Everything about the old page ends: an action in
+progress, its debugger attachment, and saved reads. A read of a discarded tab
+first loads it in the background. A tab replaced while no worker ran is adopted
+as an unclaimed handed tab with a new handle, because the stored record names
+only its old id.
+
+Status lists only this route's
 claims and unclaimed handed tabs, not another route's claims or unclaimed
 agent-opened tabs. From revision 39, `site` is the host of the tab's page as
 Chrome spells it, with the port if it isn't the default one, such as `github.com`

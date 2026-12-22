@@ -74,11 +74,13 @@ export class BrowserEvents {
       for (const [windowId, active] of this.activeTabs) if (active === tabId) this.activeTabs.delete(windowId);
     });
     this.chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
-      // Prerender activation can replace a tab without an onRemoved event.
-      // Revoke the old identity and its plan before adopting eligible members.
+      // Chrome replaces a tab without an onRemoved event. A recorded tab keeps
+      // its handle and claim under the new id. Otherwise revoke the old
+      // identity and its plan before adopting eligible members.
       if (this.agent.isGroupHintTab(removedTabId) || this.agent.isGroupHintTab(addedTabId)) this.tabs.membershipHint();
-      this.tabs.withdraw(removedTabId);
       for (const [windowId, active] of this.activeTabs) if (active === removedTabId) this.activeTabs.delete(windowId);
+      if (this.tabs.replace(addedTabId, removedTabId, id => this.agent.claims.has(id), "tabs.onReplaced")) return;
+      this.tabs.withdraw(removedTabId);
       void this.tabs.reconcile("tabs.onReplaced").catch(error => this.handoverFailed(removedTabId, error));
     });
     this.chrome.tabGroups.onRemoved.addListener(({ id }) => {

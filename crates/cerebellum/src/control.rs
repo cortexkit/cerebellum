@@ -661,6 +661,10 @@ async fn send_principal_denied(
 ///   `userBrowserDisconnectedAtMs`, the wall-clock milliseconds of the latest
 ///   of each or `null`; and `userBrowserLastDisconnectReason`, one word from
 ///   [`user_browser_bridge::DISCONNECT_REASONS`] for the latest end or `null`;
+/// - `userBrowserClaimReleases`, how many Goodbyes to the extension released a
+///   tab claim, `userBrowserClaimReleasedAtMs`, the wall-clock milliseconds of
+///   the latest or `null`, and `userBrowserLastClaimReleaseReason`, one word
+///   from [`user_browser_bridge::CLAIM_RELEASE_REASONS`] or `null`;
 /// - `sigtermListener`, whether SIGTERM will run the module's teardown or
 ///   just end the process (see [`sigterm_listener_state`]);
 /// - `computerGrantStore`, whether the operator's "always allow" app grants are

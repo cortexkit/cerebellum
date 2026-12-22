@@ -34,7 +34,7 @@ use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::snapshot_store::{BackendNodeIdentity, CommittedDocument, FrameDocument};
 use crate::tool_provider::argument_check::matches_schema;
 use crate::user_browser_bridge::{
-    ActionOutcome, DispatchFence, Route, Terminal, UserBrowserBridge,
+    ActionOutcome, ClaimRelease, DispatchFence, Route, Terminal, UserBrowserBridge,
 };
 use crate::{AcceptedBindFacts, CancelHandle, Planes};
 
@@ -524,9 +524,12 @@ impl UserBrowser {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn release(&self, route: Route) {
+    /// Whether `route` held any claim.
+    pub(crate) fn release(&self, route: Route) -> bool {
         let mut state = self.state();
+        let before = state.claims.len();
         state.claims.retain(|_, owner| **owner != route);
+        let released = state.claims.len() < before;
         let claimed: BTreeSet<_> = state.claims.keys().cloned().collect();
         state.prompts.retain(|tab, _| claimed.contains(tab));
         state.unobserved_blank.retain(|tab| claimed.contains(tab));
@@ -536,11 +539,12 @@ impl UserBrowser {
             .retain(|_, snapshot| snapshot.route != route);
         let retained: BTreeSet<_> = state.snapshots.keys().cloned().collect();
         state.snapshot_order.retain(|id| retained.contains(id));
+        released
     }
 
-    pub(crate) fn end_route(&self, route: Route) {
+    pub(crate) fn end_route(&self, route: Route) -> bool {
         self.mark_ended(route);
-        self.release(route);
+        self.release(route)
     }
 
     pub(crate) fn disconnect(&self) {
@@ -819,6 +823,11 @@ fn refusal(reason: &str) -> Value {
     }
     reply
 }
+
+/// The extension knows no tab under this handle, which says nothing about the
+/// tab itself: a tab gets a new handle, or none, when its claim ends. `status`
+/// lists only handed-over tabs, so a tab the agent opened needs another way back.
+const UNKNOWN_TAB_REMEDY: &str = "This handle is no longer valid, but the tab may still be open. Call status: use claim_tab with the handle of a listed tab. A tab you opened with open_tab isn't listed once your claim on it has ended; open its page again with open_tab, or ask the person to hand the tab over to you.";
 
 fn type_field_refusal(record: &NonTypeClassificationRecord) -> Option<Value> {
     let reason_code = crate::classification::type_field_reason(record)?;
@@ -1535,6 +1544,9 @@ fn decode_invocation(
     }
     if reply["reason"] == "state_changed_by_person" {
         reply["remedy"] = json!("read again");
+    }
+    if reply["reason"] == "unknown_tab" {
+        reply["remedy"] = json!(UNKNOWN_TAB_REMEDY);
     }
     Err(reply)
 }
@@ -2946,7 +2958,7 @@ async fn serve_inner(
         if action == "claim_tab" {
             let tab = args["tab"].as_str().expect("validated tab");
             if let Some(stale) = target.stale_claim(tab, route, &planes.routes) {
-                bridge.goodbye(stale);
+                bridge.goodbye(stale, ClaimRelease::IdleTakeover);
             }
             if target
                 .state()
