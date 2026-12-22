@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -225,7 +226,7 @@ fn permission_denial_corrupt_bytes_and_future_format_fail_closed() {
         (br#"{"format":2,"rows":[]}"#.to_vec(), None),
     ] {
         home.seed(&bytes);
-        store.storage.fault = fault;
+        store.grants.storage_mut().fault = fault;
         let error = store.snapshot(AGENT, ABILITY).unwrap_err();
         match error {
             StoreError::Read(ref error) => {
@@ -256,7 +257,7 @@ fn write_or_rename_failure_leaves_rows_bytes_generations_and_changes_alone() {
         let contents = fs::read(home.path()).unwrap();
         let mut updated = row();
         updated.granted_at_ms = 9;
-        store.storage.fault = Some(fault);
+        store.grants.storage_mut().fault = Some(fault);
 
         for error in [
             store.compare_and_write(updated, before.stamp).unwrap_err(),
@@ -475,7 +476,7 @@ fn every_grant_writer_and_unreadable_store_advances_the_launch_publication_count
     let mut store = AbilityGrants::in_memory();
     let mut last = 0;
     let mut advanced = |store: &AbilityGrants, what: &str| {
-        let now = *store.publications.lock().unwrap();
+        let now = store.grants.publication().unwrap();
         assert!(now > last, "{what} did not count as a publication");
         last = now;
     };
@@ -491,7 +492,7 @@ fn every_grant_writer_and_unreadable_store_advances_the_launch_publication_count
     advanced(&store, "revoke");
     remove_ability(&store).unwrap();
     advanced(&store, "removal");
-    store.storage.fault = Some(Fault::Read);
+    store.grants.storage_mut().fault = Some(Fault::Read);
     assert!(store.snapshot(AGENT, ABILITY).is_err());
     advanced(&store, "an unreadable store");
 }

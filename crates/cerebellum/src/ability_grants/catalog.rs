@@ -31,15 +31,14 @@ impl AbilityGrants {
             // A poisoned store has already signaled its invocations and refuses rechecks.
             return;
         };
-        let _publishing = self.publishing();
-        let affected: Vec<_> = state
-            .generations
-            .keys()
+        let mut publishing = self.grants.publish(&mut state);
+        let affected: Vec<_> = publishing
+            .tracked()
             .filter(|pair| matches(&pair.ability))
             .cloned()
             .collect();
         for pair in affected {
-            state.bump(pair);
+            publishing.bump(pair);
         }
     }
 
@@ -53,7 +52,7 @@ impl AbilityGrants {
         let rows = if self.machine_uuid.is_some() {
             &stored
         } else {
-            &state.rows
+            state.rows()
         };
         plan(
             rows.values()
@@ -73,15 +72,15 @@ impl AbilityGrants {
             return Ok(());
         }
         let mut state = self.lock()?;
-        if state.catalog_commit.as_deref() == Some(commit_id) {
+        if state.catalog_commit() == Some(commit_id) {
             return Ok(());
         }
         let mut stored = self.load_locked(&mut state)?;
-        let _publishing = self.publishing();
+        let mut publishing = self.grants.publish(&mut state);
         let rows = if self.machine_uuid.is_some() {
             &mut stored
         } else {
-            &mut state.rows
+            publishing.rows_mut()
         };
         let mut affected = Vec::new();
         let mut changed = false;
@@ -110,15 +109,15 @@ impl AbilityGrants {
             }
         }
         if self.machine_uuid.is_some() && changed {
-            if let Err(error) = self.storage.save(&stored) {
-                state.signal_invocations(|pair| affected.contains(pair));
+            if let Err(error) = publishing.save(&stored) {
+                publishing.signal_invocations(|pair| affected.contains(pair));
                 return Err(error);
             }
         }
         for pair in affected {
-            state.bump(pair);
+            publishing.bump(pair);
         }
-        state.catalog_commit = Some(commit_id.into());
+        publishing.record_catalog_commit(commit_id);
         Ok(())
     }
 }

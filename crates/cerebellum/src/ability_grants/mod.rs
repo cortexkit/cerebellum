@@ -5,6 +5,7 @@ pub mod card_text;
 mod catalog;
 mod coverage;
 pub(crate) mod invocation;
+mod publication;
 mod removal;
 mod row;
 mod storage;
@@ -20,11 +21,12 @@ pub use removal::{MissingAbility, NamedResolution};
 pub use row::{AppReach, GrantRow, LinuxIdentity, MacosIdentity, Picks, Reach, WindowsIdentity};
 pub(crate) use storage::ABILITY_GRANTS_FORMAT;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, Weak};
 
+use publication::{GrantCell, ProcessState, Publishing};
 use storage::Filesystem;
 
 pub const STORE_FILE: &str = "ability-grants.json";
@@ -135,95 +137,25 @@ impl CommittedChange {
     }
 }
 
-#[derive(Default)]
-struct ProcessState {
-    rows: Rows,
-    generations: BTreeMap<Pair, u64>,
-    removal_epochs: BTreeMap<String, u64>,
-    removal_owed: BTreeMap<String, BTreeSet<String>>,
-    offers: turn_on::Offers,
-    invocations: BTreeMap<Pair, Vec<Weak<tokio::sync::Notify>>>,
-    catalog_commit: Option<String>,
-}
-
-impl ProcessState {
-    fn stamp(&self, pair: &Pair) -> Stamp {
-        Stamp {
-            generation: self.generations.get(pair).copied().unwrap_or_default(),
-            removal_epoch: self
-                .removal_epochs
-                .get(&pair.ability)
-                .copied()
-                .unwrap_or_default(),
-        }
-    }
-
-    fn bump(&mut self, pair: Pair) {
-        let generation = self.generations.entry(pair.clone()).or_default();
-        *generation = generation.wrapping_add(1);
-        self.signal_invocations(|key| key == &pair);
-    }
-
-    fn signal_invocations(&mut self, matches: impl Fn(&Pair) -> bool) {
-        self.invocations.retain(|pair, signals| {
-            signals.retain(|signal| {
-                let Some(signal) = signal.upgrade() else {
-                    return false;
-                };
-                if matches(pair) {
-                    signal.notify_waiters();
-                }
-                true
-            });
-            !signals.is_empty()
-        });
-    }
-}
-
 /// The lock serializes reading the current file, comparing stamps and committing
 /// mutations. Keep one store per process. No event transport runs under the lock.
 pub struct AbilityGrants {
-    storage: Filesystem,
+    grants: GrantCell,
     machine_uuid: Option<String>,
-    process: Mutex<ProcessState>,
     filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
-    /// Counts grant publications, so a launch's final admission can tell,
-    /// without waiting for `process`, whether any grant changed since its full
-    /// check. A writer takes it after `process`, through `publishing`, from
-    /// before its durable change until the in-memory change is made. Ordinary
-    /// readers never take it.
-    publications: Mutex<u64>,
-    #[cfg(test)]
-    pause_publication: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
-}
-
-/// Advances the publication count when dropped, after the writer's
-/// in-memory change. A failed write advances it too.
-struct Publishing<'a>(MutexGuard<'a, u64>);
-
-impl Drop for Publishing<'_> {
-    fn drop(&mut self) {
-        *self.0 = self.0.wrapping_add(1);
-    }
 }
 
 impl AbilityGrants {
     #[cfg(test)]
     pub(crate) fn load_count(&self) -> u64 {
-        self.storage
-            .loads
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.grants.load_count()
     }
 
     pub(crate) fn in_memory() -> Self {
         Self {
-            storage: Filesystem::in_memory(),
+            grants: GrantCell::new(Filesystem::in_memory()),
             machine_uuid: None,
-            process: Mutex::default(),
             filings: Mutex::default(),
-            publications: Mutex::default(),
-            #[cfg(test)]
-            pause_publication: Mutex::default(),
         }
     }
 
@@ -231,13 +163,9 @@ impl AbilityGrants {
         let path = cerebellum_core::journal::journal_data_path(STORE_FILE)
             .map_err(|_| StoreError::DataHomeUnavailable)?;
         Ok(Self {
-            storage: Filesystem::new(path),
+            grants: GrantCell::new(Filesystem::new(path)),
             machine_uuid: crate::computer_grants::this_machine_uuid(),
-            process: Mutex::default(),
             filings: Mutex::default(),
-            publications: Mutex::default(),
-            #[cfg(test)]
-            pause_publication: Mutex::default(),
         })
     }
 
@@ -250,13 +178,9 @@ impl AbilityGrants {
             .join("journal")
             .join(STORE_FILE);
         Self {
-            storage: Filesystem::new(path),
+            grants: GrantCell::new(Filesystem::new(path)),
             machine_uuid,
-            process: Mutex::default(),
             filings: Mutex::default(),
-            publications: Mutex::default(),
-            #[cfg(test)]
-            pause_publication: Mutex::default(),
         }
     }
 
@@ -281,7 +205,7 @@ impl AbilityGrants {
         let snapshot = self.snapshot_locked(state, stored, pair);
         // Track the pair before its caller can bind an invocation to this stamp.
         if snapshot.row.is_some() {
-            state.generations.entry(pair.clone()).or_default();
+            state.track(pair);
         }
         snapshot
     }
@@ -294,7 +218,7 @@ impl AbilityGrants {
         let rows = if self.machine_uuid.is_some() {
             stored
         } else {
-            &state.rows
+            state.rows()
         };
         Snapshot {
             row: rows
@@ -306,7 +230,7 @@ impl AbilityGrants {
     }
 
     fn row_is_usable(&self, state: &ProcessState, row: &GrantRow) -> bool {
-        row.machine_uuid == self.machine_uuid && !state.removal_owed.contains_key(&row.ability)
+        row.machine_uuid == self.machine_uuid && !state.removal_owed(&row.ability)
     }
 
     /// Rows for one agent on this machine, before checking coverage of a version.
@@ -316,7 +240,7 @@ impl AbilityGrants {
         let rows = if self.machine_uuid.is_some() {
             &stored
         } else {
-            &state.rows
+            state.rows()
         };
         Ok(rows
             .values()
@@ -373,21 +297,21 @@ impl AbilityGrants {
     ) -> Result<Option<CommittedChange>, StoreError> {
         let mut stored = self.load_locked(state)?;
         let pair = Pair::from(&row);
-        if state.removal_owed.contains_key(&pair.ability) {
+        if state.removal_owed(&pair.ability) {
             return Err(StoreError::RemovalOwed);
         }
         if state.stamp(&pair) != expected {
             return Ok(None);
         }
-        let _publishing = self.publishing();
+        let mut publishing = self.grants.publish(state);
         row.machine_uuid.clone_from(&self.machine_uuid);
         if self.machine_uuid.is_some() {
             stored.insert(pair.clone(), row);
-            self.save_pair_locked(state, &pair, &stored)?;
+            Self::save_pair(&mut publishing, &pair, &stored)?;
         } else {
-            state.rows.insert(pair.clone(), row);
+            publishing.rows_mut().insert(pair.clone(), row);
         }
-        state.bump(pair.clone());
+        publishing.bump(pair.clone());
         Ok(Some(CommittedChange::new(
             pair,
             AccessState::Granted,
@@ -415,23 +339,23 @@ impl AbilityGrants {
         stored: &mut Rows,
         pair: Pair,
     ) -> Result<Option<CommittedChange>, StoreError> {
-        if state.removal_owed.contains_key(&pair.ability) {
+        if state.removal_owed(&pair.ability) {
             return Err(StoreError::RemovalOwed);
         }
-        let _publishing = self.publishing();
+        let mut publishing = self.grants.publish(state);
         let removed = if self.machine_uuid.is_some() {
             let belongs_here = stored
                 .get(&pair)
                 .is_some_and(|row| row.machine_uuid == self.machine_uuid);
             if belongs_here {
                 stored.remove(&pair);
-                self.save_pair_locked(state, &pair, stored)?;
+                Self::save_pair(&mut publishing, &pair, stored)?;
             }
             belongs_here
         } else {
-            state.rows.remove(&pair).is_some()
+            publishing.rows_mut().remove(&pair).is_some()
         };
-        state.bump(pair.clone());
+        publishing.bump(pair.clone());
         if !removed && stored.contains_key(&pair) {
             return Ok(None);
         }
@@ -439,48 +363,21 @@ impl AbilityGrants {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, ProcessState>, StoreError> {
-        self.process.lock().map_err(|mut poisoned| {
-            poisoned.get_mut().signal_invocations(|_| true);
-            drop(self.publishing());
-            StoreError::Poisoned
-        })
-    }
-
-    /// Excludes a launch's final admission until the returned value is
-    /// dropped, then advances the publication count. Writers take it while
-    /// holding `process`, after any read and before their durable change, and
-    /// keep it until their in-memory change is made. Never take it twice on
-    /// one thread: the helpers a writer shares do not take it themselves.
-    fn publishing(&self) -> Publishing<'_> {
-        let count = self
-            .publications
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        #[cfg(test)]
-        if let Some((started, release)) = self.pause_publication.lock().unwrap().take() {
-            let _ = started.send(());
-            let _ = release.recv();
-        }
-        Publishing(count)
+        self.grants.lock()
     }
 
     fn load_locked(&self, state: &mut ProcessState) -> Result<Rows, StoreError> {
-        self.storage.load().inspect_err(|_| {
-            // Unreadable bytes invalidate the file, not just the requested pair.
-            state.signal_invocations(|_| true);
-            drop(self.publishing());
-        })
+        self.grants.load(state)
     }
 
-    fn save_pair_locked(
-        &self,
-        state: &mut ProcessState,
+    fn save_pair(
+        publishing: &mut Publishing<'_>,
         pair: &Pair,
         rows: &Rows,
     ) -> Result<(), StoreError> {
-        self.storage.save(rows).inspect_err(|_| {
+        publishing.save(rows).inspect_err(|_| {
             // The waiter rechecks the old authority; a failed write did not change it.
-            state.signal_invocations(|key| key == pair);
+            publishing.signal_invocations(|key| key == pair);
         })
     }
 }

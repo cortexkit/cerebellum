@@ -134,7 +134,7 @@ impl InvocationGuard {
     /// `hold_final`. `None` if the count is poisoned.
     #[cfg(any(windows, test))]
     pub(crate) fn launch_publication(&self) -> Option<u64> {
-        self.store.publications.lock().ok().map(|count| *count)
+        self.store.grants.publication()
     }
 
     /// The last admission step for a launch after `check` succeeded. The
@@ -146,8 +146,8 @@ impl InvocationGuard {
     /// until the returned value is dropped.
     #[cfg(any(windows, test))]
     pub(crate) fn hold_final(&self, publication: u64) -> Option<impl Sized + '_> {
-        let count = self.store.publications.try_lock().ok()?;
-        (*count == publication && self.lifetime_open()).then_some(count)
+        let held = self.store.grants.exclude_writers(publication)?;
+        self.lifetime_open().then_some(held)
     }
 
     /// `check_lifetime` without recording or announcing a cancellation.
@@ -192,7 +192,7 @@ impl AbilityGrants {
     /// Lets a test read-lock the store, as an ordinary reader does, while a
     /// launch makes its final check.
     pub(crate) fn hold_process_for_test(&self) -> impl Sized + '_ {
-        self.process.lock().unwrap()
+        self.lock().unwrap()
     }
 
     /// The next publication signals `started` once it holds the publication
@@ -202,7 +202,7 @@ impl AbilityGrants {
     ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (started, in_publication) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
-        *self.pause_publication.lock().unwrap() = Some((started, released));
+        self.grants.pause_next_publication(started, released);
         (in_publication, release)
     }
 }

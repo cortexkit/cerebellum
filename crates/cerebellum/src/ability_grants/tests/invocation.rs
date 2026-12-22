@@ -72,7 +72,7 @@ async fn failed_revoke_keeps_the_slot_live_but_failed_removal_aborts_it() {
     let home = DataHome::new();
     let mut store = home.store(Some(MACHINE));
     save(&store, row());
-    store.storage.fault = Some(Fault::Rename);
+    store.grants.storage_mut().fault = Some(Fault::Rename);
     let store = Arc::new(store);
     let guard = bind(&store, None, None);
     let (release, held) = oneshot::channel::<()>();
@@ -108,7 +108,7 @@ async fn failed_revoke_does_not_replace_the_held_plane_result() {
     let home = DataHome::new();
     let mut store = home.store(Some(MACHINE));
     save(&store, row());
-    store.storage.fault = Some(Fault::Rename);
+    store.grants.storage_mut().fault = Some(Fault::Rename);
     let store = Arc::new(store);
     let guard = bind(&store, None, None);
     let (release, held) = oneshot::channel();

@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use super::{
-    AbilityGrants, AccessState, CommittedChange, Pair, ProcessState, Rows, Snapshot, StoreError,
+    AbilityGrants, AccessState, CommittedChange, Pair, ProcessState, Publishing, Rows, Snapshot,
+    StoreError,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,10 +99,10 @@ impl AbilityGrants {
         invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
     ) -> Result<Lookup<T, E>, StoreError> {
         let mut stored = self.load_locked(state)?;
-        let mut removal = if state.removal_owed.contains_key(&pair.ability) {
+        let mut removal = if state.removal_owed(&pair.ability) {
             // Retry before consulting the resolver, even if the package is back.
-            let _publishing = self.publishing();
-            Some(self.finish_removal(state, &mut stored, &pair.ability)?)
+            let mut publishing = self.grants.publish(state);
+            Some(self.finish_removal(&mut publishing, &mut stored, &pair.ability)?)
         } else {
             None
         };
@@ -118,15 +119,13 @@ impl AbilityGrants {
                         let mut pending = state.offers.remove_ability(&pair.ability);
                         pending.extend(invalidate_offers(&pair.ability));
                         // The offer callback runs before the publication starts.
-                        let _publishing = self.publishing();
-                        let epoch = state
-                            .removal_epochs
-                            .entry(pair.ability.clone())
-                            .or_default();
-                        *epoch = epoch.wrapping_add(1);
-                        state.removal_owed.insert(pair.ability.clone(), pending);
-                        state.signal_invocations(|key| key.ability == pair.ability);
-                        removal.insert(self.finish_removal(state, &mut stored, &pair.ability)?)
+                        let mut publishing = self.grants.publish(state);
+                        publishing.owe_removal(&pair.ability, pending);
+                        removal.insert(self.finish_removal(
+                            &mut publishing,
+                            &mut stored,
+                            &pair.ability,
+                        )?)
                     }
                 };
                 let known = removed.pending_agents.contains(&pair.agent_id)
@@ -150,14 +149,14 @@ impl AbilityGrants {
 
     fn finish_removal(
         &self,
-        state: &mut ProcessState,
+        publishing: &mut Publishing<'_>,
         stored: &mut Rows,
         ability: &str,
     ) -> Result<Removal, StoreError> {
         let rows = if self.machine_uuid.is_some() {
             &mut *stored
         } else {
-            &mut state.rows
+            publishing.rows_mut()
         };
         let mut removed = Vec::new();
         rows.retain(|pair, row| {
@@ -168,13 +167,13 @@ impl AbilityGrants {
             false
         });
         if self.machine_uuid.is_some() && !removed.is_empty() {
-            self.storage.save(stored)?;
+            publishing.save(stored)?;
         }
-        let pending_agents = state.removal_owed.remove(ability).unwrap_or_default();
+        let pending_agents = publishing.settle_removal(ability);
         let changes = removed
             .into_iter()
             .map(|pair| {
-                state.bump(pair.clone());
+                publishing.bump(pair.clone());
                 CommittedChange::new(pair, AccessState::None, true)
             })
             .collect();

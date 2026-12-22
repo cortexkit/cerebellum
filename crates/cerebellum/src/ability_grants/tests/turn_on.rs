@@ -664,7 +664,7 @@ async fn durable_write_failure_refuses_in_call_and_leaves_late_answer_unacknowle
     let mut session = desk.session(&live).await.unwrap();
     service.then(wire::CONSENT_REQUEST, raised(ASK));
     let filed = file(&store, &mut session, &package, offered).await;
-    store.storage.fault = Some(Fault::Write);
+    store.grants.storage_mut().fault = Some(Fault::Write);
     let seen = Mutex::new(Vec::new());
     let choices = sources(&["a"]);
     let resolve = |_: &str| Some(version.clone());
@@ -696,7 +696,7 @@ async fn durable_write_failure_refuses_in_call_and_leaves_late_answer_unacknowle
         assert!(seen.lock().unwrap().is_empty());
         assert!(!home.path().exists());
     }
-    store.storage.fault = None;
+    store.grants.storage_mut().fault = None;
     let settle = TurnOnSettlement {
         grants: &store,
         resolve: &resolve,

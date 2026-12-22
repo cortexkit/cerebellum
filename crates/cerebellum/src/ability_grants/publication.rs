@@ -1,0 +1,250 @@
+//! The only way to change which ability grants are in force.
+//!
+//! A Windows app launch checks its invoking ability in full, then must
+//! confirm, without waiting, that nothing changed before the launch can no
+//! longer be undone. It compares a publication count that a writer holds from
+//! before its durable change until the change in memory is complete.
+//!
+//! The rows, their stamps and the storage are private to this file, so every
+//! change needs a `Publishing`, and a `Publishing` exists only while the count
+//! is held. A new writer that skips the count does not compile.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
+
+use super::{storage::Filesystem, turn_on, Pair, Rows, Stamp, StoreError};
+
+pub(super) struct ProcessState {
+    rows: Rows,
+    generations: BTreeMap<Pair, u64>,
+    removal_epochs: BTreeMap<String, u64>,
+    removal_owed: BTreeMap<String, BTreeSet<String>>,
+    catalog_commit: Option<String>,
+    pub(super) offers: turn_on::Offers,
+    pub(super) invocations: BTreeMap<Pair, Vec<Weak<tokio::sync::Notify>>>,
+}
+
+impl ProcessState {
+    fn new() -> Self {
+        Self {
+            rows: Rows::new(),
+            generations: BTreeMap::new(),
+            removal_epochs: BTreeMap::new(),
+            removal_owed: BTreeMap::new(),
+            catalog_commit: None,
+            offers: turn_on::Offers::default(),
+            invocations: BTreeMap::new(),
+        }
+    }
+
+    /// The rows of a store without a machine identity, which are never saved.
+    pub(super) fn rows(&self) -> &Rows {
+        &self.rows
+    }
+
+    pub(super) fn stamp(&self, pair: &Pair) -> Stamp {
+        Stamp {
+            generation: self.generations.get(pair).copied().unwrap_or_default(),
+            removal_epoch: self
+                .removal_epochs
+                .get(&pair.ability)
+                .copied()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Let a later catalog invalidation find `pair`. Its stamp does not change:
+    /// an untracked pair already reads as generation zero.
+    pub(super) fn track(&mut self, pair: &Pair) {
+        self.generations.entry(pair.clone()).or_default();
+    }
+
+    pub(super) fn tracked(&self) -> impl Iterator<Item = &Pair> {
+        self.generations.keys()
+    }
+
+    pub(super) fn removal_owed(&self, ability: &str) -> bool {
+        self.removal_owed.contains_key(ability)
+    }
+
+    pub(super) fn catalog_commit(&self) -> Option<&str> {
+        self.catalog_commit.as_deref()
+    }
+
+    pub(super) fn signal_invocations(&mut self, matches: impl Fn(&Pair) -> bool) {
+        self.invocations.retain(|pair, signals| {
+            signals.retain(|signal| {
+                let Some(signal) = signal.upgrade() else {
+                    return false;
+                };
+                if matches(pair) {
+                    signal.notify_waiters();
+                }
+                true
+            });
+            !signals.is_empty()
+        });
+    }
+}
+
+pub(super) struct GrantCell {
+    storage: Filesystem,
+    process: Mutex<ProcessState>,
+    /// Counts publications. Taken after `process`, and only by a writer or a
+    /// launch: ordinary readers never wait for it.
+    publications: Mutex<u64>,
+    #[cfg(test)]
+    pause_publication: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+impl GrantCell {
+    pub(super) fn new(storage: Filesystem) -> Self {
+        Self {
+            storage,
+            process: Mutex::new(ProcessState::new()),
+            publications: Mutex::default(),
+            #[cfg(test)]
+            pause_publication: Mutex::default(),
+        }
+    }
+
+    pub(super) fn lock(&self) -> Result<MutexGuard<'_, ProcessState>, StoreError> {
+        self.process.lock().map_err(|mut poisoned| {
+            let state = poisoned.get_mut();
+            state.signal_invocations(|_| true);
+            drop(self.publish(state));
+            StoreError::Poisoned
+        })
+    }
+
+    pub(super) fn load(&self, state: &mut ProcessState) -> Result<Rows, StoreError> {
+        self.storage.load().inspect_err(|_| {
+            // Unreadable bytes invalidate the file, not just the requested pair.
+            state.signal_invocations(|_| true);
+            drop(self.publish(state));
+        })
+    }
+
+    /// Exclude a launch's final admission until the returned value is dropped,
+    /// which also advances the count. Take it after any read. It borrows the
+    /// locked state, so one thread cannot take it twice.
+    pub(super) fn publish<'a>(&'a self, state: &'a mut ProcessState) -> Publishing<'a> {
+        let count = self
+            .publications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        if let Some((started, release)) = self.pause_publication.lock().unwrap().take() {
+            let _ = started.send(());
+            let _ = release.recv();
+        }
+        Publishing {
+            storage: &self.storage,
+            state,
+            count,
+        }
+    }
+
+    /// The number of publications so far. Waits for one in progress. `None` if
+    /// the count is poisoned.
+    #[cfg(any(windows, test))]
+    pub(super) fn publication(&self) -> Option<u64> {
+        self.publications.lock().ok().map(|count| *count)
+    }
+
+    /// Keep every publication out until the returned value is dropped, if none
+    /// has started since `publication` was read. Never waits.
+    #[cfg(any(windows, test))]
+    pub(super) fn exclude_writers(&self, publication: u64) -> Option<impl Sized + '_> {
+        let count = self.publications.try_lock().ok()?;
+        (*count == publication).then_some(count)
+    }
+}
+
+/// Write access to the grants. A failed write advances the count too.
+pub(super) struct Publishing<'a> {
+    storage: &'a Filesystem,
+    state: &'a mut ProcessState,
+    count: MutexGuard<'a, u64>,
+}
+
+impl Publishing<'_> {
+    pub(super) fn save(&self, rows: &Rows) -> Result<(), StoreError> {
+        self.storage.save(rows)
+    }
+
+    pub(super) fn rows_mut(&mut self) -> &mut Rows {
+        &mut self.state.rows
+    }
+
+    pub(super) fn bump(&mut self, pair: Pair) {
+        let generation = self.state.generations.entry(pair.clone()).or_default();
+        *generation = generation.wrapping_add(1);
+        self.state.signal_invocations(|key| key == &pair);
+    }
+
+    /// Hide the ability's rows until their cleanup is saved. `pending` are the
+    /// agents that had offers for it.
+    pub(super) fn owe_removal(&mut self, ability: &str, pending: BTreeSet<String>) {
+        let epoch = self.state.removal_epochs.entry(ability.into()).or_default();
+        *epoch = epoch.wrapping_add(1);
+        self.state.removal_owed.insert(ability.into(), pending);
+        self.state.signal_invocations(|key| key.ability == ability);
+    }
+
+    /// The ability's cleanup is saved. Returns the agents that had offers.
+    pub(super) fn settle_removal(&mut self, ability: &str) -> BTreeSet<String> {
+        self.state.removal_owed.remove(ability).unwrap_or_default()
+    }
+
+    pub(super) fn record_catalog_commit(&mut self, commit_id: &str) {
+        self.state.catalog_commit = Some(commit_id.into());
+    }
+}
+
+impl Deref for Publishing<'_> {
+    type Target = ProcessState;
+    fn deref(&self) -> &ProcessState {
+        self.state
+    }
+}
+
+impl DerefMut for Publishing<'_> {
+    fn deref_mut(&mut self) -> &mut ProcessState {
+        self.state
+    }
+}
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        *self.count = self.count.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+impl GrantCell {
+    pub(super) fn storage_mut(&mut self) -> &mut Filesystem {
+        &mut self.storage
+    }
+
+    pub(super) fn load_count(&self) -> u64 {
+        self.storage
+            .loads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn is_locked(&self) -> bool {
+        self.process.try_lock().is_err()
+    }
+
+    /// The next publication signals `started` once it holds the count, then
+    /// waits until `release` is dropped.
+    pub(super) fn pause_next_publication(
+        &self,
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.pause_publication.lock().unwrap() = Some((started, release));
+    }
+}
