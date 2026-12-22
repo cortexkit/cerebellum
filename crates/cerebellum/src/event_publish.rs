@@ -406,7 +406,8 @@ impl Publisher {
         );
     }
 
-    /// Queue a notice after the grant store has released its lock.
+    /// Queue a notice without waiting. It is a hint that access may have changed,
+    /// and it can get lost: a full queue or an unreachable bus drops it.
     pub(crate) fn ability_access_changed(&self, change: CommittedChange) {
         if change.state == AccessState::None && !change.row_removed {
             return;

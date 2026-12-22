@@ -390,6 +390,39 @@ async fn an_unconfirmed_off_notice_is_published_when_the_call_returns_without_a_
 }
 
 #[tokio::test]
+async fn an_off_notice_that_finds_the_queue_full_is_lost_but_the_withdrawal_is_confirmed() {
+    let (fake, entered, release) = pause_before_event(Send);
+    let f = rig_for(&fake, false);
+    add(&f, Effect::Allow).await;
+    let _outgoing = start_command(&f, "send").await;
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        withdraw_mail_ability(&f, AGENT, CHANNEL + 1).await,
+        unconfirmed()
+    );
+    let filler = crate::ability_grants::CommittedChange {
+        agent_id: "filler".into(),
+        ability: MAIL_DRAFTS.into(),
+        state: crate::ability_grants::AccessState::Granted,
+        row_removed: false,
+    };
+    while f
+        .planes
+        .calls
+        .events
+        .ability_access_batch(std::slice::from_ref(&filler))
+    {}
+    release.send(()).unwrap();
+    revoke_mail_ability(&f, AGENT, CHANNEL + 1).await;
+    assert!(!access_changes(&f).contains(&off_notice()));
+    // The lost notice is not queued again once there is room.
+    revoke_mail_ability(&f, AGENT, CHANNEL + 1).await;
+    assert_eq!(access_changes(&f), Vec::<Value>::new());
+}
+
+#[tokio::test]
 async fn a_new_grant_cancels_the_off_notice_of_an_unconfirmed_withdrawal() {
     let (fake, entered, release) = pause_before_event(Send);
     let f = rig_for(&fake, false);

@@ -35,7 +35,11 @@ struct Lookup<T, E> {
 }
 
 /// The "off" notice of a withdrawal that is saved but may still be waiting for
-/// Mail. Publish it through [`AbilityGrants::claim_notice`] once it settles.
+/// Mail. Queue it through [`AbilityGrants::publish_notice`] once it settles.
+///
+/// The notice is only a hint that access may have changed, and it can get
+/// lost: it is remembered only in memory, the event queue can be full, and the
+/// bus can be unreachable. Readers must list access to know its state.
 #[derive(Clone)]
 #[must_use = "the withdrawal's notice has not been published"]
 pub(crate) struct OwedNotice {
@@ -90,26 +94,32 @@ impl AbilityGrants {
             &mut publish,
             || (),
         )?;
-        if let Some(change) = owed.map(|owed| self.claim_notice(owed)).transpose()? {
-            change.into_iter().for_each(publish);
+        if let Some(owed) = owed {
+            self.publish_notice(owed, publish)?;
         }
         Ok(AccessState::None)
     }
 
-    /// Take the notice if this withdrawal still owes it. `None` means it was
-    /// published already, a later withdrawal owes it now, or access was granted
-    /// again.
-    pub(crate) fn claim_notice(
+    /// Queue the notice if this withdrawal still owes it. It doesn't if the
+    /// notice was queued already, a later withdrawal owes it now, or access was
+    /// granted again.
+    ///
+    /// `publish` runs under the store lock, so a newer grant can queue its own
+    /// notice only after this one. It must not wait or reenter the store. If it
+    /// can't queue the notice, the notice is lost.
+    pub(crate) fn publish_notice(
         &self,
         owed: OwedNotice,
-    ) -> Result<Option<CommittedChange>, StoreError> {
+        publish: impl FnOnce(CommittedChange),
+    ) -> Result<(), StoreError> {
         let mut state = self.lock()?;
         let pair = Pair::new(&owed.change.agent_id, &owed.change.ability);
         if state.unconfirmed_revokes.get(&pair) != Some(&owed.generation) {
-            return Ok(None);
+            return Ok(());
         }
         state.unconfirmed_revokes.remove(&pair);
-        Ok(Some(owed.change))
+        publish(owed.change);
+        Ok(())
     }
 
     /// Withdraw a named ability, capturing the work it has to wait for before

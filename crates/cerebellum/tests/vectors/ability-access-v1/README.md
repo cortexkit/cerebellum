@@ -78,4 +78,6 @@ records a confirmation withdrawn while `grant` is still live;
 
 `ability-turn-on.json` is the Cingulate card request, not a management call.
 `ability_access_changed.json` shows the grant and revoke event notices, with
-their message IDs masked.
+their message IDs masked. A notice is a hint that can get lost: Cerebellum
+doesn't send it again after a full queue, an unreachable bus or a restart. Read
+`list` or `get` for the state.

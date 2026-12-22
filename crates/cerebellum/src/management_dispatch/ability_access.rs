@@ -561,15 +561,16 @@ async fn dispatch(
         if let Some(drain) = drain {
             // A repeat withdrawal may never come, and this request may end
             // during its wait, so the notice also has its own unbounded wait.
-            // It only publishes the notice; it confirms nothing.
+            // It only queues the notice, a hint that can get lost; it confirms
+            // nothing.
             if let (Some(owed), Some(returned)) = (&owed, drain.returned()) {
                 let (store, owed) = (Arc::clone(store), owed.clone());
                 let calls = Arc::clone(&planes.calls);
                 tokio::spawn(async move {
                     returned.await;
-                    if let Ok(Some(change)) = store.claim_notice(owed) {
+                    let _ = store.publish_notice(owed, |change| {
                         calls.events.ability_access_changed(change);
-                    }
+                    });
                 });
             }
             if drain.wait().await == Settlement::Unsettled {
@@ -577,7 +578,7 @@ async fn dispatch(
             }
         }
         if let Some(owed) = owed {
-            store.claim_notice(owed)?.into_iter().for_each(publish);
+            store.publish_notice(owed, publish)?;
         }
         return Ok(Some(
             json!({"result": {"state": AccessState::None.as_str()}}),
