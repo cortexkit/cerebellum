@@ -28,7 +28,7 @@ fn registry_and_sha256sums_pin_the_v2_corpus() {
     let sums = fs::read_to_string(path.join("SHA256SUMS")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&sums)),
-        "f0910fe2c9f331690833172e5b017ce20a1e25837c88f4704e7976a95cd2a771",
+        "0e1def8e2d5f11636c13164d57e0e4f2ac6904f085af34634ccf9b63094b3471",
     );
     let mut listed = BTreeSet::new();
     for line in sums.lines() {
