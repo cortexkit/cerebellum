@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::native::{code, Code, Desc};
+use super::native::{code, Code, Desc, OBJECT};
 use super::{direct, wire, EventWindow, MailError, MailProcess};
 
 const INBOX: Code = code(b"inmb");
@@ -76,7 +76,9 @@ pub enum Question<'a> {
 }
 
 /// A value exactly as Mail sent it: its four-letter type with its bytes, or
-/// with its items when it is a list.
+/// with its items when it is a list. An object specifier has four items: the
+/// class it wants, the form of its key, the key and the container. A record has
+/// one item for each entry, with the key as its type and the value as its item.
 pub struct RawValue {
     pub kind: [u8; 4],
     pub bytes: Vec<u8>,
@@ -147,7 +149,7 @@ fn where_greater(property: Code, value: Desc) -> Result<Desc, i32> {
     Desc::object(MESSAGE, inbox()?, code(b"test"), test)
 }
 
-fn mails(selection: Mails) -> Result<Desc, i32> {
+pub(super) fn mails(selection: Mails) -> Result<Desc, i32> {
     match selection {
         Mails::Range(first, last) => {
             let range = Desc::range(by_position(first)?, by_position(last)?)?;
@@ -201,12 +203,25 @@ pub(super) fn question_event(pid: i32, question: Question<'_>) -> Result<Desc, i
 
 pub(super) fn raw_value(value: &Desc) -> RawValue {
     let kind = value.kind();
-    let (bytes, items) = if kind == LIST {
-        let missing = || RawValue {
-            kind: *b"null",
+    let missing = || RawValue {
+        kind: *b"null",
+        bytes: Vec::new(),
+        items: Vec::new(),
+    };
+    let (bytes, items) = if kind == OBJECT {
+        let parts = [b"want", b"form", b"seld", b"from"].map(|part| {
+            let part = value.get(code(part));
+            part.as_ref().map_or_else(|_| missing(), raw_value)
+        });
+        (Vec::new(), parts.into())
+    } else if let Some(entries) = value.entries() {
+        let entry = |(key, value): &(Code, Desc)| RawValue {
+            kind: key.to_be_bytes(),
             bytes: Vec::new(),
-            items: Vec::new(),
+            items: vec![raw_value(value)],
         };
+        (Vec::new(), entries.iter().map(entry).collect())
+    } else if kind == LIST {
         let items = value.items().into_iter().flatten();
         let items = items
             .map(|item| item.as_ref().map_or_else(missing, raw_value))

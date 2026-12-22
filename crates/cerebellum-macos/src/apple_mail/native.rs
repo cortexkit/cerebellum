@@ -300,6 +300,28 @@ impl Desc {
         }
     }
 
+    /// The entries of a record, each with its key.
+    #[cfg(feature = "desk-probe")]
+    pub(super) fn entries(&self) -> Option<Vec<(Code, Self)>> {
+        if self.kind() != code(b"reco") {
+            return None;
+        }
+        let mut count = 0;
+        // SAFETY: the descriptor is a live record and count is writable.
+        status(i32::from(unsafe { AECountItems(&self.0, &mut count) })).ok()?;
+        (1..=count)
+            .map(|index| {
+                let mut key = NULL;
+                // SAFETY: index is within the reported length, key is writable, and
+                // the getter copies the entry into the initialized out descriptor.
+                let value = Self::output(|out| unsafe {
+                    AEGetNthDesc(&self.0, index, WILDCARD, &mut key, out)
+                });
+                Some((key, value.ok()?))
+            })
+            .collect()
+    }
+
     pub(super) fn items(&self) -> Option<impl Iterator<Item = Option<Self>> + '_> {
         if self.kind() != LIST {
             return None;
