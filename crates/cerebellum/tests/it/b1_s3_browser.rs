@@ -50,6 +50,9 @@ use serde_json::{json, Value};
 #[path = "browser_busy_dispatch.rs"]
 mod busy_dispatch;
 
+// Ready fixture replies should not have to beat a short wall-clock deadline on CI.
+const FIXTURE_DEADLINE_MS: u64 = 10_000;
+
 const ONE_BY_ONE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
 fn identity() -> RouteIdentity {
@@ -1664,7 +1667,7 @@ async fn screenshot_authorization_refuses_no_grant_before_capture() {
     let plane = plane_with_process(
         &route,
         Box::new(screenshot_process(Arc::clone(&captures))),
-        100,
+        FIXTURE_DEADLINE_MS,
     )
     .with_grants_installed(GrantStore::default());
     plane.open_context(route.clone()).await.unwrap();
@@ -1690,7 +1693,7 @@ async fn screenshot_with_covering_observe_grant_captures() {
     let plane = plane_with_process(
         &route,
         Box::new(screenshot_process(Arc::clone(&captures))),
-        100,
+        FIXTURE_DEADLINE_MS,
     )
     .with_grants_installed(screenshot_grants(&["https://requested.example.com"]));
     plane.open_context(route.clone()).await.unwrap();
@@ -1718,7 +1721,7 @@ async fn screenshot_origin_scope_refuses_redirect_before_capture() {
             page_url: "https://attacker.example/after-redirect",
             ..screenshot_process(Arc::clone(&captures))
         }),
-        100,
+        FIXTURE_DEADLINE_MS,
     );
     plane.open_context(route.clone()).await.unwrap();
     plane
@@ -1749,7 +1752,7 @@ async fn screenshot_retains_browser_reported_dimensions_and_enables_click_point(
     let plane = plane_with_process(
         &route,
         Box::new(screenshot_process(Arc::new(AtomicUsize::new(0)))),
-        100,
+        FIXTURE_DEADLINE_MS,
     );
     plane.open_context(route.clone()).await.unwrap();
     position_on_authorized_page(&plane, &route).await;
@@ -1799,7 +1802,7 @@ async fn screenshot_refuses_when_browser_png_exceeds_max_bytes_and_names_both_si
     let plane = plane_with_process(
         &route,
         Box::new(screenshot_process(Arc::new(AtomicUsize::new(0)))),
-        100,
+        FIXTURE_DEADLINE_MS,
     );
     plane.open_context(route.clone()).await.unwrap();
     position_on_authorized_page(&plane, &route).await;
@@ -1844,7 +1847,7 @@ async fn screenshot_reply_reports_resized_image_dimensions_not_the_capture() {
             1.0,
             &png,
         )),
-        100,
+        FIXTURE_DEADLINE_MS,
     );
     plane.open_context(route.clone()).await.unwrap();
     position_on_authorized_page(&plane, &route).await;
@@ -1875,7 +1878,7 @@ async fn screenshot_full_keeps_the_uncropped_capture_dimensions() {
             1.0,
             &png,
         )),
-        100,
+        FIXTURE_DEADLINE_MS,
     );
     plane.open_context(route.clone()).await.unwrap();
     position_on_authorized_page(&plane, &route).await;
@@ -1910,7 +1913,7 @@ async fn screenshot_full_over_max_bytes_exhausts_scales_and_names_smallest_step(
             1.0,
             &png,
         )),
-        100,
+        FIXTURE_DEADLINE_MS,
     );
     plane.open_context(route.clone()).await.unwrap();
     position_on_authorized_page(&plane, &route).await;
@@ -1958,7 +1961,7 @@ async fn oversize_own_screenshot_scales_to_fit_even_when_full_is_requested() {
             1.0,
             [NATIVE.into(), SCALED.into()].into(),
         )),
-        100,
+        FIXTURE_DEADLINE_MS,
     );
     plane.open_context(route.clone()).await.unwrap();
     position_on_authorized_page(&plane, &route).await;
@@ -1984,7 +1987,7 @@ async fn screenshot_path_is_refused_by_name_because_it_abandons_custody() {
     let plane = plane_with_process(
         &route,
         Box::new(screenshot_process(Arc::clone(&captures))),
-        100,
+        FIXTURE_DEADLINE_MS,
     );
     plane.open_context(route.clone()).await.unwrap();
     position_on_authorized_page(&plane, &route).await;
