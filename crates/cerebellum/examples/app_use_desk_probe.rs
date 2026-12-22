@@ -617,7 +617,14 @@ fn scratch_launch_command(document: &Path) -> std::process::Command {
     // open(1) opens file operands in the selected new instance. Everything
     // after --args is only argv, not a document for LaunchServices to open.
     command.arg(document);
-    command.args(["--args", "-ApplePersistenceIgnoreState", "YES"]);
+    // A hidden ruler lets one check show it and see the change.
+    command.args([
+        "--args",
+        "-ApplePersistenceIgnoreState",
+        "YES",
+        "-ShowRuler",
+        "NO",
+    ]);
     command
 }
 
@@ -1293,7 +1300,8 @@ mod desk {
     /// The agent the probe acts as; its badge and preview carry this name.
     const AGENT: &str = "desk-probe";
     const LAUNCH_WAIT: Duration = Duration::from_secs(15);
-    const RETURN_COVER_WAIT: Duration = Duration::from_secs(8);
+    const RETURN_COVER_WAIT: Duration = Duration::from_secs(10);
+    const ASK_COVER_AGAIN: Duration = Duration::from_secs(2);
     const HOLD_FRONT: Duration = Duration::from_secs(1);
     /// How long the person has to cover the scratch window.
     const COVER_WAIT: Duration = Duration::from_secs(30);
@@ -3246,9 +3254,15 @@ mod desk {
                 if unattended && is_scratch(front) && still_owned() {
                     // LaunchServices, through the driver, can reactivate the
                     // cover. A person's unrelated front app must be left alone.
-                    println!("WAITING for the desk cover to return from scratch TextEdit PID {target_pid}");
+                    let ask = || {
+                        println!("WAITING for the desk cover to return from scratch TextEdit PID {target_pid}");
+                        Instant::now()
+                    };
+                    let mut asked = ask();
                     // Showing the hidden scratch app again can bring it forward
-                    // for a moment, so the cover has to hold the front.
+                    // for a moment, and a late launch step can take the front
+                    // after that. So the cover has to hold the front, and a
+                    // scratch app that has it for longer is hidden again.
                     let mut held_since = None;
                     while still_owned() && start_return.elapsed() < RETURN_COVER_WAIT {
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3260,6 +3274,9 @@ mod desk {
                             }
                         } else if is_scratch(front) {
                             held_since = None;
+                            if asked.elapsed() >= ASK_COVER_AGAIN {
+                                asked = ask();
+                            }
                         } else {
                             break;
                         }
@@ -3881,6 +3898,8 @@ mod tests {
                 "--args",
                 "-ApplePersistenceIgnoreState",
                 "YES",
+                "-ShowRuler",
+                "NO",
             ]
         );
     }

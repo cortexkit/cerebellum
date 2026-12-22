@@ -125,10 +125,11 @@ run_arm() {
         fi
         if (( ! overdue && ! interrupted && ! failed_cover )) && [[ -f $log && ! -L $log ]] && ! stop_reported "$log"; then
             # Only the probe's requests change the cover once the arm starts.
-            if (( stage == 0 && ! reactivated )); then
-                scratch_front=$(awk '/^WAITING for the desk cover to return from scratch TextEdit PID [0-9]+$/ { print $NF; exit }' "$log")
-                if [[ -n $scratch_front ]]; then
-                    reactivated=1
+            if (( stage == 0 )); then
+                # The probe asks again when the scratch app keeps the front.
+                read -r asked scratch_front < <(awk '/^WAITING for the desk cover to return from scratch TextEdit PID [0-9]+$/ { n++; pid = $NF } END { print n + 0, pid }' "$log")
+                if (( asked > reactivated )); then
+                    reactivated=$asked
                     # Do not take the front away from an unrelated application.
                     if "$cover" --check-front "$scratch_front" </dev/null; then
                         send_cover "reclaim $scratch_front" || failed_cover=1
