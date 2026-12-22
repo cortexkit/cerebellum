@@ -552,7 +552,7 @@ async fn dispatch(
                 });
             }
             if drain.wait().await == Settlement::Unsettled {
-                return Ok(Some(crate::mail_handoffs::unconfirmed_reply()));
+                return Ok(Some(crate::mail_handoffs::unconfirmed_withdrawal()));
             }
         }
         if let Some(owed) = owed {

@@ -2018,6 +2018,8 @@ pub async fn run_entry() -> Result<(), ModuleError> {
         ModuleError::Message("an absolute module data home is required for startup".into())
     })?;
     module_liveness::hold_until_exit(&data_home)?;
+    #[cfg(target_os = "macos")]
+    cerebellum_macos::apple_mail::open_events_for_module();
     record_private_state_tightening();
     record_engram_catalog_write();
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(

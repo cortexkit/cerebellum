@@ -44,6 +44,29 @@ pub enum MailError {
     BadReply,
     ObjectGone,
     IssueRefused,
+    /// This program never opened Mail events. No event was issued.
+    EventsClosed,
+}
+
+/// Whether [`open_events_for_module`] has an effect in this build. It is false
+/// when the build also contains tests, because Cargo then gives every target,
+/// the module's own binary included, the `test-support` feature.
+pub const MODULE_CAN_SEND: bool = cfg!(not(any(test, feature = "test-support")));
+
+/// Let this process send Mail events. Only the module's production entry calls
+/// this. Every process starts with them closed.
+pub fn open_events_for_module() {
+    if MODULE_CAN_SEND {
+        native::open_events();
+    }
+}
+
+/// Let this process send Mail events from the attended desk check, which is a
+/// Cargo example and so is built with the test features. Its caller has checked
+/// that the person approved the run.
+#[cfg(feature = "desk-probe")]
+pub fn open_events_for_attended_check() {
+    native::open_events();
 }
 
 /// Event time available to an adapter operation. The caller supplies its
@@ -111,6 +134,9 @@ pub struct OutgoingMessage {
 
 impl MailProcess {
     pub fn running(deadline: Instant) -> Result<Self, MailError> {
+        if !native::events_open() {
+            return Err(MailError::EventsClosed);
+        }
         if Instant::now() >= deadline {
             return Err(MailError::Expired);
         }

@@ -35,12 +35,21 @@ const _: () = {
     assert!(SEND_TIMEOUT.as_millis() + 100 <= WAIT.as_millis());
 };
 
-const UNCONFIRMED_MESSAGE: &str =
-    "Access is off. Apple Mail may still finish an email or draft that was already handed to it.";
-
 /// The settings reply for a withdrawal that is saved but not settled.
-pub(crate) fn unconfirmed_reply() -> Value {
-    json!({"outcome": "save_unconfirmed", "message": UNCONFIRMED_MESSAGE})
+pub(crate) fn unconfirmed_withdrawal() -> Value {
+    json!({
+        "outcome": "save_unconfirmed",
+        "message": "Access is off. Apple Mail may still finish an email or draft that was already handed to it.",
+    })
+}
+
+/// The settings reply for a saved rule that is not settled. The person added a
+/// "Don't allow" rule or narrowed an Allow, so some access may still be on.
+pub(crate) fn unconfirmed_rule() -> Value {
+    json!({
+        "outcome": "save_unconfirmed",
+        "message": "The rule is saved. Apple Mail may still finish an email or draft that was already handed to it.",
+    })
 }
 
 /// Whether the agent's call has been told that its Save or Send is uncertain.

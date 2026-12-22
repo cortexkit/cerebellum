@@ -39,7 +39,8 @@ impl From<NativeError> for MailError {
             NativeError::Transport(_)
             | NativeError::Reply(_)
             | NativeError::BadReply
-            | NativeError::IssueRefused => Self::Failed,
+            | NativeError::IssueRefused
+            | NativeError::EventsClosed => Self::Failed,
         }
     }
 }
@@ -174,6 +175,33 @@ fn record_refusal<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const _: () = assert!(
+        !apple_mail::MODULE_CAN_SEND,
+        "a test build must not be able to send Apple Mail an event"
+    );
+
+    #[test]
+    fn the_real_adapter_refuses_before_its_first_event_in_a_test_build() {
+        apple_mail::open_events_for_module();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(matches!(
+            MailProcess::running(deadline.into_std()),
+            Err(NativeError::EventsClosed)
+        ));
+        let mut window = Window {
+            deadline,
+            budget: Duration::from_secs(5),
+            spent: Duration::ZERO,
+        };
+        let mut adapter = Native::default();
+        assert!(matches!(
+            adapter.accounts(&mut window),
+            Err(MailError::Failed)
+        ));
+        assert!(matches!(adapter.make(&mut window), Err(MailError::Failed)));
+        assert_eq!(window.spent, Duration::ZERO);
+    }
 
     #[test]
     fn both_automation_refusals_become_the_permission_refusal() {

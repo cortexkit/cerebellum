@@ -185,7 +185,9 @@ pub(crate) async fn handle(
                 }
             })
             .or_else(|error| match error {
-                StoreError::HandoffOutstanding => Ok(crate::mail_handoffs::unconfirmed_reply()),
+                StoreError::HandoffOutstanding => {
+                    Ok(crate::mail_handoffs::unconfirmed_withdrawal())
+                }
                 other => Err(other),
             })
     };
