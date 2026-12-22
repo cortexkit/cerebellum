@@ -333,14 +333,19 @@ impl Store for FdaStore {
         Err(FAILED)
     }
 
-    fn choices(&mut self, token: Token, deadline: Instant) -> Result<Vec<ScopeChoice>> {
+    fn choices(
+        &mut self,
+        token: Token,
+        saved: &[String],
+        deadline: Instant,
+    ) -> Result<Vec<ScopeChoice>> {
         if token == Token::Messages {
             let participants = self.read(token, deadline, |_, reader| participants(reader))?;
             // Contacts only supplies labels. Leave time to send the choices by
             // address even if a Contacts read times out.
             let now = Instant::now();
             let names = self.contact_names(now + deadline.saturating_duration_since(now) / 2);
-            return Ok(people::choices(&names, participants));
+            return Ok(people::choices(&names, participants, saved));
         }
         self.read(token, deadline, |_, reader| match token {
             Token::Mail => mailboxes(reader, None)?
@@ -419,7 +424,16 @@ impl Chat {
         })
     }
 
-    /// The pick covering this chat, if any; see `Rule::covering`.
+    /// Whether this is known to be a chat with one other person. Messages
+    /// writes a chat's guid as `service;kind;identifier`, with the kind `-` for
+    /// a one-to-one chat and `+` for a group. The members alone can't tell: a
+    /// group whose other members left has one member too.
+    fn one_to_one(&self) -> bool {
+        self.members.len() <= 1 && self.id.split(';').nth(1) == Some("-")
+    }
+
+    /// The pick covering this chat's current members, if any; see
+    /// `Rule::covering`. `readable` also checks who wrote in it.
     fn covering(&self, rule: &Rule) -> Option<String> {
         if !self.complete && !matches!(rule, Rule::All) {
             return None;
@@ -558,10 +572,10 @@ fn conversation_page(
     let mut covering = HashMap::new();
     let mut items = Vec::new();
     for mut chat in chats(reader, None)? {
-        let Some(id) = chat.covering(rule) else {
+        let Some((id, visible)) = readable(reader, &chat, rule)? else {
             continue;
         };
-        if let Some(visible) = visible_messages(reader, chat.rowid, rule)? {
+        if let Some(visible) = visible {
             // The latest message must not reveal when a hidden sender wrote.
             let mut last = None;
             reader
@@ -588,20 +602,34 @@ fn conversation_page(
 /// people is refused.
 const MAX_CHAT_SENDERS: usize = 1_000;
 
-/// Under picked people, the condition that shows only the person's own
-/// messages and messages from a picked sender. A covered chat's current
-/// members are all picked, but someone who has left it is no longer a member
-/// and may not be picked: their messages, like those with no known sender,
-/// stay hidden. `None` under "All chats".
-fn visible_messages(reader: &SqliteReader, chat_rowid: i64, rule: &Rule) -> Result<Option<String>> {
-    if matches!(rule, Rule::All) {
+/// The pick that covers a chat, with the condition that limits its messages to
+/// the ones the picks may show (`None` under "All chats"), or `None` when the
+/// chat can't be read.
+///
+/// With picked addresses, every current member must be picked. Someone who has
+/// left a group is no longer a member, but the group's title and the person's
+/// own messages were still written for them. So a group that holds a message
+/// from a known sender who isn't picked can't be read at all. In a one-to-one
+/// chat such a sender is another address of the same person, and only those
+/// messages are hidden. A message without a known sender is hidden and doesn't
+/// close a group: group events have none.
+fn readable(
+    reader: &SqliteReader,
+    chat: &Chat,
+    rule: &Rule,
+) -> Result<Option<(String, Option<String>)>> {
+    let Some(covering) = chat.covering(rule) else {
         return Ok(None);
+    };
+    if matches!(rule, Rule::All) {
+        return Ok(Some((covering, None)));
     }
     let limit = i64::try_from(MAX_CHAT_SENDERS + 1).expect("the sender cap fits SQLite's LIMIT");
     let mut rows = 0;
     let mut picked = Vec::new();
+    let mut unpicked = false;
     reader
-        .query(manifest::CHAT_SENDERS, (chat_rowid, limit), |row| {
+        .query(manifest::CHAT_SENDERS, (chat.rowid, limit), |row| {
             rows += 1;
             let sender = row.get_ref(0)?.as_i64().ok();
             let handle = row
@@ -612,6 +640,8 @@ fn visible_messages(reader: &SqliteReader, chat_rowid: i64, rule: &Rule) -> Resu
             if let (Some(sender), Some(handle)) = (sender, handle) {
                 if rule.covering_handle(handle).is_some() {
                     picked.push(sender);
+                } else {
+                    unpicked = true;
                 }
             }
             Ok(())
@@ -620,20 +650,36 @@ fn visible_messages(reader: &SqliteReader, chat_rowid: i64, rule: &Rule) -> Resu
     if rows > MAX_CHAT_SENDERS {
         return Err(FAILED);
     }
-    Ok(Some(manifest::visible_condition(Some(&picked))))
+    if unpicked && !chat.one_to_one() {
+        return Ok(None);
+    }
+    Ok(Some((covering, Some(manifest::visible_condition(&picked)))))
 }
 
-/// The one chat `id` names and the pick that covers it. A chat outside the
-/// bound picks reads as an unknown one.
-fn covered_chat(reader: &SqliteReader, id: &str, rule: &Rule) -> Result<(Chat, String)> {
+/// A chat the bound picks may read.
+struct ReadableChat {
+    rowid: i64,
+    /// The pick that covers it.
+    covering: String,
+    /// The condition on its messages, empty under "All chats".
+    visible: String,
+}
+
+/// The one chat `id` names. A chat outside the bound picks reads as an
+/// unknown one.
+fn readable_chat(reader: &SqliteReader, id: &str, rule: &Rule) -> Result<ReadableChat> {
     let mut found = chats(reader, Some(id))?;
     let chat = match found.len() {
         0 => return Err(NOT_FOUND),
         1 => found.pop().ok_or(FAILED)?,
         _ => return Err(FAILED),
     };
-    let covering = chat.covering(rule).ok_or(NOT_FOUND)?;
-    Ok((chat, covering))
+    let (covering, visible) = readable(reader, &chat, rule)?.ok_or(NOT_FOUND)?;
+    Ok(ReadableChat {
+        rowid: chat.rowid,
+        covering,
+        visible: visible.unwrap_or_default(),
+    })
 }
 
 fn chat_message_page(
@@ -643,9 +689,8 @@ fn chat_message_page(
     rule: &Rule,
 ) -> Result<Value> {
     let id = args.as_json()["conversation"].as_str().ok_or(FAILED)?;
-    let (chat, covering) = covered_chat(reader, id, rule)?;
-    let visible = visible_messages(reader, chat.rowid, rule)?.unwrap_or_default();
-    message_page(reader, args, scope, Some((chat.rowid, &covering, &visible)))
+    let chat = readable_chat(reader, id, rule)?;
+    message_page(reader, args, scope, Some(&chat))
 }
 
 fn container_page(
@@ -707,16 +752,15 @@ fn check_bound(reader: &SqliteReader, scope: &BoundScope) -> Result<()> {
 }
 
 /// One page of a chat's or mailbox's messages. A Messages chat has already
-/// been checked against the picks: `chat` holds its row id, the pick that
-/// covers it and the condition from `visible_messages` (empty under "All chats").
+/// been checked against the picks.
 fn message_page(
     reader: &SqliteReader,
     args: &ValidatedArgs,
     scope: &BoundScope,
-    chat: Option<(i64, &str, &str)>,
+    chat: Option<&ReadableChat>,
 ) -> Result<Value> {
     const OP: &str = "messages.list";
-    let covering = chat.map(|(_, covering, _)| covering);
+    let covering = chat.map(|chat| chat.covering.as_str());
     let token = scope.token();
     let id = args.as_json()[token.info().scope_key]
         .as_str()
@@ -738,11 +782,11 @@ fn message_page(
     let mut items = Vec::new();
     match token {
         Token::Messages => {
-            let (rowid, _, visible) = chat.ok_or(FAILED)?;
+            let chat = chat.ok_or(FAILED)?;
             reader.query(
-                &manifest::messages_page_in_chat(visible),
+                &manifest::messages_page_in_chat(&chat.visible),
                 (
-                    rowid,
+                    chat.rowid,
                     since,
                     resumes,
                     after_ms,
@@ -1463,6 +1507,7 @@ mod tests {
         helper.close();
     }
 
+    mod chat_access;
     #[cfg(feature = "desk-probe")]
     mod desk_diagnostics;
 
@@ -1531,7 +1576,7 @@ mod tests {
         let chat = fx.database(CHAT_DB, Token::Messages);
         chat.execute_batch(
             "INSERT INTO chat VALUES (1, 'chat-fixture', 'Fixture Chat', 'fallback', 'SMS');
-             INSERT INTO message VALUES (1, 'rollback', 0, 0, NULL, 'still readable', NULL);
+             INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES (1, 'rollback', 0, 0, NULL, 'still readable', NULL);
              INSERT INTO chat_message_join VALUES (1, 1);",
         )
         .unwrap();
@@ -1812,7 +1857,7 @@ mod tests {
                 (4, 'd', NULL, 'd-fallback', 'SMS');
             INSERT INTO handle VALUES (1, 'Zulu'), (2, 'Alpha');
             INSERT INTO chat_handle_join VALUES (1, 1), (2, 1), (3, 1), (3, 2);
-            INSERT INTO message VALUES (1, 'message-1', 1234000000, 0, 1, 'not a label', NULL);
+            INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES (1, 'message-1', 1234000000, 0, 1, 'not a label', NULL);
             INSERT INTO chat_message_join VALUES (1, 1);",
             )
             .unwrap();
@@ -1908,7 +1953,7 @@ mod tests {
                                      (2, 'chat-b', NULL, 'fallback', 'iMessage');
              INSERT INTO handle VALUES (1, 'Zulu'), (2, 'Alpha');
              INSERT INTO chat_handle_join VALUES (1, 1), (1, 2);
-             INSERT INTO message VALUES
+             INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES
                 (1, 'plain', 3000000000, 0, 1, 'preferred text', x'01'),
                 (2, 'decoded', 2000000000, 1, 2, NULL, NULL),
                 (3, 'broken', 1000000000, 0, 2, NULL, x'01'),
@@ -2058,7 +2103,7 @@ mod tests {
                     (2, 'extra', NULL, 'f', 'SMS'), (3, 'group', NULL, 'f', 'iMessage');
                  INSERT INTO handle VALUES (1, '+15551234567'), (2, '+15550001111');
                  INSERT INTO chat_handle_join VALUES (1, 1), (2, 2), (3, 1), (3, 2);
-                 INSERT INTO message VALUES (1, 'approved-message', 1000000000, 0, 1, 'one', NULL),
+                 INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES (1, 'approved-message', 1000000000, 0, 1, 'one', NULL),
                     (2, 'extra-message', 2000000000, 0, 2, 'two', NULL),
                     (3, 'group-message', 3000000000, 0, 1, 'three', NULL);
                  INSERT INTO chat_message_join VALUES (1, 1), (2, 2), (3, 3);",
@@ -2189,7 +2234,7 @@ mod tests {
     }
 
     #[test]
-    fn messages_address_picks_cover_chats_and_only_messages_from_chosen_senders() {
+    fn messages_address_picks_cover_only_chats_where_every_known_sender_was_chosen() {
         let fx = Fixture::new();
         let chat = fx.database(CHAT_DB, Token::Messages);
         chat.execute_batch(
@@ -2200,10 +2245,10 @@ mod tests {
                 (3, '+15550009999'), (4, 'ada@example.com');
              INSERT INTO chat_handle_join VALUES (1, 1), (2, 2), (3, 1), (3, 2), (4, 1), (4, 3),
                 (5, 4);
-             INSERT INTO message VALUES (1, 'm1', 1000000000, 0, 1, 'one', NULL),
+             INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES (1, 'm1', 1000000000, 0, 1, 'one', NULL),
                 (2, 'm2', 2000000000, 0, 2, 'two', NULL), (3, 'm3', 3000000000, 0, 1, 'three', NULL),
                 (4, 'm4', 4000000000, 0, 3, 'four', NULL), (5, 'm5', 5000000000, 0, 4, 'five', NULL),
-                (6, 'from-eve', 6000000000, 0, 3, 'eve left the group', NULL),
+                (6, 'from-eve', 6000000000, 0, 3, 'eve then left the group', NULL),
                 (7, 'unknown', 7000000000, 0, NULL, 'no sender', NULL),
                 (8, 'mine', 2500000000, 1, NULL, 'from me', NULL);
              INSERT INTO chat_message_join VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5),
@@ -2273,29 +2318,42 @@ mod tests {
         let ada_phone = "h:+15551234567";
         let ada_email = "h:ada@example.com";
         let bob = "h:bob@example.com";
+        let eve = "h:+15550009999";
         let picks = json!([ada_phone, ada_email, bob]);
-        // One-to-one chats with picked addresses, and the group whose
-        // other participants were all picked; not the group with Eve. Eve's
-        // later message in the group she left does not date it.
+        // One-to-one chats with picked addresses; neither the group with Eve
+        // nor the group she wrote in before she left.
         assert_eq!(
             listed(&mut helper, picks.clone()),
             [
                 pair("ada-mail", ada_email),
-                pair("ada-bob", ada_phone),
                 pair("one-bob", bob),
                 pair("one-ada", ada_phone),
             ]
         );
+        // With Eve picked too, both groups are listed. The later message with
+        // no known sender does not date the group it is in.
         let group = helper.call(
             Token::Messages,
             "conversations.list",
             json!({}),
-            json!({"conversation":picks}),
+            json!({"conversation":[ada_phone, bob, eve]}),
         );
-        assert_eq!(group["value"]["items"][1]["id"], "ada-bob");
         assert_eq!(
-            group["value"]["items"][1]["last_message_ms"],
-            978307203000_i64
+            group["value"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| (
+                    item["id"].as_str().unwrap(),
+                    item["last_message_ms"].clone()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("ada-bob", json!(978307206000_i64)),
+                ("ada-eve", json!(978307204000_i64)),
+                ("one-bob", json!(978307202000_i64)),
+                ("one-ada", json!(978307201000_i64)),
+            ]
         );
         assert_eq!(
             listed(&mut helper, json!([ada_phone])),
@@ -2306,18 +2364,20 @@ mod tests {
         assert_eq!(all[0], pair("ada-bob", "all"));
 
         // A chat outside the picks is unreadable by its id.
-        let scope = json!({"conversation":picks});
-        assert_eq!(
-            helper.call(
-                Token::Messages,
-                "messages.list",
-                json!({"conversation":"ada-eve"}),
-                scope.clone()
-            ),
-            json!({"type":"error","code":"ability_item_not_found"})
-        );
-        // In a covered group, messages from someone who left it or from no
-        // known sender stay hidden; the person's own messages show.
+        for conversation in ["ada-eve", "ada-bob"] {
+            assert_eq!(
+                helper.call(
+                    Token::Messages,
+                    "messages.list",
+                    json!({"conversation":conversation}),
+                    json!({"conversation":picks})
+                ),
+                json!({"type":"error","code":"ability_item_not_found"}),
+                "{conversation}"
+            );
+        }
+        // In a covered group, messages from no known sender stay hidden; the
+        // person's own messages show.
         let ids = |reply: Value| -> Vec<String> {
             reply["items"]
                 .as_array()
@@ -2335,12 +2395,8 @@ mod tests {
                 scope,
             ))
         };
-        assert_eq!(group_messages(&mut helper, scope.clone()), ["m3", "mine"]);
         assert_eq!(
-            group_messages(
-                &mut helper,
-                json!({"conversation":[ada_phone, bob, "h:+15550009999"]})
-            ),
+            group_messages(&mut helper, json!({"conversation":[ada_phone, bob, eve]})),
             ["from-eve", "m3", "mine"]
         );
         assert_eq!(
@@ -2380,7 +2436,7 @@ mod tests {
                  INSERT INTO handle VALUES (1, '+15551234567'), (2, '{overlong}'), (3, x'00ff');
                  INSERT INTO chat_handle_join VALUES (1, 1), (2, 1), (2, 99), (3, 1), (3, NULL),
                     (4, 1), (4, 2), (5, 1), (5, 3);
-                 INSERT INTO message VALUES (1, 'm1', 1000000000, 0, 1, 'one', NULL),
+                 INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES (1, 'm1', 1000000000, 0, 1, 'one', NULL),
                     (2, 'm2', 2000000000, 0, 1, 'two', NULL), (3, 'm3', 3000000000, 0, 1, 'three', NULL),
                     (4, 'm4', 4000000000, 0, 1, 'four', NULL), (5, 'm5', 5000000000, 0, 1, 'five', NULL);
                  INSERT INTO chat_message_join VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5);"
@@ -2454,7 +2510,7 @@ mod tests {
                         ({rowid}, 'shared', 'Unrelated title', 'f', 'SMS');
                      INSERT INTO handle VALUES (1, 'Ada');
                      INSERT INTO chat_handle_join VALUES {extra_membership} (10, 1), (20, 1);
-                     INSERT INTO message VALUES (1, 'picked', 1000000000, 0, 1, 'Picked text', NULL),
+                     INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES (1, 'picked', 1000000000, 0, 1, 'Picked text', NULL),
                         (2, 'unrelated', 3000000000, 1, NULL, 'Unrelated text', NULL),
                         (3, 'control-message', 2000000000, 0, 1, 'Control text', NULL);
                      INSERT INTO chat_message_join VALUES (10, 1), ({rowid}, 2), (20, 3);"
@@ -2507,7 +2563,7 @@ mod tests {
                     (20, 'blank-member', NULL, 'f', 'SMS');
                  INSERT INTO handle VALUES (1, 'Ada'), (2, char(9, 8195, 10));
                  INSERT INTO chat_handle_join VALUES (10, 1), (20, 1), (20, 2);
-                 INSERT INTO message VALUES (1, 'picked', 1000000000, 0, 1, 'Picked text', NULL),
+                 INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES (1, 'picked', 1000000000, 0, 1, 'Picked text', NULL),
                     (2, 'blank-sender', 3000000000, 0, 2, 'Unknown sender', NULL),
                     (3, 'other-chat', 2000000000, 0, 1, 'Other text', NULL);
                  INSERT INTO chat_message_join VALUES (10, 1), (10, 2), (20, 3);",
@@ -2591,7 +2647,7 @@ mod tests {
         let chat = fx.database(CHAT_DB, Token::Messages);
         chat.execute_batch(
             "INSERT INTO chat VALUES (1, 'c', NULL, 'fallback', 'SMS');
-             INSERT INTO message VALUES
+             INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES
                 (1, 'newest', 5000000000, 0, NULL, 'first', NULL),
                 (2, 'huge-body', 4000000000, 0, NULL, NULL, NULL),
                 (3, 'huge-text-body', 3000000000, 0, NULL, NULL, NULL),
@@ -2697,7 +2753,7 @@ mod tests {
                 // nanoseconds disagree with their id order; n1 and n2 need
                 // floor division of negative nanoseconds to differ.
                 "INSERT INTO chat VALUES (1, 'c', NULL, 'fallback', 'SMS'), (2, 'other', NULL, 'f', 'SMS');
-                 INSERT INTO message VALUES
+                 INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES
                     (1, 'newest', 3000000000, 0, NULL, 'x', NULL),
                     (2, 'a-tie', 1500000100, 0, NULL, 'x', NULL),
                     (3, 'b-tie', 1500000900, 0, NULL, 'x', NULL),
@@ -2752,7 +2808,7 @@ mod tests {
         fx.database_with_encoding(CHAT_DB, Token::Messages, "UTF-16le")
             .execute_batch(
                 "INSERT INTO chat VALUES (1, 'c', NULL, 'fallback', 'SMS');
-                 INSERT INTO message VALUES
+                 INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES
                     (1, 'a', 1000000000, 0, NULL, 'x', NULL),
                     (2, 'é', 1000000000, 0, NULL, 'x', NULL),
                     (3, 'Ā', 1000000000, 0, NULL, 'x', NULL);
@@ -2915,7 +2971,7 @@ mod tests {
         fx.database(CHAT_DB, Token::Messages)
             .execute_batch(
                 "INSERT INTO chat VALUES (1, 'c', NULL, 'fallback', 'SMS');
-                 INSERT INTO message VALUES (1, 'm4', 4000000000, 0, NULL, 'x', NULL),
+                 INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES (1, 'm4', 4000000000, 0, NULL, 'x', NULL),
                     (2, 'm3', 3000000000, 0, NULL, 'x', NULL), (3, 'm2', 2000000000, 0, NULL, 'x', NULL),
                     (4, 'm1', 1000000000, 'not a flag', NULL, 'x', NULL);
                  INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (1, 3), (1, 4);",
@@ -3189,7 +3245,7 @@ mod tests {
 
     const BASE_CHAT: &str = "INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS');";
     const COMMITTED: &str =
-        "INSERT INTO message VALUES (1, 'committed', 0, 0, NULL, 'only in WAL', NULL);
+        "INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES (1, 'committed', 0, 0, NULL, 'only in WAL', NULL);
                              INSERT INTO chat_message_join VALUES (1, 1);";
 
     fn fixture_chat(store: &mut FdaStore) -> Result<Value> {
@@ -3339,7 +3395,7 @@ mod tests {
             if let Some(mut writer) = writer {
                 writer.execute(
                     "BEGIN IMMEDIATE;
-                    INSERT INTO message VALUES (2, 'uncommitted', 0, 0, NULL, 'hidden', NULL);
+                    INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES (2, 'uncommitted', 0, 0, NULL, 'hidden', NULL);
                     INSERT INTO chat_message_join VALUES (1, 2);",
                 );
                 let before = store_bytes(dir);

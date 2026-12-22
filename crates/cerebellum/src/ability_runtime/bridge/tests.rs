@@ -246,7 +246,7 @@ async fn arbiter(end: End) -> Value {
         let abort_task = job.task.abort_handle();
         let mut progress = Progress {
             host_calls: 1,
-            acted: false,
+            ..Default::default()
         };
         job.finish(None, &mut progress).await;
         abort_task.abort();

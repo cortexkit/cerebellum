@@ -505,8 +505,7 @@ fn conversation_text_counts_name_why_each_message_has_no_text() {
     let fx = Fixture::new();
     let chat = fx.database(CHAT_DB, Token::Messages);
     chat.execute_batch(
-        "ALTER TABLE message ADD COLUMN associated_message_type INTEGER;
-         ALTER TABLE message ADD COLUMN date_retracted INTEGER;
+        "ALTER TABLE message ADD COLUMN date_retracted INTEGER;
          ALTER TABLE message ADD COLUMN item_type INTEGER;
          ALTER TABLE message ADD COLUMN cache_has_attachments INTEGER;
          CREATE TABLE chat_recoverable_message_join (chat_id, message_id, delete_date);
@@ -678,7 +677,8 @@ fn conversation_text_counts_without_newer_columns_report_them_absent() {
     fx.database(CHAT_DB, Token::Messages)
         .execute_batch(
             "INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS');
-             INSERT INTO message VALUES (1, 'guid-1', 1, 0, NULL, NULL, NULL);
+             INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody) VALUES
+                 (1, 'guid-1', 1, 0, NULL, NULL, NULL);
              INSERT INTO chat_message_join VALUES (1, 1);",
         )
         .unwrap();
@@ -689,7 +689,7 @@ fn conversation_text_counts_without_newer_columns_report_them_absent() {
         json!({"conversation":"fixture"}),
         json!({"conversation":["all"]}),
     );
-    assert_eq!(reply["value"]["absent_columns"], 4, "{reply}");
+    assert_eq!(reply["value"]["absent_columns"], 3, "{reply}");
     assert_eq!(reply["value"]["recoverable"], Value::Null);
     assert_eq!(reply["value"]["both_empty"], 1);
     assert_eq!(reply["value"]["joined"], 1);
@@ -730,14 +730,16 @@ fn conversation_text_counts_name_each_decoder_refusal_and_empty_result() {
     ];
     for (id, text, body) in rows {
         chat.execute(
-            "INSERT INTO message VALUES (?1, 'guid-' || ?1, ?1, 0, NULL, ?2, ?3)",
+            "INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody)
+                VALUES (?1, 'guid-' || ?1, ?1, 0, NULL, ?2, ?3)",
             rusqlite::params![id, text, body],
         )
         .unwrap();
     }
     // A text value where the body blob belongs.
     chat.execute_batch(
-        "INSERT INTO message VALUES (1, 'guid-1', 1, 0, NULL, NULL, 'fixture');
+        "INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody)
+             VALUES (1, 'guid-1', 1, 0, NULL, NULL, 'fixture');
          INSERT INTO chat_message_join SELECT 1, ROWID FROM message;",
     )
     .unwrap();
@@ -806,7 +808,9 @@ fn conversation_text_counts_say_what_carries_each_empty_body() {
     ];
     for (id, subject, balloon, payload, edited) in rows {
         chat.execute(
-            "INSERT INTO message VALUES (?1, 'guid-' || ?1, ?1, 0, NULL, NULL, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody,
+                subject, balloon_bundle_id, payload_data, date_edited)
+                VALUES (?1, 'guid-' || ?1, ?1, 0, NULL, NULL, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![id, empty, subject, balloon, payload, edited],
         )
         .unwrap();
@@ -868,7 +872,8 @@ fn a_payload_over_the_value_limit_is_counted_and_a_refused_read_is_named() {
     // selects the payload, and the diagnostic only asks whether it is set.
     let empty = archive_with(b"\x05hello", b"\x00");
     chat.execute(
-        "INSERT INTO message VALUES (1, 'guid-1', 1, 0, NULL, NULL, ?1,
+        "INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody,
+            balloon_bundle_id, payload_data) VALUES (1, 'guid-1', 1, 0, NULL, NULL, ?1,
             'fixture.balloon', zeroblob(300 * 1024))",
         [&empty],
     )
@@ -876,7 +881,8 @@ fn a_payload_over_the_value_limit_is_counted_and_a_refused_read_is_named() {
     // A body over the same limit, which both the reader and the diagnostic
     // select, so SQLite refuses the read.
     chat.execute_batch(
-        "INSERT INTO message VALUES (2, 'guid-2', 2, 0, NULL, NULL, zeroblob(300 * 1024),
+        "INSERT INTO message (ROWID, guid, date, is_from_me, handle_id, text, attributedBody,
+            balloon_bundle_id, payload_data) VALUES (2, 'guid-2', 2, 0, NULL, NULL, zeroblob(300 * 1024),
             NULL, NULL);
          INSERT INTO chat_message_join VALUES (1, 1), (2, 2);",
     )

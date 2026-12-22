@@ -432,6 +432,7 @@ async fn internal_reader_serves_with_a_real_journal_reservation() {
             Arc::new(TerminalArbiter::new(request(json!({})))),
             Token::Calendar,
             PickRequest::Grant,
+            Vec::new(),
         )
         .await
         .unwrap();

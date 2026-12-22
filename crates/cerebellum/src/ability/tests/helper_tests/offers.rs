@@ -79,6 +79,7 @@ async fn offer_of(
         gate,
         &reach,
         request_kind,
+        None,
         |_| None,
     )
     .await
@@ -365,6 +366,7 @@ async fn desktop_fda_pick_needs_setup_until_permission_is_granted() {
             Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
             Token::Mail,
             PickRequest::DesktopChoices,
+            Vec::new(),
         )
     };
     let refusal = pick().await.unwrap_err();

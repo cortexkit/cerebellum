@@ -77,6 +77,7 @@ async fn entries_pin_the_reader_policy_shape_identity_and_counts() {
             Arc::new(TerminalArbiter::new(request(json!({})))),
             Token::Calendar,
             PickRequest::Grant,
+            Vec::new(),
         )
         .await
         .unwrap();

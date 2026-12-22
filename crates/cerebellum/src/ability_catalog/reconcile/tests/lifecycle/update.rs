@@ -128,6 +128,7 @@ async fn settle_current_card(rig: &Rig, agent: &str, id: &str) -> Value {
         gate.clone(),
         &version.reach,
         PickRequest::Grant,
+        None,
         |_| None,
     )
     .await

@@ -351,6 +351,16 @@ fn ambiguous_or_unknown_private_names_refuse_the_whole_file_on_macos() {
             }),
         ),
         (
+            "unknown private Mail name",
+            mutate(&|row| row["reach"]["stores"] = json!(["macos:mail.accounts/v2"])),
+        ),
+        (
+            "public and retired Mail names",
+            mutate(&|row| {
+                row["reach"]["stores"] = json!(["cap/mail.read@1", "macos:mail.accounts/v1"]);
+            }),
+        ),
+        (
             "both names in the reach",
             mutate(&|row| {
                 row["reach"]["stores"] = json!(["cap/messages.read@1", "macos:messages.people/v1"]);
@@ -376,6 +386,56 @@ fn ambiguous_or_unknown_private_names_refuse_the_whole_file_on_macos() {
     home.seed(&cases[2].1);
     let store = AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
     assert_unavailable(&store.snapshot(AGENT, CALENDAR).unwrap_err());
+}
+
+/// Development builds briefly saved Mail grants under a private name of their
+/// own. Such a row covers no mail, asks for Mail to be picked again and is
+/// written back unchanged, and every other grant in the file keeps working.
+#[test]
+fn a_development_builds_mail_grant_is_inactive_and_kept_unchanged() {
+    const RETIRED: &str = "macos:mail.accounts/v1";
+    let mut document: Value = serde_json::from_slice(EARLIER_MACOS).unwrap();
+    let mail = document["rows"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["agent_id"] == AGENT && row["ability"] == MAIL)
+        .unwrap();
+    mail["reach"]["stores"] = json!([RETIRED]);
+    mail["picks"]["stores"] = json!({RETIRED: ["account-1"]});
+    let mail = mail.clone();
+    let home = DataHome::new();
+    home.seed(&serde_json::to_vec(&document).unwrap());
+    let store = AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
+
+    let reach = current(Token::Mail);
+    let row = store.snapshot(AGENT, MAIL).unwrap().row.unwrap();
+    assert!(!row.covers(&reach, false));
+    assert_eq!(row.allowed_reach(&reach, false), None);
+    assert!(row.preselected_picks(&reach, |_, _| true).stores.is_empty());
+    assert_eq!(row.scopes_to_pick_again(&reach), [Token::Mail]);
+    assert_eq!(row.scopes_granted_before(&reach), [Token::Mail]);
+    let calendar = store.snapshot(AGENT, CALENDAR).unwrap().row.unwrap();
+    assert!(calendar.covers(&current(Token::Calendar), false));
+
+    // An unrelated save writes the row back as it was.
+    save(&store, messages_row(&["all"]));
+    let saved = fs::read(home.path()).unwrap();
+    assert!(rows_json(&saved).contains(&mail));
+
+    // Picking Mail again replaces it under the public name.
+    let mut fresh = messages_row(&["imap://work@example.test/INBOX"]);
+    fresh.ability = MAIL.into();
+    fresh.reach = reach.clone();
+    fresh.picks.stores = [(
+        Token::Mail.as_str().into(),
+        vec!["imap://work@example.test/INBOX".into()],
+    )]
+    .into();
+    save(&store, fresh);
+    let row = store.snapshot(AGENT, MAIL).unwrap().row.unwrap();
+    assert!(row.covers(&reach, false));
+    assert!(!fs::read_to_string(home.path()).unwrap().contains(RETIRED));
 }
 
 #[test]

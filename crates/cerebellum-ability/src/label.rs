@@ -27,8 +27,9 @@ fn breaks_line(c: char) -> bool {
 /// Characters that show nothing by themselves: text-direction marks, joiners,
 /// zero-width spaces, the soft hyphen, blank filler letters, variation
 /// selectors and Unicode's other default-ignorable characters. A label keeps
-/// them inside a name, where they shape the text around them; an application's
-/// name, which the application chose, loses them (see [`clean_app_name`]).
+/// them inside a name, where they shape the text around them. An application's
+/// name, which the application chose, loses them (see [`clean_app_name`]), and
+/// an address with one is never offered (see [`is_address_label`]).
 pub fn is_invisible(c: char) -> bool {
     matches!(
         c,
@@ -63,6 +64,13 @@ pub fn is_label(text: &str) -> bool {
         && !text
             .chars()
             .all(|c| c.is_whitespace() || breaks_line(c) || is_invisible(c))
+}
+
+/// Whether `text` can be offered as an address the person picks. Besides being
+/// a label, it holds no character that is invisible or changes the direction of
+/// the text: with one, it would look exactly like a different address.
+pub fn is_address_label(text: &str) -> bool {
+    is_label(text) && !text.contains(is_invisible)
 }
 
 /// `text` as a label, or `None` when nothing readable is left. A text that is
@@ -169,6 +177,49 @@ mod tests {
         }
         assert!(is_label(&"é".repeat(100)));
         assert!(!is_label(&format!("{}a", "é".repeat(100))));
+    }
+
+    #[test]
+    fn an_address_with_an_invisible_or_direction_character_is_not_offered() {
+        for address in [
+            "boss@example.com",
+            "+15551234567",
+            "Mom",
+            "שלום@example.com",
+            "urn:biz:fixture",
+            "Shop & Co 24/7",
+        ] {
+            assert!(is_address_label(address), "{address:?}");
+        }
+        for hidden in [
+            '\u{ad}',
+            '\u{34f}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{e0061}',
+        ] {
+            for address in [
+                format!("boss@example.com{hidden}"),
+                format!("bo{hidden}ss@example.com"),
+                format!("{hidden}boss@example.com"),
+            ] {
+                assert!(!is_address_label(&address), "{address:?}");
+            }
+        }
+        // What is not a label is not an address either.
+        for refused in ["", " boss@example.com", "a\nb"] {
+            assert!(!is_address_label(refused), "{refused:?}");
+        }
     }
 
     #[test]

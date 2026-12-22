@@ -495,6 +495,7 @@ async fn list_and_choices_titles_match_the_turn_on_card_target_label() {
         Arc::new(TerminalArbiter::new(request(json!({})))),
         &AbilityVersion::from_package(&package).reach,
         PickRequest::DesktopChoices,
+        None,
         |_| None,
     )
     .await

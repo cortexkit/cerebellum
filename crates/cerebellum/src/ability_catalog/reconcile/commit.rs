@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use cerebellum_ability::Platform;
 use serde::{Deserialize, Serialize};
 use tokio::{task::JoinHandle, time::Instant};
 
@@ -27,6 +28,25 @@ pub(super) struct CommitEffects {
     notices: Vec<CommittedChange>,
     reports: Vec<Intent>,
     retire: Vec<String>,
+}
+
+impl CommitEffects {
+    /// The form to save, with the grant rows' store names as in the grant file.
+    pub(super) fn saved_form(&self, platform: Platform) -> Self {
+        Self {
+            rows: self
+                .rows
+                .iter()
+                .map(|row| row.saved_form(platform))
+                .collect(),
+            ..self.clone()
+        }
+    }
+
+    /// Turn effects as saved into their in-memory form.
+    pub(super) fn load(&mut self, platform: Platform) -> Result<(), &'static str> {
+        self.rows.iter_mut().try_for_each(|row| row.load(platform))
+    }
 }
 
 #[cfg(test)]

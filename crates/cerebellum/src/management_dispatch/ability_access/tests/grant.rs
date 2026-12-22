@@ -218,6 +218,33 @@ async fn audit(f: &Fixture) -> Vec<Value> {
         .collect()
 }
 
+/// The `detail` of every journal line about turning an ability on, in order.
+pub(super) async fn grant_lines(f: &Fixture) -> Vec<Value> {
+    f.planes
+        .browser
+        .journal_export_for_test()
+        .await
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["detail"].clone())
+        .filter(|detail| detail["operation"] == GRANT)
+        .collect()
+}
+
+/// The two journal lines of a confirmed request: the answer, then the result.
+pub(super) fn confirmed_lines(abilities: &[&str], refused: Option<&str>) -> [Value; 2] {
+    let mut result = json!({"event": "ability_access.result", "operation": GRANT,
+        "agent_id": AGENT, "abilities": abilities, "outcome": "saved"});
+    if let Some(code) = refused {
+        result["outcome"] = json!("refused");
+        result["code"] = json!(code);
+    }
+    [
+        json!({"event": "operator.confirm", "operation": GRANT, "agent_id": AGENT,
+            "abilities": abilities, "outcome": "confirmed"}),
+        result,
+    ]
+}
+
 fn example(f: &mut Fixture) -> Arc<Mutex<Option<Value>>> {
     let mut manifest: Value = serde_json::from_slice(builtin_manifest(Token::Calendar)).unwrap();
     manifest["name"] = json!(EXAMPLE);
@@ -422,6 +449,54 @@ async fn a_disappearing_picked_id_invalidates_a_waiting_grant() {
     allow(&f, check);
     assert_eq!(reply(&mut outgoing, 7).await, refusal("ability_changed"));
     assert_no_effect(&f, ABILITY);
+    assert_eq!(
+        grant_lines(&f).await,
+        confirmed_lines(&[ABILITY], Some("ability_changed"))
+    );
+}
+
+/// The lines name the Fonso and the ability, and nothing that was picked:
+/// `confirmed_lines` compares the whole detail.
+#[tokio::test]
+async fn a_saved_grant_journals_its_target_and_then_its_result() {
+    let f = Fixture::new();
+    let offer = choices(&f, ABILITY).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+    let check = confirmation(&mut outgoing, "Turn on Calendar for this Fonso").await;
+    assert!(grant_lines(&f).await.is_empty());
+    allow(&f, check);
+    reply(&mut outgoing, 7).await;
+    assert_eq!(grant_lines(&f).await, confirmed_lines(&[ABILITY], None));
+}
+
+/// Fail the journal's next write once the operator has confirmed, which is the
+/// line with the result.
+#[tokio::test]
+async fn a_result_line_that_cannot_be_written_leaves_the_grant_saved() {
+    let mut f = Fixture::new();
+    let browser = Arc::clone(&f.planes.browser);
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .ability_access_fixture
+        .before_grant_commit = Some(Arc::new(move || {
+        let browser = Arc::clone(&browser);
+        Box::pin(async move { browser.fail_next_user_journal_commit_for_test().await })
+    }));
+    let offer = choices(&f, ABILITY).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+    let check = confirmation(&mut outgoing, "Turn on Calendar for this Fonso").await;
+    allow(&f, check);
+    assert_eq!(
+        reply(&mut outgoing, 7).await,
+        json!({"result":{"state":"granted"}})
+    );
+    assert!(f.store().snapshot(AGENT, ABILITY).unwrap().row.is_some());
+    assert_eq!(
+        grant_lines(&f).await,
+        confirmed_lines(&[ABILITY], None)[..1]
+    );
 }
 
 #[tokio::test]

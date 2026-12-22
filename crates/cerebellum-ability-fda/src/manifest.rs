@@ -31,7 +31,8 @@ const MESSAGES: &[Table] = &[
     table!(chat: ROWID, guid, display_name, chat_identifier, service_name),
     table!(handle: ROWID, id),
     table!(chat_handle_join: chat_id, handle_id),
-    table!(message: ROWID, guid, date, is_from_me, handle_id, text, attributedBody),
+    table!(message: ROWID, guid, date, is_from_me, handle_id, text, attributedBody,
+        associated_message_type),
     table!(chat_message_join: chat_id, message_id),
 ];
 
@@ -316,21 +317,29 @@ const MESSAGES_PAGE_IN_CHAT: &str =
 /// The placeholder in a chat query for the visible-messages condition.
 const VISIBLE: &str = "VISIBLE";
 
+/// The `associated_message_type` values of ordinary messages: 0 for most, and
+/// 2 and 3 for iMessage app messages. Every other value ties the row to another
+/// message: 2000 to 2007 add a reaction, 3000 to 3007 remove one, and 1000
+/// places a sticker. A reaction's own text repeats the text of the message it
+/// is about, as in `Loved "..."`. Apple doesn't document these numbers; they
+/// are the ones github.com/ReagentX/imessage-exporter reads
+/// (imessage-database/src/tables/messages/message.rs).
+const ORDINARY_MESSAGE_TYPES: &str = "0, 2, 3";
+
 /// The visible-messages condition for message rows `m` when a chat's readers
 /// may see only some senders: the person's own messages and messages whose
 /// sender handle row is one of `senders`. A message with no sender row is
-/// hidden. `None` shows every message.
-pub(crate) fn visible_condition(senders: Option<&[i64]>) -> String {
-    match senders {
-        None => String::new(),
-        Some(senders) => {
-            let list: Vec<_> = senders.iter().map(i64::to_string).collect();
-            format!(
-                "AND (m.is_from_me = 1 OR m.handle_id IN ({}))",
-                list.join(", ")
-            )
-        }
-    }
+/// hidden. So is every reaction, the person's own included, because it can
+/// repeat a hidden message, and every row of a type not known to be an ordinary
+/// message.
+pub(crate) fn visible_condition(senders: &[i64]) -> String {
+    let list: Vec<_> = senders.iter().map(i64::to_string).collect();
+    format!(
+        "AND (m.is_from_me = 1 OR m.handle_id IN ({}))
+        AND (m.associated_message_type IS NULL
+            OR m.associated_message_type IN ({ORDINARY_MESSAGE_TYPES}))",
+        list.join(", ")
+    )
 }
 
 /// `MESSAGES_PAGE_IN_CHAT` with a condition from `visible_condition`.

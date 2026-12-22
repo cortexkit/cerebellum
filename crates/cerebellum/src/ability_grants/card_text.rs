@@ -7,7 +7,7 @@ use std::{
 };
 
 use cerebellum_ability::{
-    label::{clean_label, cut_label, is_label, MAX_LABEL_BYTES},
+    label::{clean_label, cut_label, is_address_label, MAX_LABEL_BYTES},
     page::ScopeChoice,
     tokens::ScopeCheck,
     Token,
@@ -28,6 +28,9 @@ pub const SETUP_REMEDY: &str = "Finish setting this up on the computer, then try
 /// Shown on the settings page when Messages lists nobody to pick beyond the
 /// option covering every chat.
 pub(super) const NO_CHATS: &str = "No chats yet.";
+/// Shown on the settings page below an address that matches no contact, so a
+/// sender whose address is a name can't be taken for a contact.
+pub(super) const NOT_IN_CONTACTS: &str = "Not in Contacts";
 /// The option covering every chat, as the Messages helper labels it.
 const ALL_CHATS: &str = "All chats";
 
@@ -171,13 +174,14 @@ pub fn app_option(identity: AppIdentity<'_>, installed_name: Option<&str>) -> St
 /// name with nothing left falls back to the choice's address or account.
 ///
 /// Where picks are addresses, the address identifies what is granted, so it is
-/// shown exactly or the choice is left out. It is the detail, or the label of
+/// shown exactly or the choice is left out, also when an invisible character
+/// would make it look like another address. It is the detail, or the label of
 /// a choice without a detail.
 pub(super) fn presentable(token: Token, mut choice: ScopeChoice) -> Option<ScopeChoice> {
     choice.account = choice.account.as_deref().and_then(clean_label);
     if let ScopeCheck::Covering { all } = token.info().scope_check {
         let address = choice.detail.as_deref().unwrap_or(&choice.label);
-        if choice.id != all && !is_label(address) {
+        if choice.id != all && !is_address_label(address) {
             return None;
         }
         choice.label = clean_label(&choice.label).or_else(|| choice.detail.clone())?;

@@ -100,6 +100,17 @@ trait StatusSource: Send + Sync + 'static {
         Err(Refusal::SourceFailed)
     }
 
+    /// The choices, including every address in `saved` (ids already granted).
+    /// Only Messages picks addresses, and only the macOS helper reads Messages,
+    /// so an in-process source has nothing to add.
+    fn choices_with_saved(
+        &self,
+        token: Token,
+        _saved: &[String],
+    ) -> Result<Vec<serving::ScopeChoice>, Refusal> {
+        self.choices(token)
+    }
+
     fn read(
         &self,
         _token: Token,
@@ -358,8 +369,9 @@ impl AbilityPlane {
         gate: Arc<TerminalArbiter>,
         token: Token,
         request: PickRequest,
+        saved: Vec<String>,
     ) -> Result<Vec<ScopeChoice>, PickError> {
-        let operation = ReadOperation::OfferChoices(request);
+        let operation = ReadOperation::OfferChoices { request, saved };
         match self.offer(browser, facts, gate, token, operation).await? {
             ReadReply::OfferChoices(choices) => Ok(choices),
             _ => unreachable!("offer choices return internal records"),
@@ -381,7 +393,7 @@ impl AbilityPlane {
     ) -> Result<Vec<ScopeChoice>, PickError> {
         let ScopeCheck::Covering { all } = token.info().scope_check else {
             return self
-                .offer_choices(browser, facts, gate, token, request)
+                .offer_choices(browser, facts, gate, token, request, Vec::new())
                 .await;
         };
         let operation = ReadOperation::OfferReady(request);
