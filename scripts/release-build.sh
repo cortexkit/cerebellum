@@ -368,6 +368,10 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 #   export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=macos-picture-text-review/v1@<sha>
 # macOS picture-text review binding (leave unbound until reviewed).
 
+# Mail to one address is compiled out unless its review key is set. Only an
+# export in this script can bind it for release; preflight checks the ancestor.
+# Mail address review binding (leave unbound until reviewed).
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but

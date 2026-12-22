@@ -11,7 +11,7 @@ use crate::{
     canonical::canonical_json_bytes,
     package::{
         builtin_mail_drafts_manifest, builtin_manifest, load_bytes, load_dir, parse_builtin,
-        review_manifest, CheckedCommand, Package, PackageError, PackageReason, BUILTIN_NAMES,
+        review_manifest, CheckedCommand, Package, PackageError, PackageReason,
     },
     Token,
 };
@@ -71,9 +71,7 @@ fn registry_and_sha256sums_pin_the_v2_corpus() {
             "label": spec.label,
         })
     });
-    let mut reserved_names = BUILTIN_NAMES;
-    reserved_names.sort_unstable();
-    let registry = json!({"version": 2, "commands": commands, "reserved_names": reserved_names});
+    let registry = json!({"version": 2, "commands": commands, "reserved_names": super::historical_reserved_names()});
     assert_eq!(
         fs::read(path.join("registry.json")).unwrap(),
         canonical_json_bytes(&registry)

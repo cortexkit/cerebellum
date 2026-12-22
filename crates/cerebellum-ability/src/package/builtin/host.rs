@@ -1,0 +1,40 @@
+//! Host-run abilities may be reserved even in builds that do not offer them.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostReach {
+    AppCommands,
+    MailAddress,
+}
+
+pub struct HostBuiltin {
+    pub name: &'static str,
+    pub manifest: &'static [u8],
+    pub guide: &'static str,
+    pub platform: &'static str,
+    pub review_key: &'static str,
+    pub(crate) reach: HostReach,
+}
+
+pub const MAIL_DRAFTS: &str = "@cortexkit/ability-mail-drafts";
+pub const MAIL_ADDRESS: &str = "@cortexkit/ability-mail-address";
+
+pub(super) const MAIL_DRAFTS_BUILTIN: HostBuiltin = HostBuiltin {
+    name: MAIL_DRAFTS,
+    manifest: include_bytes!("mail_drafts.json"),
+    guide: include_str!("mail_drafts.md"),
+    platform: "macos",
+    review_key: "CEREBELLUM_APP_COMMANDS_REVIEW_REVISION",
+    reach: HostReach::AppCommands,
+};
+
+pub static HOST_BUILTINS: &[HostBuiltin] = &[
+    MAIL_DRAFTS_BUILTIN,
+    HostBuiltin {
+        name: MAIL_ADDRESS,
+        manifest: include_bytes!("mail_address.json"),
+        guide: include_str!("mail_address.md"),
+        platform: "macos",
+        review_key: "CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION",
+        reach: HostReach::MailAddress,
+    },
+];

@@ -197,6 +197,8 @@ fn reach(value: &Value, grammar: Grammar) -> Result<Option<review::Declaration<'
         &["apps", "sites", "stores"],
         if grammar.allows_commands() {
             &["app_commands"]
+        } else if grammar == Grammar::HostBuiltin(super::HostReach::MailAddress) {
+            &["mail_address"]
         } else {
             &[]
         },
@@ -235,6 +237,17 @@ fn reach(value: &Value, grammar: Grammar) -> Result<Option<review::Declaration<'
             .map(|_| ())
     })?;
     let empty = apps.is_empty() && sites.is_empty() && stores.is_empty();
+    if let Some(mail_address) = reach.get("mail_address") {
+        match mail_address.as_bool() {
+            Some(true) => (),
+            Some(false) => return Err(invalid("/reach/mail_address", ValueUnknown)),
+            None => return Err(invalid("/reach/mail_address", WrongType)),
+        }
+        if !empty {
+            return Err(invalid("/reach", ReachMixed));
+        }
+        return Ok(None);
+    }
     match reach.get("app_commands") {
         Some(commands) => {
             let declaration = review::check_declaration(commands)?;

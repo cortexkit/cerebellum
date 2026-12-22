@@ -4,6 +4,7 @@ use crate::ability_use::host_command::Outcome;
 use crate::{ability::MAIL_DRAFTS, flat_tools};
 #[cfg(app_commands_reviewed)]
 use cerebellum_ability::app_command::{AppCommand, CommandArgs};
+use cerebellum_ability::package::builtin_mail_drafts_manifest;
 
 #[cfg(app_commands_reviewed)]
 const READER: &str = "@cortexkit/ability-mail";

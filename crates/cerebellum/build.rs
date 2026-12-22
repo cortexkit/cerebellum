@@ -11,6 +11,10 @@
 
 #[path = "../build-provenance.rs"]
 mod build_provenance;
+// The build script reads only the keys, not the package metadata.
+#[allow(dead_code)]
+#[path = "../cerebellum-ability/src/package/builtin/host.rs"]
+mod host_builtins;
 mod picture_text_review;
 mod readers_review_binding;
 mod readers_review_paths;
@@ -35,6 +39,7 @@ fn main() {
     bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
+    bind_host_builtin_reviews();
     bind_app_commands_review();
     let mac_reviews = MacReviewRevisions {
         readers: review_env(READERS_REVIEW_KEY),
@@ -46,9 +51,25 @@ fn main() {
     build_provenance::bind();
 }
 
+fn bind_host_builtin_reviews() {
+    let reviewed = host_builtins::HOST_BUILTINS
+        .iter()
+        .filter_map(|builtin| {
+            let key = builtin.review_key;
+            println!("cargo:rerun-if-env-changed={key}");
+            std::env::var(key)
+                .is_ok_and(|revision| !revision.trim().is_empty())
+                .then_some(key)
+        })
+        .collect::<Vec<_>>();
+    println!(
+        "cargo:rustc-env=CEREBELLUM_BOUND_HOST_BUILTINS={}",
+        reviewed.join(",")
+    );
+}
+
 fn bind_app_commands_review() {
     const KEY: &str = "CEREBELLUM_APP_COMMANDS_REVIEW_REVISION";
-    println!("cargo:rerun-if-env-changed={KEY}");
     println!("cargo:rustc-check-cfg=cfg(app_commands_reviewed)");
     println!("cargo:rustc-check-cfg=cfg(app_commands_test_support)");
     println!("cargo:rustc-check-cfg=cfg(mail_command_worker)");

@@ -40,8 +40,7 @@ impl GrantRow {
 
 #[cfg(test)]
 impl GrantRow {
-    /// A permission for one email address, as a later build saves it. Nothing
-    /// in this build offers such a permission, so tests write the row directly.
+    /// A saved permission for one email address, without going through settings.
     pub(crate) fn for_mail_address(agent_id: &str, address: &str, machine_uuid: &str) -> Self {
         Self {
             agent_id: agent_id.into(),

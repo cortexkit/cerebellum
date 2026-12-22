@@ -10,8 +10,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use cerebellum_ability::{
     address::same_pick,
     package::{
-        builtin_guide, builtin_mail_drafts_manifest, builtin_manifest, parse_builtin, Package,
-        PackageError,
+        builtin_guide, builtin_manifest, parse_builtin, Package, PackageError, HOST_BUILTINS,
     },
     Platform,
 };
@@ -336,11 +335,9 @@ fn builtins_with_guides(platform: Platform) -> impl Iterator<Item = (Package, &'
         .tokens()
         .iter()
         .map(|&token| (builtin_manifest(token), builtin_guide(token)))
-        .chain(crate::ability::app_commands_reviewed(platform).then(|| {
-            (
-                builtin_mail_drafts_manifest(),
-                include_str!("ability_access/mail_drafts.md"),
-            )
+        .chain(HOST_BUILTINS.iter().filter_map(move |builtin| {
+            crate::ability::host_builtin_reviewed(builtin, platform)
+                .then_some((builtin.manifest, builtin.guide))
         }))
         .map(|(manifest, guide)| {
             (

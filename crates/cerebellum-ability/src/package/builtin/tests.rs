@@ -2,7 +2,10 @@ use serde_json::{json, Value};
 
 use super::{builtin_guide, builtin_manifest};
 use crate::{
-    package::{check_guide, codemode_operation_name, parse_builtin, BUILTIN_NAMES},
+    package::{
+        builtin_names, check_guide, codemode_operation_name, load_bytes, parse_builtin,
+        review_manifest, PackageError, PackageReason, HOST_BUILTINS, MAIL_ADDRESS,
+    },
     schema::{args_schema, result_schema, validate_shape},
     Operation, Platform, Token, TOKENS,
 };
@@ -199,7 +202,68 @@ fn included_manifests_parse_with_pinned_package_digests() {
         assert_eq!(package.package_digest(), expected, "{token:?}");
         assert_eq!(package.module_bytes(), None, "{token:?}");
         let name = package.manifest()["name"].as_str().unwrap();
-        assert!(BUILTIN_NAMES.contains(&name), "{name} must be reserved");
+        assert!(
+            builtin_names().any(|reserved| reserved == name),
+            "{name} must be reserved"
+        );
+    }
+}
+
+#[test]
+fn mail_address_is_a_host_read_and_only_its_compiled_manifest_may_declare_the_reach() {
+    let builtin = HOST_BUILTINS
+        .iter()
+        .find(|row| row.name == MAIL_ADDRESS)
+        .unwrap();
+    let package = parse_builtin(builtin.manifest).unwrap();
+    let manifest = package.manifest();
+    assert_eq!(manifest["name"], MAIL_ADDRESS);
+    assert_eq!(package.namespace(), Some("mail_address"));
+    assert_eq!(manifest["title"], "Mail to one address");
+    assert_eq!(manifest["platforms"], json!(["macos"]));
+    assert_eq!(
+        manifest["reach"],
+        json!({"apps":[],"sites":[],"stores":[],"mail_address":true})
+    );
+    assert!(package.commands().is_empty());
+    assert!(package.module_bytes().is_none());
+    let operations = manifest["operations"].as_array().unwrap();
+    assert_eq!(operations.len(), 2);
+    for (operation, name) in operations.iter().zip(["messages.list", "messages.get"]) {
+        assert_eq!(operation["name"], name);
+        assert_eq!(operation["acts"], false);
+    }
+    check_guide(
+        builtin.guide.as_bytes(),
+        package.namespace(),
+        ["messages.list", "messages.get"],
+    )
+    .unwrap();
+
+    let expected = PackageError {
+        field: "/reach/mail_address".into(),
+        reason: PackageReason::MemberUnknown,
+    };
+    let mut copied = builtin.manifest.to_vec();
+    copied.push(b' ');
+    assert_eq!(parse_builtin(&copied).unwrap_err(), expected);
+
+    // External manifests have no built-in namespace member. Even a renamed
+    // package using the rest of the same declaration can't request this reach.
+    let mut external = manifest.clone();
+    external.as_object_mut().unwrap().remove("namespace");
+    for name in [MAIL_ADDRESS, "@example/ability-inbox"] {
+        external["name"] = json!(name);
+        let bytes = serde_json::to_vec(&external).unwrap();
+        assert_eq!(load_bytes(&bytes, Vec::new()).unwrap_err(), expected);
+        // Review redacts unknown member names; the refusal reason is the same.
+        assert_eq!(
+            review_manifest(&bytes).unwrap_err(),
+            PackageError {
+                field: "/reach".into(),
+                reason: PackageReason::MemberUnknown,
+            }
+        );
     }
 }
 
