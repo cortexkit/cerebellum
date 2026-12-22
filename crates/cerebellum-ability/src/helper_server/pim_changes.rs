@@ -154,12 +154,16 @@ pub enum ApplyReply {
 
 fn saved_revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     let revision = String::deserialize(deserializer)?;
-    if revision.is_empty() || revision.len() > 128 {
+    if !valid_revision(&revision) {
         return Err(serde::de::Error::custom(
             "invalid saved item revision length",
         ));
     }
     Ok(Some(revision))
+}
+
+pub(crate) fn valid_revision(revision: &str) -> bool {
+    !revision.is_empty() && revision.len() <= 128
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

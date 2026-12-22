@@ -17,12 +17,19 @@ mod contacts;
 #[cfg(feature = "ability-pim")]
 mod event_kit;
 
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+pub use contacts::{ContactDetails, ContactNameDetails, MembershipPlace, PostalAddressReading};
 #[cfg(feature = "ability-pim")]
 pub use contacts::{ContactReading, ContactsStore, ContainerReading, GroupReading, LabeledValue};
 #[cfg(feature = "ability-pim")]
 pub use event_kit::{
     event_date_bounds, CalendarReading, DueDateComponents, EventCalendar, EventReading, EventStore,
     ReminderList, ReminderReading,
+};
+#[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
+pub use event_kit::{
+    AlertReading, EventDetails, EventOccurrence, ParticipantReading, ReminderDetails,
+    StructuredLocationReading,
 };
 
 #[cfg(feature = "ability-pim")]
