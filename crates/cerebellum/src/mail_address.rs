@@ -6,7 +6,9 @@
     reason = "only settings uses Mail before the read handlers land"
 )]
 
+mod id;
 pub(crate) mod page;
+pub(crate) mod visible;
 pub(crate) mod wording;
 mod worker;
 
@@ -14,6 +16,8 @@ mod worker;
 pub(crate) mod fake;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod visible_tests;
 
 use std::time::Instant;
 
