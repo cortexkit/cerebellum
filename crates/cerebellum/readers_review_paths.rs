@@ -59,10 +59,16 @@ pub(crate) const EXCLUDED: &[(&str, &str)] = &[];
 /// dependency files for a Darwin release check and refuses any other
 /// in-repository input outside the bound paths.
 #[allow(dead_code, reason = "read by the inventory test, not by build.rs")]
-pub(crate) const NON_READER_INPUTS: &[(&str, &str)] = &[(
-    "extension/terminal-read-only-methods.json",
-    "user_browser.rs embeds the browser's read-only CDP method set for timeout replies; no reader decision reads it",
-)];
+pub(crate) const NON_READER_INPUTS: &[(&str, &str)] = &[
+    (
+        "extension/terminal-read-only-methods.json",
+        "user_browser.rs embeds the browser's read-only CDP method set for timeout replies; no reader decision reads it",
+    ),
+    (
+        "extension/type-clear.mjs",
+        "browser typing injects this script into a web page to check that a field is empty; no reader decision reads it",
+    ),
+];
 
 pub(crate) fn reviewed_paths() -> impl Iterator<Item = &'static str> {
     WORKSPACE_CRATES.iter().chain(OTHER_INPUTS).copied()

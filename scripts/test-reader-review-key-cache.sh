@@ -309,7 +309,9 @@ paired_build
 # Only the picture review covers the whole scripts directory. Even a target
 # that cannot activate picture text must reject a stale pair.
 printf 'unreviewed\n' > scripts/fixture-picture-only
-expect_refused 'picture-only change in a paired build' 'reviewed picture-text paths changed' paired_build
+# The refusal names the file, so a leftover isn't mistaken for a source change.
+expect_refused 'picture-only change in a paired build' \
+  'while they do: ?? scripts/fixture-picture-only' paired_build
 rm scripts/fixture-picture-only
 paired_build
 picture="macos-picture-text-review/v1@$bound_tip"

@@ -292,8 +292,22 @@ fn check_reviewed_paths(commit: &str, paths: &[&str], subject: &str) -> Result<(
     ];
     status.extend_from_slice(paths);
     status.push(&release_script);
-    let clean = git_capture(&status).is_ok_and(|out| out.status.success() && out.stdout.is_empty());
-    if !clean || !git_succeeds(&diff) {
+    let uncommitted = git_capture(&status)
+        .ok()
+        .filter(|out| out.status.success())
+        .ok_or_else(|| format!("Git could not inspect the reviewed {subject} paths"))?
+        .stdout;
+    if !uncommitted.is_empty() {
+        // Usually leftovers of a script or test, so name them: without the
+        // names this reads like a source change that needs a new review.
+        let listing = String::from_utf8_lossy(&uncommitted);
+        let names: Vec<_> = listing.lines().take(5).collect();
+        return Err(format!(
+            "the reviewed {subject} paths hold files that differ from the commit, and the key is stale while they do: {}",
+            names.join(", ")
+        ));
+    }
+    if !git_succeeds(&diff) {
         return Err(format!(
             "the reviewed {subject} paths changed after {commit}; the key is stale until they are reviewed again"
         ));
