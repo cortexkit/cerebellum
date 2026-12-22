@@ -121,6 +121,7 @@ impl<'de> Deserialize<'de> for LaunchProfile {
 
 pub(crate) mod capture_ownership;
 mod commit;
+pub(crate) mod diagnostics;
 mod identity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use commit::commit_barred_observing_intent;
@@ -1007,13 +1008,6 @@ impl<S: JournalStorage> DurableLaunchJournal<S> {
         self.core.read_obligation_audit(sequence)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn settle_unreleased_attempt(&mut self, intent: LaunchIntentHandle) -> bool {
-        let sequence = intent.sequence();
-        // A recorded image mismatch has already terminalized the attempt.
-        self.core.classify(sequence).is_none() || self.terminalize_recovered(sequence).is_some()
-    }
-
     fn active_launch_attempts(
         &self,
     ) -> Result<Vec<ActiveLaunchAttempt>, BrowserLaunchRecoveryFailure> {
@@ -1074,18 +1068,6 @@ impl<S: JournalStorage> DurableLaunchJournal<S> {
         self.core
             .attach_obligation_material(handle, RECOVERY_CLEAR_SLOT, 0, bytes)
             .map(|_| ())
-    }
-
-    /// Consume one active record the way startup recovery consumes a record
-    /// whose browser is proven gone. `None` when it was not active or the
-    /// terminal record could not be written.
-    pub fn terminalize_recovered(
-        &mut self,
-        sequence: u64,
-    ) -> Option<cerebellum_core::journal::RecoveryAction> {
-        self.core
-            .recover_record(sequence)
-            .map(|recovered| recovered.recovery_action)
     }
 
     fn active_launch_attempt(
@@ -1276,10 +1258,10 @@ where
             // attempt cannot be refused on its own. The record is consumed so
             // it does not wedge every later start, and the failure refuses
             // every launch from this process instead.
-            let journal_action = journal
-                .core
-                .recover_record(attempt.sequence)
-                .map(|recovered| recovered.recovery_action);
+            let journal_action = journal.recover_with_stage(
+                attempt.sequence,
+                diagnostics::Stage::RECOVERY_INVALID_INTENT,
+            );
             if journal_action.is_none() {
                 first_failure.get_or_insert(BrowserLaunchRecoveryFailure::JournalTerminalization);
             }
@@ -1312,10 +1294,14 @@ where
             continue;
         }
 
-        let journal_action = journal
-            .core
-            .recover_record(attempt.sequence)
-            .map(|recovered| recovered.recovery_action);
+        let journal_action = journal.recover_with_stage(
+            attempt.sequence,
+            if attempt.recorded_generation.is_some() {
+                diagnostics::Stage::RECOVERY_BEFORE_ATTESTATION
+            } else {
+                diagnostics::Stage::RECOVERY_BEFORE_GENERATION
+            },
+        );
         if journal_action.is_none() {
             first_failure.get_or_insert(BrowserLaunchRecoveryFailure::JournalTerminalization);
         }
@@ -3314,10 +3300,19 @@ mod tests {
         let events = Events::new();
         let mut process = RecordingOrphanProcess::new(Ok(Some(1)), events.clone());
         let mut custody = RecordingOrphanCustody::new(events);
+        let cancelled = || {
+            let mut metrics = serde_json::Map::new();
+            diagnostics::add_health_metrics(&mut metrics);
+            metrics["browserLaunchFailureStages"]["recovery_before_generation"]
+                .as_u64()
+                .unwrap()
+        };
+        let before = cancelled();
 
         let outcomes = recover_browser_launches(&mut journal, &mut process, &mut custody)
             .expect("cancel unattested record");
 
+        assert!(cancelled() > before);
         assert_eq!(
             outcomes,
             vec![BrowserLaunchRecoveryOutcome {

@@ -54,7 +54,9 @@ impl BrowserSessionLauncher for Arc<Launcher> {
         self.launched.notify_one();
         pass(&self.launch_gate);
         if self.refuse {
-            return Err(json!({"outcome":"profile_busy", "browser_session_id":id}));
+            return Err(
+                json!({"outcome":"internal_failure", "stage":"spawn", "browser_session_id":id}),
+            );
         }
         Ok(LaunchedBrowser {
             process: Box::new(Driver {
@@ -425,7 +427,7 @@ async fn direct(planes: &Planes, corr: u64, arguments: Value) -> Value {
 }
 
 #[tokio::test]
-async fn own_browser_launch_refusal_is_the_navigate_error() {
+async fn own_browser_launch_refusal_stops_the_guest_and_keeps_the_host_stage() {
     let mut planes = planes();
     let launcher = Arc::new(Launcher {
         refuse: true,
@@ -437,10 +439,24 @@ async fn own_browser_launch_refusal_is_the_navigate_error() {
     let Err(Failure::Reply(reply)) =
         invoke(&planes, &facts, navigate(ORIGIN, 1), BROWSER_GUEST.to_vec()).await
     else {
-        panic!("expected the forwarding guest to return the launch error");
+        panic!("expected the browser launch failure to end the invocation");
     };
-    assert_eq!(reply["outcome"], "ability_failed");
-    assert_eq!(reply["detail"]["code"], "profile_busy");
+    assert_eq!(reply["outcome"], "internal_failure");
+    assert_eq!(reply["detail"]["launch_stage"], "spawn");
+    let wire: Value =
+        serde_json::from_slice(&crate::tool_result::encode(reply.clone()).unwrap()).unwrap();
+    assert_eq!(wire["errorCode"], "internal_failure");
+    let text = wire["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(
+            "Browser and Computer Use could not start the browser process for this ability."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("ask an operator to check Browser and Computer Use health"),
+        "{text}"
+    );
     assert!(launcher.navigations.lock().unwrap().is_empty());
     let (identity, id) = launcher.launches.lock().unwrap()[0].clone();
     assert_eq!(
@@ -774,10 +790,9 @@ async fn own_browser_refuses_to_offer_site_consent_without_unified_grants() {
     let Err(Failure::Reply(reply)) = result else {
         panic!("expected a site consent refusal without a unified grant store, got {result:?}");
     };
-    assert_eq!(reply["outcome"], "ability_failed", "{reply}");
-    assert_eq!(reply["detail"]["code"], "authorization_denied", "{reply}");
+    assert_eq!(reply["outcome"], "authorization_denied", "{reply}");
     assert_eq!(
-        reply["detail"]["message"],
+        reply["remedy"],
         crate::tool_dispatch::in_call_grant_remedy("undeliverable").unwrap(),
         "{reply}"
     );

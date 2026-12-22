@@ -221,6 +221,12 @@ allowed, with a declared maximum of at most 10,000 elements. Active data and
 element segments must fit at instantiation. These are sandbox load checks,
 separate from package validation.
 
+When Browser and Computer Use runs an installed ability, its own-browser calls
+normally return an `ok` or `error` envelope to the guest. If the browser cannot
+start, the host refuses access to the site, or the call runs out of time, the
+host stops the invocation and reports the refusal directly to the caller. The
+guest cannot catch those refusals or replace their text.
+
 All tracked `module.wasm` files use the same MVP module, shown in `sample.wat`.
 It has no imports, a single 64 KiB memory, and returns `{"ok":{}}` at a fixed
 address, separate from the allocation space used for the operation and input.
