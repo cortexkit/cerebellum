@@ -50,7 +50,7 @@ impl GrantRow {
 impl AbilityGrants {
     /// The system whose saved store names this store uses.
     pub(crate) fn platform(&self) -> Platform {
-        self.storage.platform()
+        self.grants.platform()
     }
 
     /// Invalidate issued stamps without reading or changing the saved grants.

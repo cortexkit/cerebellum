@@ -109,6 +109,11 @@ impl GrantCell {
         }
     }
 
+    /// The system whose saved store names this store uses.
+    pub(super) fn platform(&self) -> cerebellum_ability::Platform {
+        self.storage.platform()
+    }
+
     pub(super) fn lock(&self) -> Result<MutexGuard<'_, ProcessState>, StoreError> {
         self.process.lock().map_err(|mut poisoned| {
             let state = poisoned.get_mut();
