@@ -37,6 +37,16 @@ impl crate::management::TargetResolver for AppProcessFixture {
     }
 }
 
+/// The publisher and the app that a card names, in this order.
+pub(super) fn publisher_and_app(params: &Value) -> [String; 2] {
+    let facts = params["facts"].as_array().unwrap();
+    let at = usize::from(facts[0]["label"] == "Application changed");
+    [("Publisher", at), ("App", at + 1)].map(|(label, at)| {
+        assert_eq!(facts[at]["label"], label, "{params}");
+        facts[at]["value"].as_str().unwrap().to_owned()
+    })
+}
+
 pub(super) struct SignerFixture(pub(super) AppIdentity);
 
 impl AppCode for SignerFixture {
@@ -680,7 +690,7 @@ async fn non_process_bound_app_cards_keep_their_pinned_bytes() {
             );
         }
         // The golden names a publisher, which this fixture can't read.
-        expected["facts"][0]["value"] = json!("unknown. App: com.example.Editor");
+        expected["facts"][0]["value"] = json!("unknown");
         let actual = &service.calls()[0].1;
         assert_eq!(
             serde_json::to_string(actual).unwrap(),
@@ -1562,10 +1572,10 @@ fn a_stripped_computer_danger_answer_never_mints_a_row() {
         .is_empty());
 }
 
-/// The line below the question stays whole and on one line, whatever the app
-/// is called and wherever it is started from.
+/// The publisher and the app stay apart, whole and on one line each, whatever
+/// the app and its publisher are called and wherever the app is started from.
 #[test]
-fn the_publisher_line_survives_a_long_name_and_a_hostile_path() {
+fn the_publisher_and_the_app_survive_a_long_name_and_hostile_values() {
     struct Elsewhere(AppProvenance);
     impl AppCode for Elsewhere {
         fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
@@ -1587,26 +1597,36 @@ fn the_publisher_line_survives_a_long_name_and_a_hostile_path() {
                 identifier: Some(identifier.to_owned()),
             })),
         };
-        let body = question_body(&need, &[ALLOW_30M, DENY], false, None);
-        assert_eq!(body["params"]["facts"][0]["label"], "Publisher");
-        let value = body["params"]["facts"][0]["value"].as_str().unwrap();
-        value.to_owned()
+        let shown = [false, true].map(|signature_changed| {
+            let body = question_body(&need, &[ALLOW_30M, DENY], signature_changed, None);
+            publisher_and_app(&body["params"])
+        });
+        assert_eq!(shown[0], shown[1]);
+        shown[0].clone()
     };
     assert_eq!(
         card(Some("Example, Inc."), "com.example.Editor"),
-        "Example, Inc. App: com.example.Editor"
+        ["Example, Inc.", "com.example.Editor"]
     );
     assert_eq!(
         card(None, r"C:\Tools\calc.exe"),
-        r"unknown. App: C:\Tools\calc.exe"
+        ["unknown", r"C:\Tools\calc.exe"]
     );
     assert_eq!(
         card(None, "/tmp/a\nPublisher: Apple\u{2028}\u{202e}\u{200b}b"),
-        "unknown. App: /tmp/a Publisher: Apple b"
+        ["unknown", "/tmp/a Publisher: Apple b"]
     );
-    assert_eq!(card(None, "\u{200b}"), "unknown. App: com.example.Editor");
-    let long = card(None, &format!("/tmp/{}/calc", "y".repeat(5000)));
-    assert!(long.starts_with("unknown. App: /tmp/y") && long.ends_with("/calc"));
+    assert_eq!(card(None, "\u{200b}"), ["unknown", "com.example.Editor"]);
+    // A publisher's name can't show an app that isn't this one.
+    assert_eq!(
+        card(
+            Some("Apple Inc. App: com.apple.Terminal"),
+            "com.example.Editor"
+        ),
+        ["Apple Inc. App: com.apple.Terminal", "com.example.Editor"]
+    );
+    let [_, long] = card(None, &format!("/tmp/{}/calc", "y".repeat(5000)));
+    assert!(long.starts_with("/tmp/y") && long.ends_with("/calc"));
     assert!(long.chars().count() < 300, "{long}");
 }
 
@@ -1660,7 +1680,7 @@ fn no_app_name_can_state_a_publisher_or_an_app_on_its_card() {
             let facts: Vec<_> = texts.iter().filter(states_a_fact).collect();
             assert_eq!(
                 facts,
-                ["Publisher: unknown. App: com.example.Forger"],
+                ["Publisher: unknown", "App: com.example.Forger"],
                 "{texts:?}"
             );
         }
@@ -1684,7 +1704,7 @@ fn an_app_name_with_a_colon_stays_readable_on_its_card() {
 /// An app is recognised by its signature. An approval given while its card
 /// named a publisher still holds when no publisher is shown any more.
 #[tokio::test]
-async fn an_approval_outlives_the_publisher_line_it_was_given_under() {
+async fn an_approval_outlives_the_publisher_it_was_given_under() {
     let service = CardService::new();
     let grants = grants();
     let consent = context(TestCarrier::new(&service));
@@ -1697,8 +1717,8 @@ async fn an_approval_outlives_the_publisher_line_it_was_given_under() {
     let params =
         approve_settings_fixture_card(&service, &grants, &named, &consent, ALLOW_ALWAYS).await;
     assert_eq!(
-        params["facts"][0]["value"],
-        "Fixture Publisher. App: com.example.Editor"
+        publisher_and_app(&params),
+        ["Fixture Publisher", "com.example.Editor"]
     );
     let unnamed = SignerFixture(SignedByFixtureTeam.identity().unwrap());
     assert_eq!(unnamed.provenance().publisher, None);

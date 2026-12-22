@@ -1525,8 +1525,8 @@ fn trace_atspi_daemon(enabled: bool, message: std::fmt::Arguments<'_>) {
 }
 
 /// What the person sees a proven program called: the name it registered, or
-/// its file name. What is known about the program is a line of its own on the
-/// card, see [`provenance`].
+/// its file name. What is known about the program stands apart on the card,
+/// see [`provenance`].
 fn describe_app(app: &VerifiedApp, registered: Option<&str>) -> String {
     let file_name = || {
         app.path
@@ -3209,31 +3209,23 @@ mod tests {
         };
         let cut = format!("{}…", "x".repeat(117));
         let long = "x".repeat(300);
-        let line = |app: &VerifiedApp| provenance(&app.subject, Some(&app.path)).fact(&app.subject);
+        let shown =
+            |app: &VerifiedApp| provenance(&app.subject, Some(&app.path)).shown(&app.subject);
         let unverified = app("sha256:00", "editor");
         assert_eq!(describe_app(&unverified, Some(&long)), cut);
         assert_eq!(
             describe_app(&unverified, Some("Files (dpkg:nautilus)")),
             "Files dpkg nautilus"
         );
-        assert_eq!(line(&unverified).value, "unknown. App: /opt/editor");
-        for (subject, value) in [
-            (
-                "dpkg:editor",
-                "the installed deb package editor. App: dpkg:editor",
-            ),
-            (
-                "rpm:editor",
-                "the installed RPM package editor. App: rpm:editor",
-            ),
-            (
-                "snap:editor",
-                "the installed Snap package editor. App: snap:editor",
-            ),
+        assert_eq!(shown(&unverified), ["unknown", "/opt/editor"]);
+        for (subject, publisher) in [
+            ("dpkg:editor", "the installed deb package editor"),
+            ("rpm:editor", "the installed RPM package editor"),
+            ("snap:editor", "the installed Snap package editor"),
         ] {
             let packaged = app(subject, "editor");
             assert_eq!(describe_app(&packaged, Some(&long)), cut);
-            assert_eq!(line(&packaged).value, value);
+            assert_eq!(shown(&packaged), [publisher, subject]);
         }
         // The file name stands in for a name that shows nothing, and is cut too.
         for registered in [None, Some("\u{200b}")] {

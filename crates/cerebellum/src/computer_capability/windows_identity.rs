@@ -417,21 +417,24 @@ mod tests {
     }
 
     #[test]
-    fn a_card_shows_the_name_alone_and_the_program_on_its_own_line() {
+    fn a_card_shows_the_name_alone_and_the_publisher_and_program_apart() {
         let long = format!("{} Alfonso", "x".repeat(300));
         let mut app = fixture(1, 1, "one.exe", &long).identity;
-        let line = |app: &LiveIdentity| provenance(app).fact("win-fixture").value;
+        let shown = |app: &LiveIdentity| provenance(app).shown("win-fixture");
         assert_eq!(card_name(&app), format!("{}…", "x".repeat(117)));
         assert_eq!(
-            line(&app),
-            "Publisher, CortexKit. App: any program this publisher signs as one.exe"
+            shown(&app),
+            [
+                "Publisher, CortexKit",
+                "any program this publisher signs as one.exe"
+            ]
         );
         // The check for the person's own apps still reads the whole name.
         assert!(operator_apps::title_names_operator_app(&checked_name(&app)));
         app.session_writable = true;
         assert_eq!(
-            line(&app),
-            r"Publisher, CortexKit. App: C:\test\renamed.exe"
+            shown(&app),
+            ["Publisher, CortexKit", r"C:\test\renamed.exe"]
         );
         // An unsigned program that copies the card of a Store app.
         app.principal = Principal::Unsigned {
@@ -446,7 +449,7 @@ mod tests {
             card_name(&app),
             "Windows Calculator Microsoft.WindowsCalculator, signed by Microsoft Corporation"
         );
-        assert_eq!(line(&app), r"unknown. App: C:\Tools\calc.exe");
+        assert_eq!(shown(&app), ["unknown", r"C:\Tools\calc.exe"]);
     }
 
     #[test]

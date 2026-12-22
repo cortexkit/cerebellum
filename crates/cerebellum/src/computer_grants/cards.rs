@@ -16,10 +16,12 @@ pub struct AppProvenance {
 }
 
 impl AppProvenance {
-    /// The line for the card. It stands apart from the app's name, so a name
-    /// can neither imitate it nor push it out of sight. The publisher comes
-    /// first, because a program can be started from any path it likes.
-    pub(crate) fn fact(&self, identity: &str) -> Fact {
+    /// The two facts for the card. They stand apart from the app's name, so a
+    /// name can neither imitate them nor push them out of sight, and from each
+    /// other, so a publisher's name can't show an app that isn't this one. The
+    /// publisher comes first, because a program can be started from any path it
+    /// likes.
+    pub(crate) fn facts(&self, identity: &str) -> [Fact; 2] {
         let publisher = self
             .publisher
             .as_deref()
@@ -31,9 +33,13 @@ impl AppProvenance {
             .and_then(clean_app_identifier)
             .or_else(|| clean_app_identifier(identity))
             .unwrap_or_else(|| "unknown".into());
-        // Names such as "Example, Inc." already end with a full stop.
-        let publisher = publisher.trim_end_matches('.');
-        Fact::new("Publisher", format!("{publisher}. App: {app}"))
+        [Fact::new("Publisher", publisher), Fact::new("App", app)]
+    }
+
+    /// The values of [`Self::facts`]: the publisher, then the app.
+    #[cfg(test)]
+    pub(crate) fn shown(&self, identity: &str) -> [String; 2] {
+        self.facts(identity).map(|fact| fact.value)
     }
 }
 
