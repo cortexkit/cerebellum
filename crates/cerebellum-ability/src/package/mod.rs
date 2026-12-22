@@ -4,7 +4,9 @@ mod builtin;
 mod directory;
 mod guide;
 mod members;
-mod scan;
+mod redact;
+mod review;
+pub(crate) mod scan;
 mod schema;
 
 use std::{collections::BTreeMap, fmt, path::Path};
@@ -14,22 +16,43 @@ use sha2::{Digest, Sha256};
 
 use crate::{canonical::canonical_json_bytes, schema::CheckedSchema};
 
-pub use builtin::{builtin_guide, builtin_manifest};
+pub use builtin::{builtin_guide, builtin_mail_drafts_manifest, builtin_manifest};
 pub use guide::{
     check_guide, codemode_operation_name, valid_namespace, GuideProblem, MAX_NAMESPACE_BYTES,
     RESERVED_NAMESPACES,
 };
+pub(crate) use members::contains_control;
+pub use review::{review_manifest, CheckedCommand, ReviewedManifest};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 10 * 1024 * 1024;
 
-const BUILTIN_NAMES: [&str; 5] = [
+const BUILTIN_NAMES: [&str; 6] = [
     "@cortexkit/ability-calendar",
     "@cortexkit/ability-reminders",
     "@cortexkit/ability-contacts",
     "@cortexkit/ability-messages",
     "@cortexkit/ability-mail",
+    "@cortexkit/ability-mail-drafts",
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Grammar {
+    Builtin,
+    BuiltinMailDrafts,
+    Installed,
+    Review,
+}
+
+impl Grammar {
+    fn is_builtin(self) -> bool {
+        matches!(self, Self::Builtin | Self::BuiltinMailDrafts)
+    }
+
+    fn allows_commands(self) -> bool {
+        matches!(self, Self::Review | Self::BuiltinMailDrafts)
+    }
+}
 
 /// A manifest and the exact module bytes, if any, used for its digest.
 #[derive(Debug)]
@@ -37,6 +60,7 @@ pub struct Package {
     manifest: Value,
     namespace: Option<String>,
     operation_schemas: BTreeMap<String, OperationSchemas>,
+    commands: Vec<CheckedCommand>,
     module: Option<Vec<u8>>,
     package_digest: String,
     reach_digest: String,
@@ -73,6 +97,11 @@ impl Package {
     /// The checked input and output schemas for a named operation.
     pub fn operation_schemas(&self, name: &str) -> Option<&OperationSchemas> {
         self.operation_schemas.get(name)
+    }
+
+    /// Host commands bound to acting operations by a trusted built-in manifest.
+    pub fn commands(&self) -> &[CheckedCommand] {
+        &self.commands
     }
 
     /// The hashed module bytes, or `None` for a built-in.
@@ -175,6 +204,9 @@ reasons! {
     OriginInvalid => "origin_invalid",
     OriginNotCanonical => "origin_not_canonical",
     ReachEmpty => "reach_empty",
+    ReachMixed => "reach_mixed",
+    CommandNotActing => "command_not_acting",
+    BindingDuplicate => "binding_duplicate",
     SchemaKeyword => "schema_keyword",
     SchemaType => "schema_type",
     SchemaItemsMissing => "schema_items_missing",
@@ -246,27 +278,18 @@ fn parse(
     module: Option<Vec<u8>>,
     dir: Option<&Path>,
 ) -> Result<Package, PackageError> {
-    use PackageReason::*;
-
-    let manifest_len = bytes.len() as u64;
-    let module_len = module.as_ref().map_or(0, Vec::len) as u64;
-    if manifest_len > MAX_MANIFEST_BYTES
-        || manifest_len.saturating_add(module_len) > MAX_PACKAGE_BYTES
-    {
-        return Err(invalid("", TooLarge));
-    }
-    scan::check(bytes, scan::Mode::AbilityManifest)?;
-    // Keep serde_json's 128-level limit on the whole JSON document. A document
-    // beyond it is refused at the root before we can check individual schema depths.
-    let manifest = serde_json::from_slice(bytes).map_err(|_| invalid("", ManifestNotJson))?;
-    // Only a built-in names its namespace in the manifest; an installed
-    // package names it in its catalog entry instead.
-    let (name, namespace, operation_schemas) = members::check(&manifest, module.is_none())?;
-    if module.is_some() && BUILTIN_NAMES.contains(&name) {
-        return Err(invalid("/name", BuiltinName));
-    }
+    let grammar = if module.is_some() {
+        Grammar::Installed
+    } else if bytes == builtin_mail_drafts_manifest() {
+        // The reserved name alone does not identify the compiled-in manifest.
+        Grammar::BuiltinMailDrafts
+    } else {
+        Grammar::Builtin
+    };
+    let manifest = read_manifest(bytes, module.as_ref().map_or(0, Vec::len), grammar)?;
+    let checked = check_manifest(&manifest, grammar)?;
     if let Some(dir) = dir {
-        let (scope, leaf) = name.split_once('/').expect("checked package name");
+        let (scope, leaf) = checked.name.split_once('/').expect("checked package name");
         if dir.file_name().and_then(|part| part.to_str()) != Some(leaf)
             || dir
                 .parent()
@@ -274,7 +297,7 @@ fn parse(
                 .and_then(|part| part.to_str())
                 != Some(scope)
         {
-            return Err(invalid("/name", NameMismatch));
+            return Err(invalid("/name", PackageReason::NameMismatch));
         }
     }
 
@@ -284,7 +307,50 @@ fn parse(
         hash.update(module);
     }
     let package_digest = format!("sha256:{:x}", hash.finalize());
+    let reach_digest = reach_digest(&manifest);
+    let namespace = checked.namespace.map(str::to_owned);
+    let operation_schemas = checked.operation_schemas;
+    let commands = checked.commands;
+    Ok(Package {
+        manifest,
+        namespace,
+        operation_schemas,
+        commands,
+        module,
+        package_digest,
+        reach_digest,
+    })
+}
 
+fn read_manifest(bytes: &[u8], module_len: usize, grammar: Grammar) -> Result<Value, PackageError> {
+    let manifest_len = bytes.len() as u64;
+    if manifest_len > MAX_MANIFEST_BYTES
+        || manifest_len.saturating_add(module_len as u64) > MAX_PACKAGE_BYTES
+    {
+        return Err(invalid("", PackageReason::TooLarge));
+    }
+    if grammar == Grammar::Review {
+        scan::check_with_path(bytes, scan::Mode::AbilityManifest).map_err(redact::scan_error)?;
+    } else {
+        scan::check(bytes, scan::Mode::AbilityManifest)?;
+    }
+    // Keep serde_json's 128-level limit on the whole JSON document. A document
+    // beyond it is refused at the root before we can check individual schema depths.
+    serde_json::from_slice(bytes).map_err(|_| invalid("", PackageReason::ManifestNotJson))
+}
+
+fn check_manifest(
+    manifest: &Value,
+    grammar: Grammar,
+) -> Result<members::Checked<'_>, PackageError> {
+    let checked = members::check(manifest, grammar)?;
+    if !grammar.is_builtin() && BUILTIN_NAMES.contains(&checked.name) {
+        return Err(invalid("/name", PackageReason::BuiltinName));
+    }
+    Ok(checked)
+}
+
+fn reach_digest(manifest: &Value) -> String {
     let mut reach = manifest["reach"].clone();
     reach["apps"]
         .as_array_mut()
@@ -296,16 +362,7 @@ fn parse(
             .expect("checked reach list")
             .sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
     }
-    let reach_digest = format!("sha256:{:x}", Sha256::digest(canonical_json_bytes(&reach)));
-    let namespace = namespace.map(str::to_owned);
-    Ok(Package {
-        manifest,
-        namespace,
-        operation_schemas,
-        module,
-        package_digest,
-        reach_digest,
-    })
+    format!("sha256:{:x}", Sha256::digest(canonical_json_bytes(&reach)))
 }
 
 #[cfg(test)]

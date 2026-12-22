@@ -1,0 +1,823 @@
+{
+  "confirmation_refusals": [
+    {
+      "confirmation_error": "operator_declined",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "outcome": "operator_confirmation_declined"
+        }
+      }
+    },
+    {
+      "confirmation_error": "operator_presence_unavailable",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "detail": {
+            "reason": "presence_unavailable"
+          },
+          "outcome": "operator_confirmation_unavailable"
+        }
+      }
+    },
+    {
+      "confirmation_error": "unsupported_control_frame",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "detail": {
+            "reason": "unsupported"
+          },
+          "outcome": "operator_confirmation_unavailable"
+        }
+      }
+    },
+    {
+      "confirmation_error": "operator_request_not_permitted",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "detail": {
+            "reason": "not_permitted"
+          },
+          "outcome": "operator_confirmation_unavailable"
+        }
+      }
+    },
+    {
+      "confirmation_error": "operator_summary_invalid",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "detail": {
+            "reason": "summary_invalid"
+          },
+          "outcome": "operator_confirmation_unavailable"
+        }
+      }
+    }
+  ],
+  "email_rules.add": {
+    "request": {
+      "method": "email_rules.add",
+      "params": {
+        "accounts": [
+          {
+            "addresses": [
+              "Personal@example.test"
+            ],
+            "mail_account_id": "mail-1"
+          },
+          {
+            "addresses": [
+              "Work@example.test"
+            ],
+            "mail_account_id": "mail-2"
+          }
+        ],
+        "agent_id": "settings-agent",
+        "effect": "allow",
+        "recipients": {
+          "kind": "exact",
+          "value": "reviewed-only-scope@example.test"
+        }
+      }
+    },
+    "response": {
+      "result": {
+        "rules": [
+          {
+            "account": {
+              "address": "Personal@example.test",
+              "mail_account_id": "mail-1"
+            },
+            "agent_id": "settings-agent",
+            "computer": "11111111111111111111111111111111",
+            "created_at": 1000000,
+            "effect": "allow",
+            "from": [
+              "Personal@example.test"
+            ],
+            "method": "apple_mail",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            },
+            "rule_id": "email_rule_00000000000000000000000000000001"
+          },
+          {
+            "account": {
+              "address": "Work@example.test",
+              "mail_account_id": "mail-2"
+            },
+            "agent_id": "settings-agent",
+            "computer": "11111111111111111111111111111111",
+            "created_at": 1000001,
+            "effect": "allow",
+            "from": [
+              "Work@example.test"
+            ],
+            "method": "apple_mail",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            },
+            "rule_id": "email_rule_00000000000000000000000000000002"
+          }
+        ]
+      }
+    }
+  },
+  "email_senders.list": {
+    "request": {
+      "method": "email_senders.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    },
+    "response": {
+      "result": {
+        "accounts": [
+          {
+            "addresses": [
+              "Unselected@example.test",
+              "Personal@example.test"
+            ],
+            "enabled": true,
+            "mail_account_id": "mail-1"
+          },
+          {
+            "addresses": [
+              "Work@example.test"
+            ],
+            "enabled": true,
+            "mail_account_id": "mail-2"
+          },
+          {
+            "addresses": [
+              "Disabled@example.test"
+            ],
+            "enabled": false,
+            "mail_account_id": "mail-3"
+          }
+        ]
+      }
+    }
+  },
+  "permissions.list": {
+    "request": {
+      "method": "permissions.list",
+      "params": {
+        "agent_id": "settings-agent"
+      }
+    },
+    "response": {
+      "grants": [
+        {
+          "agent_id": "settings-agent",
+          "email_scope": {
+            "account": {
+              "address": "Personal@example.test",
+              "mail_account_id": "mail-1"
+            },
+            "computer": "11111111111111111111111111111111",
+            "from": [
+              "Personal@example.test"
+            ],
+            "method": "apple_mail",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          },
+          "granted_at_ms": 1000000,
+          "holder": {
+            "agent_id": "settings-agent",
+            "kind": "agent"
+          },
+          "id": "email_rule_00000000000000000000000000000001",
+          "module": "cerebellum",
+          "scope": "email_send",
+          "scope_label": "Send email from this account",
+          "subject_label": "Send email"
+        },
+        {
+          "agent_id": "settings-agent",
+          "email_scope": {
+            "account": {
+              "address": "Work@example.test",
+              "mail_account_id": "mail-2"
+            },
+            "computer": "11111111111111111111111111111111",
+            "from": [
+              "Work@example.test"
+            ],
+            "method": "apple_mail",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          },
+          "granted_at_ms": 1000001,
+          "holder": {
+            "agent_id": "settings-agent",
+            "kind": "agent"
+          },
+          "id": "email_rule_00000000000000000000000000000002",
+          "module": "cerebellum",
+          "scope": "email_send",
+          "scope_label": "Send email from this account",
+          "subject_label": "Send email"
+        }
+      ]
+    }
+  },
+  "save_refusals": [
+    {
+      "case": "unknown member",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "all_enabled": true,
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "detail": {
+            "field": "/all_enabled",
+            "reason": "unknown_field"
+          },
+          "outcome": "invalid_request"
+        }
+      }
+    },
+    {
+      "case": "empty accounts",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "domain",
+              "value": "gmail.com"
+            }
+          }
+        },
+        "response": {
+          "outcome": "accounts_invalid"
+        }
+      }
+    },
+    {
+      "case": "empty addresses",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [],
+                "mail_account_id": "mail-1"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "domain",
+              "value": "gmail.com"
+            }
+          }
+        },
+        "response": {
+          "outcome": "accounts_invalid"
+        }
+      }
+    },
+    {
+      "case": "duplicate account ids",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "domain",
+              "value": "gmail.com"
+            }
+          }
+        },
+        "response": {
+          "outcome": "accounts_invalid"
+        }
+      }
+    },
+    {
+      "case": "duplicate address",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test",
+                  "Personal@EXAMPLE.TEST"
+                ],
+                "mail_account_id": "mail-1"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "domain",
+              "value": "gmail.com"
+            }
+          }
+        },
+        "response": {
+          "outcome": "accounts_invalid"
+        }
+      }
+    },
+    {
+      "case": "public domain",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "domain",
+              "value": "gmail.com"
+            }
+          }
+        },
+        "response": {
+          "outcome": "domain_public"
+        }
+      }
+    },
+    {
+      "before_and_during_confirmation": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "detail": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              }
+            ]
+          },
+          "outcome": "email_scope_changed"
+        }
+      },
+      "case": "account removed"
+    },
+    {
+      "before_and_during_confirmation": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "detail": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              }
+            ]
+          },
+          "outcome": "email_scope_changed"
+        }
+      },
+      "case": "account disabled"
+    },
+    {
+      "before_and_during_confirmation": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "detail": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              }
+            ]
+          },
+          "outcome": "email_scope_changed"
+        }
+      },
+      "case": "address moved"
+    },
+    {
+      "before_and_during_confirmation": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "detail": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              }
+            ]
+          },
+          "outcome": "email_scope_changed"
+        }
+      },
+      "case": "address shared"
+    },
+    {
+      "add": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "outcome": "mail_identity_refused"
+        }
+      },
+      "case": "mail_identity_refused",
+      "list": {
+        "request": {
+          "method": "email_senders.list",
+          "params": {
+            "agent_id": "settings-agent"
+          }
+        },
+        "response": {
+          "outcome": "mail_identity_refused"
+        }
+      }
+    },
+    {
+      "add": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Personal@example.test"
+                ],
+                "mail_account_id": "mail-1"
+              },
+              {
+                "addresses": [
+                  "Work@example.test"
+                ],
+                "mail_account_id": "mail-2"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "reviewed-only-scope@example.test"
+            }
+          }
+        },
+        "response": {
+          "outcome": "mail_failed"
+        }
+      },
+      "case": "mail_failed",
+      "list": {
+        "request": {
+          "method": "email_senders.list",
+          "params": {
+            "agent_id": "settings-agent"
+          }
+        },
+        "response": {
+          "outcome": "mail_failed"
+        }
+      }
+    },
+    {
+      "case": "replacement revoked during confirmation",
+      "exchange": {
+        "request": {
+          "method": "email_rules.add",
+          "params": {
+            "accounts": [
+              {
+                "addresses": [
+                  "Alias@example.org"
+                ],
+                "mail_account_id": "a"
+              }
+            ],
+            "agent_id": "settings-agent",
+            "effect": "allow",
+            "recipients": {
+              "kind": "exact",
+              "value": "right@example.net"
+            },
+            "replaces": "email_rule_00000000000000000000000000000003"
+          }
+        },
+        "response": {
+          "outcome": "rule_unknown"
+        }
+      }
+    }
+  ]
+}

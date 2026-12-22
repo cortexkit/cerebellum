@@ -1,12 +1,13 @@
 //! The outer ability tool owns admission, grant lookup, and the reply.
 
+pub(crate) mod host_command;
 #[cfg(test)]
 mod tests;
 mod values;
 
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 
-use cerebellum_ability::package::Package;
+use cerebellum_ability::{app_command::AppCommand, package::Package};
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::Instant};
 
@@ -109,15 +110,20 @@ pub(super) async fn handle(
     facts: &AcceptedBindFacts,
     planes: &Planes,
     arguments: Option<&Value>,
+    ingress: Ingress<'_>,
 ) -> Result<(), ModuleError> {
-    let gate =
-        TerminalArbiter::current().unwrap_or_else(|| Arc::new(TerminalArbiter::new(frame.clone())));
+    let terminal = TerminalArbiter::current();
+    let arbitrated = terminal.is_some();
+    let gate = terminal.unwrap_or_else(|| Arc::new(TerminalArbiter::new(frame.clone())));
     let call = Call {
         frame,
         writer,
         facts,
         planes,
         gate,
+        arbitrated,
+        ingress,
+        started: Instant::now(),
         deadline: crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok(),
         cancel: planes.cancellations.get((
             frame.header.channel,
@@ -126,7 +132,6 @@ pub(super) async fn handle(
         )),
     };
     let mut audit = Audit::default();
-    let started = Instant::now();
     let result = call.run(arguments, &mut audit).await;
     #[cfg(all(test, ability_package_host_reviewed))]
     let _ = OBSERVED_PROGRESS.try_with(|progress| {
@@ -138,15 +143,28 @@ pub(super) async fn handle(
         Err(Failure::CommitInProgress) => "unavailable",
         Err(Failure::Stopped) => "stopped",
     };
-    let recorded = audit
-        .record(&call, outcome, started.elapsed().as_millis())
-        .await;
-    if call.gate.gate.stopped()
-        || planes
-            .routes
-            .get(frame.header.channel, frame.header.epoch)
-            .is_none()
-    {
+    let recorded = if audit.worker_owns {
+        Ok(())
+    } else {
+        audit
+            .record(
+                &planes.browser,
+                audit_identity(facts),
+                outcome,
+                call.started,
+            )
+            .await
+    };
+    let suppress = if audit.command.is_some() {
+        call.gate.has_chosen()
+    } else {
+        call.gate.gate.stopped()
+            || planes
+                .routes
+                .get(frame.header.channel, frame.header.epoch)
+                .is_none()
+    };
+    if suppress {
         return Ok(());
     }
     let mut reply = match result {
@@ -167,7 +185,11 @@ pub(super) async fn handle(
     if let (None, Some(stamp), Some(key)) = (
         reply.get("outcome"),
         audit.stamp,
-        crate::call_context::current_call_key(),
+        if audit.command.is_some() {
+            call.ingress.key.map(str::to_owned)
+        } else {
+            crate::call_context::current_call_key()
+        },
     ) {
         planes.calls.bind_ability_stamp(
             crate::journal::call_records::principal_label(facts.principal.as_ref()),
@@ -187,14 +209,46 @@ tokio::task_local! {
     pub(crate) static OBSERVED_PROGRESS: std::cell::Cell<Option<(u32, bool)>>;
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static HOST_DECODED_AT: Instant;
+}
+
 struct Call<'a> {
     frame: &'a Frame,
     writer: &'a mpsc::Sender<Frame>,
     facts: &'a AcceptedBindFacts,
     planes: &'a Planes,
     gate: Arc<TerminalArbiter>,
+    arbitrated: bool,
+    ingress: Ingress<'a>,
+    started: Instant,
     deadline: Option<Instant>,
     cancel: Option<CancelHandle>,
+}
+
+#[derive(Default)]
+pub(super) struct Ingress<'a> {
+    original: Option<&'a [u8]>,
+    key: Option<&'a str>,
+    commit_point: Option<&'a AtomicBool>,
+}
+
+impl<'a> Ingress<'a> {
+    pub(super) fn from_original(original: Option<&'a [u8]>) -> Self {
+        Self {
+            original,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn admitted(self, call: &'a crate::CallObservation) -> Self {
+        Self {
+            key: call.call_key.as_deref(),
+            commit_point: Some(&call.commit_point),
+            ..self
+        }
+    }
 }
 
 impl Call<'_> {
@@ -261,6 +315,14 @@ impl Call<'_> {
         }
 
         let request = values::Arguments::parse(arguments)?;
+        if crate::ability::app_command_ability_hidden(
+            self.planes.management.abilities.platform,
+            request.ability,
+        ) {
+            // An unreviewed command build is not an uninstall. Do not remove
+            // rows for the reserved built-in just because it is hidden here.
+            return Err(self.unknown_ability(store, agent, false)?);
+        }
         let (resolved, grant) = {
             let catalog = reconcile::catalog(self.planes, request.ability)?;
             let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
@@ -281,26 +343,7 @@ impl Call<'_> {
                     (ability, *grant)
                 }
                 NamedResolution::Missing(missing) if missing.code() == "ability_unknown" => {
-                    // A built-in unlisted on this platform does not take the catalog lock
-                    // during lookup, but its suggestions still include applied roots.
-                    let listing_catalog = reconcile::installations(self.planes)?;
-                    let _listing_commit = if catalog.is_none() {
-                        listing_catalog
-                            .map(reconcile::Reconciler::serving)
-                            .transpose()?
-                    } else {
-                        None
-                    };
-                    let abilities = listed_abilities(
-                        store,
-                        self.planes,
-                        listing_catalog,
-                        agent,
-                        ListView::Unknown,
-                    )?;
-                    return Err(Failure::Reply(
-                        json!({"outcome": "ability_unknown", "detail": {"abilities": abilities}}),
-                    ));
+                    return Err(self.unknown_ability(store, agent, catalog.is_some())?);
                 }
                 NamedResolution::Missing(missing) => return Err(refusal(missing.code())),
                 NamedResolution::Invalid(error) => return Err(Failure::Reply(error.reply())),
@@ -321,7 +364,25 @@ impl Call<'_> {
             .as_str()
             .expect("validated operation name");
         audit.operation = Some(action.to_owned());
-        let prepared = values::prepare(package, operation, request.input, self.deadline)?;
+        let command = package
+            .commands()
+            .iter()
+            .find(|command| command.operation() == action);
+        let prepared = if let Some(command) = command {
+            audit.command = Some(command.command());
+            self.gate.note_host_command();
+            if let Some(point) = self.ingress.commit_point {
+                point.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let original = self
+                .ingress
+                .original
+                .filter(|_| self.arbitrated)
+                .ok_or_else(|| refusal("internal_error"))?;
+            values::prepare_host_command(command, original, self.ingress.key, self.deadline)?
+        } else {
+            values::prepare(package, operation, request.input, self.deadline)?
+        };
 
         let version = AbilityVersion::from_package(package);
         let (row, stamp) = match grant
@@ -348,14 +409,38 @@ impl Call<'_> {
             self.cancel.clone(),
         )?;
         crate::grant_enforcement::track_invocation(&guard);
-        let result =
-            Box::pin(self.invoke(prepared, operation, selected, &guard, &mut audit.progress))
-                .await?;
-        values::check_output(package, action, &result, self.deadline)?;
         audit.stamp = Some(stamp);
-        Ok(
-            json!({"ability": version.ability, "version": manifest["version"], "action": action, "result": result}),
-        )
+        let result = Box::pin(self.invoke(prepared, operation, selected, &guard, audit)).await?;
+        if command.is_none() {
+            values::check_output(package, action, &result, self.deadline)?;
+            return Ok(
+                json!({"ability": version.ability, "version": manifest["version"], "action": action, "result": result}),
+            );
+        }
+        let mut reply = result;
+        reply["ability"] = json!(version.ability);
+        reply["version"] = manifest["version"].clone();
+        reply["action"] = json!(action);
+        Ok(reply)
+    }
+
+    fn unknown_ability(
+        &self,
+        store: &crate::ability_grants::AbilityGrants,
+        agent: &str,
+        catalog_locked: bool,
+    ) -> Result<Failure, StoreError> {
+        // A built-in lookup doesn't need the catalog lock, but its suggestions
+        // also include installed abilities.
+        let catalog = reconcile::installations(self.planes)?;
+        let _commit = catalog
+            .filter(|_| !catalog_locked)
+            .map(reconcile::Reconciler::serving)
+            .transpose()?;
+        let abilities = listed_abilities(store, self.planes, catalog, agent, ListView::Unknown)?;
+        Ok(Failure::Reply(
+            json!({"outcome": "ability_unknown", "detail": {"abilities": abilities}}),
+        ))
     }
 
     async fn invoke(
@@ -364,7 +449,7 @@ impl Call<'_> {
         _operation: &Value,
         _selected: Option<&reconcile::SelectedCopy>,
         guard: &Arc<InvocationGuard>,
-        progress: &mut Progress,
+        audit: &mut Audit,
     ) -> Result<Value, Failure> {
         match prepared {
             values::PreparedInput::Native(call) => {
@@ -378,7 +463,7 @@ impl Call<'_> {
                         self.gate.clone(),
                         call,
                         guard,
-                        || progress.host_calls += 1,
+                        || audit.progress.host_calls += 1,
                     )
                     .await;
                 guard.end(match &result {
@@ -443,7 +528,7 @@ impl Call<'_> {
                             .expect("validated operation name")
                             .to_owned(),
                         _input,
-                        progress,
+                        &mut audit.progress,
                     )
                     .await
                 }
@@ -452,6 +537,9 @@ impl Call<'_> {
                     guard.end("ability_host_unavailable");
                     Err(refusal("ability_host_unavailable"))
                 }
+            }
+            values::PreparedInput::HostCommand(command, args) => {
+                Box::pin(host_command::invoke(self, command, args, guard, audit)).await
             }
         }
     }
@@ -570,8 +658,19 @@ struct Audit {
     _copy_hold: Option<Arc<crate::ability_catalog::copy_store::LoadedCopy>>,
     resolved: Option<Value>,
     operation: Option<String>,
+    command: Option<AppCommand>,
+    worker_owns: bool,
     progress: Progress,
     stamp: Option<Stamp>,
+    residual_message: bool,
+    review_id: Option<String>,
+}
+
+fn audit_identity(facts: &AcceptedBindFacts) -> JournalIdentity {
+    JournalIdentity {
+        principal: crate::principal_label(&facts.principal),
+        ..crate::browser::journal_identity(&facts.identity)
+    }
 }
 
 impl Audit {
@@ -584,9 +683,10 @@ impl Audit {
 
     async fn record(
         &self,
-        call: &Call<'_>,
+        browser: &crate::browser::BrowserPlane,
+        identity: JournalIdentity,
         outcome: &str,
-        duration_ms: u128,
+        started: Instant,
     ) -> Result<(), crate::journal::JournalError> {
         let mut detail = self.resolved.clone().unwrap_or_else(|| json!({}));
         if self.resolved.is_some() {
@@ -595,21 +695,26 @@ impl Audit {
         if let Some(operation) = &self.operation {
             detail["operation"] = json!(operation);
         }
+        if let Some(command) = self.command {
+            detail["command"] = json!(command.spec().command);
+        }
+        if let Some(review_id) = &self.review_id {
+            detail["review_id"] = json!(review_id);
+        }
+        if self.residual_message {
+            detail["residual_message"] = json!(true);
+        }
         detail["event"] = json!(crate::flat_tools::ABILITY_USE);
         detail["outcome"] = json!(outcome);
-        detail["duration_ms"] = json!(duration_ms as u64);
-        call.planes
-            .browser
+        detail["duration_ms"] = json!(started.elapsed().as_millis() as u64);
+        browser
             .with_ability_journal(|store| {
                 let Some(store) = store else { return Ok(()) };
                 store.commit_policy_event(JournalEntry {
                     format_version: crate::journal::FORMAT_VERSION.into(),
                     sequence: 0,
                     phase: Phase::PolicyEvent,
-                    identity: JournalIdentity {
-                        principal: crate::principal_label(&call.facts.principal),
-                        ..crate::browser::journal_identity(&call.facts.identity)
-                    },
+                    identity,
                     capability: None,
                     intent_redacted: None,
                     requested_severity: None,

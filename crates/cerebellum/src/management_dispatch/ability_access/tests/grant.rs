@@ -1,5 +1,7 @@
 use super::*;
 
+mod app_commands;
+
 use crate::ability_grants::{
     card_text::FleetIdentity,
     turn_on::{CallAnswer, CallChoices, TurnOnSettlement},
@@ -373,6 +375,68 @@ async fn confirmed_grant_preserves_displayed_app_after_manifest_reorder() {
 }
 
 #[tokio::test]
+async fn revoke_invalidates_the_old_invocation_before_confirmation_and_regrant() {
+    use crate::{
+        ability_grants::{GuardRefusal, InvocationGuard},
+        private_content::directory_faults,
+    };
+
+    let f = Fixture::new();
+    f.seed(true, &["live"]);
+    let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
+    let before = f.store().snapshot(AGENT, ABILITY).unwrap();
+    let guard = InvocationGuard::bind(
+        f.planes.management.ability_grants.as_ref().unwrap(),
+        before.row.as_ref().unwrap(),
+        before.stamp,
+        AbilityVersion::from_package(&package),
+        None,
+        None,
+    )
+    .unwrap();
+    guard.check().unwrap();
+
+    let journal = f.journal();
+    directory_faults::fail(&journal, std::io::ErrorKind::PermissionDenied);
+    let unavailable = refusal("ability_grants_unavailable");
+    assert_eq!(call(&f.planes, REVOKE, params(REVOKE)).await, unavailable);
+    let unconfirmed = f.store().snapshot(AGENT, ABILITY).unwrap();
+    assert_eq!(unconfirmed.stamp.generation, before.stamp.generation + 1);
+    assert_eq!(unconfirmed.stamp.removal_epoch, before.stamp.removal_epoch);
+    assert_eq!(guard.check(), Err(GuardRefusal::GrantChanged));
+    #[cfg(any(mail_command_worker, app_commands_reviewed))]
+    assert_eq!(
+        guard.with_checked_grant::<()>(|_| panic!("a stale stamp cannot issue")),
+        Err(GuardRefusal::GrantChanged)
+    );
+    assert_eq!(call(&f.planes, REVOKE, params(REVOKE)).await, unavailable);
+    assert!(notices(&f).is_empty());
+
+    directory_faults::clear(&journal);
+    assert_eq!(
+        call(&f.planes, REVOKE, params(REVOKE)).await,
+        json!({"result":{"state":"none"}})
+    );
+    assert_eq!(
+        notices(&f),
+        [json!({"agent_id":AGENT,"ability":ABILITY,"state":"none"})]
+    );
+
+    let offer = choices(&f, ABILITY).await;
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+    let check = confirmation(&mut outgoing, "Turn on Calendar for this Fonso").await;
+    allow(&f, check);
+    assert_eq!(
+        reply(&mut outgoing, 7).await,
+        json!({"result":{"state":"granted"}})
+    );
+    let regranted = f.store().snapshot(AGENT, ABILITY).unwrap().row.unwrap();
+    assert_eq!(regranted.picks, before.row.unwrap().picks);
+    assert_eq!(guard.check(), Err(GuardRefusal::GrantChanged));
+}
+
+#[tokio::test]
 async fn reach_acts_and_removal_epoch_each_invalidate_a_waiting_grant() {
     for kind in ["reach", "acts", "removal"] {
         let mut f = Fixture::new();
@@ -605,6 +669,8 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
             option_group: true,
             single_use: false,
             secret_use_approval: false,
+            transient_preview_once: false,
+            deny_revoke_check: false,
         }));
         let desk = ConsentDesk::new(Arc::new(service.clone()));
         let scope = ScopeStamp::new(

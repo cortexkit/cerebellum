@@ -10,11 +10,17 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time::Instant};
 
-use crate::{permissions, Planes};
+use crate::{
+    email_rules,
+    mail_handoffs::{Drain, Settlement},
+    permissions, Planes,
+};
 
 mod transport;
 #[cfg(not(test))]
 pub(crate) use transport::start;
+#[cfg(all(test, app_commands_reviewed))]
+pub(crate) mod mail_test_feed;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -39,6 +45,11 @@ tokio::task_local! {
 /// Ability access is withdrawn separately from Settings, not via permissions.revoke.
 pub(crate) struct FirstDrain(watch::Sender<DrainState>);
 
+#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+pub(crate) struct ReadyForMail<'a> {
+    _state: watch::Ref<'a, DrainState>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DrainState {
     Ready,
@@ -62,6 +73,12 @@ impl FirstDrain {
         check(*state == DrainState::Ready)
     }
 
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    pub(crate) fn hold_ready_for_mail(&self) -> Option<ReadyForMail<'_>> {
+        let state = self.0.borrow();
+        (*state == DrainState::Ready).then_some(ReadyForMail { _state: state })
+    }
+
     pub(crate) fn begin(&self) {
         self.0.send_if_modified(|state| {
             if *state != DrainState::Ready {
@@ -81,7 +98,7 @@ impl FirstDrain {
         .await;
     }
 
-    fn draining(&self) -> bool {
+    pub(crate) fn draining(&self) -> bool {
         *self.0.borrow() == DrainState::Draining
     }
 
@@ -100,6 +117,23 @@ struct Revoke {
     module: String,
     grant_id: String,
     requested_at_ms: u64,
+    /// Only the exact string "device" says the person passed the device
+    /// check. Any other value, including `"Device"` or `true`, counts as absent
+    /// and still applies the revoke, so it keeps a "Don't allow" rule rather
+    /// than failing to decode.
+    #[serde(default, deserialize_with = "device_check")]
+    check: email_rules::DenialCheck,
+}
+
+fn device_check<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<email_rules::DenialCheck, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(if value == "device" {
+        email_rules::DenialCheck::Device
+    } else {
+        email_rules::DenialCheck::Absent
+    })
 }
 
 impl Revoke {
@@ -206,11 +240,25 @@ async fn run(transport: impl Transport, planes: Planes, gauges: &Gauges) {
     }
 }
 
+/// Ending the read with an error keeps the event unacknowledged, so the server
+/// delivers it again.
+async fn settled(drain: Drain) -> BusResult<()> {
+    match drain.wait().await {
+        Settlement::Settled => Ok(()),
+        Settlement::Unsettled => Err(()),
+    }
+}
+
 async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> BusResult<()> {
     let store = planes.management.agent_grants();
+    let handoffs = &planes.management.email_rules.handoffs;
     // An empty server count is stronger than a local read timeout: a revoke
     // awaiting redelivery is still outstanding even when none arrives now.
     if store.revoke_drain.draining() && bounded(reader.empty()).await? {
+        // Starting the revoke drain closes admission for covered Send calls.
+        // Reopen admission only after the already-admitted sends have settled.
+        // If one hasn't, keep admission closed and check again after the backoff.
+        settled(handoffs.covered()).await?;
         store.revoke_drain.finish();
         gauges.drained.fetch_add(1, Relaxed);
     }
@@ -227,12 +275,21 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
     let Some(event) = delivery.revoke() else {
         gauges.invalid.fetch_add(1, Relaxed);
         store.revoke_drain.unapplied();
+        // A malformed delivery cannot identify which agent lost access. Leave it
+        // to be delivered again while any covered send is still outstanding.
+        settled(handoffs.covered()).await?;
         // Terminate to make progress on valid records, but don't reopen the
         // gate: the malformed record could have revoked a remembered grant.
         return bounded(delivery.term()).await;
     };
-    let (outcome, _) = permissions::revoke(planes, &event.grant_id, Some(event.requested_at_ms))
-        .map_err(|_| ())?;
+    let (outcome, _) = permissions::revoke(
+        planes,
+        &event.grant_id,
+        Some(event.requested_at_ms),
+        event.check,
+    )
+    .await
+    .map_err(|_| ())?;
     bounded(reader.confirm(&Confirmation {
         revoke_id: event.revoke_id,
         grant_id: event.grant_id,

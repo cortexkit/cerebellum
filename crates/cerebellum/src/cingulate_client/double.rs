@@ -127,6 +127,8 @@ impl ScriptedCingulate {
             secret_use_approval: true,
             card_picks: false,
             card_presence: false,
+            transient_preview_once: false,
+            deny_revoke_check: false,
             answer_uptime: false,
         }));
         service
@@ -202,6 +204,11 @@ impl CingulateOpener for Arc<ScriptedCingulate> {
             }
             Ok(Box::new(ScriptedRoute(Arc::clone(self))) as Box<dyn CingulateRoute>)
         })
+    }
+
+    fn features(&self) -> BoxFuture<'_, Option<super::features::CingulateFeatures>> {
+        let features = *self.features.lock().unwrap();
+        Box::pin(async move { features })
     }
 }
 

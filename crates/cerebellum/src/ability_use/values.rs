@@ -1,4 +1,9 @@
-use cerebellum_ability::{package::Package, schema::SchemaValidationError, Token, ValidationError};
+use cerebellum_ability::{
+    app_command::{self, raw, AppCommand, CommandArgs, DraftError},
+    package::{CheckedCommand, Package},
+    schema::SchemaValidationError,
+    Token, ValidationError,
+};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
@@ -46,10 +51,46 @@ impl<'a> Arguments<'a> {
 pub(super) enum PreparedInput<'a> {
     Native(StoreCall<'a>),
     Packaged { input: Value, module: &'a [u8] },
+    HostCommand(&'a CheckedCommand, CommandArgs),
+}
+
+pub(super) fn prepare_host_command<'a>(
+    command: &'a CheckedCommand,
+    original: &[u8],
+    key: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<PreparedInput<'a>, Failure> {
+    let invalid = |error: DraftError| {
+        Failure::Reply(json!({
+            "outcome": "ability_input_invalid",
+            "detail": {"field": error.field, "reason_code": error.reason.as_str()},
+        }))
+    };
+    check_deadline(deadline)?;
+    if command.command() == AppCommand::MailSend && key.is_none() {
+        return Err(refusal("call_key_required"));
+    }
+    raw::unique_all_levels(original).map_err(invalid)?;
+    let input = raw::input_span(original)
+        .map_err(invalid)?
+        .ok_or_else(|| refusal("internal_error"))?;
+    // The registry decoder checks the size of the original token before decoding it.
+    let args = app_command::decode(command.command(), input).map_err(invalid)?;
+    let decoded_at = Instant::now();
+    #[cfg(test)]
+    let decoded_at = super::HOST_DECODED_AT
+        .try_with(|instant| *instant)
+        .unwrap_or(decoded_at);
+    check_deadline_at(deadline, decoded_at)?;
+    Ok(PreparedInput::HostCommand(command, args))
 }
 
 pub(super) fn check_deadline(deadline: Option<Instant>) -> Result<(), Failure> {
-    if deadline.is_some_and(|end| Instant::now() >= end) {
+    check_deadline_at(deadline, Instant::now())
+}
+
+fn check_deadline_at(deadline: Option<Instant>, now: Instant) -> Result<(), Failure> {
+    if deadline.is_some_and(|end| now >= end) {
         return Err(refusal("ability_deadline"));
     }
     Ok(())
@@ -87,7 +128,7 @@ pub(super) fn prepare<'a>(
         let token = package.manifest()["reach"]["stores"][0]
             .as_str()
             .and_then(Token::parse)
-            .expect("native token from built-in name");
+            .ok_or_else(|| refusal("internal_error"))?;
         PreparedInput::Native(
             StoreCall::prepare(token, action, input, None).map_err(|(_, error)| invalid(error))?,
         )

@@ -18,7 +18,10 @@ pub(crate) use catalog::{CatalogRowEffect, GrantPair};
 pub use coverage::{AllowedReach, OutOfReach};
 pub(crate) use invocation::{GuardRefusal, InvocationGuard};
 pub use removal::{MissingAbility, NamedResolution};
-pub use row::{AppReach, GrantRow, LinuxIdentity, MacosIdentity, Picks, Reach, WindowsIdentity};
+pub use row::{
+    AppCommandReach, AppReach, GrantRow, LinuxIdentity, MacosIdentity, Picks, Reach,
+    WindowsIdentity,
+};
 pub(crate) use storage::ABILITY_GRANTS_FORMAT;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +30,8 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, Weak};
 
 use storage::Filesystem;
+
+use crate::private_content::ReplaceError;
 
 pub const STORE_FILE: &str = "ability-grants.json";
 
@@ -42,6 +47,9 @@ pub enum StoreError {
     Read(io::Error),
     Malformed(serde_json::Error),
     DuplicatePair,
+    /// This computer's id is unknown, so a stored row can't be told apart from
+    /// another computer's and can't be removed.
+    MachineUnknown,
     UnsupportedFormat(u64),
     Write(io::Error),
     RemovalOwed,
@@ -142,6 +150,10 @@ struct ProcessState {
     generations: BTreeMap<Pair, u64>,
     removal_epochs: BTreeMap<String, u64>,
     removal_owed: BTreeMap<String, BTreeSet<String>>,
+    /// Pairs whose "off" notice is still owed because their withdrawal hasn't
+    /// been confirmed, with the generation of the latest one. This is evidence
+    /// for notices, not for authority or for confirming durability.
+    unconfirmed_revokes: BTreeMap<Pair, u64>,
     offers: turn_on::Offers,
     invocations: BTreeMap<Pair, Vec<Weak<tokio::sync::Notify>>>,
     catalog_commit: Option<String>,
@@ -157,6 +169,14 @@ impl ProcessState {
                 .copied()
                 .unwrap_or_default(),
         }
+    }
+
+    /// Owe the pair's "off" notice to the withdrawal that just advanced its
+    /// generation. An earlier one can then no longer publish it.
+    fn owe_notice(&mut self, pair: Pair) -> u64 {
+        let generation = self.stamp(&pair).generation;
+        self.unconfirmed_revokes.insert(pair, generation);
+        generation
     }
 
     fn bump(&mut self, pair: Pair) {
@@ -426,17 +446,34 @@ impl AbilityGrants {
         let rows = pairs.iter().cloned().zip(rows);
         if self.machine_uuid.is_some() {
             stored.extend(rows);
-            self.save_pairs_locked(state, &pairs, &stored)?;
+            if let Err(error) = self.save_pairs_locked(state, &pairs, &stored) {
+                if matches!(error, ReplaceError::AfterRename(_)) {
+                    self.drop_notices_of_visible_grants(state, &pairs);
+                }
+                return Err(error.into());
+            }
         } else {
             state.rows.extend(rows);
         }
         Ok(pairs
             .into_iter()
             .map(|pair| {
+                // An "off" notice after this grant's own notice would be wrong.
+                state.unconfirmed_revokes.remove(&pair);
                 state.bump(pair.clone());
                 CommittedChange::new(pair, AccessState::Granted, false)
             })
             .collect())
+    }
+
+    /// After an unconfirmed save, a grant that can be read back is in effect. An
+    /// earlier withdrawal's "off" notice would then be wrong.
+    fn drop_notices_of_visible_grants(&self, state: &mut ProcessState, pairs: &[Pair]) {
+        if let Ok(visible) = self.storage.load() {
+            state
+                .unconfirmed_revokes
+                .retain(|pair, _| !(pairs.contains(pair) && visible.contains_key(pair)));
+        }
     }
 
     /// An absent pair still gets a new generation to invalidate an outstanding
@@ -447,10 +484,22 @@ impl AbilityGrants {
         agent_id: &str,
         ability: &str,
     ) -> Result<Option<CommittedChange>, StoreError> {
+        self.revoke_then(agent_id, ability, || ())
+            .map(|(change, ())| change)
+    }
+
+    /// Capture the affected Mail handoffs before releasing the process lock.
+    pub(crate) fn revoke_then<T>(
+        &self,
+        agent_id: &str,
+        ability: &str,
+        capture: impl FnOnce() -> T,
+    ) -> Result<(Option<CommittedChange>, T), StoreError> {
         let mut state = self.lock()?;
         let mut stored = self.load_locked(&mut state)?;
         let pair = Pair::new(agent_id, ability);
-        self.revoke_locked(&mut state, &mut stored, pair)
+        let change = self.revoke_locked(&mut state, &mut stored, pair)?;
+        Ok((change, capture()))
     }
 
     fn revoke_locked(
@@ -468,17 +517,38 @@ impl AbilityGrants {
                 .is_some_and(|row| row.machine_uuid == self.machine_uuid);
             if belongs_here {
                 stored.remove(&pair);
-                self.save_pairs_locked(state, std::slice::from_ref(&pair), stored)?;
+                let pairs = std::slice::from_ref(&pair);
+                if let Err(error) = self.save_pairs_locked(state, pairs, stored) {
+                    if matches!(error, ReplaceError::AfterRename(_)) {
+                        state.owe_notice(pair);
+                    }
+                    return Err(error.into());
+                }
+            } else {
+                self.storage.confirm_survivor(stored)?;
             }
             belongs_here
         } else {
             state.rows.remove(&pair).is_some()
         };
         state.bump(pair.clone());
+        if self.machine_uuid.is_none() && stored.contains_key(&pair) {
+            // Access is off in this run, but the stored row works again after
+            // a start that can read the id, so the withdrawal isn't complete.
+            if removed {
+                state.owe_notice(pair);
+            }
+            return Err(StoreError::MachineUnknown);
+        }
+        let was_unconfirmed = state.unconfirmed_revokes.remove(&pair).is_some();
         if !removed && stored.contains_key(&pair) {
             return Ok(None);
         }
-        Ok(Some(CommittedChange::new(pair, AccessState::None, removed)))
+        Ok(Some(CommittedChange::new(
+            pair,
+            AccessState::None,
+            removed || was_unconfirmed,
+        )))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, ProcessState>, StoreError> {
@@ -500,10 +570,20 @@ impl AbilityGrants {
         state: &mut ProcessState,
         pairs: &[Pair],
         rows: &Rows,
-    ) -> Result<(), StoreError> {
-        self.storage.save(rows).inspect_err(|_| {
-            // The waiter rechecks the old authority; a failed write did not change it.
-            state.signal_invocations(|key| pairs.contains(key));
+    ) -> Result<(), ReplaceError> {
+        self.storage.save(rows).inspect_err(|error| match error {
+            // The new file may be visible, so every saved pair may have changed.
+            // A checked invocation can otherwise issue based on a stamp whose
+            // row was replaced, or survive a later grant with identical reach.
+            ReplaceError::AfterRename(_) => {
+                for pair in pairs {
+                    state.bump(pair.clone());
+                }
+            }
+            // The waiters recheck the old authority; this failure did not change it.
+            ReplaceError::BeforeRename(_) => {
+                state.signal_invocations(|key| pairs.contains(key));
+            }
         })
     }
 }

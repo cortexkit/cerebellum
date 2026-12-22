@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 
-use cerebellum_ability::package::{builtin_guide, builtin_manifest, parse_builtin};
 use serde_json::{json, Value};
 
-use super::{builtins, covering, state};
+use super::{builtins, builtins_with_guides, covering, state};
 use crate::{
     ability_catalog::reconcile::Reconciler,
     ability_grants::{turn_on::AbilityVersion, AbilityGrants, GrantRow, StoreError},
@@ -105,9 +104,7 @@ pub(crate) fn turned_on_guides(
     let rows = store.rows_for_agent(agent)?;
     let rows: BTreeMap<_, _> = rows.iter().map(|row| (row.ability.as_str(), row)).collect();
     let mut guides = BTreeMap::new();
-    for &token in planes.management.abilities.platform.tokens() {
-        let package =
-            parse_builtin(builtin_manifest(token)).expect("the compiled-in manifest is valid");
+    for (package, guide) in builtins_with_guides(planes.management.abilities.platform) {
         let version = AbilityVersion::from_package(&package);
         if covering(rows.get(version.ability.as_str()).copied(), &version).is_none() {
             continue;
@@ -117,7 +114,7 @@ pub(crate) fn turned_on_guides(
             "ability": version.ability,
             "title": manifest["title"],
             "version": manifest["version"],
-            "guide": {"text": builtin_guide(token)},
+            "guide": {"text": guide},
         });
         add_namespace(ListView::Settings, &mut entry, package.namespace());
         guides.insert(version.ability, entry);

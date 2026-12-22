@@ -16,15 +16,28 @@ pub(crate) fn lock_path(data_home: &Path) -> PathBuf {
         .join(LOCK_FILE)
 }
 
-pub(crate) struct ModuleLivenessGuard {
+struct ModuleLivenessGuard {
     _file: File,
 }
 
-/// Take the module's process-lifetime lock without waiting.
+/// Take the module's process-lifetime lock without waiting, and keep it until
+/// the process exits.
 ///
-/// This runs before the runtime opens a durable store. The guard is kept for the
-/// life of the module so a second instance cannot open the same stores.
-pub(crate) fn acquire(data_home: &Path) -> Result<ModuleLivenessGuard, ModuleError> {
+/// This runs before the runtime opens a durable store, so a second instance
+/// can't open the same stores.
+///
+/// The lock must not end with the caller. When the daemon connection is lost,
+/// the module returns first and the runtime is dropped afterwards, which waits
+/// for blocking work already running. An Apple Event being handed to Mail is
+/// such work, and only this process knows about it. If the lock ended first, a
+/// replacement could start with no record of that event and confirm a
+/// withdrawal while it was still going out.
+pub(crate) fn hold_until_exit(data_home: &Path) -> Result<(), ModuleError> {
+    std::mem::forget(acquire(data_home)?);
+    Ok(())
+}
+
+fn acquire(data_home: &Path) -> Result<ModuleLivenessGuard, ModuleError> {
     let path = lock_path(data_home);
     let root = path.parent().expect("the module lock has a parent");
     cerebellum_core::private_fs::create_dir_all(root).map_err(|error| {
@@ -119,12 +132,12 @@ mod tests {
             .starts_with(FIXTURE_PREFIX));
         let data_home = root.join("data");
         assert!(fs::symlink_metadata(&data_home).unwrap().is_dir());
-        let _guard = acquire(&data_home).unwrap();
+        hold_until_exit(&data_home).unwrap();
         // Serial libtest leaves its test-name prefix on an unfinished line.
         println!("\n{LOCK_READY}");
         io::stdout().flush().unwrap();
         assert_eq!(io::stdin().read(&mut [0]).unwrap(), 0, "expected EOF");
-        // Leave the guard open so it is the process exit that releases the lock.
+        // The lock was never released, so it is the process exit that ends it.
         std::process::exit(0);
     }
 
@@ -178,6 +191,29 @@ mod tests {
         assert!(matches!(ready, Ok(Ok(true))), "holder readiness: {ready:?}");
         assert_contended(contender.unwrap());
         acquire(&data_home).expect("the startup lock is available after the holder exited");
+    }
+
+    #[test]
+    fn the_startup_lock_outlives_the_runtime_and_its_blocking_work() {
+        let fixture = Fixture::new();
+        let data_home = fixture.0.clone();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (release, paused) = std::sync::mpsc::channel::<()>();
+        runtime.block_on(async move {
+            hold_until_exit(&data_home).unwrap();
+            tokio::task::spawn_blocking(move || {
+                paused
+                    .recv_timeout(crate::test_support::HANG_GUARD)
+                    .unwrap();
+            });
+        });
+        assert!(
+            acquire(&fixture.0).is_err(),
+            "a replacement could start while the old Mail thread was running"
+        );
+        release.send(()).unwrap();
+        drop(runtime);
+        assert!(acquire(&fixture.0).is_err());
     }
 
     #[cfg(unix)]

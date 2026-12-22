@@ -280,6 +280,10 @@ pub(super) async fn handle_admitted_keyed_tool_request(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
 ) -> Result<(), ModuleError> {
+    let original = match original_ability_body(&frame) {
+        Ok(body) => body,
+        Err(()) => return refuse_ability_envelope(&frame, writer).await,
+    };
     let object = serde_json::from_slice::<Value>(&frame.body).ok();
     let name = object.as_ref().and_then(|value| value["name"].as_str());
     let bind = planes.routes.get(frame.header.channel, frame.header.epoch);
@@ -308,7 +312,12 @@ pub(super) async fn handle_admitted_keyed_tool_request(
     };
     let request = tool_result::KEYS_POSTED.scope(
         std::cell::Cell::new(false),
-        handle_keyed_tool_request_inner(frame, writer, planes),
+        Box::pin(dispatch_keyed_tool_request(
+            frame,
+            writer,
+            planes,
+            original.as_deref(),
+        )),
     );
     tool_result::RESULT_BIND
         .scope(
@@ -332,12 +341,64 @@ pub(super) async fn handle_admitted_keyed_tool_request(
 }
 
 pub(super) async fn handle_keyed_tool_request_inner(
-    mut frame: Frame,
+    frame: Frame,
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
 ) -> Result<(), ModuleError> {
+    let original = match original_ability_body(&frame) {
+        Ok(body) => body,
+        Err(()) => return refuse_ability_envelope(&frame, writer).await,
+    };
+    Box::pin(dispatch_keyed_tool_request(
+        frame,
+        writer,
+        planes,
+        original.as_deref(),
+    ))
+    .await
+}
+
+fn original_ability_body(frame: &Frame) -> Result<Option<Vec<u8>>, ()> {
+    use cerebellum_ability::app_command::raw;
+
+    let original = frame.body.clone();
+    // The parsed selector sees only the last name. Check all names before the
+    // dispatcher starts a new call record or replays an existing one.
+    if !raw::top_level_names(&original)
+        .is_ok_and(|names| names.iter().any(|name| name == flat_tools::ABILITY_USE))
+    {
+        return Ok(None);
+    }
+    raw::unique_top_level(&original).map_err(|_| ())?;
+    Ok(Some(original))
+}
+
+async fn refuse_ability_envelope(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+) -> Result<(), ModuleError> {
+    let h = &frame.header;
+    tool_provider::send_error(
+        cortexkit_role_tool_provider::errors::invalid_request(
+            "request",
+            "tool request must have unique top-level members",
+        )
+        .with_detail(json!({"field": "request"})),
+        (h.ver, h.channel, h.epoch, h.corr),
+        writer,
+    )
+    .await
+}
+
+async fn dispatch_keyed_tool_request(
+    mut frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+    planes: &Planes,
+    original: Option<&[u8]>,
+) -> Result<(), ModuleError> {
     use journal::call_records::{self, Begin};
 
+    let ingress = crate::ability_use::Ingress::from_original(original);
     let (ver, channel, epoch, corr) = (
         frame.header.ver,
         frame.header.channel,
@@ -352,6 +413,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
             writer,
             planes,
             &CallObservation::new(),
+            ingress,
         ))
         .await;
     };
@@ -436,7 +498,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
                 observation = observation.with_key(key);
             }
         }
-        return handle_tool_request(frame, writer, planes, &observation).await;
+        return handle_tool_request(frame, writer, planes, &observation, ingress).await;
     };
     let name = object.get("name").and_then(Value::as_str);
     let flat_tool = matches!(
@@ -455,6 +517,7 @@ pub(super) async fn handle_keyed_tool_request_inner(
             writer,
             planes,
             &CallObservation::new().with_origin(origin),
+            ingress,
         )
         .await;
     };
@@ -809,7 +872,13 @@ pub(super) async fn handle_keyed_tool_request_inner(
         return call_context::CALL_KEY
             .scope(
                 call_key,
-                Box::pin(handle_tool_request(call, writer, planes, &observation)),
+                Box::pin(handle_tool_request(
+                    call,
+                    writer,
+                    planes,
+                    &observation,
+                    ingress.admitted(&observation),
+                )),
             )
             .await;
     }
@@ -832,7 +901,13 @@ pub(super) async fn handle_keyed_tool_request_inner(
         let observation = pending.observation.clone();
         let call = call_context::CALL_KEY.scope(
             call_key,
-            Box::pin(handle_tool_request(call, &proxy, planes, &observation)),
+            Box::pin(handle_tool_request(
+                call,
+                &proxy,
+                planes,
+                &observation,
+                ingress.admitted(&observation),
+            )),
         );
         tokio::pin!(call);
         loop {
@@ -1411,6 +1486,7 @@ pub(super) async fn handle_tool_request(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
     call: &CallObservation,
+    ingress: crate::ability_use::Ingress<'_>,
 ) -> Result<(), ModuleError> {
     let user = serde_json::from_slice::<Value>(&frame.body)
         .ok()
@@ -1418,7 +1494,10 @@ pub(super) async fn handle_tool_request(
             body["name"] == flat_tools::BROWSER_USE && body["arguments"]["browser"] == "user"
         });
     if !user {
-        return Box::pin(handle_tool_request_enforced(frame, writer, planes, call)).await;
+        return Box::pin(handle_tool_request_enforced(
+            frame, writer, planes, call, ingress,
+        ))
+        .await;
     }
     // Tag even admission/schema refusals, which never reach the user adapter.
     // Own calls bypass this forwarding path and keep their original bytes.
@@ -1455,7 +1534,9 @@ pub(super) async fn handle_tool_request(
     let result = grant_enforcement::reply_release::COLLECTOR
         .scope(
             release,
-            Box::pin(handle_tool_request_enforced(frame, &tagged, planes, call)),
+            Box::pin(handle_tool_request_enforced(
+                frame, &tagged, planes, call, ingress,
+            )),
         )
         .await;
     drop(tagged);
@@ -1470,12 +1551,15 @@ pub(super) async fn handle_tool_request_enforced(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
     call: &CallObservation,
+    ingress: crate::ability_use::Ingress<'_>,
 ) -> Result<(), ModuleError> {
     let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
     // Passing a large handler by value through the grant watcher multiplies
     // debug poll-frame stack slots. Pin it once so normal completion and
     // cancellation cleanup carry only the pointer.
-    let future = Box::pin(handle_tool_request_inner(frame, writer, planes, call));
+    let future = Box::pin(handle_tool_request_inner(
+        frame, writer, planes, call, ingress,
+    ));
     match planes.cancellations.get(key) {
         Some(cancel) => grant_enforcement::scope(cancel, future).await,
         None => future.await,
@@ -1761,6 +1845,7 @@ pub(super) async fn handle_tool_request_inner(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
     call: &CallObservation,
+    ingress: crate::ability_use::Ingress<'_>,
 ) -> Result<(), ModuleError> {
     browser_held::track_consent(planes);
     if let Some(terminal) = TerminalArbiter::current() {
@@ -1970,6 +2055,7 @@ pub(super) async fn handle_tool_request_inner(
             &accepted_facts,
             planes,
             object.get("arguments"),
+            ingress,
         ))
         .await;
     }

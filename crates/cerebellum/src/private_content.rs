@@ -304,10 +304,30 @@ fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> Result<(), 
             Err(error) => return Err(ReplaceError::BeforeRename(error)),
         }
     };
+    #[cfg(test)]
+    let fault = replacement_faults::take(path);
+    #[cfg(test)]
+    let bytes = if fault == Some(replacement_faults::Fault::Write) {
+        &bytes[..bytes.len().min(1)]
+    } else {
+        bytes
+    };
     // On Windows File::sync_all calls FlushFileBuffers for this open temp.
-    let prepared = file.write_all(bytes).and_then(|()| file.sync_all());
+    let prepared = file.write_all(bytes).and_then(|()| {
+        #[cfg(test)]
+        if let Some(fault @ replacement_faults::Fault::Write) = fault {
+            return Err(replacement_faults::failure(&temporary, fault));
+        }
+        file.sync_all()
+    });
     drop(file);
     let result = prepared.map_err(ReplaceError::BeforeRename).and_then(|()| {
+        #[cfg(test)]
+        if let Some(fault @ replacement_faults::Fault::Rename) = fault {
+            return Err(ReplaceError::BeforeRename(replacement_faults::failure(
+                &temporary, fault,
+            )));
+        }
         #[cfg(test)]
         let path = format_tests::rename_target(&temporary, path);
         rename_prepared(&temporary, path)
@@ -316,6 +336,78 @@ fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> Result<(), 
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+#[cfg(test)]
+pub(crate) mod replacement_faults {
+    use std::{
+        cell::RefCell,
+        fmt, fs, io,
+        path::{Path, PathBuf},
+    };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum Fault {
+        Write,
+        Rename,
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct StagedFailure {
+        pub(crate) fault: Fault,
+        pub(crate) temporary: PathBuf,
+        pub(crate) bytes: Vec<u8>,
+    }
+
+    impl fmt::Display for StagedFailure {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "injected atomic replacement {:?} failure", self.fault)
+        }
+    }
+
+    impl std::error::Error for StagedFailure {}
+
+    thread_local! {
+        static FAULT: RefCell<Option<(PathBuf, Fault)>> = const { RefCell::new(None) };
+    }
+
+    /// Fail one replacement of this target during a synchronous call.
+    pub(crate) fn with_fault<T>(path: &Path, fault: Fault, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<(PathBuf, Fault)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FAULT.with(|current| current.replace(self.0.take()));
+            }
+        }
+        let _restore = Restore(FAULT.with(|current| current.replace(Some((path.into(), fault)))));
+        run()
+    }
+
+    pub(super) fn take(path: &Path) -> Option<Fault> {
+        FAULT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|(target, _)| target == path) {
+                slot.take().map(|(_, fault)| fault)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(super) fn failure(temporary: &Path, fault: Fault) -> io::Error {
+        // Read the actual temp before cleanup, not the bytes the writer meant to stage.
+        match fs::read(temporary) {
+            Ok(bytes) => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                StagedFailure {
+                    fault,
+                    temporary: temporary.into(),
+                    bytes,
+                },
+            ),
+            Err(error) => error,
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1307,23 +1399,7 @@ pub(crate) async fn handle(
 mod marker_tests {
     use super::*;
 
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn scratch() -> Scratch {
-        let scratch = Scratch(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/scratch/private-content-marker-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        )));
-        cerebellum_core::private_fs::create_dir_all(&scratch.0).unwrap();
-        scratch
-    }
+    use format_tests::Scratch;
 
     fn marked(store: &PrivateContent, now: u64) -> bool {
         store.answer(&["unmarked"], now)["private_content"] == true
@@ -1337,7 +1413,7 @@ mod marker_tests {
     /// still proves an unclean stop.
     #[test]
     fn a_marker_left_by_a_process_older_than_a_day_still_answers_marked() {
-        let scratch = scratch();
+        let scratch = Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         drop(PrivateContent::open_at(path.clone(), 1_000));
         // No shutdown: the process died two days after it started.
@@ -1352,7 +1428,7 @@ mod marker_tests {
     /// one day. A later crash extends the window from its discovery.
     #[test]
     fn a_clean_shutdown_keeps_only_its_window_and_a_later_crash_extends_it() {
-        let scratch = scratch();
+        let scratch = Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         let marker = path.with_file_name(MARKER_NAME);
         drop(PrivateContent::open_at(path.clone(), 1_000));
@@ -1383,7 +1459,7 @@ mod marker_tests {
 
     #[test]
     fn a_second_clean_handoff_can_extend_the_window_from_the_previous_start() {
-        let scratch = scratch();
+        let scratch = Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         drop(PrivateContent::open_at(path.clone(), 1_000));
         let found = 2_000;
@@ -1414,7 +1490,7 @@ mod marker_tests {
             started_ms: u64,
             fail_closed_until_ms: u64,
         }
-        let scratch = scratch();
+        let scratch = Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         let marker = path.with_file_name(MARKER_NAME);
         drop(PrivateContent::open_at(path.clone(), 1_000));
@@ -1436,14 +1512,6 @@ mod growth_tests {
     use super::*;
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// Worker refs currently have the same permanent retention as heads. Keep
     /// this characterization until an authoritative scope-end signal can
     /// retire them without making historical privacy queries answer public.
@@ -1451,12 +1519,7 @@ mod growth_tests {
     async fn audit_worker_head_growth_reaches_the_cap_and_then_fails_closed() {
         const EIGHT_MIB: u64 = 8 * 1024 * 1024;
         assert_eq!(MAX_BYTES, EIGHT_MIB);
-        let scratch = Scratch(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/scratch/private-content-growth-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        )));
-        cerebellum_core::private_fs::create_dir_all(&scratch.0).unwrap();
+        let scratch = format_tests::Scratch::new();
         let path = scratch.0.join(FILE_NAME);
         fs::write(
             &path,

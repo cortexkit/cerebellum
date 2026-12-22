@@ -262,6 +262,7 @@ impl Planes {
         .with_standing_browser_grants(standing)
         .with_signed_in_domains(Arc::clone(&signed_in));
         if journal.is_durable() {
+            management.email_rules = crate::email_rules::Store::production();
             management.ability_grants = crate::ability_grants::AbilityGrants::production()
                 .ok()
                 .map(Arc::new);

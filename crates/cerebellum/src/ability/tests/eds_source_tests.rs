@@ -136,6 +136,7 @@ async fn eds_offer_uses_raw_labels_and_accounts_in_source_order() {
         &facts("prefrontal"),
         gate,
         &Reach {
+            app_commands: vec![],
             apps: vec![],
             sites: vec![],
             stores: vec![token.as_str().into()],

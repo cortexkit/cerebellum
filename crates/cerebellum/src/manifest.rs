@@ -114,6 +114,8 @@ pub fn browser_control_tools() -> Vec<Tool> {
 /// never appears in a tool listing, so an agent enumerating its capabilities
 /// does not find one it could mistake for an action.
 fn management_surface() -> ProviderRole {
+    use crate::management_dispatch::email;
+
     ProviderRole::ManagementSurface {
         // subc may deliver management calls concurrently across channels while
         // preserving FIFO submission within each; this module then schedules
@@ -222,8 +224,11 @@ fn management_surface() -> ProviderRole {
                  screen at once. Always acknowledges. Prefrontal core only; interim until the \
                  harness publishes turn-ended events.",
             ),
+            (email::SENDERS_LIST, "List the Apple Mail accounts and eligible sender addresses the operator can review."),
+            (email::RULES_ADD, "Save an Apple Mail sending rule for an agent; widening access requires operator confirmation."),
         ]
         .into_iter()
+        .filter(|(name, _)| !email::is_operation(name) || email::advertised())
         .map(|(name, description)| ManagementOperation {
             name: name.to_string(),
             kind: if name == crate::management::IMPORT_LOGIN {
@@ -241,6 +246,7 @@ fn management_surface() -> ProviderRole {
                     | crate::permissions::REVOKE
                     | crate::management_dispatch::ability_access::GRANT
                     | crate::management_dispatch::ability_access::REVOKE
+                    | email::RULES_ADD
             ) {
                 // A grant or revoke can rewrite a durable grant store.
                 ManagementOperationKind::Mutate
@@ -265,6 +271,9 @@ fn management_surface() -> ProviderRole {
         identity_scope: vec![IdentityScope::Session, IdentityScope::Project],
     }
 }
+
+/// The plain name every CortexKit app and `ck` shows for this module.
+pub(crate) const DISPLAY_NAME: &str = "Browser and Computer Use";
 
 pub fn build(module_id: &str) -> ModuleManifest {
     build_with_browser_config(module_id, false)
@@ -434,19 +443,23 @@ pub(crate) fn build_with_provenance(
 
 fn callosum_declarations() -> ProviderDeclarations {
     use crate::management_dispatch::ability_access::{CHOICES, GRANT, LIST, REVOKE};
+    use crate::management_dispatch::email;
 
     // This limits what Connected Devices can offer; the dispatcher still checks who may call.
+    let mut phone_operations = vec![
+        json!({"surface": "management", "name": LIST, "audience": ["phone", "simulator", "app"]}),
+        json!({"surface": "management", "name": CHOICES, "audience": ["phone", "app"]}),
+        json!({"surface": "management", "name": GRANT, "audience": ["phone", "app"]}),
+        json!({"surface": "management", "name": REVOKE, "audience": ["phone", "app"]}),
+    ];
+    if email::advertised() {
+        phone_operations.extend([email::SENDERS_LIST, email::RULES_ADD].map(
+            |name| json!({"surface": "management", "name": name, "audience": ["phone", "app"]}),
+        ));
+    }
     let declaration = serde_json::Map::from_iter([
         ("version".into(), json!(1)),
-        (
-            "phone_operations".into(),
-            json!([
-                {"surface": "management", "name": LIST, "audience": ["phone", "simulator", "app"]},
-                {"surface": "management", "name": CHOICES, "audience": ["phone", "app"]},
-                {"surface": "management", "name": GRANT, "audience": ["phone", "app"]},
-                {"surface": "management", "name": REVOKE, "audience": ["phone", "app"]}
-            ]),
-        ),
+        ("phone_operations".into(), json!(phone_operations)),
     ]);
     [("callosum".into(), declaration)].into()
 }
@@ -471,7 +484,7 @@ fn build_with_browser_config_and_provenance(
         // The plain name every CortexKit app and `ck` shows for this module.
         // The literal already meets the builder's bounds (trimmed, short, no
         // control characters), so a rejection here is a bug, not input.
-        .display_name(Some("Browser and Computer Use".to_string()))
+        .display_name(Some(DISPLAY_NAME.to_string()))
         .expect("the hardcoded module display name is valid display text")
         // The project's own name, shown under the plain name in Settings.
         .module_name(Some("Cerebellum".to_string()))
@@ -1124,6 +1137,26 @@ mod tests {
     }
 
     #[test]
+    fn hello_manifest_never_lets_the_daemon_confirm_an_unblock_without_the_person() {
+        // The daemon may skip its prompt only for operations listed in
+        // `confirm_operations`. Removing a "Don't allow" rule must always
+        // reach the person, so that list never names permissions.unblock.
+        for configured in [false, true] {
+            let manifest = build_with_browser_config("cerebellum", configured);
+            assert!(!manifest
+                .confirm_operations
+                .iter()
+                .flatten()
+                .any(|name| name == crate::permissions::UNBLOCK));
+            assert!(!manifest
+                .routine_operations
+                .iter()
+                .flatten()
+                .any(|name| name == crate::permissions::UNBLOCK));
+        }
+    }
+
+    #[test]
     fn hello_manifest_declares_callosum_ability_settings() {
         let manifest = build("cerebellum");
         assert_eq!(manifest.hosts_third_party_code, Some(false));
@@ -1135,7 +1168,7 @@ mod tests {
         assert!(!provides.iter().any(|name| name == "scope-federated/v1"));
         let wire = serde_json::to_value(manifest).unwrap();
         let declarations = &wire["provider_declarations"];
-        let expected = json!({
+        let mut expected = json!({
             "callosum": {
                 "version": 1,
                 "phone_operations": [
@@ -1146,6 +1179,12 @@ mod tests {
                 ]
             }
         });
+        if cfg!(all(target_os = "macos", app_commands_reviewed)) {
+            expected["callosum"]["phone_operations"].as_array_mut().unwrap().extend([
+                json!({"surface": "management", "name": "email_senders.list", "audience": ["phone", "app"]}),
+                json!({"surface": "management", "name": "email_rules.add", "audience": ["phone", "app"]}),
+            ]);
+        }
         assert_eq!(
             canonical_json_bytes(declarations),
             canonical_json_bytes(&expected)
@@ -1226,40 +1265,45 @@ mod tests {
             panic!("expected one browser.detect")
         };
         assert_eq!(detect.kind, ManagementOperationKind::Query);
-        assert_eq!(
-            advertised,
-            vec![
-                cortexkit_role_tool_display::DISPLAY_READ,
-                "ability_access.choices",
-                "ability_access.grant",
-                "ability_access.revoke",
-                "ability_access.get",
-                "ability_access.list",
-                "ability_access.guides",
-                crate::management::WOULD_ASK,
-                crate::management::OPEN_TARGET,
-                crate::management::LIST_APP_GRANTS,
-                crate::management::REVOKE_APP_GRANT,
-                crate::management::OPEN_GRANT,
-                crate::management::IMPORT_LOGIN,
-                crate::management::PRESENT,
-                crate::management::RESUME,
-                crate::management::REBIND_PROFILE_ROOT,
-                crate::management::CAPTURE_LOGIN,
-                crate::management::CLEAR_LAUNCH_RECOVERY,
-                "browser.detect",
-                crate::management::REVOKE_ACCESS,
-                crate::management::REVOKE_GRANT,
-                crate::management::LIST_GRANTS,
-                crate::permissions::LIST,
-                crate::permissions::REVOKE,
-                crate::private_content::QUERY,
-                crate::management::SESSION_TURN_ENDED,
-            ]
-        );
+        let mut expected = vec![
+            cortexkit_role_tool_display::DISPLAY_READ,
+            "ability_access.choices",
+            "ability_access.grant",
+            "ability_access.revoke",
+            "ability_access.get",
+            "ability_access.list",
+            "ability_access.guides",
+            crate::management::WOULD_ASK,
+            crate::management::OPEN_TARGET,
+            crate::management::LIST_APP_GRANTS,
+            crate::management::REVOKE_APP_GRANT,
+            crate::management::OPEN_GRANT,
+            crate::management::IMPORT_LOGIN,
+            crate::management::PRESENT,
+            crate::management::RESUME,
+            crate::management::REBIND_PROFILE_ROOT,
+            crate::management::CAPTURE_LOGIN,
+            crate::management::CLEAR_LAUNCH_RECOVERY,
+            "browser.detect",
+            crate::management::REVOKE_ACCESS,
+            crate::management::REVOKE_GRANT,
+            crate::management::LIST_GRANTS,
+            crate::permissions::LIST,
+            crate::permissions::REVOKE,
+            crate::private_content::QUERY,
+            crate::management::SESSION_TURN_ENDED,
+        ];
+        if cfg!(all(target_os = "macos", app_commands_reviewed)) {
+            expected.extend(["email_senders.list", "email_rules.add"]);
+        }
+        assert_eq!(advertised, expected);
         let dispatchable = crate::management::OPERATIONS
             .into_iter()
             .filter(|name| crate::dispatchable_management_operation(name))
+            .filter(|name| {
+                !crate::management_dispatch::email::is_operation(name)
+                    || cfg!(all(target_os = "macos", app_commands_reviewed))
+            })
             .collect::<Vec<_>>();
         assert_eq!(advertised, dispatchable);
         assert!(advertised

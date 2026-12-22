@@ -33,6 +33,16 @@ mod outlook;
 mod serving;
 use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
 
+pub(crate) const MAIL_DRAFTS: &str = "@cortexkit/ability-mail-drafts";
+
+pub(crate) const fn app_commands_reviewed(platform: Platform) -> bool {
+    cfg!(app_commands_reviewed) && matches!(platform, Platform::MacOs)
+}
+
+pub(crate) fn app_command_ability_hidden(platform: Platform, name: &str) -> bool {
+    name == MAIL_DRAFTS && !app_commands_reviewed(platform)
+}
+
 pub(crate) const fn platform() -> Platform {
     if cfg!(target_os = "macos") {
         Platform::MacOs
@@ -237,6 +247,15 @@ impl Default for AbilityPlane {
 }
 
 impl AbilityPlane {
+    #[cfg(app_commands_test_support)]
+    pub(crate) fn for_mail_privacy_test() -> Self {
+        Self::new(
+            Platform::MacOs,
+            Arc::new(UnavailableSource(Platform::MacOs)),
+            true,
+        )
+    }
+
     // The platform adapter supplies the OS-version decision once, without
     // asking a helper or opening a source during request admission.
     fn new(platform: Platform, source: Arc<dyn StatusSource>, macos_14_or_newer: bool) -> Self {

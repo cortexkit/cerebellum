@@ -1,4 +1,4 @@
-//! Operator confirmation for an admitted ability grant, before any store change.
+//! Operator confirmation for an admitted settings request, before any store change.
 
 use std::sync::Arc;
 
@@ -75,7 +75,24 @@ pub(crate) async fn confirm(
     writer: &mpsc::Sender<Frame>,
     facts: &AcceptedBindFacts,
     planes: &Planes,
+    operation: &'static str,
     summary: &str,
+) -> Check {
+    confirm_as(frame, writer, facts, planes, operation, summary, None).await
+}
+
+/// Like [`confirm`]. `daemon_operation`, when given, is the operation the
+/// daemon sees with kind `operation`; `operation` still names the request in
+/// the journal's audit entry. Without it the daemon sees neither and never
+/// skips its prompt.
+pub(crate) async fn confirm_as(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+    operation: &'static str,
+    summary: &str,
+    daemon_operation: Option<&'static str>,
 ) -> Check {
     let route = (frame.header.channel, frame.header.epoch);
     let terminal = TerminalArbiter::current();
@@ -96,7 +113,8 @@ pub(crate) async fn confirm(
                 writer: writer.clone(),
                 route,
             };
-            match operator_confirm::confirm(Some(&call), summary).await {
+            match operator_confirm::confirm_operation(Some(&call), summary, daemon_operation).await
+            {
                 Ok(()) => Outcome::Confirmed,
                 Err(cause) => Outcome::from_cause(cause),
             }
@@ -116,7 +134,7 @@ pub(crate) async fn confirm(
     } else {
         (Outcome::from_cause(Cause::NoChannel), false)
     };
-    let audit = record(facts, planes, outcome).await;
+    let audit = record(facts, planes, operation, outcome).await;
     if stopped || terminal.is_some_and(|terminal| terminal.gate.stopped()) {
         Check::Stopped
     } else if audit.is_err() {
@@ -130,6 +148,7 @@ pub(crate) async fn confirm(
 async fn record(
     facts: &AcceptedBindFacts,
     planes: &Planes,
+    operation: &'static str,
     outcome: Outcome,
 ) -> Result<(), JournalError> {
     planes
@@ -140,7 +159,7 @@ async fn record(
             };
             let mut detail = json!({
                 "event": "operator.confirm",
-                "operation": "ability_access.grant",
+                "operation": operation,
                 "outcome": outcome.name(),
             });
             if let Some(reason) = outcome.reason() {

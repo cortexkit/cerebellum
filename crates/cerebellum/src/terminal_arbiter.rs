@@ -80,38 +80,99 @@ const MUTATION_BEGUN: u8 = 1;
 const DISPATCH_STOPPED: u8 = 2;
 const BLOCK_MUTATION_BEGUN: u8 = 4;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MutationDenied {
+    OrdinaryGrant,
+    Invocation,
+    Desk,
+    Stopped,
+}
+
+/// A checked attempt belongs to one arbiter and may take the mark only once.
+/// The caller can discard it if a blocking check outlasts its cleanup cutoff.
+#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+pub(crate) struct CheckedMutation(Arc<TerminalArbiter>, Result<(), MutationDenied>);
+
+#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+impl CheckedMutation {
+    pub(crate) fn begin_mutation_checked(
+        self,
+        cutoff: tokio::time::Instant,
+    ) -> Result<(), MutationDenied> {
+        if tokio::time::Instant::now() >= cutoff {
+            return Err(MutationDenied::Stopped);
+        }
+        self.0.gate.observe_mutation_checks(self.1)?;
+        self.0
+            .gate
+            .mark_mutation(|| tokio::time::Instant::now() < cutoff)
+    }
+}
+
 impl DispatchGate {
     pub(crate) fn bind_grants(&self, grants: Arc<crate::grant_enforcement::CallGrants>) {
         *self.1.lock().unwrap() = Some(grants);
     }
 
     pub fn begin_mutation(&self) -> bool {
+        self.begin_mutation_checked().is_ok()
+    }
+
+    pub(crate) fn begin_mutation_checked(&self) -> Result<(), MutationDenied> {
+        self.observe_mutation_checks(self.check_mutation(None))?;
+        self.mark_mutation(|| true)
+    }
+
+    fn check_mutation(&self, cutoff: Option<tokio::time::Instant>) -> Result<(), MutationDenied> {
         let grants = self.1.lock().unwrap().clone();
         if let Some(grants) = grants {
             if !grants.ordinary_grants_live() {
-                self.stop();
-                return false;
+                return Err(MutationDenied::OrdinaryGrant);
             }
             if !grants.invocation_live() {
-                // The caller must still deliver the ability's refusal.
-                return false;
+                return Err(MutationDenied::Invocation);
             }
         }
-        use std::sync::atomic::Ordering::SeqCst;
-        if self
-            .2
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(desk, id)| desk.begin_execution(id).is_err())
-        {
-            self.stop();
-            return false;
+        let check_cards = |cards: &consent_execution::Cards| {
+            for (desk, id) in cards {
+                if cutoff.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                    return Err(MutationDenied::Stopped);
+                }
+                if desk.begin_execution(id).is_err() {
+                    return Err(MutationDenied::Desk);
+                }
+            }
+            Ok(())
+        };
+        if cutoff.is_some() {
+            // A timed attempt can abandon a stalled desk write. It must not
+            // leave the terminal waiting for the timed attempt's card lock.
+            let cards = self.2.lock().unwrap().clone();
+            check_cards(&cards)
+        } else {
+            check_cards(&self.2.lock().unwrap())
         }
+    }
+
+    fn observe_mutation_checks(
+        &self,
+        result: Result<(), MutationDenied>,
+    ) -> Result<(), MutationDenied> {
+        if matches!(
+            result,
+            Err(MutationDenied::OrdinaryGrant | MutationDenied::Desk)
+        ) {
+            self.stop();
+        }
+        result
+    }
+
+    fn mark_mutation(&self, still_in_time: impl Fn() -> bool) -> Result<(), MutationDenied> {
+        use std::sync::atomic::Ordering::SeqCst;
         let mut bits = self.0.load(SeqCst);
         loop {
-            if bits & DISPATCH_STOPPED != 0 {
-                return false;
+            if bits & DISPATCH_STOPPED != 0 || !still_in_time() {
+                return Err(MutationDenied::Stopped);
             }
             match self.0.compare_exchange(
                 bits,
@@ -119,10 +180,16 @@ impl DispatchGate {
                 SeqCst,
                 SeqCst,
             ) {
-                Ok(_) => return true,
+                Ok(_) => return Ok(()),
                 Err(current) => bits = current,
             }
         }
+    }
+
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    pub(crate) fn ordinary_grants_live(&self) -> bool {
+        let grants = self.1.lock().unwrap().clone();
+        grants.is_none_or(|grants| grants.ordinary_grants_live())
     }
 
     pub fn stopped(&self) -> bool {
@@ -1475,6 +1542,7 @@ pub struct TerminalArbiter {
     late_fronting_recorder: std::sync::Mutex<Option<LateFrontingRecorder>>,
     pub(crate) fronting_domain: std::sync::atomic::AtomicUsize,
     route_namespace: std::sync::atomic::AtomicUsize,
+    host_command: std::sync::atomic::AtomicBool,
 }
 
 tokio::task_local! {
@@ -1534,11 +1602,36 @@ impl TerminalArbiter {
             late_fronting_recorder: std::sync::Mutex::new(None),
             fronting_domain: std::sync::atomic::AtomicUsize::new(0),
             route_namespace: std::sync::atomic::AtomicUsize::new(0),
+            host_command: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     pub fn current() -> Option<Arc<Self>> {
         CALL_TERMINAL.try_with(Arc::clone).ok()
+    }
+
+    pub(crate) fn has_chosen(&self) -> bool {
+        self.state.lock().unwrap().chosen.is_some()
+    }
+
+    pub(crate) fn note_host_command(&self) {
+        self.host_command.store(true, Ordering::Release);
+    }
+
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    pub(crate) fn stop_cause(&self) -> Option<TerminalCause> {
+        self.state.lock().unwrap().cause
+    }
+
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    pub(crate) fn request_identity(&self) -> (u16, u32, u64) {
+        request_id(&self.request)
+    }
+
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    pub(crate) fn check_mutation(self: Arc<Self>, cutoff: tokio::time::Instant) -> CheckedMutation {
+        let result = self.gate.check_mutation(Some(cutoff));
+        CheckedMutation(self, result)
     }
 
     pub(crate) fn begin_own_browser_startup(&self) -> bool {
@@ -2028,6 +2121,11 @@ impl TerminalArbiter {
     }
 
     fn preserve_stop_refusal(&self, reply: Frame) {
+        // A Mail worker can report cleanup details only in its audit once an
+        // outer stop wins. Its refusal must not replace the chosen wire body.
+        if self.host_command.load(Ordering::Acquire) {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         if state.silent.is_some() || state.reply_finalized || state.possibly_dispatched {
             return;
@@ -2344,7 +2442,7 @@ pub(crate) async fn run_arbitrated_route(
                 let _ = tokio::time::timeout_at(connection_end, send(&writer, out)).await;
             }
         }
-        let (open_app_stop, computer_stop) = {
+        let (open_app_stop, computer_stop, host_route_closed) = {
             let mut state = terminal.state.lock().unwrap();
             #[cfg(any(windows, test))]
             windows_launch::finalize_stop(
@@ -2377,6 +2475,8 @@ pub(crate) async fn run_arbitrated_route(
                             | TerminalCause::RouteClosed
                     )
                 ),
+                terminal.host_command.load(Ordering::Acquire)
+                    && matches!(state.cause, Some(TerminalCause::RouteClosed)),
             )
         };
         if open_app_stop {
@@ -2451,13 +2551,13 @@ pub(crate) async fn run_arbitrated_route(
         };
         // A literal route_closed reply is not sent, so a non-open_app stop
         // skips validation rather than turning a suppressed reply into an Error.
-        let suppress_before_check =
-            computer_stop && !open_app_stop && has_route_closed_outcome(&chosen);
+        let suppress_before_check = host_route_closed
+            || (computer_stop && !open_app_stop && has_route_closed_outcome(&chosen));
         if (open_app_stop || computer_stop) && !suppress_before_check {
             chosen = finish_computer_stop_reply(&terminal.request, chosen, &planes);
         }
         if suppress_before_check || has_route_closed_outcome(&chosen) {
-            // This closed route produced no before-dispatch refusal to send.
+            // A closed Mail route cannot accept a result, even after dispatch.
             // Remove its pending delivery deadline so it cannot kill unrelated
             // routes. Queued browser calls that produced Error(cancelled) above
             // still send that frame and await the writer's flush acknowledgement.

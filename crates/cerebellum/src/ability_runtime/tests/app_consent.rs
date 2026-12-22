@@ -91,6 +91,7 @@ async fn late_inner_app_approval_grants_access_without_executing_or_publishing()
             agent_id: facts.identity.agent_project_id.clone(),
             ability: "@fixture/ability-editor".into(),
             reach: Reach {
+                app_commands: vec![],
                 apps: vec![app.clone()],
                 sites: vec![],
                 stores: vec![],

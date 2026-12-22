@@ -458,10 +458,10 @@ done
 
 # The workspace phase does not enable the test-support feature.
 test_support_log="$parallel_phase_dir/test-support.log"
-run_phase "cerebellum test-support: all-target Clippy and library tests" \
+run_phase "cerebellum test-support: all-target Clippy and tests" \
   run_test_support_checks "$test_support_log"
 while IFS= read -r skip_line; do
-  not_verified="$not_verified; test-support library tests $skip_line"
+  not_verified="$not_verified; test-support tests $skip_line"
 done < <(desk_skip_lines < "$test_support_log")
 
 # Phase 5: the identity-resolution observer seam is feature-gated so production
@@ -477,6 +477,9 @@ run_phase "cargo test --locked -p cerebellum --features test-observer --test con
 # environment failure in those tools cannot prevent the workspace suite running.
 run_phase "scripts/train-push-lock.test.sh" \
   scripts/train-push-lock.test.sh
+# Its signing answers run on any host; its signature proofs need macOS.
+run_phase "scripts/test-app-commands-signing.sh" \
+  scripts/test-app-commands-signing.sh
 if [ "$(uname -s)" = Darwin ]; then
   run_phase "scripts/check-placed-hardening.test.sh" \
     scripts/check-placed-hardening.test.sh

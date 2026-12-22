@@ -1,0 +1,419 @@
+//! Durable Apple Mail rules, shared by send authorization and Permissions.
+
+use std::collections::{HashMap, HashSet};
+
+use cerebellum_ability::app_command::address_parts;
+use cerebellum_core::format_floor::DurableFormat;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+use crate::mail_handoffs::{Drain, Settlement};
+
+mod computer;
+#[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
+pub(crate) mod matching;
+mod scope;
+mod storage;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+pub(crate) use computer::computer_self_on;
+pub(crate) use computer::{computer_self, ComputerReader};
+pub(crate) use scope::{ComputerId, RecipientScope, ScopeError};
+#[cfg(all(test, unix))]
+pub(crate) use storage::fail_next_directory_sync;
+use storage::Storage;
+
+pub(crate) const FORMAT: DurableFormat = DurableFormat::new("email-rules", 1);
+pub(crate) const AUTOMATION_PERMISSION_REMEDY: &str = "Alfonso needs permission to control Mail. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Mail is listed under Browser and Computer Use or ck-cerebellum, turn it on.";
+const FILE: &str = "email-rules.json";
+const PREFIX: &str = "email_rule_";
+
+pub(crate) fn is_rule_id(id: &str) -> bool {
+    id.starts_with(PREFIX)
+}
+
+fn hex128(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn random_id(prefix: &str) -> Result<String, Error> {
+    use std::fmt::Write as _;
+    let mut bytes = [0; 16];
+    getrandom::getrandom(&mut bytes).map_err(|_| Error::Unavailable)?;
+    let mut id = String::with_capacity(prefix.len() + 32);
+    id.push_str(prefix);
+    for byte in bytes {
+        write!(id, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    Ok(id)
+}
+
+async fn settle(drain: Drain) -> Result<(), Error> {
+    match drain.wait().await {
+        Settlement::Settled => Ok(()),
+        Settlement::Unsettled => Err(Error::HandoffOutstanding),
+    }
+}
+
+/// Whether a rule lets an agent send or blocks it.
+///
+/// A rule's effect never changes once the rule is written: `Store::add` only
+/// writes rows under fresh random ids (an id already present is refused), a
+/// replacement removes the old row and writes new ids, and nothing else
+/// rewrites a stored row. So a rule id names one effect for its whole life,
+/// and a check that reads the effect of an id stays true for as long as that
+/// id is present. Code that edits a stored row in place would break this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Effect {
+    Allow,
+    Block,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Method {
+    AppleMail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Account {
+    pub(crate) mail_account_id: String,
+    pub(crate) address: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rule {
+    pub(crate) rule_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) computer: ComputerId,
+    pub(crate) method: Method,
+    pub(crate) account: Account,
+    pub(crate) from: Vec<String>,
+    pub(crate) recipients: RecipientScope,
+    pub(crate) effect: Effect,
+    pub(crate) created_at: u64,
+}
+
+impl Rule {
+    fn valid(&self) -> bool {
+        self.rule_id.strip_prefix(PREFIX).is_some_and(hex128)
+            && !self.agent_id.is_empty()
+            && self.computer.valid()
+            && !self.account.mail_account_id.is_empty()
+            && self.from.first() == Some(&self.account.address)
+            && valid_unique_addresses(&self.from, &mut HashSet::new())
+            && self.recipients.canonical()
+    }
+}
+
+fn valid_unique_addresses<'a>(
+    addresses: &'a [String],
+    seen: &mut HashSet<(&'a str, String)>,
+) -> bool {
+    !addresses.is_empty()
+        && addresses.iter().all(|address| {
+            address_parts(address)
+                .is_some_and(|(local, domain)| seen.insert((local, domain.to_ascii_lowercase())))
+        })
+}
+
+/// Whether the person passed the device check before asking to remove a rule.
+/// Removing a Block rule (a "Don't allow" rule) can widen access, so it needs
+/// the check. Allow rules are removed either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DenialCheck {
+    Device,
+    #[default]
+    Absent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Removed,
+    NotFound,
+    /// A Block rule was kept because the request carried no device check.
+    KeptDenial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Error {
+    Unavailable,
+    RuleUnknown,
+    Stopped,
+    /// The change is saved and refuses new sends, but a Send it withdraws is
+    /// still being handed to Apple Mail.
+    HandoffOutstanding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddError {
+    Normal(Error),
+    SaveUnconfirmed,
+}
+
+impl From<Error> for AddError {
+    fn from(error: Error) -> Self {
+        Self::Normal(error)
+    }
+}
+
+impl AddError {
+    fn ordinary(self) -> Error {
+        match self {
+            Self::Normal(error) => error,
+            Self::SaveUnconfirmed => Error::Unavailable,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ReviewedAccount {
+    pub(crate) mail_account_id: String,
+    pub(crate) addresses: Vec<String>,
+}
+
+pub(crate) struct Add<'a> {
+    pub(crate) agent_id: &'a str,
+    pub(crate) computer: &'a ComputerId,
+    pub(crate) accounts: &'a [ReviewedAccount],
+    pub(crate) recipients: &'a RecipientScope,
+    pub(crate) effect: Effect,
+    pub(crate) replaces: Option<&'a str>,
+}
+
+#[derive(Default)]
+struct State {
+    memory: Vec<Rule>,
+    // Keep the safe rows even if a failed cleanup already removed the pending
+    // file. No send may use the primary rules until recovery is durable.
+    recovery: Option<Vec<Rule>>,
+    reviews: HashMap<String, matching::PendingReview>,
+}
+
+pub(crate) struct Store {
+    storage: Storage,
+    state: Mutex<State>,
+    pub(crate) handoffs: std::sync::Arc<crate::mail_handoffs::Registry>,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::new(Storage::Memory)
+    }
+}
+
+impl Store {
+    fn new(storage: Storage) -> Self {
+        Self {
+            storage,
+            state: Mutex::default(),
+            handoffs: Default::default(),
+        }
+    }
+
+    pub(crate) fn production() -> Self {
+        let storage = cerebellum_core::journal::journal_data_path(FILE)
+            .map(Storage::governing)
+            .unwrap_or(Storage::Unavailable);
+        Self::new(storage)
+    }
+
+    #[cfg(any(test, app_commands_test_support))]
+    pub(crate) fn isolated_disk(path: std::path::PathBuf) -> Self {
+        use cerebellum_core::format_floor::{FormatFloor, FORMAT_FLOOR_FILE};
+        let floor = FormatFloor::at(path.with_file_name(FORMAT_FLOOR_FILE));
+        Self::new(Storage::at(path, floor))
+    }
+
+    pub(crate) async fn list(&self, agent: Option<&str>) -> Result<Vec<Rule>, Error> {
+        let mut state = self.state.lock().await;
+        let (mut rows, _) = self.storage.load(&mut state, || true)?;
+        if let Some(agent) = agent {
+            rows.retain(|row| row.agent_id == agent);
+        }
+        Ok(rows)
+    }
+
+    pub(crate) async fn replacement_effect(
+        &self,
+        agent_id: &str,
+        id: &str,
+    ) -> Result<Effect, Error> {
+        self.list(Some(agent_id))
+            .await?
+            .into_iter()
+            .find(|row| row.rule_id == id)
+            .map(|row| row.effect)
+            .ok_or(Error::RuleUnknown)
+    }
+
+    #[cfg(any(test, app_commands_test_support))]
+    pub(crate) async fn add(
+        &self,
+        add: Add<'_>,
+        request_live: impl FnOnce() -> bool,
+    ) -> Result<Vec<Rule>, Error> {
+        self.add_for_settings(add, request_live)
+            .await
+            .map_err(AddError::ordinary)
+    }
+
+    pub(crate) async fn add_for_settings(
+        &self,
+        add: Add<'_>,
+        request_live: impl FnOnce() -> bool,
+    ) -> Result<Vec<Rule>, AddError> {
+        let mut state = self.state.lock().await;
+        let (mut rows, present) = self.storage.load(&mut state, request_live)?;
+        // The caller read the replaced rule's effect before this lock (to
+        // decide which confirmation to ask for). Checking here only that the
+        // id is still present is enough, because a rule id's effect never
+        // changes once written (see `Effect`).
+        let replaced = add
+            .replaces
+            .map(|id| {
+                rows.iter()
+                    .position(|row| row.rule_id == id && row.agent_id == add.agent_id)
+                    .ok_or(Error::RuleUnknown)
+            })
+            .transpose()?;
+        let mut addresses = HashSet::new();
+        let mut accounts = HashSet::new();
+        if add.accounts.is_empty()
+            || !add.accounts.iter().all(|account| {
+                accounts.insert(&account.mail_account_id)
+                    && valid_unique_addresses(&account.addresses, &mut addresses)
+            })
+        {
+            return Err(Error::Unavailable.into());
+        }
+
+        let created_at = crate::wall_clock_ms();
+        let mut created = Vec::with_capacity(add.accounts.len());
+        for account in add.accounts {
+            let row = Rule {
+                rule_id: random_id(PREFIX)?,
+                agent_id: add.agent_id.into(),
+                computer: add.computer.clone(),
+                method: Method::AppleMail,
+                account: Account {
+                    mail_account_id: account.mail_account_id.clone(),
+                    address: account.addresses[0].clone(),
+                },
+                from: account.addresses.clone(),
+                recipients: add.recipients.clone(),
+                effect: add.effect,
+                created_at,
+            };
+            if !row.valid()
+                || rows
+                    .iter()
+                    .chain(&created)
+                    .any(|existing| existing.rule_id == row.rule_id)
+            {
+                return Err(Error::Unavailable.into());
+            }
+            created.push(row);
+        }
+        let safe = rows
+            .iter()
+            .enumerate()
+            .filter(|(index, row)| Some(*index) != replaced || row.effect == Effect::Block)
+            .map(|(_, row)| row)
+            .chain(created.iter().filter(|row| row.effect == Effect::Block))
+            .cloned()
+            .collect();
+        let replaced = replaced.map(|index| rows.remove(index));
+        rows.extend(created.iter().cloned());
+        let saved = self.storage.write(&mut state, safe, rows, present);
+        for row in &created {
+            if saved.is_ok()
+                || (saved == Err(AddError::SaveUnconfirmed) && row.effect == Effect::Block)
+            {
+                state.withdraw_reviews(row);
+            }
+        }
+        if let Some(row) = &replaced {
+            if saved.is_ok()
+                || (saved == Err(AddError::SaveUnconfirmed) && row.effect == Effect::Allow)
+            {
+                state.withdraw_reviews(row);
+            }
+        }
+        saved?;
+        let drain = self.handoffs.for_rule_save(
+            add.agent_id,
+            replaced
+                .as_ref()
+                .filter(|row| row.effect == Effect::Allow)
+                .map(|row| row.rule_id.as_str()),
+            &created,
+        );
+        drop(state);
+        settle(drain).await?;
+        Ok(created)
+    }
+
+    /// Remove one rule. The effect is checked under the same lock as the
+    /// removal, so a Block rule without `check` is never removed.
+    pub(crate) async fn revoke_checked(
+        &self,
+        id: &str,
+        check: DenialCheck,
+    ) -> Result<Removal, Error> {
+        let mut state = self.state.lock().await;
+        let (mut rows, present) = self.storage.load(&mut state, || true)?;
+        let Some(index) = rows.iter().position(|row| row.rule_id == id) else {
+            if present {
+                // A failed revoke may have left the rule visibly absent.
+                // Only a directory sync lets us confirm that absence.
+                self.storage.sync_present_store()?;
+            }
+            // An earlier revoke may have removed the Allow while the Send it
+            // covered was still being handed over. That Send may still be
+            // outstanding, so the rule's absence alone confirms nothing.
+            let drain = self.handoffs.for_allow(id);
+            drop(state);
+            settle(drain).await?;
+            return Ok(Removal::NotFound);
+        };
+        if rows[index].effect == Effect::Block && check != DenialCheck::Device {
+            return Ok(Removal::KeptDenial);
+        }
+        let mut safe = rows.clone();
+        let removed = rows.remove(index);
+        if removed.effect == Effect::Allow {
+            safe.remove(index);
+        }
+        let saved = self.storage.write(&mut state, safe, rows, present);
+        if saved.is_ok()
+            || (saved == Err(AddError::SaveUnconfirmed) && removed.effect == Effect::Allow)
+        {
+            state.withdraw_reviews(&removed);
+        }
+        saved.map_err(AddError::ordinary)?;
+        let drain = (removed.effect == Effect::Allow).then(|| self.handoffs.for_allow(id));
+        drop(state);
+        if let Some(drain) = drain {
+            settle(drain).await?;
+        }
+        Ok(Removal::Removed)
+    }
+
+    /// Remove one rule as if the person passed the device check.
+    #[cfg(test)]
+    pub(crate) async fn revoke(&self, id: &str) -> Result<bool, Error> {
+        self.revoke_checked(id, DenialCheck::Device)
+            .await
+            .map(|removal| removal == Removal::Removed)
+    }
+}

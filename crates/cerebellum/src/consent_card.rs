@@ -1175,6 +1175,8 @@ mod every_card_kind {
                         secret_use_approval: true,
                         card_picks: false,
                         card_presence: false,
+                        transient_preview_once: false,
+                        deny_revoke_check: false,
                         answer_uptime: false,
                     });
             let params = &negotiated.params;

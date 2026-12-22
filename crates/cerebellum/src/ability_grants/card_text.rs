@@ -53,6 +53,7 @@ pub(super) enum SectionKind {
     Apps,
     Sites,
     Store(Token),
+    AppCommands,
 }
 
 pub(super) struct SectionText {
@@ -65,6 +66,7 @@ impl SectionKind {
         let (label, item_noun) = match self {
             Self::Apps => ("Apps it may use", "app"),
             Self::Sites => ("Sites it may open", "site"),
+            Self::AppCommands => ("Apple Mail commands", "command"),
             Self::Store(Token::Calendar) => ("Calendars it may read", "calendar"),
             Self::Store(Token::Reminders) => ("Reminder lists it may read", "reminder list"),
             Self::Store(Token::Contacts) => ("Contact groups it may read", "contact group"),

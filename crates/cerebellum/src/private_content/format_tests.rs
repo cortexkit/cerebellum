@@ -29,17 +29,14 @@ const V3: &str = r#"{"version":3,"heads":{"legacy":{"desktop_app":{"at_ms":5,"ag
 pub(super) const EMPTY_V4: &str = r#"{"version":4,"heads":{},"runs":{},"sessions":[]}"#;
 const HEAD: &str = r#"{"owner":"prefrontal","ref":"exact","scope_epoch":0,"retention":"head","marks":{"person_browser":{"at_ms":5,"agent_id":"a"}},"vetoes":[]}"#;
 
-pub(super) struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) cortexkit_test_support::ScratchDir);
 
 impl Scratch {
     pub(super) fn new() -> Self {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/scratch/private-content-format-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        cerebellum_core::private_fs::create_dir_all(&path).unwrap();
-        Self(path)
+        // A Windows build cache may be a junction, which private storage refuses.
+        let home = cortexkit_test_support::ScratchDir::new("private-content");
+        cerebellum_core::private_fs::create_dir_all(home.path()).unwrap();
+        Self(home)
     }
 
     pub(super) fn marks(&self) -> PathBuf {
@@ -55,12 +52,6 @@ impl Scratch {
         let store = Arc::new(PrivateContent::open_at(self.marks(), NOW));
         store.set_write_deadline(crate::test_support::HANG_GUARD);
         store
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

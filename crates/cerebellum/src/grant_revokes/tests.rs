@@ -172,6 +172,447 @@ fn decodes_contract_revoke_bytes_with_or_without_informational_time() {
     }
 }
 
+#[tokio::test]
+async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readable() {
+    use crate::email_rules::matching::{Path, SendScope};
+    use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount, Store};
+    let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-email-rule-revoke");
+    let path = scratch.join("journal").join("email-rules.json");
+    let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
+    let mut management = crate::management::ManagementPlane::new(Arc::new(
+        crate::management::PlatformResolver::new(),
+    ));
+    management.email_rules = Store::isolated_disk(path.clone());
+    planes.management = Arc::new(management);
+    let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
+    let rule = planes
+        .management
+        .email_rules
+        .add(
+            Add {
+                agent_id: "agent",
+                computer: &computer,
+                accounts: &[ReviewedAccount {
+                    mail_account_id: "mail-1".into(),
+                    addresses: vec!["Sender@example.org".into()],
+                }],
+                recipients: &RecipientScope::Anyone {},
+                effect: Effect::Allow,
+                replaces: None,
+            },
+            || true,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let drain = &planes.management.agent_grants().revoke_drain;
+    drain.unapplied();
+    let device_reads = std::cell::Cell::new(0);
+    let to = ["Reader@example.org".into()];
+    let evaluation = planes
+        .management
+        .email_rules
+        .evaluate(
+            SendScope {
+                agent_id: "agent",
+                mail_account_id: "mail-1",
+                sender: "Sender@example.org",
+                recipients: &to,
+            },
+            || {
+                device_reads.set(device_reads.get() + 1);
+                std::future::ready(Some(computer.clone()))
+            },
+            drain,
+            Instant::now() + BUS_DEADLINE,
+        )
+        .await
+        .unwrap();
+    let Path::Review(review) = evaluation.path else {
+        panic!("a malformed revoke must stop a card-free send");
+    };
+    assert_eq!(
+        device_reads.get(),
+        1,
+        "an unapplied delivery cannot finish draining"
+    );
+    planes.management.email_rules.remove_review(&review).await;
+
+    let delivery = serde_json::to_vec(&json!({
+        "revoke_id":"mail-revoke","module":"cerebellum","grant_id":rule.rule_id,
+        "requested_at_ms": rule.created_at - 1,
+    }))
+    .unwrap();
+    let mut bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(delivery.clone());
+    let gauges = Gauges::default();
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(read_one(&mut bus, &planes, &gauges).await, Err(()));
+    {
+        let state = bus.0.lock().unwrap();
+        assert!(state.calls.is_empty());
+        assert_eq!(state.body.as_ref(), Some(&delivery));
+    }
+    std::fs::write(&path, saved).unwrap();
+    read_one(&mut bus, &planes, &gauges).await.unwrap();
+    assert!(planes
+        .management
+        .email_rules
+        .list(None)
+        .await
+        .unwrap()
+        .is_empty());
+    {
+        let state = bus.0.lock().unwrap();
+        assert_eq!(state.calls, ["publish", "published", "ack"]);
+        assert_eq!(state.confirms[0]["outcome"], "revoked");
+        assert!(state.body.is_none());
+    }
+    bus.0.lock().unwrap().body = Some(delivery);
+    read_one(&mut bus, &planes, &gauges).await.unwrap();
+    assert_eq!(bus.0.lock().unwrap().confirms[1]["outcome"], "not_found");
+}
+
+// Published revoke events from Cingulate's permissions-deny-revoke-v1 samples:
+// case `revoke-deny-ck` (a checked removal of a denial) and case
+// `revoke-allow-ck` (an allow, without `check`). Each test swaps in this
+// module and a real rule id.
+const CHECKED_DENY_EVENT: &[u8] = br#"{"check":"device","grant_id":"plxr_deny","module":"plexus","requested_at_ms":1060000,"revoke_id":"rvk_1"}"#;
+const UNCHECKED_EVENT: &[u8] =
+    br#"{"grant_id":"plxr_allow","module":"plexus","requested_at_ms":1060000,"revoke_id":"rvk_1"}"#;
+// The confirmation a guard sends when it keeps a denial because the revoke
+// carried no device check (case `guard-confirms-check-required`).
+const CHECK_REQUIRED_CONFIRMATION: &[u8] = br#"{"applied_at_ms":1060000,"grant_id":"plxr_deny","outcome":"check_required","revoke_id":"rvk_older"}"#;
+
+fn planes_with_email_store(store: crate::email_rules::Store) -> Planes {
+    let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
+    let mut management = crate::management::ManagementPlane::new(Arc::new(
+        crate::management::PlatformResolver::new(),
+    ));
+    management.email_rules = store;
+    planes.management = Arc::new(management);
+    planes
+}
+
+async fn planes_with_email_rule(
+    effect: crate::email_rules::Effect,
+    store: crate::email_rules::Store,
+) -> (Planes, crate::email_rules::Rule) {
+    use crate::email_rules::{Add, ComputerId, RecipientScope, ReviewedAccount};
+    let planes = planes_with_email_store(store);
+    let computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
+    let rule = planes
+        .management
+        .email_rules
+        .add(
+            Add {
+                agent_id: "agent",
+                computer: &computer,
+                accounts: &[ReviewedAccount {
+                    mail_account_id: "mail-1".into(),
+                    addresses: vec!["Sender@example.org".into()],
+                }],
+                recipients: &RecipientScope::Anyone {},
+                effect,
+                replaces: None,
+            },
+            || true,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    (planes, rule)
+}
+
+#[cfg(app_commands_reviewed)]
+#[tokio::test(start_paused = true)]
+async fn an_outstanding_covered_send_keeps_the_startup_drain_and_a_malformed_delivery_open() {
+    use crate::{email_rules::matching::SendHandoff, mail_handoffs::Signal};
+
+    for malformed in [false, true] {
+        let (planes, rule) =
+            planes_with_email_rule(crate::email_rules::Effect::Allow, Default::default()).await;
+        let handoffs = &planes.management.email_rules.handoffs;
+        let outstanding = handoffs.register(
+            "agent",
+            Signal::default(),
+            Some(SendHandoff::for_test(&rule, &[&rule.rule_id])),
+        );
+        let drain = &planes.management.agent_grants().revoke_drain;
+        let mut bus = FakeBus::default();
+        let gauges = Gauges::default();
+        if malformed {
+            bus.0.lock().unwrap().body = Some(b"{not a revoke".to_vec());
+        } else {
+            drain.begin();
+        }
+        // Every pass waits again; none may treat its cutoff as settled.
+        for _ in 0..2 {
+            let pass = read_one(&mut bus, &planes, &gauges);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), pass).await,
+                Ok(Err(())),
+                "the feed went on over an outstanding Send"
+            );
+            assert!(!drain.ready());
+            assert_eq!(gauges.drained.load(Relaxed), 0);
+            let state = bus.0.lock().unwrap();
+            assert!(state.calls.is_empty());
+            assert_eq!(state.body.is_some(), malformed);
+        }
+        drop(outstanding);
+        if malformed {
+            read_one(&mut bus, &planes, &gauges).await.unwrap();
+            assert_eq!(bus.0.lock().unwrap().calls, ["term"]);
+            assert!(
+                !drain.ready(),
+                "a malformed revoke keeps covered sends shut"
+            );
+        } else {
+            // The feed then waits for the next event, which never comes.
+            let next = read_one(&mut bus, &planes, &gauges);
+            assert!(tokio::time::timeout(Duration::from_secs(1), next)
+                .await
+                .is_err());
+            assert!(drain.ready());
+            assert_eq!(gauges.drained.load(Relaxed), 1);
+        }
+    }
+}
+
+/// The sample event addressed to `grant_id` in this module, with `check` set
+/// to the given JSON value, or removed when it is `None`.
+fn revoke_event(sample: &[u8], grant_id: &str, check: Option<Value>) -> Vec<u8> {
+    let mut event: Value = serde_json::from_slice(sample).unwrap();
+    event["module"] = json!("cerebellum");
+    event["grant_id"] = json!(grant_id);
+    match check {
+        Some(check) => event["check"] = check,
+        None => {
+            event.as_object_mut().unwrap().remove("check");
+        }
+    }
+    serde_json::to_vec(&event).unwrap()
+}
+
+async fn apply(planes: &Planes, body: Vec<u8>) -> Value {
+    let mut bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(body);
+    read_one(&mut bus, planes, &Gauges::default())
+        .await
+        .unwrap();
+    let state = bus.0.lock().unwrap();
+    assert_eq!(state.calls, ["publish", "published", "ack"]);
+    assert!(state.body.is_none());
+    state.confirms[0].clone()
+}
+
+#[test]
+fn check_required_confirmation_has_the_contract_sample_shape() {
+    let confirmation = Confirmation {
+        revoke_id: "rvk_older".into(),
+        grant_id: "plxr_deny".into(),
+        outcome: permissions::RevokeOutcome::CheckRequired,
+        applied_at_ms: 1_060_000,
+    };
+    assert_eq!(
+        serde_json::to_value(confirmation).unwrap(),
+        serde_json::from_slice::<Value>(CHECK_REQUIRED_CONFIRMATION).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_block_rule_revoke_without_the_device_check_keeps_the_rule_and_confirms_check_required() {
+    use crate::email_rules::{Effect, Store};
+    // Absent, a different spelling, a boolean and null all count as no check.
+    for check in [
+        None,
+        Some(json!("Device")),
+        Some(json!(true)),
+        Some(Value::Null),
+    ] {
+        let (planes, rule) = planes_with_email_rule(Effect::Block, Store::default()).await;
+        let body = revoke_event(CHECKED_DENY_EVENT, &rule.rule_id, check.clone());
+        let confirmation = apply(&planes, body).await;
+        assert_eq!(
+            confirmation,
+            json!({
+                "revoke_id":"rvk_1","grant_id":rule.rule_id,"outcome":"check_required",
+                "applied_at_ms":confirmation["applied_at_ms"],
+            }),
+            "check {check:?}"
+        );
+        assert_eq!(
+            planes.management.email_rules.list(None).await.unwrap(),
+            [rule],
+            "check {check:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_block_rule_revoke_with_the_device_check_removes_it_once_the_store_is_readable() {
+    use crate::email_rules::{Effect, Store};
+    let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-email-block-revoke");
+    let path = scratch.join("journal").join("email-rules.json");
+    let (planes, rule) =
+        planes_with_email_rule(Effect::Block, Store::isolated_disk(path.clone())).await;
+    let body = revoke_event(CHECKED_DENY_EVENT, &rule.rule_id, Some(json!("device")));
+
+    // An unreadable store neither confirms nor acknowledges the revoke.
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mut bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(body.clone());
+    assert_eq!(
+        read_one(&mut bus, &planes, &Gauges::default()).await,
+        Err(())
+    );
+    assert!(bus.0.lock().unwrap().calls.is_empty());
+    std::fs::write(&path, saved).unwrap();
+
+    let confirmation = apply(&planes, body).await;
+    assert_eq!(confirmation["outcome"], "revoked");
+    assert_eq!(confirmation["grant_id"], json!(rule.rule_id));
+    assert!(planes
+        .management
+        .email_rules
+        .list(None)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn an_allow_rule_revoke_applies_with_or_without_the_device_check() {
+    use crate::email_rules::{Effect, Store};
+    for check in [
+        None,
+        Some(json!("device")),
+        Some(json!("Device")),
+        Some(json!(true)),
+    ] {
+        let (planes, rule) = planes_with_email_rule(Effect::Allow, Store::default()).await;
+        let body = revoke_event(UNCHECKED_EVENT, &rule.rule_id, check.clone());
+        let confirmation = apply(&planes, body).await;
+        assert_eq!(confirmation["outcome"], "revoked", "check {check:?}");
+        assert!(
+            planes
+                .management
+                .email_rules
+                .list(None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "check {check:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mail_allow_withdrawal_waits_for_directory_sync_before_confirming_or_acking() {
+    use crate::email_rules::matching::{Path, Refusal, SendScope};
+    use crate::email_rules::{fail_next_directory_sync, Effect, Store};
+
+    let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-mail-revoke-sync");
+    let path = scratch.join("journal").join("email-rules.json");
+    let (planes, rule) =
+        planes_with_email_rule(Effect::Allow, Store::isolated_disk(path.clone())).await;
+    let rules = &planes.management.email_rules;
+    let drain = FirstDrain::default();
+    let to = ["Reader@example.org".into()];
+    let scope = SendScope {
+        agent_id: &rule.agent_id,
+        mail_account_id: &rule.account.mail_account_id,
+        sender: &rule.account.address,
+        recipients: &to,
+    };
+    let deadline = || Instant::now() + BUS_DEADLINE;
+    let covered = rules
+        .evaluate(
+            scope,
+            || std::future::ready(Some(rule.computer.clone())),
+            &drain,
+            deadline(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        &covered.path,
+        Path::Covered(ids) if ids.as_slice() == std::slice::from_ref(&rule.rule_id)
+    ));
+
+    let delivery = revoke_event(UNCHECKED_EVENT, &rule.rule_id, None);
+    let mut bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(delivery.clone());
+    let gauges = Gauges::default();
+    let assert_unconfirmed = |bus: &FakeBus| {
+        let state = bus.0.lock().unwrap();
+        assert!(state.calls.is_empty());
+        assert!(state.confirms.is_empty());
+        assert_eq!(state.body.as_ref(), Some(&delivery));
+    };
+    fail_next_directory_sync(&path);
+    assert_eq!(
+        read_one(&mut bus, &planes, &gauges).await,
+        Err(()),
+        "confirmed a visible Mail withdrawal before syncing its directory"
+    );
+    assert_unconfirmed(&bus);
+    assert!(rules.list(None).await.unwrap().is_empty());
+    assert_eq!(
+        rules
+            .with_commit_rules(deadline(), |rules| {
+                rules
+                    .authorize(scope, &covered, Some(&rule.computer), &drain)
+                    .map(drop)
+            })
+            .await,
+        Ok(Err(Refusal::Withdrawn))
+    );
+    drop(planes);
+
+    let reopened = planes_with_email_store(Store::isolated_disk(path.clone()));
+    let rules = &reopened.management.email_rules;
+    assert!(rules.list(None).await.unwrap().is_empty());
+    for _ in 0..2 {
+        fail_next_directory_sync(&path);
+        assert_eq!(
+            read_one(&mut bus, &reopened, &gauges).await,
+            Err(()),
+            "confirmed NotFound before syncing the reopened store's directory"
+        );
+        assert_unconfirmed(&bus);
+    }
+    read_one(&mut bus, &reopened, &gauges).await.unwrap();
+    {
+        let state = bus.0.lock().unwrap();
+        assert_eq!(state.calls, ["publish", "published", "ack"]);
+        assert!(state.body.is_none());
+        assert_eq!(state.confirms.len(), 1);
+        assert_eq!(state.confirms[0]["grant_id"], rule.rule_id);
+        assert_eq!(state.confirms[0]["outcome"], "not_found");
+    }
+    assert!(rules.list(None).await.unwrap().is_empty());
+    let evaluation = rules
+        .evaluate(
+            scope,
+            || std::future::ready(Some(rule.computer.clone())),
+            &drain,
+            deadline(),
+        )
+        .await
+        .unwrap();
+    let Path::Review(review) = evaluation.path else {
+        panic!("a new Mail send must ask after the standing Allow was withdrawn");
+    };
+    rules.remove_review(&review).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn timestamped_revoke_confirms_removal_even_when_the_request_stamp_is_earlier() {
     let (planes, holder, id) = planes_with_takeover();
@@ -318,11 +759,12 @@ async fn grant_directory_sync_failure_leaves_revoke_unconfirmed_and_unacked() {
 #[tokio::test(start_paused = true)]
 async fn grant_directory_sync_failure_leaves_revoke_unacked_after_reopening_replaced_file() {
     use crate::agent_grants::fail_next_grant_directory_sync;
+    use crate::email_rules::DenialCheck;
 
     let fixture = DiskRevoke::new();
     let original = fixture.open();
     fail_next_grant_directory_sync();
-    let first = permissions::revoke(&original, "grt_02", None);
+    let first = permissions::revoke(&original, "grt_02", None, DenialCheck::Absent).await;
     drop(original);
     // Narrowing recovery keeps the withdrawal without confirming the failed
     // save. Reopen the store and redeliver the exact same ID.

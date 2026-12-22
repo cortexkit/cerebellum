@@ -1,0 +1,11 @@
+{
+  "reply_body": {
+    "code": "invalid_request",
+    "detail": {
+      "field": "request"
+    },
+    "message": "tool request must have unique top-level members"
+  },
+  "reply_frame": "error",
+  "request_body": "{\"name\":\"ability_use\",\"call_key\":\"unused\",\"call_\\u006bey\":\"send-key\",\"arguments\":{}}"
+}

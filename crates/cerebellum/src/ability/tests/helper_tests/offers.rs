@@ -32,6 +32,7 @@ fn live_call(session: &str) -> LiveCall {
 
 fn reach_of(token: Token) -> Reach {
     Reach {
+        app_commands: vec![],
         apps: vec![],
         sites: vec![],
         stores: vec![token.as_str().into()],

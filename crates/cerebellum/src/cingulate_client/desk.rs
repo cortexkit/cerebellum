@@ -890,6 +890,22 @@ impl ConsentDesk {
     /// the stored registry could not be read: a card raised now could not be
     /// remembered without saving over that file.
     pub async fn session<'a>(&'a self, live: &'a LiveCall) -> Result<DeskSession<'a>, CallError> {
+        let route = self.open_live_route(live).await?;
+        let mut session = DeskSession {
+            desk: self,
+            live,
+            route,
+        };
+        session.retry_reports().await;
+        Ok(session)
+    }
+
+    /// Open a session-bound route without registering a durable card. A
+    /// transient Send decision belongs only to its waiting invocation.
+    pub(crate) async fn open_live_route(
+        &self,
+        live: &LiveCall,
+    ) -> Result<Box<dyn super::route::CingulateRoute>, CallError> {
         if !live.is_held() {
             return Err(CallError::NotLive);
         }
@@ -900,13 +916,13 @@ impl ConsentDesk {
         if !live.is_held() {
             return Err(CallError::NotLive);
         }
-        let mut session = DeskSession {
-            desk: self,
-            live,
-            route,
-        };
-        session.retry_reports().await;
-        Ok(session)
+        Ok(route)
+    }
+
+    /// The capabilities Cingulate advertises, read afresh from the daemon's
+    /// catalog outside any agent's call. `None` when they can't be read.
+    pub(crate) async fn peer_features(&self) -> Option<super::features::CingulateFeatures> {
+        self.opener.features().await
     }
 
     /// The card cerebellum raised under `elicitation_id`, if it still holds it.

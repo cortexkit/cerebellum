@@ -8,13 +8,18 @@ use serde_json::{Map, Value};
 use crate::{canonical::canonical_grant_origin, Token};
 
 use super::{
-    invalid, pointer, schema, valid_namespace, OperationSchemas, PackageError, PackageReason::*,
+    invalid, pointer, review, schema, valid_namespace, CheckedCommand, Grammar, OperationSchemas,
+    PackageError, PackageReason::*,
 };
 
-/// The package name, the namespace a built-in declares, and the operation schemas.
-type Checked<'a> = (&'a str, Option<&'a str>, BTreeMap<String, OperationSchemas>);
+pub(super) struct Checked<'a> {
+    pub(super) name: &'a str,
+    pub(super) namespace: Option<&'a str>,
+    pub(super) operation_schemas: BTreeMap<String, OperationSchemas>,
+    pub(super) commands: Vec<CheckedCommand>,
+}
 
-pub(super) fn check(manifest: &Value, builtin: bool) -> Result<Checked<'_>, PackageError> {
+pub(super) fn check(manifest: &Value, grammar: Grammar) -> Result<Checked<'_>, PackageError> {
     let root = object(
         manifest,
         "",
@@ -27,7 +32,12 @@ pub(super) fn check(manifest: &Value, builtin: bool) -> Result<Checked<'_>, Pack
             "reach",
             "platforms",
         ],
-        if builtin { &["namespace"][..] } else { &[] },
+        // An installed package names its namespace in the catalog entry instead.
+        if grammar.is_builtin() {
+            &["namespace"]
+        } else {
+            &[]
+        },
     )?;
     if string(&root["format"], "/format")? != "ck-ability/1" {
         return Err(invalid("/format", ValueUnknown));
@@ -51,8 +61,8 @@ pub(super) fn check(manifest: &Value, builtin: bool) -> Result<Checked<'_>, Pack
             }
         })
         .transpose()?;
-    let operations = operations(&root["operations"])?;
-    reach(&root["reach"])?;
+    let operation_schemas = operations(&root["operations"])?;
+    let declaration = reach(&root["reach"], grammar)?;
     let platforms = unique_strings(&root["platforms"], "/platforms", |value, field| {
         if matches!(value, "macos" | "windows" | "linux") {
             Ok(())
@@ -63,7 +73,16 @@ pub(super) fn check(manifest: &Value, builtin: bool) -> Result<Checked<'_>, Pack
     if platforms.is_empty() {
         return Err(invalid("/platforms", CountOutOfRange));
     }
-    Ok((name, namespace, operations))
+    let commands = match declaration {
+        Some(declaration) => declaration.bind(&root["operations"], platforms)?,
+        None => Vec::new(),
+    };
+    Ok(Checked {
+        name,
+        namespace,
+        operation_schemas,
+        commands,
+    })
 }
 
 fn package_name(value: &str) -> bool {
@@ -171,8 +190,17 @@ fn operation_name(value: &str) -> bool {
     parts.next().is_some_and(valid) && parts.next().is_none_or(valid) && parts.next().is_none()
 }
 
-fn reach(value: &Value) -> Result<(), PackageError> {
-    let reach = object(value, "/reach", &["apps", "sites", "stores"], &[])?;
+fn reach(value: &Value, grammar: Grammar) -> Result<Option<review::Declaration<'_>>, PackageError> {
+    let reach = object(
+        value,
+        "/reach",
+        &["apps", "sites", "stores"],
+        if grammar.allows_commands() {
+            &["app_commands"]
+        } else {
+            &[]
+        },
+    )?;
     let apps = array(&reach["apps"], "/reach/apps")?;
     let mut titles = HashSet::new();
     for (index, app) in apps.iter().enumerate() {
@@ -206,10 +234,18 @@ fn reach(value: &Value) -> Result<(), PackageError> {
             .ok_or_else(|| invalid(field, ValueUnknown))
             .map(|_| ())
     })?;
-    if apps.is_empty() && sites.is_empty() && stores.is_empty() {
-        return Err(invalid("/reach", ReachEmpty));
+    let empty = apps.is_empty() && sites.is_empty() && stores.is_empty();
+    match reach.get("app_commands") {
+        Some(commands) => {
+            let declaration = review::check_declaration(commands)?;
+            if !empty {
+                return Err(invalid("/reach", ReachMixed));
+            }
+            Ok(Some(declaration))
+        }
+        None if empty => Err(invalid("/reach", ReachEmpty)),
+        None => Ok(None),
     }
-    Ok(())
 }
 
 fn origin(value: &str, field: &str) -> Result<(), PackageError> {
@@ -249,7 +285,7 @@ fn valid_host(host: &str) -> bool {
         })
 }
 
-fn object<'a>(
+pub(super) fn object<'a>(
     value: &'a Value,
     field: &str,
     required: &[&str],
@@ -268,14 +304,14 @@ fn object<'a>(
     Ok(object)
 }
 
-fn array<'a>(value: &'a Value, field: &str) -> Result<&'a [Value], PackageError> {
+pub(super) fn array<'a>(value: &'a Value, field: &str) -> Result<&'a [Value], PackageError> {
     value
         .as_array()
         .map(Vec::as_slice)
         .ok_or_else(|| invalid(field, WrongType))
 }
 
-fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str, PackageError> {
+pub(super) fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str, PackageError> {
     value.as_str().ok_or_else(|| invalid(field, WrongType))
 }
 
@@ -317,7 +353,7 @@ fn text<'a>(
     Ok(text)
 }
 
-pub(super) fn contains_control(text: &str) -> bool {
+pub(crate) fn contains_control(text: &str) -> bool {
     text.chars().any(|c| c.is_control() || format_control(c))
 }
 

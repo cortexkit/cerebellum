@@ -1,0 +1,190 @@
+use std::collections::HashSet;
+
+use serde_json::Value;
+
+use crate::package::contains_control;
+
+use super::{raw::unique_all_levels, DraftError, DraftReason, DraftReason::*};
+
+#[cfg(test)]
+mod tests;
+
+const MAX_RAW_BYTES: usize = 512 * 1024;
+const MAX_RECIPIENTS: usize = 50;
+const MAX_SUBJECT_SCALARS: usize = 200;
+const MAX_BODY_BYTES: usize = 65_536;
+const REQUIRED_MEMBERS: [&str; 3] = ["to", "subject", "body"];
+
+/// Checked draft content, preserved as decoded from the request.
+pub struct MailDraft {
+    from: Option<String>,
+    to: Vec<String>,
+    subject: String,
+    body: String,
+}
+
+impl MailDraft {
+    pub fn from(&self) -> Option<&str> {
+        self.from.as_deref()
+    }
+
+    pub fn to(&self) -> &[String] {
+        &self.to
+    }
+
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+}
+
+pub(super) fn decode(raw: &[u8]) -> Result<MailDraft, DraftError> {
+    if raw.len() > MAX_RAW_BYTES {
+        return Err(refuse("", TooLarge));
+    }
+    unique_all_levels(raw)?;
+    let value: Value = serde_json::from_slice(raw).map_err(|_| refuse("", NotJson))?;
+    let object = value.as_object().ok_or_else(|| refuse("", WrongType))?;
+    if object
+        .keys()
+        .any(|key| key != "from" && !REQUIRED_MEMBERS.contains(&key.as_str()))
+    {
+        return Err(refuse("", MemberUnknown));
+    }
+    if REQUIRED_MEMBERS
+        .iter()
+        .any(|key| !object.contains_key(*key))
+    {
+        return Err(refuse("", MemberMissing));
+    }
+    let to = object["to"]
+        .as_array()
+        .ok_or_else(|| refuse("/to", WrongType))?;
+    let recipients = to.iter().enumerate().map(|(index, value)| {
+        value
+            .as_str()
+            .ok_or_else(|| refuse(format!("/to/{index}"), WrongType))
+    });
+    // Check every type before checking values, even when the recipient count is too high.
+    recipients
+        .clone()
+        .try_for_each(|recipient| recipient.map(drop))?;
+    let subject = object["subject"]
+        .as_str()
+        .ok_or_else(|| refuse("/subject", WrongType))?;
+    let body = object["body"]
+        .as_str()
+        .ok_or_else(|| refuse("/body", WrongType))?;
+    let from = object
+        .get("from")
+        .map(|value| value.as_str().ok_or_else(|| refuse("/from", WrongType)))
+        .transpose()?;
+
+    if !(1..=MAX_RECIPIENTS).contains(&to.len()) {
+        return Err(refuse("/to", CountOutOfRange));
+    }
+    let mut seen = HashSet::with_capacity(to.len());
+    let mut addresses = Vec::with_capacity(to.len());
+    for (index, recipient) in recipients.enumerate() {
+        let recipient = recipient?;
+        let (local, domain) = address_parts(recipient)
+            .ok_or_else(|| refuse(format!("/to/{index}"), AddressInvalid))?;
+        if !seen.insert((local, domain.to_ascii_lowercase())) {
+            return Err(refuse(format!("/to/{index}"), NotUnique));
+        }
+        addresses.push(recipient.to_owned());
+    }
+    check_text(subject, TextField::Subject)?;
+    check_text(body, TextField::Body)?;
+    if from.is_some_and(|address| address_parts(address).is_none()) {
+        return Err(refuse("/from", FromInvalid));
+    }
+    Ok(MailDraft {
+        from: from.map(str::to_owned),
+        to: addresses,
+        subject: subject.to_owned(),
+        body: body.to_owned(),
+    })
+}
+
+/// Split a bare address only if it matches the command decoder's grammar.
+pub fn address_parts(address: &str) -> Option<(&str, &str)> {
+    if address.len() > 254 {
+        return None;
+    }
+    let (local, domain) = address.split_once('@')?;
+    let valid_local = local.len() <= 64
+        && local.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+        });
+    (valid_local && valid_domain(domain)).then_some((local, domain))
+}
+
+/// Whether two eligible addresses have the same local part and ASCII-folded domain.
+pub fn address_eq(first: &str, second: &str) -> bool {
+    match (address_parts(first), address_parts(second)) {
+        (Some((left, left_domain)), Some((right, right_domain))) => {
+            left == right && left_domain.eq_ignore_ascii_case(right_domain)
+        }
+        _ => false,
+    }
+}
+
+/// Check the domain grammar used for bare addresses and recipient domain scopes.
+pub fn valid_domain(domain: &str) -> bool {
+    domain.contains('.')
+        && domain.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+enum TextField {
+    Subject,
+    Body,
+}
+
+fn check_text(text: &str, field: TextField) -> Result<(), DraftError> {
+    let (pointer, length, max) = match field {
+        TextField::Subject => ("/subject", text.chars().count(), MAX_SUBJECT_SCALARS),
+        TextField::Body => ("/body", text.len(), MAX_BODY_BYTES),
+    };
+    if !(1..=max).contains(&length) {
+        return Err(refuse(pointer, LengthOutOfRange));
+    }
+    let body = matches!(field, TextField::Body);
+    if text.chars().any(|c| {
+        if is_joiner(c) || (body && matches!(c, '\n' | '\t')) {
+            return false;
+        }
+        (!body && matches!(c, '\u{2028}' | '\u{2029}'))
+            || contains_control(c.encode_utf8(&mut [0; 4]))
+    }) {
+        return Err(refuse(pointer, TextControl));
+    }
+    if text.chars().all(|c| c.is_whitespace() || is_joiner(c)) {
+        return Err(refuse(pointer, Blank));
+    }
+    Ok(())
+}
+
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}')
+}
+
+fn refuse(field: impl Into<String>, reason: DraftReason) -> DraftError {
+    DraftError {
+        field: field.into(),
+        reason,
+    }
+}

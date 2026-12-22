@@ -130,7 +130,7 @@ mod tests {
         let call = crate::CallObservation::new();
         crate::browser_queue::scope(
             arrival,
-            crate::handle_tool_request(frame, &writer, planes, &call),
+            crate::handle_tool_request(frame, &writer, planes, &call, Default::default()),
         )
         .await
         .unwrap();

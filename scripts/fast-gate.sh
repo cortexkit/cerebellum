@@ -376,10 +376,10 @@ if [ "$lib_tests_configured" -eq 0 ]; then
   configure_lib_tests
 fi
 test_support_log="$static_dir/test-support.log"
-run_serial_phase "cerebellum test-support: all-target Clippy and library tests" \
+run_serial_phase "cerebellum test-support: all-target Clippy and tests" \
   run_test_support_checks "$test_support_log" "${lib_test_options[@]+${lib_test_options[@]}}"
 if [ -f "$test_support_log" ]; then
-  record_skipped_tests "$test_support_log" "test-support library tests"
+  record_skipped_tests "$test_support_log" "test-support tests"
 fi
 
 is_desk_suite() {

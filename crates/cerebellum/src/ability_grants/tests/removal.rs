@@ -262,6 +262,71 @@ fn owed_cleanup_blocks_every_named_lookup_and_revoke_even_after_restoration() {
 }
 
 #[test]
+fn visible_package_removal_stays_owed_until_the_survivor_is_durable() {
+    use crate::private_content::directory_faults;
+
+    let home = DataHome::new();
+    let store = home.store(Some(MACHINE));
+    save(&store, row());
+    let path = home.path();
+    let dir = path.parent().unwrap();
+    directory_faults::fail(dir, std::io::ErrorKind::PermissionDenied);
+    assert_unavailable(&remove_ability(&store).unwrap_err());
+    let disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(disk["rows"], json!([]));
+
+    let waiting = snapshot(&store);
+    assert!(matches!(
+        store.compare_and_write(row(), waiting.stamp),
+        Err(StoreError::RemovalOwed)
+    ));
+    let retry = || {
+        let mut published = Vec::new();
+        store
+            .resolve_named(
+                AGENT,
+                ABILITY,
+                || Ok::<_, Infallible>(Some(())),
+                |_| panic!("the package was restored"),
+                |change| published.push(change),
+            )
+            .map(|_| published)
+    };
+    assert_unavailable(&retry().unwrap_err());
+    directory_faults::clear(dir);
+    assert_eq!(
+        retry().unwrap(),
+        [CommittedChange::new(
+            Pair::new(AGENT, ABILITY),
+            AccessState::None,
+            true
+        )]
+    );
+    assert!(retry().unwrap().is_empty());
+}
+
+#[test]
+fn replayed_catalog_removal_does_not_confirm_an_unsynced_noop() {
+    use crate::private_content::directory_faults;
+
+    let home = DataHome::new();
+    let store = home.store(Some(MACHINE));
+    save(&store, row());
+    let effects = [CatalogRowEffect::Remove(Pair::new(AGENT, ABILITY))];
+    let path = home.path();
+    let dir = path.parent().unwrap();
+    directory_faults::fail(dir, std::io::ErrorKind::PermissionDenied);
+    assert_unavailable(&store.apply_catalog("withdraw", &effects).unwrap_err());
+    assert!(snapshot(&store).row.is_none());
+    drop(store);
+    let reopened = home.store(Some(MACHINE));
+    assert_unavailable(&reopened.apply_catalog("withdraw", &effects).unwrap_err());
+    directory_faults::clear(dir);
+    reopened.apply_catalog("withdraw", &effects).unwrap();
+    assert!(snapshot(&reopened).row.is_none());
+}
+
+#[test]
 fn retry_can_report_not_installed_for_a_pair_with_only_an_invalidated_offer() {
     let home = DataHome::new();
     let mut store = home.store(Some(MACHINE));

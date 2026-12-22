@@ -784,6 +784,7 @@ fn invocation_guard(cancelled: crate::CancelHandle) -> Arc<crate::ability_grants
             apps: vec![],
             sites: vec![site.clone()],
             stores: vec![],
+            app_commands: vec![],
         },
         reach_digest: "sha256:test".into(),
         acts_allowed: true,

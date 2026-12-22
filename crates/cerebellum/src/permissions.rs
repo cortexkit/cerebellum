@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE};
+use crate::email_rules;
 use crate::management::website_offer::{access_name, exact_site_label};
 use crate::website_access::WebsiteAccessOffer;
 use crate::{management, AcceptedBindFacts, Frame, ModuleError, Planes};
@@ -12,6 +13,11 @@ use crate::{management, AcceptedBindFacts, Frame, ModuleError, Planes};
 pub(crate) const CAPABILITY: &str = "permissions/v1";
 pub(crate) const LIST: &str = "permissions.list";
 pub(crate) const REVOKE: &str = "permissions.revoke";
+/// The operation name the daemon sees when the person must pass the device
+/// check before a "Don't allow" rule is removed. Approvals uses the same name
+/// for this check. It must never appear in the manifest's
+/// `confirm_operations`, so the daemon always asks the person.
+pub(crate) const UNBLOCK: &str = "permissions.unblock";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +28,9 @@ pub(crate) enum RevokeOutcome {
     // prove a regrant happened after a revoke, so we no longer emit it.
     #[allow(dead_code)]
     KeptRegranted,
+    /// A "Don't allow" rule was kept because the revoke carried no device
+    /// check. The person can remove it again from Permissions.
+    CheckRequired,
 }
 
 pub(crate) fn is_operation(method: &str) -> bool {
@@ -139,36 +148,54 @@ pub(crate) async fn handle(
             .await
         }
     };
-    let store = planes.management.agent_grants();
     let result = if method == LIST {
-        store.shown_rows(value, store.now_ms()).map(|rows| {
-            #[cfg(takeover_timed_approval_reviewed)]
-            let timed = timed_takeover_rows(planes, value);
-            let mut grants: Vec<_> = rows
-                .iter()
-                .map(|row| describe(row, &planes.management))
-                .collect();
-            #[cfg(takeover_timed_approval_reviewed)]
-            grants.extend(timed);
-            grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-            json!({"grants":grants})
-        })
+        list(planes, value).await
     } else {
         let id = value.expect("revoke requires an id");
-        revoke(planes, id, None).map(|(outcome, stopping)| {
-            if stopping {
-                json!({"outcome":outcome,"stopping":true})
-            } else {
-                json!({"outcome":outcome})
-            }
-        })
+        // Only Approvals (reserved:cingulate, checked above) reaches this
+        // route, and the daemon stamps that identity on it: no request field
+        // can claim it. Under `deny-revoke-check/v1` Approvals promises to
+        // send a revoke of a "Don't allow" rule only after the person passed
+        // its device check, so this direct revoke counts as device-checked
+        // only while Approvals advertises that capability. When it doesn't,
+        // or its capabilities can't be read, the revoke keeps a "Don't allow"
+        // rule and replies check_required. Only an email rule depends on the
+        // check, so the catalog is read only for a rule id. The capability is
+        // read when the revoke arrives, not when Approvals sent it: if
+        // Approvals is replaced by a build that advertises it while an older
+        // process's revoke is still in flight, that revoke is trusted as
+        // checked. Both processes are Approvals under the same daemon-stamped
+        // identity, so this narrow window is accepted.
+        let check = if email_rules::is_rule_id(id)
+            && planes
+                .consent
+                .peer_features()
+                .await
+                .is_some_and(|features| features.deny_revoke_check)
+        {
+            email_rules::DenialCheck::Device
+        } else {
+            email_rules::DenialCheck::Absent
+        };
+        revoke(planes, id, None, check)
+            .await
+            .map(|(outcome, stopping)| {
+                if stopping {
+                    json!({"outcome":outcome,"stopping":true})
+                } else {
+                    json!({"outcome":outcome})
+                }
+            })
+            .or_else(|error| match error {
+                StoreError::HandoffOutstanding => Ok(crate::mail_handoffs::unconfirmed_reply()),
+                other => Err(other),
+            })
     };
     match result {
         Ok(reply) => crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await,
         // An unreadable inventory is not an empty inventory, and a failed
         // durable revoke must never be acknowledged as having removed access.
         Err(error) => {
-            let detail = store.store_error_detail(&error);
             crate::send_route_error(
                 writer,
                 ver,
@@ -176,18 +203,134 @@ pub(crate) async fn handle(
                 epoch,
                 corr,
                 "permissions_unavailable",
-                &format!("the agent grant store is unavailable: {detail}"),
+                &error.message(planes.management.agent_grants()),
             )
             .await
         }
     }
 }
 
-pub(crate) fn revoke(
+#[derive(Debug)]
+pub(crate) enum StoreError {
+    Agent(crate::agent_grants::AgentGrantStoreError),
+    EmailRules,
+    /// The rule is gone, but a Send it allowed is still being handed to Apple
+    /// Mail. A durable revoke request must stay outstanding.
+    HandoffOutstanding,
+}
+
+impl StoreError {
+    fn message(&self, store: &crate::agent_grants::AgentGrants) -> String {
+        match self {
+            Self::Agent(error) => format!(
+                "the agent grant store is unavailable: {}",
+                store.store_error_detail(error)
+            ),
+            Self::EmailRules => "the email rule store is unavailable".into(),
+            Self::HandoffOutstanding => {
+                "a withdrawn send is still being handed to Apple Mail".into()
+            }
+        }
+    }
+}
+
+async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError> {
+    let store = planes.management.agent_grants();
+    let rows = store
+        .shown_rows(agent, store.now_ms())
+        .map_err(StoreError::Agent)?;
+    let rules = planes
+        .management
+        .email_rules
+        .list(agent)
+        .await
+        .map_err(|_| StoreError::EmailRules)?;
+    let mut grants: Vec<_> = rows
+        .iter()
+        .map(|row| describe(row, &planes.management))
+        .collect();
+    grants.extend(rules.iter().map(describe_email_rule));
+    #[cfg(takeover_timed_approval_reviewed)]
+    grants.extend(timed_takeover_rows(planes, agent));
+    grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    Ok(json!({"grants": grants}))
+}
+
+/// The subject and scope labels of an email rule row.
+fn email_rule_labels(effect: email_rules::Effect) -> (&'static str, &'static str) {
+    match effect {
+        email_rules::Effect::Allow => ("Send email", "Send email from this account"),
+        email_rules::Effect::Block => ("Block email", "Block email from this account"),
+    }
+}
+
+/// The device check summary for removing a Block email rule. It uses the
+/// wording Approvals uses when it removes a denial (`Remove the "Don't allow"
+/// rule "<scope_label>" in <module>`), so this module's own prompt and
+/// Approvals' prompt for the same row read alike. The listed holder has no
+/// label, so the summary names no holder.
+pub(crate) fn email_rule_unblock_summary() -> String {
+    let (_, scope_label) = email_rule_labels(email_rules::Effect::Block);
+    format!(
+        "Remove the \"Don't allow\" rule \"{scope_label}\" in {}",
+        crate::manifest::DISPLAY_NAME
+    )
+}
+
+fn describe_email_rule(row: &email_rules::Rule) -> Value {
+    let (subject_label, scope_label) = email_rule_labels(row.effect);
+    let mut described = json!({
+        "id": row.rule_id,
+        "agent_id": row.agent_id,
+        "holder": {"kind": "agent", "agent_id": row.agent_id},
+        "module": "cerebellum",
+        "subject_label": subject_label,
+        "scope": "email_send",
+        "scope_label": scope_label,
+        "granted_at_ms": row.created_at,
+        "email_scope": {
+            "method": row.method,
+            "computer": row.computer,
+            "account": row.account,
+            "from": row.from,
+            "recipients": row.recipients,
+        },
+    });
+    // A Block rule is the person's standing "Don't allow" for this scope.
+    // Readers show it as refused and ask for the device check to remove it.
+    if row.effect == email_rules::Effect::Block {
+        described["effect"] = json!("deny");
+    }
+    described
+}
+
+/// Revoke one listed row. `check` says whether the person passed the device
+/// check; only email Block rules depend on it.
+pub(crate) async fn revoke(
     planes: &Planes,
     id: &str,
     requested_at_ms: Option<u64>,
-) -> Result<(RevokeOutcome, bool), crate::agent_grants::AgentGrantStoreError> {
+    check: email_rules::DenialCheck,
+) -> Result<(RevokeOutcome, bool), StoreError> {
+    if email_rules::is_rule_id(id) {
+        // A rule id is never regranted; even an older request removes that
+        // exact row. A paired device's clock can lag this computer's clock.
+        let removal = planes
+            .management
+            .email_rules
+            .revoke_checked(id, check)
+            .await
+            .map_err(|error| match error {
+                email_rules::Error::HandoffOutstanding => StoreError::HandoffOutstanding,
+                _ => StoreError::EmailRules,
+            })?;
+        let outcome = match removal {
+            email_rules::Removal::Removed => RevokeOutcome::Revoked,
+            email_rules::Removal::NotFound => RevokeOutcome::NotFound,
+            email_rules::Removal::KeptDenial => RevokeOutcome::CheckRequired,
+        };
+        return Ok((outcome, false));
+    }
     let store = planes.management.agent_grants();
     let now = store.now_ms();
     #[cfg(takeover_timed_approval_reviewed)]
@@ -199,16 +342,18 @@ pub(crate) fn revoke(
             return Ok((timed, false));
         }
     }
-    store.revoke_with_stopping(id, now, requested_at_ms, |_agent| {
-        // Withdrawing whole-computer permission also withdraws all timed
-        // approvals for that agent, even when the durable revoke had to be
-        // recovered and is still reported as failed.
-        #[cfg(takeover_timed_approval_reviewed)]
-        planes
-            .management
-            .computer_grants()
-            .revoke_timed_takeover_for_agent(_agent);
-    })
+    store
+        .revoke_with_stopping(id, now, requested_at_ms, |_agent| {
+            // Withdrawing whole-computer permission also withdraws all timed
+            // approvals for that agent, even when the durable revoke had to be
+            // recovered and is still reported as failed.
+            #[cfg(takeover_timed_approval_reviewed)]
+            planes
+                .management
+                .computer_grants()
+                .revoke_timed_takeover_for_agent(_agent);
+        })
+        .map_err(StoreError::Agent)
 }
 
 #[cfg(takeover_timed_approval_reviewed)]

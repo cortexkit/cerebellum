@@ -177,9 +177,13 @@ impl Fixture {
     }
 
     fn set_bytes(&self, bytes: &[u8]) {
-        let dir = self.home.path().join("cortexkit/cerebellum/journal");
+        let dir = self.journal();
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(STORE_FILE), bytes).unwrap();
+    }
+
+    fn journal(&self) -> std::path::PathBuf {
+        self.home.path().join("cortexkit/cerebellum/journal")
     }
 
     fn seed(&self, covering: bool, picks: &[&str]) {
@@ -551,6 +555,87 @@ async fn revoke_narrows_once_and_invalidates_even_an_absent_pairs_stamp() {
         .await,
         refusal("ability_unknown")
     );
+    assert!(fixture
+        .planes
+        .calls
+        .events
+        .drain_queued_access_changes()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn revoke_requires_durable_absence_even_after_reopening_the_store() {
+    use crate::private_content::directory_faults;
+
+    let mut fixture = Fixture::new();
+    fixture.seed(true, &["live"]);
+    let journal = fixture.journal();
+    directory_faults::fail(&journal, std::io::ErrorKind::PermissionDenied);
+    let unavailable = refusal("ability_grants_unavailable");
+    assert_eq!(
+        call(&fixture.planes, REVOKE, params(REVOKE)).await,
+        unavailable
+    );
+    let store_file = journal.join(STORE_FILE);
+    let visible: Value = serde_json::from_slice(&fs::read(&store_file).unwrap()).unwrap();
+    assert_eq!(visible["rows"], json!([]));
+    assert!(fixture
+        .planes
+        .calls
+        .events
+        .drain_queued_access_changes()
+        .is_empty());
+
+    let reopened = AbilityGrants::at_data_home(fixture.home.path(), Some("machine".into()));
+    Arc::get_mut(&mut fixture.planes.management)
+        .unwrap()
+        .ability_grants = Some(Arc::new(reopened));
+    assert_eq!(
+        call(&fixture.planes, REVOKE, params(REVOKE)).await,
+        unavailable
+    );
+    assert!(fixture
+        .planes
+        .calls
+        .events
+        .drain_queued_access_changes()
+        .is_empty());
+
+    directory_faults::clear(&journal);
+    let none = json!({"result":{"state":"none"}});
+    assert_eq!(call(&fixture.planes, REVOKE, params(REVOKE)).await, none);
+    assert!(fixture
+        .store()
+        .snapshot(AGENT, ABILITY)
+        .unwrap()
+        .row
+        .is_none());
+    assert!(fixture
+        .planes
+        .calls
+        .events
+        .drain_queued_access_changes()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn revoke_before_rename_failure_keeps_the_grant_and_its_generation() {
+    let mut fixture = Fixture::new();
+    fixture.seed(true, &["live"]);
+    let before = fixture.store().snapshot(AGENT, ABILITY).unwrap();
+    let path = fixture.journal().join(STORE_FILE);
+    let bytes = fs::read(&path).unwrap();
+    let management = Arc::get_mut(&mut fixture.planes.management).unwrap();
+    Arc::get_mut(management.ability_grants.as_mut().unwrap())
+        .unwrap()
+        .fail_saves();
+
+    assert_eq!(
+        call(&fixture.planes, REVOKE, params(REVOKE)).await,
+        refusal("ability_grants_unavailable")
+    );
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert_eq!(fixture.store().snapshot(AGENT, ABILITY).unwrap(), before);
     assert!(fixture
         .planes
         .calls

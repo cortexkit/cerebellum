@@ -351,9 +351,15 @@ async fn folded_management_actions_match_the_management_route_on_the_same_bind()
         )
         .unwrap();
         let (tx, mut rx) = mpsc::channel(2);
-        handle_tool_request(flat_frame, &tx, &planes, &CallObservation::new())
-            .await
-            .unwrap();
+        handle_tool_request(
+            flat_frame,
+            &tx,
+            &planes,
+            &CallObservation::new(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         handle_management_request(management_frame, &tx, &facts, &planes)
             .await
             .unwrap();
@@ -4306,13 +4312,23 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                                 | "ability_access.get"
                                 | "ability_access.list"
                                 | "ability_access.guides"
+                                // The pins also predate the Mail sending
+                                // rules, served only by a macOS build compiled
+                                // with CEREBELLUM_APP_COMMANDS_REVIEW_REVISION set.
+                                | "email_senders.list"
+                                | "email_rules.add"
                         )
                     )
                 });
                 removed += before - operations.len();
             }
         }
-        assert_eq!(removed, 6);
+        let mail_rules = if cfg!(all(target_os = "macos", app_commands_reviewed)) {
+            2
+        } else {
+            0
+        };
+        assert_eq!(removed, 6 + mail_rules);
         assert_eq!(removed_tools, 1);
         assert_eq!(removed_detect, 1);
         #[cfg(target_os = "linux")]

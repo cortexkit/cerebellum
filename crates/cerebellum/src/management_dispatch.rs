@@ -2,6 +2,7 @@ use super::*;
 
 pub(crate) mod ability_access;
 pub(crate) mod browser_detect;
+pub(crate) mod email;
 pub(crate) mod operator_confirmation;
 
 /// Whether the management dispatcher has an explicit arm for this operation.
@@ -11,6 +12,7 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         || name == image_handles::RESOLVE
         || permissions::is_operation(name)
         || ability_access::is_operation(name)
+        || email::is_operation(name)
         || name == management::DETECT_BROWSER
         || matches!(
             name,
@@ -316,6 +318,9 @@ pub(super) async fn handle_management_request_observed(
             &frame, writer, facts, planes, method, object,
         ))
         .await;
+    }
+    if email::is_operation(method) {
+        return Box::pin(email::handle(&frame, writer, facts, planes, method, object)).await;
     }
     if ability_access::is_paired_device(facts) {
         return send_route_error(

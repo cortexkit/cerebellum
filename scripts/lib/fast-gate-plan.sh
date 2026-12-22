@@ -203,6 +203,7 @@ standalone_sources = {
     # from these library files, and runs the hardened-runtime signing cases.
     "ability_helper_signing": (
         "lib.rs", "ability_helper*", "ability_source.rs", "login_capture/mod.rs", "test_support.rs",
+        "test_support/hang_guard.rs",
     ),
     "bridge_peer_ci": ("lib.rs", "main.rs", "user_browser_bridge*"),
     "browser_own_golden": browser_sources + dispatch_sources,
@@ -229,6 +230,14 @@ standalone_sources = {
         "profile/*", "profile_custody/*", "journal*",
     ),
     "hardware_observer_health": ("lib.rs", "computer_capability/*"),
+    # Scans every tracing record of the Mail commands and their approval card
+    # for draft text. It compiles to nothing without the test-support feature
+    # and an app-commands review revision, which scripts/lib/test-support-gate.sh
+    # supplies.
+    "mail_privacy": (
+        "lib.rs", "management_dispatch/email*", "email_rules*", "ability/*", "ability_use/*",
+        "ability_runtime/*", "cingulate_client/*", "test_support*",
+    ),
     "manifest_flag": (
         "lib.rs", "main.rs", "manifest.rs", "browser_config.rs", "flat_tools.rs",
         "content_named_fixture.rs",

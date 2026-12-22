@@ -1,22 +1,37 @@
 #!/usr/bin/env bash
 # Refuse a ck-cerebellum binary that is not signed with hardened runtime, or
-# that carries any entitlements.
+# whose signature carries other entitlements than its build should, or that
+# embeds an Info.plist it should not.
 #
-# Usage: scripts/check-placed-hardening.sh [--entitlements <plist>] <path to binary>
+# Usage: scripts/check-placed-hardening.sh [--entitlements <plist>]
+#          [--allow-info-plist] <path to binary>
 #
 # With --entitlements, the signed entitlements must equal that plist exactly,
-# keys and values; the PIM helper is signed with the plist in its crate.
-# Without it, the signature must carry no entitlements at all.
+# keys and values. Without it, the signature must carry no entitlements at
+# all. Which plist a binary needs, if any, comes from
+# scripts/release/signing-inputs.sh: the PIM helper's own plist, and the
+# Apple Events entitlement for ck-cerebellum in a build with the Mail
+# commands.
 #
+# No slice may embed an Info.plist unless --allow-info-plist is given. Only
+# the PIM and FDA helpers are given it: they ship their own Info.plist, which
+# this check leaves unexamined. The module must not embed one. macOS showed
+# the Automation prompt for a hardened module with the Apple Events
+# entitlement and no Info.plist, so it needs no usage text, and a bundle
+# identifier could make macOS file the person's Accessibility, Screen
+# Recording and Input Monitoring grants under that identifier instead of the
+# module's path, so the existing grants would stop applying.
 # WHY. Without hardened runtime, or with get-task-allow, any other program
 # running as the same user can attach a debugger to the module and read its
 # memory -- including the launch secret it holds. This was measured: `lldb -p`
 # attached without a prompt to an unhardened module and was refused on a
-# hardened copy of the same bytes. The module needs no entitlements under
-# hardened runtime, so a hardened signature with an empty entitlement set is
-# the only acceptable result. Refusing only get-task-allow is not enough:
+# hardened copy of the same bytes. Refusing only get-task-allow is not enough:
 # disable-library-validation or allow-dyld-environment-variables would let
-# another program load its own code into the hardened process.
+# another program load its own code into the hardened process. So each
+# binary must carry exactly the entitlements it was reviewed with and no
+# more. A build with the Mail commands that lacks the Apple Events
+# entitlement is refused too: macOS would refuse every Mail command without
+# asking the person.
 #
 # WHO RUNS IT. scripts/stage.sh runs it on the file it has just signed, and
 # the placement gate runs it on the PLACED file, because placement is a plain
@@ -32,14 +47,30 @@
 # 2 the check could not run (bad arguments, or no codesign on this host).
 set -euo pipefail
 
-expected_entitlements=
-if [ "$#" -eq 3 ] && [ "$1" = --entitlements ] && [ -n "$2" ]; then
-  expected_entitlements="$2"
-  shift 2
-fi
-if [ "$#" -ne 1 ] || [ -z "$1" ]; then
-  echo "usage: $0 [--entitlements <xml-plist>] <path to binary>" >&2
+usage() {
+  echo "usage: $0 [--entitlements <xml-plist>] [--allow-info-plist] <path to binary>" >&2
   exit 2
+}
+
+expected_entitlements=
+info_plist_allowed=no
+while [ "$#" -gt 1 ]; do
+  case "$1" in
+    --entitlements)
+      [ -z "$expected_entitlements" ] && [ -n "${2:-}" ] || usage
+      expected_entitlements="$2"
+      shift 2
+      ;;
+    --allow-info-plist)
+      [ "$info_plist_allowed" = no ] || usage
+      info_plist_allowed=yes
+      shift
+      ;;
+    *) usage ;;
+  esac
+done
+if [ "$#" -ne 1 ] || [ -z "$1" ] || [ "${1#--}" != "$1" ]; then
+  usage
 fi
 binary="$1"
 if [ -n "$expected_entitlements" ] && [ ! -f "$expected_entitlements" ]; then
@@ -63,6 +94,52 @@ if ! archs="$(lipo -archs "$binary" 2>/dev/null)" || [ -z "$archs" ]; then
 fi
 
 problems=0
+
+# Refuse an Info.plist in one slice. The linker's -sectcreate puts an
+# embedded Info.plist in the slice's __TEXT,__info_plist section, which is
+# read here directly. codesign -dv must agree that there is none, by
+# reporting `Info.plist=not bound`.
+refuse_info_plist() {
+  local arch="$1" info="$2" where="$binary [$1]" slice bound found
+  slice="$scratch/slice-$arch"
+  # lipo -thin refuses a file that is not universal; such a file is the slice.
+  if ! lipo "$binary" -thin "$arch" -output "$slice" 2>/dev/null; then
+    slice="$binary"
+  fi
+  bound="$(printf '%s\n' "$info" | sed -n -E 's/^Info\.plist( entries=[0-9]+|=not bound)$/\1/p')"
+  if found="$(python3 -c '
+import struct, sys
+
+with open(sys.argv[1], "rb") as image:
+    data = image.read()
+if data[:4] != b"\xcf\xfa\xed\xfe":
+    sys.exit("not a 64-bit Mach-O slice")
+ncmds = struct.unpack_from("<I", data, 16)[0]
+offset, found = 32, 0
+for _ in range(ncmds):
+    command, size = struct.unpack_from("<II", data, offset)
+    if command == 0x19:  # LC_SEGMENT_64
+        sections = struct.unpack_from("<I", data, offset + 64)[0]
+        for index in range(sections):
+            name, segment = struct.unpack_from("<16s16s", data, offset + 72 + index * 80)
+            if (segment.rstrip(b"\0"), name.rstrip(b"\0")) == (b"__TEXT", b"__info_plist"):
+                found += 1
+    offset += size
+if found:
+    sys.exit("an embedded Info.plist")
+print("no embedded Info.plist")
+' "$slice" 2>&1)"; then
+    [ "$bound" = "=not bound" ] && return 0
+    echo "WRONG INFO.PLIST: $where has $found, but codesign -dv reports Info.plist${bound:-: no Info.plist line}; expected none." >&2
+  else
+    echo "WRONG INFO.PLIST: $where has $found; expected none." >&2
+  fi
+  return 1
+}
+
+scratch="$(mktemp -d /tmp/ck-placed-hardening.XXXXXX)"
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib/fail-closed-exit.sh"
+trap 'fail_closed_exit rm -rf -- "$scratch"' EXIT
 for arch in $archs; do
   where="$binary [$arch]"
 
@@ -159,6 +236,10 @@ if not same_plist_value(entitlements, expected):
     fi
     problems=$((problems + 1))
   fi
+
+  if [ "$info_plist_allowed" = no ] && ! refuse_info_plist "$arch" "$info"; then
+    problems=$((problems + 1))
+  fi
 done
 
 if [ "$problems" -ne 0 ]; then
@@ -170,4 +251,10 @@ if [ -n "$expected_entitlements" ]; then
 else
   granted="no entitlements"
 fi
+if [ "$info_plist_allowed" = yes ]; then
+  granted="$granted, Info.plist allowed and not examined"
+else
+  granted="$granted, no Info.plist"
+fi
 echo "hardened: $binary (slices: $(printf '%s' "$archs" | tr '\n' ' '); runtime flag set, $granted)"
+finished=1

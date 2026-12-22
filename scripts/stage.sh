@@ -34,19 +34,13 @@ source scripts/release/clean-env.sh
 # on the placed copy, so staging and placement cannot disagree about what
 # "hardened" means.
 #
-# The PIM helper is the one binary signed with entitlements (Calendar and
-# Contacts), so it alone is checked against its plist, which the check compares
-# key for key and value for value. Every other binary, the module included,
-# must carry no entitlements at all. The binary is recognised by its file name,
-# which is the deployed name both here and in the placement instructions below.
-PIM_NAME="ck-cerebellum-pim"
-PIM_ENTITLEMENTS="crates/cerebellum-ability-pim/entitlements.plist"
+# Usage: refuse_unless_hardened <binary> [check-placed-hardening.sh options]
+# The options name what the binary's signature must carry; they come from
+# scripts/release/signing-inputs.sh, which the signer below asks too.
 refuse_unless_hardened() {
-  local binary="$1" findings expected=()
-  if [ "$(basename -- "$binary")" = "$PIM_NAME" ]; then
-    expected=(--entitlements "$PIM_ENTITLEMENTS")
-  fi
-  if findings="$(./scripts/check-placed-hardening.sh ${expected[@]+"${expected[@]}"} "$binary" 2>&1)"; then
+  local binary="$1" findings
+  shift
+  if findings="$(./scripts/check-placed-hardening.sh "$@" "$binary" 2>&1)"; then
     return 0
   fi
   echo >&2
@@ -54,8 +48,14 @@ refuse_unless_hardened() {
   printf '%s\n' "$findings" | sed 's/^/  /' >&2
   echo "Without hardened runtime, or with get-task-allow, any same-user program" >&2
   echo "can attach a debugger and read the module's memory. Sign with" >&2
-  echo "--options runtime and use only the required release entitlements." >&2
+  echo "--options runtime and exactly the entitlements its build requires." >&2
   return 1
+}
+
+# The check-placed-hardening.sh options for one binary, one per line, given
+# whether the build carries the app-commands key (yes or no).
+hardening_check_args() {
+  ./scripts/release/signing-inputs.sh check-args "$1" "$2"
 }
 
 # A dry path that runs only the hardening gate on a given file, and does
@@ -66,10 +66,20 @@ refuse_unless_hardened() {
 # state is irrelevant to it.
 if [ "${1:-}" = "--check-hardening-only" ]; then
   if [ -z "${2:-}" ]; then
-    echo "usage: $0 --check-hardening-only <path to binary>" >&2
+    echo "usage: $0 --check-hardening-only <path to binary> [check-placed-hardening.sh options]" >&2
     exit 2
   fi
-  refuse_unless_hardened "$2" || exit 1
+  check_args=("${@:3}")
+  if [ "$#" -eq 2 ]; then
+    # With no options, the file name decides what is expected, as it does when
+    # staging a build without the Mail commands: the PIM helper must carry
+    # exactly its own entitlements, and every other binary none.
+    args_text="$(hardening_check_args no "$(basename -- "$2")")"
+    while IFS= read -r arg; do
+      [ -z "$arg" ] || check_args+=("$arg")
+    done <<< "$args_text"
+  fi
+  refuse_unless_hardened "$2" ${check_args[@]+"${check_args[@]}"} || exit 1
   echo "hardening gate passed: $2"
   exit 0
 fi
@@ -84,6 +94,7 @@ STAGE="$HOME/ck-stage/cerebellum-$(date -u +%Y%m%dT%H%M%SZ)"
 IDENTITY="Apple Development: ISMET UFUK ALTINOK (7UX762GU88)"
 DEPLOYED_NAME="ck-cerebellum"
 HOST_NAME="ck-cerebellum-native-host"
+PIM_NAME="ck-cerebellum-pim"
 FDA_NAME="ck-cerebellum-fda"
 # The reader helpers ship only in a build that carries the macOS readers key,
 # the same rule release-build.sh applies when it builds them. A staged helper
@@ -95,6 +106,10 @@ if [ "$READERS_BOUND" = yes ]; then
   HELPERS=("$PIM_NAME" "$FDA_NAME")
 fi
 BINARIES=("$DEPLOYED_NAME" "$HOST_NAME" ${HELPERS[@]+"${HELPERS[@]}"})
+# Whether this build carries the Mail commands, which decides the module's
+# entitlements (scripts/release/signing-inputs.sh). Asked of release-build.sh,
+# which binds the key, so signing follows the build that ran.
+APP_COMMANDS_BOUND="$(release_build --app-commands-bound)"
 
 # A dirty tree produces bytes that no commit describes: the rev the binary
 # reports would name a commit that does not contain them. Refused here rather
@@ -188,17 +203,24 @@ cp -R extension/. "$STAGE/extension/"
 rm -rf "$STAGE/extension/tests"
 EXTENSION_REVISION="$(sed -n 's/^export const EXTENSION_REVISION = \([0-9][0-9]*\);$/\1/p' "$STAGE/extension/revision.mjs")"
 
-# Hardened runtime prevents a same-user debugger from attaching. Only PIM
-# needs an entitlement file, for Calendar and Contacts access.
+# Hardened runtime prevents a same-user debugger from attaching. Entitlements
+# come from scripts/release/signing-inputs.sh: PIM's for Calendar and
+# Contacts, and Apple Events for the module in a build with the Mail commands.
 for binary in "${BINARIES[@]}"; do
   sign_args=(--force --sign "$IDENTITY" --identifier "$binary" --options runtime)
-  if [ "$binary" = "$PIM_NAME" ]; then
-    sign_args+=(--entitlements "$PIM_ENTITLEMENTS")
+  entitlements="$(./scripts/release/signing-inputs.sh entitlements "$APP_COMMANDS_BOUND" "$binary")"
+  if [ -n "$entitlements" ]; then
+    sign_args+=(--entitlements "$entitlements")
   fi
   codesign "${sign_args[@]}" "$STAGE/$binary"
   codesign --verify --strict "$STAGE/$binary"
   # Read back from the signed bytes: if signing dropped the flag, do not publish.
-  refuse_unless_hardened "$STAGE/$binary" || {
+  args_text="$(hardening_check_args "$APP_COMMANDS_BOUND" "$binary")"
+  check_args=()
+  while IFS= read -r arg; do
+    [ -z "$arg" ] || check_args+=("$arg")
+  done <<< "$args_text"
+  refuse_unless_hardened "$STAGE/$binary" ${check_args[@]+"${check_args[@]}"} || {
     rm -rf "$STAGE"
     exit 1
   }
@@ -389,16 +411,18 @@ echo "Placement is a PLAIN COPY -- never re-sign at placement, because a"
 echo "re-sign replaces the pin and invalidates the sha above. Run these checks"
 echo "after copying, substituting the destination directory for each file:"
 for binary in "${BINARIES[@]}"; do
-  if [ "$binary" = "$PIM_NAME" ]; then
-    printf '    scripts/check-placed-hardening.sh --entitlements %s "<placed directory>/%s"\n' \
-      "$PIM_ENTITLEMENTS" "$binary"
-  else
-    printf '    scripts/check-placed-hardening.sh "<placed directory>/%s"\n' "$binary"
-  fi
+  # The same options the gate above used, with the entitlement paths of this
+  # checkout; run from a checkout of the staged commit.
+  args_text="$(hardening_check_args "$APP_COMMANDS_BOUND" "$binary")"
+  quoted=
+  while IFS= read -r arg; do
+    [ -z "$arg" ] || quoted+="$(printf '%q' "$arg") "
+  done <<< "$args_text"
+  printf '    scripts/check-placed-hardening.sh %s"<placed directory>/%s"\n' "$quoted" "$binary"
 done
 echo "Refuse placement if any check fails: each file must still carry hardened"
-echo "runtime and no get-task-allow, or a same-user debugger can read it, and only"
-echo "$PIM_NAME may carry entitlements, exactly those in its plist. Gatekeeper"
+echo "runtime, no get-task-allow and exactly its build's entitlements, or a"
+echo "same-user debugger can read it, or the Mail commands are refused. Gatekeeper"
 echo "assesses each file on its own first exec, so warm the PLACED copy on the"
 echo "deploy path: a multi-second first exec inside a supervisor health window"
 echo "reads as a failed start."

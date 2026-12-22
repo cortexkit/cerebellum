@@ -87,12 +87,18 @@ async fn timestamped_revoke_removes_a_timed_takeover_with_a_later_wall_stamp() {
     let id = listed[0]["id"].as_str().unwrap();
     assert_eq!(listed[0]["granted_at_ms"], NOW);
     assert_eq!(
-        revoke(&planes, id, Some(NOW - 1)).unwrap().0,
+        revoke(&planes, id, Some(NOW - 1), DenialCheck::Absent)
+            .await
+            .unwrap()
+            .0,
         RevokeOutcome::Revoked
     );
     assert!(timed_takeover_rows(&planes, None).is_empty());
     assert_eq!(
-        revoke(&planes, id, Some(NOW)).unwrap().0,
+        revoke(&planes, id, Some(NOW), DenialCheck::Absent)
+            .await
+            .unwrap()
+            .0,
         RevokeOutcome::NotFound
     );
 }
@@ -136,7 +142,10 @@ async fn exact_timed_takeover_revoke_leaves_other_ids_alone() {
         );
         if durable {
             assert_eq!(
-                revoke(&planes, &old_id, Some(NOW + 1)).unwrap().0,
+                revoke(&planes, &old_id, Some(NOW + 1), DenialCheck::Absent)
+                    .await
+                    .unwrap()
+                    .0,
                 RevokeOutcome::Revoked
             );
         } else {
@@ -149,7 +158,10 @@ async fn exact_timed_takeover_revoke_leaves_other_ids_alone() {
         assert_eq!(remaining[0].granted_at_ms, NOW + 2);
         if durable {
             assert_eq!(
-                revoke(&planes, &other_id, Some(NOW + 1)).unwrap().0,
+                revoke(&planes, &other_id, Some(NOW + 1), DenialCheck::Absent)
+                    .await
+                    .unwrap()
+                    .0,
                 RevokeOutcome::Revoked
             );
             assert!(rows().is_empty());
@@ -368,7 +380,10 @@ async fn timestamped_whole_computer_revoke_also_withdraws_timed_rows_at_or_befor
     for granted in [NOW, NOW + 1] {
         let (planes, whole) = whole_computer_and_timed_takeover(granted).await;
         assert_eq!(
-            revoke(&planes, &whole, Some(NOW + 1)).unwrap().0,
+            revoke(&planes, &whole, Some(NOW + 1), DenialCheck::Absent)
+                .await
+                .unwrap()
+                .0,
             RevokeOutcome::Revoked
         );
         assert!(timed_takeover_rows(&planes, None).is_empty());
@@ -379,7 +394,10 @@ async fn timestamped_whole_computer_revoke_also_withdraws_timed_rows_at_or_befor
 async fn timestamped_whole_computer_revoke_withdraws_timed_rows_with_later_wall_stamps() {
     let (planes, whole) = whole_computer_and_timed_takeover(NOW + 2).await;
     assert_eq!(
-        revoke(&planes, &whole, Some(NOW + 1)).unwrap().0,
+        revoke(&planes, &whole, Some(NOW + 1), DenialCheck::Absent)
+            .await
+            .unwrap()
+            .0,
         RevokeOutcome::Revoked
     );
     assert!(timed_takeover_rows(&planes, None).is_empty());

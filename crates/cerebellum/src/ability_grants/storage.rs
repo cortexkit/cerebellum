@@ -1,16 +1,25 @@
 use std::borrow::Cow;
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cerebellum_ability::Platform;
-use cerebellum_core::format_floor::DurableFormat;
+use cerebellum_core::format_floor::{DurableFormat, FormatFloor, FORMAT_FLOOR_FILE};
 use serde::{de::Error as _, Deserialize, Serialize};
+
+use crate::private_content::{replace_atomically, sync_directory, ReplaceError};
 
 use super::{row, scope_keys, GrantRow, Rows, StoreError};
 
-pub(crate) const ABILITY_GRANTS_FORMAT: DurableFormat = DurableFormat::new("ability-grants", 1);
+const FIRST_STORE_VERSION: u64 = 1;
+// Older builds reject the app_commands field, so command grants require version 2.
+const COMMAND_STORE_VERSION: u64 = 2;
+
+/// The highest version this build reads.
+pub(crate) const ABILITY_GRANTS_FORMAT: DurableFormat =
+    DurableFormat::new("ability-grants", COMMAND_STORE_VERSION);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +40,7 @@ pub(super) struct Filesystem {
     path: Option<PathBuf>,
     /// The system whose saved store names this file uses; see `scope_keys`.
     platform: Platform,
+    floor: FormatFloor,
     #[cfg(test)]
     pub(super) fault: Option<Fault>,
     #[cfg(test)]
@@ -42,6 +52,7 @@ pub(super) struct Filesystem {
 impl Filesystem {
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
+            floor: FormatFloor::at(path.with_file_name(FORMAT_FLOOR_FILE)),
             path: Some(path),
             platform: crate::ability::platform(),
             #[cfg(test)]
@@ -57,6 +68,7 @@ impl Filesystem {
         Self {
             path: None,
             platform: crate::ability::platform(),
+            floor: FormatFloor::isolated(),
             #[cfg(test)]
             fault: None,
             #[cfg(test)]
@@ -86,8 +98,18 @@ impl Filesystem {
         let mut decoder = serde_json::Deserializer::from_slice(bytes);
         let document: Document = row::object(&mut decoder).map_err(StoreError::Malformed)?;
         decoder.end().map_err(StoreError::Malformed)?;
-        if document.format != ABILITY_GRANTS_FORMAT.version {
+        if !matches!(document.format, FIRST_STORE_VERSION | COMMAND_STORE_VERSION) {
             return Err(StoreError::UnsupportedFormat(document.format));
+        }
+        if document.format == FIRST_STORE_VERSION
+            && document
+                .rows
+                .iter()
+                .any(|row| !row.reach.app_commands.is_empty())
+        {
+            return Err(StoreError::Malformed(serde_json::Error::custom(
+                "format 1 cannot contain command grants",
+            )));
         }
         let mut rows = Rows::new();
         for mut row in document.rows {
@@ -105,22 +127,32 @@ impl Filesystem {
         Self::decode(bytes, crate::ability::platform()).map(drop)
     }
 
-    pub(super) fn save(&self, rows: &Rows) -> Result<(), StoreError> {
+    pub(super) fn save(&self, rows: &Rows) -> Result<(), ReplaceError> {
         #[cfg(test)]
         self.saves.fetch_add(1, Ordering::Relaxed);
-        let bytes = Self::encode(rows, self.platform)?;
-        self.replace(&bytes).map_err(StoreError::Write)
+        let bytes = Self::encode(rows, self.platform)
+            .map_err(|error| ReplaceError::BeforeRename(io::Error::other(error)))?;
+        self.replace(rows, &bytes)
     }
 
-    pub(super) fn encode(rows: &Rows, platform: Platform) -> Result<Vec<u8>, StoreError> {
+    /// Removing the last command grant writes version 1 again, but the
+    /// recorded floor stays at version 2 because floors never go down.
+    fn format(rows: &Rows) -> u64 {
+        if rows.values().any(|row| !row.reach.app_commands.is_empty()) {
+            COMMAND_STORE_VERSION
+        } else {
+            FIRST_STORE_VERSION
+        }
+    }
+
+    pub(super) fn encode(rows: &Rows, platform: Platform) -> serde_json::Result<Vec<u8>> {
         serde_json::to_vec_pretty(&DocumentRef {
-            format: ABILITY_GRANTS_FORMAT.version,
+            format: Self::format(rows),
             rows: rows
                 .values()
                 .map(|row| scope_keys::saved_form(row, platform))
                 .collect(),
         })
-        .map_err(|error| StoreError::Write(io::Error::other(error)))
     }
 
     fn read(&self) -> io::Result<Vec<u8>> {
@@ -131,43 +163,92 @@ impl Filesystem {
         fs::read(self.path.as_ref().ok_or(io::ErrorKind::NotFound)?)
     }
 
-    fn replace(&self, bytes: &[u8]) -> io::Result<()> {
-        static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let path = self.path.as_deref().ok_or(io::ErrorKind::Unsupported)?;
-        let directory = path.parent().expect("grants path has a parent");
-        let temporary = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        cerebellum_core::private_fs::create_dir_all_durable(directory)?;
-        let file = cerebellum_core::private_fs::create_new_file(&temporary)?;
-        let written = (|| {
-            self.write(file, bytes)?;
-            #[cfg(test)]
-            if self.fault == Some(Fault::Rename) {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            fs::rename(&temporary, path)
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(temporary);
-        } else if let Ok(directory) = File::open(directory) {
-            // Once rename succeeds, the new file is visible. A directory sync
-            // error cannot turn that committed replacement into a failed write.
-            let _ = directory.sync_all();
-        }
-        written
+    fn path(&self) -> io::Result<&Path> {
+        self.path
+            .as_deref()
+            .ok_or(io::ErrorKind::Unsupported.into())
     }
 
-    fn write(&self, mut file: File, bytes: &[u8]) -> io::Result<()> {
-        #[cfg(test)]
-        if self.fault == Some(Fault::Write) {
-            file.write_all(&bytes[..1])?;
-            return Err(io::ErrorKind::PermissionDenied.into());
+    /// Publish `bytes`, the saved form of `rows`. Every write of the file goes
+    /// through here, so an image an older build can't read is never published
+    /// before the floor that makes that build refuse to start.
+    fn replace(&self, rows: &Rows, bytes: &[u8]) -> Result<(), ReplaceError> {
+        let path = self.path().map_err(ReplaceError::BeforeRename)?;
+        let format = Self::format(rows);
+        if format != FIRST_STORE_VERSION {
+            self.floor
+                .raise(DurableFormat::new(ABILITY_GRANTS_FORMAT.name, format))
+                .map_err(|error| ReplaceError::BeforeRename(io::Error::other(error)))?;
         }
-        file.write_all(bytes)?;
-        file.sync_all()
+        #[cfg(test)]
+        {
+            use crate::private_content::replacement_faults::{self, Fault as ReplacementFault};
+            let fault = match self.fault {
+                Some(Fault::Write) => Some(ReplacementFault::Write),
+                Some(Fault::Rename) => Some(ReplacementFault::Rename),
+                _ => None,
+            };
+            if let Some(fault) = fault {
+                return replacement_faults::with_fault(path, fault, || {
+                    replace_atomically(path, bytes, sync_directory)
+                });
+            }
+        }
+        replace_atomically(path, bytes, sync_directory)
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn confirm_survivor(&self, _expected: &Rows) -> Result<(), StoreError> {
+        let path = self.path().map_err(StoreError::Write)?;
+        // A reloaded image may be visible even though its rename was never
+        // synced. If no journal directory exists, sync the existing ancestor
+        // instead; an empty store does not need to create a file or directory.
+        let mut directory = path.parent().expect("grants path has a parent");
+        loop {
+            if directory.as_os_str().is_empty() {
+                directory = Path::new(".");
+            }
+            match sync_directory(directory) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && !directory.try_exists().map_err(StoreError::Write)? =>
+                {
+                    directory = directory.parent().ok_or(StoreError::Write(error))?;
+                }
+                result => return result.map_err(StoreError::Write),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn confirm_survivor(&self, expected: &Rows) -> Result<(), StoreError> {
+        match self.read() {
+            Ok(bytes) => {
+                // A failed write-through move need not leave the old image.
+                // Re-publish the validated survivor using a fresh write-through
+                // move; Windows cannot flush the containing directory.
+                if Self::decode(&bytes, self.platform)? != *expected {
+                    return Err(StoreError::Write(io::Error::other(
+                        "ability grant rows changed during confirmation",
+                    )));
+                }
+                self.replace(expected, &bytes)?;
+                Ok(())
+            }
+            // Replacement never deletes the store entry to represent absence.
+            Err(error) if error.kind() == io::ErrorKind::NotFound && expected.is_empty() => Ok(()),
+            Err(error) => Err(StoreError::Read(error)),
+        }
+    }
+}
+
+impl From<ReplaceError> for StoreError {
+    fn from(error: ReplaceError) -> Self {
+        match error {
+            ReplaceError::BeforeRename(error) | ReplaceError::AfterRename(error) => {
+                Self::Write(error)
+            }
+        }
     }
 }
 

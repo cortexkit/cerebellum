@@ -399,8 +399,14 @@ async fn check_revoke_before_profile_settlement(choice: BrowserGrantChoice, oper
         let reply = crate::permissions::operator_revoke_response(&fixture.planes, &old.id).await;
         assert_eq!(reply, serde_json::json!({"outcome": "revoked"}));
     } else {
-        let outcome =
-            crate::permissions::revoke(&fixture.planes, &old.id, Some(requested)).unwrap();
+        let outcome = crate::permissions::revoke(
+            &fixture.planes,
+            &old.id,
+            Some(requested),
+            crate::email_rules::DenialCheck::Absent,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, (crate::permissions::RevokeOutcome::Revoked, false));
     }
     fixture.feed(vec![pending]).await;

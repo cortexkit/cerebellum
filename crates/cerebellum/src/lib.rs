@@ -27,6 +27,8 @@ use tool_dispatch::*;
 mod ability;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub use ability::desk as macos_abilities_desk;
+#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+pub use ability_use::host_command::mail::desk as mail_desk;
 mod ability_catalog;
 pub mod ability_grants;
 pub mod ability_helper;
@@ -132,6 +134,7 @@ pub mod desk_probe;
 mod dispatch_reply_tests;
 pub mod durable_formats;
 mod egress;
+mod email_rules;
 mod event_publish;
 pub mod flat_tools;
 mod grant_enforcement;
@@ -147,6 +150,7 @@ pub mod launch_recovery;
 pub mod login_capture;
 mod login_fill_consent;
 pub mod login_import;
+mod mail_handoffs;
 pub mod management;
 mod management_bounds;
 pub mod manifest;
@@ -181,8 +185,9 @@ pub mod snapshot_store;
 mod terminal_arbiter;
 #[cfg(test)]
 mod test_browser;
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, app_commands_test_support))]
+#[doc(hidden)]
+pub mod test_support;
 mod thread_entry;
 mod tool_display;
 mod tool_provider;
@@ -1969,7 +1974,7 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     let data_home = cerebellum_core::platform_dirs::data_home().ok_or_else(|| {
         ModuleError::Message("an absolute module data home is required for startup".into())
     })?;
-    let _module_liveness = module_liveness::acquire(&data_home)?;
+    module_liveness::hold_until_exit(&data_home)?;
     record_private_state_tightening();
     record_engram_catalog_write();
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(
@@ -2258,6 +2263,13 @@ fn prepare_module(
             config.module_id.clone(),
         ),
     );
+    let _ = planes
+        .management
+        .email_computer
+        .set(email_rules::ComputerReader::supervised(
+            config.connection_file_path.clone(),
+            config.module_id.clone(),
+        ));
     prepare(&mut planes);
     // Test entry points never bind the operator's runtime socket. Failure to
     // bind the extension listener leaves the Chrome extension disconnected;

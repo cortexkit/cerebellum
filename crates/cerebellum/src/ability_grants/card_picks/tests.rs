@@ -7,6 +7,7 @@ use crate::ability_grants::{AppReach, MacosIdentity};
 
 fn reach() -> Reach {
     Reach {
+        app_commands: vec![],
         apps: vec![],
         sites: vec![],
         stores: vec![],
@@ -25,6 +26,7 @@ async fn ids_follow_reach_digest_order_and_preserve_full_array_positions() {
         linux: None,
     };
     let mut reach = Reach {
+        app_commands: vec![],
         apps: vec![
             app(
                 "Z Manifest Title",
@@ -120,6 +122,7 @@ async fn ids_follow_reach_digest_order_and_preserve_full_array_positions() {
 #[tokio::test]
 async fn every_choice_section_serializes_its_singular_item_noun() {
     let reach = Reach {
+        app_commands: vec![],
         apps: vec![AppReach {
             title: "Editor".into(),
             macos: Some(MacosIdentity {
@@ -365,6 +368,7 @@ async fn digest_ignores_the_display_only_item_noun() {
     use sha2::{Digest, Sha256};
 
     let reach = Reach {
+        app_commands: vec![],
         apps: vec![AppReach {
             title: "Editor".into(),
             macos: Some(MacosIdentity {
@@ -419,6 +423,7 @@ async fn digest_ignores_the_display_only_item_noun() {
 #[tokio::test]
 async fn every_item_noun_matches_cingulates_grammar() {
     let reach = Reach {
+        app_commands: vec![],
         apps: vec![AppReach {
             title: "Editor".into(),
             macos: Some(MacosIdentity {
@@ -643,6 +648,7 @@ async fn a_store_section_lists_every_option_but_asks_for_at_most_the_bound_limit
         linux: None,
     };
     let reach = Reach {
+        app_commands: vec![],
         apps: (0..70).map(|n| app(&format!("app{n:02}"))).collect(),
         sites: (0..70)
             .map(|n| format!("https://site{n:02}.example"))

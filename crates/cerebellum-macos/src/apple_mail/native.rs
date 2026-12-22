@@ -1,0 +1,278 @@
+//! Own and dispose of descriptors in the packed C layout used by Apple Event Manager.
+
+use std::ffi::{c_long, c_void};
+use std::ptr;
+use std::time::Duration;
+
+use super::MailError;
+
+pub(super) type Code = u32;
+pub(super) const fn code(bytes: &[u8; 4]) -> Code {
+    u32::from_be_bytes(*bytes)
+}
+
+pub(super) const NULL: Code = code(b"null");
+pub(super) const OBJECT: Code = code(b"obj ");
+pub(super) const TYPE: Code = code(b"type");
+pub(super) const ENUM: Code = code(b"enum");
+pub(super) const INTEGER: Code = code(b"long");
+pub(super) const DIRECT: Code = code(b"----");
+pub(super) const NOT_FOUND: i32 = -1701;
+
+const WILDCARD: Code = code(b"****");
+const UTF8: Code = code(b"utf8");
+const BOOLEAN: Code = code(b"bool");
+const LIST: Code = code(b"list");
+
+#[repr(C, packed(2))]
+struct RawDesc {
+    kind: Code,
+    handle: *mut c_void,
+}
+
+#[link(name = "CoreServices", kind = "framework")]
+extern "C" {
+    fn AECreateDesc(kind: Code, bytes: *const c_void, len: c_long, out: *mut RawDesc) -> i16;
+    fn AEDisposeDesc(desc: *mut RawDesc) -> i16;
+    fn AECreateList(data: *const c_void, len: c_long, record: u8, out: *mut RawDesc) -> i16;
+    fn AECountItems(list: *const RawDesc, count: *mut c_long) -> i16;
+    fn AEGetNthDesc(
+        list: *const RawDesc,
+        index: c_long,
+        kind: Code,
+        keyword: *mut Code,
+        out: *mut RawDesc,
+    ) -> i16;
+    fn AEGetDescDataSize(desc: *const RawDesc) -> c_long;
+    fn AEGetDescData(desc: *const RawDesc, bytes: *mut c_void, len: c_long) -> i32;
+    fn AECoerceDesc(desc: *const RawDesc, kind: Code, out: *mut RawDesc) -> i16;
+    fn AEPutParamDesc(record: *mut RawDesc, key: Code, value: *const RawDesc) -> i16;
+    fn AEGetParamDesc(record: *const RawDesc, key: Code, kind: Code, out: *mut RawDesc) -> i16;
+    #[cfg(test)]
+    fn AEGetAttributeDesc(event: *const RawDesc, key: Code, kind: Code, out: *mut RawDesc) -> i16;
+    fn AECreateAppleEvent(
+        class: Code,
+        event: Code,
+        target: *const RawDesc,
+        return_id: i16,
+        transaction_id: i32,
+        out: *mut RawDesc,
+    ) -> i16;
+    fn CreateObjSpecifier(
+        class: Code,
+        container: *mut RawDesc,
+        form: Code,
+        key: *mut RawDesc,
+        dispose_inputs: u8,
+        out: *mut RawDesc,
+    ) -> i16;
+    fn AESendMessage(event: *const RawDesc, reply: *mut RawDesc, mode: i32, ticks: c_long) -> i32;
+}
+
+pub(super) struct Desc(RawDesc);
+
+impl Drop for Desc {
+    fn drop(&mut self) {
+        // SAFETY: every descriptor is initialized and owned by exactly one Desc.
+        unsafe { AEDisposeDesc(&mut self.0) };
+    }
+}
+
+fn status(status: i32) -> Result<(), i32> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(status)
+    }
+}
+
+impl Desc {
+    fn empty() -> Self {
+        Self(RawDesc {
+            kind: NULL,
+            handle: ptr::null_mut(),
+        })
+    }
+
+    fn output(f: impl FnOnce(*mut RawDesc) -> i16) -> Result<Self, i32> {
+        let mut out = Self::empty();
+        status(i32::from(f(&mut out.0)))?;
+        Ok(out)
+    }
+
+    pub(super) fn data(kind: Code, bytes: &[u8]) -> Result<Self, i32> {
+        // SAFETY: the manager copies exactly `len` initialized bytes.
+        Self::output(|out| unsafe {
+            AECreateDesc(kind, bytes.as_ptr().cast(), bytes.len() as c_long, out)
+        })
+    }
+
+    pub(super) fn kind(&self) -> Code {
+        self.0.kind
+    }
+
+    pub(super) fn text(value: &str) -> Result<Self, i32> {
+        Self::data(UTF8, value.as_bytes())
+    }
+
+    pub(super) fn tagged(kind: Code, value: Code) -> Result<Self, i32> {
+        Self::data(kind, &value.to_ne_bytes())
+    }
+
+    pub(super) fn boolean(value: bool) -> Result<Self, i32> {
+        Self::data(BOOLEAN, &[u8::from(value)])
+    }
+
+    pub(super) fn record() -> Result<Self, i32> {
+        // SAFETY: no shared list data is supplied (null pointer, zero length),
+        // and out points to an initialized empty descriptor.
+        Self::output(|out| unsafe { AECreateList(ptr::null(), 0, 1, out) })
+    }
+
+    pub(super) fn coerce(&self, kind: Code) -> Result<Self, i32> {
+        // SAFETY: the input is live and the output slot is initialized.
+        Self::output(|out| unsafe { AECoerceDesc(&self.0, kind, out) })
+    }
+
+    pub(super) fn put(&mut self, key: Code, value: &Self) -> Result<(), i32> {
+        // SAFETY: both descriptors are live; Apple Event Manager copies value into the record.
+        status(i32::from(unsafe {
+            AEPutParamDesc(&mut self.0, key, &value.0)
+        }))
+    }
+
+    pub(super) fn get(&self, key: Code) -> Result<Self, i32> {
+        // SAFETY: the getter creates a copy and writes it into the initialized out descriptor.
+        Self::output(|out| unsafe { AEGetParamDesc(&self.0, key, WILDCARD, out) })
+    }
+
+    #[cfg(test)]
+    pub(super) fn attribute(&self, key: Code) -> Result<Self, i32> {
+        // SAFETY: the getter creates an owned copy in the initialized out descriptor.
+        Self::output(|out| unsafe { AEGetAttributeDesc(&self.0, key, WILDCARD, out) })
+    }
+
+    pub(super) fn event(pid: i32, class: Code, kind: Code) -> Result<Self, i32> {
+        let target = Self::data(code(b"kpid"), &pid.to_ne_bytes())?;
+        // SAFETY: target is live; -1 selects an automatic return id; out receives ownership.
+        Self::output(|out| unsafe { AECreateAppleEvent(class, kind, &target.0, -1, 0, out) })
+    }
+
+    pub(super) fn object(
+        class: Code,
+        mut container: Self,
+        form: Code,
+        mut key: Self,
+    ) -> Result<Self, i32> {
+        // SAFETY: both input descriptors are live; disposeInputs=0 leaves them owned here.
+        Self::output(|out| unsafe {
+            CreateObjSpecifier(class, &mut container.0, form, &mut key.0, 0, out)
+        })
+    }
+
+    pub(super) fn send<T>(
+        &self,
+        timeout: Ticks,
+        on_issue: impl FnOnce() -> Result<T, MailError>,
+    ) -> Result<Self, MailError> {
+        // Wait for a reply, without requesting interaction, switching layers, reconnecting,
+        // or recording the event in a script recorder.
+        const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
+        let mut reply = Self::empty();
+        let handoff = on_issue()?;
+        // SAFETY: the event is already constructed and the reply is initialized. The mode
+        // asks for a synchronous reply and timeout cannot be zero or an unbounded sentinel.
+        let result = unsafe { AESendMessage(&self.0, &mut reply.0, MODE, timeout.0) };
+        drop(handoff);
+        status(result).map_err(|status| {
+            if status == -1728 {
+                MailError::ObjectGone
+            } else {
+                MailError::Transport(status)
+            }
+        })?;
+        Ok(reply)
+    }
+
+    fn bytes(&self, limit: usize) -> Option<Vec<u8>> {
+        // SAFETY: a live descriptor is readable by Apple Event Manager.
+        let len = unsafe { AEGetDescDataSize(&self.0) };
+        let size = usize::try_from(len).ok().filter(|len| *len <= limit)?;
+        let mut output = vec![0; size];
+        // SAFETY: the output buffer holds `len` bytes; the manager only writes into it.
+        (unsafe { AEGetDescData(&self.0, output.as_mut_ptr().cast(), len) } == 0).then_some(output)
+    }
+
+    pub(super) fn as_text(&self) -> Option<String> {
+        const MAX_TEXT_BYTES: usize = 512 * 1024;
+        match self.kind() {
+            UTF8 => String::from_utf8(self.bytes(MAX_TEXT_BYTES)?).ok(),
+            kind if [code(b"utxt"), code(b"ut16"), code(b"TEXT")].contains(&kind) => {
+                // Coerce only text encodings, never a specifier or an unrelated scalar.
+                let utf8 = self.coerce(UTF8).ok()?;
+                String::from_utf8(utf8.bytes(MAX_TEXT_BYTES)?).ok()
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_code(&self, kind: Code) -> Option<Code> {
+        self.fixed_data(kind).map(Code::from_ne_bytes)
+    }
+
+    pub(super) fn fixed_data<const N: usize>(&self, kind: Code) -> Option<[u8; N]> {
+        if self.kind() != kind {
+            return None;
+        }
+        self.bytes(N)?.try_into().ok()
+    }
+
+    pub(super) fn as_i32(&self) -> Option<i32> {
+        self.fixed_data(INTEGER).map(i32::from_ne_bytes)
+    }
+
+    pub(super) fn as_bool(&self) -> Option<bool> {
+        match self.kind() {
+            BOOLEAN => match self.fixed_data(BOOLEAN)? {
+                [0] => Some(false),
+                [1] => Some(true),
+                _ => None,
+            },
+            kind if kind == code(b"true") => self.fixed_data::<0>(kind).map(|_| true),
+            kind if kind == code(b"fals") => self.fixed_data::<0>(kind).map(|_| false),
+            _ => None,
+        }
+    }
+
+    pub(super) fn items(&self) -> Option<impl Iterator<Item = Option<Self>> + '_> {
+        if self.kind() != LIST {
+            return None;
+        }
+        let mut count = 0;
+        // SAFETY: the descriptor is a live list and count is writable.
+        status(i32::from(unsafe { AECountItems(&self.0, &mut count) })).ok()?;
+        Some((1..=count).map(|index| {
+            // SAFETY: index is within the reported length; the getter copies the item.
+            Self::output(|out| unsafe {
+                AEGetNthDesc(&self.0, index, WILDCARD, ptr::null_mut(), out)
+            })
+            .ok()
+        }))
+    }
+}
+
+pub(super) struct Ticks(c_long);
+
+impl Ticks {
+    pub(super) fn within(timeout: Duration) -> Option<Self> {
+        // Apple's timeout units are 1/60 s. Round down so an event can never
+        // borrow time from the caller's cleanup window. Zero is not bounded.
+        let ticks = c_long::try_from(timeout.as_nanos() * 60 / 1_000_000_000).ok()?;
+        (ticks > 0).then_some(Self(ticks))
+    }
+
+    #[cfg(test)]
+    pub(super) fn count(self) -> c_long {
+        self.0
+    }
+}

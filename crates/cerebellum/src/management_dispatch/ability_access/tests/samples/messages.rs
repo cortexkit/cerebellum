@@ -373,6 +373,7 @@ fn save_messages(f: &Fixture, ability: &str, stores: Vec<String>, ids: &[&str]) 
         agent_id: AGENT.into(),
         ability: ability.into(),
         reach: crate::ability_grants::Reach {
+            app_commands: vec![],
             apps: vec![],
             sites: vec![],
             stores,

@@ -21,9 +21,53 @@ fn main() {
     bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
+    bind_app_commands_review();
     bind_macos_ability_readers_review();
 
     build_provenance::bind();
+}
+
+fn bind_app_commands_review() {
+    const KEY: &str = "CEREBELLUM_APP_COMMANDS_REVIEW_REVISION";
+    println!("cargo:rerun-if-env-changed={KEY}");
+    println!("cargo:rustc-check-cfg=cfg(app_commands_reviewed)");
+    println!("cargo:rustc-check-cfg=cfg(app_commands_test_support)");
+    println!("cargo:rustc-check-cfg=cfg(mail_command_worker)");
+    let revision = std::env::var(KEY).unwrap_or_default();
+    let revision = revision.trim();
+    let release = std::env::var("PROFILE").as_deref() == Ok("release");
+    let fixture = app_commands_fixture(
+        revision,
+        std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some(),
+        release,
+    )
+    .unwrap_or_else(|message| panic!("{KEY}: {message}"));
+    if fixture {
+        println!("cargo:rustc-cfg=app_commands_test_support");
+    }
+    // Integration tests run the same worker against fake Mail events on any host.
+    if fixture || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-cfg=mail_command_worker");
+    }
+    if !revision.is_empty() {
+        assert!(
+            revision != "app-commands-ci" || !release,
+            "{KEY}=app-commands-ci is for tests only and must not be used in a release build"
+        );
+        println!("cargo:rustc-cfg=app_commands_reviewed");
+    }
+}
+
+fn app_commands_fixture(
+    revision: &str,
+    test_support: bool,
+    release: bool,
+) -> Result<bool, &'static str> {
+    let fixture = test_support && !revision.trim().is_empty();
+    if fixture && release {
+        return Err("test-support cannot expose the app-commands fixture in a release build");
+    }
+    Ok(fixture)
 }
 
 fn bind_macos_ability_readers_review() {
@@ -300,7 +344,21 @@ fn check_ability_package_host_review(
 
 #[cfg(test)]
 mod tests {
+    use super::app_commands_fixture;
     use super::check_ability_package_host_review as check;
+
+    #[test]
+    fn app_commands_fixture_is_disabled_in_release() {
+        for revision in ["app-commands-ci", " arbitrary-review-revision "] {
+            assert!(
+                app_commands_fixture(revision, true, true).is_err(),
+                "release allowed the fixture with revision {revision:?}"
+            );
+            assert_eq!(app_commands_fixture(revision, true, false), Ok(true));
+            assert_eq!(app_commands_fixture(revision, false, true), Ok(false));
+        }
+        assert_eq!(app_commands_fixture(" \t", true, true), Ok(false));
+    }
 
     #[test]
     fn reviewed_ability_package_host_cannot_compile_test_support() {

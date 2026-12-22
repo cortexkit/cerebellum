@@ -73,6 +73,7 @@ fn bind_site_guard(
         agent_id: "fixture-ability-agent".into(),
         ability: "@fixture/read-test".into(),
         reach: Reach {
+            app_commands: vec![],
             apps: vec![],
             sites: vec![ORIGIN.into(), UNPICKED_SITE.into()],
             stores: vec![],

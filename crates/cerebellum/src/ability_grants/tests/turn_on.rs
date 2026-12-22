@@ -85,6 +85,8 @@ fn cingulate() -> Arc<ScriptedCingulate> {
         option_group: true,
         single_use: false,
         secret_use_approval: false,
+        transient_preview_once: false,
+        deny_revoke_check: false,
     }));
     service
 }
@@ -851,6 +853,7 @@ async fn unanswered_and_settled_offers_expire_on_separate_clocks() {
 #[tokio::test]
 async fn an_exclusive_option_must_be_the_only_pick_in_its_section() {
     let reach = crate::ability_grants::Reach {
+        app_commands: vec![],
         apps: vec![],
         sites: vec![],
         stores: vec![Token::Messages.as_str().into()],

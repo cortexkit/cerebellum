@@ -20,6 +20,7 @@ const ALL_PLATFORMS: [Platform; 3] = [Platform::MacOs, Platform::Windows, Platfo
 
 fn current(token: Token) -> Reach {
     Reach {
+        app_commands: vec![],
         apps: vec![],
         sites: vec![],
         stores: vec![token.as_str().into()],
@@ -373,6 +374,74 @@ fn ambiguous_or_unknown_private_names_refuse_the_whole_file_on_macos() {
     home.seed(&cases[2].1);
     let store = AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
     assert_unavailable(&store.snapshot(AGENT, CALENDAR).unwrap_err());
+}
+
+#[test]
+fn a_macos_file_keeps_private_messages_names_beside_a_command_permission() {
+    use cerebellum_core::format_floor::{read_floors, FORMAT_FLOOR_FILE};
+
+    let home = DataHome::new();
+    home.seed(EARLIER_MACOS);
+    let open = || AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
+    let command = super::app_commands::command_row();
+    let reach = current(Token::Messages);
+    let format = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap()["format"].clone();
+
+    // The command permission alone leaves the earlier Messages row as it was.
+    let store = open();
+    save(&store, command.clone());
+    let saved = fs::read(home.path()).unwrap();
+    assert_eq!(format(&saved), json!(2));
+    for row in rows_json(EARLIER_MACOS) {
+        assert!(rows_json(&saved).contains(&row), "changed: {row}");
+    }
+    let messages = open().snapshot(AGENT, MESSAGES).unwrap().row.unwrap();
+    assert!(!messages.covers(&reach, false));
+
+    // Picking Messages again in one batch with the command permission.
+    let picked = messages_row(&["all"]);
+    let grants = [picked.clone(), command.clone()].map(|row| {
+        let stamp = store.snapshot(AGENT, &row.ability).unwrap().stamp;
+        (row, stamp)
+    });
+    let changes = store
+        .commit_settings_grants(grants.into(), |_| true)
+        .unwrap();
+    assert_eq!(changes.unwrap().len(), 2);
+    let assert_private = |bytes: &[u8]| {
+        assert_eq!(
+            stored_names(bytes, AGENT, MESSAGES),
+            (
+                json!(["macos:messages.people/v1"]),
+                json!({"macos:messages.people/v1": ["all"]})
+            )
+        );
+    };
+    let saved = fs::read(home.path()).unwrap();
+    assert_eq!(format(&saved), json!(2));
+    assert_private(&saved);
+    let floor = home.path().with_file_name(FORMAT_FLOOR_FILE);
+    assert_eq!(read_floors(&floor).unwrap()["ability-grants"], 2);
+    let reopened = open();
+    let messages = reopened.snapshot(AGENT, MESSAGES).unwrap().row.unwrap();
+    assert_eq!(
+        messages
+            .allowed_reach(&reach, false)
+            .unwrap()
+            .store_ids(Token::Messages.as_str()),
+        Ok(&["all".to_owned()][..])
+    );
+    let mail = reopened.snapshot(AGENT, &command.ability).unwrap().row;
+    assert!(mail.unwrap().covers(&command.reach, true));
+
+    // Withdrawing the command permission writes format 1 again and keeps the
+    // Messages row under its private name.
+    assert!(reopened.revoke(AGENT, &command.ability).unwrap().is_some());
+    let saved = fs::read(home.path()).unwrap();
+    assert_eq!(format(&saved), json!(1));
+    assert_private(&saved);
+    let messages = open().snapshot(AGENT, MESSAGES).unwrap().row.unwrap();
+    assert!(messages.covers(&reach, false));
 }
 
 #[test]

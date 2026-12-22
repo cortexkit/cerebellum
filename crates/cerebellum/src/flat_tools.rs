@@ -2115,7 +2115,7 @@ mod tests {
             .register((PROBE_CHANNEL, PROBE_EPOCH, corr));
         let observation = crate::CallObservation::new();
         let (writer, mut frames) = tokio::sync::mpsc::channel(8);
-        crate::handle_tool_request(frame, &writer, planes, &observation)
+        crate::handle_tool_request(frame, &writer, planes, &observation, Default::default())
             .await
             .unwrap();
         let mut bodies = Vec::new();

@@ -83,7 +83,7 @@ pub const LIST_GRANTS: &str = "grants.list";
 /// only. Interim: to be replaced by a subscription to the harness module's
 /// turn-ended event, after which core's direct call goes away.
 pub const SESSION_TURN_ENDED: &str = "session.turn_ended";
-pub const OPERATIONS: [&str; 26] = [
+pub const OPERATIONS: [&str; 28] = [
     cortexkit_role_tool_display::DISPLAY_READ,
     crate::management_dispatch::ability_access::CHOICES,
     crate::management_dispatch::ability_access::GRANT,
@@ -110,6 +110,8 @@ pub const OPERATIONS: [&str; 26] = [
     crate::permissions::REVOKE,
     crate::private_content::QUERY,
     SESSION_TURN_ENDED,
+    crate::management_dispatch::email::SENDERS_LIST,
+    crate::management_dispatch::email::RULES_ADD,
 ];
 
 /// Receive-to-terminal bounds for a Management-surface method. Flat browser
@@ -495,10 +497,14 @@ impl TargetResolver for PlatformResolver {
 pub struct ManagementPlane {
     pub(crate) abilities: crate::ability::AbilityPlane,
     pub(crate) ability_grants: Option<Arc<crate::ability_grants::AbilityGrants>>,
+    pub(crate) email_rules: crate::email_rules::Store,
+    pub(crate) email_computer: OnceLock<crate::email_rules::ComputerReader>,
+    #[cfg(any(test, app_commands_test_support))]
+    pub(crate) email_fixture: crate::management_dispatch::email::Fixture,
     #[cfg(feature = "test-support")]
     pub(crate) ability_package_folder: Option<std::path::PathBuf>,
     ability_fleet_identity: OnceLock<FleetIdentity>,
-    #[cfg(test)]
+    #[cfg(any(test, app_commands_test_support))]
     pub(crate) ability_access_fixture: crate::management_dispatch::ability_access::Fixtures,
     unified_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
     /// The computer plane's app and takeover grants, and the questions out
@@ -854,10 +860,14 @@ impl ManagementPlane {
         Self {
             abilities: crate::ability::AbilityPlane::default(),
             ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
+            email_rules: crate::email_rules::Store::default(),
+            email_computer: OnceLock::new(),
+            #[cfg(any(test, app_commands_test_support))]
+            email_fixture: Default::default(),
             #[cfg(feature = "test-support")]
             ability_package_folder: None,
             ability_fleet_identity: OnceLock::new(),
-            #[cfg(test)]
+            #[cfg(any(test, app_commands_test_support))]
             ability_access_fixture: Default::default(),
             unified_grants: None,
             computer_grants,

@@ -19,7 +19,9 @@ cat > scripts/release-build.sh <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 source scripts/release/clean-env.sh
-if [[ ${1:-} == --readers-bound ]]; then echo no; printf '%s\n' "$RELEASE_SUCCESS_MARKER"; exit; fi
+if [[ ${1:-} == --readers-bound || ${1:-} == --app-commands-bound ]]; then
+  echo no; printf '%s\n' "$RELEASE_SUCCESS_MARKER"; exit
+fi
 if [[ $# == 3 && $1 == --check-format-floor ]]; then
   [[ -z ${FORMAT_VERSIONS_BIN+x} && $3 == /*/data ]]
   printf '{"supported":{"fixture":1},"floor_paths":{"fixture":"%s/format-floor.json"}}\n' "$3" |

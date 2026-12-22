@@ -388,6 +388,14 @@ if [[ $# == 1 && $1 == --readers-bound ]]; then
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi
+# Whether this build carries the Mail commands, for the scripts that sign
+# ck-cerebellum: only such a build is signed with the Apple Events
+# entitlement (scripts/release/signing-inputs.sh).
+if [[ $# == 1 && $1 == --app-commands-bound ]]; then
+  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-} ]]; then echo yes; else echo no; fi
+  printf '%s\n' "$RELEASE_SUCCESS_MARKER"
+  exit 0
+fi
 readers_bound=no
 [[ -z ${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION:-} ]] || readers_bound=yes
 
@@ -410,7 +418,7 @@ elif [[ $# == 2 && $1 == --output-dir ]]; then
     exit 1
   fi
 else
-  echo 'usage: release-build.sh --output-dir <empty directory> | --preflight | --readers-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
+  echo 'usage: release-build.sh --output-dir <empty directory> | --preflight | --readers-bound | --app-commands-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
   exit 1
 fi
 

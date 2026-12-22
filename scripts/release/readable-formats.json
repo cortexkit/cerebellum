@@ -1,5 +1,5 @@
 {
-  "ability-grants": 1,
+  "ability-grants": 2,
   "ability-install-applied": 1,
   "ability-install-pending": 1,
   "ability-install-withdrawn": 1,
@@ -15,6 +15,7 @@
   "cingulate-raised": 4,
   "computer-grants": 2,
   "computer-journal-entry": 4,
+  "email-rules": 1,
   "launch-attestation": 6,
   "launch-recovery-clear": 1,
   "open-app-launch-history": 1,

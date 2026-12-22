@@ -1,0 +1,248 @@
+//! Owns the guarded worker and audit lifetime for a host application command.
+
+use std::sync::Arc;
+
+use cerebellum_ability::{app_command::CommandArgs, package::CheckedCommand};
+use serde_json::{json, Value};
+use tokio::time::Instant;
+
+use crate::{ability_grants::InvocationGuard, call_context, CancelHandle, TerminalArbiter};
+
+use super::{audit_identity, refusal, Audit, Call, Failure};
+
+#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+pub(crate) mod mail;
+
+// Spawned tasks do not inherit task-locals. Pass the original arbiter so the
+// worker marks the dispatch witness that the keyed call record observes.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "Mail events run only on macOS")
+)]
+pub(crate) struct Context {
+    pub(crate) key: Option<String>,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) route: Option<Arc<cerebellum_core::dispatch::InFlightGuard>>,
+    pub(crate) cancel: Option<CancelHandle>,
+    pub(crate) request: (u16, u32, u64),
+    pub(crate) terminal: Arc<TerminalArbiter>,
+    pub(crate) guard: Arc<InvocationGuard>,
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    bind: mail::Bind,
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    commit: mail::Commit,
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    handoff: crate::mail_handoffs::Signal,
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    handoffs: Arc<crate::mail_handoffs::Registry>,
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    send: Option<mail::SendServices>,
+    /// Releasing the agent to another computer waits for this. The native Mail
+    /// work owns the context, so it is held after an early uncertain reply.
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    _running: crate::agent_data::released::Hold,
+    #[cfg(all(test, app_commands_reviewed))]
+    pub(crate) test_checks: mail::TestChecks,
+}
+
+#[cfg(any(test, app_commands_test_support))]
+pub(crate) type TestAdapter = Arc<
+    dyn Fn(
+            Context,
+            CommandArgs,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[allow(dead_code, reason = "Mail events run only on macOS")]
+pub(crate) enum Outcome {
+    Created,
+    Sent,
+    Uncertain,
+    Refused(&'static str),
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    DraftUncertain,
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    SendUncertain,
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    MailRefused(mail::Refusal),
+}
+
+impl Outcome {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Sent => "sent",
+            Self::Uncertain => "uncertain",
+            Self::Refused(code) => code,
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            Self::DraftUncertain | Self::SendUncertain => "uncertain",
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            Self::MailRefused(refusal) => refusal.code,
+        }
+    }
+
+    fn residual_message(&self) -> bool {
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        if let Self::MailRefused(refusal) = self {
+            return refusal.residual_message;
+        }
+        false
+    }
+
+    fn reply(self, recorded: bool) -> Result<Value, Failure> {
+        let code = self.code();
+        let (mut reply, refused) = match self {
+            Self::Refused(_) => (json!({"outcome": code}), true),
+            Self::Uncertain => (
+                json!({"result": {"status": code}, "effect_status": "effect_indeterminate"}),
+                false,
+            ),
+            Self::Created | Self::Sent => (json!({"result": {"status": code}}), false),
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            Self::DraftUncertain => (
+                json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": "A draft may exist in Apple Mail."}),
+                false,
+            ),
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            Self::SendUncertain => (
+                json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": "The email may have gone out from Apple Mail."}),
+                false,
+            ),
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            Self::MailRefused(refusal) => (refusal.reply(), true),
+        };
+        if !recorded {
+            reply["recorded"] = json!(false);
+        }
+        if refused {
+            Err(Failure::Reply(reply))
+        } else {
+            Ok(reply)
+        }
+    }
+}
+
+pub(super) async fn invoke(
+    call: &Call<'_>,
+    command: &CheckedCommand,
+    args: CommandArgs,
+    guard: &Arc<InvocationGuard>,
+    audit: &mut Audit,
+) -> Result<Value, Failure> {
+    if !crate::ability::app_commands_reviewed(call.planes.management.abilities.platform) {
+        guard.end("ability_unknown");
+        return Err(refusal("ability_unknown"));
+    }
+    if let Err(reason) = guard.check() {
+        guard.end(reason.code());
+        return Err(reason.into());
+    }
+    if !guard.reach().app_commands().is_ok_and(|commands| {
+        commands.iter().any(|granted| {
+            granted.operation == command.operation() && granted.matches(command.command())
+        })
+    }) {
+        guard.end("ability_out_of_reach");
+        return Err(refusal("ability_out_of_reach"));
+    }
+
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+        guard.end("internal_error");
+        refusal("internal_error")
+    })?;
+    #[cfg(any(test, app_commands_test_support))]
+    let fixture = &call.planes.management.ability_access_fixture;
+    #[cfg(test)]
+    if fixture.fail_app_command_spawn {
+        guard.end("internal_error");
+        return Err(refusal("internal_error"));
+    }
+    #[cfg(any(test, app_commands_test_support))]
+    let adapter = fixture.invoke_app_command.clone();
+
+    let h = &call.frame.header;
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    let send = matches!(&args, CommandArgs::MailSend(_)).then(|| mail::SendServices::new(call));
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    let review_id = send.as_ref().map(|send| Arc::clone(&send.review_id));
+    let context = Context {
+        key: call.ingress.key.map(str::to_owned),
+        deadline: call.deadline,
+        route: call_context::ROUTE_GUARD.try_with(Arc::clone).ok(),
+        cancel: call.cancel.clone(),
+        request: (h.channel, h.epoch, h.corr),
+        terminal: Arc::clone(&call.gate),
+        guard: Arc::clone(guard),
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        bind: mail::Bind::new(call),
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        commit: Default::default(),
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        handoff: Default::default(),
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        handoffs: Arc::clone(&call.planes.management.email_rules.handoffs),
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        send,
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        _running: call.planes.agent_data.extend_call(call.facts),
+        #[cfg(all(test, app_commands_reviewed))]
+        test_checks: Default::default(),
+    };
+    let browser = Arc::clone(&call.planes.browser);
+    let identity = audit_identity(call.facts);
+    let started = call.started;
+    let guard = Arc::clone(guard);
+    // Nothing awaitable separates the ownership transfer from spawning. Dropping
+    // the join handle then leaves the worker responsible for ending and auditing.
+    let handler_audit = Audit {
+        command: audit.command,
+        worker_owns: true,
+        stamp: audit.stamp,
+        ..Audit::default()
+    };
+    let worker_audit = std::mem::replace(audit, handler_audit);
+    let reply = runtime
+        .spawn(async move {
+            #[cfg(any(test, app_commands_test_support))]
+            let outcome = match adapter {
+                Some(adapter) => adapter(context, args).await,
+                None => run_adapter(context, args).await,
+            };
+            #[cfg(not(any(test, app_commands_test_support)))]
+            let outcome = run_adapter(context, args).await;
+            guard.end(outcome.code());
+            let worker_audit = Audit {
+                residual_message: outcome.residual_message(),
+                #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+                review_id: review_id.and_then(|id| id.get().cloned()),
+                ..worker_audit
+            };
+            let recorded = worker_audit
+                .record(&browser, identity, outcome.code(), started)
+                .await
+                .is_ok();
+            outcome.reply(recorded)
+        })
+        .await;
+    match reply {
+        Ok(reply) => reply,
+        // A failed worker cannot say a write never happened after it marked
+        // the witness. Report the unknown effect even without its audit row.
+        Err(_) if call.gate.witness.committed() => Outcome::Uncertain.reply(false),
+        Err(_) => Err(refusal("internal_error")),
+    }
+}
+
+async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {
+    #[cfg(target_os = "macos")]
+    {
+        match _args {
+            CommandArgs::MailCreateDraft(draft) => mail::native_draft(_context, draft).await,
+            CommandArgs::MailSend(draft) => mail::native_send(_context, draft).await,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    Outcome::Refused("internal_error")
+}

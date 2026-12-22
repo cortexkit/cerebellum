@@ -963,7 +963,7 @@ budget!(
     cortexkit_role_tool_display::DISPLAY_READ,
     [("catalog", 3_000, 1), ("lookup", GRANT_LOOKUP_MS, 1)]
 );
-use crate::management_dispatch::ability_access;
+use crate::management_dispatch::{ability_access, email};
 
 budget!(
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -1002,12 +1002,27 @@ budget!(
 );
 
 budget!(
+    MANAGEMENT_EMAIL_SENDERS_LIST,
+    email::SENDERS_LIST,
+    [("mail_accounts", 3_000, 1)]
+);
+budget!(
+    MANAGEMENT_EMAIL_RULES_ADD,
+    email::RULES_ADD,
+    [(
+        "validation_and_commit",
+        300_000 - ABILITY_GRANT_CONFIRM_MS - CALL_RECORD_BEGIN_MS,
+        1
+    )]
+);
+
+budget!(
     MANAGEMENT_DETECT_BROWSER,
     management::DETECT_BROWSER,
     [("detect", BROWSER_DETECT_MS, 1)]
 );
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 26] = [
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
@@ -1034,6 +1049,8 @@ pub const MANAGEMENT_ACTIONS: [ActionBudget; 26] = [
     MANAGEMENT_PERMISSIONS_REVOKE,
     MANAGEMENT_PRIVATE_CONTENT_QUERY,
     MANAGEMENT_SESSION_TURN_ENDED,
+    MANAGEMENT_EMAIL_SENDERS_LIST,
+    MANAGEMENT_EMAIL_RULES_ADD,
 ];
 const FLAT_MANAGEMENT_ACTIONS: [ActionBudget; 6] = [
     MANAGEMENT_OPEN_GRANT,
@@ -1196,7 +1213,7 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 26] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -1243,6 +1260,8 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 26] = [
     management_limits(MANAGEMENT_PERMISSIONS_REVOKE, 0, 0),
     management_limits(MANAGEMENT_PRIVATE_CONTENT_QUERY, 0, 0),
     management_limits(MANAGEMENT_SESSION_TURN_ENDED, 0, 0),
+    management_limits(MANAGEMENT_EMAIL_SENDERS_LIST, 0, 0),
+    management_limits(MANAGEMENT_EMAIL_RULES_ADD, 0, ABILITY_GRANT_CONFIRM_MS),
 ];
 
 #[cfg(test)]
@@ -1609,6 +1628,8 @@ mod tests {
             (MANAGEMENT_ABILITY_ACCESS_GET, STORE_MS),
             (MANAGEMENT_ABILITY_ACCESS_LIST, STORE_MS),
             (MANAGEMENT_ABILITY_ACCESS_GUIDES, STORE_MS),
+            (MANAGEMENT_EMAIL_SENDERS_LIST, 3_000),
+            (MANAGEMENT_EMAIL_RULES_ADD, 10_000 - CALL_RECORD_BEGIN_MS),
         ];
         assert_eq!(expected.len(), MANAGEMENT_ACTIONS.len());
         for (budget, total) in expected {
@@ -1834,6 +1855,8 @@ mod tests {
             (ability_access::GET, 0, 0),
             (ability_access::LIST, 0, 0),
             (ability_access::GUIDES, 0, 0),
+            (email::SENDERS_LIST, 0, 0),
+            (email::RULES_ADD, 0, 290_000),
         ];
         assert_eq!(expected.len(), management::OPERATIONS.len());
         assert_eq!(

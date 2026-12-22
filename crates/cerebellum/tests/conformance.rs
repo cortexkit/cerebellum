@@ -964,39 +964,43 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
     else {
         panic!("a real subc catalogue must carry cerebellum's management surface");
     };
+    let mut expected = vec![
+        cortexkit_role_tool_display::DISPLAY_READ,
+        "ability_access.choices",
+        "ability_access.grant",
+        "ability_access.revoke",
+        "ability_access.get",
+        "ability_access.list",
+        "ability_access.guides",
+        "grants.would_ask",
+        "computer.open_target",
+        "computer.list_app_grants",
+        "computer.revoke_app_grant",
+        "browser.open_grant",
+        "browser.import_login",
+        "browser.present",
+        "browser.resume",
+        "browser.rebind_profile_root",
+        "browser.capture_login",
+        "browser.clear_launch_recovery",
+        "browser.detect",
+        "browser.revoke_access",
+        "browser.revoke_grant",
+        "grants.list",
+        "permissions.list",
+        "permissions.revoke",
+        "private_content.query",
+        "session.turn_ended",
+    ];
+    if cfg!(all(target_os = "macos", app_commands_reviewed)) {
+        expected.extend(["email_senders.list", "email_rules.add"]);
+    }
     assert_eq!(
         operations
             .iter()
             .map(|operation| operation.name.as_str())
             .collect::<Vec<_>>(),
-        [
-            cortexkit_role_tool_display::DISPLAY_READ,
-            "ability_access.choices",
-            "ability_access.grant",
-            "ability_access.revoke",
-            "ability_access.get",
-            "ability_access.list",
-            "ability_access.guides",
-            "grants.would_ask",
-            "computer.open_target",
-            "computer.list_app_grants",
-            "computer.revoke_app_grant",
-            "browser.open_grant",
-            "browser.import_login",
-            "browser.present",
-            "browser.resume",
-            "browser.rebind_profile_root",
-            "browser.capture_login",
-            "browser.clear_launch_recovery",
-            "browser.detect",
-            "browser.revoke_access",
-            "browser.revoke_grant",
-            "grants.list",
-            "permissions.list",
-            "permissions.revoke",
-            "private_content.query",
-            "session.turn_ended",
-        ]
+        expected
     );
 
     let Some(tools) = entry.roles.iter().find_map(|role| match role {

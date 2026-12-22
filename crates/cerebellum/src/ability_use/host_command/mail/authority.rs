@@ -1,0 +1,274 @@
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+use tokio::time::{timeout_at, Instant};
+
+use crate::{
+    email_rules::matching::SendHandoff, mail_handoffs::Token, terminal_arbiter::MutationDenied,
+    AcceptedBindFacts, RouteBindings, TerminalArbiter, TerminalCause,
+};
+
+use super::{super::Context, Refusal};
+
+/// Bind the exact admitted route, not another route with the same agent or session.
+/// The request identity and validated key stay with this invocation.
+pub(in super::super) struct Bind {
+    routes: Arc<RouteBindings>,
+    sequence: Option<u64>,
+    facts: AcceptedBindFacts,
+}
+
+impl Bind {
+    pub(in super::super) fn new(call: &super::super::Call<'_>) -> Self {
+        Self {
+            routes: Arc::clone(&call.planes.routes),
+            sequence: call
+                .planes
+                .routes
+                .bind_sequence(call.frame.header.channel, call.frame.header.epoch),
+            facts: call.facts.clone(),
+        }
+    }
+
+    fn present(&self, channel: u16, epoch: u32) -> bool {
+        self.routes.get(channel, epoch).is_some_and(|mut current| {
+            // These are per-request annotations, not authority from route.bind.
+            current.identity.witness = self.facts.identity.witness.clone();
+            current.identity.origin = self.facts.identity.origin.clone();
+            current == self.facts
+        }) && self.sequence.is_some()
+            && self.routes.bind_sequence(channel, epoch) == self.sequence
+    }
+}
+
+impl Context {
+    pub(super) fn check_pre_make(&self) -> Result<(), Refusal> {
+        self.check_running()?;
+        self.check_bind()
+    }
+
+    fn check_bind(&self) -> Result<(), Refusal> {
+        if self.route.is_none() || !self.bind.present(self.request.0, self.request.1) {
+            return Err(Refusal::new("withdrawn"));
+        }
+        Ok(())
+    }
+
+    /// Also refuse once the ability is off, so building a message stops at the
+    /// next event after a withdrawal.
+    pub(super) fn check_before_write(&self) -> Result<(), Refusal> {
+        self.check_running()?;
+        self.guard
+            .check_grant()
+            .map_err(|_| Refusal::new("withdrawn"))
+    }
+
+    pub(super) fn check_running(&self) -> Result<(), Refusal> {
+        if self.terminal.request_identity() != self.request {
+            return Err(Refusal::new("withdrawn"));
+        }
+        match self.terminal.stop_cause() {
+            Some(TerminalCause::Deadline) => return Err(Refusal::new("expired")),
+            Some(TerminalCause::RouteClosed) => return Err(Refusal::new("withdrawn")),
+            Some(_) => return Err(Refusal::new("cancelled")),
+            None => {}
+        }
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(crate::CancelHandle::is_cancelled)
+        {
+            return Err(Refusal::new("cancelled"));
+        }
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(Refusal::new("expired"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(in super::super) struct Commit {
+    claimed: AtomicBool,
+}
+
+pub(super) struct MarkedCommit(Arc<TerminalArbiter>);
+pub(super) struct AuthorizedCommit(Arc<Context>);
+pub(super) struct IssueCommit(Arc<Context>);
+
+impl Commit {
+    pub(super) async fn mark(
+        &self,
+        context: &Arc<Context>,
+        cutoff: Instant,
+        check_sender: impl FnOnce() -> Result<(), Refusal>,
+    ) -> Result<MarkedCommit, Refusal> {
+        self.check_call(context, cutoff).await?;
+        check_sender()?;
+        self.claim_and_mark(context, cutoff, || Ok(())).await
+    }
+
+    pub(super) async fn check_call(
+        &self,
+        context: &Arc<Context>,
+        cutoff: Instant,
+    ) -> Result<(), Refusal> {
+        if self.claimed.load(Ordering::Acquire) {
+            return Err(Refusal::new("cancelled"));
+        }
+        let before = Arc::clone(context);
+        bounded_read(cutoff, move || {
+            #[cfg(all(test, app_commands_reviewed))]
+            if let Some(hook) = &before.test_checks.read_grant {
+                hook();
+            }
+            before
+                .guard
+                .check_grant()
+                .map_err(|_| Refusal::new("withdrawn"))?;
+            before.check_bind()
+        })
+        .await?;
+        context.check_running()
+    }
+
+    pub(super) async fn claim_and_mark(
+        &self,
+        context: &Arc<Context>,
+        cutoff: Instant,
+        check_at_mark: impl FnOnce() -> Result<(), Refusal>,
+    ) -> Result<MarkedCommit, Refusal> {
+        if self.claimed.swap(true, Ordering::AcqRel) {
+            return Err(Refusal::new("cancelled"));
+        }
+        let terminal = Arc::clone(&context.terminal);
+        #[cfg(all(test, app_commands_reviewed))]
+        let before_mark_check = context.test_checks.before_mark_check.clone();
+        let checked = bounded_read(cutoff, move || {
+            #[cfg(all(test, app_commands_reviewed))]
+            if let Some(hook) = before_mark_check {
+                hook();
+            }
+            check_cutoff(cutoff)?;
+            Ok(terminal.check_mutation(cutoff))
+        })
+        .await?;
+        #[cfg(all(test, app_commands_reviewed))]
+        if let Some(hook) = &context.test_checks.after_mark_check {
+            hook();
+        }
+        context.check_running()?;
+        check_at_mark()?;
+        let mark = MarkedCommit(Arc::clone(&context.terminal));
+        if let Err(cause) = checked.begin_mutation_checked(cutoff) {
+            check_cutoff(cutoff)?;
+            context.check_running()?;
+            return Err(mark_failure(cause));
+        }
+        Ok(mark)
+    }
+}
+
+impl MarkedCommit {
+    pub(super) async fn recheck_grants(
+        self,
+        context: &Arc<Context>,
+        cutoff: Instant,
+    ) -> Result<AuthorizedCommit, Refusal> {
+        let context = Arc::clone(context);
+        bounded_read(cutoff, move || {
+            #[cfg(all(test, app_commands_reviewed))]
+            if let Some(hook) = &context.test_checks.after_mark {
+                hook();
+            }
+            // After the mark, cancellation cannot invalidate the grant snapshot.
+            if !self.0.gate.ordinary_grants_live() || context.guard.check_grant().is_err() {
+                return Err(Refusal::new("withdrawn"));
+            }
+            Ok(AuthorizedCommit(context))
+        })
+        .await
+    }
+}
+
+impl AuthorizedCommit {
+    pub(super) async fn prepare_issue(self, cutoff: Instant) -> Result<IssueCommit, Refusal> {
+        bounded_read(cutoff, move || {
+            self.0
+                .guard
+                .check_grant()
+                .map_err(|_| Refusal::new("withdrawn"))?;
+            Ok(IssueCommit(self.0))
+        })
+        .await
+    }
+}
+
+impl IssueCommit {
+    pub(super) fn issue(
+        self,
+        cutoff: Instant,
+        send: Option<SendHandoff>,
+    ) -> Result<Token, Refusal> {
+        self.0
+            .guard
+            .with_checked_grant(|agent| {
+                check_cutoff(cutoff)?;
+                self.0.terminal.witness.mark_committed();
+                Ok(self
+                    .0
+                    .handoffs
+                    .register(agent, self.0.handoff.clone(), send))
+            })
+            .map_err(|_| Refusal::new("withdrawn"))?
+    }
+}
+
+fn mark_failure(cause: MutationDenied) -> Refusal {
+    Refusal::new(match cause {
+        MutationDenied::OrdinaryGrant | MutationDenied::Invocation => "withdrawn",
+        MutationDenied::Desk | MutationDenied::Stopped => "cancelled",
+    })
+}
+
+fn check_cutoff(cutoff: Instant) -> Result<(), Refusal> {
+    if Instant::now() >= cutoff {
+        Err(Refusal::new("expired"))
+    } else {
+        Ok(())
+    }
+}
+
+async fn bounded_read<T: Send + 'static>(
+    cutoff: Instant,
+    read: impl FnOnce() -> Result<T, Refusal> + Send + 'static,
+) -> Result<T, Refusal> {
+    check_cutoff(cutoff)?;
+    // A timed-out read can finish on the blocking pool, but it never owns the
+    // message or the right to take the mark. The caller can delete immediately.
+    let mut read = tokio::task::spawn_blocking(move || {
+        check_cutoff(cutoff)?;
+        read()
+    });
+    match timeout_at(cutoff, &mut read).await {
+        Ok(result) => {
+            check_cutoff(cutoff)?;
+            result.map_err(|_| Refusal::new("internal_error"))?
+        }
+        Err(_) => {
+            read.abort();
+            Err(Refusal::new("expired"))
+        }
+    }
+}
+
+#[cfg(all(test, app_commands_reviewed))]
+#[derive(Clone, Default)]
+pub(crate) struct TestChecks {
+    pub(crate) read_grant: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) before_mark_check: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) after_mark_check: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) after_mark: Option<Arc<dyn Fn() + Send + Sync>>,
+}

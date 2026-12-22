@@ -4,7 +4,7 @@
 # Every case runs the gate with XDG_DATA_HOME pointed at a scratch data home,
 # so the floors it reads are the scratch ones -- located by the module's own
 # resolver, as they would be in production -- and never the operator's. The
-# refusing cases are built from what THIS tree reports it can read, one
+# general refusing cases are built from what THIS tree reports it can read, one
 # version above it, so they keep meaning "a floor this build falls short of"
 # as the formats move.
 set -euo pipefail
@@ -136,6 +136,16 @@ expect "the refusal names the floor file it came from" 1 "$home" \
 new_data_home
 floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{first: supported[first] + 1}'
 expect "a journal floor one version above the build refuses" 1 "$home" "  $first: on disk at version"
+
+new_data_home
+floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{"ability-grants": 1}'
+older_format=ability-grants
+expect "an ability-grants version 1 reader passes before the floor is raised" 0 "$home"
+floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{"ability-grants": 2}'
+expect "an ability-grants version 1 reader is refused once the floor is raised" 1 "$home" \
+  "ability-grants: on disk at version 2, this build reads up to 1"
+older_format=""
+expect "the current ability-grants reader passes with a version 2 floor" 0 "$home"
 
 new_data_home
 floor "$home/cortexkit/cerebellum/journal/format-floor.json" '{"open-app-launch-history": 1}'

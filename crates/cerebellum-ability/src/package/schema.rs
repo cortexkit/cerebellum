@@ -7,13 +7,54 @@ use crate::{
     schema::{validate_shape, CheckedSchema},
 };
 
-use super::{invalid, members::contains_control, pointer, PackageError, PackageReason::*};
+use super::{contains_control, invalid, pointer, PackageError, PackageReason::*};
 
 const MAX_DEPTH: usize = 16;
 const MAX_BRANCHES: usize = 8;
 const MAX_UNIQUE_ITEMS: u64 = 1000;
 
 type Node = Map<String, Value>;
+
+pub(super) enum Keyword {
+    Type,
+    Annotation,
+    Default,
+    Enum,
+    Properties,
+    Required,
+    AdditionalProperties,
+    Items,
+    UniqueItems,
+    ItemLimit,
+    StringLimit,
+    Format,
+    IntegerLimit,
+    AnyOf,
+}
+
+impl Keyword {
+    pub(super) fn parse(key: &str) -> Option<Self> {
+        Some(match key {
+            "type" => Self::Type,
+            "title" | "description" => Self::Annotation,
+            "default" => Self::Default,
+            "enum" => Self::Enum,
+            "properties" => Self::Properties,
+            "required" => Self::Required,
+            "additionalProperties" => Self::AdditionalProperties,
+            "items" => Self::Items,
+            "uniqueItems" => Self::UniqueItems,
+            "minItems" | "maxItems" => Self::ItemLimit,
+            "minLength" | "maxLength" | "x-maxUtf8Bytes" | "x-maxSerializedBytes" => {
+                Self::StringLimit
+            }
+            "format" => Self::Format,
+            "minimum" | "maximum" => Self::IntegerLimit,
+            "anyOf" => Self::AnyOf,
+            _ => return None,
+        })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Location {
@@ -91,9 +132,12 @@ impl<'a> Defaults<'a> {
             let anyof_field = pointer(field, "anyOf");
             let Some(branches) = branches.filter(|_| {
                 !inside_anyof
-                    && node
-                        .keys()
-                        .all(|key| matches!(key.as_str(), "anyOf" | "title" | "description"))
+                    && node.keys().all(|key| {
+                        matches!(
+                            Keyword::parse(key),
+                            Some(Keyword::AnyOf | Keyword::Annotation)
+                        )
+                    })
             }) else {
                 return Err(invalid(anyof_field, SchemaAnyOf));
             };
@@ -216,6 +260,8 @@ fn keyword_error(node: &Node, field: &str, key: &str) -> PackageError {
 }
 
 fn check_keywords(node: &Node, field: &str, kind: Kind) -> Result<(), PackageError> {
+    use Keyword::*;
+
     if let Some(unique) = node.get("uniqueItems") {
         if kind != Kind::Array
             || !unique.is_boolean()
@@ -228,17 +274,15 @@ fn check_keywords(node: &Node, field: &str, kind: Kind) -> Result<(), PackageErr
         }
     }
     for (key, value) in node {
-        let valid = match (kind, key.as_str()) {
-            (_, "type" | "title" | "description" | "default" | "enum") => true,
-            (Kind::Object, "properties" | "required" | "additionalProperties") => true,
-            (Kind::Array, "items" | "uniqueItems") => true,
-            (Kind::Array, "minItems" | "maxItems")
-            | (
-                Kind::String,
-                "minLength" | "maxLength" | "x-maxUtf8Bytes" | "x-maxSerializedBytes",
-            ) => value.as_u64().is_some(),
-            (Kind::String, "format") => value == "date",
-            (Kind::Integer, "minimum" | "maximum") => value.as_i64().is_some(),
+        let valid = match (kind, Keyword::parse(key)) {
+            (_, Some(Type | Annotation | Default | Enum)) => true,
+            (Kind::Object, Some(Properties | Required | AdditionalProperties)) => true,
+            (Kind::Array, Some(Items | UniqueItems)) => true,
+            (Kind::Array, Some(ItemLimit)) | (Kind::String, Some(StringLimit)) => {
+                value.as_u64().is_some()
+            }
+            (Kind::String, Some(Format)) => value == "date",
+            (Kind::Integer, Some(IntegerLimit)) => value.as_i64().is_some(),
             _ => false,
         };
         if !valid {

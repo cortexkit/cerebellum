@@ -3,13 +3,13 @@
 use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use cerebellum_ability::{
-    canonical::canonical_json_bytes, label::is_label, page::ScopeChoice, scope::MAX_BOUND_IDS,
-    Platform, Token,
+    app_command::AppCommand, canonical::canonical_json_bytes, label::is_label, page::ScopeChoice,
+    scope::MAX_BOUND_IDS, Platform, Token,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{card_text, card_text::SectionKind, scope_keys, Reach};
+use super::{card_text, card_text::SectionKind, scope_keys, AppCommandReach, Reach};
 use crate::{
     cingulate_client::desk::DeskSession, terminal_arbiter::TerminalArbiter, AcceptedBindFacts,
     Planes,
@@ -117,6 +117,7 @@ pub enum Target {
     App(String),
     Site(String),
     Store { token: Token, id: String },
+    AppCommand(AppCommandReach),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -326,6 +327,9 @@ impl Sections {
         let (key, kind, max) = match section_kind {
             SectionKind::Apps => ("apps", "ability.apps".into(), options.len()),
             SectionKind::Sites => ("sites", "ability.sites".into(), options.len()),
+            SectionKind::AppCommands => {
+                ("app_commands", "ability.app_commands".into(), options.len())
+            }
             SectionKind::Store(token) => {
                 let key = token.info().scope_key;
                 (
@@ -505,6 +509,35 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                 "choice_id_collision",
             ));
         }
+    }
+    let mut commands = Vec::new();
+    for declaration in &reach.app_commands {
+        let Some(command) = AppCommand::ALL
+            .into_iter()
+            .find(|&command| platform == Platform::MacOs && declaration.matches(command))
+        else {
+            return Err(PickError::NothingToPick);
+        };
+        let label = match command {
+            AppCommand::MailCreateDraft => "Create a draft email in Mail",
+            AppCommand::MailSend => "Send an email in Mail",
+        };
+        commands.push((
+            PickOption {
+                id: command.spec().command.into(),
+                label: label.into(),
+                detail: None,
+            },
+            Target::AppCommand(declaration.clone()),
+        ));
+    }
+    // Commands are granted all or none: a saved row records the whole reach.
+    let shape = SectionShape {
+        min: commands.len(),
+        ..SectionShape::default()
+    };
+    if !sections.add(SectionKind::AppCommands, shape, commands.into_iter()) {
+        return Err(PickError::NothingToPick);
     }
     sections.finish()
 }

@@ -8,7 +8,10 @@ mod packaged;
 use std::{collections::BTreeMap, sync::Arc};
 
 use cerebellum_ability::{
-    package::{builtin_manifest, parse_builtin, Package, PackageError},
+    package::{
+        builtin_guide, builtin_mail_drafts_manifest, builtin_manifest, parse_builtin, Package,
+        PackageError,
+    },
     Platform,
 };
 use cerebellum_core::identity::{PairedBind, PairedDevice};
@@ -22,6 +25,7 @@ use crate::ability_grants::{
     turn_on::AbilityVersion,
     AbilityGrants, AccessState, GrantRow, NamedResolution, Snapshot, StoreError,
 };
+use crate::mail_handoffs::Settlement;
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface, TerminalArbiter};
 
 pub(crate) use listing::{listed_abilities, ListView};
@@ -64,7 +68,9 @@ pub(crate) fn dispatch_before_session(frame: &Frame, facts: &AcceptedBindFacts) 
                 .ok()
                 .is_some_and(|body| {
                     body["method"].as_str().is_some_and(|method| {
-                        is_operation(method) || method == crate::management::DETECT_BROWSER
+                        is_operation(method)
+                            || super::email::is_operation(method)
+                            || method == crate::management::DETECT_BROWSER
                     })
                 }))
 }
@@ -127,6 +133,10 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
     } else {
         None
     }
+}
+
+pub(super) fn admits_settings_write(facts: &AcceptedBindFacts) -> bool {
+    admit(facts, GRANT).is_some()
 }
 
 struct Params<'a> {
@@ -316,9 +326,26 @@ fn ability_name_parts(ability: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn builtins(platform: Platform) -> impl Iterator<Item = Package> {
-    platform.tokens().iter().map(|&token| {
-        parse_builtin(builtin_manifest(token)).expect("the compiled-in ability manifest is valid")
-    })
+    builtins_with_guides(platform).map(|(package, _)| package)
+}
+
+fn builtins_with_guides(platform: Platform) -> impl Iterator<Item = (Package, &'static str)> {
+    platform
+        .tokens()
+        .iter()
+        .map(|&token| (builtin_manifest(token), builtin_guide(token)))
+        .chain(crate::ability::app_commands_reviewed(platform).then(|| {
+            (
+                builtin_mail_drafts_manifest(),
+                include_str!("ability_access/mail_drafts.md"),
+            )
+        }))
+        .map(|(manifest, guide)| {
+            (
+                parse_builtin(manifest).expect("the compiled-in ability manifest is valid"),
+                guide,
+            )
+        })
 }
 
 pub(crate) enum ResolvedPackage {
@@ -421,6 +448,7 @@ fn surviving_ids(offer: &OfferedPicks, row: &GrantRow, version: &AbilityVersion)
             .filter(|option| match offer.target(section.key, &option.id) {
                 Some(Target::App(app)) => picks.apps.contains(app),
                 Some(Target::Site(site)) => picks.sites.contains(site),
+                Some(Target::AppCommand(command)) => row.reach.app_commands.contains(command),
                 Some(Target::Store { token, id }) => picks
                     .stores
                     .get(token.as_str())
@@ -559,26 +587,62 @@ async fn dispatch(
     // The store owns and invalidates its pending turn-on offers under the lock.
     let invalidate_external = |_: &str| Default::default();
     if method == REVOKE {
-        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-        if let Some(catalog) = catalog {
-            if catalog.installed(params.ability) {
-                if let Some(change) = store.revoke(params.agent_id, params.ability)? {
+        let capture_mail = || {
+            (params.ability == crate::ability::MAIL_DRAFTS).then(|| {
+                planes
+                    .management
+                    .email_rules
+                    .handoffs
+                    .for_agent(params.agent_id)
+            })
+        };
+        let (owed, drain) = {
+            let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+            if let Some(catalog) = catalog.filter(|catalog| catalog.installed(params.ability)) {
+                let (change, drain) =
+                    store.revoke_then(params.agent_id, params.ability, capture_mail)?;
+                if let Some(change) = change {
                     if change.row_removed {
                         publish(change);
                         catalog.revoked(params.agent_id, params.ability)?;
                     }
                 }
-                return Ok(Some(json!({"result": {"state": "none"}})));
+                (None, drain)
+            } else {
+                store.revoke_named_then(
+                    params.agent_id,
+                    params.ability,
+                    || resolve_local(planes, params.ability),
+                    invalidate_external,
+                    publish,
+                    capture_mail,
+                )?
+            }
+        };
+        if let Some(drain) = drain {
+            // A repeat withdrawal may never come, and this request may end
+            // during its wait, so the notice also has its own unbounded wait.
+            // It only publishes the notice; it confirms nothing.
+            if let (Some(owed), Some(returned)) = (&owed, drain.returned()) {
+                let (store, owed) = (Arc::clone(store), owed.clone());
+                let calls = Arc::clone(&planes.calls);
+                tokio::spawn(async move {
+                    returned.await;
+                    if let Ok(Some(change)) = store.claim_notice(owed) {
+                        calls.events.ability_access_changed(change);
+                    }
+                });
+            }
+            if drain.wait().await == Settlement::Unsettled {
+                return Ok(Some(crate::mail_handoffs::unconfirmed_reply()));
             }
         }
-        let state = store.revoke_named(
-            params.agent_id,
-            params.ability,
-            || resolve_local(planes, params.ability),
-            invalidate_external,
-            publish,
-        )?;
-        return Ok(Some(json!({"result": {"state": state.as_str()}})));
+        if let Some(owed) = owed {
+            store.claim_notice(owed)?.into_iter().for_each(publish);
+        }
+        return Ok(Some(
+            json!({"result": {"state": AccessState::None.as_str()}}),
+        ));
     }
 
     let (resolved, grant) =
@@ -673,6 +737,12 @@ fn resolve_named(
     agent_id: &str,
     ability: &str,
 ) -> Result<Result<(ResolvedPackage, Snapshot), Value>, StoreError> {
+    // Answer before the store looks for the package: a build that hides the
+    // ability doesn't resolve it, and a missing package deletes its grants.
+    if crate::ability::app_command_ability_hidden(planes.management.abilities.platform, ability) {
+        store.check_usable()?;
+        return Ok(Err(refusal("ability_unknown")));
+    }
     let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
     Ok(
         match store.resolve_named(
@@ -700,11 +770,16 @@ fn catalog_refusal(code: &str) -> Value {
 #[cfg(test)]
 type TestResolver = Box<dyn Fn(&str) -> Option<Package> + Send + Sync>;
 
-#[cfg(test)]
+#[cfg(any(test, app_commands_test_support))]
 #[derive(Default)]
 pub(crate) struct Fixtures {
+    #[cfg(test)]
     resolve: Option<TestResolver>,
+    #[cfg(test)]
     before_grant_commit: Option<crate::RouteTestHandler>,
+    pub(crate) invoke_app_command: Option<crate::ability_use::host_command::TestAdapter>,
+    #[cfg(test)]
+    pub(crate) fail_app_command_spawn: bool,
 }
 
 #[cfg(test)]

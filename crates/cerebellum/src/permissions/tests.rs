@@ -4,6 +4,7 @@ use crate::agent_grants::{
     InMemoryAgentGrantStorage, LegacyGrantSource,
 };
 use crate::browser_standing_grants::WallClock;
+use crate::email_rules::DenialCheck;
 use crate::test_support::HANG_GUARD;
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
 use std::sync::{
@@ -14,6 +15,7 @@ use subc_protocol::{FrameType, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
 mod durable;
+mod email_rules;
 mod labels;
 mod retained;
 mod routes;
@@ -786,8 +788,8 @@ async fn provider_does_not_report_finished_work_as_stopping_after_a_slow_revoke(
     );
 }
 
-#[test]
-fn timestamped_revoke_ignores_request_time_from_another_clock() {
+#[tokio::test]
+async fn timestamped_revoke_ignores_request_time_from_another_clock() {
     let original = corpus_rows().remove(0);
     let id = original.id.clone();
     let requested = NOW - 10;
@@ -800,12 +802,16 @@ fn timestamped_revoke_ignores_request_time_from_another_clock() {
     upgraded.card_ref = Some("upgrade-answer".into());
     assert_eq!(store.upsert(upgraded.clone(), NOW).unwrap(), id);
     assert_eq!(
-        revoke(&planes, &id, Some(requested)).unwrap(),
+        revoke(&planes, &id, Some(requested), DenialCheck::Absent)
+            .await
+            .unwrap(),
         (RevokeOutcome::Revoked, false)
     );
     assert!(store.live_rows(None, NOW).unwrap().is_empty());
     assert_eq!(
-        revoke(&planes, &id, Some(requested)).unwrap(),
+        revoke(&planes, &id, Some(requested), DenialCheck::Absent)
+            .await
+            .unwrap(),
         (RevokeOutcome::NotFound, false)
     );
 
@@ -814,7 +820,9 @@ fn timestamped_revoke_ignores_request_time_from_another_clock() {
     upgraded.granted_at_ms = requested + 1;
     assert_eq!(store.upsert(upgraded, NOW).unwrap(), id);
     assert_eq!(
-        revoke(&planes, &id, Some(requested)).unwrap(),
+        revoke(&planes, &id, Some(requested), DenialCheck::Absent)
+            .await
+            .unwrap(),
         (RevokeOutcome::Revoked, false)
     );
     assert!(store.live_rows(None, NOW).unwrap().is_empty());

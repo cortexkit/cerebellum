@@ -124,6 +124,7 @@ fn no_ability_never_yields_an_empty_success_section() {
 #[test]
 fn missing_display_title_uses_package_name() {
     let reach = Reach {
+        app_commands: vec![],
         apps: vec![],
         sites: vec![],
         stores: vec!["cap/mail.read@1".into()],

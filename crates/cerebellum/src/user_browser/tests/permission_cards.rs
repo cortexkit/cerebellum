@@ -1201,9 +1201,15 @@ async fn detached_all_sites_answer_cannot_renew_or_restore_a_revoked_row() {
         let requested = store.now_ms() + 1;
         if revoke_first {
             assert_eq!(
-                crate::permissions::revoke(&fixture.planes, &before[0].id, Some(requested))
-                    .unwrap()
-                    .0,
+                crate::permissions::revoke(
+                    &fixture.planes,
+                    &before[0].id,
+                    Some(requested),
+                    crate::email_rules::DenialCheck::Absent,
+                )
+                .await
+                .unwrap()
+                .0,
                 crate::permissions::RevokeOutcome::Revoked
             );
         }
@@ -1379,6 +1385,8 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         secret_use_approval: true,
         card_picks: false,
         card_presence: false,
+        transient_preview_once: false,
+        deny_revoke_check: false,
         answer_uptime: false,
     }));
     fixture
