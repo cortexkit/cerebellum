@@ -46,7 +46,7 @@ fn rule(row: &OptIn, id: &str) -> Rule {
     }
 }
 
-fn example() -> Image {
+pub(super) fn example() -> Image {
     let opt_in = opt_in("head", 12);
     Image {
         highest_generation: 19,
@@ -55,7 +55,7 @@ fn example() -> Image {
     }
 }
 
-fn publish_test(path: &Path, image: &Image) {
+pub(super) fn publish_test(path: &Path, image: &Image) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, image.encode().unwrap()).unwrap();
 }
@@ -310,7 +310,10 @@ fn failed_cleanup_fences_new_authority_until_recovery_is_durable() {
     let mut store = Storage::new(&scratch);
     let before = store.load(|| true);
     store.fault = Some((Step::Cleanup, Phase::Sync));
-    assert_eq!(store.save(&before, example()), Err(SaveError::Unconfirmed));
+    assert!(matches!(
+        store.save(&before, example()),
+        Err(SaveError::Unconfirmed)
+    ));
     assert!(!store.pending.exists());
     store.fault = Some((Step::Recheck, Phase::Sync));
     assert!(matches!(store.load(|| true), Snapshot::Recovering));
@@ -355,7 +358,7 @@ fn missing_or_unreadable_images_distinguish_loss_from_a_new_store() {
         store.load(|| true),
         Snapshot::Unreadable { newer: false }
     ));
-    store.empty().unwrap();
+    store.empty(|| {}).unwrap();
     assert_eq!(
         fs::read(store.floor.path().unwrap()).unwrap(),
         b"broken floor"
@@ -374,12 +377,12 @@ fn empty_replaces_the_primary_before_removing_an_unreadable_pending_image() {
     store.save(&fresh, example()).unwrap();
     fs::write(&store.pending, b"broken pending").unwrap();
     store.fault = Some((Step::Final, Phase::Before));
-    assert_eq!(store.empty(), Err(SaveError::Unavailable));
+    assert!(matches!(store.empty(|| {}), Err(SaveError::Unavailable)));
     assert_eq!(fs::read(&store.path).unwrap(), example().encode().unwrap());
     assert_eq!(fs::read(&store.pending).unwrap(), b"broken pending");
 
     store.fault = Some((Step::Cleanup, Phase::Before));
-    assert_eq!(store.empty(), Err(SaveError::Unconfirmed));
+    assert!(matches!(store.empty(|| {}), Err(SaveError::Unconfirmed)));
     let empty = Image {
         highest_generation: 19,
         ..Image::default()
@@ -388,7 +391,11 @@ fn empty_replaces_the_primary_before_removing_an_unreadable_pending_image() {
     assert_eq!(fs::read(&store.pending).unwrap(), b"broken pending");
 
     let mut reopened = Storage::new(&scratch);
-    reopened.empty().unwrap();
+    assert!(matches!(
+        reopened.load(|| true),
+        Snapshot::Unreadable { newer: false }
+    ));
+    reopened.empty(|| {}).unwrap();
     assert!(!reopened.pending.exists());
     assert!(usable(reopened.load(|| true)) == empty);
 }
@@ -411,7 +418,7 @@ fn a_failed_read_is_retried_but_a_missing_file_is_not() {
             attempts.set(attempts.get() + 1);
             Ok(None::<Image>)
         }),
-        Ok(None)
+        Ok::<_, ReadError>(None)
     ));
     assert_eq!(attempts.get(), 3);
 }
