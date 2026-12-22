@@ -661,27 +661,16 @@ impl Probe {
                 )?;
             }
         }
-        let size = count.min(100);
-        let by_position: Vec<_> = (1..=size)
-            .filter_map(|position| at(position).ok())
-            .collect();
+        // Asked by position, each of 600 questions took 330 ms with 30,000 mails,
+        // so only questions by id are worth asking several at a time.
         let ids: Vec<_> = self
-            .list(range(1, 20)?, 20)?
+            .list(range(1, 100)?, 100)?
             .iter()
             .map(|mail| Mails::Id(mail.id))
             .collect();
         for (what, mails, fields) in [
-            (
-                "newest 100 by position, six properties",
-                &by_position,
-                &FIELDS[..],
-            ),
-            (
-                "newest 100 by position, To only",
-                &by_position,
-                &FIELDS[3..4],
-            ),
-            ("20 mails by id, six properties", &ids, &FIELDS[..]),
+            ("100 mails by id, To and Cc", &ids, &FIELDS[3..5]),
+            ("100 mails by id, six properties", &ids, &FIELDS[..]),
         ] {
             let questions: Vec<_> = mails
                 .iter()
