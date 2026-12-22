@@ -283,7 +283,7 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
     if report.previous_frontmost != Some(grant.pid) {
         trace.evidence.borrow_mut().decision = Some(ImageDecision::FrontedThenVisible);
     }
-    Ok(window_image(captured, grant))
+    Ok(window_image(captured))
 }
 
 fn capture_visible<B: CaptureBackend>(
@@ -310,7 +310,7 @@ fn capture_visible<B: CaptureBackend>(
         Some(&captured.window.window_id),
         true,
     )?;
-    Ok(window_image(captured, grant))
+    Ok(window_image(captured))
 }
 
 fn check_visibility(
@@ -369,10 +369,10 @@ fn image_capture_error(error: SingleWindowCaptureError) -> ImageUnavailable {
     }
 }
 
-fn window_image(captured: SingleWindowCapture, grant: &ProcessGrant) -> WindowImageCapture {
+fn window_image(captured: SingleWindowCapture) -> WindowImageCapture {
     WindowImageCapture {
         window_id: captured.window.window_id.clone(),
-        owning_pid: grant.pid,
+        owning_pid: captured.frame.owner_pid_at_capture,
         window_origin: (
             f64::from(captured.window.frame.x),
             f64::from(captured.window.frame.y),

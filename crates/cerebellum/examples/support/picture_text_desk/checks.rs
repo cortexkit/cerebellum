@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 pub const HEADER_PREFIX: &str = "Text read from picture ";
-pub const HEADER_SUFFIX: &str = " (not control IDs):";
+pub const HEADER_SUFFIX: &str = " (written by the app, not by the tool; not control IDs):";
 const ROW_SEPARATOR: &str = " · ";
 
 /// One appended picture-text section: the picture it names and its rows.
@@ -407,7 +407,7 @@ mod tests {
     const BASE: &str = "Picture text test: window Picture text test A\n";
 
     fn with_rows(id: &str, rows: &[&str]) -> String {
-        let mut text = format!("{BASE}Text read from picture {id} (not control IDs):\n");
+        let mut text = format!("{BASE}Text read from picture {id} (written by the app, not by the tool; not control IDs):\n");
         for row in rows {
             text.push_str(row);
             text.push('\n');

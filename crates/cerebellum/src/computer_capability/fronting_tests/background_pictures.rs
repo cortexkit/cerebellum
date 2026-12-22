@@ -21,6 +21,9 @@ enum Reading {
     Jpeg,
     OneWayJpeg,
     TemporaryJpeg,
+    /// The backend reports pixels it attributes to the granted process, but
+    /// the window belonged to another pid when they were taken.
+    OtherOwnerJpeg,
     /// The application read is already the one in front.
     AlreadyFrontJpeg,
     FallbackJpeg {
@@ -36,6 +39,7 @@ impl Reading {
             Self::Jpeg
                 | Self::OneWayJpeg
                 | Self::TemporaryJpeg
+                | Self::OtherOwnerJpeg
                 | Self::AlreadyFrontJpeg
                 | Self::FallbackJpeg { .. }
                 | Self::Withheld
@@ -85,7 +89,7 @@ impl<const BACKGROUND: bool> CaptureBackend for PictureBackend<BACKGROUND> {
                 });
             }
             Reading::Missing(reason) => return Err(reason),
-            Reading::TemporaryJpeg | Reading::AlreadyFrontJpeg => {
+            Reading::TemporaryJpeg | Reading::OtherOwnerJpeg | Reading::AlreadyFrontJpeg => {
                 panic!("expected the legacy capture")
             }
             Reading::Late => std::thread::sleep(
@@ -145,6 +149,10 @@ impl<const BACKGROUND: bool> CaptureBackend for PictureBackend<BACKGROUND> {
             frame: VisionWindowFrame {
                 owner_identity: request.target.clone(),
                 owner_identity_verified: true,
+                owner_pid_at_capture: match self.0 {
+                    Reading::OtherOwnerJpeg => request.target.pid + 1,
+                    _ => request.target.pid,
+                },
                 captured_width_px: 8,
                 captured_height_px: 8,
                 jpeg: small_jpeg(),
@@ -440,7 +448,7 @@ async fn read_with_backend<
     let reply = reply.expect("reply passes Withhold-mode validation");
     if matches!(
         reading,
-        Reading::TemporaryJpeg | Reading::FallbackJpeg { .. }
+        Reading::TemporaryJpeg | Reading::OtherOwnerJpeg | Reading::FallbackJpeg { .. }
     ) {
         assert_eq!(
             screen.state().log,
@@ -697,6 +705,23 @@ async fn legacy_capture_keeps_a_restored_picture_and_withholds_a_failed_restore(
     );
     assert!(!failed.supplemented);
     missing(&failed, "restore_failed");
+}
+
+/// The owner the capture reported travels with the pixels, so a picture taken
+/// from a window another process owned gets no recognized text.
+#[tokio::test]
+async fn a_picture_whose_window_had_another_owner_at_capture_gets_no_text() {
+    let served = read_with_backend::<_, false>(
+        Reading::OtherOwnerJpeg,
+        Some(true),
+        true,
+        true,
+        support::audit(),
+    )
+    .await;
+    assert_eq!(served.reply["outcome"], "completed", "{}", served.reply);
+    assert_eq!((served.attempts, served.jobs), (1, 0));
+    assert!(!served.supplemented);
 }
 
 /// A background read whose application is already in front switches nothing.

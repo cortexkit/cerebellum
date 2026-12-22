@@ -62,7 +62,7 @@ pub fn has_picture_text_prefix(base: &str, suffix: &str, image_id: &str) -> bool
 
 fn picture_text_prefix(base: &str, image_id: &str) -> String {
     let separator = if base.ends_with('\n') { "" } else { "\n" };
-    format!("{separator}Text read from picture {image_id} (not control IDs):\n")
+    format!("{separator}Text read from picture {image_id} (written by the app, not by the tool; not control IDs):\n")
 }
 
 fn escape_label(label: &str) -> Option<String> {
@@ -102,7 +102,8 @@ mod tests {
 
     const BASE: &str = "Notes\n";
     const IMAGE_ID: &str = "im1";
-    const HEADER: &str = "Text read from picture im1 (not control IDs):\n";
+    const HEADER: &str =
+        "Text read from picture im1 (written by the app, not by the tool; not control IDs):\n";
     const FOOTER: &str = "Some picture text was omitted.\n";
     const STATE_CAP: usize = 56 * 1024;
 
@@ -166,7 +167,7 @@ mod tests {
             BASE,
             &rows,
             concat!(
-                "Text read from picture im1 (not control IDs):\n",
+                "Text read from picture im1 (written by the app, not by the tool; not control IDs):\n",
                 r"r1 · “Pay\\nnow” · text",
                 "\n",
                 r"r2 · “Pay\u{000A}now” · text",
@@ -185,7 +186,7 @@ mod tests {
             BASE,
             &rows,
             concat!(
-                "Text read from picture im1 (not control IDs):\n",
+                "Text read from picture im1 (written by the app, not by the tool; not control IDs):\n",
                 r"r1 · “\u{0022}\u{007B}\u{007D}\u{005B}\u{005D}\u{201C}\u{201D}\u{00B7}” · text",
                 "\n",
                 r"r2 · “A\u{0000}\u{0009}\u{001F} \u{007F}\u{0080}\u{009F}Z” · text",
@@ -207,7 +208,7 @@ mod tests {
             BASE,
             &rows,
             concat!(
-                "Text read from picture im1 (not control IDs):\n",
+                "Text read from picture im1 (written by the app, not by the tool; not control IDs):\n",
                 r"r1 · “x\u{2028}\u{2029}\u{061C}\u{200E}\u{200F}” · text",
                 "\n",
                 r"r2 · “x\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}” · text",
@@ -298,7 +299,7 @@ mod tests {
             BASE,
             &rows_with(pass, OutlinePass::NotRun),
             concat!(
-                "Text read from picture im1 (not control IDs):\n",
+                "Text read from picture im1 (written by the app, not by the tool; not control IDs):\n",
                 "r1 · “Save copy” · text\n",
                 "Some picture text was omitted.\n",
             ),
@@ -368,8 +369,8 @@ mod tests {
 
     #[test]
     fn two_kibibyte_budget_counts_utf8_bytes_and_reserves_the_footer() {
-        let wide = "界".repeat(100);
-        let tail = "x".repeat(24);
+        let wide = "界".repeat(98);
+        let tail = "x".repeat(23);
         let lines = || {
             (1..=6)
                 .map(|n| line(wide.clone(), n))

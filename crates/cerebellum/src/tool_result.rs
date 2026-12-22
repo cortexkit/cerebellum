@@ -1137,7 +1137,7 @@ mod tests {
 
         const IMAGE_ID: &str = "image-1";
         const FAKE_HANDLE: &str = "ih0123456789abcdef0123456789abcdef";
-        const SUFFIX: &str = "\nText read from picture image-1 (not control IDs):\nr1 · “fixture picture label” · text\n";
+        const SUFFIX: &str = "\nText read from picture image-1 (written by the app, not by the tool; not control IDs):\nr1 · “fixture picture label” · text\n";
 
         fn read() -> Value {
             let mut reply = read_state_reply();

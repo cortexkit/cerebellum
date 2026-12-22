@@ -13,23 +13,43 @@
 
 pub const MAX_LABEL_BYTES: usize = 200;
 
+/// The longest application name put on a card. It is well below
+/// [`MAX_LABEL_BYTES`] because option labels add words around the name, such
+/// as "Use Notes for 30 minutes", and one label that is too long gets the
+/// whole card refused.
+pub const MAX_APP_NAME_BYTES: usize = 120;
+
 /// Characters that end or break a line, or that the service refuses.
 fn breaks_line(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
-/// Characters that take no space on screen by themselves: text-direction
-/// marks, joiners, zero-width spaces and the soft hyphen. They are kept inside
-/// a name, where they shape the text around them.
-fn invisible(c: char) -> bool {
+/// Characters that show nothing by themselves: text-direction marks, joiners,
+/// zero-width spaces, the soft hyphen, blank filler letters, variation
+/// selectors and Unicode's other default-ignorable characters. A label keeps
+/// them inside a name, where they shape the text around them; an application's
+/// name, which the application chose, loses them (see [`clean_app_name`]).
+pub fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'
+            | '\u{34f}'
             | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
     )
 }
 
@@ -42,7 +62,7 @@ pub fn is_label(text: &str) -> bool {
         && text.trim() == text
         && !text
             .chars()
-            .all(|c| c.is_whitespace() || breaks_line(c) || invisible(c))
+            .all(|c| c.is_whitespace() || breaks_line(c) || is_invisible(c))
 }
 
 /// `text` as a label, or `None` when nothing readable is left. A text that is
@@ -53,12 +73,55 @@ pub fn clean_label(text: &str) -> Option<String> {
     if is_label(text) {
         return Some(text.to_owned());
     }
-    let line = text
-        .split(|c: char| c.is_whitespace() || breaks_line(c))
+    Some(cut_label(&one_line(text), MAX_LABEL_BYTES).to_owned()).filter(|line| is_label(line))
+}
+
+/// `text` with every run of white space, line breaks and control characters
+/// as one space, and none at either end.
+fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() || breaks_line(c))
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
-    Some(cut_label(&line, MAX_LABEL_BYTES).to_owned()).filter(|line| is_label(line))
+        .join(" ")
+}
+
+/// The name an application chose for itself, safe to show to a person or put
+/// in a reply: one line of at most [`MAX_APP_NAME_BYTES`], without control,
+/// invisible or text-direction characters. `None` when nothing visible is
+/// left, so a caller can go on to the next name it has.
+///
+/// Letters of every script stay, right-to-left ones included; only the
+/// characters that could reorder or hide the text around the name go. Clean
+/// the bare name before adding anything to it, such as its publisher: the
+/// length limit would cut words added first.
+///
+/// This is for showing only. A check that must recognise a name reads the
+/// name as the application gave it.
+pub fn clean_app_name(name: &str) -> Option<String> {
+    clean_app_description(name).map(|line| cut_label(&line, MAX_APP_NAME_BYTES).to_owned())
+}
+
+/// [`clean_app_name`], or the application's identity when nothing visible is
+/// left of the name.
+pub fn app_name_or_identity(name: &str, identity: &str) -> String {
+    clean_app_name(name)
+        .or_else(|| clean_app_name(identity))
+        .unwrap_or_else(|| identity.to_owned())
+}
+
+/// The same for a description that already joins the application's name with
+/// facts about it, such as who published it. It is cleaned the same way but
+/// never cut, because the facts at its end are what the person decides on.
+pub fn app_description_or_identity(description: &str, identity: &str) -> String {
+    clean_app_description(description)
+        .or_else(|| clean_app_description(identity))
+        .unwrap_or_else(|| identity.to_owned())
+}
+
+/// The description itself, or `None` when nothing visible is left of it.
+pub fn clean_app_description(description: &str) -> Option<String> {
+    let visible: String = description.chars().filter(|c| !is_invisible(*c)).collect();
+    Some(one_line(&visible)).filter(|line| !line.is_empty())
 }
 
 /// The longest prefix of `text` within `bytes`, cut at a character boundary
@@ -125,6 +188,58 @@ mod tests {
         ] {
             assert_eq!(clean_label(name).as_deref(), cleaned, "{name:?}");
         }
+    }
+
+    #[test]
+    fn an_app_name_is_one_visible_line_without_direction_controls() {
+        for (name, cleaned) in [
+            ("Notes", Some("Notes")),
+            ("Notes\u{202e}", Some("Notes")),
+            ("Notes\nDone.", Some("Notes Done.")),
+            ("\u{2066}Notes\u{2069}\u{7}  Pro", Some("Notes Pro")),
+            ("N\u{200b}o\u{ad}t\u{2060}e\u{feff}s", Some("Notes")),
+            ("Notes\u{e0041}\u{fe0f}", Some("Notes")),
+            // Right-to-left letters are the name; only the controls go.
+            ("\u{202b}الملاحظات\u{202c}", Some("الملاحظات")),
+            ("\u{200f}פתקים שלי\u{200f}", Some("פתקים שלי")),
+            ("Ünï · 音楽", Some("Ünï · 音楽")),
+            ("\u{200b}", None),
+            ("\u{3164}\u{2800}", None),
+            (" \u{202e}\n\u{0} ", None),
+            ("", None),
+        ] {
+            assert_eq!(clean_app_name(name).as_deref(), cleaned, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_app_name_is_cut_so_that_a_label_around_it_still_fits() {
+        for name in ["é".repeat(300), "x ".repeat(300)] {
+            let cleaned = clean_app_name(&name).unwrap();
+            assert!(cleaned.len() <= MAX_APP_NAME_BYTES);
+            assert!(cleaned.len() > MAX_APP_NAME_BYTES - 5);
+            assert!(is_label(&format!("Use {cleaned} for 30 minutes")));
+        }
+    }
+
+    #[test]
+    fn a_name_with_nothing_visible_gives_way_to_the_identity() {
+        let identity = "com.example.editor";
+        assert_eq!(app_name_or_identity("\u{200b}", identity), identity);
+        assert_eq!(app_name_or_identity("Editor\n", identity), "Editor");
+        assert_eq!(
+            app_name_or_identity("", "com.example\n.x"),
+            "com.example .x"
+        );
+        assert_eq!(app_description_or_identity("\u{200b}", identity), identity);
+        let facts = format!(
+            "Editor\u{202e} (published by {})",
+            "Someone ".repeat(40).trim()
+        );
+        assert_eq!(
+            app_description_or_identity(&facts, identity),
+            facts.replace('\u{202e}', "")
+        );
     }
 
     #[test]
