@@ -1011,6 +1011,8 @@ type Key = (String, String);
 struct Entry {
     replay_tool: Option<ReplayTool>,
     ability_grant: Option<KeptGrant>,
+    /// See [`CallRecords::never_hold_success`].
+    success_unheld: bool,
     browser_resume: Option<BrowserResume>,
     browser_hold: Option<BrowserHold>,
     resumed_result: bool,
@@ -1157,6 +1159,17 @@ impl CallRecords {
             }
         }
     }
+
+    /// Don't hold this running call's reply for a resend if it succeeds. For
+    /// content its reader may no longer see later, when nothing would check
+    /// that before sending it again. A resend then learns only that the call
+    /// replied. A refusal has no such content and is held as usual.
+    pub(crate) fn never_hold_success(&self, principal: String, key: String) {
+        if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
+            entry.success_unheld = true;
+        }
+    }
+
     /// The operator's records under the cerebellum data home, beside the audit
     /// journal so they share its backup enrolment.
     pub fn open_durable(now_ms: u64) -> Self {
@@ -1285,6 +1298,7 @@ impl CallRecords {
                 Entry {
                     replay_tool: None,
                     ability_grant: None,
+                    success_unheld: false,
                     browser_resume: None,
                     browser_hold: None,
                     resumed_result: false,
@@ -1641,6 +1655,7 @@ impl CallRecords {
         let entry = Entry {
             replay_tool,
             ability_grant: None,
+            success_unheld: false,
             browser_resume: None,
             browser_hold: None,
             resumed_result: false,
@@ -1699,6 +1714,15 @@ impl CallRecords {
                 .handoff
                 .as_ref()
                 .and_then(|held| held.consent.clone());
+        }
+        // Every refusal and every error names an outcome.
+        if entry.success_unheld && settlement.outcome.is_none() {
+            settlement.reply = None;
+            // A read leaves no evidence of having acted, which counts as
+            // "unknown" otherwise, and a resend would hear that the call may
+            // never have run. But it did run and reply.
+            settlement.state = CallState::Replied;
+            settlement.refusal_reason = None;
         }
         entry.record.state = settlement.state;
         entry.record.outcome = settlement.outcome;

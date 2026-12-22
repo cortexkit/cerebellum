@@ -1,6 +1,7 @@
 //! The outer ability tool owns admission, grant lookup, and the reply.
 
 pub(crate) mod host_command;
+mod mail_address;
 #[cfg(test)]
 mod tests;
 mod values;
@@ -170,6 +171,10 @@ pub(super) async fn handle(
             )
             .await
     };
+    #[cfg(test)]
+    if let Some(hook) = &planes.management.ability_access_fixture.audit_written {
+        hook();
+    }
     let suppress = if audit.command.is_some() {
         call.gate.has_chosen()
     } else {
@@ -197,6 +202,21 @@ pub(super) async fn handle(
         Err(Failure::Stopped) => return Ok(()),
         Err(Failure::Reply(reply)) => reply,
     };
+    // The journal entry above can take time, and the person can take the
+    // address away meanwhile. The entry keeps saying how the read ended; what
+    // was read under that permission doesn't leave without it.
+    if let Some(Err(changed)) = audit
+        .mail_address
+        .as_ref()
+        .map(|guard| guard.check_grant().map_err(Failure::from))
+    {
+        reply = match changed {
+            Failure::Reply(withheld) => withheld,
+            Failure::CommitInProgress | Failure::Stopped => {
+                unreachable!("a grant check only fails with a refusal")
+            }
+        };
+    }
     let refused = reply.get("outcome").is_some();
     // A failed installed ability keeps its grant too: its message is the
     // guest's own text and can repeat what the guest read. A built-in's
@@ -579,6 +599,9 @@ impl Call<'_> {
             values::PreparedInput::HostCommand(command, args) => {
                 Box::pin(host_command::invoke(self, command, args, guard, audit)).await
             }
+            values::PreparedInput::MailAddress(request) => {
+                Box::pin(mail_address::read(self, request, guard, audit)).await
+            }
         }
     }
 
@@ -704,6 +727,9 @@ struct Audit {
     residual_message: bool,
     review_id: Option<String>,
     setup_feature: Option<crate::permission_setup::Feature>,
+    /// Set once Mail is about to be asked for one address: the permission the
+    /// reply still needs when it leaves.
+    mail_address: Option<Arc<InvocationGuard>>,
 }
 
 fn audit_identity(facts: &AcceptedBindFacts) -> JournalIdentity {
@@ -730,7 +756,8 @@ impl Audit {
     ) -> Result<(), crate::journal::JournalError> {
         let mut detail = self.resolved.clone().unwrap_or_else(|| json!({}));
         if self.resolved.is_some() {
-            detail["host_calls"] = json!(self.progress.host_calls);
+            detail["host_calls"] =
+                json!(self.progress.host_calls + u32::from(self.mail_address.is_some()));
         }
         if let Some(operation) = &self.operation {
             detail["operation"] = json!(operation);

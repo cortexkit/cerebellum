@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 mod automations_discovery;
 #[cfg(app_commands_reviewed)]
 mod commands;
+mod mail_address;
 mod native;
 mod packaged;
 mod runner;

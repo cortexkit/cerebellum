@@ -1,19 +1,23 @@
 //! Read-only Mail source and blocking worker for the one-address ability.
 
-// The read and notice handlers will consume the rest of this interface.
+// Continuing a list and the automation's check for new mail need the rest of
+// this interface, and no source that asks the real Mail exists yet.
 #![allow(
     dead_code,
-    reason = "only settings uses Mail before the read handlers land"
+    reason = "nothing outside tests starts a worker or continues a list yet"
 )]
 
 mod id;
 pub(crate) mod page;
+pub(crate) mod reads;
 pub(crate) mod visible;
 pub(crate) mod wording;
 mod worker;
 
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(test)]
+mod reads_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
