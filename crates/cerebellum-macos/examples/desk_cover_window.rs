@@ -34,6 +34,7 @@ mod mac {
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEventMask,
         NSScreen, NSWindow, NSWindowAnimationBehavior, NSWindowSharingType, NSWindowStyleMask,
+        NSWorkspace,
     };
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRect};
     use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration, time::Instant};
@@ -156,6 +157,9 @@ mod mac {
                 if !app.isActive() {
                     return Err("the cover window's app did not become active".into());
                 }
+                // A window that another application left open could lie over the
+                // scratch window while this cover is small.
+                NSWorkspace::sharedWorkspace().hideOtherApplications();
             }
             println!("READY {id}");
         }
