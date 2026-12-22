@@ -5,28 +5,93 @@
 //! Every request can hang, because Photoshop may be showing a dialog. So each
 //! call runs on a thread of its own that nobody joins, and `Photoshop` returns
 //! by the request's time limit even if the system call behind it never does.
+//!
+//! An export commits in two steps. First it takes the gate of the call's
+//! terminal arbiter, which alone decides against a stop or a closed connection.
+//! Then it marks the call's dispatch witness while the permission is held,
+//! which decides against a withdrawal, the end of the time and a lost worker.
+//! Only after the mark does the picture get its final name.
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 
 use cerebellum_ability::app_command::{PhotoshopExport, PhotoshopFormat};
+use cerebellum_core::dispatch_witness::DispatchWitness;
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use super::{
-    file::{remove_leftovers, FileRefusal, PictureKind, PrivateFolder, StagedPicture},
+    file::{remove_leftovers, FileRefusal, PictureKind, PrivateFolder, PublishedPicture},
     names::{picture_file_names, NameSource},
 };
-use crate::ability_use::host_command::Context;
+use crate::{
+    ability_grants::GuardRefusal, ability_use::host_command::Context,
+    terminal_arbiter::MutationDenied,
+};
 
 const MAX_LISTED: usize = 50;
 const MAX_NAME_CHARS: usize = 255;
 
 const DOCUMENT_NOT_OPEN: &str = "document_not_open";
 const EXPIRED: &str = "expired";
+const INTERNAL_ERROR: &str = "internal_error";
+
+/// Provisional wording, which still needs the product owner's approval.
+const MAY_BE_SAVED: &str =
+    "The picture may be in Pictures › Alfonso. Look there before exporting again.";
+
+/// One export's right to mark its call as committed. It can be used once.
+///
+/// The thread that saves the picture can outlive the worker that answers the
+/// call. Whoever gives up on that thread takes the right away first. Then
+/// either the thread has already used it and the picture may exist, or nothing
+/// is ever published.
+#[derive(Default)]
+pub(crate) struct MarkRight(Mutex<Right>);
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Right {
+    #[default]
+    Unused,
+    Used,
+    TakenAway,
+}
+
+impl MarkRight {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Right> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Mark the witness. False if the right was used or taken away before.
+    fn mark(&self, witness: &DispatchWitness) -> bool {
+        // Held until the witness is marked, so that nobody can take the right
+        // away in between.
+        let mut right = self.lock();
+        if *right != Right::Unused {
+            return false;
+        }
+        *right = Right::Used;
+        witness.mark_committed();
+        true
+    }
+
+    /// True if the export never marked its call, and now never will.
+    pub(crate) fn take_away(&self) -> bool {
+        let mut right = self.lock();
+        if *right == Right::Used {
+            return false;
+        }
+        *right = Right::TakenAway;
+        true
+    }
+
+    pub(crate) fn is_taken_away(&self) -> bool {
+        *self.lock() == Right::TakenAway
+    }
+}
 
 /// Whether macOS lets this program control Photoshop.
 #[derive(Clone, Copy, Debug)]
@@ -172,13 +237,17 @@ struct Document {
 
 pub(crate) enum Answer {
     Documents(Documents),
+    Exported(PublishedPicture),
+    /// The export was lost after it had committed.
+    Uncertain,
     Refused(Refusal),
 }
 
 impl Answer {
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::Documents(_) => "ok",
+            Self::Documents(_) | Self::Exported(_) => "ok",
+            Self::Uncertain => "uncertain",
             Self::Refused(refusal) => refusal.code,
         }
     }
@@ -196,6 +265,23 @@ impl Answer {
                     false,
                 )
             }
+            Self::Exported(PublishedPicture { path, picture }) => (
+                json!({"result": {
+                    "file": path.to_string_lossy(),
+                    "width": picture.width,
+                    "height": picture.height,
+                    "bytes": picture.bytes,
+                }}),
+                false,
+            ),
+            Self::Uncertain => (
+                json!({
+                    "result": {"status": self.code()},
+                    "effect_status": "effect_indeterminate",
+                    "message": MAY_BE_SAVED,
+                }),
+                false,
+            ),
             Self::Refused(refusal) => {
                 let mut reply = json!({"outcome": refusal.code});
                 if let Some(number) = refusal.error {
@@ -216,14 +302,31 @@ pub(crate) struct Surroundings {
     pub(crate) turn: Arc<Semaphore>,
     /// The time an export has from its start, waiting for its turn included.
     pub(crate) time: Duration,
-    /// Sees width, height, size and first file name of the picture that the
-    /// last step gets.
-    #[cfg(test)]
-    pub(crate) before_finish: Option<Arc<BeforeFinish>>,
+    /// Runs on the export's own thread at each of these moments.
+    #[cfg(all(test, photoshop_export_reviewed))]
+    pub(crate) watch: Option<Arc<dyn Fn(Moment) + Send + Sync>>,
 }
 
-#[cfg(test)]
-pub(crate) type BeforeFinish = dyn Fn((u32, u32, u64), String) + Send + Sync;
+#[cfg(all(test, photoshop_export_reviewed))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Moment {
+    BeforeBlock,
+    /// The copy is complete and synced. The last check comes next.
+    Staged,
+    GateTaken,
+    Marked,
+    /// Just before the picture is renamed to this.
+    Renaming(String),
+}
+
+#[cfg(all(test, photoshop_export_reviewed))]
+impl Surroundings {
+    fn reached(&self, moment: Moment) {
+        if let Some(watch) = &self.watch {
+            watch(moment);
+        }
+    }
+}
 
 /// List the open documents. `find` selects the running copy and must return by
 /// the deadline it is given.
@@ -233,10 +336,13 @@ pub(crate) async fn documents<P: Photoshop>(
     find: impl FnOnce(Instant) -> Result<P, RequestError> + Send + 'static,
 ) -> Answer {
     let deadline = deadline(&context, time);
-    on_own_thread(move || match list_documents(&context, deadline, find) {
-        Ok(documents) => Answer::Documents(documents),
-        Err(refusal) => Answer::Refused(refusal),
-    })
+    on_own_thread(
+        Arc::clone(&context.mark_right),
+        move || match list_documents(&context, deadline, find) {
+            Ok(documents) => Answer::Documents(documents),
+            Err(refusal) => Answer::Refused(refusal),
+        },
+    )
     .await
 }
 
@@ -252,7 +358,7 @@ pub(crate) async fn export<P: Photoshop>(
         Ok(turn) => turn,
         Err(refusal) => return Answer::Refused(refusal),
     };
-    on_own_thread(move || {
+    on_own_thread(Arc::clone(&context.mark_right), move || {
         let answer = save_picture(&context, &request, &surroundings, deadline, find)
             .unwrap_or_else(Answer::Refused);
         // Given back only here, when all file work has ended. A caller that has
@@ -273,7 +379,22 @@ fn deadline(context: &Context, time: Duration) -> Instant {
 /// Run `work` on a thread that nobody joins. The runtime waits for its own
 /// blocking threads when the module ends, so one of those could keep the module
 /// alive for as long as Photoshop hangs.
-async fn on_own_thread(work: impl FnOnce() -> Answer + Send + 'static) -> Answer {
+///
+/// If the thread is lost, or this future is dropped before it answers, the
+/// thread can no longer commit.
+async fn on_own_thread(
+    right: Arc<MarkRight>,
+    work: impl FnOnce() -> Answer + Send + 'static,
+) -> Answer {
+    /// The future is dropped when the module ends or the worker panics.
+    struct TakeAway(Arc<MarkRight>);
+    impl Drop for TakeAway {
+        fn drop(&mut self) {
+            self.0.take_away();
+        }
+    }
+
+    let right = TakeAway(right);
     let (answer, answered) = oneshot::channel();
     let started = std::thread::Builder::new()
         .name("photoshop-command".to_owned())
@@ -284,7 +405,13 @@ async fn on_own_thread(work: impl FnOnce() -> Answer + Send + 'static) -> Answer
         Ok(_) => answered.await.ok(),
         Err(_) => None,
     };
-    answer.unwrap_or_else(|| Answer::Refused(Refusal::new("internal_error")))
+    answer.unwrap_or_else(|| {
+        if right.0.take_away() {
+            Answer::Refused(Refusal::new(INTERNAL_ERROR))
+        } else {
+            Answer::Uncertain
+        }
+    })
 }
 
 async fn wait_for_turn(
@@ -301,14 +428,14 @@ async fn wait_for_turn(
         // Before the timer: with a free turn, a call that is out of time didn't
         // wait for another export, and is refused later for the time alone.
         turn = Arc::clone(turn).acquire_owned() => {
-            return turn.map_err(|_| Refusal::new("internal_error"));
+            return turn.map_err(|_| Refusal::new(INTERNAL_ERROR));
         }
         () = tokio::time::sleep_until(deadline.into()) => return Err(waiting()),
     }
     Err(match context.check_live() {
         Err(EXPIRED) => waiting(),
         Err(code) => Refusal::new(code),
-        Ok(()) => Refusal::new("withdrawn"),
+        Ok(()) => withdrawn(),
     })
 }
 
@@ -385,41 +512,35 @@ fn save_picture<P: Photoshop>(
         }
         return Err(unanswered.refusal);
     }
-    let staged = folder
-        .take()
-        .map_err(Refusal::from)
-        .and_then(|picture| picture.stage(home, || asking.check(), || asking.check_stop()));
+    let staged = folder.take().map_err(Refusal::from).and_then(|picture| {
+        let before_block = || {
+            #[cfg(all(test, photoshop_export_reviewed))]
+            surroundings.reached(Moment::BeforeBlock);
+            asking.check_stop()
+        };
+        picture.stage(home, || asking.check(), before_block)
+    });
     // Only now, because removing the picture's name changes its file times, and
     // the copy compares those.
     folder.remove();
     let staged = staged?;
 
-    let names = picture_file_names(source, format);
-    #[cfg(test)]
-    let mut names = names;
-    #[cfg(test)]
-    if let Some(look) = &surroundings.before_finish {
-        let picture = staged.picture();
-        look(
-            (picture.width, picture.height, picture.bytes),
-            names.next().expect("a first name"),
-        );
-    }
-    Ok(finish(staged, names))
-}
+    #[cfg(all(test, photoshop_export_reviewed))]
+    surroundings.reached(Moment::Staged);
 
-/// The last step of an export. `staged` is the complete, checked picture under
-/// a temporary name in Pictures › Alfonso.
-///
-/// To publish it, this step has to check the permission, the connection, a stop
-/// and the time a last time, commit the call to the export in a way that
-/// decides against a stop or a withdrawal arriving at the same moment, give the
-/// picture the first free one of `names`, and answer with its path and size.
-/// None of that exists yet, so nothing is published: dropping `staged` removes
-/// the temporary file, and the export is refused.
-fn finish(staged: StagedPicture, _names: impl Iterator<Item = String>) -> Answer {
-    drop(staged);
-    Answer::Refused(Refusal::new("internal_error"))
+    let names = picture_file_names(source, format);
+    #[cfg(all(test, photoshop_export_reviewed))]
+    let names = names.inspect(|name| surroundings.reached(Moment::Renaming(name.clone())));
+    let published = staged.publish(names, || {
+        asking.take_gate()?;
+        #[cfg(all(test, photoshop_export_reviewed))]
+        surroundings.reached(Moment::GateTaken);
+        asking.mark()?;
+        #[cfg(all(test, photoshop_export_reviewed))]
+        surroundings.reached(Moment::Marked);
+        Ok::<_, Refusal>(())
+    })?;
+    Ok(Answer::Exported(published))
 }
 
 /// A request without a result.
@@ -542,8 +663,75 @@ impl<'a, P: Photoshop> Asking<'a, P> {
         }
         Ok(())
     }
+
+    /// Commit the call against a stop and a closed connection. If one of them
+    /// was first, this refuses. Later ones no longer end the export.
+    fn take_gate(&self) -> Result<(), Refusal> {
+        self.check()?;
+        let cutoff = self.deadline.into();
+        let checked = Arc::clone(&self.context.terminal).check_mutation(cutoff);
+        // Those checks read files and can take a while.
+        self.check_stop()?;
+        checked.begin_mutation_checked(cutoff).map_err(|denied| {
+            self.check().err().unwrap_or_else(|| match denied {
+                MutationDenied::OrdinaryGrant | MutationDenied::Invocation => withdrawn(),
+                MutationDenied::Desk | MutationDenied::Stopped => Refusal::new("cancelled"),
+            })
+        })
+    }
+
+    /// Mark the call as committed while the permission is held, in time and
+    /// with the right to do so. After this, nothing ends the export.
+    fn mark(&self) -> Result<(), Refusal> {
+        let Context {
+            guard,
+            terminal,
+            mark_right,
+            ..
+        } = self.context;
+        loop {
+            self.check_time()?;
+            if !terminal.gate.ordinary_grants_live() || guard.check_grant().is_err() {
+                return Err(withdrawn());
+            }
+            let marked = guard.with_checked_grant(|_| {
+                self.check_time()?;
+                if mark_right.mark(&terminal.witness) {
+                    Ok(())
+                } else {
+                    Err(Refusal::new(INTERNAL_ERROR))
+                }
+            });
+            match marked {
+                Ok(marked) => return marked,
+                // Another call is reading or changing permissions just now.
+                Err(GuardRefusal::StoreUnavailable) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return Err(withdrawn()),
+            }
+        }
+    }
 }
 
+fn withdrawn() -> Refusal {
+    Refusal::new("withdrawn")
+}
+
+/// Remove what exports of an earlier run left behind more than an hour ago. A
+/// thread of its own does it, so that a slow disk doesn't delay the caller.
+#[cfg(photoshop_export_reviewed)]
+pub(crate) fn clean_up(
+    temporary: PathBuf,
+    home: PathBuf,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("photoshop-clean-up".to_owned())
+        .spawn(move || remove_leftovers(&temporary, &home, SystemTime::now()))
+}
+
+#[cfg(all(target_os = "macos", photoshop_export_reviewed))]
+pub(crate) use native::clean_up_at_start;
 #[cfg(target_os = "macos")]
 pub(crate) use native::{documents as native_documents, export as native_export};
 
@@ -575,10 +763,18 @@ mod native {
             home,
             turn: Arc::clone(&TURN),
             time: EXPORT_TIME,
-            #[cfg(test)]
-            before_finish: None,
+            #[cfg(all(test, photoshop_export_reviewed))]
+            watch: None,
         };
         super::export(context, request, surroundings, find).await
+    }
+
+    /// If this fails, the next export does the same.
+    #[cfg(photoshop_export_reviewed)]
+    pub(crate) fn clean_up_at_start() {
+        if let Some(home) = std::env::var_os("HOME") {
+            let _ = clean_up(std::env::temp_dir(), home.into());
+        }
     }
 
     fn find(deadline: Instant) -> Result<PhotoshopProcess, RequestError> {
@@ -684,6 +880,62 @@ mod native {
             let error = find(Instant::now() + DOCUMENTS_TIME).err().unwrap();
             assert!(matches!(error.why, Why::Failed(None)), "{error:?}");
             assert_eq!(error.ended, Ended::NotSent);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cerebellum_ability::package::{parse_builtin, PHOTOSHOP_EXPORT};
+
+    use super::{super::file::Picture, *};
+
+    #[test]
+    fn an_export_answers_with_a_whole_picture_or_only_as_uncertain() {
+        let manifest = crate::ability::host_builtin(PHOTOSHOP_EXPORT)
+            .unwrap()
+            .manifest;
+        let package = parse_builtin(manifest).unwrap();
+        let schema = package.operation_schemas("export").unwrap().output();
+        let saved = Answer::Exported(PublishedPicture {
+            path: "/Users/person/Pictures/Alfonso/cover.png".into(),
+            picture: Picture {
+                width: 3,
+                height: 2,
+                bytes: 200 * 1024 * 1024,
+            },
+        });
+        for answer in [saved, Answer::Uncertain] {
+            // Listing every kind of answer makes a new one show up here.
+            let members: &[&str] = match answer {
+                Answer::Exported(_) => &["bytes", "file", "height", "width"],
+                Answer::Uncertain => &["status"],
+                Answer::Documents(_) | Answer::Refused(_) => unreachable!(),
+            };
+            let (reply, refused) = answer.reply();
+            assert!(!refused);
+            schema.validate(&reply["result"], None).unwrap();
+            let mut found: Vec<_> = reply["result"].as_object().unwrap().keys().collect();
+            found.sort();
+            assert_eq!(found, members);
+        }
+    }
+
+    #[test]
+    fn the_right_to_mark_is_used_or_taken_away_but_never_both() {
+        for _ in 0..200 {
+            let (right, witness) = (MarkRight::default(), DispatchWitness::armed());
+            let (marked, taken) = std::thread::scope(|scope| {
+                let mark = scope.spawn(|| right.mark(&witness));
+                let taken = right.take_away();
+                (mark.join().unwrap(), taken)
+            });
+            assert_ne!(marked, taken);
+            assert_eq!(witness.committed(), marked);
+            assert_eq!(right.is_taken_away(), taken);
+            // Neither can be repeated, and giving up twice changes nothing.
+            assert!(!right.mark(&witness));
+            assert_eq!(right.take_away(), taken);
         }
     }
 }

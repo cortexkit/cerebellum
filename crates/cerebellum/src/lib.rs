@@ -1986,6 +1986,8 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     module_liveness::hold_until_exit(&data_home)?;
     #[cfg(target_os = "macos")]
     cerebellum_macos::apple_mail::open_events_for_module();
+    #[cfg(all(target_os = "macos", photoshop_export_reviewed))]
+    photoshop_export::command::clean_up_at_start();
     record_private_state_tightening();
     record_engram_catalog_write();
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(
