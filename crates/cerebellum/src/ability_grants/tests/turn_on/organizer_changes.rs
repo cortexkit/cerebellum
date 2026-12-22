@@ -1,11 +1,13 @@
 use cerebellum_core::format_floor::{module_directory, ABILITY_CHANGES_TREE};
 
 use super::*;
-use crate::ability_changes::store::Store;
+use crate::ability_changes::{store::Store, Phase, Step};
 
 #[tokio::test]
 async fn answered_access_card_replaces_the_grant_only_after_withdrawing_its_opt_in() {
-    for corrupt in [false, true] {
+    // The removal of the old opt-in works, or the store is unreadable, or the
+    // removal can't be saved.
+    for (corrupt, fails) in [(false, false), (true, false), (false, true)] {
         let home = DataHome::new();
         let changes = Arc::new(Store::open(&home.0));
         let seed = home.store(Some(MACHINE));
@@ -29,6 +31,10 @@ async fn answered_access_card_replaces_the_grant_only_after_withdrawing_its_opt_
         if corrupt {
             fs::write(&changes_path, b"unreadable store").unwrap();
         }
+        if fails {
+            changes.fail_at(&[(Step::Pending, Phase::Before)]);
+        }
+        let changes_file = fs::read(&changes_path).unwrap();
         drop(seed);
         let grants = home
             .store(Some(MACHINE))
@@ -64,14 +70,17 @@ async fn answered_access_card_replaces_the_grant_only_after_withdrawing_its_opt_
             .await_filed(&mut session, &filed, PARK, pending())
             .await;
         let saved = snapshot(&grants).row.unwrap();
-        if corrupt {
+        if corrupt || fails {
             assert!(matches!(
                 answer,
                 CallAnswer::Denied(Some(Settlement::StoreUnavailable))
             ));
             assert_eq!(saved, previous);
             assert!(seen.lock().unwrap().is_empty());
-            assert_eq!(fs::read(&changes_path).unwrap(), b"unreadable store");
+            // Above all, the store wasn't emptied.
+            assert_eq!(fs::read(&changes_path).unwrap(), changes_file);
+            let loaded = changes.load(|| true).unwrap();
+            assert!(loaded.live_opt_in(&previous).is_err());
         } else {
             assert!(matches!(answer, CallAnswer::Covered { .. }));
             assert_eq!(

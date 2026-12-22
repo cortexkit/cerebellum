@@ -1,16 +1,21 @@
-//! What a settings save checks for Calendar, Contacts and Reminders before the
-//! confirmation, on a computer that can change their items.
+//! Settings saves of Calendar, Contacts and Reminders on a computer that can
+//! change their items: what is checked before the confirmation, and what the
+//! reply to a finished save has to wait for.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use cerebellum_ability::{Platform, Token};
 use serde_json::{json, Value};
 
-use super::{invalid, refusal, Call, GrantParams};
-use crate::ability_changes::store::{LoadError, StoreState};
+use super::{invalid, refusal, Call, GrantParams, Saved};
+use crate::ability_changes::store::{
+    withdrawals::{unconfirmed_withdrawal, Settlement as Handoffs},
+    LoadError, StoreState,
+};
 use crate::ability_grants::{
     card_picks::OfferedPicks,
-    settings_save::OrganizerItem,
+    card_text::SAVE_UNCONFIRMED,
+    settings_save::{OrganizerItem, SavedAccess, Settling},
     turn_on::{map_picks, AbilityVersion, Settlement},
     AbilityGrants, GrantRow, Picks, StoreError,
 };
@@ -72,6 +77,32 @@ impl Call<'_> {
             generation,
         };
         Ok(Some((Organizer { state, item }, withdrawn)))
+    }
+}
+
+impl From<SavedAccess> for Saved {
+    fn from(saved: SavedAccess) -> Self {
+        Self {
+            rows: saved.rows,
+            changes: saved.changes,
+            settling: Some(saved.settling),
+        }
+    }
+}
+
+/// The reply to a save that can't say whether changes are on or off.
+pub(super) fn unconfirmed_save() -> Value {
+    json!({"outcome": "save_unconfirmed", "message": SAVE_UNCONFIRMED})
+}
+
+/// Wait for what the save left open. Returns the reply to a save that is
+/// written but can't be confirmed.
+pub(super) async fn settle(settling: Settling) -> Option<Value> {
+    match settling {
+        Settling::OptInUnknown => Some(unconfirmed_save()),
+        Settling::Handoffs(drain) => {
+            (drain.wait().await == Handoffs::Unsettled).then(unconfirmed_withdrawal)
+        }
     }
 }
 

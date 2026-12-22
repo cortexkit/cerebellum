@@ -4,6 +4,7 @@ mod grant;
 mod grant_items;
 mod grant_items_vectors;
 mod organizer_changes;
+mod organizer_commits;
 mod organizer_saves;
 mod paired_devices;
 mod samples;

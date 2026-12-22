@@ -19,10 +19,7 @@ use tokio::{
 
 use super::*;
 use crate::{
-    ability_changes::{
-        image::StoredAbility,
-        store::{mutations::GrantMutation, Store},
-    },
+    ability_changes::{image::StoredAbility, store::Store},
     ability_helper::{
         read_frame, write_frame, Channel, Completion, ErrorCode, HelperFuture, Launcher,
         PermissionStatus, Request, TokenStatus,
@@ -689,9 +686,7 @@ async fn a_withdrawal_commits_while_a_change_holds_the_turn_and_the_session() {
     let withdraw = || {
         let mut store = store.load(|| true).unwrap();
         let pairs = [("fonso", StoredAbility::Reminders)];
-        store
-            .with_grant_mutation(&pairs, GrantMutation::Revoke, || {}, || ())
-            .unwrap();
+        store.revoke_grants(&pairs, || {}, || ());
         assert_eq!(store.remove_rule("change-rule-none", |_| {}), Ok(false));
     };
     let host = Host::running().await;

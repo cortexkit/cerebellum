@@ -54,8 +54,12 @@ struct Storage {
     // An uncertain unlink can leave the pending name absent. Do not lose the
     // stricter image while this process is still deciding what is durable.
     recovery: Option<Image>,
+    /// The points where every write fails.
     #[cfg(test)]
-    fault: Option<(Step, Phase)>,
+    faults: Vec<(Step, Phase)>,
+    /// How many saves and emptyings were started.
+    #[cfg(test)]
+    writes: usize,
 }
 
 impl Storage {
@@ -71,7 +75,9 @@ impl Storage {
             retry_empty: false,
             recovery: None,
             #[cfg(test)]
-            fault: None,
+            faults: Vec::new(),
+            #[cfg(test)]
+            writes: 0,
         }
     }
 
@@ -161,6 +167,10 @@ impl Storage {
         }
         self.highest_issued = image.highest_generation;
         safe.intersect(&image);
+        #[cfg(test)]
+        {
+            self.writes += 1;
+        }
 
         if matches!(before, Snapshot::Fresh) {
             // Once the floor exists, a missing primary means data was lost.
@@ -200,6 +210,10 @@ impl Storage {
             ..Image::default()
         };
         self.retry_empty = true;
+        #[cfg(test)]
+        {
+            self.writes += 1;
+        }
         let publication = self.publish(&self.path, &empty, Step::Final);
         withdraw_all();
         publication.map_err(|error| self.publish_error(error))?;
@@ -322,7 +336,7 @@ impl Storage {
 
     fn check_fault(&self, _step: Step, _phase: Phase) -> io::Result<()> {
         #[cfg(test)]
-        if self.fault == Some((_step, _phase)) {
+        if self.faults.contains(&(_step, _phase)) {
             return Err(io::Error::other("injected organizer store fault"));
         }
         Ok(())
@@ -369,7 +383,7 @@ fn read_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
+pub(crate) enum Step {
     Initialize,
     Floor,
     Pending,
@@ -383,7 +397,7 @@ enum Step {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
+pub(crate) enum Phase {
     Before,
     Sync,
 }
