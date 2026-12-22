@@ -5,8 +5,9 @@
 //! does after every plan. A background page would then lose focus and get it
 //! again with each plan, the last time just before the input. Many pages load
 //! their data again whenever they get focus and replace what they show, so the
-//! node checked before that is gone. From revision 39 the extension can keep
-//! the attachment until the call's last plan.
+//! node checked before that is gone. The extension therefore keeps one
+//! attachment until the call's last plan. Copies older than
+//! `revision::FOCUS_HOLD_MIN_REVISION` can't.
 
 use super::*;
 

@@ -75,6 +75,14 @@ pub(super) fn mutating_plan(command: &Value) -> bool {
     match command["action"].as_str() {
         // Ending the emulated focus of a finished call sends nothing to the page.
         Some("status" | "release_focus") => false,
+        // Giving a page focus before its element is looked up is not the
+        // action. A call stopped after it can say that nothing was sent.
+        Some("cdp") if command["focus_hold"] == "begin" => {
+            command["commands"].as_array().is_none_or(|commands| {
+                let method = input::focus_emulation()["method"].clone();
+                commands.iter().any(|command| command["method"] != method)
+            })
+        }
         Some("cdp") => command["commands"]
             .as_array()
             .is_none_or(|commands| mutating_commands(commands)),
@@ -257,7 +265,7 @@ struct TabIdentity {
     claimed: bool,
     handed: bool,
     interaction_epoch: u64,
-    /// The host an unclaimed handed tab shows, from revision 39.
+    /// The host an unclaimed handed tab shows. Older extensions don't say.
     #[serde(default)]
     site: Option<String>,
 }

@@ -1911,6 +1911,21 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_chrome_command_is_named_with_chromes_message() {
+        let reply = decoded(json!({
+            "browser":"user","outcome":"refused","reason":"cdp_error","input_dispatched":false,
+            "detail":{"method":"DOM.getContentQuads","code":-32000,"message":"No node with given id found"},
+            "remedy":"Take a fresh snapshot, then try again."
+        }));
+        let text = texts(&reply).join("\n");
+        assert!(
+            text.contains("Chrome rejected DOM.getContentQuads: No node with given id found."),
+            "{text}"
+        );
+        assert!(text.contains("Take a fresh snapshot"), "{text}");
+    }
+
+    #[test]
     fn user_browser_status_names_connection_and_available_tabs() {
         let connected = decoded(json!({
             "browser":"user",
@@ -1918,13 +1933,13 @@ mod tests {
             "connected":true,
             "tabs":[
                 {"tab":"tab-1","claim":"claimed_by_this_route","interaction_epoch":7},
-                {"tab":"tab-2","claim":"unclaimed_handed","interaction_epoch":2}
+                {"tab":"tab-2","claim":"unclaimed_handed","site":"github.com","interaction_epoch":2}
             ]
         }));
         let connected_text = texts(&connected).join("\n");
         assert!(connected_text.contains("The Chrome extension is connected."));
         assert!(connected_text.contains("Available tab tab-1 is claimed."));
-        assert!(connected_text.contains("Available tab tab-2 is not claimed."));
+        assert!(connected_text.contains("Available tab tab-2 is not claimed. It shows github.com."));
         assert!(!connected_text.contains("epoch"), "{connected_text}");
         assert!(!connected_text.contains("Done."));
         assert!(model_view_problems_for_action(&connected, "status").is_empty());

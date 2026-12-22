@@ -3,6 +3,7 @@ use super::*;
 pub(crate) mod click_regressions;
 mod press_key;
 mod prompts;
+mod redraw_on_focus;
 mod release_tab;
 mod tool_call;
 mod unconfirmed_read;
@@ -112,6 +113,7 @@ const CLEARED_TYPING: [&str; 6] = [
 #[derive(Default)]
 pub(crate) struct DoubleState {
     release: release_tab::Script,
+    redraw: redraw_on_focus::Script,
     settled: bool,
     attempted_navigation_after_click: Option<action_replies::BlockedNavigation>,
     click_landing: Option<String>,
