@@ -17,12 +17,12 @@ async function setup() {
   let failed = null;
   // Chrome puts its error page where the page would be. The debugger reports
   // the failed address as unreachableUrl, while no observer can be injected.
-  const showErrorPage = (error, { listed = true } = {}) => {
+  const showErrorPage = (error, { listed = true, url = blocked } = {}) => {
     failed = { listed };
     f.chrome.tabData.get(2).documentId = "error-document";
     f.chrome.observations.delete("2:0");
     f.chrome.sentinels.delete("2:0");
-    f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 2, frameId: 0, url: blocked, error });
+    f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 2, frameId: 0, url, error });
   };
   const showPage = url => {
     failed = null;
@@ -52,10 +52,10 @@ async function setup() {
     return result;
   };
   // Our rules are active for `tabId` when Chrome reports the block.
-  const block = async ({ tabId = 2, origins = ["https://example.com"], prepare = () => {} } = {}) => {
-    const rules = await f.agent.popupNavigationRules.reserve(tabId, guardPolicy({ origins }));
+  const block = async ({ tabId = 2, prepare = () => {}, url, ...policy } = {}) => {
+    const rules = await f.agent.popupNavigationRules.reserve(tabId, guardPolicy(policy));
     prepare();
-    showErrorPage("net::ERR_BLOCKED_BY_CLIENT");
+    showErrorPage("net::ERR_BLOCKED_BY_CLIENT", { url });
     await rules.close();
   };
   const policy = guardPolicy({ origins: ["https://blocked.example"], settle: { ms: 250, quiet_ms: 60 } });
@@ -147,6 +147,29 @@ test("a site the person's own blocker stopped is not named as our block", async 
     f.tabs.tabs.delete(1);
   } });
   assert.equal(await cause(), "blocked");
+});
+
+test("a public site the person's own blocker stopped is not named as our block", async () => {
+  const f = await setup();
+  const public_sites = { rules: "example\n", excluded_suffixes: ["excluded.example"] };
+  const named = { origins: ["https://example.com"], domains: [] };
+  const everyPublicSite = { ...named, public_sites: true };
+  const cause = async (options, url) => {
+    await f.block({ public_sites, url, ...options });
+    return (await f.run(f.cdp(metadata))).error_page;
+  };
+  assert.equal(await cause({}), "not_loaded");
+  // Chrome doesn't say how the request was sent, and our rules stop some.
+  for (const levels of [{ load: named, action: everyPublicSite }, { load: everyPublicSite, action: named }]) {
+    assert.equal(await cause(levels), "blocked");
+  }
+  // Our rules stop these even with an approval for all public sites.
+  for (const url of ["https://example/", "https://blocked.example:8443/", "https://site.excluded.example/", `https://${"a".repeat(32)}.example/`]) {
+    assert.equal(await cause({}, url), "blocked", url);
+  }
+  // An approval that names the long address does reach Chrome's rules.
+  const long = `https://${"a".repeat(32)}.example`;
+  assert.equal(await cause({ origins: [long] }, `${long}/`), "not_loaded");
 });
 
 test("a page the person loaded while navigation waited for the rules is not replaced", async () => {

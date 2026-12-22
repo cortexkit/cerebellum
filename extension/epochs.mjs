@@ -36,9 +36,10 @@ export const OBSERVED_INPUT_EVENTS = ["pointerdown", "pointerup", "mousedown", "
 // as untouched by the person. It covers a page that redirects as soon as it
 // loads, before the observer could be installed.
 const UNWATCHED_LIMIT_MS = 500;
-const startedByPerson = ({ transitionType, transitionQualifiers = [] }) =>
-  transitionQualifiers.some(qualifier => ["from_address_bar", "forward_back"].includes(qualifier))
-  || transitionType !== undefined && !["link", "form_submit"].includes(transitionType);
+const fromBrowserControls = ({ transitionQualifiers = [] }) =>
+  transitionQualifiers.some(qualifier => ["from_address_bar", "forward_back"].includes(qualifier));
+const startedByPerson = info => fromBrowserControls(info)
+  || info.transitionType !== undefined && !["link", "form_submit"].includes(info.transitionType);
 
 const frameKind = frameId => frameId === 0 ? "main" : "subframe";
 // Why the interaction epoch last moved, as a short closed code returned with
@@ -119,6 +120,15 @@ export class InteractionEpochs {
       if (info.transitionQualifiers?.includes("client_redirect") && unwatchedMs <= UNWATCHED_LIMIT_MS) return;
     }
     this.countNavigation(record);
+  }
+
+  // The address changed without a new document, so neither bump nor
+  // navigationCommitted sees it. A site that swaps views this way does so for
+  // the Back button and the address bar too, and those give the page no input
+  // to observe. Only Chrome's qualifier tells them from the page's own
+  // pushState or link, which must not count.
+  addressChangedInPage(info) {
+    if (info.frameId === 0 && fromBrowserControls(info)) this.countNavigation(this.record(info.tabId));
   }
 
   forget(tabId) {

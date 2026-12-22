@@ -5,6 +5,9 @@ const regex = (regexFilter, extra) => ({ regexFilter, isUrlFilterCaseSensitive: 
 const rule = (priority, type, condition) => ({ priority, action: { type }, condition });
 const MAX_PUBLIC_RULE_LABEL = 31;
 
+// Whether the rules for public sites stop this host although it is public.
+export const exceedsPublicRuleLabel = host => host.split(".").some(part => part.length > MAX_PUBLIC_RULE_LABEL);
+
 export const EXACT_GRANT_PRIORITY = 6;
 export const domainAllow = domains => rule(EXACT_GRANT_PRIORITY, "allow", regex(
   "^https://[a-z0-9.-]*[a-z0-9]/", { requestDomains: domains },

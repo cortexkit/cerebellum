@@ -2,6 +2,7 @@ use super::{
     operator_apps, target_resolution::names_in_part, windows_identity_card::package_card_name,
 };
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
+use cerebellum_ability::label::{app_description_or_identity, app_name_or_identity};
 use cerebellum_computer::platform::{
     windows::{
         identity::{
@@ -253,13 +254,30 @@ pub(crate) fn grant_for_pid(pid: u32) -> Option<ProcessGrant> {
     (!blocked(&identity)).then(|| identity.grant(pid))
 }
 
+/// The application's name and what an approval covers, as shown to the person.
 pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
-    read(grant).ok().map(card_name)
+    Some(card_name(&read(grant).ok()?))
+}
+
+/// The same with the name exactly as the application gives it. A check that
+/// must recognise a name would miss one in the part that is cut for showing.
+pub(crate) fn name_to_check(grant: &ProcessGrant) -> Option<String> {
+    Some(checked_name(&read(grant).ok()?))
+}
+
+fn checked_name(identity: &LiveIdentity) -> String {
+    match (&identity.package, &identity.principal) {
+        (Some(package), Principal::Packaged { family, .. }) => format!(
+            "{} ({family}, {}, {})",
+            identity.display_name, package.publisher_display_name, package.publisher
+        ),
+        _ => describe(identity, &identity.display_name),
+    }
 }
 
 /// The name a person sees for an app: on consent cards, in the list of
 /// permissions and beside the agent's cursor.
-pub(crate) fn card_name(identity: LiveIdentity) -> String {
+pub(crate) fn card_name(identity: &LiveIdentity) -> String {
     if let (Some(package), Principal::Packaged { family, .. }) =
         (&identity.package, &identity.principal)
     {
@@ -270,27 +288,33 @@ pub(crate) fn card_name(identity: LiveIdentity) -> String {
             package.signature_kind == SIGNATURE_KIND_SYSTEM,
         );
     }
+    let subject = identity.principal.to_string();
+    // Cut the name before the facts are joined to it: the program chose the
+    // name, and a long one would push away what the person decides on.
+    let name = app_name_or_identity(&identity.display_name, &subject);
+    app_description_or_identity(&describe(identity, &name), &subject)
+}
+
+/// `name` joined with the facts about this program that an approval binds.
+fn describe(identity: &LiveIdentity, name: &str) -> String {
     if identity.session_writable {
-        return identity.display_name;
+        return name.to_owned();
     }
-    match identity.principal {
+    match &identity.principal {
         Principal::Signed {
             cn,
             organization,
             program,
             ..
         } => {
-            let subject = [cn, organization]
+            let subject = [cn.as_str(), organization.as_str()]
                 .into_iter()
                 .filter(|name| !name.is_empty())
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!(
-                "{} (any program this publisher, {}, signs as {})",
-                identity.display_name, subject, program
-            )
+            format!("{name} (any program this publisher, {subject}, signs as {program})")
         }
-        _ => identity.display_name,
+        _ => name.to_owned(),
     }
 }
 
@@ -386,6 +410,20 @@ mod tests {
                 package: None,
             },
         }
+    }
+
+    #[test]
+    fn a_long_name_is_cut_before_the_publisher_is_added() {
+        let mut app = fixture(1, 1, "one.exe", &format!("{} Alfonso", "x".repeat(300))).identity;
+        let cut = format!("{}…", "x".repeat(117));
+        assert_eq!(
+            card_name(&app),
+            format!("{cut} (any program this publisher, Publisher, CortexKit, signs as one.exe)")
+        );
+        // The check for the person's own apps still reads the whole name.
+        assert!(operator_apps::title_names_operator_app(&checked_name(&app)));
+        app.session_writable = true;
+        assert_eq!(card_name(&app), cut);
     }
 
     #[test]

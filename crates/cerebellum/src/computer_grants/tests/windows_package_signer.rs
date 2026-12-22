@@ -164,5 +164,5 @@ fn assert_name_resolves_to(package: &Principal, need: &GrantNeed) {
         ));
     }
     assert_eq!(app_identity(&live), code.identity());
-    assert_eq!(card_name(live), *display_name);
+    assert_eq!(card_name(&live), *display_name);
 }

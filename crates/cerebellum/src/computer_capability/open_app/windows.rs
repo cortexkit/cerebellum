@@ -5,6 +5,7 @@ use crate::terminal_arbiter::windows_launch::creation::{
     CreateError, CreationEvidence, CreationWaiter, DaemonCreation, ResumeAuthority,
 };
 use crate::terminal_arbiter::windows_launch::LaunchPermit;
+use cerebellum_ability::label::app_name_or_identity;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, DaemonCreated, OpenAppBounds, OpenedApp, RunningAppInstance,
     WindowsLaunchGate, WindowsResumeFailure,
@@ -387,6 +388,8 @@ impl WindowsLaunchGate for ResumeGate {
 }
 
 pub(super) fn consent_name(app: &InstalledApp) -> String {
+    // Cut the name before facts about the program are joined to it.
+    let name = app_name_or_identity(&app.name, &app.bundle_identity);
     match app.bundle_identity.parse::<Principal>() {
         Ok(Principal::Signed {
             cn,
@@ -399,12 +402,9 @@ pub(super) fn consent_name(app: &InstalledApp) -> String {
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!(
-                "{} (any program this publisher, {}, signs as {})",
-                app.name, subject, program
-            )
+            format!("{name} (any program this publisher, {subject}, signs as {program})")
         }
-        _ => app.name.clone(),
+        _ => name,
     }
 }
 
@@ -546,6 +546,24 @@ mod tests {
             build_version: None,
             windows_entry: None,
         }
+    }
+
+    #[test]
+    fn windows_open_app_cuts_a_long_name_before_the_publisher_is_added() {
+        let mut long = app(&"x".repeat(300), "editor.exe", 1);
+        let cut = format!("{}…", "x".repeat(117));
+        assert_eq!(consent_name(&long), cut);
+        long.bundle_identity = Principal::Signed {
+            root: [1; 32],
+            cn: "Publisher".into(),
+            organization: String::new(),
+            program: "editor.exe".into(),
+        }
+        .to_string();
+        assert_eq!(
+            consent_name(&long),
+            format!("{cut} (any program this publisher, Publisher, signs as editor.exe)")
+        );
     }
 
     #[test]

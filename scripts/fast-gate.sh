@@ -308,6 +308,8 @@ fi
 if [ "$part" = linux ]; then
 start_static_phase "fast-gate self-tests" env FAST_GATE_PHASE_CASE= scripts/lib/fast-gate.test.sh
 start_static_phase "shared train lock" scripts/train-push-lock.test.sh
+start_static_phase "extension changes raise its revision" \
+  bash -c 'scripts/extension-revision-check.test.sh && scripts/extension-revision-check.sh'
 start_static_phase "ability reader rehearsal checks" bash scripts/desk-build-abilities.sh --self-test
 start_static_phase "module wiring: scripts/module-wiring-gate.sh" ./scripts/module-wiring-gate.sh
 # The full gate's test-code source scans take seconds and catch defects no

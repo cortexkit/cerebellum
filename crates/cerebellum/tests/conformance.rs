@@ -1094,6 +1094,95 @@ async fn live_daemon_fences_every_operator_directory() {
     daemon.stop().await;
 }
 
+/// Let the user write to `folder` but not change its access list, while every
+/// account can read it. The entry for the owner replaces the owner's own right to
+/// change that list; it isn't inherited, so files made inside can be protected.
+#[cfg(windows)]
+fn keep_from_being_made_private(folder: &Path) {
+    use std::process::{Command, Stdio};
+    let user = cerebellum_windows::current_process_token_user_sid().unwrap();
+    let icacls = cerebellum_windows::windows_system_directory()
+        .unwrap()
+        .join("icacls.exe");
+    let mut command = Command::new(icacls);
+    command
+        .arg(folder)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("*{user}:(OI)(CI)M"))
+        .args(["*S-1-3-4:RX", "*S-1-1-0:(OI)(CI)RX"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cerebellum_windows::spawn::spawn_command(&mut command).unwrap();
+    assert!(child.wait().unwrap().success(), "{}", folder.display());
+}
+
+/// A module that can't make its folders private must still start, because one
+/// that doesn't can't tell anyone what is wrong. Its stores refuse to write.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_module_starts_and_reports_folders_it_cannot_make_private() {
+    use cerebellum::agent_grants::{
+        AgentGrantStorage, AgentGrantStoreState, FilesystemAgentGrantStorage,
+    };
+
+    let Some(home) = managed_settings::fenced_home(
+        "live_module_starts_and_reports_folders_it_cannot_make_private",
+        HANG_GUARD,
+    )
+    .await
+    else {
+        return;
+    };
+    let data_home = cortexkit_test_support::fenced_subc_env_dir(&home, "XDG_DATA_HOME");
+    let module = cerebellum_core::format_floor::module_directory(&data_home);
+    let folders = [
+        module.clone(),
+        module.join("journal"),
+        module.join("browser"),
+    ];
+    for folder in &folders {
+        fs::create_dir_all(folder).unwrap();
+    }
+    for folder in &folders {
+        keep_from_being_made_private(folder);
+    }
+
+    let (mut daemon, connection) = start_live_daemon_with_browser(false, home).await;
+    let mut client = connect_client(&connection).await;
+    managed_settings::record_phase("waiting for module registration in the catalog");
+    wait_for_cerebellum_catalog(&mut client).await;
+    // Until the module can bind a route, its health reply has no metrics.
+    managed_settings::record_phase("waiting for the module to bind a route");
+    open_live_route(&mut client).await;
+    managed_settings::record_phase("reading health and saving a permission");
+    let frame = send_control_request(
+        &mut client,
+        1 << 33,
+        ClientControlRequest::SupervisorHealthProbe {
+            module_id: MODULE_ID.into(),
+        },
+    )
+    .await;
+    let health: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(
+        health["metrics"]["privateStateTightenFailures"],
+        folders.len(),
+        "{health}"
+    );
+
+    let store = FilesystemAgentGrantStorage::production().unwrap();
+    assert!(store.path().starts_with(&module), "{:?}", store.path());
+    let error = store.save(&AgentGrantStoreState::default()).unwrap_err();
+    assert!(
+        error.to_string().contains("create directory"),
+        "the folder check must be what refuses: {error}"
+    );
+    assert!(!store.path().exists());
+    drop(client);
+    daemon.stop().await;
+}
+
 struct LiveDaemonGuard {
     task: Option<JoinHandle<Result<(), subc_daemon::bootstrap::BootstrapError>>>,
     directory: PathBuf,
