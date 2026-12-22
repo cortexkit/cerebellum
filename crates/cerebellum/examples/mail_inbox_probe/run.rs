@@ -41,6 +41,7 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   accounts                       check that only the made-up account exists
   wait-synced COUNT SECONDS      wait until Mail shows the whole inbox
   measure                        all speed measurements
+  parallel                       one mail for each event, several events at a time
   order                          how Mail orders the inbox
   save-ids NAME                  remember the ids of the newest and oldest mails
   compare-ids NAME               compare them with the ids now
@@ -104,6 +105,7 @@ fn checked_run() -> Outcome<()> {
             _ => return refuse(USAGE),
         },
         ["measure"] => Step::Measure,
+        ["parallel"] => Step::Parallel,
         ["order"] => Step::Order,
         ["save-ids", name] => match id_file(name) {
             Some(path) => Step::SaveIds(path),
@@ -134,6 +136,7 @@ fn checked_run() -> Outcome<()> {
         Step::Accounts => Ok(()),
         Step::WaitSynced(count, limit) => probe.wait_synced(count, limit),
         Step::Measure => probe.measure_all(),
+        Step::Parallel => probe.measure_parallel(),
         Step::Order => probe.describe_order(),
         Step::SaveIds(path) => probe.save_ids(&path),
         Step::CompareIds(path) => probe.compare_ids(&path),
@@ -145,6 +148,7 @@ enum Step {
     Accounts,
     WaitSynced(usize, Duration),
     Measure,
+    Parallel,
     Order,
     SaveIds(PathBuf),
     CompareIds(PathBuf),
@@ -618,6 +622,126 @@ impl Probe {
             )?;
         }
         Ok(())
+    }
+
+    /// Whether Mail answers faster when several events wait at the same time.
+    fn measure_parallel(&mut self) -> Outcome<()> {
+        const FIELDS: [MailField; 6] = [
+            MailField::Id,
+            MailField::Received,
+            MailField::Junk,
+            MailField::To,
+            MailField::Cc,
+            MailField::MessageId,
+        ];
+        let count = self.inbox_count()?;
+        self.line(format!(
+            "\nSeveral events at a time, inbox with {count} mails, newest at position 1"
+        ))?;
+        self.line(stats::header())?;
+        for position in [1, 100, 1_000, 5_000, 20_000] {
+            if position <= count {
+                let mails = range(position, position)?;
+                self.measure(
+                    &format!("one event: id of the mail at position {position}"),
+                    |_| vec![Question::Inbox(mails, MailField::Id)],
+                    |values| single_answers(MailField::Id, values),
+                )?;
+            }
+        }
+        let size = count.min(100);
+        let by_position: Vec<_> = (1..=size).map(|at| range(at, at)).collect::<Outcome<_>>()?;
+        let ids: Vec<_> = self
+            .list(range(1, 20)?, 20)?
+            .iter()
+            .map(|mail| Mails::Id(mail.id))
+            .collect();
+        for (what, mails, fields) in [
+            (
+                "newest 100 by position, six properties",
+                &by_position,
+                &FIELDS[..],
+            ),
+            (
+                "newest 100 by position, To only",
+                &by_position,
+                &FIELDS[3..4],
+            ),
+            ("20 mails by id, six properties", &ids, &FIELDS[..]),
+        ] {
+            let questions: Vec<_> = mails
+                .iter()
+                .flat_map(|mails| fields.iter().map(|field| Question::Inbox(*mails, *field)))
+                .collect();
+            for threads in [1, 4, 8, 16] {
+                self.ask_in_parallel(what, &questions, threads)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ask_in_parallel(
+        &mut self,
+        what: &str,
+        questions: &[Question<'static>],
+        threads: usize,
+    ) -> Outcome<()> {
+        const BATCHES: usize = 6;
+        let process = self.process;
+        let (mut batches, mut single, mut names) = (Vec::new(), Vec::new(), Vec::new());
+        let mut failed_events = 0;
+        for _ in 0..BATCHES {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let done = AtomicBool::new(false);
+            let started = Instant::now();
+            let (answers, waits, elapsed) = std::thread::scope(|scope| {
+                let asking = scope.spawn(|| {
+                    let mut times = Vec::new();
+                    while !done.load(Ordering::Acquire) {
+                        times.push(process.ask(Question::AppName, DEADLINE).elapsed);
+                        sleep(Duration::from_millis(50));
+                    }
+                    times
+                });
+                let workers: Vec<_> = (0..threads)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut answers = Vec::new();
+                            loop {
+                                let at = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(question) = questions.get(at) else {
+                                    return answers;
+                                };
+                                let answer = process.ask(*question, DEADLINE);
+                                answers.push((answer.elapsed, answer.result.is_ok()));
+                            }
+                        })
+                    })
+                    .collect();
+                let answers: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+                let elapsed = started.elapsed();
+                done.store(true, Ordering::Release);
+                (answers, asking.join(), elapsed)
+            });
+            batches.push(elapsed);
+            for answers in answers {
+                let Ok(answers) = answers else {
+                    return failed("a thread that asked Mail ended early");
+                };
+                failed_events += answers.iter().filter(|(_, ok)| !ok).count();
+                single.extend(answers.into_iter().map(|(elapsed, _)| elapsed));
+            }
+            names.extend(waits.unwrap_or_default());
+        }
+        let note = format!("{} events, {failed_events} failed", questions.len());
+        self.line(stats::row(
+            &format!("{what}, {threads} at a time"),
+            &batches,
+            0,
+            &note,
+        ))?;
+        self.line(stats::row("    each event", &single, 0, "ok"))?;
+        self.line(stats::row("    the app's name meanwhile", &names, 0, "ok"))
     }
 
     // -- order
