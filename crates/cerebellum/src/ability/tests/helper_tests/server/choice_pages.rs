@@ -137,6 +137,29 @@ async fn offer(choices: Vec<ScopeChoice>) -> (Result<Vec<ScopeChoice>, PickError
 }
 
 #[tokio::test]
+async fn a_choice_detail_crosses_the_helper_boundary_cut_to_the_label_bound() {
+    let long = format!("{}é", "x".repeat(CHOICE_LABEL_BYTES - 1));
+    let mut with_detail = choice("a", "Work", None);
+    with_detail.detail = Some("work@example.test".into());
+    let mut long_detail = choice("b", "Home", None);
+    long_detail.detail = Some(long);
+    let (result, _) = offer(vec![with_detail, long_detail, choice("c", "Plain", None)]).await;
+    let details: Vec<_> = result
+        .unwrap()
+        .into_iter()
+        .map(|choice| (choice.id, choice.detail))
+        .collect();
+    assert_eq!(
+        details,
+        [
+            ("a".to_owned(), Some("work@example.test".to_owned())),
+            ("b".to_owned(), Some("x".repeat(CHOICE_LABEL_BYTES - 1))),
+            ("c".to_owned(), None),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn byte_cut_choice_pages_keep_capped_accounts_and_qualify_labels_on_the_card() {
     // Each filler fits every per-choice bound, but the JSON escapes of its
     // id and account push the array past the byte bound before the

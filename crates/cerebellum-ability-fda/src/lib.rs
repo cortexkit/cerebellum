@@ -9,7 +9,7 @@ pub mod manifest;
 mod people;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -1970,7 +1970,7 @@ mod tests {
                 "messages.list",
                 json!({"conversation":"chat-a"}),
                 json!({"conversation":["all"]})
-            )["items"][3],
+            )["items"][4],
             json!({"id":"zero","conversation":"chat-a","sent_ms":null,"from_me":null,
                  "sender":null,"text":null,"text_state":"absent","truncated":[]})
         );
@@ -2645,7 +2645,7 @@ mod tests {
                 Token::Messages,
                 "messages.list",
                 json!({"conversation":"c"}),
-                json!({"conversation":["c"]})
+                json!({"conversation":["all"]})
             ),
             json!({"items":[
                 message("newest", 978307205000, false, json!("first"), "ok"),
