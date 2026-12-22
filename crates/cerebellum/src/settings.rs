@@ -569,6 +569,14 @@ pub(crate) struct StartupSettings {
     pub(crate) live: LiveSettings,
 }
 
+/// Whether a layer this build doesn't know set one of the fields. The decoder
+/// accepts such a view, but this module can't tell what that layer may set, so
+/// it neither applies the view nor reviews a change against it.
+fn has_unknown_source(view: &ConfigView) -> bool {
+    view.source_layers()
+        .any(|(_, layer)| layer.known_layer().is_none())
+}
+
 fn validate_view(view: &ConfigView) -> Result<(), &'static str> {
     if view.project_id.is_some()
         || view
