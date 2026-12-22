@@ -46,9 +46,9 @@ pub enum Setup {
 /// to constrain the work they do inside that thread.
 pub trait Store: 'static {
     /// Only the PIM helper compiled with `organizer_changes_reviewed` accepts
-    /// `inspect`. Other stores accept only the standard helper requests.
+    /// `inspect` and `apply`. Other stores accept only the standard helper requests.
     #[cfg(any(organizer_changes_reviewed, test))]
-    const SUPPORTS_INSPECT: bool = false;
+    const SUPPORTS_CHANGES: bool = false;
 
     #[cfg(any(organizer_changes_reviewed, test))]
     fn inspect(
@@ -57,6 +57,18 @@ pub trait Store: 'static {
         _deadline: Instant,
     ) -> super::pim_changes::InspectReply {
         super::pim_changes::InspectReply::Refused {
+            code: super::pim_changes::ChangeRefusal::HelperUnavailable,
+        }
+    }
+
+    /// Save at most once, and never start a save at or after the deadline.
+    #[cfg(any(organizer_changes_reviewed, test))]
+    fn apply(
+        &mut self,
+        _request: super::pim_changes::PimChangeRequest,
+        _deadline: Instant,
+    ) -> super::pim_changes::ApplyReply {
+        super::pim_changes::ApplyReply::Refused {
             code: super::pim_changes::ChangeRefusal::HelperUnavailable,
         }
     }
@@ -165,10 +177,10 @@ impl<T: Transport, C: Clock, F, S, P> Server<T, C, F, S, P> {
         loop {
             let idle = clock.now() + IDLE_BACKSTOP;
             #[cfg(any(organizer_changes_reviewed, test))]
-            let inspect = B::SUPPORTS_INSPECT;
+            let changes = B::SUPPORTS_CHANGES;
             #[cfg(not(any(organizer_changes_reviewed, test)))]
-            let inspect = false;
-            let request = read_request(&mut transport, &clock, Some(idle), inspect)?;
+            let changes = false;
+            let request = read_request(&mut transport, &clock, Some(idle), changes)?;
             let setup = match request {
                 Incoming::Read(Request::Setup { token }) => Some(token),
                 _ => None,
@@ -252,17 +264,18 @@ impl Worker {
             return error_reply(ErrorCode::AbilitySourceFailed);
         }
         let deadline = clock.now() + STORE_LIMIT;
+        let unanswered = unanswered_reply(&request);
         let result = match self.start(Job::Bounded(request, deadline)) {
             Ok(result) => result,
             Err(code) => return error_reply(code),
         };
         match clock.recv_until(&result, deadline) {
             Ok(reply) if clock.now() < deadline => reply,
-            Ok(_) => error_reply(ErrorCode::AbilitySourceTimeout),
-            Err(RecvTimeoutError::Disconnected) => error_reply(ErrorCode::AbilitySourceFailed),
+            Ok(_) => unanswered(ErrorCode::AbilitySourceTimeout),
+            Err(RecvTimeoutError::Disconnected) => unanswered(ErrorCode::AbilitySourceFailed),
             Err(RecvTimeoutError::Timeout) => {
                 self.abandoned = Some(result);
-                error_reply(ErrorCode::AbilitySourceTimeout)
+                unanswered(ErrorCode::AbilitySourceTimeout)
             }
         }
     }
@@ -307,10 +320,19 @@ fn dispatch(
     #[cfg(any(organizer_changes_reviewed, test))]
     let request = match request {
         Incoming::Read(request) => request,
-        Incoming::Inspect(request) => {
-            let value = serde_json::to_value(store.inspect(request, deadline))
-                .map_err(|_| ErrorCode::AbilitySourceFailed)?;
-            return Ok(Reply::Result { value });
+        Incoming::Change(request) => {
+            use super::pim_changes::PimChangeRequest;
+            let value = match request {
+                PimChangeRequest::Inspect { .. } => {
+                    serde_json::to_value(store.inspect(request, deadline))
+                }
+                PimChangeRequest::Apply { .. } => {
+                    serde_json::to_value(store.apply(request, deadline))
+                }
+            };
+            return value
+                .map(|value| Reply::Result { value })
+                .map_err(|_| ErrorCode::AbilitySourceFailed);
         }
     };
     match request {
@@ -343,21 +365,61 @@ fn dispatch(
     }
 }
 
+/// How to answer a request that reached the worker but got no reply in time.
+/// The worker may still be inside the save of an `apply`, or may have died in
+/// it, so only `apply` says that its outcome is unknown.
+fn unanswered_reply(_request: &Incoming) -> fn(ErrorCode) -> Reply {
+    #[cfg(any(organizer_changes_reviewed, test))]
+    if matches!(
+        _request,
+        Incoming::Change(super::pim_changes::PimChangeRequest::Apply { .. })
+    ) {
+        return |_| Reply::Result {
+            value: serde_json::to_value(super::pim_changes::ApplyReply::Unknown)
+                .expect("a reply without fields is serializable"),
+        };
+    }
+    error_reply
+}
+
 fn error_reply(code: ErrorCode) -> Reply {
     Reply::Error { code }
 }
 
 #[cfg(test)]
-mod inspect_tests {
+mod change_tests {
     use super::*;
     use crate::helper_server::{framing::decode_request, pim_changes::*};
 
     const INSPECT: &[u8] = br#"{"method":"inspect","token":"cap/reminders.read@1","op":"reminders.complete","args":{"list":"picked","id":"task","revision":"old"},"scope":{"list":["picked"]}}"#;
 
-    struct Fixture(Instant);
+    fn apply_frame() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "method": "apply", "token": Token::Reminders, "op": "reminders.complete",
+            "scope": {"list": ["picked"]},
+            "args": {
+                "input": {"list": "picked", "id": "task", "revision": "old"},
+                "expected": {"kind": "deleted"},
+                "approved": {
+                    "store": {"readable": []},
+                    "place": {"name": "List", "account": "", "name_unique": "yes"},
+                    "subject": {"kind": "create", "destination": "reminders"}
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    enum Apply {
+        Done,
+        Panic,
+        Stuck(Receiver<()>),
+    }
+
+    struct Fixture(Instant, Apply);
 
     impl Store for Fixture {
-        const SUPPORTS_INSPECT: bool = true;
+        const SUPPORTS_CHANGES: bool = true;
 
         fn inspect(&mut self, request: PimChangeRequest, deadline: Instant) -> InspectReply {
             assert_eq!(deadline, self.0 + Duration::from_secs(8));
@@ -366,6 +428,21 @@ mod inspect_tests {
             assert!(scope.contains("picked"));
             InspectReply::Refused {
                 code: ChangeRefusal::ItemNotFound,
+            }
+        }
+
+        fn apply(&mut self, request: PimChangeRequest, deadline: Instant) -> ApplyReply {
+            assert_eq!(deadline, self.0 + Duration::from_secs(8));
+            assert_eq!(request.decode().unwrap().0.place(), "picked");
+            match &self.1 {
+                Apply::Done => {}
+                Apply::Panic => std::panic::panic_any("the save died"),
+                Apply::Stuck(release) => release.recv().unwrap(),
+            }
+            ApplyReply::Done {
+                id: "task".into(),
+                revision: Some("new".into()),
+                added_alerts: false,
             }
         }
 
@@ -405,11 +482,23 @@ mod inspect_tests {
         }
     }
 
+    /// Reaches every deadline at once, so no test waits for the real limit.
+    struct ExpiredClock(Instant);
+    impl Clock for ExpiredClock {
+        fn now(&self) -> Instant {
+            self.0
+        }
+
+        fn recv_until<T>(&self, _: &Receiver<T>, _: Instant) -> Result<T, RecvTimeoutError> {
+            Err(RecvTimeoutError::Timeout)
+        }
+    }
+
     #[test]
     fn inspect_uses_the_bounded_worker_and_existing_result_envelope() {
         let now = Instant::now();
-        let mut worker = Worker::new(move || Fixture(now)).unwrap();
-        let request = decode_request(INSPECT, Fixture::SUPPORTS_INSPECT).unwrap();
+        let mut worker = Worker::new(move || Fixture(now, Apply::Done)).unwrap();
+        let request = decode_request(INSPECT, Fixture::SUPPORTS_CHANGES).unwrap();
         let reply = worker.request(request, &FixedClock(now));
         assert_eq!(
             serde_json::to_value(reply).unwrap(),
@@ -419,9 +508,47 @@ mod inspect_tests {
         );
     }
 
+    fn send_apply(worker: &mut Worker, clock: &impl Clock) -> Value {
+        let request = decode_request(&apply_frame(), true).unwrap();
+        serde_json::to_value(worker.request(request, clock)).unwrap()
+    }
+
     #[test]
-    fn reader_grammar_rejects_inspect_and_call_cannot_dispatch_it() {
+    fn apply_answers_with_the_store_reply_in_the_same_envelope() {
+        let now = Instant::now();
+        let mut worker = Worker::new(move || Fixture(now, Apply::Done)).unwrap();
+        assert_eq!(
+            send_apply(&mut worker, &FixedClock(now)),
+            serde_json::json!({
+                "type": "result", "value": {"status": "done", "id": "task", "revision": "new"}
+            })
+        );
+    }
+
+    #[test]
+    fn an_apply_the_worker_never_finished_is_unknown_and_is_not_sent_again() {
+        let unknown = serde_json::json!({"type": "result", "value": {"status": "unknown"}});
+        let now = Instant::now();
+
+        let mut dead = Worker::new(move || Fixture(now, Apply::Panic)).unwrap();
+        assert_eq!(send_apply(&mut dead, &FixedClock(now)), unknown);
+
+        let (release, stuck) = mpsc::channel();
+        let mut worker = Worker::new(move || Fixture(now, Apply::Stuck(stuck))).unwrap();
+        assert_eq!(send_apply(&mut worker, &ExpiredClock(now)), unknown);
+        // The worker may still be saving, so nothing else may reach the store.
+        assert_eq!(
+            send_apply(&mut worker, &FixedClock(now)),
+            serde_json::json!({"type": "error", "code": "ability_source_timeout"})
+        );
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn reader_grammar_rejects_changes_and_call_cannot_dispatch_them() {
         assert!(decode_request(INSPECT, false).is_err());
+        assert!(decode_request(&apply_frame(), true).is_ok());
+        assert!(decode_request(&apply_frame(), false).is_err());
         assert!(decode_request(br#"{"method":"inspect","method":"inspect","token":"cap/calendar.read@1","op":"events.delete","args":{},"scope":{}}"#, true).is_err());
         assert!(matches!(decode_request(br#"{"method":"call","token":"cap/calendar.read@1","op":"events.delete","args":{},"scope":{}}"#, true).unwrap(), Incoming::Read(Request::Call { .. })));
         assert!(crate::validate_args(
