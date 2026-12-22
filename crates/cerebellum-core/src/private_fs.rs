@@ -142,6 +142,10 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Create missing directories with access for the current user only. An existing
+/// `path` loses every grant to another account and stops inheriting from its
+/// parent, but keeps its owner, its deny entries and the user's own grants, so
+/// its access list need not equal that of a new directory.
 #[cfg(windows)]
 pub fn create_dir_all(path: &Path) -> io::Result<()> {
     reject_reparse_components(path)?;
@@ -679,7 +683,7 @@ mod tests {
 mod windows_tests {
     use super::*;
     use cortexkit_lease::test_support::{
-        assert_broad_inherited, assert_owner_only, grant_everyone, read_acl,
+        assert_broad_inherited, assert_owner_only, current_user_sid, grant_everyone, read_acl,
     };
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -725,6 +729,27 @@ mod windows_tests {
         if !directory {
             assert_eq!(acl.aces[0].flags, 0, "file ACE has no inheritance flags");
         }
+    }
+
+    /// Tightening an existing directory keeps the user's own grants and any deny
+    /// entries, so only a new directory has one exact list of entries.
+    fn assert_tightened_directory(path: &Path) {
+        const ACCESS_ALLOWED: u8 = 0;
+        const INHERITED_ACE: u8 = 0x10;
+        let acl = read_acl(path);
+        assert!(
+            acl.protected,
+            "the parent's permissions still apply: {path:?}"
+        );
+        assert!(acl.aces.iter().all(|ace| ace.flags & INHERITED_ACE == 0));
+        let user = current_user_sid();
+        let mut grants = acl.aces.iter().filter(|ace| ace.kind == ACCESS_ALLOWED);
+        assert!(
+            grants.clone().any(|ace| ace.sid == user),
+            "{path:?}: {acl:?}"
+        );
+        assert!(grants.all(|ace| ace.sid == user), "{path:?}: {acl:?}");
+        fs::read_dir(path).expect("the user keeps access");
     }
 
     #[test]
@@ -776,7 +801,7 @@ mod windows_tests {
         fs::create_dir(&existing).unwrap();
         assert_broad_inherited(&existing);
         create_dir_all(&existing).unwrap();
-        assert_protected_owner_only(&existing, true);
+        assert_tightened_directory(&existing);
     }
 
     #[test]
@@ -800,7 +825,7 @@ mod windows_tests {
         let chrome_before = read_acl(&chrome);
         assert_eq!(tighten_data_tree(&scratch.0), 0);
         for path in [&scratch.0, &journal, &browser, &profiles] {
-            assert_protected_owner_only(path, true);
+            assert_tightened_directory(path);
         }
         for path in [&state, &catalog] {
             assert_protected_owner_only(path, false);
