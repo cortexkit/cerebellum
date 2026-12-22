@@ -25,6 +25,7 @@ use super::identity::{
     LiveIdentity, Principal, IDENTITY_BOUND,
 };
 use super::launch::{script_host, LaunchInventory};
+use super::person_input::PersonInputWatch;
 
 mod actions;
 mod package_names;
@@ -231,13 +232,13 @@ pub(super) fn input_focus(
     end: Instant,
 ) -> ReadResult<InputFocus> {
     operation(pid, generation, end, move |uia, process| {
-        let window = bound_window(process, pid, hwnd)?
+        let window = bound_window(process, pid, hwnd, end)?
             .filter(|candidate| candidate.proof == proof)
             .ok_or(ReadError::Gone)?;
         let (_, thread) = window.proof.content_window_and_thread();
         let native =
             cerebellum_windows::gui_thread_windows(thread).map_err(|_| ReadError::Unreadable)?;
-        let scope = UiWindow::new(uia, process, pid, generation, &window)?;
+        let scope = UiWindow::new(uia, process, pid, generation, &window, end)?;
         let element = scope.focused(native.focus)?.ok_or(ReadError::Unreadable)?;
         let found = scope.find(&element_token(&element)?.key)?;
         let caret = scope.input_selection(&found, caret_limit)?;
@@ -276,14 +277,14 @@ pub(super) fn pointer_safe(
         if !contains(window.state.bounds, point) {
             return Err(ReadError::Unreadable);
         }
-        let scope = UiWindow::new(uia, process, pid, generation, window)?;
+        let scope = UiWindow::new(uia, process, pid, generation, window, end)?;
         let hit = scope.deepest_at(point)?.ok_or(ReadError::Unreadable)?;
         if !scope.safe_path(&hit)? {
             return Err(ReadError::Unsupported);
         }
         let active = active_window(&reading)?;
         if let Some((window, native)) = active {
-            let focused_scope = UiWindow::new(uia, process, pid, generation, window)?;
+            let focused_scope = UiWindow::new(uia, process, pid, generation, window, end)?;
             if let Some(element) = focused_scope.focused(native.focus)? {
                 let found = focused_scope.find(&element_token(&element)?.key)?;
                 if !focused_scope.safe_path(&found)? {
@@ -306,6 +307,7 @@ pub struct WindowsAppStateSource {
     cache: Arc<Mutex<WindowCache>>,
     app_blocked: fn(&LiveIdentity) -> bool,
     launch: Option<LaunchInventory>,
+    person_input: Option<Arc<PersonInputWatch>>,
 }
 
 #[derive(Default)]
@@ -358,6 +360,7 @@ impl WindowsAppStateSource {
             cache: Arc::default(),
             app_blocked,
             launch: None,
+            person_input: None,
         }
     }
 
@@ -368,6 +371,14 @@ impl WindowsAppStateSource {
     ) -> std::io::Result<Self> {
         self.launch = Some(LaunchInventory::start(name_blocked)?);
         Ok(self)
+    }
+
+    /// Start watching for the person's keyboard and mouse input. Call this
+    /// only in a build whose release keys admit input to the front app, and
+    /// only when the startup check found that input can be observed.
+    pub fn with_person_input_watch(mut self) -> Self {
+        self.person_input = PersonInputWatch::start().map(Arc::new);
+        self
     }
     /// Test the same client setup used for reads, without opening an application window.
     pub fn client_available() -> bool {
@@ -396,11 +407,11 @@ impl WindowsAppStateSource {
             ..
         } = element.key;
         operation(pid, generation, end, move |uia, process| {
-            let window = bound_window(process, pid, hwnd)?.ok_or(ReadError::Gone)?;
+            let window = bound_window(process, pid, hwnd, end)?.ok_or(ReadError::Gone)?;
             if element.proof != window.proof {
                 return Err(ReadError::Gone);
             }
-            let scope = UiWindow::new(uia, process, pid, generation, &window)?;
+            let scope = UiWindow::new(uia, process, pid, generation, &window, end)?;
             let found = scope.find(&element.key)?;
             let result = read(&scope, &found)?;
             scope.confirm()?;
@@ -442,7 +453,7 @@ impl WindowsAppStateSource {
                 windows.unreadable,
                 bounds.max_elements,
                 windows.eligible.iter().map(|window| {
-                    let scope = UiWindow::new(uia, process, pid, generation, window)?;
+                    let scope = UiWindow::new(uia, process, pid, generation, window, end)?;
                     let mut root = scope.tree(scope.root(), &mut budget, values)?;
                     let is_active =
                         active.is_some_and(|(active, _)| active.root.number == window.root.number);
@@ -556,7 +567,7 @@ fn focused_mark(
         let Some((active, info)) = active_window(&windows)? else {
             return Ok(None);
         };
-        let ui = UiWindow::new(uia, process, pid, generation, active)?;
+        let ui = UiWindow::new(uia, process, pid, generation, active, end)?;
         let mark = WindowMark {
             handle: ui.node(ui.root())?.handle(),
             title: Some(active.root.title.clone()).filter(|title| !title.is_empty()),
@@ -603,7 +614,7 @@ fn bound_hit(
         if ordered.count() + 1 != candidates.len() {
             return Err(ReadError::Unreadable);
         }
-        let ui = UiWindow::new(uia, process, pid, generation, window)?;
+        let ui = UiWindow::new(uia, process, pid, generation, window, end)?;
         let result = ui.hit(point)?;
         ui.confirm()?;
         Ok(result.map(|element| (element, Some(pid))))
@@ -614,11 +625,12 @@ fn read_foreground_pid() -> Option<u32> {
     if !is_default_desktop() {
         return None;
     }
+    let end = Instant::now() + IDENTITY_BOUND;
     let hwnd = foreground_window_number()?;
     let root = window_identity_facts(hwnd).ok()?;
-    let pid = frame_target_pid(&root).ok()?;
+    let pid = frame_target_pid(&root, end).ok()?;
     let process = cerebellum_windows::retain_image_process(pid).ok()?;
-    frame_proof(&process, pid, hwnd).ok().flatten()?;
+    frame_proof(&process, pid, hwnd, end).ok().flatten()?;
     (foreground_window_number()? == hwnd).then_some(pid)
 }
 
@@ -821,12 +833,13 @@ impl AppStateSource for WindowsAppStateSource {
 
     fn window_frame(&self, target: &ProcessGrant, window: u32) -> Option<[f64; 4]> {
         let pid = target.pid;
+        let end = read_deadline();
         operation(
             pid,
             grant_generation(target).ok()?,
-            read_deadline(),
+            end,
             move |_, process| {
-                let window = bound_window(process, pid, window)?.ok_or(ReadError::Gone)?;
+                let window = bound_window(process, pid, window, end)?.ok_or(ReadError::Gone)?;
                 Ok(frame(window.state.bounds))
             },
         )
@@ -856,6 +869,16 @@ impl AppStateSource for WindowsAppStateSource {
 
     fn frontmost_pid(&self) -> Option<u32> {
         read_foreground_pid()
+    }
+
+    fn hardware_input(
+        &self,
+        target: &ProcessGrant,
+    ) -> Result<(Instant, Option<Instant>), ElementActionError> {
+        self.person_input
+            .as_ref()
+            .and_then(|watch| watch.sample(|| read_foreground_pid() == Some(target.pid)))
+            .ok_or(ElementActionError::UnsupportedOnPlatform)
     }
 
     fn running_apps(&self) -> Result<Vec<RunningApp>, AppStateReadError> {

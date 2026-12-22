@@ -210,6 +210,8 @@ Refusals include `package_not_store_signed`, `package_status_bad`, `package_exte
 
 Protected targets include the Start menu, taskbar, lock screen, sign-in and account prompts (LockApp, the work or school account broker, CloudExperienceHost, the credential dialog and AccountsControl), Windows Hello enrollment, SmartScreen's app-reputation prompt, family safety controls, the assigned-access lock screen, Take a Test, Windows Security on Windows 10 and 11, Search and the touch keyboard host. Approval does not override these exclusions.
 
+**Keyboard and mouse input on Windows.** If another program intercepts a key press or mouse action first, Browser and Computer Use may not see it. That input cannot be relied on to stop a Fonso’s action.
+
 **Mouse takeover on Linux (X11)** has two limits that come from X11 itself:
 
 - If another program has grabbed the mouse, a click can reach that program instead of the app. This is usually reported as an unknown result, but not every case can be detected.

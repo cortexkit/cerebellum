@@ -119,6 +119,7 @@ pub(in crate::platform::windows) fn bound_window(
     process: &RetainedProcessHandle,
     pid: u32,
     number: u32,
+    deadline: Instant,
 ) -> ReadResult<Option<BoundWindow>> {
     let root = window_identity_facts(number).map_err(|_| ReadError::Unreadable)?;
     if root.pid != pid && root.class != "ApplicationFrameWindow" {
@@ -127,7 +128,9 @@ pub(in crate::platform::windows) fn bound_window(
     let Some(state) = eligible_state(&root).map_err(|_| ReadError::Unreadable)? else {
         return Ok(None);
     };
-    let Some(proof) = frame_proof(process, pid, number).map_err(|_| ReadError::Unreadable)? else {
+    let Some(proof) =
+        frame_proof(process, pid, number, deadline).map_err(|_| ReadError::Unreadable)?
+    else {
         return Ok(None);
     };
     let now = window_identity_facts(number).map_err(|_| ReadError::Unreadable)?;
@@ -143,11 +146,12 @@ pub(super) fn same_binding(
     process: &RetainedProcessHandle,
     pid: u32,
     window: &BoundWindow,
+    deadline: Instant,
 ) -> ReadResult<()> {
     if !is_default_desktop() {
         return Err(ReadError::NotInspectable);
     }
-    match bound_window(process, pid, window.root.number)? {
+    match bound_window(process, pid, window.root.number, deadline)? {
         Some(now) if now.proof == window.proof => Ok(()),
         _ => Err(ReadError::Gone),
     }
@@ -171,7 +175,7 @@ pub(in crate::platform::windows) fn windows(
         if Instant::now() >= end {
             return Err(ReadError::Deadline);
         }
-        match bound_window(process, pid, number) {
+        match bound_window(process, pid, number, end) {
             Ok(Some(window)) => result.eligible.push(window),
             Ok(None) => (),
             Err(_) => result.unreadable += 1,

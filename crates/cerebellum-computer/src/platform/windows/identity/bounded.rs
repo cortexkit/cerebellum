@@ -5,9 +5,9 @@
 //! its time is up. The abandoned thread finishes whenever Windows answers, and
 //! its result is dropped.
 
-use super::installed_program::ProgramNames;
+use super::installed_program::{on_local_volume, ProgramNames};
 use super::packaged::{
-    reprove_package, HandlePackage, PackageCheckError, PackageReads, Registration,
+    reprove_package, HandlePackage, PackageCheckError, PackageReads, Registration, FRAME_HOST_IMAGE,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
@@ -120,6 +120,32 @@ pub(super) fn reprove_until(
         worker,
         deadline,
     })
+}
+
+/// The program's kernel name when it is Windows' own frame host.
+pub(super) fn frame_host(names: &ProgramNames) -> Option<String> {
+    names
+        .is_file_in_folder(FRAME_HOST_IMAGE)
+        .then(|| names.program.clone())
+}
+
+/// Whether the program started as `start` is Windows' own frame host in
+/// `system32`, answered by `deadline`. A reading that fails or runs out of
+/// time proves nothing and answers no, and so does one that can't start
+/// because `worker` is still occupied.
+pub(super) fn runs_frame_host_until(
+    start: String,
+    system32: String,
+    records: RecordReads,
+    worker: &'static Worker,
+    deadline: Instant,
+) -> bool {
+    let read = records.compare_program;
+    on_local_volume(&start)
+        && matches!(
+            worker.run(deadline, move || read(&system32, &start, frame_host), drop),
+            Ok(Ok(Some(_)))
+        )
 }
 
 struct BoundedReads<'a, P> {

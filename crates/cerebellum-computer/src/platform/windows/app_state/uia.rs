@@ -108,6 +108,8 @@ pub(super) struct UiWindow<'a> {
     generation: u64,
     window: &'a BoundWindow,
     root: UiaElementRef,
+    /// The end of the operation this window is read or acted on for.
+    end: Instant,
 }
 
 impl<'a> UiWindow<'a> {
@@ -117,8 +119,9 @@ impl<'a> UiWindow<'a> {
         pid: u32,
         generation: u64,
         window: &'a BoundWindow,
+        end: Instant,
     ) -> ReadResult<Self> {
-        same_binding(process, pid, window)?;
+        same_binding(process, pid, window, end)?;
         let root = uia.at_window(window.content())?;
         let scope = Self {
             uia,
@@ -127,6 +130,7 @@ impl<'a> UiWindow<'a> {
             generation,
             window,
             root,
+            end,
         };
         scope.contained(&scope.root)?;
         Ok(scope)
@@ -137,7 +141,7 @@ impl<'a> UiWindow<'a> {
     }
 
     pub fn confirm(&self) -> ReadResult<()> {
-        same_binding(self.process, self.pid, self.window)
+        same_binding(self.process, self.pid, self.window, self.end)
     }
 
     fn contained(&self, element: &UiaElementRef) -> ReadResult<()> {

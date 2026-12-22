@@ -12,11 +12,12 @@ use super::{
     current_generation, image_name, remaining, IdentityError, LiveIdentity, PackagePublisher,
     HELD_CATALOG_PROVEN,
 };
-use crate::platform::windows::identity::bounded::{reprove_until, RecordReads, Worker};
+use crate::platform::windows::identity::bounded::{
+    frame_host, reprove_until, runs_frame_host_until, RecordReads, Worker,
+};
 use crate::platform::windows::identity::installed_program::{on_local_volume, ProgramNames};
 use crate::platform::windows::identity::packaged::{
-    claimed_principal, verify_package, HandlePackage, PackageCheckError, PackageReads,
-    Registration, FRAME_HOST_IMAGE,
+    claimed_principal, verify_package, HandlePackage, PackageCheckError, PackageReads, Registration,
 };
 use crate::platform::windows::identity::{protected_surface, shell_image};
 use cerebellum_windows::{
@@ -99,9 +100,10 @@ const RECORDS: RecordReads = RecordReads {
     compare_program: read_program,
 };
 
-/// Reads for an action's proof only. A list of the running apps that is being
-/// read at the same moment occupies another worker, so it can't make an
-/// approved action fail.
+/// Reads for an action's proofs only: of its packaged program, and of the
+/// frame host around a packaged app's window. A list of the running apps that
+/// is being read at the same moment occupies another worker, so it can't make
+/// an approved action fail.
 static ACTION_WORKER: Worker = Worker::new();
 
 /// Prove a packaged process again on the handle an action is about to use. The
@@ -110,7 +112,8 @@ static ACTION_WORKER: Worker = Worker::new();
 ///
 /// Returns by `deadline` even when the package service or a file open hangs. A
 /// reading left behind holds no handle of the process, and its result is
-/// dropped. While it hangs, every further proof of a packaged app is refused.
+/// dropped. While it hangs, every further proof of a packaged app or of its
+/// frame is refused.
 pub(in crate::platform::windows) fn reprove(
     process: &RetainedProcessHandle,
     deadline: Instant,
@@ -146,23 +149,33 @@ fn compare_program<T>(
     }))
 }
 
+/// The process's start name and Windows' own `System32` folder. Neither
+/// reading opens a file, so neither can hang.
+fn frame_host_names(process: &RetainedProcessHandle) -> Option<(String, String)> {
+    let start = process.native_start_name().ok()?;
+    let windows = system_windows_directory().ok()?;
+    Some((start, format!(r"{}\System32", windows.to_str()?)))
+}
+
 /// Whether the process runs Windows' own `System32\ApplicationFrameHost.exe`.
 /// A reading that fails proves nothing and answers no.
-pub(super) fn runs_system_frame_host(process: &RetainedProcessHandle) -> bool {
-    let (Ok(start), Ok(windows)) = (process.native_start_name(), system_windows_directory()) else {
-        return false;
-    };
-    let Some(system32) = windows
-        .to_str()
-        .map(|windows| format!(r"{windows}\System32"))
-    else {
-        return false;
-    };
-    on_local_volume(&start)
-        && compare_program(&system32, &start, |names| {
-            names.is_file_in_folder(FRAME_HOST_IMAGE)
-        })
-        .unwrap_or(false)
+///
+/// Returns by `deadline` even when a file open hangs, under the same rules as
+/// [`reprove`]: running out of time, or finding the worker occupied, is a no.
+pub(super) fn runs_system_frame_host(process: &RetainedProcessHandle, deadline: Instant) -> bool {
+    frame_host_names(process).is_some_and(|(start, system32)| {
+        runs_frame_host_until(start, system32, RECORDS, &ACTION_WORKER, deadline)
+    })
+}
+
+/// The same check for a list of the running apps. It opens the files on the
+/// calling thread, so call it only where that thread is itself the one a
+/// caller stops waiting for.
+pub(super) fn runs_system_frame_host_on_this_thread(process: &RetainedProcessHandle) -> bool {
+    frame_host_names(process).is_some_and(|(start, system32)| {
+        on_local_volume(&start)
+            && matches!(read_program(&system32, &start, frame_host), Ok(Some(_)))
+    })
 }
 
 fn read_program(

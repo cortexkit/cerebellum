@@ -117,13 +117,23 @@ fn action(
     worker: &'static Worker,
     limit: Duration,
 ) -> (Result<(), PackageCheckError>, Duration) {
-    let (send, receive) = sync_channel(1);
-    std::thread::spawn(move || {
+    on_action_thread(limit, move |deadline| {
         let mut handle = Handle::default();
-        let start = Instant::now();
-        let result = reprove_until(&mut handle, records, worker, start + limit);
+        let result = reprove_until(&mut handle, records, worker, deadline);
         let own = std::thread::current().id();
         assert!(handle.0.iter().all(|thread| *thread == own));
+        result
+    })
+}
+
+fn on_action_thread<T: Send + 'static>(
+    limit: Duration,
+    check: impl FnOnce(Instant) -> T + Send + 'static,
+) -> (T, Duration) {
+    let (send, receive) = sync_channel(1);
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let result = check(start + limit);
         let _ = send.send((result, start.elapsed()));
     });
     receive
@@ -194,4 +204,84 @@ fn the_limit_covers_the_whole_proof_and_an_expired_one_reads_nothing_more() {
         action(unread, &WORKER, Duration::ZERO).0,
         Err(PackageCheckError::Deadline)
     );
+}
+
+const SYSTEM32: &str = r"C:\Windows\System32";
+const NATIVE_SYSTEM32: &str = r"\Device\HarddiskVolume3\Windows\System32";
+
+fn compare_frame_host(
+    folder: &str,
+    start: &str,
+    compare: Compare,
+) -> Result<Option<String>, PackageCheckError> {
+    assert_eq!(folder, SYSTEM32);
+    Ok(compare(&ProgramNames {
+        start: start.into(),
+        program: start.into(),
+        folder: NATIVE_SYSTEM32.into(),
+    }))
+}
+
+/// The records of a machine where the frame host's files can be opened.
+const FRAME_HOST: RecordReads = RecordReads {
+    registration: |_| panic!("a frame check asked the package service"),
+    compare_program: compare_frame_host,
+};
+
+fn frame_check(
+    program: &str,
+    records: RecordReads,
+    worker: &'static Worker,
+    limit: Duration,
+) -> (bool, Duration) {
+    let start = program.to_owned();
+    on_action_thread(limit, move |deadline| {
+        runs_frame_host_until(start, SYSTEM32.into(), records, worker, deadline)
+    })
+}
+
+#[test]
+fn a_frame_host_check_that_never_returns_leaves_the_frame_unproven_in_time() {
+    static WORKER: Worker = Worker::new();
+    static STUCK: Stuck = Stuck::new();
+    let host = format!(r"{NATIVE_SYSTEM32}\{FRAME_HOST_IMAGE}");
+    let hanging = RecordReads {
+        compare_program: |folder, start, compare| {
+            STUCK.wait();
+            compare_frame_host(folder, start, compare)
+        },
+        ..FRAME_HOST
+    };
+    let (proven, waited) = frame_check(&host, hanging, &WORKER, LIMIT);
+    assert!(!proven, "an unanswered check proved the frame");
+    assert!(waited >= LIMIT && waited < HANG, "{waited:?}");
+    // The open is still stuck. Neither another frame nor a packaged program is
+    // proven, even though both of these readings would answer.
+    assert!(!frame_check(&host, FRAME_HOST, &WORKER, HANG).0);
+    assert_eq!(
+        action(ANSWERING, &WORKER, HANG).0,
+        Err(PackageCheckError::Unreadable)
+    );
+    STUCK.release();
+}
+
+#[test]
+fn only_the_system_frame_host_read_before_the_deadline_is_proven() {
+    static WORKER: Worker = Worker::new();
+    let host = format!(r"{NATIVE_SYSTEM32}\{FRAME_HOST_IMAGE}");
+    assert!(frame_check(&host, FRAME_HOST, &WORKER, HANG).0);
+    let elsewhere = format!(r"{FOLDER}\{FRAME_HOST_IMAGE}");
+    assert!(!frame_check(&elsewhere, FRAME_HOST, &WORKER, HANG).0);
+    let unreadable = RecordReads {
+        compare_program: |_, _, _| Err(PackageCheckError::Unreadable),
+        ..FRAME_HOST
+    };
+    assert!(!frame_check(&host, unreadable, &WORKER, HANG).0);
+    let unread = RecordReads {
+        compare_program: |_, _, _| panic!("a refused check opened a file"),
+        ..FRAME_HOST
+    };
+    assert!(!frame_check(&host, unread, &WORKER, Duration::ZERO).0);
+    let shared = format!(r"\Device\Mup\server\share\{FRAME_HOST_IMAGE}");
+    assert!(!frame_check(&shared, unread, &WORKER, HANG).0);
 }

@@ -11,10 +11,7 @@ name = "cerebellum_windows"
 path = "src/lib.rs"
 
 [features]
-desk-probe = [
-    "windows-sys/Win32_Graphics_Gdi",
-    "windows-sys/Win32_UI_Input",
-]
+desk-probe = []
 bridge-test-identities = []
 picture-text-fixture = ["windows-sys/Win32_Graphics_Gdi"]
 spawn-test-fixtures = [
@@ -85,6 +82,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
@@ -108,14 +106,8 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-# The OCR probe draws an offscreen GDI bitmap. The scoped UI Automation tests
-# look up their own module handle to register a disposable window class, and the
-# child-window reading test registers hidden frame and content window classes.
-# Only tests need these bindings.
-[target.'cfg(target_os = "windows")'.dev-dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Graphics_Gdi"] }
