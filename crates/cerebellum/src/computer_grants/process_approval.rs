@@ -145,6 +145,13 @@ impl ProcessApprovalUse {
         self.approval.is_live()
     }
 
+    /// For a launch's final admission after `is_live` succeeded: whether the
+    /// approval is still in force, without asking the OS about the process.
+    #[cfg(any(windows, test))]
+    pub(crate) fn still_approved(&self) -> bool {
+        self.approval.active.load(Ordering::Acquire)
+    }
+
     pub(super) fn card_ref(&self) -> &str {
         &self.approval.card_ref
     }

@@ -11,6 +11,7 @@ use std::{
     ptr::{null, null_mut},
 };
 
+pub(super) mod attended;
 mod prompt;
 pub(super) use crate::private_directory::require_private_directory;
 pub(super) use prompt::title_bar;
@@ -208,6 +209,7 @@ pub(super) fn helper(mode: &str) -> i32 {
         return 2;
     }
     match mode {
+        crate::input_cues::MODE => attended::helper(),
         "--fixture" | "--fixture-cover" => {
             i32::from(make_windows(mode == "--fixture-cover").is_err())
         }

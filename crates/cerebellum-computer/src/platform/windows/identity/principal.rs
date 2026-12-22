@@ -208,8 +208,13 @@ pub fn shell_image(name: &str) -> bool {
     .any(|shell| name.eq_ignore_ascii_case(shell))
 }
 
-/// The packaged lock screen, sign-in and account prompts, and Windows
-/// Security, by the package name that starts their family name.
+/// The packaged lock screen, sign-in and account prompts, Windows Hello
+/// enrollment, SmartScreen's app-reputation prompt, family safety controls,
+/// the assigned-access lock screen, Take a Test, and Windows Security, by the
+/// package name that starts their family name. Windows Security is
+/// `Microsoft.Windows.SecHealthUI` on Windows 10 and `Microsoft.SecHealthUI`
+/// on Windows 11; both stay listed. A name that isn't installed refuses
+/// nothing.
 const PROTECTED_PACKAGES: &[&str] = &[
     "Microsoft.LockApp",
     "Microsoft.AAD.BrokerPlugin",
@@ -217,6 +222,12 @@ const PROTECTED_PACKAGES: &[&str] = &[
     "Microsoft.CredDialogHost",
     "Microsoft.AccountsControl",
     "Microsoft.Windows.SecHealthUI",
+    "Microsoft.SecHealthUI",
+    "Microsoft.BioEnrollment",
+    "Microsoft.Windows.Apprep.ChxApp",
+    "Microsoft.Windows.ParentalControls",
+    "Microsoft.Windows.AssignedAccessLockApp",
+    "Microsoft.Windows.SecureAssessmentBrowser",
 ];
 
 /// Whether a package family (`<name>_<publisher id>`) is one of
@@ -303,6 +314,12 @@ mod tests {
             "Microsoft.CredDialogHost_cw5n1h2txyewy",
             "Microsoft.AccountsControl_cw5n1h2txyewy",
             "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy",
+            "Microsoft.SecHealthUI_8wekyb3d8bbwe",
+            "Microsoft.BioEnrollment_cw5n1h2txyewy",
+            "Microsoft.Windows.Apprep.ChxApp_cw5n1h2txyewy",
+            "Microsoft.Windows.ParentalControls_cw5n1h2txyewy",
+            "Microsoft.Windows.AssignedAccessLockApp_cw5n1h2txyewy",
+            "Microsoft.Windows.SecureAssessmentBrowser_cw5n1h2txyewy",
             "microsoft.lockapp_0000000000000",
         ] {
             assert!(protected_package(family), "{family}");

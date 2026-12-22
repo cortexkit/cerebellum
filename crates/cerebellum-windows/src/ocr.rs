@@ -1,5 +1,6 @@
 //! Raw Windows.Media.Ocr readings from an in-memory BGRA picture.
 
+use crate::dll_search::require_registered_class;
 use windows::core::Result;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::{OcrEngine, OcrResult};
@@ -62,6 +63,9 @@ pub fn recognize_picture_text(bgra: &[u8], width: u32, height: u32) -> Option<Oc
     }
 
     let _apartment = Apartment::enter().ok()?;
+    require_registered_class::<OcrEngine>().ok()?;
+    require_registered_class::<DataWriter>().ok()?;
+    require_registered_class::<SoftwareBitmap>().ok()?;
     let max_dimension = OcrEngine::MaxImageDimension().ok()?;
     if width > max_dimension || height > max_dimension {
         return None;

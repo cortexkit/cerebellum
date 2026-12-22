@@ -28,8 +28,6 @@ extern "system" {
 }
 
 const IPACKAGE_MANAGER: GUID = GUID::from_u128(0x9a7d4b65_5e8f_4fc7_a2e5_7f6925cb8b53);
-const IPACKAGE_MANAGER_3: GUID = GUID::from_u128(0xdaad9948_36f1_41a7_9188_bc263e0dcb72);
-const IPACKAGE_VOLUME: GUID = GUID::from_u128(0xcf2672c3_1a40_4450_9739_2ace2e898853);
 const IPACKAGE_2: GUID = GUID::from_u128(0xa6612fb6_7688_4ace_95fb_359538e7aa01);
 const IPACKAGE_4: GUID = GUID::from_u128(0x65aed1ae_b95b_450c_882b_6255187f397e);
 const APPX_FACTORY: GUID = GUID::from_u128(0x5842a140_ff9f_4166_8f5c_62f5b7b0c781);
@@ -113,40 +111,6 @@ pub fn machine_package_root() -> io::Result<PathBuf> {
         .filter(|path| bytes.is_multiple_of(2) && !path.is_empty() && !path.contains(&0))
         .ok_or(io::ErrorKind::InvalidData)?;
     Ok(PathBuf::from(OsString::from_wide(path)))
-}
-
-/// Read the store paths of the system's online package volumes.
-pub fn machine_package_volume_roots() -> io::Result<Vec<PathBuf>> {
-    let _runtime = Runtime::mta()?;
-    let name = RuntimeString::create("Windows.Management.Deployment.PackageManager")?;
-    let manager = Interface::read(|out| unsafe { RoActivateInstance(name.0, out) })?;
-    let manager = manager.query(&IPACKAGE_MANAGER_3)?;
-    // IPackageManager3::FindPackageVolumes (slot 11) returns IIterable<PackageVolume>.
-    let find: ObjectRead = unsafe { manager.method(11) };
-    let volumes = Interface::read(|out| unsafe { find(manager.raw(), out) })?;
-    // For WinRT iterables, First is slot 6; the iterator has Current,
-    // HasCurrent and MoveNext in slots 6, 7 and 8.
-    let first: ObjectRead = unsafe { volumes.method(6) };
-    let iter = Interface::read(|out| unsafe { first(volumes.raw(), out) })?;
-    let current: ObjectRead = unsafe { iter.method(6) };
-    let has: FlagRead = unsafe { iter.method(7) };
-    let next: FlagRead = unsafe { iter.method(8) };
-    let mut roots = Vec::new();
-    let mut alive = 0;
-    status(unsafe { has(iter.raw(), &mut alive) })?;
-    while alive != 0 {
-        let volume = Interface::read(|out| unsafe { current(iter.raw(), out) })?;
-        let volume = volume.query(&IPACKAGE_VOLUME)?;
-        // IPackageVolume: IsOffline is slot 6, PackageStorePath slot 10.
-        let offline: FlagRead = unsafe { volume.method(6) };
-        let path: ObjectRead = unsafe { volume.method(10) };
-        if !flag(&volume, offline)? {
-            let path = RuntimeString::read(|out| unsafe { path(volume.raw(), out) })?.text()?;
-            roots.push(PathBuf::from(path));
-        }
-        status(unsafe { next(iter.raw(), &mut alive) })?;
-    }
-    Ok(roots)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -89,9 +89,63 @@ const BROKER_RESYNC_FINAL_PROBE: Duration = Duration::from_millis(50);
 /// refused without sending it.
 pub const MAX_CONTROL_REQUESTS_IN_FLIGHT: usize = 64;
 
-/// Correlation ids this module uses for its own channel-0 requests start here,
-/// far from the small ids used for the HELLO, so a trace reads unambiguously.
-const FIRST_CONTROL_CORR: u64 = 1 << 40;
+/// Module-originated channel-0 correlations are partitioned by request family.
+/// Each discriminant starts a range and ends the preceding one.
+#[repr(u64)]
+#[derive(Clone, Copy)]
+pub(crate) enum CorrelationRange {
+    Scope = 1 << 40,
+    Claim = 1 << 48,
+    Launch = 1 << 52,
+    Config = 1 << 56,
+    Operator = 1 << 63,
+}
+
+impl CorrelationRange {
+    const fn last(self) -> u64 {
+        match self {
+            Self::Scope => Self::Claim as u64 - 1,
+            Self::Claim => Self::Launch as u64 - 1,
+            Self::Launch => Self::Config as u64 - 1,
+            Self::Config => Self::Operator as u64 - 1,
+            Self::Operator => u64::MAX,
+        }
+    }
+
+    pub(crate) fn contains(self, corr: u64) -> bool {
+        (self as u64..=self.last()).contains(&corr)
+    }
+}
+
+pub(crate) struct Correlations {
+    // Store the last issued value so even the operator range can issue its
+    // inclusive endpoint without needing an out-of-range exhaustion sentinel.
+    last_allocated: AtomicU64,
+    last: u64,
+}
+
+impl Correlations {
+    pub(crate) const fn new(range: CorrelationRange) -> Self {
+        Self {
+            last_allocated: AtomicU64::new(range as u64 - 1),
+            last: range.last(),
+        }
+    }
+
+    pub(crate) fn allocate(&self) -> Option<u64> {
+        self.last_allocated
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                last.checked_add(1).filter(|next| *next <= self.last)
+            })
+            .ok()
+            .map(|previous| previous + 1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_last_allocated(&mut self, last: u64) {
+        *self.last_allocated.get_mut() = last;
+    }
+}
 
 /// What the daemon sent back for one control request.
 #[derive(Debug, Clone, PartialEq)]
@@ -117,7 +171,7 @@ type ControlReply = Result<ControlAnswer, ControlFailure>;
 
 /// This module's outstanding channel-0 requests to the daemon.
 pub struct ControlRequests {
-    next_corr: AtomicU64,
+    correlations: Correlations,
     pending: Mutex<HashMap<u64, PendingControl>>,
     connection: std::sync::OnceLock<mpsc::WeakSender<Frame>>,
 }
@@ -141,17 +195,22 @@ impl Drop for ForgetControl<'_> {
 
 impl Default for ControlRequests {
     fn default() -> Self {
-        Self::starting_at(FIRST_CONTROL_CORR)
+        Self::new(CorrelationRange::Scope)
     }
 }
 
 impl ControlRequests {
-    pub(crate) fn starting_at(first: u64) -> Self {
+    pub(crate) fn new(range: CorrelationRange) -> Self {
         Self {
-            next_corr: AtomicU64::new(first),
+            correlations: Correlations::new(range),
             pending: Mutex::new(HashMap::new()),
             connection: std::sync::OnceLock::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_last_allocated(&mut self, last: u64) {
+        self.correlations.seed_last_allocated(last);
     }
 
     /// Attach the module connection only after its daemon handshake succeeds.
@@ -194,8 +253,8 @@ impl ControlRequests {
     }
 
     /// Send `request` on channel 0 and wait up to `deadline` for its answer.
-    /// `None` when it could not be sent, too many are outstanding, or no answer
-    /// came in time.
+    /// `None` when it could not be sent, the correlation range is exhausted,
+    /// too many are outstanding, or no answer came in time.
     pub async fn request(
         &self,
         writer: &mpsc::Sender<Frame>,
@@ -237,7 +296,7 @@ impl ControlRequests {
             .as_str()
             .ok_or(ControlFailure::Failed)?
             .to_owned();
-        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+        let corr = self.correlations.allocate().ok_or(ControlFailure::Failed)?;
         let (answered, answer) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1121,6 +1180,51 @@ fn scope_describe_request(key: &ScopeKey) -> ModuleControlRequestFromModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correlation_boundary_preserves_all_first_values() {
+        for (range, first) in [
+            (CorrelationRange::Scope, 1 << 40),
+            (CorrelationRange::Claim, 1 << 48),
+            (CorrelationRange::Launch, 1 << 52),
+            (CorrelationRange::Config, 1 << 56),
+            (CorrelationRange::Operator, 1 << 63),
+        ] {
+            let correlations = Correlations::new(range);
+            assert_eq!(correlations.allocate(), Some(first));
+            assert_eq!(correlations.allocate(), Some(first + 1));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scope_correlation_boundary_refuses_without_sending() {
+        let last = (1 << 48) - 1;
+        let mut requests = ControlRequests::default();
+        requests.seed_last_allocated(last - 1);
+        let (writer, mut outgoing) = mpsc::channel(4);
+        let request = serde_json::json!({"op":"scope.describe"});
+
+        assert_eq!(
+            requests
+                .request(&writer, &request, SCOPE_DESCRIBE_TIMEOUT)
+                .await,
+            None
+        );
+        assert_eq!(outgoing.try_recv().unwrap().header.corr, last);
+        for _ in 0..2 {
+            assert_eq!(
+                requests
+                    .request(&writer, &request, SCOPE_DESCRIBE_TIMEOUT)
+                    .await,
+                None
+            );
+            assert!(matches!(
+                outgoing.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+        assert_eq!(requests.outstanding(), 0);
+    }
 
     #[test]
     fn prefrontal_rename_scope_keys_share_state() {

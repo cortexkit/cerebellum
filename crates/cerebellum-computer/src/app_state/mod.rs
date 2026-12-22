@@ -6,6 +6,8 @@
 //! whether the person used an application since the agent last saw it, and
 //! [`image`] carries the optional window image through custody.
 
+#[cfg(any(windows, test))]
+pub(crate) mod daemon_launch;
 pub mod image;
 mod launch_latch;
 pub use launch_latch::LaunchLatch;

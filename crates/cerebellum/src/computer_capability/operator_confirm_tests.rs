@@ -111,6 +111,44 @@ async fn dropping_a_sent_request_withdraws_even_when_the_egress_queue_is_full() 
     assert!(!wire.deliver(&response), "a late response has no waiter");
 }
 
+#[tokio::test(start_paused = true)]
+async fn operator_correlation_boundary_refuses_without_sending() {
+    let mut wire = Wire::default();
+    wire.correlations.seed_last_allocated(u64::MAX - 1);
+    let (writer, mut outgoing) = mpsc::channel(4);
+    let call = Call {
+        wire: Arc::new(wire),
+        writer,
+        route: (7, 9),
+    };
+    let waiting = confirm(Some(&call), SUMMARY);
+    tokio::pin!(waiting);
+    let request = tokio::select! {
+        _ = &mut waiting => panic!("the last available correlation should be sent"),
+        frame = outgoing.recv() => frame.unwrap(),
+    };
+    assert_eq!(request.header.ty, FrameType::Request);
+    assert_eq!(request.header.corr, u64::MAX);
+    for _ in 0..2 {
+        assert_eq!(confirm(Some(&call), SUMMARY).await, Err(Cause::RouteClosed));
+        assert!(matches!(
+            outgoing.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+    let response = Frame::build(
+        FrameType::Response,
+        crate::control_flags(),
+        0,
+        0,
+        u64::MAX,
+        br#"{"op":"operator.confirm","outcome":"confirmed"}"#.to_vec(),
+    )
+    .unwrap();
+    assert!(call.wire.deliver(&response));
+    assert_eq!(waiting.await, Ok(()));
+}
+
 #[tokio::test]
 async fn invalid_summaries_do_not_send_any_frames() {
     let (writer, mut outgoing) = mpsc::channel(4);

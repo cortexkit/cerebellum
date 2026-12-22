@@ -1,12 +1,14 @@
 //! Windows foreground observations and HWND-bound activation.
 
 use super::app_state::windows;
-use super::identity::{frame_proof, frame_target_pid, FrameProof};
+use super::identity::{
+    frame_proof, frame_target_pid_for_route, reprove_package, FrameProof, IDENTITY_BOUND,
+};
 use super::picture::common_keys;
 use super::*;
 use cerebellum_windows::{
     foreground_window_number, last_input_tick, retain_image_process, set_foreground_window,
-    window_identity_facts, ProcessStartTime, RetainedProcessHandle,
+    window_routing_facts, ProcessStartTime, RetainedProcessHandle, TokenFacts,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -30,6 +32,8 @@ pub(super) use takeover::{dispatch_takeover, physical_pointer_pixel};
 #[cfg(all(feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub use bracket::desk_lose_coverage_on_next_read;
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+pub(super) use bracket::{native_preflight, PreflightRefusal};
 
 pub fn background_restore_admitted(
     inputs: &ImmutableReleaseInputs,
@@ -69,9 +73,22 @@ fn generation(process: &RetainedProcessHandle) -> Option<u64> {
 }
 
 fn readable_integrity(process: &RetainedProcessHandle) -> bool {
-    process
-        .token_facts()
-        .is_some_and(|token| !token.elevated && token.integrity_rid <= 0x2000)
+    token_integrity(process.token_facts()) == TokenIntegrity::Safe
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenIntegrity {
+    Safe,
+    Elevated,
+    Unreadable,
+}
+
+fn token_integrity(token: Option<TokenFacts>) -> TokenIntegrity {
+    match token {
+        None => TokenIntegrity::Unreadable,
+        Some(token) if token.elevated || token.integrity_rid > 0x2000 => TokenIntegrity::Elevated,
+        Some(_) => TokenIntegrity::Safe,
+    }
 }
 
 /// An exact HWND and the retained generation the frame represents. Keep the
@@ -88,11 +105,17 @@ pub(super) struct Binding {
 }
 
 impl Binding {
-    fn read(number: u32, target: Option<Arc<RetainedProcessHandle>>) -> Option<Self> {
-        let root = window_identity_facts(number).ok()?;
+    fn read(
+        number: u32,
+        target: Option<Arc<RetainedProcessHandle>>,
+        deadline: Instant,
+    ) -> Option<Self> {
+        let root = window_routing_facts(number).ok()?;
         let target = match target {
             Some(target) => target,
-            None => Arc::new(retain_image_process(frame_target_pid(&root).ok()?).ok()?),
+            None => Arc::new(
+                retain_image_process(frame_target_pid_for_route(&root, deadline).ok()?).ok()?,
+            ),
         };
         let owner = if root.pid == target.pid() {
             Arc::clone(&target)
@@ -101,7 +124,7 @@ impl Binding {
         };
         let owner_start = generation(&owner)?;
         let target_start = generation(&target)?;
-        let proof = frame_proof(&target, target.pid(), number).ok()??;
+        let proof = frame_proof(&target, target.pid(), number, deadline).ok()??;
         let bound = Self {
             number,
             class: root.class,
@@ -111,15 +134,17 @@ impl Binding {
             target_start,
             proof,
         };
-        bound.current().then_some(bound)
+        bound.current(deadline).then_some(bound)
     }
 
-    fn current(&self) -> bool {
+    /// Whether the window still has the owners and the proof it was bound with.
+    /// A hosted frame that can't be proven again by `deadline` is not current.
+    fn current(&self, deadline: Instant) -> bool {
         generation(&self.owner) == Some(self.owner_start)
             && generation(&self.target) == Some(self.target_start)
-            && window_identity_facts(self.number)
+            && window_routing_facts(self.number)
                 .is_ok_and(|root| root.pid == self.owner.pid() && root.class == self.class)
-            && frame_proof(&self.target, self.pid(), self.number)
+            && frame_proof(&self.target, self.pid(), self.number, deadline)
                 .ok()
                 .flatten()
                 .as_ref()
@@ -134,13 +159,23 @@ impl Binding {
         readable_integrity(&self.owner) && readable_integrity(&self.target)
     }
 
+    fn preflight_integrity(&self) -> TokenIntegrity {
+        let owner = token_integrity(self.owner.token_facts());
+        // A binding whose frame owner is its target retains the same handle.
+        if owner == TokenIntegrity::Safe && !Arc::ptr_eq(&self.owner, &self.target) {
+            token_integrity(self.target.token_facts())
+        } else {
+            owner
+        }
+    }
+
     fn is_shell_desktop(&self) -> bool {
         matches!(self.class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd")
     }
 
-    pub(super) fn is_foreground(&self) -> bool {
+    pub(super) fn is_foreground(&self, deadline: Instant) -> bool {
         foreground_window_number() == Some(self.number)
-            && self.current()
+            && self.current(deadline)
             && foreground_window_number() == Some(self.number)
     }
 }
@@ -162,12 +197,22 @@ fn target_process(target: &ProcessGrant) -> Result<Arc<RetainedProcessHandle>, D
         })
 }
 
+/// The target process for an input dispatch. The approval was matched against an
+/// earlier reading of this process, so a packaged program is proven again here,
+/// on the handle that the dispatch keeps until its last event.
+fn dispatch_process(target: &ProcessGrant) -> Result<Arc<RetainedProcessHandle>, DriverError> {
+    let process = target_process(target)?;
+    reprove_package(&process, Instant::now() + IDENTITY_BOUND)
+        .map_err(|_| DriverError::Unsupported("Windows target program could not be proven"))?;
+    Ok(process)
+}
+
 pub(super) fn snapshot(target: &ProcessGrant) -> Result<FrontingSnapshot, DriverError> {
-    let started = Instant::now();
+    let end = Instant::now() + Duration::from_secs(2);
     let retained = target_process(target)?;
     let foreground = foreground_window_number();
-    let binding = foreground.and_then(|number| Binding::read(number, None));
-    let candidates = windows::windows(&retained, target.pid, started + Duration::from_secs(2))
+    let binding = foreground.and_then(|number| Binding::read(number, None, end));
+    let candidates = windows::windows(&retained, target.pid, end)
         .map_err(|_| DriverError::Unsupported("Windows window inventory unreadable"))?;
     let stack = cerebellum_windows::desktop_z_order()
         .map_err(|_| DriverError::Unsupported("Windows window order unreadable"))?;
@@ -195,7 +240,10 @@ pub(super) fn snapshot(target: &ProcessGrant) -> Result<FrontingSnapshot, Driver
     let completeness = candidates.unreadable == 0
         && target_windows.len() == candidates.eligible.len()
         && foreground_window_number() == foreground
-        && (foreground.is_none() || binding.as_ref().is_some_and(Binding::is_foreground));
+        && (foreground.is_none()
+            || binding
+                .as_ref()
+                .is_some_and(|bound| bound.is_foreground(end)));
     Ok(FrontingSnapshot {
         captured_at_ms: now_ms(),
         // A process or principal alone cannot distinguish two foreground HWNDs.

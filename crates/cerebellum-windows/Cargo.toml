@@ -11,11 +11,7 @@ name = "cerebellum_windows"
 path = "src/lib.rs"
 
 [features]
-desk-probe = [
-    "windows-sys/Win32_Graphics_Gdi",
-    "windows-sys/Win32_System_LibraryLoader",
-    "windows-sys/Win32_UI_Input",
-]
+desk-probe = []
 bridge-test-identities = []
 picture-text-fixture = ["windows-sys/Win32_Graphics_Gdi"]
 spawn-test-fixtures = [
@@ -31,14 +27,40 @@ test = false
 bench = false
 doc = false
 
+# build.rs links this one like the released programs, and its unprotected twin
+# with the default options.
+[[bin]]
+name = "ckdev-dll-search-protected"
+path = "tests/support/dll_search_protected.rs"
+required-features = ["spawn-test-fixtures"]
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "ckdev-dll-search-unprotected"
+path = "tests/support/dll_search_unprotected.rs"
+required-features = ["spawn-test-fixtures"]
+test = false
+bench = false
+doc = false
+
 [[example]]
 name = "windows_raw_input_probe"
+required-features = ["desk-probe"]
+
+[[example]]
+name = "windows_package_image_probe"
 required-features = ["desk-probe"]
 
 # Windows bindings are needed only where their APIs exist. On every other host
 # this crate compiles to an empty library, so the workspace stays portable.
 [target.'cfg(target_os = "windows")'.dependencies]
+serde_json = { workspace = true }
+subc-client-rs = { workspace = true }
 subc-os = { workspace = true }
+subc-protocol = { workspace = true }
+subc-transport = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 windows = { version = "=0.62.2", features = [
     "ApplicationModel",
@@ -64,6 +86,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
@@ -77,6 +100,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Registry",
@@ -86,14 +110,11 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# The OCR probe draws an offscreen GDI bitmap. The scoped UI Automation tests
-# look up their own module handle to register a disposable window class, and the
-# child-window reading test registers hidden frame and content window classes.
-# Only tests need these bindings.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }
+cortexkit-lease = "=0.1.11"

@@ -287,7 +287,7 @@ fn a_command_batch_that_fails_before_the_rename_keeps_the_narrower_and_withdrawn
 
         let grants = stamped(&store, [command_row(), row()]);
         let stamps = [grants[0].1, grants[1].1];
-        store.storage.fault = Some(fault);
+        store.grants.storage_mut().fault = Some(fault);
         assert!(matches!(
             store.commit_settings_grants(grants, |_| true),
             Err(StoreError::Write(_))
@@ -419,7 +419,7 @@ fn an_owed_off_notice_is_not_published_once_an_unconfirmed_batch_is_visible() {
             .unwrap();
         let unsynced = visible.then(|| UnsyncedSaves::new(&home));
         if !visible {
-            store.storage.fault = Some(Fault::Rename);
+            store.grants.storage_mut().fault = Some(Fault::Rename);
         }
         let grants = stamped(&store, [row(), command.clone()]);
         assert_unavailable(&store.commit_settings_grants(grants, |_| true).unwrap_err());

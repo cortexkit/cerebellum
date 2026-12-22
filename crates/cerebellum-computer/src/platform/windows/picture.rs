@@ -209,9 +209,9 @@ fn capture_on_worker(
         .map_err(|_| failed)?;
     let retained = windows::retain(target.pid, generation).map_err(|_| failed)?;
     let chosen = if let Some(binding) = fronted {
-        windows::bound_window(&retained, target.pid, binding.number)
+        windows::bound_window(&retained, target.pid, binding.number, deadline)
             .map_err(|_| failed)?
-            .filter(|window| window.proof == binding.proof && binding.is_foreground())
+            .filter(|window| window.proof == binding.proof && binding.is_foreground(deadline))
             .ok_or(failed)?
     } else {
         let candidates = windows::windows(&retained, target.pid, deadline).map_err(|_| failed)?;
@@ -223,12 +223,13 @@ fn capture_on_worker(
     let hwnd = chosen.root.number;
     let frame = windows::frame(chosen.state.bounds);
     let confirm = || {
-        if !windows::is_default_desktop() || fronted.is_some_and(|binding| !binding.is_foreground())
+        if !windows::is_default_desktop()
+            || fronted.is_some_and(|binding| !binding.is_foreground(deadline))
         {
             return Err(failed);
         }
         windows::current(&retained, generation).map_err(|_| failed)?;
-        let bound = windows::bound_window(&retained, target.pid, hwnd)
+        let bound = windows::bound_window(&retained, target.pid, hwnd, deadline)
             .map_err(|_| failed)?
             .ok_or(failed)?;
         if bound.proof != chosen.proof

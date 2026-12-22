@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -227,7 +228,7 @@ fn permission_denial_corrupt_bytes_and_future_format_fail_closed() {
         (br#"{"format":3,"rows":[]}"#.to_vec(), None),
     ] {
         home.seed(&bytes);
-        store.storage.fault = fault;
+        store.grants.storage_mut().fault = fault;
         let error = store.snapshot(AGENT, ABILITY).unwrap_err();
         match error {
             StoreError::Read(ref error) => {
@@ -269,7 +270,7 @@ fn assert_staged_failure_keeps_store_unchanged(fault: Fault) {
     let contents = fs::read(&path).unwrap();
     let mut updated = row();
     updated.granted_at_ms = 9;
-    store.storage.fault = Some(fault);
+    store.grants.storage_mut().fault = Some(fault);
 
     let original: Value = serde_json::from_slice(&contents).unwrap();
     let mut after_grant = original.clone();
@@ -413,7 +414,7 @@ fn a_settings_batch_that_cannot_be_written_changes_nothing() {
         let contents = fs::read(home.path()).unwrap();
         let mut grants = batch(&store, &[ABILITY, "@cortexkit/ability-mail"]);
         grants[0].0.granted_at_ms = 9;
-        store.storage.fault = Some(fault);
+        store.grants.storage_mut().fault = Some(fault);
         assert!(matches!(
             store.commit_settings_grants(grants, |_| true),
             Err(StoreError::Write(_))
@@ -711,4 +712,79 @@ fn pair_generations_guard_absent_revoke_write_replacement_and_removal() {
     let reopened = home.store(Some(MACHINE));
     assert_eq!(reopened.rows_for_agent(AGENT).unwrap(), [unrelated]);
     assert_eq!(snapshot(&reopened).stamp, Stamp::default());
+}
+
+#[test]
+fn every_grant_writer_and_unreadable_store_advances_the_launch_publication_count() {
+    let mut store = AbilityGrants::in_memory();
+    let mut last = 0;
+    let mut advanced = |store: &AbilityGrants, what: &str| {
+        let now = store.grants.publication().unwrap();
+        assert!(now > last, "{what} did not count as a publication");
+        last = now;
+    };
+    save(&store, row());
+    advanced(&store, "compare_and_write");
+    store.invalidate_catalog(|_| true);
+    advanced(&store, "catalog invalidation");
+    store
+        .apply_catalog("commit", &[CatalogRowEffect::Remove(Pair::from(&row()))])
+        .unwrap();
+    advanced(&store, "apply_catalog");
+    store.revoke(AGENT, ABILITY).unwrap();
+    advanced(&store, "revoke");
+    remove_ability(&store).unwrap();
+    advanced(&store, "removal");
+    store.grants.storage_mut().fault = Some(Fault::Read);
+    assert!(store.snapshot(AGENT, ABILITY).is_err());
+    advanced(&store, "an unreadable store");
+}
+
+#[test]
+fn a_settings_batch_is_one_publication_and_keeps_launches_out_while_it_saves() {
+    const MAIL: &str = "@cortexkit/ability-mail";
+    for machine in [Some(MACHINE), None] {
+        let home = DataHome::new();
+        let mut store = home.store(machine);
+        let before = store.grants.publication().unwrap();
+
+        // Neither checking a batch nor turning it down may refuse a launch.
+        let declined = store.commit_settings_grants(batch(&store, &[ABILITY, MAIL]), |_| {
+            assert!(store.grants.exclude_writers(before).is_some());
+            false
+        });
+        assert_eq!(declined.unwrap(), None);
+        let mut stale = batch(&store, &[ABILITY, MAIL]);
+        stale[1].1.generation += 1;
+        assert_eq!(store.commit_settings_grants(stale, |_| true).unwrap(), None);
+        assert_eq!(store.grants.publication(), Some(before));
+
+        let grants = batch(&store, &[ABILITY, MAIL]);
+        let (started, in_publication) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        store.grants.pause_next_publication(started, released);
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| store.commit_settings_grants(grants, |_| true));
+            in_publication
+                .recv_timeout(crate::test_support::HANG_GUARD)
+                .unwrap();
+            assert_eq!(store.save_count(), 0, "the count is held before the save");
+            assert!(store.grants.exclude_writers(before).is_none());
+            drop(release);
+            assert_eq!(saving.join().unwrap().unwrap().unwrap().len(), 2);
+        });
+        assert_eq!(store.grants.publication(), Some(before + 1));
+
+        // Ordinary reads leave the count alone.
+        store.snapshot(AGENT, MAIL).unwrap();
+        store.rows_for_agent(AGENT).unwrap();
+        assert!(store.grants.exclude_writers(before + 1).is_some());
+
+        if machine.is_some() {
+            store.fail_saves();
+            let grants = batch(&store, &[ABILITY, MAIL]);
+            store.commit_settings_grants(grants, |_| true).unwrap_err();
+            assert_eq!(store.grants.publication(), Some(before + 2));
+        }
+    }
 }
