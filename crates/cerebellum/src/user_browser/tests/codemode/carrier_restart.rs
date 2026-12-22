@@ -255,43 +255,37 @@ async fn an_unknown_handle_names_the_way_back_to_the_tab() {
 #[tokio::test]
 async fn health_counts_only_the_goodbyes_that_released_a_claim() {
     use crate::user_browser_bridge::{ConnectionGauges, MessageBody};
-    let gauges: &'static ConnectionGauges = Box::leak(Box::new(ConnectionGauges::new()));
-    let read = || {
-        let mut metrics = serde_json::Map::new();
-        gauges.insert_into(&mut metrics);
-        Value::Object(metrics)
-    };
-    let bridge = UserBrowserBridge::with_gauges_for_test(gauges);
-    let (epoch, mut outgoing) = bridge.connect_for_policy_test();
-    bridge.target().synchronize(epoch);
-    let idle = Route {
-        channel: 2,
-        epoch: 1,
-    };
-    for (route, claims) in [(HEAD, true), (idle, false)] {
+    for claims in [true, false] {
+        let gauges: &'static ConnectionGauges = Box::leak(Box::new(ConnectionGauges::new()));
+        let bridge = UserBrowserBridge::with_gauges_for_test(gauges);
+        let (epoch, mut outgoing) = bridge.connect_for_policy_test();
+        bridge.target().synchronize(epoch);
         let calling = bridge.clone();
-        let status = json!({"version":2,"action":"status"});
         let call = tokio::spawn(async move {
+            let status = json!({"version":2,"action":"status"});
             calling
-                .invoke(route, status, crate::CancelHandle::pending())
+                .invoke(HEAD, status, crate::CancelHandle::pending())
                 .await
         });
-        // The first call's own Cancel may still be queued before this Attach.
-        while !matches!(
-            outgoing.recv().await.unwrap().body,
-            MessageBody::Attach { .. }
-        ) {}
+        let attach = outgoing.recv().await.unwrap();
+        assert!(matches!(attach.body, MessageBody::Attach { .. }));
         if claims {
-            let claim = Arc::new(route);
+            let claim = Arc::new(HEAD);
             bridge.target().state().claims.insert("tab".into(), claim);
         }
-        bridge.goodbye(route, ClaimRelease::SessionEnded);
+        bridge.goodbye(HEAD, ClaimRelease::SessionEnded);
         let goodbye = outgoing.recv().await.unwrap();
-        assert_eq!(goodbye.body, MessageBody::Goodbye { route });
+        assert_eq!(goodbye.body, MessageBody::Goodbye { route: HEAD });
         call.abort();
-        let health = read();
-        assert_eq!(health["userBrowserClaimReleases"], 1, "{health}");
-        assert_eq!(health["userBrowserLastClaimReleaseReason"], "session_ended");
-        assert!(health["userBrowserClaimReleasedAtMs"].is_u64());
+        let mut metrics = serde_json::Map::new();
+        gauges.insert_into(&mut metrics);
+        assert_eq!(metrics["userBrowserClaimReleases"], u64::from(claims));
+        let reason = if claims {
+            json!("session_ended")
+        } else {
+            Value::Null
+        };
+        assert_eq!(metrics["userBrowserLastClaimReleaseReason"], reason);
+        assert_eq!(metrics["userBrowserClaimReleasedAtMs"].is_u64(), claims);
     }
 }
