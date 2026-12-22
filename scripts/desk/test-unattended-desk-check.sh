@@ -45,6 +45,10 @@ if [[ $1 == --check-session ]]; then
     esac
     exit 0
 fi
+if [[ $1 == --check-front ]]; then
+    [[ $2 == 123 && $FAKE_SCENARIO == scratch-in-front ]]
+    exit $?
+fi
 if [[ $FAKE_SCENARIO == no-cover ]]; then exit 2; fi
 echo "COVER PID: $$"
 echo 'READY start'
@@ -73,11 +77,21 @@ arm=${2#--}
 echo "$arm" >> "$FAKE_ROOT/invocations"
 exec > "$FAKE_ROOT/run-$arm.log" 2>&1
 echo "PROBE PID: $$"
+[[ $CK_DESK_COVER_PID =~ ^[0-9]+$ ]] || exit 92
 case $FAKE_SCENARIO in
     permission) echo 'TCC Input Monitoring: false'; exit 2 ;;
     revoked) echo 'RECORD reply {"outcome":"permission_missing"}'; exit 2 ;;
     held) echo 'FAIL held input is still reported; stop the run'; exit 1 ;;
     leftover) echo 'LEFT RUNNING: pid 123, not provably the probe’s'; exit 2 ;;
+    scratch-in-front|other-app-in-front)
+        if [[ $arm == first-chord-restart ]]; then
+            echo 'WAITING for the desk cover to return from scratch TextEdit PID 123'
+            for ((i=0; i<40; i++)); do
+                if grep -Fxq 'reclaim 123' "$FAKE_ROOT/cover-actions"; then break; fi
+                sleep 0.05
+            done
+            if (( i == 40 )); then echo 'UNMEASURABLE: cover did not return'; exit 2; fi
+        fi ;;
     slow|hung)
         touch "$FAKE_ROOT/tick"
         if [[ $FAKE_SCENARIO == hung ]]; then
@@ -142,8 +156,18 @@ expected=$'activate\nuncover\ncover\nactivate\nuncover\ncover\nactivate\ncover\n
 mkdir -m 700 "$FAKE_ROOT/new"
 status=0
 "$bundle/driver" "$FAKE_ROOT/new" --takeover-timing > "$scratch/reused.log" 2>&1 || status=$?
-[[ $status == 2 && $(grep -c '^takeover-timing$' "$FAKE_ROOT/invocations") == 1 ]] || fail 'reused a probe log'
+archives=("$FAKE_ROOT"/previous-logs.*/run-takeover-timing.log)
+[[ $status == 0 && $(grep -c '^takeover-timing$' "$FAKE_ROOT/invocations") == 2 && ${#archives[@]} == 1 ]] || fail 'did not repeat the arm with a new probe log'
+grep -Fxq 'RECORD takeover-timing' "${archives[0]}" || fail 'did not preserve the previous probe log'
 printf 'PASS eight-arm schedule, shared cold data and preserved logs\n'
+
+scenario scratch-in-front --first-chord-cold --first-chord-restart
+[[ $status == 0 && $(grep -c '^reclaim' "$FAKE_ROOT/cover-actions") == 1 ]] || fail 'did not take the front back at the scratch probe request'
+scenario other-app-in-front --first-chord-cold --first-chord-restart --covered-picture
+[[ $status == 1 && $(grep -c '^reclaim' "$FAKE_ROOT/cover-actions") == 0 ]] || fail 'took the front from an unrelated app'
+grep -Fq -- $'--first-chord-restart\t2\t-' "$FAKE_ROOT/table" || fail 'did not report an unmeasurable arm'
+grep -Fq -- $'--covered-picture\t0\tRECORD covered-picture' "$FAKE_ROOT/table" || fail 'did not continue after an unmeasurable arm'
+printf 'PASS cover reactivation only from scratch TextEdit; unmeasurable arms do not stop the run\n'
 
 for stop in permission revoked held leftover; do
     scenario "$stop" --takeover-timing --typing-timing

@@ -224,27 +224,34 @@ fn whole_read(reply: &Value) -> bool {
         && (reply.get("truncation").is_none() || reply["truncation"]["omitted_elements"] == 0)
 }
 
-fn ruler_shown(reply: &Value) -> bool {
-    read_state_outline(reply).is_some_and(|text| {
-        text.lines().any(|line| {
-            let line = line
-                .trim_start()
-                .trim_start_matches("+ ")
-                .trim_start_matches("~ ");
-            line.split_once(' ').is_some_and(|(_, description)| {
-                description == "ruler" || description.starts_with("ruler ")
-            })
-        })
+fn ruler_element(reply: &Value) -> Option<&str> {
+    read_state_outline(reply)?.lines().find_map(|line| {
+        let line = line
+            .trim_start()
+            .trim_start_matches("+ ")
+            .trim_start_matches("~ ");
+        let (_, description) = line.split_once(' ')?;
+        (description == "ruler" || description.starts_with("ruler ")).then_some(description)
     })
 }
 
-pub(super) async fn fronted_press<F: Future<Output = Value>>(
-    pid: u32,
-    safe_to_start: impl Fn() -> bool,
-    call: impl Fn(&'static str, Value) -> F,
-) -> i32 {
+fn ruler_menu_item(outline: &str) -> Option<(String, bool)> {
+    match (
+        control_id(outline, "menu item", "Show Ruler"),
+        control_id(outline, "menu item", "Hide Ruler"),
+    ) {
+        (Some(id), None) => Some((id, false)),
+        (None, Some(id)) => Some((id, true)),
+        _ => None,
+    }
+}
+
+async fn read_ruler_menu<F: Future<Output = Value>>(
+    safe_to_start: &impl Fn() -> bool,
+    call: &impl Fn(&'static str, Value) -> F,
+) -> Option<(String, bool)> {
     if !safe_to_start() {
-        return 2;
+        return None;
     }
     let menu = call(
         "computer.read_state",
@@ -252,33 +259,86 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
     )
     .await;
     let menu_text = read_state_outline(&menu).unwrap_or_default();
-    let mut id = control_id(menu_text, "menu item", "Show Ruler");
-    if id.is_none() {
-        if let Some(format) = control_id(menu_text, "menu bar item", "Format") {
-            if !safe_to_start() {
-                return 2;
-            }
-            let format = call(
-                "computer.read_state",
-                json!({"target": TARGET, "zoom": format}),
-            )
-            .await;
-            id = read_state_outline(&format)
-                .and_then(|text| control_id(text, "menu item", "Show Ruler"));
-        }
+    if let Some(item) = ruler_menu_item(menu_text) {
+        return Some(item);
     }
-    let Some(id) = id else {
-        eprintln!("UNMEASURABLE: the scratch rich-text document has no uniquely addressable Show Ruler menu item");
+    let format = control_id(menu_text, "menu bar item", "Format")?;
+    if !safe_to_start() {
+        return None;
+    }
+    let format = call(
+        "computer.read_state",
+        json!({"target": TARGET, "zoom": format}),
+    )
+    .await;
+    read_state_outline(&format).and_then(ruler_menu_item)
+}
+
+async fn hidden_ruler_baseline<F: Future<Output = Value>>(
+    safe_to_start: &impl Fn() -> bool,
+    call: &impl Fn(&'static str, Value) -> F,
+) -> Option<(String, Value)> {
+    if !safe_to_start() {
+        return None;
+    }
+    let mut before = call("computer.read_state", json!({"target": TARGET})).await;
+    let (mut id, title_says_shown) = read_ruler_menu(safe_to_start, call).await.or_else(|| {
+        eprintln!("UNMEASURABLE: the scratch rich-text document has no uniquely addressable Show Ruler or Hide Ruler menu item");
+        None
+    })?;
+    eprintln!(
+        "Scratch ruler before preparation: menu={}, read outcome={}, outline present={}, ruler element={:?}",
+        if title_says_shown { "Hide Ruler" } else { "Show Ruler" }, before["outcome"],
+        read_state_outline(&before).is_some(), ruler_element(&before)
+    );
+    // The window decides: TextEdit updates the menu item's title only when the
+    // menu opens, so a new document with a ruler still offers "Show Ruler".
+    if ruler_element(&before).is_some() {
+        if !safe_to_start() {
+            return None;
+        }
+        // Hide the ruler TextEdit opened by default, then read the window and
+        // the menu again rather than reuse the old menu ID.
+        let hide = call(
+            "computer.press_element",
+            json!({"target": TARGET, "element_id": id}),
+        )
+        .await;
+        tokio::time::sleep(QUIET).await;
+        if hide["outcome"] != "completed" || !safe_to_start() {
+            eprintln!(
+                "UNMEASURABLE: could not hide the scratch ruler; the menu item's reply {}",
+                reply_evidence(&hide)
+            );
+            return None;
+        }
+        before = call("computer.read_state", json!({"target": TARGET})).await;
+        let Some((show_id, _)) = read_ruler_menu(safe_to_start, call).await else {
+            eprintln!(
+                "UNMEASURABLE: the ruler's menu item was not available after the scratch ruler was hidden"
+            );
+            return None;
+        };
+        id = show_id;
+    }
+    if read_state_outline(&before).is_none() || ruler_element(&before).is_some() {
+        eprintln!(
+            "UNMEASURABLE: need a baseline with the scratch ruler hidden; read outcome={}, reason={}, outline present={}, ruler element={:?}",
+            before["outcome"], before["reason"], read_state_outline(&before).is_some(), ruler_element(&before)
+        );
+        return None;
+    }
+    Some((id, before))
+}
+
+pub(super) async fn fronted_press<F: Future<Output = Value>>(
+    pid: u32,
+    safe_to_start: impl Fn() -> bool,
+    call: impl Fn(&'static str, Value) -> F,
+) -> i32 {
+    let Some((id, before)) = hidden_ruler_baseline(&safe_to_start, &call).await else {
         return 2;
     };
-    if !safe_to_start() {
-        return 2;
-    }
-    let before = call("computer.read_state", json!({"target": TARGET})).await;
-    if before["outcome"] != "completed" || ruler_shown(&before) {
-        eprintln!("UNMEASURABLE: need a baseline with the scratch ruler hidden");
-        return 2;
-    }
     tokio::time::sleep(Duration::from_secs(2)).await;
     if !safe_to_start() {
         return 2;
@@ -299,15 +359,17 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
     }
     let after = call("computer.read_state", json!({"target": TARGET})).await;
     let front_ms = front.as_ref().and_then(|timing| timing.confirmed_front_ms);
-    let full_effect = after["outcome"] == "completed" && whole_read(&after) && ruler_shown(&after);
-    let report_effect = whole_read(&press) && ruler_shown(&press);
+    let full_effect = whole_read(&after) && ruler_element(&after).is_some();
+    let ruler_in_report = ruler_element(&press).is_some();
+    let report_effect = whole_read(&press) && ruler_in_report;
     println!(
         "RECORD fronted_press {}",
         json!({
             "control": "Show Ruler", "confirmed_front_ms": front_ms, "reply": reply_evidence(&press),
             "state_report": press["state_report"], "report_unreadable_subtrees": press["unreadable_subtrees"],
             "report_truncation": press["truncation"], "baseline_lines": read_state_outline(&before).map(|s| s.lines().count()),
-            "ruler_in_press_report": ruler_shown(&press), "ruler_in_complete_followup": full_effect,
+            "ruler_in_press_report": ruler_in_report, "ruler_in_complete_followup": full_effect,
+            "followup_outcome": after["outcome"], "followup_ruler_element": ruler_element(&after),
         })
     );
     if front_ms.is_none() || press["outcome"] != "completed" || !full_effect {
@@ -459,7 +521,11 @@ pub(super) async fn first_chord<F: Future<Output = Value>>(
     if first["fronting"]["purpose"] != "needs_front" || after["outcome"] != "completed" {
         eprintln!("UNMEASURABLE: did not exercise a readable needs-front chord");
         2
-    } else if (restarted && sent.is_some_and(|n| n > 0) && effect)
+    } else if (restarted
+        // A reply names its posts only when a send ended early.
+        && sent != Some(0)
+        && first["effect_status"] != "not_dispatched"
+        && effect)
         || (!restarted
             && sent.unwrap_or(0) == 0
             && !effect
@@ -566,15 +632,58 @@ mod tests {
 
     #[test]
     fn the_ruler_must_be_a_reported_element_not_a_menu_title() {
-        assert!(!ruler_shown(
-            &json!({"outcome": "completed", "state_text": "+ el1 menu item Hide Ruler"})
-        ));
+        assert_eq!(
+            ruler_element(
+                &json!({"outcome": "completed", "state_text": "+ el1 menu item Hide Ruler"})
+            ),
+            None
+        );
         let reply =
             json!({"outcome": "completed", "state_text": "+ el2 ruler", "unreadable_subtrees": 0});
-        assert!(ruler_shown(&reply));
+        assert_eq!(ruler_element(&reply), Some("ruler"));
         assert!(whole_read(&reply));
         let mut partial = reply;
         partial["truncation"] = json!({"omitted_elements": 1});
         assert!(!whole_read(&partial));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_visible_ruler_is_hidden_first_whatever_the_menu_title_says() {
+        let visible =
+            json!({"outcome": "completed", "state_text": "el1 window Scratch\nel2 ruler"});
+        let hidden = json!({"outcome": "completed", "state_text": "el1 window Scratch"});
+        let menu = |item: &str| json!({"outcome": "completed", "state_text": item});
+        let calls = std::cell::RefCell::new(std::collections::VecDeque::from([
+            ("computer.read_state", json!({"target": TARGET}), visible),
+            (
+                "computer.read_state",
+                json!({"target": TARGET, "zoom": "menubar"}),
+                menu("el3 menu item Show Ruler"),
+            ),
+            (
+                "computer.press_element",
+                json!({"target": TARGET, "element_id": "el3"}),
+                json!({"outcome": "completed"}),
+            ),
+            (
+                "computer.read_state",
+                json!({"target": TARGET}),
+                hidden.clone(),
+            ),
+            (
+                "computer.read_state",
+                json!({"target": TARGET, "zoom": "menubar"}),
+                menu("el4 menu item Show Ruler"),
+            ),
+        ]));
+        let baseline = hidden_ruler_baseline(&|| true, &|name, args| {
+            let (expected_name, expected_args, reply) = calls.borrow_mut().pop_front().unwrap();
+            assert_eq!(name, expected_name);
+            assert_eq!(args, expected_args);
+            std::future::ready(reply)
+        })
+        .await;
+        assert_eq!(baseline, Some(("el4".into(), hidden)));
+        assert!(calls.into_inner().is_empty());
     }
 }
