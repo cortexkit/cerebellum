@@ -1,5 +1,6 @@
 //! Desktop facts observed around a dispatched action, separate from its outcome.
 
+use cerebellum_ability::label::app_name_or_identity;
 use cerebellum_computer::app_state::source::{AppStateSource, ElementHandle};
 use cerebellum_computer::platform::ProcessGrant;
 use serde_json::{json, Value};
@@ -20,7 +21,7 @@ impl ActionEffects {
             target_name: source.running_apps().ok().and_then(|apps| {
                 apps.into_iter()
                     .find(|app| app.pid == grant.pid)
-                    .map(|app| app.name)
+                    .map(|app| app_name_or_identity(&app.name, &app.bundle_identity))
             }),
             lines: Vec::new(),
         }
@@ -36,7 +37,7 @@ impl ActionEffects {
                     if let Some(app) = apps.iter().find(|app| app.pid == after) {
                         self.push(format!(
                             "{} came to the front while this action ran.",
-                            one_line(&app.name)
+                            app_name_or_identity(&app.name, &app.bundle_identity)
                         ));
                     }
                 }
@@ -63,8 +64,7 @@ impl ActionEffects {
             if opened {
                 if let Some(name) = &self.target_name {
                     self.push(format!(
-                        "A new {} window appeared while this action ran.",
-                        one_line(name)
+                        "A new {name} window appeared while this action ran."
                     ));
                 }
             }
@@ -76,10 +76,6 @@ impl ActionEffects {
             self.lines.push(line);
         }
     }
-}
-
-fn one_line(name: &str) -> String {
-    name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub(super) fn append_lines(reply: &mut Value, lines: &[String]) {

@@ -254,6 +254,10 @@ pub struct CapturedWindow {
 pub struct VisionWindowFrame {
     pub owner_identity: ProcessGrant,
     pub owner_identity_verified: bool,
+    /// The pid the system reported as the window's owner when the pixels were
+    /// taken. Unlike `owner_identity`, never copied from the request where the
+    /// backend can read it.
+    pub owner_pid_at_capture: u32,
     pub captured_width_px: u32,
     pub captured_height_px: u32,
     pub jpeg: Vec<u8>,
@@ -1453,6 +1457,7 @@ impl CaptureBackend for InMemoryCaptureBackend {
         Ok(VisionWindowFrame {
             owner_identity: window.owner_identity.clone(),
             owner_identity_verified: window.owner_identity_verified,
+            owner_pid_at_capture: window.owner_identity.pid,
             captured_width_px,
             captured_height_px,
             jpeg,
@@ -1850,6 +1855,7 @@ mod tests {
                 frame: VisionWindowFrame {
                     owner_identity: request.target.clone(),
                     owner_identity_verified: true,
+                    owner_pid_at_capture: request.target.pid,
                     captured_width_px: self.width,
                     captured_height_px: self.height,
                     jpeg: Vec::new(),

@@ -730,6 +730,9 @@ impl CaptureBackend for Backend {
             frame: VisionWindowFrame {
                 owner_identity: request.target.clone(),
                 owner_identity_verified: true,
+                // The selection read this pid from the window itself and
+                // refused any other.
+                owner_pid_at_capture: request.target.pid,
                 captured_width_px: rect.width.into(),
                 captured_height_px: rect.height.into(),
                 jpeg: Vec::new(),

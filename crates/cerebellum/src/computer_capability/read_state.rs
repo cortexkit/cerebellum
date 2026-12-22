@@ -1081,7 +1081,10 @@ where
 
     /// Finalize one text-free state-read row, with or without an image.
     /// Pixels are released only through custody, after this same row is final.
-    /// The last field records whether the capture's owning PID matches the grant's PID.
+    /// The last field records whether the pid that owned the window when it was
+    /// captured is the grant's pid. The macOS backend already refuses another
+    /// owner before it returns pixels; this second reading only decides whether
+    /// text may be read from the picture.
     async fn journal_state_read(
         &self,
         identity: JournalIdentity,
