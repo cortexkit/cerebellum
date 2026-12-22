@@ -565,6 +565,9 @@ impl TurnOnSettlement<'_> {
                     // This card doesn't tell the person that changes would
                     // be turned off for every Fonso. Refuse rather than empty
                     // the store if just this pair cannot be removed.
+                    // This also refuses changes started under the old grant.
+                    // One already handed over isn't waited for: this answer
+                    // confirms the new access, not that changes are off.
                     changes
                         .as_mut()
                         .and_then(|store| {
