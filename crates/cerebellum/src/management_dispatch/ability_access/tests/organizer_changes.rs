@@ -35,6 +35,7 @@ fn organizer_changes_manifest_is_selected_only_for_keyed_macos() {
                 reach_digest: read.reach_digest,
                 acts_allowed: false,
                 picks: Picks {
+                    mail_address: None,
                     apps: vec![],
                     sites: vec![],
                     stores: Default::default(),
