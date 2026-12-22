@@ -10,6 +10,8 @@ use tokio::sync::{mpsc, oneshot};
 use super::*;
 use crate::computer_capability::setup_observation as computer;
 
+mod daemon;
+
 pub(crate) enum SetupCall {
     Show(
         Feature,
@@ -47,10 +49,7 @@ impl Backend for SetupBackend {
 
 pub(crate) fn scripted_signals() -> (Arc<Signals>, mpsc::UnboundedReceiver<SetupCall>) {
     let (send, calls) = mpsc::unbounded_channel();
-    (
-        Arc::new(Signals::new(Some(Arc::new(SetupBackend(send))))),
-        calls,
-    )
+    (Arc::new(Signals::new(Arc::new(SetupBackend(send)))), calls)
 }
 
 #[test]
@@ -108,19 +107,33 @@ fn manifest_provides_follow_platform_computer_admission_and_reader_review() {
 }
 
 #[test]
-fn manifest_omits_setup_until_the_production_backend_is_available() {
+fn manifest_advertises_setup_only_on_macos() {
     let context = crate::ComputerCapabilityAdvertisementContext {
         inputs: crate::compiled_release_inputs(),
         permissions: Default::default(),
         startup: Default::default(),
     };
-    let mut manifest = crate::build_manifest_with_computer_plane("cerebellum", &context);
-    // Test the disabled switch even when the build admits Computer Use.
+    // This build may not admit Computer Use, so declare it as admitted here.
+    let mut manifest = crate::manifest::build("cerebellum");
     crate::manifest::declare_permission_setup(&mut manifest, true);
-    let caps = manifest.capabilities.unwrap().provides;
-    assert!(!caps
-        .iter()
-        .any(|cap| { cap == "permission-setup/v1" || cap.starts_with("permission-feature-") }));
+    for (manifest, computer) in [
+        (manifest, true),
+        (
+            crate::build_manifest_with_computer_plane("cerebellum", &context),
+            !crate::computer_release_evidence(&context)
+                .advertised_capabilities
+                .is_empty(),
+        ),
+    ] {
+        let mut caps = manifest.capabilities.unwrap().provides;
+        caps.retain(|cap| cap == "permission-setup/v1" || cap.starts_with("permission-feature-"));
+        let expected = provides(
+            cfg!(target_os = "macos"),
+            computer,
+            cfg!(macos_ability_readers_reviewed),
+        );
+        assert_eq!(caps, expected);
+    }
 }
 
 fn unscoped() -> AcceptedBindFacts {
@@ -154,64 +167,67 @@ fn head() -> AcceptedBindFacts {
     scoped(ScopeKind::Head, ScopeAttributes::new().with_delegates(true))
 }
 
+/// Ask for a read this computer plane refuses for want of accessibility.
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn permission_setup_computer_entry_signals_for_head_not_flow_without_changing_reply() {
+async fn computer_refusal(facts: AcceptedBindFacts, signals: Arc<Signals>) -> Frame {
+    use crate::{computer_capability, HealthState, JournalPersistence, Planes};
     use cerebellum_computer::platform::{
         PermissionLiveness, PermissionLivenessReport, PermissionProbeResult, PermissionService,
     };
-    use subc_protocol::{Frame, FrameType};
+    use subc_protocol::FrameType;
+    let mut planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::default()),
+        None,
+        JournalPersistence::Isolated,
+    );
+    let report = PermissionLivenessReport::from_results([PermissionProbeResult {
+        service: PermissionService::Accessibility,
+        liveness: PermissionLiveness::Unavailable,
+        responsible_process: "fixture".into(),
+        off_main: true,
+    }]);
+    let audit = computer_capability::computer_audit(JournalPersistence::Isolated).unwrap();
+    // The synthetic plane uses its supplied permission report; it has no
+    // Linux desktop session and must refuse before constructing a driver.
+    planes.computer = Ok(Arc::new(
+        computer_capability::ComputerPlane::with_synthetic_driver(audit, || {
+            panic!("a permission refusal must not construct a platform driver")
+        })
+        .with_permission_liveness(report),
+    ));
+    planes.computer_admitted = Arc::new(["computer.read_state".to_owned()].into());
+    planes.permission_setup = signals;
+    planes.routes.insert(7, 1, facts);
 
-    async fn reply(facts: AcceptedBindFacts, signals: Arc<Signals>) -> Frame {
-        use crate::{computer_capability, HealthState, JournalPersistence, Planes};
-        let mut planes = Planes::with_browser_config_journaling(
-            Arc::new(HealthState::default()),
-            None,
-            JournalPersistence::Isolated,
-        );
-        let report = PermissionLivenessReport::from_results([PermissionProbeResult {
-            service: PermissionService::Accessibility,
-            liveness: PermissionLiveness::Unavailable,
-            responsible_process: "fixture".into(),
-            off_main: true,
-        }]);
-        let audit = computer_capability::computer_audit(JournalPersistence::Isolated).unwrap();
-        // The synthetic plane uses its supplied permission report; it has no
-        // Linux desktop session and must refuse before constructing a driver.
-        planes.computer = Ok(Arc::new(
-            computer_capability::ComputerPlane::with_synthetic_driver(audit, || {
-                panic!("a permission refusal must not construct a platform driver")
-            })
-            .with_permission_liveness(report),
-        ));
-        planes.computer_admitted = Arc::new(["computer.read_state".to_owned()].into());
-        planes.permission_setup = signals;
-        planes.routes.insert(7, 1, facts);
-
-        let request = Frame::build(
-            FrameType::Request,
-            crate::control_flags(),
-            7,
-            1,
-            42,
-            serde_json::to_vec(&json!({
-                "name": "computer_use",
-                "arguments": {"action": "read_state", "target": "com.example.Editor"},
-            }))
-            .unwrap(),
-        )
+    let request = Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        7,
+        1,
+        42,
+        serde_json::to_vec(&json!({
+            "name": "computer_use",
+            "arguments": {"action": "read_state", "target": "com.example.Editor"},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (writer, mut outgoing) = mpsc::channel(8);
+    crate::handle_frame_for_test(request, &writer, &planes)
+        .await
         .unwrap();
-        let (writer, mut outgoing) = mpsc::channel(8);
-        crate::handle_frame_for_test(request, &writer, &planes)
-            .await
-            .unwrap();
-        tokio::time::timeout(crate::test_support::HANG_GUARD, outgoing.recv())
-            .await
-            .unwrap()
-            .unwrap()
-    }
+    tokio::time::timeout(crate::test_support::HANG_GUARD, outgoing.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
 
-    let baseline = reply(head(), Arc::new(Signals::new(None))).await;
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn permission_setup_computer_entry_signals_for_head_not_flow_without_changing_reply() {
+    use subc_protocol::FrameType;
+
+    let baseline = computer_refusal(head(), Arc::new(Signals::default())).await;
     assert_eq!(baseline.header.ty, FrameType::Response);
     let refusal: Value = serde_json::from_slice(&baseline.body).unwrap();
     assert_eq!(refusal["outcome"], "permission_missing", "{refusal}");
@@ -221,7 +237,7 @@ async fn permission_setup_computer_entry_signals_for_head_not_flow_without_chang
     );
 
     let (signals, mut calls) = scripted_signals();
-    let with_backend = reply(head(), signals).await;
+    let with_backend = computer_refusal(head(), signals).await;
     assert_eq!(with_backend.header, baseline.header);
     assert_eq!(with_backend.body, baseline.body);
     let Some(SetupCall::Show(feature, permissions, resolve)) =
@@ -257,7 +273,7 @@ async fn permission_setup_computer_entry_signals_for_head_not_flow_without_chang
     flow.call_mode = CallMode::Flow;
     assert_eq!(flow.flow_id.as_deref(), Some("fixture-flow"));
     let (signals, mut calls) = scripted_signals();
-    let flow_reply = reply(flow, signals.clone()).await;
+    let flow_reply = computer_refusal(flow, signals.clone()).await;
     assert_eq!(flow_reply.header, baseline.header);
     assert_eq!(flow_reply.body, baseline.body);
     // observe schedules synchronously. An unexpected call is either still
@@ -289,9 +305,27 @@ fn only_local_admitted_heads_count_as_attended() {
     let mut flow = head();
     flow.flow_id = Some("flow".into());
     assert!(!attended(&flow));
+    // A program or an automation can act on a head's route.
+    for mode in [CallMode::Codemode, CallMode::Flow] {
+        let mut program = head();
+        program.call_mode = mode;
+        assert!(!attended(&program));
+    }
+    let run = ScopeAttributes::new()
+        .with_delegates(true)
+        .with_run_id(Some("run".into()));
+    assert!(!attended(&scoped(ScopeKind::Head, run)));
     let mut paired = head();
-    paired.paired_device = Some(cerebellum_core::identity::PairedDevice::ProductionPhone);
-    assert!(!attended(&paired));
+    use cerebellum_core::identity::PairedDevice;
+    // `App` is Alfonso on another computer.
+    for device in [
+        PairedDevice::App,
+        PairedDevice::ProductionPhone,
+        PairedDevice::UnprovenPhone,
+    ] {
+        paired.paired_device = Some(device);
+        assert!(!attended(&paired));
+    }
     let mut unattested = head();
     unattested.agent_project_id_attested = false;
     assert!(!attended(&unattested));

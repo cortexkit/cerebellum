@@ -1,17 +1,23 @@
 //! Best-effort permission guidance, separate from the operation's reply and grants.
 
 use std::{
-    collections::VecDeque, future::Future, pin::Pin, sync::Arc, sync::Mutex, time::Duration,
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
 use serde_json::Value;
-use subc_protocol::call_mode::CallMode;
-use tokio::time::Instant;
+use subc_protocol::{call_mode::CallMode, Frame, ModuleHelloAckBody};
+use tokio::{sync::mpsc, time::Instant};
 
 use crate::{AcceptedBindFacts, RouteSurface};
 
-// Advertise only when the production daemon adapter and status route are wired.
-pub(crate) const SETUP_BACKEND_AVAILABLE: bool = false;
+mod daemon;
+
+/// Switches both the advertisement and the requests to the daemon.
+pub(crate) const SETUP_BACKEND_AVAILABLE: bool = true;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Feature {
@@ -79,7 +85,6 @@ pub(crate) enum Permission {
 }
 
 impl Permission {
-    #[cfg(test)]
     fn name(self) -> &'static str {
         match self {
             Self::Accessibility => "accessibility",
@@ -146,21 +151,25 @@ pub(crate) fn reader_observation(feature: Feature, reply: &Value) -> Option<Obse
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RequestId(pub(crate) String);
 
-// Daemon permission setup errors stay on the backend, never in tool replies.
-// The linked SDK does not expose setup_show or setup_withdraw yet.
-#[allow(dead_code)]
+/// Why a guide request failed. This never reaches a tool reply.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Error {
+    /// This connection's daemon didn't advertise the operation. Nothing was sent.
     Unsupported,
     InvalidParams,
     NotSent,
+    /// The request was sent and no answer came. The guide may be open.
     OutcomeUnknown,
     Protocol,
-    Refused { code: String },
+    Refused {
+        #[cfg_attr(not(test), allow(dead_code, reason = "only tests read it"))]
+        code: String,
+    },
 }
 
 pub(crate) type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 
+/// Each call must end within a deadline of its own.
 pub(crate) trait Backend: Send + Sync {
     fn setup_show(
         &self,
@@ -168,15 +177,22 @@ pub(crate) trait Backend: Send + Sync {
         permissions: Vec<Permission>,
     ) -> Reply<'_, (RequestId, u64)>;
     fn setup_withdraw(&self, request_id: RequestId) -> Reply<'_, ()>;
+    /// Take a channel-0 answer if one of these calls is waiting for it.
+    fn deliver(&self, _frame: &Frame) -> bool {
+        false
+    }
 }
 
-const JOB_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_LIFETIME_MS: u64 = 5 * 60 * 1000;
 const PENDING_PER_FEATURE: usize = 4;
 
 struct Live {
     id: RequestId,
-    permission: Permission,
+    /// What the guide lists. The daemon keeps one guide per feature and opens a
+    /// new one when this set changes, so it only ever grows.
+    shown: Vec<Permission>,
+    /// The listed permissions no later action has used successfully.
+    missing: Vec<Permission>,
     expires: Instant,
 }
 
@@ -187,21 +203,43 @@ struct Slot {
     live: Option<Live>,
 }
 
+#[derive(Default)]
 pub(crate) struct Signals {
-    backend: Option<Arc<dyn Backend>>,
+    /// Set once: this process serves a single daemon connection, so a request
+    /// can never move to another one.
+    backend: OnceLock<Arc<dyn Backend>>,
     slots: [Mutex<Slot>; Feature::ALL.len()],
 }
 
 impl Signals {
-    pub(crate) fn production(backend: Option<Arc<dyn Backend>>) -> Self {
-        Self::new(backend.filter(|_| SETUP_BACKEND_AVAILABLE))
-    }
-
-    fn new(backend: Option<Arc<dyn Backend>>) -> Self {
+    #[cfg(test)]
+    fn new(backend: Arc<dyn Backend>) -> Self {
         Self {
-            backend,
+            backend: OnceLock::from(backend),
             slots: Default::default(),
         }
+    }
+
+    /// Start asking for guides on a connection whose daemon accepted this
+    /// module's HELLO. Nothing is ever sent outside macOS, or to a daemon that
+    /// doesn't advertise the operation.
+    pub(crate) fn connect(&self, writer: &mpsc::Sender<Frame>, ack: &ModuleHelloAckBody) {
+        self.connect_on(cfg!(target_os = "macos"), writer, ack);
+    }
+
+    fn connect_on(&self, macos: bool, writer: &mpsc::Sender<Frame>, ack: &ModuleHelloAckBody) {
+        if !SETUP_BACKEND_AVAILABLE || !macos {
+            return;
+        }
+        if let Some(backend) = daemon::DaemonBackend::advertised(writer, ack) {
+            let _ = self.backend.set(Arc::new(backend));
+        }
+    }
+
+    pub(crate) fn deliver(&self, frame: &Frame) -> bool {
+        self.backend
+            .get()
+            .is_some_and(|backend| backend.deliver(frame))
     }
 
     pub(crate) fn observe(
@@ -210,7 +248,9 @@ impl Signals {
         feature: Feature,
         event: impl FnOnce() -> Option<Observation>,
     ) {
-        let Some(backend) = &self.backend else { return };
+        let Some(backend) = self.backend.get() else {
+            return;
+        };
         if !attended(facts) {
             return;
         }
@@ -260,30 +300,46 @@ impl Signals {
             }
             match event {
                 Observation::Missing(permission) => {
-                    if let Ok(Ok((id, remaining_ms))) = tokio::time::timeout(
-                        JOB_TIMEOUT,
-                        backend.setup_show(feature, vec![permission]),
-                    )
-                    .await
+                    let mut missing = Vec::new();
+                    let mut already = &[][..];
+                    if let Some(request) = &mut live {
+                        if request.shown.contains(&permission)
+                            && !request.missing.contains(&permission)
+                        {
+                            request.missing.push(permission);
+                        }
+                        missing.clone_from(&request.missing);
+                        already = &request.shown;
+                    }
+                    if !missing.contains(&permission) {
+                        missing.push(permission);
+                    }
+                    let shown: Vec<_> = feature
+                        .permissions()
+                        .iter()
+                        .copied()
+                        .filter(|p| *p == permission || already.contains(p))
+                        .collect();
+                    // Ask again even when the guide should still be open: for
+                    // the same permissions the daemon returns the open guide,
+                    // and only it knows whether that expired while the
+                    // computer slept.
+                    if let Ok((id, remaining_ms)) = backend.setup_show(feature, shown.clone()).await
                     {
                         live = Some(Live {
                             id,
-                            permission,
+                            shown,
+                            missing,
                             expires: Instant::now()
                                 + Duration::from_millis(remaining_ms.min(MAX_LIFETIME_MS)),
                         });
                     }
                 }
                 Observation::Succeeded(permissions) => {
-                    if let Some(request) = live
-                        .as_ref()
-                        .filter(|r| permissions.contains(&r.permission))
-                    {
-                        if let Ok(Ok(())) = tokio::time::timeout(
-                            JOB_TIMEOUT,
-                            backend.setup_withdraw(request.id.clone()),
-                        )
-                        .await
+                    if let Some(request) = &mut live {
+                        request.missing.retain(|p| !permissions.contains(p));
+                        if request.missing.is_empty()
+                            && backend.setup_withdraw(request.id.clone()).await.is_ok()
                         {
                             live = None;
                         }

@@ -3330,10 +3330,11 @@ pub fn test_admitted_computer_capabilities() -> Arc<std::collections::BTreeSet<S
 }
 
 /// Hand a channel-0 response or error to the control request of this module's
-/// that is waiting for it: operator confirmation, a claim mint or a scope query.
+/// that is waiting for it: operator confirmation, a permission guide request, a
+/// claim mint or a scope query.
 /// Returns whether one was waiting; an answer nobody waits for is dropped.
 fn deliver_control_reply(frame: &Frame, planes: &Planes) -> bool {
-    if planes.operator_confirm.deliver(frame) {
+    if planes.operator_confirm.deliver(frame) || planes.permission_setup.deliver(frame) {
         return true;
     }
     let body = serde_json::from_slice(&frame.body).unwrap_or(serde_json::Value::Null);

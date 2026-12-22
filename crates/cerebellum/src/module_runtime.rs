@@ -159,6 +159,7 @@ pub(super) async fn run(
             return Ok(());
         };
         let planes = prepared.planes.clone();
+        planes.permission_setup.connect(&writer, &ack);
         *ready_slot = Some(prepared);
         #[cfg(not(test))]
         let bus = real_module.then(|| Arc::new(shared_bus::SharedBus::new(&config)));
