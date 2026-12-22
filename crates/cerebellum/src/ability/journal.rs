@@ -11,7 +11,6 @@ use crate::{
         reservation::ReservationHandle, store::JournalStore, GoverningObservation, GrantDecision,
         JournalEntry, JournalError, JournalIdentity, Phase, FORMAT_VERSION,
     },
-    private_content::earlier_reads,
     AcceptedBindFacts,
 };
 
@@ -70,10 +69,8 @@ pub(super) struct Reservation {
 }
 
 pub(super) fn read_detail(token: Token, op: &str, scope: &BoundScope) -> Value {
-    // `session_marked` tells `earlier_reads` that the build which wrote this
-    // line marks the receiving session itself.
-    json!({"event": earlier_reads::STORE_READ, "token": token.as_str(), "operation": op,
-        "bound_count": scope.ids().len(), "session_marked": true})
+    json!({"event": "ability.store_read", "token": token.as_str(), "operation": op,
+        "bound_count": scope.ids().len()})
 }
 
 pub(super) fn choices_detail(token: Token) -> Value {

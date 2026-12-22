@@ -65,7 +65,7 @@ async fn entries_pin_the_reader_policy_shape_identity_and_counts() {
         row["detail"],
         json!({
             "event":"ability.store_read", "token":Token::Calendar.as_str(), "operation":"events.list",
-            "bound_count":1, "session_marked":true, "outcome":"ok", "item_count":1
+            "bound_count":1, "outcome":"ok", "item_count":1
         })
     );
     let choices = planes

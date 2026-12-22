@@ -115,7 +115,7 @@ impl State {
             .then(|| self.schedule_write())
     }
 
-    pub(super) fn record_exact(
+    fn record_exact(
         &mut self,
         key: &SessionKey,
         retention: Retention,

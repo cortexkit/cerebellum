@@ -122,15 +122,6 @@ successor uses the later of the inherited end time and 24 hours after the
 previous process started. The marker does not recover a lost write: after
 the interval, only flags that reached disk or were recorded again still apply.
 
-Older builds sent answers from the person's calendar, reminders, contacts, mail
-and messages without setting a flag. When this build starts, it reads their
-entries in the browser journal and sets the missing flags. An entry that proves
-the session flags that session. One that proves only the Fonso flags every
-session of that Fonso, permanently. The journal records when this is done, so a
-later start handles only what an older build has read since. Until then, and
-while the journal can't be read, every source counts as private. Reads whose
-entries have been rotated out of the journal or purged from it can't be flagged.
-
 ## Reading and saving older files
 
 Opening a file does not convert it. The first save that includes an exact

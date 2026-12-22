@@ -849,14 +849,6 @@ pub fn runner_conversation_key(stamp: &subc_protocol::scope::ScopeStamp) -> Stri
     format!("prefrontal-head:{}:{}", stamp.scope_ref, stamp.scope_epoch)
 }
 
-/// The scope ref and epoch a [`runner_conversation_key`] was made from. Only
-/// meaningful for a key from a route that carried such a key: other openers
-/// choose their conversation label freely.
-pub fn runner_conversation_session(key: &str) -> Option<(&str, u64)> {
-    let (scope_ref, epoch) = key.strip_prefix("prefrontal-head:")?.rsplit_once(':')?;
-    Some((scope_ref, epoch.parse().ok()?)).filter(|(scope_ref, _)| !scope_ref.is_empty())
-}
-
 /// A flow's browser session belongs to the exact stamped owner, scope ref,
 /// epoch and flow ID, not an opener-supplied label. Byte lengths keep separators
 /// inside the opaque strings from changing the boundaries between them.
@@ -884,22 +876,6 @@ pub fn flow_conversation_key(stamp: &subc_protocol::scope::ScopeStamp) -> Option
         scope_ref.len(),
         flow_id.len(),
     ))
-}
-
-/// The owner module, scope ref and epoch a [`flow_conversation_key`] was made
-/// from. The same limit applies as for [`runner_conversation_session`].
-pub fn flow_conversation_session(key: &str) -> Option<(&str, &str, u64)> {
-    /// Splits `<byte length>:<text>:<rest>` into the text and the rest.
-    fn sized(input: &str) -> Option<(&str, &str)> {
-        let (len, rest) = input.split_once(':')?;
-        let len: usize = len.parse().ok()?;
-        Some((rest.get(..len)?, rest.get(len..)?.strip_prefix(':')?))
-    }
-    let (epoch, rest) = key.strip_prefix("flow:")?.split_once(':')?;
-    let (owner, rest) = sized(rest)?;
-    let (scope_ref, rest) = sized(rest)?;
-    sized(rest)?;
-    (!owner.is_empty() && !scope_ref.is_empty()).then_some((owner, scope_ref, epoch.parse().ok()?))
 }
 
 /// Admit the exact Basal opener only for a valid flow ID vouched for by the

@@ -24,7 +24,6 @@ mod activated;
 pub(crate) use activated::Activated;
 mod agent_marks;
 mod delivery;
-pub(crate) mod earlier_reads;
 mod format;
 mod recorder;
 use format::SessionKey;
@@ -586,9 +585,6 @@ struct State {
     /// the label file never stores them. `None` while that checkpoint can't
     /// be read: every query then answers marked. See [`activated`].
     activated: Option<activated::Activated>,
-    /// Whether store reads journaled by builds that did not mark sessions
-    /// have been marked. Until they are, every query answers marked.
-    earlier_reads: earlier_reads::Progress,
 }
 
 impl State {
@@ -606,7 +602,6 @@ impl State {
             inherited_until_ms: 0,
             started_ms,
             activated: Some(activated::Activated::new()),
-            earlier_reads: earlier_reads::Progress::Done,
         }
     }
 
@@ -616,7 +611,6 @@ impl State {
             || self.marker_missing
             || self.load_failed
             || self.activated.is_none()
-            || self.earlier_reads != earlier_reads::Progress::Done
             || now < self.inherited_until_ms
     }
 }
@@ -629,9 +623,6 @@ pub(crate) struct PrivateContent {
     path: Option<PathBuf>,
     floor: FormatFloor,
     write_deadline_ms: AtomicU64,
-    /// Held while earlier store reads are being marked, so that the startup
-    /// task and a query never do it at the same time.
-    earlier_reads_turn: tokio::sync::Mutex<()>,
     #[cfg(test)]
     pub(crate) write_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -650,7 +641,6 @@ impl PrivateContent {
             path: None,
             floor: FormatFloor::isolated(),
             write_deadline_ms: AtomicU64::new(crate::budgets::PRIVATE_CONTENT_WRITE.cap_ms),
-            earlier_reads_turn: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             write_hook: Mutex::new(None),
             #[cfg(test)]
@@ -694,9 +684,6 @@ impl PrivateContent {
         // this (see `agent_data::Participant::publish_view_at_start`); until
         // then no query can clear a session.
         store.publish_activated(None);
-        // The journal is read once the planes are running; see
-        // `earlier_reads::settle`.
-        store.expect_earlier_reads();
         store
     }
 
@@ -752,12 +739,7 @@ impl PrivateContent {
         let now = crate::wall_clock_ms();
         if state.activated.is_none() {
             "activated_view_unavailable"
-        } else if state.write_failed
-            || state.marker_missing
-            || state.load_failed
-            || state.keyless
-            || state.earlier_reads == earlier_reads::Progress::Unreadable
-        {
+        } else if state.write_failed || state.marker_missing || state.load_failed || state.keyless {
             "unreadable"
         } else if now < state.inherited_until_ms {
             "unclean_shutdown"
