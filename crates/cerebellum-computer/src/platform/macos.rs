@@ -3,6 +3,7 @@
 //! The probe is intentionally data-driven so conformance can exercise stale
 //! grants and envelope drift without linking macOS frameworks on other hosts.
 
+use super::open_menu::OpenMenus;
 use super::*;
 use crate::dispatch::{
     begin_observed_sequence, dispatch_observed_post_in_order, event_is_ours,
@@ -130,6 +131,9 @@ pub struct MacOs26PlatformDriver {
     user_idle: Arc<Mutex<UserIdleEstimator>>,
     /// Set for one admitted fronted dispatch or read with a restore obligation.
     fronted_hooks: FrontedHookSlot,
+    /// Without one, every shortcut that a layout could turn into a refused one
+    /// is refused, and the others go to their US positions.
+    keyboard_layout_reader: Option<KeyboardLayoutReader>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,11 +184,13 @@ fn dispatch_synthetic_to_pid(
     transport: &mut impl PerProcessEventTransport<Event = cerebellum_macos::OwnedCgEvent>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<DispatchResult, DriverError> {
-    dispatch_synthetic_to_pid_paced(request, transport, Duration::ZERO, cancelled)
+    let keys = Keys::new(&request.action, None)?;
+    dispatch_synthetic_to_pid_paced(request, keys, transport, Duration::ZERO, cancelled)
 }
 
 fn dispatch_synthetic_to_pid_paced(
     request: &SyntheticDispatchRequest,
+    mut keys: Keys,
     transport: &mut impl PerProcessEventTransport<Event = cerebellum_macos::OwnedCgEvent>,
     character_interval: Duration,
     cancelled: &dyn Fn() -> bool,
@@ -200,7 +206,10 @@ fn dispatch_synthetic_to_pid_paced(
         .map_err(|_| {
             DriverError::InvalidRequest("process generation evidence is not a kernel start time")
         })?;
-    let steps = super::macos_synthetic::synthetic_event_steps(&request.action)?;
+    let steps = match keys.chord_steps() {
+        Some(steps) => steps.map_err(DriverError::SyntheticDispatchFailed)?,
+        None => super::macos_synthetic::synthetic_event_steps(&request.action)?,
+    };
     let target = ProcessEventTarget {
         pid: request.target.pid,
         start_time_micros,
@@ -210,8 +219,8 @@ fn dispatch_synthetic_to_pid_paced(
     } else {
         Duration::ZERO
     };
-    let report = super::process_event::post_event_sequence_paced(
-        target, steps, interval, transport, cancelled,
+    let report = super::process_event::post_action_sequence(
+        target, steps, interval, keys.menus, transport, cancelled,
     )
     .map_err(DriverError::SyntheticDispatchFailed)?;
     Ok(DispatchResult {
@@ -249,7 +258,11 @@ fn release_held_to_pid(
     };
     let mut released = 0_u64;
     let mut failed = None;
-    for step in super::macos_synthetic::synthetic_event_steps(action)? {
+    let steps = match action {
+        SyntheticAction::KeyCombination { key, modifiers } => held_chord_steps(*key, *modifiers)?,
+        _ => super::macos_synthetic::synthetic_event_steps(action)?,
+    };
+    for step in steps {
         // Cleanup releases an already-held button; it must never replay
         // the press or the dragged move, even for trusted library callers.
         if step.role != super::process_event::SyntheticStepRole::Release {
@@ -272,7 +285,10 @@ fn release_held_to_pid(
 }
 
 const SESSION_TAP_UNREAD_BOUND: usize = 256;
+mod keys;
 mod pointer;
+pub use keys::KeyboardLayoutReader;
+use keys::{held_chord_steps, nothing_posted, Keys};
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -506,6 +522,9 @@ struct MacBracketHost {
     /// by the keystroke posts made while the target is in front.
     visibility: VisibilityMemo,
     pointer: Option<MacPointerUnit>,
+    /// The keyboard action whose units these are; `None` for a pointer
+    /// gesture or a picture.
+    keys: Option<Keys>,
 }
 
 struct MacPointerUnit {
@@ -592,13 +611,12 @@ impl crate::dispatch::FrontingBracketHost for MacBracketHost {
         if self.pointer.is_some() || self.units.is_empty() {
             return Ok(());
         }
-        check_listed_before_front(self.target, &mut self.transport, &mut self.visibility).map_err(
-            |refusal| SequencePostFailure {
-                posts_returned: 0,
-                refusal,
-                held_state: HeldStateDisposition::NoneHeld,
-            },
-        )
+        check_listed_before_front(self.target, &mut self.transport, &mut self.visibility)
+            .and_then(|()| match &mut self.keys {
+                Some(keys) => keys.before_front(self.target.pid, &mut self.transport),
+                None => Ok(()),
+            })
+            .map_err(nothing_posted)
     }
 
     fn create_tap(&mut self) -> Option<Self::Tap> {
@@ -668,11 +686,20 @@ impl crate::dispatch::FrontingBracketHost for MacBracketHost {
         observation: crate::dispatch::ObservedUnit<'_, Self::Tap>,
     ) -> Result<crate::dispatch::UnitPosted, SequencePostFailure> {
         let Some(pointer) = self.pointer.as_mut() else {
-            let steps = self
-                .units
-                .get_mut(index)
-                .and_then(Option::take)
-                .unwrap_or_default();
+            // A shortcut's events are built here, in front of the person's
+            // application: the layout can change with the front.
+            let steps = match self.keys.as_mut().and_then(Keys::chord_steps) {
+                Some(steps) => steps?,
+                None => self
+                    .units
+                    .get_mut(index)
+                    .and_then(Option::take)
+                    .unwrap_or_default(),
+            };
+            let menus = self
+                .keys
+                .as_ref()
+                .map_or(OpenMenus::Refuse, |keys| keys.menus);
             let started = self.started;
             let mut checks = crate::dispatch::FrontedKeyChecks {
                 target_pid: self.target.pid,
@@ -688,6 +715,7 @@ impl crate::dispatch::FrontingBracketHost for MacBracketHost {
                 steps,
                 &mut self.transport,
                 &mut self.visibility,
+                menus,
                 observation.cancelled,
                 &mut checks,
             )?;
@@ -1075,9 +1103,8 @@ fn bracket_units(
                 .map(Some)
             })
             .collect(),
-        SyntheticAction::KeyCombination { .. } => Ok(vec![Some(
-            super::macos_synthetic::synthetic_event_steps(action)?,
-        )]),
+        // One unit, whose events are built when it is posted.
+        SyntheticAction::KeyCombination { .. } => Ok(vec![None]),
         _ => Err(DriverError::InvalidRequest(
             "only keystrokes are posted through a fronting bracket",
         )),
@@ -1683,6 +1710,7 @@ impl MacOs26PlatformDriver {
             input_route_evidence: Default::default(),
             user_idle: Arc::new(Mutex::new(UserIdleEstimator::new())),
             fronted_hooks: FrontedHookSlot::default(),
+            keyboard_layout_reader: None,
         }
     }
 
@@ -1703,6 +1731,12 @@ impl MacOs26PlatformDriver {
                     .iter()
                     .any(|word| value.eq_ignore_ascii_case(word))
         });
+        self
+    }
+
+    /// Read the keyboard layout for each shortcut through `reader`.
+    pub fn with_keyboard_layout_reader(mut self, reader: KeyboardLayoutReader) -> Self {
+        self.keyboard_layout_reader = Some(reader);
         self
     }
 
@@ -2041,8 +2075,10 @@ impl PlatformDriver for MacOs26PlatformDriver {
         } else {
             MacOsPerProcessEventTransport::new(WINDOW_LIST_READ_TIMEOUT)
         };
+        let keys = Keys::new(&request.action, self.keyboard_layout_reader.as_ref())?;
         let result = dispatch_synthetic_to_pid_paced(
             &request,
+            keys,
             &mut transport,
             character_interval,
             cancelled,
@@ -2153,6 +2189,7 @@ impl PlatformDriver for MacOs26PlatformDriver {
                     error: None,
                     observed_abort: None,
                 }),
+                keys: None,
             };
             let plan = crate::dispatch::BracketPlan {
                 target_pid: target.pid,
@@ -2258,6 +2295,10 @@ impl PlatformDriver for MacOs26PlatformDriver {
                         "process generation evidence is not a kernel start time",
                     )
                 })?;
+        let keys = Keys::new(
+            &request.synthetic.action,
+            self.keyboard_layout_reader.as_ref(),
+        )?;
         let units = bracket_units(&request.synthetic.action)?;
         let started = Instant::now();
         let (tap, heartbeat) = open_session_observation(started)?;
@@ -2281,6 +2322,7 @@ impl PlatformDriver for MacOs26PlatformDriver {
             transport: MacOsPerProcessEventTransport::for_keyboard(WINDOW_LIST_READ_TIMEOUT),
             visibility: VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
             pointer: None,
+            keys: Some(keys),
         };
         let mut user_idle = self
             .user_idle
@@ -2351,6 +2393,7 @@ impl PlatformDriver for MacOs26PlatformDriver {
             transport: MacOsPerProcessEventTransport::for_keyboard(WINDOW_LIST_READ_TIMEOUT),
             visibility: VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
             pointer: None,
+            keys: None,
         };
         let plan = crate::dispatch::BracketPlan {
             target_pid: target.pid,
@@ -2416,6 +2459,9 @@ impl PlatformDriver for MacOs26PlatformDriver {
             raw_hid_live: false,
             self_echo_filter_live: false,
         }
+    }
+    fn menu_is_open(&self, pid: u32) -> bool {
+        super::open_menu::shows_menu(cerebellum_macos::on_screen_window_layers(pid).as_deref())
     }
     /// Asked of the window server on every call, never cached: the person can
     /// lock the screen between two actions, or while one waits for consent.
@@ -2607,6 +2653,7 @@ mod tests {
             transport: MacOsPerProcessEventTransport::for_keyboard(WINDOW_LIST_READ_TIMEOUT),
             visibility: VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
             pointer: None,
+            keys: None,
         };
         let mut requested = false;
         assert!(!host.request_front_with(our_pid, |_| {

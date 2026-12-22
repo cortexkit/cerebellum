@@ -78,6 +78,8 @@ mod event_tap;
 pub mod inherited_socket;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod input;
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+mod keyboard_layout;
 #[cfg(target_os = "macos")]
 mod kqueue;
 #[cfg(target_os = "macos")]
@@ -305,15 +307,23 @@ pub use event_tap::{SessionEvent, SessionEventTapError};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use input::{
     event_post_access, heartbeat_marker_event, horizontal_scroll_wheel_event,
-    input_monitoring_access, key_combination_events, listen_event_is_permitted, mouse_click_events,
-    mouse_drag_events, mouse_move_event, mouse_move_event_from_private_source, scroll_wheel_event,
-    seconds_since_last_deliberate_input, seconds_since_last_input, text_input_events,
+    input_monitoring_access, key_code_events, key_combination_events, listen_event_is_permitted,
+    mouse_click_events, mouse_drag_events, mouse_move_event, mouse_move_event_from_private_source,
+    scroll_wheel_event, seconds_since_last_deliberate_input, seconds_since_last_input,
+    text_input_events,
 };
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use input::{
     EventPoint, EventSourceStateTable, InputEventConstructionError, InputMonitoringAccess,
     KeyModifiers, ScrollUnit, VirtualKey,
 };
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+pub use keyboard_layout::{
+    keyboard_layout_characters, keyboard_layout_identifier, on_screen_window_layers,
+    LAYOUT_KEY_CODES, LAYOUT_STATES,
+};
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
+pub use keyboard_layout::{keyboard_layout_is_enabled_for_probe, select_keyboard_layout_for_probe};
 #[cfg(target_os = "macos")]
 pub use launch::{
     executed_image_identity, process_descriptors, spawn_barred, spawn_barred_cursor,

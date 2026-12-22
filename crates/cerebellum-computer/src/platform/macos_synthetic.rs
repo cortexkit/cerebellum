@@ -10,8 +10,34 @@ use super::synthetic::{
     SyntheticAction, SyntheticKey, SyntheticKeyModifiers, SyntheticPoint, SyntheticScrollAxis,
     SyntheticScrollUnit,
 };
-use super::{DriverError, SyntheticStep};
+use super::{DriverError, SyntheticStep, SyntheticStepRole};
 use cerebellum_macos::{EventPoint, KeyModifiers, OwnedCgEvent, ScrollUnit, VirtualKey};
+
+/// The key's code on a US keyboard: where it is in every layout for a key such
+/// as Return, and only a fallback for a key named by its character.
+pub fn position_of(key: SyntheticKey) -> u16 {
+    macos_virtual_key(key).key_code()
+}
+
+/// The press and release of one shortcut, for the key code that types its
+/// character in the person's keyboard layout.
+pub fn chord_event_steps(
+    key_code: u16,
+    modifiers: SyntheticKeyModifiers,
+) -> Result<Vec<SyntheticStep<OwnedCgEvent>>, DriverError> {
+    let [down, up] = cerebellum_macos::key_code_events(key_code, macos_modifiers(modifiers))
+        .map_err(map_event_construction_error)?;
+    Ok(vec![
+        SyntheticStep {
+            role: SyntheticStepRole::Press,
+            event: down,
+        },
+        SyntheticStep {
+            role: SyntheticStepRole::Release,
+            event: up,
+        },
+    ])
+}
 
 /// Map a neutral key name onto the macOS virtual keycode for it.
 ///
@@ -184,7 +210,7 @@ fn map_event_construction_error(
     DriverError::EventConstructionFailed(reason)
 }
 
-/// Translate a neutral action into the events the platform will be asked to
+/// Translate a neutral action other than a shortcut into the events the platform will be asked to
 /// post, zipped with the roles the neutral plan assigns them.
 ///
 /// The roles come from `SyntheticAction::step_roles`, not from a second
@@ -195,29 +221,16 @@ fn map_event_construction_error(
 pub fn synthetic_event_steps(
     action: &SyntheticAction,
 ) -> Result<Vec<SyntheticStep<OwnedCgEvent>>, DriverError> {
-    if matches!(
-        action,
-        SyntheticAction::KeyCombination {
-            modifiers: SyntheticKeyModifiers { windows: true, .. },
-            ..
-        }
-    ) {
-        return Err(DriverError::InvalidRequest(
-            "Windows modifier is unsupported on macOS",
-        ));
-    }
     let roles = action.step_roles();
     let events: Vec<OwnedCgEvent> = match action {
         SyntheticAction::TypeText { text } => {
             cerebellum_macos::text_input_events(text).map_err(map_event_construction_error)?
         }
-        SyntheticAction::KeyCombination { key, modifiers } => {
-            let [down, up] = cerebellum_macos::key_combination_events(
-                macos_virtual_key(*key),
-                macos_modifiers(*modifiers),
-            )
-            .map_err(map_event_construction_error)?;
-            vec![down, up]
+        // Its events depend on the keyboard layout; see `chord_event_steps`.
+        SyntheticAction::KeyCombination { .. } => {
+            return Err(DriverError::InvalidRequest(
+                "a shortcut is built for the key code of its character",
+            ))
         }
         SyntheticAction::Scroll { unit, delta, axis } => {
             let unit = match unit {
@@ -259,27 +272,4 @@ pub fn synthetic_event_steps(
         .zip(events)
         .map(|(role, event)| SyntheticStep { role, event })
         .collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn windows_modifier_is_refused_before_macos_event_construction() {
-        let action = SyntheticAction::key_combination(
-            SyntheticKey::L,
-            SyntheticKeyModifiers {
-                windows: true,
-                ..SyntheticKeyModifiers::NONE
-            },
-        );
-
-        assert!(matches!(
-            synthetic_event_steps(&action),
-            Err(DriverError::InvalidRequest(
-                "Windows modifier is unsupported on macOS"
-            ))
-        ));
-    }
 }

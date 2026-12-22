@@ -351,6 +351,7 @@ mod tests {
                     error: None,
                     observed_abort: None,
                 }),
+                keys: None,
                 pointer_primitives: Some(TestPrimitives {
                     observation_at,
                     live_at: if mode == "stale" {

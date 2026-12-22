@@ -197,6 +197,19 @@ const MENU_KEYS: &[MenuKey] = &[
         virtual_key: 51,
         glyph: Some(0x17),
     },
+    // Characters are AppKit's codes for the function keys.
+    MenuKey {
+        key: SyntheticKey::F2,
+        characters: &['\u{f705}'],
+        virtual_key: 120,
+        glyph: Some(0x70),
+    },
+    MenuKey {
+        key: SyntheticKey::F8,
+        characters: &['\u{f70b}'],
+        virtual_key: 100,
+        glyph: Some(0x76),
+    },
 ];
 
 impl MenuShortcut {
@@ -303,7 +316,7 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 7);
+        assert_eq!(checked, 9);
     }
 
     /// The values macOS reports for Finder's Empty Trash (Shift-Command-Delete)

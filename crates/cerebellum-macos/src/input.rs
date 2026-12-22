@@ -522,27 +522,35 @@ mod framework {
         Ok(events)
     }
 
-    /// Build a key-down/key-up pair carrying one macOS virtual keycode.
-    ///
-    /// `key` carries a hardware-independent macOS virtual keycode, not a Unicode
-    /// value. Text uses [`text_input_events`] instead so it remains layout
-    /// independent.
+    /// [`key_code_events`] for a key named by its position on a US keyboard.
     pub fn key_combination_events(
         key: VirtualKey,
+        modifiers: KeyModifiers,
+    ) -> Result<[OwnedCgEvent; 2], InputEventConstructionError> {
+        key_code_events(key.key_code(), modifiers)
+    }
+
+    /// Build a key-down/key-up pair carrying one macOS virtual keycode.
+    ///
+    /// `key_code` is a hardware-independent position on the keyboard, not a
+    /// Unicode value: the person's layout decides what it types. Text uses
+    /// [`text_input_events`] instead so it remains layout independent.
+    pub fn key_code_events(
+        key_code: u16,
         modifiers: KeyModifiers,
     ) -> Result<[OwnedCgEvent; 2], InputEventConstructionError> {
         let source = event_source()?;
         let flags = modifier_flags(modifiers);
         let down = keyboard_event(
             source.as_deref(),
-            key.key_code(),
+            key_code,
             true,
             flags,
             InputEventConstructionError::KeyCombinationDownUnavailable,
         )?;
         let up = keyboard_event(
             source.as_deref(),
-            key.key_code(),
+            key_code,
             false,
             flags,
             InputEventConstructionError::KeyCombinationUpUnavailable,
@@ -666,9 +674,10 @@ mod framework {
 #[cfg(target_os = "macos")]
 pub use framework::{
     event_post_access, heartbeat_marker_event, horizontal_scroll_wheel_event,
-    input_monitoring_access, key_combination_events, listen_event_is_permitted, mouse_click_events,
-    mouse_drag_events, mouse_move_event, mouse_move_event_from_private_source, scroll_wheel_event,
-    seconds_since_last_deliberate_input, seconds_since_last_input, text_input_events,
+    input_monitoring_access, key_code_events, key_combination_events, listen_event_is_permitted,
+    mouse_click_events, mouse_drag_events, mouse_move_event, mouse_move_event_from_private_source,
+    scroll_wheel_event, seconds_since_last_deliberate_input, seconds_since_last_input,
+    text_input_events,
 };
 
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]

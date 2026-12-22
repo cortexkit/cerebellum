@@ -1,0 +1,176 @@
+//! The key code a shortcut is sent with, read from the layout in use.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::super::key_layout::{key_character, key_code_to_send, KeyboardLayout};
+use super::super::macos_synthetic::{chord_event_steps, position_of};
+use super::super::open_menu::{menu_open_refusal, OpenMenus};
+use super::super::{
+    DriverError, HeldStateDisposition, PerProcessEventTransport, ProcessEventRefusal,
+    SequencePostFailure, SyntheticAction, SyntheticKey, SyntheticKeyModifiers, SyntheticStep,
+};
+
+/// How long one read of a layout may take. It usually takes some tens of
+/// milliseconds; a slower one counts as unreadable.
+const LAYOUT_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+type ReadLayout = dyn Fn(Option<&str>, Instant) -> Option<KeyboardLayout> + Send + Sync;
+
+/// Reads the layout with this identifier, or the current one, by a deadline.
+///
+/// The functions that read a layout may run only on a process's main thread,
+/// and this module's has no event loop to run them on, so whoever builds the
+/// driver supplies a way to ask another process.
+#[derive(Clone)]
+pub struct KeyboardLayoutReader(pub Arc<ReadLayout>);
+
+impl std::fmt::Debug for KeyboardLayoutReader {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("KeyboardLayoutReader")
+    }
+}
+
+/// The key code each key was last sent with. A release of a held key must carry
+/// the code its press had, whatever the layout is by then.
+fn sent_key_codes() -> MutexGuard<'static, HashMap<SyntheticKey, u16>> {
+    static SENT: LazyLock<Mutex<HashMap<SyntheticKey, u16>>> = LazyLock::new(Mutex::default);
+    SENT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct LayoutReading {
+    identifier: Option<String>,
+    layout: Option<KeyboardLayout>,
+}
+
+/// One shortcut on its way to an application.
+pub(super) struct Chord {
+    key: SyntheticKey,
+    modifiers: SyntheticKeyModifiers,
+    reader: Option<KeyboardLayoutReader>,
+    reading: Option<LayoutReading>,
+}
+
+impl Chord {
+    /// The key code for the layout in use now. The layout is read again
+    /// unless it is still the one of this action's earlier read: macOS can
+    /// switch it when an application comes to the front.
+    fn key_code(&mut self) -> Result<u16, ProcessEventRefusal> {
+        if key_character(self.key).is_some() {
+            let identifier = cerebellum_macos::keyboard_layout_identifier();
+            let current = identifier.is_some()
+                && self
+                    .reading
+                    .as_ref()
+                    .is_some_and(|reading| reading.identifier == identifier);
+            if !current {
+                let layout = self.reader.as_ref().and_then(|reader| {
+                    (reader.0)(identifier.as_deref(), Instant::now() + LAYOUT_READ_TIMEOUT)
+                });
+                self.reading = Some(LayoutReading { identifier, layout });
+            }
+        }
+        let layout = self
+            .reading
+            .as_ref()
+            .and_then(|reading| reading.layout.as_ref());
+        key_code_to_send(layout, self.key, self.modifiers, position_of(self.key)).map_err(
+            |refusal| ProcessEventRefusal::WindowServerUnreadable {
+                reason: refusal.reason().to_owned(),
+            },
+        )
+    }
+
+    fn steps(
+        &mut self,
+    ) -> Result<Vec<SyntheticStep<cerebellum_macos::OwnedCgEvent>>, ProcessEventRefusal> {
+        let key_code = self.key_code()?;
+        let steps = chord_event_steps(key_code, self.modifiers).map_err(|error| {
+            ProcessEventRefusal::WindowServerUnreadable {
+                reason: error.to_string(),
+            }
+        })?;
+        sent_key_codes().insert(self.key, key_code);
+        Ok(steps)
+    }
+}
+
+/// What a keyboard action needs checked before its keys are posted.
+pub(super) struct Keys {
+    pub(super) menus: OpenMenus,
+    chord: Option<Chord>,
+}
+
+impl Keys {
+    pub(super) fn new(
+        action: &SyntheticAction,
+        reader: Option<&KeyboardLayoutReader>,
+    ) -> Result<Self, DriverError> {
+        let chord = match action {
+            SyntheticAction::KeyCombination { modifiers, .. } if modifiers.windows => {
+                return Err(DriverError::InvalidRequest(
+                    "Windows modifier is unsupported on macOS",
+                ))
+            }
+            SyntheticAction::KeyCombination { key, modifiers } => Some(Chord {
+                key: *key,
+                modifiers: *modifiers,
+                reader: reader.cloned(),
+                reading: None,
+            }),
+            _ => None,
+        };
+        Ok(Self {
+            menus: OpenMenus::for_action(action),
+            chord,
+        })
+    }
+
+    /// Refuse what would be refused at the post before the application is
+    /// brought to the front for it.
+    pub(super) fn before_front(
+        &mut self,
+        pid: u32,
+        transport: &mut impl PerProcessEventTransport,
+    ) -> Result<(), ProcessEventRefusal> {
+        if self.menus == OpenMenus::Refuse && transport.menu_is_open(pid) {
+            return Err(menu_open_refusal());
+        }
+        match &mut self.chord {
+            Some(chord) => chord.key_code().map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// The shortcut's events, or `None` for an action that isn't one.
+    pub(super) fn chord_steps(
+        &mut self,
+    ) -> Option<Result<Vec<SyntheticStep<cerebellum_macos::OwnedCgEvent>>, SequencePostFailure>>
+    {
+        self.chord
+            .as_mut()
+            .map(|chord| chord.steps().map_err(nothing_posted))
+    }
+}
+
+pub(super) fn nothing_posted(refusal: ProcessEventRefusal) -> SequencePostFailure {
+    SequencePostFailure {
+        posts_returned: 0,
+        refusal,
+        held_state: HeldStateDisposition::NoneHeld,
+    }
+}
+
+/// The events of a chord whose key this process may still hold.
+pub(super) fn held_chord_steps(
+    key: SyntheticKey,
+    modifiers: SyntheticKeyModifiers,
+) -> Result<Vec<SyntheticStep<cerebellum_macos::OwnedCgEvent>>, DriverError> {
+    let sent = sent_key_codes().get(&key).copied();
+    let key_code = sent.unwrap_or_else(|| position_of(key));
+    chord_event_steps(key_code, modifiers)
+}
+
+#[cfg(test)]
+mod tests;
