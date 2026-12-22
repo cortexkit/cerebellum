@@ -14,6 +14,11 @@ pub use input::decode;
 #[cfg(any(organizer_changes_reviewed, test))]
 pub(crate) use input::organizer_actions;
 
+#[cfg(any(organizer_changes_reviewed, test))]
+pub(crate) fn postal_addresses_fit_request(value: serde_json::Value) -> bool {
+    input::contacts::parse_addresses(value).is_ok()
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Ability {
     Reminders,

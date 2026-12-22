@@ -11,7 +11,7 @@ use crate::{page::ScopeChoice, Token};
 
 use super::{
     choices::choice_page,
-    framing::{discard_input, is_timeout, read_request, write_reply, IDLE_BACKSTOP},
+    framing::{discard_input, is_timeout, read_request, write_reply, Incoming, IDLE_BACKSTOP},
     ErrorCode, PermissionStatus, Reply, Request, TokenStatus, Transport,
 };
 
@@ -45,6 +45,22 @@ pub enum Setup {
 /// system permission request API. Bounded methods can also use their deadline
 /// to constrain the work they do inside that thread.
 pub trait Store: 'static {
+    /// Only the PIM helper compiled with `organizer_changes_reviewed` accepts
+    /// `inspect`. Other stores accept only the standard helper requests.
+    #[cfg(any(organizer_changes_reviewed, test))]
+    const SUPPORTS_INSPECT: bool = false;
+
+    #[cfg(any(organizer_changes_reviewed, test))]
+    fn inspect(
+        &mut self,
+        _request: super::pim_changes::PimChangeRequest,
+        _deadline: Instant,
+    ) -> super::pim_changes::InspectReply {
+        super::pim_changes::InspectReply::Refused {
+            code: super::pim_changes::ChangeRefusal::HelperUnavailable,
+        }
+    }
+
     fn status(
         &mut self,
         tokens: &[Token],
@@ -148,9 +164,13 @@ impl<T: Transport, C: Clock, F, S, P> Server<T, C, F, S, P> {
         let mut worker = Worker::new(store)?;
         loop {
             let idle = clock.now() + IDLE_BACKSTOP;
-            let request = read_request(&mut transport, &clock, Some(idle))?;
+            #[cfg(any(organizer_changes_reviewed, test))]
+            let inspect = B::SUPPORTS_INSPECT;
+            #[cfg(not(any(organizer_changes_reviewed, test)))]
+            let inspect = false;
+            let request = read_request(&mut transport, &clock, Some(idle), inspect)?;
             let setup = match request {
-                Request::Setup { token } => Some(token),
+                Incoming::Read(Request::Setup { token }) => Some(token),
                 _ => None,
             };
             let reply = worker.request(request, &clock);
@@ -159,8 +179,8 @@ impl<T: Transport, C: Clock, F, S, P> Server<T, C, F, S, P> {
             if prompting {
                 let token = setup.expect("only setup can prompt");
                 if !matches!(
-                    read_request(&mut transport, &clock, None)?,
-                    Request::Proceed
+                    read_request(&mut transport, &clock, None, false)?,
+                    Incoming::Read(Request::Proceed)
                 ) {
                     // This is a one-request-at-a-time channel: only Proceed may
                     // follow Prompting on the same exchange.
@@ -174,7 +194,7 @@ impl<T: Transport, C: Clock, F, S, P> Server<T, C, F, S, P> {
 }
 
 enum Job {
-    Bounded(Request, Instant),
+    Bounded(Incoming, Instant),
     Proceed(Token),
 }
 
@@ -221,14 +241,14 @@ impl Worker {
         Ok(result)
     }
 
-    fn request(&mut self, request: Request, clock: &impl Clock) -> Reply {
+    fn request(&mut self, request: Incoming, clock: &impl Clock) -> Reply {
         if let Some(abandoned) = &self.abandoned {
             if matches!(abandoned.try_recv(), Err(TryRecvError::Empty)) {
                 return error_reply(ErrorCode::AbilitySourceTimeout);
             }
             self.abandoned = None;
         }
-        if matches!(request, Request::Proceed) {
+        if matches!(request, Incoming::Read(Request::Proceed)) {
             return error_reply(ErrorCode::AbilitySourceFailed);
         }
         let deadline = clock.now() + STORE_LIMIT;
@@ -279,9 +299,20 @@ impl Worker {
 
 fn dispatch(
     store: &mut impl Store,
-    request: Request,
+    request: Incoming,
     deadline: Instant,
 ) -> Result<Reply, ErrorCode> {
+    #[cfg(not(any(organizer_changes_reviewed, test)))]
+    let Incoming::Read(request) = request;
+    #[cfg(any(organizer_changes_reviewed, test))]
+    let request = match request {
+        Incoming::Read(request) => request,
+        Incoming::Inspect(request) => {
+            let value = serde_json::to_value(store.inspect(request, deadline))
+                .map_err(|_| ErrorCode::AbilitySourceFailed)?;
+            return Ok(Reply::Result { value });
+        }
+    };
     match request {
         Request::Status { tokens } => store
             .status(&tokens, deadline)
@@ -314,4 +345,92 @@ fn dispatch(
 
 fn error_reply(code: ErrorCode) -> Reply {
     Reply::Error { code }
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use super::*;
+    use crate::helper_server::{framing::decode_request, pim_changes::*};
+
+    const INSPECT: &[u8] = br#"{"method":"inspect","token":"cap/reminders.read@1","op":"reminders.complete","args":{"list":"picked","id":"task","revision":"old"},"scope":{"list":["picked"]}}"#;
+
+    struct Fixture(Instant);
+
+    impl Store for Fixture {
+        const SUPPORTS_INSPECT: bool = true;
+
+        fn inspect(&mut self, request: PimChangeRequest, deadline: Instant) -> InspectReply {
+            assert_eq!(deadline, self.0 + Duration::from_secs(8));
+            let (change, scope) = request.decode().unwrap();
+            assert_eq!(change.place(), "picked");
+            assert!(scope.contains("picked"));
+            InspectReply::Refused {
+                code: ChangeRefusal::ItemNotFound,
+            }
+        }
+
+        fn status(&mut self, _: &[Token], _: Instant) -> Result<Vec<TokenStatus>, ErrorCode> {
+            panic!("unexpected status")
+        }
+        fn setup(&mut self, _: Token, _: Instant) -> Result<Setup, ErrorCode> {
+            panic!("unexpected setup")
+        }
+        fn choices(
+            &mut self,
+            _: Token,
+            _: &[String],
+            _: Instant,
+        ) -> Result<Vec<ScopeChoice>, ErrorCode> {
+            panic!("unexpected choices")
+        }
+        fn call(
+            &mut self,
+            _: Token,
+            _: &str,
+            _: &Value,
+            _: &Value,
+            _: Instant,
+        ) -> Result<Value, ErrorCode> {
+            panic!("inspect must not go through the reader call")
+        }
+        fn proceed(&mut self, _: Token) -> Result<PermissionStatus, ErrorCode> {
+            panic!("unexpected permission prompt")
+        }
+    }
+
+    struct FixedClock(Instant);
+    impl Clock for FixedClock {
+        fn now(&self) -> Instant {
+            self.0
+        }
+    }
+
+    #[test]
+    fn inspect_uses_the_bounded_worker_and_existing_result_envelope() {
+        let now = Instant::now();
+        let mut worker = Worker::new(move || Fixture(now)).unwrap();
+        let request = decode_request(INSPECT, Fixture::SUPPORTS_INSPECT).unwrap();
+        let reply = worker.request(request, &FixedClock(now));
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::json!({
+                "type": "result", "value": {"status": "refused", "code": "item_not_found"}
+            })
+        );
+    }
+
+    #[test]
+    fn reader_grammar_rejects_inspect_and_call_cannot_dispatch_it() {
+        assert!(decode_request(INSPECT, false).is_err());
+        assert!(decode_request(br#"{"method":"inspect","method":"inspect","token":"cap/calendar.read@1","op":"events.delete","args":{},"scope":{}}"#, true).is_err());
+        assert!(matches!(decode_request(br#"{"method":"call","token":"cap/calendar.read@1","op":"events.delete","args":{},"scope":{}}"#, true).unwrap(), Incoming::Read(Request::Call { .. })));
+        assert!(crate::validate_args(
+            Token::Calendar,
+            "events.delete",
+            &serde_json::json!({
+                "calendar": "a", "id": "e", "revision": "r"
+            })
+        )
+        .is_err());
+    }
 }

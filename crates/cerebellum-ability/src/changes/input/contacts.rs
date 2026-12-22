@@ -18,7 +18,7 @@ pub(super) fn parse(mut fields: Object, creating: bool) -> Parsed<ContactFields>
         organization: fields.nullable("organization", name)?,
         phones: fields.optional("phones", |v| entries(v, labeled_value))?,
         emails: fields.optional("emails", |v| entries(v, labeled_value))?,
-        addresses: fields.optional("addresses", |v| entries(v, address))?,
+        addresses: fields.optional("addresses", parse_addresses)?,
     };
     let parsed = fields.finish(parsed)?;
     if creating
@@ -33,6 +33,10 @@ pub(super) fn parse(mut fields: Object, creating: bool) -> Parsed<ContactFields>
         return Err(DecodeError::FieldInvalid);
     }
     Ok(parsed)
+}
+
+pub(in crate::changes) fn parse_addresses(value: Value) -> Parsed<Vec<PostalAddressChange>> {
+    entries(value, address)
 }
 
 fn entries<T>(value: Value, parse: impl FnMut(Value) -> Parsed<T>) -> Parsed<Vec<T>> {

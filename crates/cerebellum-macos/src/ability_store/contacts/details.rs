@@ -44,6 +44,24 @@ pub struct PostalAddressReading {
 }
 
 impl ContactsStore {
+    /// Read only the identifier returned by the public unified-contact lookup.
+    /// Linked records have a unified identifier distinct from their raw ids.
+    pub fn unified_identifier(&self, id: &str) -> Result<String, FrameworkError> {
+        autoreleasepool(|_| {
+            // SAFETY: the only fetched key is the documented identifier key,
+            // and the retained result stays live throughout the read.
+            unsafe {
+                let keys = NSArray::from_slice(&[ProtocolObject::<dyn CNKeyDescriptor>::from_ref(
+                    CNContactIdentifierKey,
+                )]);
+                self.0
+                    .unifiedContactWithIdentifier_keysToFetch_error(&NSString::from_str(id), &keys)
+                    .map(|contact| contact.identifier().to_string())
+                    .map_err(|error| FrameworkError::read(&error))
+            }
+        })
+    }
+
     /// Fetch membership evidence without reading anyone's contact fields.
     pub fn member_ids(
         &self,

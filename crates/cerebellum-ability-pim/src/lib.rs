@@ -27,6 +27,8 @@ use cerebellum_macos::{
 use serde_json::Value;
 
 #[cfg(organizer_changes_reviewed)]
+mod inspect;
+#[cfg(organizer_changes_reviewed)]
 mod revisions;
 
 type Result<T> = std::result::Result<T, ErrorCode>;
@@ -48,6 +50,13 @@ trait PimFramework: 'static {
     fn contacts_store(&mut self) -> &impl ContactSource;
     fn authorization_status(&self, token: Token) -> Option<isize>;
     fn request_access(&mut self, token: Token) -> Result<AccessCompletion>;
+
+    #[cfg(organizer_changes_reviewed)]
+    fn inspect(
+        &self,
+        change: &cerebellum_ability::changes::Change,
+        scope: &BoundScope,
+    ) -> inspect::InspectResult<cerebellum_ability::helper_server::pim_changes::Inspection>;
 }
 
 impl Framework {
@@ -63,6 +72,15 @@ impl PimFramework for Framework {
 
     fn contacts_store(&mut self) -> &impl ContactSource {
         self.open_contacts()
+    }
+
+    #[cfg(organizer_changes_reviewed)]
+    fn inspect(
+        &self,
+        change: &cerebellum_ability::changes::Change,
+        scope: &BoundScope,
+    ) -> inspect::InspectResult<cerebellum_ability::helper_server::pim_changes::Inspection> {
+        inspect::open_and_inspect(change, scope)
     }
 
     fn authorization_status(&self, token: Token) -> Option<isize> {
@@ -98,6 +116,18 @@ fn permission(framework: &impl PimFramework, token: Token) -> PermissionStatus {
 }
 
 impl<F: PimFramework> Store for PimStore<F> {
+    #[cfg(organizer_changes_reviewed)]
+    const SUPPORTS_INSPECT: bool = true;
+
+    #[cfg(organizer_changes_reviewed)]
+    fn inspect(
+        &mut self,
+        request: cerebellum_ability::helper_server::pim_changes::PimChangeRequest,
+        _: Instant,
+    ) -> cerebellum_ability::helper_server::pim_changes::InspectReply {
+        inspect::request(&self.0, request)
+    }
+
     fn status(&mut self, tokens: &[Token], _: Instant) -> Result<Vec<TokenStatus>> {
         Ok(tokens
             .iter()
@@ -921,6 +951,16 @@ mod contacts_setup_tests {
     }
 
     impl PimFramework for FixtureFramework {
+        #[cfg(organizer_changes_reviewed)]
+        fn inspect(
+            &self,
+            _: &cerebellum_ability::changes::Change,
+            _: &BoundScope,
+        ) -> super::inspect::InspectResult<cerebellum_ability::helper_server::pim_changes::Inspection>
+        {
+            panic!("the reader fixture does not inspect organizer changes")
+        }
+
         fn event_store(&mut self) -> &EventStore {
             panic!("synthetic tests must not open EventKit")
         }

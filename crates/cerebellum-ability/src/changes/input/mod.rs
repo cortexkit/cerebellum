@@ -1,4 +1,4 @@
-mod contacts;
+pub(super) mod contacts;
 mod fields;
 
 use serde_json::{Map, Value};

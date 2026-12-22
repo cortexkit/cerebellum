@@ -16,8 +16,8 @@ use super::{wait_for_access_request, AccessCompletion, AccessRequestError};
 mod details;
 #[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
 pub use details::{
-    AlertReading, EventDetails, EventOccurrence, ParticipantReading, ReminderDetails,
-    StructuredLocationReading,
+    AlertReading, CalendarDetails, EventDetails, EventOccurrence, ParticipantReading,
+    ReminderDetails, StructuredLocationReading,
 };
 
 /// Foundation's distant date sentinels, as Unix seconds.

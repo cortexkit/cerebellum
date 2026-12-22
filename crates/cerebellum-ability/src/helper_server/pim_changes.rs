@@ -1,5 +1,8 @@
 //! Organizer change frames. They are separate from the shared reader protocol
 //! used by the PIM and Full Disk Access helpers.
+//! An organizer reply is the `value` in `helper_server::Reply::Result`; the
+//! framing limit applies to the whole envelope. Transport and dispatcher errors
+//! still use `helper_server::Reply::Error`.
 
 mod values;
 
@@ -14,6 +17,13 @@ use crate::{
 };
 
 pub use values::*;
+
+/// Apply the same restrictions to projected postal parts as to a replacement
+/// supplied by the caller, including length, labels and allowed line endings.
+#[cfg(any(organizer_changes_reviewed, test))]
+pub fn postal_addresses_fit_request(value: Value) -> bool {
+    changes::postal_addresses_fit_request(value)
+}
 
 /// Keeps the scope chosen by the person separate from the change arguments.
 #[derive(Deserialize, Serialize)]
