@@ -500,7 +500,7 @@ impl Fixture {
                             },
                         });
                         let body = match result {
-                            Ok(_) if input && state.after_click.refusal.is_some() => state.after_click.refuse(&state),
+                            Ok(_) if input && state.after_click.refuses(&command) => state.after_click.refuse(&state),
                              Ok(_) if input && action_replies::blocked_by_policy(&state, &command) =>
                                  action_replies::blocked_reply(&state),
                             Ok(_) if input && state.observer_unavailable && state.observer_refusal_after_click => MessageBody::Refused {

@@ -62,8 +62,11 @@ struct Attempt {
     acted: Option<String>,
     /// The page went quiet after the last input plan.
     settled: bool,
-    /// The input replaced the top page with one that has no observer yet.
+    /// The input replaced the top page, whose observer did not come in time.
     page_replaced: bool,
+    /// When the look for a replaced page began. An unconfirmed reply reads the
+    /// page in what is left of that time, so that it doesn't come later.
+    looked_since: Option<tokio::time::Instant>,
 }
 
 struct Access {
@@ -121,6 +124,7 @@ pub(super) async fn input(
                 &access.once,
                 &access.destinations,
                 attempt.acted.as_deref(),
+                attempt.looked_since,
             ))
             .await
         }
@@ -830,6 +834,7 @@ async fn input_inner(
     let mut after_focus = false;
     let mut selected = None;
     let mut clear_kind = None;
+    let mut replaced_during_plan = None;
     let mut steps = build_steps(&identity, position);
     let mut failed: Option<Value> = None;
     loop {
@@ -1047,6 +1052,16 @@ async fn input_inner(
         let inserts_text = commands
             .iter()
             .any(|command| typing_command_width(command) > 0);
+        // A click or key press goes out in one plan, which has no result to
+        // lose. A refused plan of typing or of a selection leaves open how
+        // much text went in or which option was taken.
+        let sends_click_or_key = action != "type"
+            && commands.iter().any(|command| {
+                matches!(
+                    command["params"]["type"].as_str(),
+                    Some("mousePressed" | "keyDown")
+                )
+            });
         if steps.peek().is_none() {
             focus_hold::end_after_next_plan();
         }
@@ -1114,6 +1129,31 @@ async fn input_inner(
             Err(reply) if !dispatched && reply["input_dispatched"] == false => {
                 failed = Some(reply);
             }
+            // The extension ends a plan by checking the observer that saw its
+            // start. A page that was replaced no longer has that observer, so
+            // a click or key that loads another page before the plan ends is
+            // refused here although it was sent.
+            Err(reply)
+                if sends_click_or_key
+                    && reply["reason"] == "observer_unavailable"
+                    && reply["input_dispatched"] == true =>
+            {
+                attempt.looked_since = Some(tokio::time::Instant::now());
+                let landed = Box::pin(landing::replaced(
+                    context,
+                    tab,
+                    current,
+                    &frame.frame_id,
+                    landing::Seen::Nothing,
+                ))
+                .await;
+                if landed.is_none() {
+                    return Err(prior_input(reply, dispatched));
+                }
+                replaced_during_plan = landed;
+                dispatched = true;
+                break;
+            }
             Err(mut reply) => {
                 if clears
                     && reply["reason"] == "type_clear_not_ready"
@@ -1141,17 +1181,43 @@ async fn input_inner(
             }
         }
     }
-    let landed = context.document(tab).await.map_err(|mut reply| {
-        if dispatched {
-            reply["input_dispatched"] = json!(true);
+    let landed = match replaced_during_plan {
+        Some(landed) => landed,
+        None => {
+            let landed = context.document(tab).await.map_err(|mut reply| {
+                if dispatched {
+                    reply["input_dispatched"] = json!(true);
+                }
+                reply
+            })?;
+            match landed.check_observer(None) {
+                Ok(()) => landed,
+                Err(refusal) => {
+                    let replaced =
+                        dispatched && landed.committed.loader_id != current.committed.loader_id;
+                    // An error page never gets an observer.
+                    let observed = if replaced && landed.error_page.is_none() {
+                        attempt.looked_since = Some(tokio::time::Instant::now());
+                        Box::pin(landing::replaced(
+                            context,
+                            tab,
+                            current,
+                            &frame.frame_id,
+                            landing::Seen::Unobserved,
+                        ))
+                        .await
+                    } else {
+                        None
+                    };
+                    let Some(observed) = observed else {
+                        attempt.page_replaced = replaced;
+                        return Err(prior_input(refusal, dispatched));
+                    };
+                    observed
+                }
+            }
         }
-        reply
-    })?;
-    if let Err(refusal) = landed.check_observer(None) {
-        attempt.page_replaced =
-            dispatched && landed.committed.loader_id != current.committed.loader_id;
-        return Err(prior_input(refusal, dispatched));
-    }
+    };
     let landing_allowed = |origin: &str, peer| {
         context.granted_with_peer(
             origin,
