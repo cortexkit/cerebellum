@@ -2291,6 +2291,12 @@ fn prepare_module(
             capture.sweep_at_startup();
         }));
     }
+    {
+        // Until this has read the journal, every private-content query
+        // answers private.
+        let planes = planes.clone();
+        tokio::spawn(async move { private_content::earlier_reads::settle(&planes).await });
+    }
     let idle_enforcer = browser_config.clone().map(|browser| {
         let sessions = planes.sessions.clone();
         let clock = Arc::clone(&planes.lease_clock);

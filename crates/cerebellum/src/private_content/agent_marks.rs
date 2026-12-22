@@ -72,6 +72,11 @@ async fn checked_query(
         .await
         .ok()?;
     }
+    // The startup task normally finished this long ago. Doing it here as well
+    // lets a journal that could not be read be tried again.
+    tokio::time::timeout_at(deadline, Box::pin(earlier_reads::settle(planes)))
+        .await
+        .ok()?;
     match planes.agent_data.waiting_source() {
         waiting::Source::Isolated => {}
         waiting::Source::Unwired => return None,
