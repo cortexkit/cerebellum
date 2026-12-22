@@ -35,6 +35,10 @@ doc = false
 name = "windows_raw_input_probe"
 required-features = ["desk-probe"]
 
+[[example]]
+name = "windows_package_image_probe"
+required-features = ["desk-probe"]
+
 # Windows bindings are needed only where their APIs exist. On every other host
 # this crate compiles to an empty library, so the workspace stays portable.
 [target.'cfg(target_os = "windows")'.dependencies]

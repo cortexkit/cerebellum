@@ -29,7 +29,9 @@ use std::time::Instant;
 
 // Agents have their own shell tools; these hosts can run arbitrary content passed
 // as arguments. Check the held image's final path, not the name of its shortcut.
-pub(super) fn script_host(image: &Path) -> bool {
+// They are left out of the launch list, refused as a launch, and refused as the
+// target of any read or action while already running.
+pub fn script_host(image: &Path) -> bool {
     let Some(name) = image.file_name() else {
         return false;
     };

@@ -504,7 +504,13 @@ pub(in crate::platform::windows) fn run_native(
         return refuse(hooks, BracketStop::ObserverUnavailable);
     }
     let picture = matches!(&work, NativeWork::Read(_));
-    let retained = target_process(target)?;
+    let retained = dispatch_process(target);
+    // The proof can take up to its whole time limit. A cancel in the meantime
+    // is the reason to report, whether or not the proof succeeded.
+    if cancelled() {
+        return refuse(hooks, BracketStop::Cancelled);
+    }
+    let retained = retained?;
     let end = Instant::now() + Duration::from_millis(bound);
     let candidates = windows::windows(&retained, target.pid, end)
         .map_err(|_| DriverError::Unsupported("Windows target windows unreadable"))?;

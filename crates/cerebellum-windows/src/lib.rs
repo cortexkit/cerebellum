@@ -75,7 +75,14 @@ mod image_file_facts;
 mod image_namespace;
 #[cfg(windows)]
 mod input_facts;
-#[cfg(all(windows, any(test, feature = "spawn-test-fixtures")))]
+#[cfg(all(
+    windows,
+    any(
+        test,
+        feature = "spawn-test-fixtures",
+        all(feature = "desk-probe", debug_assertions)
+    )
+))]
 mod junction_fixture;
 #[cfg(windows)]
 mod launch_facts;
@@ -101,6 +108,8 @@ pub mod process;
 mod process_readings;
 #[cfg(windows)]
 pub mod profile_fs;
+#[cfg(windows)]
+mod program_names;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub mod raw_input_probe;
@@ -110,6 +119,8 @@ mod registry_values;
 mod restart_manager_fixture;
 #[cfg(any(target_os = "windows", test))]
 mod session;
+#[cfg(all(windows, any(test, all(feature = "desk-probe", debug_assertions))))]
+mod session_drive_fixture;
 #[cfg(windows)]
 mod signer_facts;
 #[cfg(windows)]
@@ -184,15 +195,20 @@ pub use input_facts::{
     absolute_mouse_probe, async_key_down, input_tick, post_input, post_tagged_input, InputHooks,
     RawInputEvent, RawInputPost,
 };
-#[cfg(all(windows, feature = "spawn-test-fixtures"))]
+#[cfg(all(
+    windows,
+    any(
+        feature = "spawn-test-fixtures",
+        all(feature = "desk-probe", debug_assertions)
+    )
+))]
 pub use junction_fixture::create_test_junction;
 #[cfg(windows)]
 pub use launch_facts::{
     activate_application, current_process_in_job, last_input_tick, machine_package_root,
-    machine_package_volume_roots, package_applications, process_parents,
-    program_files_and_local_app_data_directories, read_shortcut, registered_packages,
-    start_menu_directories, suspended_process, PackageApplication, RegisteredPackage,
-    ShortcutFields, SuspendedProcess,
+    package_applications, process_parents, program_files_and_local_app_data_directories,
+    read_shortcut, registered_packages, start_menu_directories, suspended_process,
+    PackageApplication, RegisteredPackage, ShortcutFields, SuspendedProcess,
 };
 #[cfg(all(windows, feature = "bridge-test-identities"))]
 pub use named_pipe::create_test_pipe_instance_default_security;
@@ -219,10 +235,18 @@ pub use pointer_facts::{
 };
 #[cfg(windows)]
 pub use process_readings::system_time_100ns;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use program_names::open_session_folder;
+#[cfg(windows)]
+pub use program_names::{open_machine_folder, open_native_file, HeldName};
 #[cfg(windows)]
 pub use registry_values::set_current_user_default_string;
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]
 pub use restart_manager_fixture::{restart_manager_file_holders, RestartManagerFileHolder};
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use session_drive_fixture::SessionDriveLetter;
 #[cfg(windows)]
 pub use signer_facts::{AuthenticodeFacts, CatalogMember, MicrosoftRootFacts, SignerFields};
 #[cfg(windows)]

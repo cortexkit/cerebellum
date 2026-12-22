@@ -4,45 +4,86 @@ use super::*;
 struct Script {
     starts: Vec<u64>,
     handle: Option<HandlePackage>,
+    /// What the handle reports when it is read again, if not the same.
+    handle_later: Option<Option<HandlePackage>>,
     registration: Registration,
-    location: Location<u32>,
-    writable: bool,
+    /// The name recorded when the process started.
+    start: String,
+    /// The final name of the file that opening `start` finds.
+    program: String,
+    /// The final name of the registered install folder.
+    folder: String,
+    /// What opening `start` finds when it is opened again, if not the same.
+    program_later: Option<String>,
+    logon: Result<(), PackageCheckError>,
     asked: Vec<&'static str>,
 }
 
+const CALCULATOR_FULL_NAME: &str = "Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe";
+const CALCULATOR_FAMILY: &str = "Microsoft.WindowsCalculator_8wekyb3d8bbwe";
+const CALCULATOR_FOLDER: &str =
+    r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe";
+/// The kernel's name of [`CALCULATOR_FOLDER`].
+const CALCULATOR_NATIVE: &str = r"\Device\HarddiskVolume3\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2502.2.0_arm64__8wekyb3d8bbwe";
+const MICROSOFT: &str =
+    "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US";
+
 impl Script {
-    /// Calculator as a Store package under `C:\Program Files\WindowsApps`,
-    /// with directory identities standing in for file IDs.
+    /// Calculator as the Store installs it under `C:\Program Files\WindowsApps`.
     fn calculator() -> Self {
         Self {
             starts: vec![77],
             handle: Some(HandlePackage {
-                full_name: "Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe".into(),
-                application_user_model_id: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
+                full_name: CALCULATOR_FULL_NAME.into(),
+                application_user_model_id: format!("{CALCULATOR_FAMILY}!App"),
             }),
+            handle_later: None,
             registration: Registration {
-                full_name: "Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe".into(),
-                family: "Microsoft.WindowsCalculator_8wekyb3d8bbwe".into(),
-                publisher: "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US".into(),
+                full_name: CALCULATOR_FULL_NAME.into(),
+                family: CALCULATOR_FAMILY.into(),
+                publisher: MICROSOFT.into(),
                 display_name: "Windows Calculator".into(),
-                publisher_display_name: "Microsoft Corporation".into(),
                 signature_kind: SIGNATURE_KIND_STORE,
                 development_mode: false,
                 status_ok: true,
                 external_location: false,
                 mutable_location: false,
+                installed_path: CALCULATOR_FOLDER.into(),
             },
-            // C:\ = 1, Program Files = 2, WindowsApps = 3, install = 4.
-            location: Location {
-                roots: vec![3, 9],
-                roots_complete: true,
-                install_chain: vec![1, 2, 3, 4],
-                image_chain: vec![1, 2, 3, 4],
-                mutable_directory: None,
-            },
-            writable: false,
+            start: format!(r"{CALCULATOR_NATIVE}\CalculatorApp.exe"),
+            program: format!(r"{CALCULATOR_NATIVE}\CalculatorApp.exe"),
+            folder: CALCULATOR_NATIVE.into(),
+            program_later: None,
+            logon: Ok(()),
             asked: Vec::new(),
         }
+    }
+
+    /// Settings, a System package under `C:\Windows\ImmersiveControlPanel`.
+    fn settings() -> Self {
+        let full_name = "windows.immersivecontrolpanel_10.0.8.1000_neutral_neutral_cw5n1h2txyewy";
+        let family = "windows.immersivecontrolpanel_cw5n1h2txyewy";
+        let mut script = Self::calculator();
+        script.handle = Some(HandlePackage {
+            full_name: full_name.into(),
+            application_user_model_id: format!("{family}!microsoft.windows.immersivecontrolpanel"),
+        });
+        script.registration.full_name = full_name.into();
+        script.registration.family = family.into();
+        script.registration.publisher =
+            "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US".into();
+        script.registration.display_name = "Settings".into();
+        script.registration.signature_kind = SIGNATURE_KIND_SYSTEM;
+        script.registration.installed_path = r"C:\Windows\ImmersiveControlPanel".into();
+        script.folder = r"\Device\HarddiskVolume3\Windows\ImmersiveControlPanel".into();
+        script.runs(r"\Device\HarddiskVolume3\Windows\ImmersiveControlPanel\SystemSettings.exe");
+        script
+    }
+
+    /// Run the program at `native`, whose name still finds the same file.
+    fn runs(&mut self, native: &str) {
+        self.start = native.into();
+        self.program = native.into();
     }
 
     fn run(&mut self) -> Result<Option<VerifiedPackage>, PackageCheckError> {
@@ -51,8 +92,6 @@ impl Script {
 }
 
 impl PackageReads for Script {
-    type Id = u32;
-
     fn start_time(&mut self) -> Result<u64, PackageCheckError> {
         self.asked.push("start_time");
         let start = self.starts[0];
@@ -63,8 +102,12 @@ impl PackageReads for Script {
     }
 
     fn handle_package(&mut self) -> Result<Option<HandlePackage>, PackageCheckError> {
+        let again = self.asked.contains(&"handle_package");
         self.asked.push("handle_package");
-        Ok(self.handle.clone())
+        Ok(match (&self.handle_later, again) {
+            (Some(later), true) => later.clone(),
+            _ => self.handle.clone(),
+        })
     }
 
     fn registration(&mut self, full_name: &str) -> Result<Registration, PackageCheckError> {
@@ -77,19 +120,37 @@ impl PackageReads for Script {
         Ok(self.registration.clone())
     }
 
-    fn location(&mut self, _: &Registration) -> Result<Location<u32>, PackageCheckError> {
-        self.asked.push("location");
-        Ok(self.location.clone())
+    fn start_name(&mut self) -> Result<String, PackageCheckError> {
+        self.asked.push("start_name");
+        Ok(self.start.clone())
     }
 
-    fn files_writable(&mut self, install_index: usize) -> Result<bool, PackageCheckError> {
-        self.asked.push("files_writable");
+    fn compare_program(
+        &mut self,
+        folder: &str,
+        start: &str,
+        compare: fn(&ProgramNames) -> Option<String>,
+    ) -> Result<Option<String>, PackageCheckError> {
         assert_eq!(
-            self.location.image_chain.get(install_index),
-            self.location.install_chain.last(),
-            "the writability check must name the install directory's place in the image chain"
+            Some(folder),
+            plain_drive_folder(&self.registration.installed_path)
         );
-        Ok(self.writable)
+        assert_eq!(start, self.start);
+        let again = self.asked.contains(&"compare_program");
+        self.asked.push("compare_program");
+        Ok(compare(&ProgramNames {
+            start: start.into(),
+            program: match (&self.program_later, again) {
+                (Some(later), true) => later.clone(),
+                _ => self.program.clone(),
+            },
+            folder: self.folder.clone(),
+        }))
+    }
+
+    fn console_logon(&mut self) -> Result<(), PackageCheckError> {
+        self.asked.push("console_logon");
+        self.logon
     }
 }
 
@@ -97,52 +158,60 @@ fn refused(reason: PackageRefusal) -> Result<Option<VerifiedPackage>, PackageChe
     Err(PackageCheckError::Refused(reason))
 }
 
+/// Every reading a verified package takes, in order. None reads its files.
+const VERIFIED_READS: [&str; 11] = [
+    "start_time",
+    "handle_package",
+    "start_time",
+    "registration",
+    "start_name",
+    "compare_program",
+    "console_logon",
+    "start_name",
+    "compare_program",
+    "handle_package",
+    "start_time",
+];
+
 #[test]
-fn a_store_package_in_windows_apps_is_verified_with_its_publisher() {
+fn a_store_package_in_windows_apps_is_verified_from_its_registration_alone() {
     let mut script = Script::calculator();
     let verified = script.run().unwrap().expect("a verified package");
     assert_eq!(
         verified.principal.to_string(),
         "win-package:Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
     );
-    assert_eq!(verified.publisher, script.registration.publisher);
+    assert_eq!(verified.publisher, MICROSOFT);
     assert_eq!(verified.display_name, "Windows Calculator");
-    assert_eq!(verified.publisher_display_name, "Microsoft Corporation");
+    assert_eq!(verified.signature_kind, SIGNATURE_KIND_STORE);
     assert_eq!(verified.generation, 77);
     assert_eq!(
-        script.asked,
-        [
-            "start_time",
-            "handle_package",
-            "start_time",
-            "registration",
-            "location",
-            "files_writable",
-            "start_time"
-        ]
+        verified.image_path,
+        format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe")
     );
+    assert_eq!(script.asked, VERIFIED_READS);
 }
 
 #[test]
-fn a_system_package_under_the_windows_folder_is_verified() {
-    let mut script = Script::calculator();
-    script.registration.signature_kind = SIGNATURE_KIND_SYSTEM;
-    // C:\ = 1, Windows = 5, ImmersiveControlPanel = 6; the Windows folder is a root.
-    script.location = Location {
-        roots: vec![3, 5],
-        roots_complete: true,
-        install_chain: vec![1, 5, 6],
-        image_chain: vec![1, 5, 6],
-        mutable_directory: None,
-    };
-    assert!(script.run().unwrap().is_some());
+fn a_system_package_such_as_settings_is_verified() {
+    let mut script = Script::settings();
+    let verified = script.run().unwrap().expect("a verified package");
+    assert_eq!(
+        verified.principal.to_string(),
+        "win-package:windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
+    );
+    assert_eq!(verified.signature_kind, SIGNATURE_KIND_SYSTEM);
+    assert_eq!(script.asked, VERIFIED_READS);
 }
 
 #[test]
-fn an_image_in_a_subfolder_of_the_install_directory_is_verified() {
-    let mut script = Script::calculator();
-    script.location.image_chain.push(8);
-    assert!(script.run().unwrap().is_some());
+fn a_package_without_a_display_name_is_called_by_its_package_name() {
+    for empty in ["", " \n"] {
+        let mut script = Script::calculator();
+        script.registration.display_name = empty.into();
+        let verified = script.run().unwrap().expect("a verified package");
+        assert_eq!(verified.display_name, "Microsoft.WindowsCalculator");
+    }
 }
 
 #[test]
@@ -169,6 +238,27 @@ fn a_process_replaced_during_the_check_is_not_verified() {
 }
 
 #[test]
+fn a_process_whose_package_changed_before_the_action_is_not_verified() {
+    let other = HandlePackage {
+        full_name: "Contoso.Calculator_1.0.0.0_x64__abcdefghjkmnp".into(),
+        application_user_model_id: "Contoso.Calculator_abcdefghjkmnp!App".into(),
+    };
+    let mut newer = Script::calculator().handle.unwrap();
+    newer.full_name = "Microsoft.WindowsCalculator_11.2503.0.0_arm64__8wekyb3d8bbwe".into();
+    let mut other_application = Script::calculator().handle.unwrap();
+    other_application.application_user_model_id = format!("{CALCULATOR_FAMILY}!Other");
+    for later in [None, Some(other), Some(newer), Some(other_application)] {
+        let mut script = Script::calculator();
+        script.handle_later = Some(later.clone());
+        assert_eq!(
+            script.run(),
+            Err(PackageCheckError::ProcessChanged),
+            "{later:?}"
+        );
+    }
+}
+
+#[test]
 fn a_registration_for_another_package_is_unreadable() {
     let mutations: [fn(&mut Script); 4] = [
         |script: &mut Script| script.registration.full_name = "Other_1.0.0.0_x64__abc".into(),
@@ -184,12 +274,73 @@ fn a_registration_for_another_package_is_unreadable() {
         let mut script = Script::calculator();
         mutate(&mut script);
         assert_eq!(script.run(), Err(PackageCheckError::Unreadable));
-        assert!(!script.asked.contains(&"location"));
+        assert!(!script.asked.contains(&"console_logon"));
+    }
+}
+
+#[test]
+fn an_application_id_outside_the_full_names_own_family_is_unreadable() {
+    // Another publisher id, another name, or a full name without its five
+    // parts: the handle's two readings disagree about the package.
+    for (full_name, family) in [
+        (
+            "Microsoft.WindowsCalculator_11.2502.2.0_arm64__abcdefghjkmnp",
+            CALCULATOR_FAMILY,
+        ),
+        (
+            CALCULATOR_FULL_NAME,
+            "Microsoft.WindowsCalculator_abcdefghjkmnp",
+        ),
+        (
+            CALCULATOR_FULL_NAME,
+            "Microsoft.WindowsCalcu1ator_8wekyb3d8bbwe",
+        ),
+        (
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe",
+            CALCULATOR_FAMILY,
+        ),
+        ("_11.2502.2.0_arm64__8wekyb3d8bbwe", "_8wekyb3d8bbwe"),
+    ] {
+        let mut script = Script::calculator();
+        script.handle = Some(HandlePackage {
+            full_name: full_name.into(),
+            application_user_model_id: format!("{family}!App"),
+        });
+        script.registration.full_name = full_name.into();
+        script.registration.family = family.into();
+        assert_eq!(
+            script.run(),
+            Err(PackageCheckError::Unreadable),
+            "{full_name} {family}"
+        );
+        assert!(!script.asked.contains(&"registration"), "{full_name}");
+    }
+}
+
+#[test]
+fn a_full_name_names_its_family_with_the_publisher_id() {
+    assert_eq!(
+        full_name_family(CALCULATOR_FULL_NAME).as_deref(),
+        Some(CALCULATOR_FAMILY)
+    );
+    assert_eq!(
+        full_name_family("windows.immersivecontrolpanel_10.0.8.1000_neutral_neutral_cw5n1h2txyewy")
+            .as_deref(),
+        Some("windows.immersivecontrolpanel_cw5n1h2txyewy")
+    );
+    for malformed in [
+        "",
+        "Name_1.0.0.0_x64_",
+        "Name_1.0.0.0_x64__id_extra",
+        "Name",
+    ] {
+        assert_eq!(full_name_family(malformed), None, "{malformed}");
     }
 }
 
 #[test]
 fn a_developer_or_enterprise_or_unsigned_package_is_not_store_signed() {
+    // 0 none, 1 developer, 2 enterprise; 5 and -1 are no kind Windows names.
     for kind in [0, 1, 2, 5, -1] {
         let mut script = Script::calculator();
         script.registration.signature_kind = kind;
@@ -198,9 +349,7 @@ fn a_developer_or_enterprise_or_unsigned_package_is_not_store_signed() {
             refused(PackageRefusal::NotStoreSigned),
             "kind {kind}"
         );
-        // Refused before anything about its files is read.
-        assert!(!script.asked.contains(&"location"), "kind {kind}");
-        assert!(!script.asked.contains(&"files_writable"), "kind {kind}");
+        assert!(!script.asked.contains(&"console_logon"), "kind {kind}");
     }
 }
 
@@ -209,7 +358,6 @@ fn a_development_mode_registration_is_not_store_signed_even_with_a_store_kind() 
     let mut script = Script::calculator();
     script.registration.development_mode = true;
     assert_eq!(script.run(), refused(PackageRefusal::NotStoreSigned));
-    assert!(!script.asked.contains(&"location"));
 }
 
 #[test]
@@ -217,7 +365,6 @@ fn a_package_windows_reports_as_modified_has_a_bad_status() {
     let mut script = Script::calculator();
     script.registration.status_ok = false;
     assert_eq!(script.run(), refused(PackageRefusal::StatusBad));
-    assert!(!script.asked.contains(&"location"));
 }
 
 #[test]
@@ -239,168 +386,197 @@ fn a_bad_status_package_with_an_external_location_reports_its_status_first() {
 }
 
 #[test]
-fn a_sparse_or_external_location_package_is_refused_before_its_folders_are_read() {
+fn a_sparse_or_external_location_package_is_refused() {
     let mut script = Script::calculator();
     script.registration.external_location = true;
     assert_eq!(script.run(), refused(PackageRefusal::ExternalLocation));
-    assert!(!script.asked.contains(&"location"));
-    assert!(!script.asked.contains(&"files_writable"));
+    assert!(!script.asked.contains(&"console_logon"));
 }
 
 #[test]
-fn an_install_directory_outside_every_package_root_is_an_external_location() {
+fn a_package_with_a_mutable_folder_has_writable_files() {
     let mut script = Script::calculator();
-    // C:\ = 1, Users = 10, person = 11, install = 12.
-    script.location.install_chain = vec![1, 10, 11, 12];
-    script.location.image_chain = vec![1, 10, 11, 12];
-    assert_eq!(script.run(), refused(PackageRefusal::ExternalLocation));
-    assert!(!script.asked.contains(&"files_writable"));
+    script.registration.mutable_location = true;
+    assert_eq!(script.run(), refused(PackageRefusal::FilesWritable));
+    assert!(!script.asked.contains(&"console_logon"));
+}
+
+fn image_outside() -> Result<Option<VerifiedPackage>, PackageCheckError> {
+    refused(PackageRefusal::ImageOutsidePackage)
 }
 
 #[test]
-fn a_package_root_must_be_an_ancestor_not_the_install_directory_itself() {
-    let mut script = Script::calculator();
-    script.location.roots = vec![4];
-    assert_eq!(script.run(), refused(PackageRefusal::ExternalLocation));
-}
-
-#[test]
-fn an_image_outside_the_install_directory_is_an_external_location() {
-    for image_chain in [vec![1, 13], vec![1, 2, 3], vec![1, 2, 3, 14], vec![]] {
+fn a_program_started_under_the_package_identity_from_outside_its_folder_is_refused() {
+    // `Invoke-CommandInDesktopPackage` gives any program the package's
+    // identity; the registration and the handle then look like the real app.
+    for start in [
+        r"\Device\HarddiskVolume3\Users\me\AppData\Local\Temp\lookalike.exe",
+        &format!(r"{CALCULATOR_NATIVE}Evil\CalculatorApp.exe"),
+        &format!(r"{CALCULATOR_NATIVE}\CalculatorApp.exe").replace("Volume3", "Volume4"),
+        // A folder that another drive letter or a share calls `C:\...`.
+        &format!(
+            r"\Device\HarddiskVolume3\Users\me\fake-c{}\CalculatorApp.exe",
+            &CALCULATOR_FOLDER[2..]
+        ),
+        // The folder itself is not a program inside it.
+        CALCULATOR_NATIVE,
+    ] {
         let mut script = Script::calculator();
-        script.location.image_chain = image_chain.clone();
-        assert_eq!(
-            script.run(),
-            refused(PackageRefusal::ExternalLocation),
-            "{image_chain:?}"
-        );
-        assert!(!script.asked.contains(&"files_writable"), "{image_chain:?}");
+        script.runs(start);
+        assert_eq!(script.run(), image_outside(), "{start}");
+        assert!(!script.asked.contains(&"console_logon"), "{start}");
     }
 }
 
 #[test]
-fn an_empty_install_chain_is_unreadable() {
-    let mut script = Script::calculator();
-    script.location.install_chain.clear();
-    assert_eq!(script.run(), Err(PackageCheckError::Unreadable));
+fn a_program_that_is_not_on_a_local_volume_is_refused_without_opening_it() {
+    for start in [
+        r"\Device\Mup\server\share\CalculatorApp.exe",
+        r"\\server\share\CalculatorApp.exe",
+        &format!(r"{CALCULATOR_FOLDER}\CalculatorApp.exe"),
+    ] {
+        let mut script = Script::calculator();
+        script.runs(start);
+        assert_eq!(script.run(), image_outside(), "{start}");
+        assert!(!script.asked.contains(&"compare_program"), "{start}");
+    }
 }
 
 #[test]
-fn an_image_inside_the_mutable_location_has_writable_files() {
+fn a_link_to_the_real_program_at_the_lookalikes_place_is_refused() {
+    // The lookalike ran from the person's folder, which was then replaced by a
+    // link to the real one. Opening its start name now finds the real program.
     let mut script = Script::calculator();
-    script.registration.mutable_location = true;
-    script.location.image_chain.push(15);
-    script.location.mutable_directory = Some(15);
-    assert_eq!(script.run(), refused(PackageRefusal::FilesWritable));
-    assert!(!script.asked.contains(&"files_writable"));
+    script.start = r"\Device\HarddiskVolume3\Users\me\link\CalculatorApp.exe".into();
+    assert_eq!(script.run(), image_outside());
 }
 
 #[test]
-fn a_mutable_location_outside_the_image_tree_does_not_refuse() {
-    let mut script = Script::calculator();
-    script.registration.mutable_location = true;
-    script.location.mutable_directory = Some(16);
-    assert!(script.run().unwrap().is_some());
+fn another_spelling_of_the_installed_program_is_refused() {
+    for start in [
+        r"\Device\HarddiskVolume3\PROGRA~1\WINDOW~1\MICROS~1.WIN\CalculatorApp.exe".to_owned(),
+        Script::calculator().start.to_lowercase(),
+    ] {
+        let mut script = Script::calculator();
+        script.start = start.clone();
+        assert_eq!(script.run(), image_outside(), "{start}");
+    }
 }
 
 #[test]
-fn a_declared_mutable_location_that_was_not_read_is_unreadable() {
-    let mut script = Script::calculator();
-    script.registration.mutable_location = true;
-    assert_eq!(script.run(), Err(PackageCheckError::Unreadable));
+fn an_install_folder_that_is_not_a_plain_drive_path_is_unreadable() {
+    for installed in [
+        "",
+        r"C:\",
+        r"\\server\share\App",
+        r"\\?\C:\App",
+        r"\Device\HarddiskVolume3\App",
+        "relative",
+    ] {
+        let mut script = Script::calculator();
+        script.registration.installed_path = installed.into();
+        assert_eq!(
+            script.run(),
+            Err(PackageCheckError::Unreadable),
+            "{installed}"
+        );
+        assert!(!script.asked.contains(&"compare_program"), "{installed}");
+    }
 }
 
 #[test]
-fn session_writable_package_folders_are_refused() {
+fn a_program_that_moved_during_the_check_is_not_verified() {
     let mut script = Script::calculator();
-    script.writable = true;
-    assert_eq!(script.run(), refused(PackageRefusal::FilesWritable));
+    script.program_later = Some(format!(r"{CALCULATOR_NATIVE}\Moved.exe"));
+    assert_eq!(script.run(), Err(PackageCheckError::ProcessChanged));
 }
 
 #[test]
-fn an_external_install_with_writable_folders_reports_its_location_first() {
-    // Checking writability before the location turns this red.
+fn the_install_folder_is_checked_after_the_registration_refusals() {
+    // A program outside the folder in a package that is refused anyway gets
+    // the registration's own refusal, and its program is never opened.
     let mut script = Script::calculator();
-    script.location.install_chain = vec![1, 10, 11, 12];
-    script.location.image_chain = vec![1, 10, 11, 12];
-    script.writable = true;
+    script.registration.external_location = true;
+    script.runs(r"\Device\HarddiskVolume3\Users\me\lookalike.exe");
     assert_eq!(script.run(), refused(PackageRefusal::ExternalLocation));
+    assert!(!script.asked.contains(&"start_name"));
 }
 
 #[test]
-fn a_writable_package_without_a_publisher_reports_writable_files_first() {
-    // Checking the publisher before writability turns this red.
+fn the_check_before_an_action_makes_the_whole_proof_again() {
     let mut script = Script::calculator();
-    script.writable = true;
-    script.registration.publisher = " ".into();
-    assert_eq!(script.run(), refused(PackageRefusal::FilesWritable));
+    assert_eq!(reprove_package(&mut script), Ok(()));
+    // Everything a verified package reads, except the console logon.
+    assert_eq!(
+        script.asked,
+        VERIFIED_READS
+            .into_iter()
+            .filter(|read| *read != "console_logon")
+            .collect::<Vec<_>>()
+    );
+
+    type Mutation = (fn(&mut Script), PackageCheckError);
+    let mutations: [Mutation; 4] = [
+        (
+            |script| script.runs(r"\Device\HarddiskVolume3\Users\me\lookalike.exe"),
+            PackageCheckError::Refused(PackageRefusal::ImageOutsidePackage),
+        ),
+        (
+            |script| script.registration.development_mode = true,
+            PackageCheckError::Refused(PackageRefusal::NotStoreSigned),
+        ),
+        (
+            |script| script.registration.status_ok = false,
+            PackageCheckError::Refused(PackageRefusal::StatusBad),
+        ),
+        (
+            |script| script.starts = vec![77, 77, 78],
+            PackageCheckError::ProcessChanged,
+        ),
+    ];
+    for (mutate, expected) in mutations {
+        let mut script = Script::calculator();
+        mutate(&mut script);
+        assert_eq!(reprove_package(&mut script), Err(expected));
+    }
+
+    // A classic program has no package to prove.
+    let mut script = Script::calculator();
+    script.handle = None;
+    assert_eq!(reprove_package(&mut script), Ok(()));
 }
 
 #[test]
 fn a_package_without_a_publisher_is_unreadable() {
     let mut script = Script::calculator();
-    script.registration.publisher.clear();
+    script.registration.publisher = " ".into();
     assert_eq!(script.run(), Err(PackageCheckError::Unreadable));
+    assert!(!script.asked.contains(&"console_logon"));
 }
 
 #[test]
-fn an_install_directory_under_no_root_that_was_read_is_unproven_when_a_root_was_not() {
-    let mut script = Script::calculator();
-    script.location.roots = vec![9];
-    script.location.roots_complete = false;
-    assert_eq!(script.run(), Err(PackageCheckError::Unreadable));
-    // Under a root that was read, an unread root does not matter.
-    script.location.roots = vec![3];
-    assert!(script.run().unwrap().is_some());
-}
-
-#[test]
-fn a_denied_file_read_is_its_own_refusal() {
-    assert_eq!(
-        file_read_error(Some(5)),
-        PackageCheckError::Refused(PackageRefusal::FilesUnreadable)
-    );
-    for other in [None, Some(2), Some(32)] {
-        assert_eq!(file_read_error(other), PackageCheckError::Unreadable);
+fn a_failed_console_logon_check_ends_the_package_check() {
+    for failure in [
+        PackageCheckError::Unreadable,
+        PackageCheckError::ProcessChanged,
+        PackageCheckError::Deadline,
+    ] {
+        let mut script = Script::calculator();
+        script.logon = Err(failure);
+        assert_eq!(script.run(), Err(failure));
+        assert_eq!(
+            script.asked,
+            [
+                "start_time",
+                "handle_package",
+                "start_time",
+                "registration",
+                "start_name",
+                "compare_program",
+                "console_logon"
+            ]
+        );
     }
-}
-
-#[test]
-fn a_package_whose_files_windows_will_not_let_us_read_is_refused_by_name() {
-    struct Denied(Script);
-    impl PackageReads for Denied {
-        type Id = u32;
-        fn start_time(&mut self) -> Result<u64, PackageCheckError> {
-            self.0.start_time()
-        }
-        fn handle_package(&mut self) -> Result<Option<HandlePackage>, PackageCheckError> {
-            self.0.handle_package()
-        }
-        fn registration(&mut self, name: &str) -> Result<Registration, PackageCheckError> {
-            self.0.registration(name)
-        }
-        fn location(&mut self, _: &Registration) -> Result<Location<u32>, PackageCheckError> {
-            self.0.asked.push("location");
-            Err(file_read_error(Some(5)))
-        }
-        fn files_writable(&mut self, index: usize) -> Result<bool, PackageCheckError> {
-            self.0.files_writable(index)
-        }
-    }
-    let mut denied = Denied(Script::calculator());
-    assert_eq!(
-        verify_package(&mut denied),
-        refused(PackageRefusal::FilesUnreadable)
-    );
-    assert!(!denied.0.asked.contains(&"files_writable"));
-    // An unsigned package is still named for its signature first.
-    let mut denied = Denied(Script::calculator());
-    denied.0.registration.signature_kind = 1;
-    assert_eq!(
-        verify_package(&mut denied),
-        refused(PackageRefusal::NotStoreSigned)
-    );
-    assert!(!denied.0.asked.contains(&"location"));
 }
 
 #[test]
@@ -411,7 +587,7 @@ fn reasons_are_the_approved_words() {
             PackageRefusal::ExternalLocation,
             PackageRefusal::FilesWritable,
             PackageRefusal::StatusBad,
-            PackageRefusal::FilesUnreadable,
+            PackageRefusal::ImageOutsidePackage,
         ]
         .map(PackageRefusal::reason),
         [
@@ -419,11 +595,16 @@ fn reasons_are_the_approved_words() {
             "package_external_location",
             "package_files_writable",
             "package_status_bad",
-            "package_files_unreadable",
+            "package_external_location",
         ]
     );
+    // A program outside the install folder is told apart only internally:
+    // the agent reads the same words as for a declared external location.
+    assert_eq!(
+        PackageRefusal::ImageOutsidePackage.remedy(),
+        PackageRefusal::ExternalLocation.remedy()
+    );
 }
-
 #[test]
 fn a_claimed_principal_needs_a_whole_application_user_model_id() {
     let mut handle = Script::calculator().handle.unwrap();

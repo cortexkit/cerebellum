@@ -147,24 +147,6 @@ fn namespace_access_facts(
     })
 }
 
-/// The executable reading, with one more ancestor (a package's install
-/// directory) also checked for added files and folders.
-pub(crate) fn namespace_access_facts_with_load_directory(
-    token: &OwnedHandle,
-    ancestors: &[File],
-    leaf: &File,
-    extra_load_directory: usize,
-) -> NamespaceAccessFacts {
-    namespace_access_facts_by_mask(token, ancestors, leaf, |index| {
-        let mask = namespace_directory_mask(index, ancestors.len(), true);
-        if index == extra_load_directory {
-            mask | LOAD_DIRECTORY_ADDITIONS
-        } else {
-            mask
-        }
-    })
-}
-
 fn namespace_access_facts_by_mask(
     token: &OwnedHandle,
     ancestors: &[File],
