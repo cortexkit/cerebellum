@@ -45,9 +45,21 @@
 //!
 //! When the bundle identity or the executable cannot be read, the application
 //! is refused only if one of its titles names Alfonso: the name the caller
-//! gave, the name the application runs under, or the title of its focused
-//! window. A title names Alfonso when "Alfonso" is one of its words, ignoring
-//! case ("Alfonso", "Alfonso Desktop", "alfonso-desktop"; not "Alfonsoville").
+//! gave, a name the application runs under, or the title of its focused
+//! window. On macOS the application's own record and the window server can
+//! report different names, so both are read and either one is enough. A title
+//! names Alfonso when "Alfonso" is one of its words, ignoring case ("Alfonso",
+//! "Alfonso Desktop", "alfonso-desktop"; not "Alfonsoville") and ignoring
+//! invisible characters inside the word.
+//!
+//! A pointer action is also refused when the application in front, or the one
+//! it names, cannot be resolved to a process and the window server's name for
+//! it cannot be read: nothing then rules out that it is one of these apps. An
+//! application in front that has no window in the window server's list is
+//! decided by its bundle identity and running name, and refused when the
+//! bundle identity cannot be read either, because an application can keep its
+//! windows out of that list.
+//!
 //! Otherwise the call goes on as it would have without this check, and any
 //! refusal the unreadable identity causes comes from the action itself. This
 //! holds for the agents in [`DEV_BUILD_DRIVERS`] too, because an application
@@ -55,6 +67,7 @@
 
 use std::sync::Arc;
 
+use cerebellum_ability::label::{app_name_or_identity, is_invisible};
 use cerebellum_computer::app_state::source::{AppStateSource, InstalledApp, RunningApp};
 use cerebellum_computer::platform::ProcessGrant;
 use serde_json::{json, Value};
@@ -248,10 +261,19 @@ pub(crate) fn identity_blocked(identity: &str) -> bool {
 
 /// Whether a title names Alfonso: "Alfonso" is one of its words, ignoring
 /// case, where words are separated by anything that is not a letter or digit.
+/// The title is also read without its invisible and control characters, so one
+/// hidden inside the word does not hide the name.
 pub(crate) fn title_names_operator_app(title: &str) -> bool {
-    title
-        .split(|character: char| !character.is_alphanumeric())
-        .any(|word| word.eq_ignore_ascii_case("alfonso"))
+    let named = |title: &str| {
+        title
+            .split(|character: char| !character.is_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case("alfonso"))
+    };
+    let visible: String = title
+        .chars()
+        .filter(|&character| !character.is_control() && !is_invisible(character))
+        .collect();
+    named(title) || named(&visible)
 }
 
 /// Whether `caller` is one of [`DEV_BUILD_DRIVERS`].
@@ -540,6 +562,12 @@ const OPERATOR_APP_REMEDY: &str =
     actions; nothing was read or done in it, and nobody was asked. No Fonso may \
     use it, so ask the person to act in the app themselves.";
 
+const UNREAD_NAME_REMEDY: &str =
+    "Cerebellum couldn't read this app's process or the name the system lists \
+    for it, so it can't rule out that the app confirms the person's own \
+    actions; nothing was read or done in it, and nobody was asked. Retry; if \
+    this repeats, bring a different app to the front or aim at another app.";
+
 /// The refusal every action answers for an operator app.
 pub(crate) fn refusal() -> Value {
     json!({
@@ -795,7 +823,7 @@ impl Lookup {
     }
 
     /// The refusal for a resolved operator app. `titles` are names the
-    /// caller already knows it by; the application's running name and its
+    /// caller already knows it by; the application's running names and its
     /// focused window's title are added only when its identity is partly
     /// unreadable, the one case titles decide.
     /// Read new evidence regardless of where the process grant came from:
@@ -815,7 +843,7 @@ impl Lookup {
             titles: Vec::new(),
         };
         if sighting.bundle_identity.is_none() || sighting.executable.is_none() {
-            titles.push(self.management.application_name(grant));
+            titles.extend(self.management.names_to_check(grant).names);
             if let Ok(Some(window)) = self.source.focused_window(grant) {
                 titles.extend(window.title);
             }
@@ -869,9 +897,8 @@ impl Lookup {
                         && !app.name.eq_ignore_ascii_case(&grant.bundle_identity)
                 })
             })
-            .map(|app| app.name.trim().to_string())
+            .map(|app| app_name_or_identity(&app.name, &app.bundle_identity))
             .unwrap_or_else(|| self.management.application_name(grant));
-        let name = cerebellum_computer::app_state::render::one_line(&name);
         reply["remedy"] = json!(format!(
             "The pointer is over {name}, which agents may not use because it confirms the person's own actions. Nothing was read or done in it, and nobody was asked. Move the pointer to the intended application's window, then retry; to use {name}, ask the person to act in the app themselves."
         ));
@@ -903,8 +930,9 @@ impl Lookup {
     /// the bundle identity it leads to is resolved to its process, whose
     /// executable is read. A target that resolves to no process, or to
     /// several, is left to the action, which refuses it as not running or
-    /// ambiguous.
-    fn named_refusal(&self, target: &str) -> Option<Value> {
+    /// ambiguous. When the process cannot be identified, a `pointer` action is
+    /// refused unless every name the application goes by could be read.
+    pub(super) fn named_refusal(&self, target: &str, pointer: bool) -> Option<Value> {
         if self.identity_refused(target) {
             return Some(
                 self.refusal(
@@ -926,14 +954,17 @@ impl Lookup {
                 Err(error) => {
                     // The running applications could not be listed, so the name
                     // leads to no identity at all.
-                    return title_names_operator_app(target).then(|| {
-                        self.refusal(json!({
+                    let error = short_error(&format!("{error:?}"));
+                    if title_names_operator_app(target) {
+                        return Some(self.refusal(json!({
                             "condition": "title_fallback",
-                        "bundle_identity_present": false,
-                        "executable_present": false,
-                            "error": short_error(&format!("{error:?}")),
-                        }))
-                    });
+                            "bundle_identity_present": false,
+                            "executable_present": false,
+                            "error": error,
+                        })));
+                    }
+                    return (pointer && self.management.has_listed_names())
+                        .then(|| self.unread_name_refusal("", None, &error));
                 }
             };
             let Ok(matched) = super::match_target_name(self.target_syntax, target, &apps) else {
@@ -962,32 +993,101 @@ impl Lookup {
             Ok(grant) => self.process_refusal(&grant, titles),
             // The process could not be identified, so its executable cannot
             // be read.
-            Err(reply) if reply["outcome"] == "targets_unreadable" => titles
-                .iter()
-                .any(|title| title_names_operator_app(title))
-                .then(|| self.unresolved(&bundle_identity, None, &reply.to_string())),
+            Err(reply) if reply["outcome"] == "targets_unreadable" => {
+                let running: Vec<_> = self
+                    .source
+                    .running_apps()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|app| app.bundle_identity.eq_ignore_ascii_case(&bundle_identity))
+                    .collect();
+                // With no process to ask about, the listed name is unread too.
+                let mut unread = running.is_empty() && self.management.has_listed_names();
+                for app in &running {
+                    let names = self.management.names_to_check(&entry_process(app));
+                    titles.push(app.name.clone());
+                    titles.extend(names.names);
+                    unread |= names.listed_unreadable || names.no_listed_window;
+                }
+                let error = reply.to_string();
+                if titles.iter().any(|title| title_names_operator_app(title)) {
+                    Some(self.unresolved(&bundle_identity, None, &error))
+                } else {
+                    (pointer && unread)
+                        .then(|| self.unread_name_refusal(&bundle_identity, None, &error))
+                }
+            }
             Err(_) => None,
         }
     }
 
-    /// The refusal for the frontmost operator app. A frontmost
-    /// application that cannot be read at all is not refused.
-    fn frontmost_refusal(&self) -> Option<Value> {
+    /// The refusal for a pointer action on an application that has no
+    /// readable process and whose listed name could not be read either. The
+    /// words differ from the operator-app remedy, because it may be any
+    /// application and trying again can work.
+    fn unread_name_refusal(&self, bundle_identity: &str, pid: Option<u32>, error: &str) -> Value {
+        let mut reply = self.unresolved(bundle_identity, pid, error);
+        if !self.drives_development_builds {
+            reply["remedy"] = json!(UNREAD_NAME_REMEDY);
+        }
+        reply
+    }
+
+    /// The refusal for the frontmost operator app. Where the window server
+    /// lists application names, a frontmost application without a readable
+    /// process is also refused when that list cannot be read, or when it holds
+    /// no window of an application whose bundle identity is unreadable too.
+    pub(super) fn frontmost_refusal(&self) -> Option<Value> {
         let pid = self.source.frontmost_pid()?;
         if let Some(grant) = self.management.process_for_pid(pid) {
             let mut reply = self.process_refusal(&grant, Vec::new())?;
             name_checked_app(&mut reply, "the frontmost app", &grant.bundle_identity);
             return Some(reply);
         }
-        // The process could not be identified by its start time; what the
-        // running-application list says about that pid is all there is.
-        let app = self.source.running_apps().ok()?.into_iter().find(|app| {
-            app.pid == pid
-                && (identity_blocked(&app.bundle_identity) || title_names_operator_app(&app.name))
-        })?;
-        let mut reply = self.unresolved("", Some(pid), "process_for_pid returned None");
+        // The process could not be identified by its start time; its entry in
+        // the running-application list and the names its pid goes by are all
+        // there is.
+        let app = self
+            .source
+            .running_apps()
+            .ok()
+            .and_then(|apps| apps.into_iter().find(|app| app.pid == pid))
+            .unwrap_or(RunningApp {
+                name: String::new(),
+                bundle_identity: String::new(),
+                pid,
+                frontmost: true,
+            });
+        let error = "process_for_pid returned None";
+        let mut reply = if identity_blocked(&app.bundle_identity) {
+            self.unresolved("", Some(pid), error)
+        } else {
+            let names = self.management.names_to_check(&entry_process(&app));
+            if std::iter::once(&app.name)
+                .chain(&names.names)
+                .any(|name| title_names_operator_app(name))
+            {
+                self.unresolved("", Some(pid), error)
+            } else if names.listed_unreadable
+                || (names.no_listed_window && readable(&app.bundle_identity).is_none())
+            {
+                self.unread_name_refusal("", Some(pid), error)
+            } else {
+                return None;
+            }
+        };
         name_checked_app(&mut reply, "the frontmost app", &app.bundle_identity);
         Some(reply)
+    }
+}
+
+/// The process a running-application entry names. The entry carries no start
+/// time, so this identifies nothing: it only says which pid to read.
+fn entry_process(app: &RunningApp) -> ProcessGrant {
+    ProcessGrant {
+        pid: app.pid,
+        bundle_identity: app.bundle_identity.clone(),
+        process_generation_evidence: String::new(),
     }
 }
 
@@ -1140,6 +1240,9 @@ where
         if frontmost {
             frontmost = super::takeover::parse_request(capability.capability(), arguments).is_ok();
         }
+        // A click at a point in a named application aims a pointer too, though
+        // it does not move the real one.
+        let pointer = frontmost || matches!(capability.0, Served::PressPoint);
         let process_source = if matches!(capability.0, Served::PressElement | Served::WriteText) {
             "the element's app"
         } else {
@@ -1148,7 +1251,7 @@ where
         let lookup = self.operator_lookup(context.management, &context.consent.caller);
         let (claimed, reply) = tokio::task::spawn_blocking(move || {
             if let Some(refused) = named.iter().find_map(|target| {
-                let mut reply = lookup.named_refusal(target)?;
+                let mut reply = lookup.named_refusal(target, pointer)?;
                 name_checked_app(&mut reply, "the named app", target);
                 Some((target.clone(), reply))
             }) {
@@ -1199,18 +1302,19 @@ impl Lookup {
     /// only once its process is identified by its start time and passes the
     /// same check an action on it would.
     pub(super) fn running_app_hidden(&self, app: &RunningApp) -> bool {
-        let entry = ProcessGrant {
-            pid: app.pid,
-            bundle_identity: app.bundle_identity.clone(),
-            process_generation_evidence: String::new(),
-        };
-        let verdict = Sighting {
+        let entry = entry_process(app);
+        let mut sighting = Sighting {
             bundle_identity: readable(&app.bundle_identity),
             executable: (self.executable)(&entry).ok(),
             titles: vec![app.name.clone()],
+        };
+        // Names decide only here, so only here is the window listing read.
+        if sighting.bundle_identity.is_none() || sighting.executable.is_none() {
+            sighting
+                .titles
+                .extend(self.management.listed_name_to_check(&entry));
         }
-        .verdict();
-        match verdict {
+        match sighting.verdict() {
             Verdict::Ordinary => false,
             Verdict::Blocked => true,
             Verdict::DevelopmentBuild => {
@@ -1439,7 +1543,17 @@ mod tests {
         ] {
             assert!(title_names_operator_app(title), "{title}");
         }
-        for title in ["Alfonsoville", "Safari", ""] {
+        for title in [
+            "Alf\u{200b}onso",
+            "\u{202e}A\u{ad}lfons\u{2060}o Desktop",
+            "Alf\u{0}onso",
+            // Read without the hidden character this is another word, but the
+            // name as given still has "Alfonso" on its own.
+            "Alfonso\u{200b}ville",
+        ] {
+            assert!(title_names_operator_app(title), "{title:?}");
+        }
+        for title in ["Alfonsoville", "Safari", "", "\u{200b}"] {
             assert!(!title_names_operator_app(title), "{title}");
         }
     }

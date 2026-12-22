@@ -48,6 +48,7 @@ fn card_matches(written: &str, handle: &str) -> bool {
     let listed = choices(
         &names(&[("Ada", &[written])]),
         vec![participant(handle, None)],
+        &[],
     );
     let grouped = listed[1].label == "Ada";
     let rule = Rule::resolve(&ids(&[&format!("h:{written}")])).unwrap();
@@ -125,7 +126,7 @@ fn a_local_number_on_a_card_authorizes_neither_country_s_number() {
         participant("+445551234567", None),
     ];
     assert_eq!(
-        offered(&choices(&names, participants)),
+        offered(&choices(&names, participants, &[])),
         [
             ("all", "All chats", None),
             ("h:+15551234567", "+15551234567", None),
@@ -156,6 +157,7 @@ fn each_distinct_participant_address_is_one_choice_even_on_the_same_card() {
             participant("ADA@example.com", Some(20)),
             participant("+447700900123", None),
         ],
+        &[],
     );
     assert_eq!(
         offered(&choices),
@@ -183,6 +185,7 @@ fn unmatched_participants_are_labelled_by_their_address() {
             participant("stranger@example.com", None),
             participant("nameless@example.com", None),
         ],
+        &[],
     );
     assert_eq!(
         offered(&choices),
@@ -214,6 +217,7 @@ fn repeated_names_are_deduplicated_and_shared_addresses_name_each_contact() {
             participant("+15551234567", None),
             participant("ada@example.com", None),
         ],
+        &[],
     );
     assert_eq!(
         offered(&choices),
@@ -237,6 +241,7 @@ fn joined_names_are_capped_but_an_unshowable_address_is_not_offered() {
             participant("+15551234567", None),
             participant(&too_long, None),
         ],
+        &[],
     );
     assert_eq!(choices.len(), 2);
     assert_eq!(choices[1].detail.as_deref(), Some("+15551234567"));
@@ -269,10 +274,14 @@ fn names_and_addresses_with_unshowable_characters_leave_only_valid_labels() {
         "ada\u{2028}@example.com",
         "biz\tchat",
         "\u{feff}",
+        // These look exactly like another address.
+        "boss@example.com\u{200b}",
+        "boss\u{202e}@example.com",
+        "Mo\u{2060}m",
     ] {
         participants.push(participant(refused, None));
     }
-    let choices = choices(&names, participants);
+    let choices = choices(&names, participants, &[]);
     assert_eq!(choices.len(), 1 + cases.len());
     for (name, address, label) in cases {
         let choice = choices
@@ -294,7 +303,7 @@ fn more_than_the_cap_keeps_the_most_recently_active_distinct_addresses() {
             participant("Person1199@Example.com", None),
         ])
         .collect();
-    let choices = choices(&ContactNames::new(), participants);
+    let choices = choices(&ContactNames::new(), participants, &[]);
     assert_eq!(choices.len(), 1_000);
     assert_eq!(choices[0].id, ALL_CHATS);
     let kept: BTreeSet<_> = choices[1..].iter().map(|c| c.label.as_str()).collect();
@@ -309,6 +318,63 @@ fn more_than_the_cap_keeps_the_most_recently_active_distinct_addresses() {
     assert!(choices[1..]
         .windows(2)
         .all(|pair| pair[0].label < pair[1].label));
+}
+
+#[test]
+fn a_saved_address_is_always_listed_within_the_same_cap() {
+    let participants = |count| -> Vec<_> {
+        (0..count)
+            .map(|n| {
+                participant(
+                    &format!("person{n:04}@example.com"),
+                    Some(i64::from(n) + 10),
+                )
+            })
+            .chain([participant("old@example.com", Some(1))])
+            .collect()
+    };
+    let names = names(&[("Old Friend", &["old@example.com"])]);
+    let saved = ["h:old@example.com", "h:gone@example.com", "p:A:ABPerson"].map(str::to_owned);
+    let listed = choices(&names, participants(1_000), &saved);
+    assert_eq!(listed.len(), 1_000);
+    let find = |id: &str| listed.iter().find(|choice| choice.id == id);
+    let old = find("h:old@example.com").unwrap();
+    assert_eq!(
+        (old.label.as_str(), old.detail.as_deref()),
+        ("Old Friend", Some("old@example.com"))
+    );
+    // One that no chat names any more is listed too.
+    assert_eq!(
+        find("h:gone@example.com").unwrap().label,
+        "gone@example.com"
+    );
+    // The two take the places of the least recently active addresses.
+    assert!(find("h:person0002@example.com").is_none());
+    assert!(find("h:person0003@example.com").is_some());
+    // Without a saved pick the older address drops off the list.
+    assert!(!choices(&names, participants(1_000), &[])
+        .iter()
+        .any(|choice| choice.id == "h:old@example.com"));
+    // A saved address that a chat names is listed once.
+    let few = choices(&names, participants(1), &saved);
+    assert_eq!(few.len(), 4);
+}
+
+#[test]
+fn a_saved_address_that_cannot_be_offered_grants_nothing_and_keeps_the_others() {
+    let hidden = "h:boss@example.com\u{200b}";
+    let too_long = format!("h:{}", "a".repeat(MAX_LABEL_BYTES + 1));
+    let rule = Rule::resolve(&ids(&[hidden, &too_long, "h:ada@example.com"])).unwrap();
+    for handle in [&hidden[2..], &too_long[2..], "boss@example.com"] {
+        assert_eq!(rule.covering_handle(handle), None, "{handle:?}");
+    }
+    assert_eq!(
+        rule.covering_handle("ada@example.com"),
+        Some("h:ada@example.com")
+    );
+    // Direction marks around a phone number only lay it out.
+    let rule = Rule::resolve(&ids(&["h:\u{202a}+15551234567\u{202c}"])).unwrap();
+    assert!(rule.covering_handle("+15551234567").is_some());
 }
 
 #[test]

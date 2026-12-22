@@ -14,6 +14,9 @@
 //!   covers nothing. It stays only so the settings page and the turn-on card can
 //!   show that the scope must be picked again.
 //!
+//! The catalog's pending installation record holds grant rows too, and uses the
+//! same saved names; see `CatalogRowEffect`.
+//!
 //! Everything else in memory, including new grants, coverage and settlement,
 //! uses the public tokens. Other platforms and every other scope, Mail's
 //! mailbox picks included, are read and written unchanged.
@@ -39,7 +42,22 @@ const MACOS_CHANGED: [ChangedScope; 1] = [ChangedScope {
     earlier: "earlier macos cap/messages.read@1",
 }];
 
-/// Every private saved name starts with this; any other name with it is refused.
+/// A private name that only development builds saved: they changed what Mail's
+/// picks mean, and that change was withdrawn. Nothing saves it any more. It is
+/// kept unchanged in memory and on disk, where no reach contains it, so a row
+/// with it covers no mail and Mail must be picked again.
+struct RetiredScope {
+    token: Token,
+    saved: &'static str,
+}
+
+const MACOS_RETIRED: [RetiredScope; 1] = [RetiredScope {
+    token: Token::Mail,
+    saved: "macos:mail.accounts/v1",
+}];
+
+/// Every private saved name starts with this. One that is neither a changed
+/// nor a retired scope's name is refused.
 const PRIVATE_PREFIX: &str = "macos:";
 
 fn changed(platform: Platform) -> &'static [ChangedScope] {
@@ -105,8 +123,8 @@ fn rename(row: &mut GrantRow, name: impl Fn(&str) -> Option<&'static str>) {
 }
 
 /// Turn a row as saved into its in-memory form. A name that is neither a
-/// known private name nor plain, or a scope saved under both its earlier and
-/// its current name, cannot be read safely, so the whole file is refused. The
+/// known private name nor plain, or a scope saved under both its private and
+/// its public name, cannot be read safely, so the whole file is refused. The
 /// error never repeats the name: the file's contents stay out of diagnostics.
 pub(super) fn load(row: &mut GrantRow, platform: Platform) -> Result<(), &'static str> {
     let scopes = changed(platform);
@@ -114,15 +132,23 @@ pub(super) fn load(row: &mut GrantRow, platform: Platform) -> Result<(), &'stati
         return Ok(());
     }
     if names(row).any(|name| {
-        (name.starts_with(PRIVATE_PREFIX) && !scopes.iter().any(|scope| scope.saved == *name))
+        (name.starts_with(PRIVATE_PREFIX)
+            && !scopes.iter().any(|scope| scope.saved == *name)
+            && !MACOS_RETIRED.iter().any(|scope| scope.saved == *name))
             || scopes.iter().any(|scope| scope.earlier == *name)
     }) {
         return Err("a store is saved under an unknown private name");
     }
-    if scopes.iter().any(|scope| {
-        names(row).any(|name| name == scope.token.as_str())
-            && names(row).any(|name| name == scope.saved)
-    }) {
+    let both_names = |token: Token, saved: &str| {
+        names(row).any(|name| name == token.as_str()) && names(row).any(|name| name == saved)
+    };
+    if scopes
+        .iter()
+        .any(|scope| both_names(scope.token, scope.saved))
+        || MACOS_RETIRED
+            .iter()
+            .any(|scope| both_names(scope.token, scope.saved))
+    {
         return Err("a store is saved under both its earlier and its current name");
     }
     if names(row).any(|name| loaded_name(scopes, name).is_some()) {
@@ -144,12 +170,19 @@ pub(super) fn saved_form(row: &GrantRow, platform: Platform) -> Cow<'_, GrantRow
     Cow::Owned(row)
 }
 
-/// The name a row an earlier macOS build saved carries for `token` in memory.
-pub(super) fn earlier_name(token: Token) -> Option<&'static str> {
+/// The inactive in-memory names, each with the scope it was saved for.
+fn inactive() -> impl Iterator<Item = (Token, &'static str)> {
     MACOS_CHANGED
         .iter()
-        .find(|scope| scope.token == token)
-        .map(|scope| scope.earlier)
+        .map(|scope| (scope.token, scope.earlier))
+        .chain(MACOS_RETIRED.iter().map(|scope| (scope.token, scope.saved)))
+}
+
+/// The name a row an earlier macOS build saved carries for `token` in memory.
+pub(super) fn earlier_name(token: Token) -> Option<&'static str> {
+    inactive()
+        .find(|(inactive, _)| *inactive == token)
+        .map(|(_, name)| name)
 }
 
 impl GrantRow {
@@ -157,16 +190,12 @@ impl GrantRow {
     /// The row grants nothing for them; they must be picked again, and nothing
     /// is preselected for them.
     pub fn scopes_to_pick_again(&self, current: &Reach) -> Vec<Token> {
-        MACOS_CHANGED
-            .iter()
-            .filter(|scope| {
-                current
-                    .stores
-                    .iter()
-                    .any(|store| store == scope.token.as_str())
-                    && names(self).any(|name| name == scope.earlier)
+        inactive()
+            .filter(|(token, inactive)| {
+                current.stores.iter().any(|store| store == token.as_str())
+                    && names(self).any(|name| name == inactive)
             })
-            .map(|scope| scope.token)
+            .map(|(token, _)| token)
             .collect()
     }
 }

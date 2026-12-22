@@ -171,7 +171,7 @@ async fn every_choice_section_serializes_its_singular_item_noun() {
             (Some("ability.store.calendar"), Some("calendar")),
             (Some("ability.store.group"), Some("contact group")),
             (Some("ability.store.mailbox"), Some("mailbox")),
-            (Some("ability.store.conversation"), Some("conversation")),
+            (Some("ability.store.conversation"), Some("chat")),
             (Some("ability.store.list"), Some("reminder list")),
         ]
     );
@@ -527,12 +527,12 @@ async fn a_covering_store_section_offers_all_first_preselected_exclusive_and_sea
         section("conversation"),
         json!({
             "key":"conversation", "kind":"ability.store.conversation",
-            "label":"Chats it may read", "min":0, "max":5, "item_noun":"conversation",
+            "label":"Chats it may read", "min":0, "max":5, "item_noun":"chat",
             "default":[id("all")], "exclusive":[id("all")], "searchable":true,
             "empty":"No chats yet.",
             "options":[
                 {"id":id("all"), "label":"All chats"},
-                {"id":id("h:+15550000002"), "label":"+15550000002"},
+                {"id":id("h:+15550000002"), "label":"+15550000002", "detail":"Not in Contacts"},
                 {"id":id("h:+15551234567"), "label":"Ada", "detail":"+15551234567"},
                 {"id":id("h:ada@example.com"), "label":"Ada", "detail":"ada@example.com"},
                 {"id":id("h:+15550000001"), "label":"zed", "detail":"+15550000001"}
@@ -824,7 +824,7 @@ async fn every_built_in_turn_on_card_passes_the_approvals_decoder() {
                 request.params["card_picks"],
                 json!({"sections":[{
                     "key":"conversation", "kind":"ability.store.conversation",
-                    "label":"Chats it may read", "item_noun":"conversation", "min":1, "max":1,
+                    "label":"Chats it may read", "item_noun":"chat", "min":1, "max":1,
                     "options":[{"id":store_option_id(token, Platform::MacOs, "all"),
                         "label":"All chats"}],
                 }]})
@@ -885,6 +885,9 @@ async fn every_settings_label_and_detail_can_be_shown_and_unshowable_addresses_a
         unshowable("h:b", "Eve", Some("eve\u{2028}@example.com")),
         unshowable("h:c", "Eve", Some(&long)),
         unshowable("h:d", "eve\t@example.com", None),
+        // An invisible character makes it look like another address.
+        unshowable("h:e", "Boss", Some("boss@example.com\u{200b}")),
+        unshowable("h:f", "boss\u{202e}@example.com", None),
     ];
     listed.extend(refused.clone());
     let offer = settings(Token::Messages, listed).await;
@@ -921,6 +924,65 @@ async fn every_settings_label_and_detail_can_be_shown_and_unshowable_addresses_a
             "{name:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_address_in_no_contact_says_so_without_changing_any_label() {
+    let listed = [
+        ("all", "All chats", None),
+        ("h:All chats", "All chats", None),
+        ("h:Mom", "Mom", None),
+        ("h:+15550000001", "Mom", Some("+15550000001")),
+    ]
+    .map(|(id, label, detail): (_, _, Option<&str>)| ScopeChoice {
+        id: id.into(),
+        label: label.into(),
+        kind: None,
+        account: None,
+        detail: detail.map(str::to_owned),
+    });
+    let offer = async |token: Token, surface| {
+        let offer = build(
+            &Reach {
+                stores: vec![token.as_str().into()],
+                ..reach()
+            },
+            Platform::MacOs,
+            surface,
+            |_| None,
+            |_| ready(Ok(listed.to_vec())),
+        )
+        .await
+        .unwrap();
+        let options = &offer.card_picks.sections[0].options;
+        options
+            .iter()
+            .map(|option| (option.label.clone(), option.detail.clone()))
+            .collect::<Vec<_>>()
+    };
+    let shown = |rows: &[(&str, Option<&str>)]| -> Vec<_> {
+        rows.iter()
+            .map(|(label, detail)| ((*label).to_owned(), detail.map(str::to_owned)))
+            .collect()
+    };
+    assert_eq!(
+        offer(Token::Messages, Surface::Settings).await,
+        shown(&[
+            ("All chats · 1", None),
+            ("All chats · 2", Some("Not in Contacts")),
+            ("Mom", Some("+15550000001")),
+            ("Mom", Some("Not in Contacts")),
+        ])
+    );
+    assert_eq!(
+        offer(Token::Messages, Surface::Card).await,
+        shown(&[("All chats", None)])
+    );
+    // Only a store whose picks are addresses says it.
+    assert!(offer(Token::Mail, Surface::Settings)
+        .await
+        .iter()
+        .all(|(_, detail)| detail.as_deref() != Some("Not in Contacts")));
 }
 
 /// What tells two long names apart must survive the length limit.

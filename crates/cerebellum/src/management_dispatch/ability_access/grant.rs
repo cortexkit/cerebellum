@@ -7,9 +7,9 @@ use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest},
     card_text,
     turn_on::{map_picks, AbilityVersion},
-    AbilityGrants, GrantCommit, GrantRow, Picks, Stamp, StoreError,
+    AbilityGrants, GrantCommit, GrantRow, Picks, Snapshot, Stamp, StoreError,
 };
-use crate::management_dispatch::operator_confirmation::{self, Check};
+use crate::management_dispatch::operator_confirmation::{self, Check, Subject};
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
 use cerebellum_ability::package::Package;
 use serde_json::{json, Value};
@@ -34,6 +34,8 @@ pub(super) struct Call<'a> {
 struct Checked {
     version: AbilityVersion,
     picks: Picks,
+    /// The grant this one replaces, if any. Its addresses stay offered.
+    saved: Option<GrantRow>,
 }
 
 /// One `items` entry that passed its checks, held until the confirmation.
@@ -52,13 +54,18 @@ impl CheckedItem<'_> {
 }
 
 impl Call<'_> {
-    async fn choices(&self, version: &AbilityVersion) -> Result<OfferedPicks, PickError> {
+    async fn choices(
+        &self,
+        version: &AbilityVersion,
+        saved: Option<&GrantRow>,
+    ) -> Result<OfferedPicks, PickError> {
         OfferedPicks::read(
             self.planes,
             self.facts,
             self.gate.clone(),
             &version.reach,
             PickRequest::Grant,
+            saved,
             |_| None,
         )
         .await
@@ -69,13 +76,14 @@ impl Call<'_> {
     async fn check(
         &self,
         package: &Package,
+        saved: Option<GrantRow>,
         request: &GrantParams<'_>,
     ) -> Result<Checked, Option<Value>> {
         let version = AbilityVersion::from_package(package);
         if request.reach_digest != version.reach_digest {
             return Err(Some(refusal("ability_changed")));
         }
-        let offer = match self.choices(&version).await {
+        let offer = match self.choices(&version, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => {
                 let reason = if request.picks.is_empty() {
@@ -88,7 +96,11 @@ impl Call<'_> {
             Err(error) => return Err(pick_refusal(error)),
         };
         match map_picks(&offer, &request.picks) {
-            Ok(picks) => Ok(Checked { version, picks }),
+            Ok(picks) => Ok(Checked {
+                version,
+                picks,
+                saved,
+            }),
             Err(error) => Err(Some(invalid(
                 "picks",
                 error.reason().expect("pick refusal"),
@@ -96,20 +108,31 @@ impl Call<'_> {
         }
     }
 
-    /// Ask the operator once to turn on every titled ability. `Err(None)`
-    /// means the request stopped during the confirmation.
-    async fn confirm(&self, agent_id: &str, titles: &[&str]) -> Result<(), Option<Value>> {
+    /// Ask the operator once to turn on every ability of `subject`, naming each
+    /// by its title. A batch whose titles don't all fit is refused before
+    /// anyone is asked. `Err(None)` means the request stopped during the
+    /// confirmation.
+    async fn confirm(&self, subject: Subject<'_>, titles: &[&str]) -> Result<(), Option<Value>> {
         let name = match self.planes.management.ability_fleet_identity() {
-            Some(fleet) => fleet.name(agent_id).await,
+            Some(fleet) => fleet.name(subject.agent_id).await,
             None => None,
         };
+        let fits = titles_that_fit(titles, name.as_deref());
+        // When not even the first title fits, no smaller batch would help, and
+        // the operator confirmation refuses the summary as it does for a
+        // single ability.
+        if (1..titles.len()).contains(&fits) {
+            let mut reply = invalid("/items", "invalid_value");
+            reply["detail"]["max"] = json!(fits);
+            return Err(Some(reply));
+        }
         let summary = summary(titles, name.as_deref());
         match operator_confirmation::confirm(
             self.frame,
             self.writer,
             self.facts,
             self.planes,
-            super::GRANT,
+            subject,
             &summary,
         )
         .await
@@ -126,7 +149,11 @@ impl Call<'_> {
     async fn recheck(
         &self,
         identity: Option<&CatalogIdentity>,
-        Checked { version, picks }: &Checked,
+        Checked {
+            version,
+            picks,
+            saved,
+        }: &Checked,
         requested: &BTreeMap<String, Vec<String>>,
     ) -> Result<AbilityVersion, Option<Value>> {
         let changed = || Err(Some(refusal("ability_changed")));
@@ -144,7 +171,7 @@ impl Call<'_> {
         if current.reach_digest != version.reach_digest || current.acts != version.acts {
             return changed();
         }
-        let offer = match self.choices(&current).await {
+        let offer = match self.choices(&current, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => return changed(),
             Err(error) => return Err(pick_refusal(error)),
@@ -165,6 +192,28 @@ impl Call<'_> {
         {
             hold().await;
         }
+    }
+
+    /// Journal what came of a confirmed request, then pass it on.
+    async fn record_result(
+        &self,
+        subject: Subject<'_>,
+        result: Result<Option<Value>, StoreError>,
+    ) -> Result<Option<Value>, StoreError> {
+        let route = &self.frame.header;
+        let recorded = match &result {
+            Ok(Some(reply)) => match reply["outcome"].as_str() {
+                Some(code) => Err(code),
+                None => Ok(()),
+            },
+            Ok(None) => Err(operator_confirmation::stopped_code(
+                self.planes,
+                (route.channel, route.epoch),
+            )),
+            Err(error) => Err(error.code()),
+        };
+        operator_confirmation::record_result(self.facts, self.planes, subject, recorded).await;
+        result
     }
 
     /// Whether the request may still save: its route is open and it has not
@@ -227,19 +276,26 @@ impl Call<'_> {
         store: &AbilityGrants,
         agent_id: &str,
         package: &Package,
-        stamp: Stamp,
+        Snapshot { row, stamp }: Snapshot,
         request: GrantParams<'_>,
         identity: Option<&CatalogIdentity>,
     ) -> Result<Option<Value>, StoreError> {
-        let checked = match self.check(package, &request).await {
+        let checked = match self.check(package, row, &request).await {
             Ok(checked) => checked,
             Err(reply) => return Ok(reply),
         };
-        if let Err(reply) = self.confirm(agent_id, &[title(package)]).await {
+        let ability = checked.version.ability.clone();
+        let subject = Subject {
+            agent_id,
+            abilities: &[&ability],
+        };
+        if let Err(reply) = self.confirm(subject, &[title(package)]).await {
             return Ok(reply);
         }
-        self.commit(store, agent_id, stamp, identity, checked, &request.picks)
-            .await
+        let result = self
+            .commit(store, agent_id, stamp, identity, checked, &request.picks)
+            .await;
+        self.record_result(subject, result).await
     }
 
     /// Grant several abilities under one confirmation. Every item is checked
@@ -260,7 +316,7 @@ impl Call<'_> {
                     Ok(found) => found,
                     Err(reply) => return Ok(Some(naming(reply, ability))),
                 };
-            let item = match self.check(resolved.package(), &grant).await {
+            let item = match self.check(resolved.package(), snapshot.row, &grant).await {
                 Ok(item) => item,
                 Err(reply) => return Ok(reply.map(|reply| naming(reply, ability))),
             };
@@ -277,10 +333,16 @@ impl Call<'_> {
             .iter()
             .map(|item| title(item.resolved.package()))
             .collect();
-        if let Err(reply) = self.confirm(agent_id, &titles).await {
+        let abilities: Vec<_> = checked.iter().map(|item| item.ability).collect();
+        let subject = Subject {
+            agent_id,
+            abilities: &abilities,
+        };
+        if let Err(reply) = self.confirm(subject, &titles).await {
             return Ok(reply);
         }
-        self.commit_items(store, agent_id, checked).await
+        let result = self.commit_items(store, agent_id, checked).await;
+        self.record_result(subject, result).await
     }
 
     /// Recheck every confirmed item, then save all their rows in one write and
@@ -428,21 +490,24 @@ fn refused_items(refused: Vec<(&str, Value)>) -> Value {
     reply
 }
 
+/// How many titles from the start of the list fit in one confirmation summary.
+fn titles_that_fit(titles: &[&str], name: Option<&str>) -> usize {
+    (1..=titles.len())
+        .take_while(|&count| {
+            summary(&titles[..count], name).chars().count() <= CONFIRM_SUMMARY_LIMIT
+        })
+        .count()
+}
+
 /// The confirmation summary, naming every ability: "Turn on Calendar,
-/// Contacts and Reminders for Lin". When the list would make the summary too
-/// long for `operator.confirm`, it counts the abilities instead. One ability
-/// is always named, as the single form has always done.
+/// Contacts and Reminders for Lin". It never stands in a count for the names:
+/// the person must see what they turn on.
 fn summary(titles: &[&str], name: Option<&str>) -> String {
     let listed = match titles {
         [] | [_] => titles.concat(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     };
-    let summary = card_text::summary(&listed, name);
-    if titles.len() < 2 || summary.chars().count() <= CONFIRM_SUMMARY_LIMIT {
-        summary
-    } else {
-        card_text::summary(&format!("{} abilities", titles.len()), name)
-    }
+    card_text::summary(&listed, name)
 }
 
 #[cfg(test)]
@@ -450,7 +515,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_summary_lists_every_title_and_counts_them_past_the_limit() {
+    fn a_summary_lists_every_title_and_never_counts_them() {
         assert_eq!(
             summary(&["Calendar"], Some("Lin")),
             "Turn on Calendar for Lin"
@@ -465,14 +530,15 @@ mod tests {
         );
         let long = "x".repeat(60);
         let titles = [long.as_str(); 16];
-        assert_eq!(
-            summary(&titles, Some("Lin")),
-            "Turn on 16 abilities for Lin"
-        );
-        // Exactly at the limit the list is still named.
+        assert_eq!(summary(&titles, Some("Lin")).matches(&long).count(), 16);
+        assert_eq!(titles_that_fit(&titles, Some("Lin")), 2);
+        assert_eq!(titles_that_fit(&["x".repeat(200).as_str(), "y"], None), 0);
+        // Exactly at the limit the list still fits, and one more doesn't.
         let fits = "y".repeat(CONFIRM_SUMMARY_LIMIT - "Turn on  and x for Lin".len());
         let named = summary(&[fits.as_str(), "x"], Some("Lin"));
         assert_eq!(named.chars().count(), CONFIRM_SUMMARY_LIMIT);
         assert!(named.contains(&fits));
+        assert_eq!(titles_that_fit(&[&fits, "x"], Some("Lin")), 2);
+        assert_eq!(titles_that_fit(&[&fits, "xy"], Some("Lin")), 1);
     }
 }

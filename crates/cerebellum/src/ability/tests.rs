@@ -186,6 +186,30 @@ impl AbilityPlane {
                 Ok(self.records.lock().unwrap().clone())
             }
 
+            // As the macOS helper does for an address on no contact card.
+            fn choices_with_saved(
+                &self,
+                token: Token,
+                saved: &[String],
+            ) -> Result<Vec<serving::ScopeChoice>, Refusal> {
+                let mut choices = self.choices(token)?;
+                for id in saved {
+                    if choices.iter().any(|choice| choice.id == *id) {
+                        continue;
+                    }
+                    if let Some(address) = id.strip_prefix("h:") {
+                        choices.push(serving::ScopeChoice {
+                            id: id.clone(),
+                            label: address.into(),
+                            account: None,
+                            kind: None,
+                            detail: None,
+                        });
+                    }
+                }
+                Ok(choices)
+            }
+
             fn read(
                 &self,
                 _: Token,

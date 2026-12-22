@@ -5,6 +5,9 @@
 use super::*;
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable, ExpectedApp, GrantNeed};
 use crate::open_app_history::{AppKey, Observation, Outcome};
+#[cfg(windows)]
+use cerebellum_ability::label::app_description_or_identity;
+use cerebellum_ability::label::app_name_or_identity;
 use cerebellum_computer::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_computer::app_state::source::{OpenAppError, OpenAppRequest, OpenedApp};
 use cerebellum_computer::app_state::LaunchLatch;
@@ -216,7 +219,7 @@ where
             let remedy = "On Windows, open_app requires an installed app with a verified publisher and program identity";
             #[cfg(not(target_os = "windows"))]
             let remedy = "On macOS, the installed application must carry a valid, non-ad-hoc signature before it can be launched";
-            return json!({"outcome":"consent_unavailable", "detail":{"reason":"app_identity_unreadable","grant":"app","grant_label":app.name}, "remedy":remedy});
+            return json!({"outcome":"consent_unavailable", "detail":{"reason":"app_identity_unreadable","grant":"app","grant_label":app_name_or_identity(&app.name, &app.bundle_identity)}, "remedy":remedy});
         };
         let history_key = AppKey::verified(&app.bundle_identity, &identity);
         let need = GrantNeed::App {
@@ -224,11 +227,11 @@ where
             display_name: {
                 #[cfg(windows)]
                 {
-                    windows::consent_name(&app)
+                    app_description_or_identity(&windows::consent_name(&app), &app.bundle_identity)
                 }
                 #[cfg(not(windows))]
                 {
-                    app.name.clone()
+                    app_name_or_identity(&app.name, &app.bundle_identity)
                 }
             },
             code: code.clone(),
@@ -600,7 +603,8 @@ where
                             // Nothing was launched; the action was the front,
                             // refused because the person changed the target.
                             reply = super::element_actions::state_changed_by_person_reply(
-                                &app.name, change,
+                                &app_name_or_identity(&app.name, &app.bundle_identity),
+                                change,
                             );
                         }
                         front.fronting.apply(&mut reply);

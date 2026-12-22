@@ -21,7 +21,7 @@ produce identical bytes. No live store, journal or operator is needed.
 | `capability.json` | The manifest capability that advertises the items form, and the `ability_access.grant` management operation it extends. |
 | `list.reply.json` | The `ability_access.list` reply on a paired production phone route, with `grant_items.max` next to `abilities`. |
 | `accepted.request.json` | Three items: Calendar, Notes and Reminders. |
-| `accepted.confirm.json` | The one `operator.confirm` request sent for the whole batch, naming every ability. Past the 200-character summary limit it counts them instead, as in "Turn on 16 abilities for this Fonso". |
+| `accepted.confirm.json` | The one `operator.confirm` request sent for the whole batch, naming every ability. It never counts them instead: see `titles-too-long`. |
 | `accepted.reply.json` | Every ability in request order, each with its `state`. |
 | `invalid-item.request.json` | The same three items with a stale `reach_digest` on Reminders. |
 | `invalid-item.reply.json` | The whole batch refused with that item's refusal, its ability named in `detail.ability`. No confirmation was sent and nothing was saved. |
@@ -34,6 +34,8 @@ produce identical bytes. No live store, journal or operator is needed.
 | `several-changed.request.json` | Three items where Calendar and Reminders both pick `live`. |
 | `several-changed.confirm.json` | The confirmation; `live` disappeared before the operator allowed it. |
 | `several-changed.reply.json` | The whole batch refused with the first refused item's refusal and `detail.ability`. `detail.abilities` lists every refused ability in request order: Calendar and Reminders. |
+| `titles-too-long.request.json` | Four items: two test packages with titles of 80 characters, the longest allowed, then Calendar and Reminders. |
+| `titles-too-long.reply.json` | The whole batch refused before any confirmation, because the 200-character confirmation can't name all four abilities. `detail.max` is how many items from the start of the request fit. |
 | `README.md` | This file. |
 | `SHA256SUMS` | SHA-256 of every other file in this directory, including final newlines. |
 
@@ -53,6 +55,11 @@ none of them, and a refusal always covers the whole request:
   were refused, and lists all of them in request order. They may have been
   refused for different reasons; `outcome` and the rest of the refusal describe
   only the first.
+- A batch whose abilities can't all be named in one confirmation is refused
+  before the confirmation with the refusal for a wrong number of items, plus
+  `detail.max`. Save the first `max` items, then the rest, each part with its own
+  confirmation. A batch with no items or more than 16 gets the same refusal
+  without `max`.
 - A refusal that comes from the grant store itself, such as
   `ability_grants_unavailable`, names no ability.
 

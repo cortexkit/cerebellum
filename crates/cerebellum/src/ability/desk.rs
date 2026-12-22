@@ -733,7 +733,14 @@ impl Driver {
 
     async fn choices(&self, token: Token, request: PickRequest) -> Verdict<Vec<ScopeChoice>> {
         self.ability
-            .offer_choices(&self.browser, &self.facts, gate(), token, request)
+            .offer_choices(
+                &self.browser,
+                &self.facts,
+                gate(),
+                token,
+                request,
+                Vec::new(),
+            )
             .await
             .map_err(|error| match error {
                 PickError::StoreUnavailable { reason, .. } => reason,

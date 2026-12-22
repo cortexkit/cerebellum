@@ -25,7 +25,8 @@ const FAMILY: [&str; 20] = [
 ];
 
 /// A synthetic Messages offer: "All chats", 240 addresses labelled by Contacts,
-/// and 60 addresses on no card, labelled by address.
+/// and 60 addresses on no card, labelled by address. The settings page marks
+/// those as not in Contacts.
 fn addresses() -> Vec<ScopeChoice> {
     let choice = |id: String, label: String, detail: Option<String>| ScopeChoice {
         id,
@@ -149,6 +150,13 @@ async fn messages_address_picks_match_the_recorded_samples() {
         .map(|option| option["label"].as_str().unwrap().to_lowercase())
         .collect();
     assert!(labels.windows(2).all(|pair| pair[0] <= pair[1]));
+    // An address on no card says so; one on a card shows the address.
+    assert!(options[0].get("detail").is_none());
+    for option in &options[1..] {
+        let label = option["label"].as_str().unwrap();
+        let unmatched = label.starts_with('+') || label.starts_with("friend");
+        assert_eq!(option["detail"] == "Not in Contacts", unmatched, "{option}");
+    }
     let id_of = |label: &str| {
         options
             .iter()
@@ -397,8 +405,8 @@ fn save_messages(f: &Fixture, ability: &str, stores: Vec<String>, ids: &[&str]) 
 }
 
 /// A saved grant never starts from the "All chats" default, whether it is
-/// current, covers or not, or names addresses that are no longer listed. Its
-/// section lists exactly the saved picks still offered, or is explicitly empty.
+/// current, covers or not, or names addresses that no chat names any more. Its
+/// saved addresses are always listed and picked.
 #[tokio::test]
 async fn a_saved_messages_grant_never_defaults_to_all_chats_and_keeps_what_survives() {
     let record = Recorder(std::env::var_os(RECORD).map(PathBuf::from));
@@ -429,8 +437,8 @@ async fn a_saved_messages_grant_never_defaults_to_all_chats_and_keeps_what_survi
         json!({"conversation": [id_of("+15550110000")]})
     );
 
-    // Every saved address disappears: the section is explicitly empty, with
-    // "All chats" still offered but not preselected.
+    // No chat names the saved addresses any more, but they still grant: both
+    // are listed and picked, and "All chats" is not preselected.
     save_messages(&f, MESSAGES, messages.clone(), &[ada, bea]);
     f.choices
         .lock()
@@ -444,7 +452,26 @@ async fn a_saved_messages_grant_never_defaults_to_all_chats_and_keeps_what_survi
     assert_eq!(section["options"][0]["label"], "All chats");
     assert_eq!(section["exclusive"], json!([section["options"][0]["id"]]));
     assert!(section.get("default").is_none());
-    assert_eq!(reply["result"]["picks"], json!({"conversation": []}));
+    let still_picked: Vec<_> = section["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|option| {
+            ["+15550110000", "+15550110001"]
+                .iter()
+                .any(|a| option["label"] == *a)
+        })
+        .map(|option| option["id"].clone())
+        .collect();
+    assert_eq!(still_picked.len(), 2);
+    assert_eq!(
+        reply["result"]["picks"],
+        json!({"conversation": still_picked})
+    );
+    let regrant = json!({"method": GRANT, "params": {
+        "agent_id": AGENT, "ability": MESSAGES,
+        "reach_digest": reply["result"]["reach_digest"],
+        "picks": {"conversation": [still_picked[0]]}}});
     let get = serde_json::to_vec(
         &json!({"method": GET, "params": {"agent_id": AGENT, "ability": MESSAGES}}),
     )
@@ -456,6 +483,18 @@ async fn a_saved_messages_grant_never_defaults_to_all_chats_and_keeps_what_survi
         serde_json::from_slice::<Value>(&response(&mut outgoing).await).unwrap(),
         json!({"result": {"state": "granted"}})
     );
+    // Saving the list again with one of them keeps that one.
+    crate::handle_frame(
+        frame(&serde_json::to_vec(&regrant).unwrap()),
+        &writer,
+        &f.planes,
+    )
+    .await
+    .unwrap();
+    let corr = grant::confirmation(&mut outgoing, "Turn on Messages for this Fonso").await;
+    grant::allow(&f, corr);
+    response(&mut outgoing).await;
+    assert_eq!(saved_picks(&f), [ada]);
 
     // A grant that does not cover (here it never reached Messages) but saved
     // a pick for it: no default, and the pick is not carried over, since the

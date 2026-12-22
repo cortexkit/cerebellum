@@ -113,19 +113,26 @@ impl Home {
     }
 
     fn try_load(&self) -> io::Result<Arc<Reconciler>> {
+        self.try_load_on(crate::ability::platform())
+    }
+
+    /// `try_load` with the saved names `platform` uses in the grant file and
+    /// the pending record, whichever system runs the test.
+    fn try_load_on(&self, platform: cerebellum_ability::Platform) -> io::Result<Arc<Reconciler>> {
         Reconciler::load(
             &self.path,
             Arc::new(CopyStore::at_data_home(&self.path)),
-            Arc::new(AbilityGrants::at_data_home(
+            Arc::new(AbilityGrants::at_data_home_on(
                 &self.path,
                 Some("test-computer".into()),
+                platform,
             )),
             Arc::new(Publisher::in_memory(Arc::default())),
         )
     }
 
     fn records(&self) -> Records {
-        Records::at_data_home(&self.path)
+        Records::at_data_home(&self.path, crate::ability::platform())
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -314,7 +321,9 @@ async fn ready_stages_roots_and_dependencies_before_ack_and_keeps_them_after_res
     let root_path = home.copy(&root_pin);
     let dependency_path = home.copy(&dep_pin);
     route.before_ack = Some(Arc::new(move || {
-        let (applied, pending) = Records::at_data_home(&path).load().unwrap();
+        let (applied, pending) = Records::at_data_home(&path, crate::ability::platform())
+            .load()
+            .unwrap();
         assert!(applied.packages.is_empty());
         let pending = pending.expect("pending record is durable before ack");
         assert_eq!(pending.target.packages.len(), 2);
@@ -870,7 +879,9 @@ async fn identical_bytes_in_a_new_incarnation_stage_a_removal_not_an_update() {
     let mut ready = next(2, &[new_pin], vec![]);
     let path = home.path.clone();
     ready.before_ack = Some(Arc::new(move || {
-        let (applied, pending) = Records::at_data_home(&path).load().unwrap();
+        let (applied, pending) = Records::at_data_home(&path, crate::ability::platform())
+            .load()
+            .unwrap();
         assert_eq!(applied.packages[ROOT].incarnation, "old");
         let pending = pending.unwrap();
         assert_eq!(pending.target.packages[ROOT].incarnation, "new");

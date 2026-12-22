@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::time::Instant;
 
 use cerebellum_macos::{
     read_app_state, AxAppState, AxAppStateBounds, AxAppStateError, AxElementActionError,
@@ -380,6 +381,15 @@ impl AppStateSource for MacAppStateSource {
         cerebellum_macos::element_window_number(retained(element).ok()?)
     }
 
+    fn element_window_number_until(
+        &self,
+        _target: &ProcessGrant,
+        element: &ElementHandle,
+        bound: Instant,
+    ) -> Option<u32> {
+        cerebellum_macos::window_root_number_until(retained(element).ok()?, bound)
+    }
+
     fn topmost_window_at(&self, point: (f64, f64)) -> Option<u32> {
         cerebellum_macos::topmost_window_at(point.0, point.1)
     }
@@ -690,5 +700,25 @@ impl AppStateSource for MacAppStateSource {
             process_started_ms: opened.process_started_ms,
             first_window_ms: opened.first_window_ms,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_state::source::FixtureElementToken;
+
+    #[test]
+    fn bounded_number_requires_a_retained_ax_element() {
+        let target = ProcessGrant {
+            pid: 44,
+            bundle_identity: "com.example.Fixture".into(),
+            process_generation_evidence: "52".into(),
+        };
+        let handle: ElementHandle = Arc::new(FixtureElementToken(1));
+        assert_eq!(
+            MacAppStateSource.element_window_number_until(&target, &handle, Instant::now()),
+            None,
+        );
     }
 }

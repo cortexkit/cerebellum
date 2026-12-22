@@ -128,6 +128,48 @@ test("a mark that finds no clean Date.now() tick refuses before sending any CDP 
   assert.equal(f.epochs.record(2).epoch, epoch);
 });
 
+// Freeze the page's Date.now() while the chosen marks are answered, so exactly
+// those marks find no clean millisecond tick.
+const missClock = (f, missed, during) => {
+  const { clocks } = f.chrome.sentinels.get("2:0");
+  const send = f.chrome.tabs.sendMessage;
+  const seen = { marks: 0 };
+  f.chrome.tabs.sendMessage = async (...args) => {
+    if (args[1].operation !== "mark" || !missed.includes(++seen.marks)) return send(...args);
+    clocks.frozenWall = Date.now();
+    try { during?.(seen.marks); return await send(...args); }
+    finally { delete clocks.frozenWall; }
+  };
+  return seen;
+};
+
+test("a mark that misses the clock twice is measured again and the click completes", async () => {
+  // Marks 1 and 2 are the press's misses; 4 and 5 are the release's.
+  const { f, epoch, run } = await mouse();
+  const seen = missClock(f, [1, 2, 4, 5]);
+  assert.equal((await run()).interaction_epoch, epoch);
+  assert.deepEqual(calls(f).map(call => call[3].type), ["mousePressed", "mouseReleased"]);
+  assert.equal(seen.marks, 6);
+});
+
+test("a third missed clock measurement refuses the release without attributing it", async () => {
+  const { f, run } = await mouse();
+  const seen = missClock(f, [2, 3, 4]);
+  await assert.rejects(run(), error => error.reason === "observer_unavailable"
+    && error.detail.observer_problem === "sample_failed" && error.detail.input_dispatched === true);
+  // Only the owed cleanup release follows the press.
+  assert.deepEqual(calls(f).map(call => call[3].type), ["mousePressed", "mouseReleased"]);
+  assert.ok(seen.marks >= 4);
+});
+
+test("a person's input during a missed clock measurement stops the click before it is sent", async () => {
+  const { f, epoch, run } = await mouse();
+  missClock(f, [1], () => f.chrome.input(2, { type: "pointerdown", ...point }));
+  await assert.rejects(run(), { reason: "interaction_epoch_changed" });
+  assert.deepEqual(calls(f), []);
+  assert.equal(f.epochs.record(2).epoch, epoch + 1);
+});
+
 test("an owed cleanup release with no acknowledgement is sent and its events count", async () => {
   const { f, epoch, run } = await mouse({ beforePress: f => f.epochs.bump(2) });
   const send = f.chrome.tabs.sendMessage;

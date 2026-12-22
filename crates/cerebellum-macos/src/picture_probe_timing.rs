@@ -29,6 +29,14 @@ pub fn take_picture_timing_for_probe() -> Vec<(&'static str, Instant)> {
         .map_or_else(Vec::new, |a| a.stamps)
 }
 
+/// Record why the window enumeration about to run is needed, as a phase of
+/// the armed attempt, so the probe's log can name the caller of each
+/// `picture_sck_enumeration_started` that follows. Called by the module's
+/// own callers immediately before they enumerate.
+pub fn note_enumeration_purpose_for_probe(purpose: &'static str) {
+    stamp(enumeration_token(), purpose);
+}
+
 pub(crate) fn token(window: u32) -> Option<u64> {
     ACTIVE
         .lock()

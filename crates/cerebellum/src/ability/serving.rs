@@ -57,6 +57,14 @@ pub(super) struct SourceRecord {
 pub(super) trait ReadAccess {
     fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()>;
     fn choices(&self, token: Token) -> Result<Vec<ScopeChoice>, Refusal>;
+    fn choices_with_saved(
+        &self,
+        token: Token,
+        saved: &[String],
+    ) -> Result<Vec<ScopeChoice>, Refusal> {
+        let _ = saved;
+        self.choices(token)
+    }
     fn read(
         &self,
         token: Token,
@@ -73,6 +81,14 @@ impl<S: StatusSource + ?Sized> ReadAccess for S {
 
     fn choices(&self, token: Token) -> Result<Vec<ScopeChoice>, Refusal> {
         StatusSource::choices(self, token)
+    }
+
+    fn choices_with_saved(
+        &self,
+        token: Token,
+        saved: &[String],
+    ) -> Result<Vec<ScopeChoice>, Refusal> {
+        StatusSource::choices_with_saved(self, token, saved)
     }
 
     fn read(
@@ -102,7 +118,11 @@ pub(super) enum ReadOperation {
         limit: Option<usize>,
         cursor: Option<String>,
     },
-    OfferChoices(PickRequest),
+    OfferChoices {
+        request: PickRequest,
+        /// Address ids already granted, which the listing always includes.
+        saved: Vec<String>,
+    },
     /// The same check that comes before `OfferChoices`, setup included, but
     /// without listing anything.
     OfferReady(PickRequest),
@@ -185,7 +205,7 @@ pub(super) fn read_inner(source: &(impl ReadAccess + ?Sized), request: ReadReque
             if reason == "source_unresponsive"
                 && !matches!(
                     request.operation,
-                    ReadOperation::OfferChoices(_) | ReadOperation::OfferReady(_)
+                    ReadOperation::OfferChoices { .. } | ReadOperation::OfferReady(_)
                 )
             {
                 Refusal::SourceTimeout
@@ -197,10 +217,10 @@ pub(super) fn read_inner(source: &(impl ReadAccess + ?Sized), request: ReadReque
     if matches!(request.operation, ReadOperation::OfferReady(_)) {
         return Ok(Some(ReadReply::OfferReady));
     }
-    if matches!(request.operation, ReadOperation::OfferChoices(_)) {
+    if let ReadOperation::OfferChoices { saved, .. } = &request.operation {
         // Native sources provide one complete result, unlike the helper's
         // cursor protocol. Keep source order and the original labels/accounts.
-        let mut choices = source.choices(token)?;
+        let mut choices = source.choices_with_saved(token, saved)?;
         choices.retain(|choice| cerebellum_ability::ids::validate_id("id", &choice.id).is_ok());
         if choices
             .iter()
@@ -219,7 +239,7 @@ fn read_available(
     operation: ReadOperation,
 ) -> Result<Value, Refusal> {
     match operation {
-        ReadOperation::OfferChoices(_) | ReadOperation::OfferReady(_) => {
+        ReadOperation::OfferChoices { .. } | ReadOperation::OfferReady(_) => {
             unreachable!("served separately")
         }
         #[cfg(test)]

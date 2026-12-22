@@ -175,8 +175,13 @@ impl Invocation<'_> {
                     job.record_result(Some(&self.terminal), progress, &result);
                     if let Some(slot) = job.slot.take() {
                         ending = complete_slot(&self.guard, slot, result.answer);
-                         if let (None, Some((identity, plane, value))) = (&ending, result.delivered) {
-                             marks.delivered(self.planes, &identity, plane, &value);
+                         match (&ending, result.delivered) {
+                             (None, Some(Delivered::Plane(identity, plane, value))) => {
+                                 marks.delivered(self.planes, &identity, plane, &value);
+                             }
+                             (None, Some(Delivered::Store)) => marks.store_delivered(),
+                             // An aborted slot gave the guest no data.
+                             (Some(_), _) | (None, None) => {}
                          }
                          #[cfg(test)]
                          if ending.is_none() {
@@ -208,6 +213,7 @@ impl Invocation<'_> {
             None => false,
         };
         browser.finish(&self.terminal, grace_expired).await;
+        progress.private_sources = marks.sources();
         marks.finish(self.planes, self.facts, ()).await;
 
         if let Ok(Some(outcome)) = &outcome {
@@ -300,9 +306,18 @@ impl Invocation<'_> {
                 Arc::clone(&commit),
                 crate::call_context::CALL_DEADLINE.scope(self.deadline, async move {
                     match kind {
-                        CallKind::Store => BlockReply::answer(
-                            Box::pin(store(&planes, &facts, terminal, &guard, &args)).await,
-                        ),
+                        CallKind::Store => {
+                            let answer =
+                                Box::pin(store(&planes, &facts, terminal, &guard, &args)).await;
+                            // Every refusal a store sends the guest is a fixed
+                            // code and message; only an answer carries content.
+                            let delivered =
+                                matches!(answer, Answer::Ok(_)).then_some(Delivered::Store);
+                            BlockReply {
+                                delivered,
+                                ..BlockReply::answer(answer)
+                            }
+                        }
                         CallKind::Computer | CallKind::Browser => {
                             #[cfg(test)]
                             if let Some(fake) = fake_windows_launch {
@@ -385,14 +400,22 @@ fn complete_slot(guard: &InvocationGuard, slot: Slot, answer: Answer) -> Option<
     }
 }
 
-struct BlockReply {
-    dispatched: bool,
-    answer: Answer,
-    delivered: Option<(
+/// What a block's answer exposes to the guest once its slot accepts it.
+enum Delivered {
+    /// A browser or computer reply, inspected for private content.
+    Plane(
         crate::RouteIdentity,
         crate::private_content::ReplyPlane,
         Value,
-    )>,
+    ),
+    /// A successful answer from a personal store.
+    Store,
+}
+
+struct BlockReply {
+    dispatched: bool,
+    answer: Answer,
+    delivered: Option<Delivered>,
 }
 
 impl BlockReply {
@@ -405,17 +428,17 @@ impl BlockReply {
     }
 
     fn body(&self) -> Option<&Value> {
-        self.delivered
-            .as_ref()
-            .map(|(_, _, value)| value)
-            .or(match &self.answer {
-                Answer::Ok(value)
-                | Answer::Abort(Ending {
-                    failure: Failure::Reply(value),
-                    ..
-                }) => Some(value),
-                _ => None,
-            })
+        if let Some(Delivered::Plane(_, _, value)) = &self.delivered {
+            return Some(value);
+        }
+        match &self.answer {
+            Answer::Ok(value)
+            | Answer::Abort(Ending {
+                failure: Failure::Reply(value),
+                ..
+            }) => Some(value),
+            _ => None,
+        }
     }
 }
 
@@ -618,7 +641,7 @@ fn plane_reply(
         SeamOutcome::Reply {
             value,
             plane: Some(plane),
-        } => Some((reply.identity, *plane, value.clone())),
+        } => Some(Delivered::Plane(reply.identity, *plane, value.clone())),
         _ => None,
     };
     BlockReply {

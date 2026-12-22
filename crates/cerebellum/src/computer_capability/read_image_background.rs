@@ -32,7 +32,7 @@ impl PicturePlan {
         prepared: Result<fronting::ObligationParts, fronting::PrepareStop>,
     ) {
         match prepared {
-            Ok(parts) => self.hooks = Some(fronting::CellHooks::windows_picture(parts)),
+            Ok(parts) => self.hooks = Some(fronting::CellHooks::picture(parts)),
             Err(refusal) => self.fallback = Some(Err(refusal.stop)),
         }
     }

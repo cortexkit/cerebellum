@@ -73,7 +73,7 @@ when present.
   `picks` means nothing is preselected. A section has a `default` only when
   the agent has no saved grant that named its scope; once one did, `picks`
   carries this section explicitly, with exactly the saved picks still
-  offered, or an empty list when none are.
+  offered, or an empty list when none are. A saved address is always offered.
 - Section `exclusive` (array of option IDs): an option that must be the only
   pick in its own section; picks in other sections don't count. A grant that
   names one together with any other option of that section is refused with
@@ -92,7 +92,8 @@ sections ask for up to all their options.
 
 Labels and details are one line of 1 to 200 bytes, without control characters
 or line separators. A name that has them is cleaned; an address that has them
-is left out.
+is left out. An address with an invisible or text-direction character is left
+out too, because it would look exactly like another address.
 
 The members above appear only in `choices`. The Cingulate turn-on card carries
 none of them: a scope with an option covering everything offers only that
@@ -116,7 +117,8 @@ ids and its saved grants.
 Messages offers one section, `conversation` ("Chats it may read"), with
 "All chats" first (in `default` and `exclusive`), then one option per participant
 address, sorted by name. `label` names the matching Contacts cards and `detail`
-shows the address. An address on no card is labelled with itself. Two addresses
+shows the address. An address on no card is labelled with itself, and its
+`detail` is "Not in Contacts". Two addresses
 on one card are separate choices. Saved Contacts card ids (`p:`) must be picked
 again; a card never decides which chats are readable. The section is
 `searchable` and its `empty` text is "No chats yet.". `management/messages/`
@@ -131,9 +133,10 @@ literally named `all`): `picks` holds an explicit empty `conversation` list and
 the section has no `default`, so "All chats" is preselected only when no grant
 is saved. `grant.earlier-offer` picks "All chats" with its id from before the
 change, byte for byte the earlier `grant.all` request, and is refused as
-`not_offered`. `choices.saved-gone` is the reply for a current grant whose
-saved addresses are no longer listed: `picks` holds an explicit empty
-`conversation` list, and "All chats" is offered but not preselected.
+`not_offered`. `choices.saved-gone` is the reply for a current grant of two
+addresses that no chat names any more. They still grant, so both are listed, and
+`picks` names both. "All chats" is offered but not preselected. When there are
+more addresses than the section can hold, the saved ones always stay in it.
 
 The parameter and pick refusals have request and reply files with the same
 stem. `missing_ability` gives `ability_unknown` when there was no grant and

@@ -12,6 +12,13 @@ pub use launch_latch::LaunchLatch;
 #[cfg(target_os = "macos")]
 pub mod native;
 pub mod person;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    test,
+    feature = "test-support"
+))]
+pub mod picture_text;
 pub mod pointer_sensitivity;
 pub mod render;
 pub mod session;

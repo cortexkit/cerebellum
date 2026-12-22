@@ -21,7 +21,8 @@
 //! to the printed executable in System Settings before retrying.
 //! Pass `--check-permissions` by itself through `disclaim_launch` to report
 //! those grants and the responsible program's signing identifier without
-//! opening any windows or creating a journal.
+//! opening any windows or creating a journal. `--watch-permissions`, also by
+//! itself, then stays running and reports each change this process sees.
 //!
 //! The probe is its own scratch module: it builds a computer plane in this
 //! process with an isolated journal, never talks to the running daemon, and
@@ -107,6 +108,10 @@ use serde_json::Value;
 
 const APPROVAL_FLAG: &str = "--approve-desk-probe";
 const CHECK_PERMISSIONS_FLAG: &str = "--check-permissions";
+const WATCH_PERMISSIONS_FLAG: &str = "--watch-permissions";
+/// Long enough for a person to come by and switch the permissions on.
+#[cfg(target_os = "macos")]
+const WATCH_PERMISSIONS_LIMIT: Duration = Duration::from_secs(8 * 60 * 60);
 /// A helper invocation is not permission to run the desk probe.
 #[cfg(test)]
 const HELPER_FLAG: &str = "--agent-cursor";
@@ -430,13 +435,25 @@ fn approved(arguments: impl IntoIterator<Item = String>) -> bool {
         .any(|argument| argument == APPROVAL_FLAG)
 }
 
-fn permission_check_only(arguments: &[String]) -> Result<bool, &'static str> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PermissionMode {
+    /// Report the permissions once.
+    Check,
+    /// Keep one process running and report each change that this process sees.
+    Watch,
+}
+
+fn permission_mode(arguments: &[String]) -> Result<Option<PermissionMode>, &'static str> {
     match arguments {
-        [arg] if arg == CHECK_PERMISSIONS_FLAG => Ok(true),
-        _ if arguments.iter().any(|arg| arg == CHECK_PERMISSIONS_FLAG) => {
-            Err("--check-permissions must be used by itself")
+        [arg] if arg == CHECK_PERMISSIONS_FLAG => Ok(Some(PermissionMode::Check)),
+        [arg] if arg == WATCH_PERMISSIONS_FLAG => Ok(Some(PermissionMode::Watch)),
+        _ if arguments
+            .iter()
+            .any(|arg| arg == CHECK_PERMISSIONS_FLAG || arg == WATCH_PERMISSIONS_FLAG) =>
+        {
+            Err("--check-permissions and --watch-permissions must be used by themselves")
         }
-        _ => Ok(false),
+        _ => Ok(None),
     }
 }
 
@@ -489,8 +506,10 @@ fn repeated_stage(stage: &str, repeat: usize) -> String {
     format!("{stage} repeat={repeat}/{WINDOW_LIST_CHECK_REPEATS}")
 }
 
+/// What this process may do now, in the order of `TCC_PERMISSIONS`. These calls
+/// only inspect the current grants; none requests access.
 #[cfg(target_os = "macos")]
-fn desk_preflight(operation: impl FnOnce() -> i32) -> i32 {
+fn tcc_answers() -> [bool; 3] {
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
@@ -500,7 +519,43 @@ fn desk_preflight(operation: impl FnOnce() -> i32) -> i32 {
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGPreflightListenEventAccess() -> bool;
     }
+    unsafe {
+        [
+            AXIsProcessTrusted(),
+            CGPreflightScreenCaptureAccess(),
+            CGPreflightListenEventAccess(),
+        ]
+    }
+}
 
+/// Report which permission changes reach a process that is already running.
+/// macOS can keep an old answer until the program starts again. Compare the
+/// lines with `--check-permissions`, which starts a new process.
+#[cfg(target_os = "macos")]
+fn watch_permissions() {
+    let started = std::time::Instant::now();
+    let mut last = None;
+    while started.elapsed() < WATCH_PERMISSIONS_LIMIT {
+        let answers = tcc_answers();
+        if last != Some(answers) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |time| time.as_secs());
+            let line = TCC_PERMISSIONS
+                .into_iter()
+                .zip(answers)
+                .map(|(permission, allowed)| format!("{permission}={allowed}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!("WATCH pid={} unix={now} {line}", std::process::id());
+            last = Some(answers);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn desk_preflight(operation: impl FnOnce() -> i32) -> i32 {
     println!("PROBE PID: {}", std::process::id());
     let (path, identifier) = cerebellum_macos::responsible_desk_identity();
     let responsible = path.unwrap_or_else(|| {
@@ -516,14 +571,7 @@ fn desk_preflight(operation: impl FnOnce() -> i32) -> i32 {
         "TCC signing identifier: {}",
         identifier.as_deref().unwrap_or("<unavailable>")
     );
-    // These three calls only inspect the current grants; none requests access.
-    let answers = unsafe {
-        [
-            AXIsProcessTrusted(),
-            CGPreflightScreenCaptureAccess(),
-            CGPreflightListenEventAccess(),
-        ]
-    };
+    let answers = tcc_answers();
     for (permission, allowed) in TCC_PERMISSIONS.into_iter().zip(answers) {
         println!("TCC {permission}: {allowed}");
     }
@@ -1099,11 +1147,18 @@ fn visible_previews(windows: &[ListedWindow], helper: i32) -> usize {
 
 fn main() {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
-    match permission_check_only(&arguments) {
-        Ok(false) => {}
-        Ok(true) => {
+    match permission_mode(&arguments) {
+        Ok(None) => {}
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+        Ok(Some(mode)) => {
             #[cfg(target_os = "macos")]
-            std::process::exit(desk_preflight(|| 0));
+            {
+                let code = desk_preflight(|| 0);
+                if mode == PermissionMode::Watch {
+                    watch_permissions();
+                }
+                std::process::exit(code);
+            }
             #[cfg(not(target_os = "macos"))]
             {
                 eprintln!("UNMEASURABLE: macOS permission preflight required");
@@ -3550,20 +3605,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permission_check_mode_cannot_select_an_arm() {
-        assert_eq!(permission_check_only(&[]), Ok(false));
-        assert_eq!(permission_check_only(&["--cancel-drag".into()]), Ok(false));
-        assert_eq!(
-            permission_check_only(&[CHECK_PERMISSIONS_FLAG.into()]),
-            Ok(true)
-        );
-        for flag in [
-            "--cancel-drag",
-            "--approve-desk-probe",
-            CHECK_PERMISSIONS_FLAG,
+    fn a_permission_mode_cannot_select_an_arm() {
+        assert_eq!(permission_mode(&[]), Ok(None));
+        assert_eq!(permission_mode(&["--cancel-drag".into()]), Ok(None));
+        for (mode_flag, mode) in [
+            (CHECK_PERMISSIONS_FLAG, PermissionMode::Check),
+            (WATCH_PERMISSIONS_FLAG, PermissionMode::Watch),
         ] {
-            assert!(permission_check_only(&[CHECK_PERMISSIONS_FLAG.into(), flag.into()]).is_err());
-            assert!(permission_check_only(&[flag.into(), CHECK_PERMISSIONS_FLAG.into()]).is_err());
+            assert_eq!(permission_mode(&[mode_flag.into()]), Ok(Some(mode)));
+            for flag in [
+                "--cancel-drag",
+                "--approve-desk-probe",
+                CHECK_PERMISSIONS_FLAG,
+                WATCH_PERMISSIONS_FLAG,
+            ] {
+                assert!(permission_mode(&[mode_flag.into(), flag.into()]).is_err());
+                assert!(permission_mode(&[flag.into(), mode_flag.into()]).is_err());
+            }
         }
     }
     use serde_json::json;

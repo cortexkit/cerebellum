@@ -8,6 +8,7 @@
 //! [`AxRetainedElement`].
 
 use std::ffi::{c_int, c_void};
+use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
 
@@ -293,6 +294,33 @@ pub fn element_window_number(element: &AxRetainedElement) -> Option<u32> {
             .filter(|value| is_ax_element(value))
             .map(AxRetainedElement)?
     };
+    window_number_for(&window)
+}
+
+/// Read the retained window root's `CGWindowID` without following `AXWindow`.
+/// An exhausted budget, an unconfirmed role or a failed timeout change leaves
+/// the window number unknown.
+pub fn window_root_number_until(element: &AxRetainedElement, bound: Instant) -> Option<u32> {
+    let budget = crate::ax_budget::bound_messages_until(bound);
+    crate::window_identity::window_root_number_with_budget(
+        crate::ax_budget::remaining,
+        |timeout| {
+            // SAFETY: the retained element lives through both messages and the
+            // timeout restore. This changes only the sending process's timeout.
+            let code =
+                unsafe { AXUIElementSetMessagingTimeout(element.as_ptr(), timeout.as_secs_f32()) };
+            code == AX_ERROR_SUCCESS
+        },
+        || string(element.as_ptr(), "AXRole").ok().flatten().as_deref() == Some("AXWindow"),
+        || window_number_for(element),
+        move || {
+            drop(budget);
+            crate::ax_budget::messaging_timeout(Duration::from_secs_f32(MESSAGING_TIMEOUT_SECONDS))
+        },
+    )
+}
+
+fn window_number_for(window: &AxRetainedElement) -> Option<u32> {
     crate::window_identity::window_number_from(
         || {
             // SAFETY: RTLD_DEFAULT (-2 on macOS) searches every loaded image;

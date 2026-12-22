@@ -3,7 +3,7 @@
 //! beside the samples for how to check or regenerate them.
 
 use super::grant::{allow, check_reply, recv};
-use super::grant_items::{fixture, items, CALENDAR, NOTES, REMINDERS};
+use super::grant_items::{fixture, items, CALENDAR, LONG, NOTES, REMINDERS};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, path::Path};
@@ -192,6 +192,16 @@ async fn grant_items_samples_match_the_handler() {
     )
     .await;
 
+    // The two longest titles and Calendar fit in one confirmation, and
+    // Reminders no longer does.
+    let titles_too_long = capture(
+        desktop(),
+        &[(LONG[0], 0), (LONG[1], 0), (CALENDAR, 0), (REMINDERS, 0)],
+        |_| {},
+        Answer::None,
+    )
+    .await;
+
     let mut files = BTreeMap::from([
         (
             "README.md".to_owned(),
@@ -206,6 +216,7 @@ async fn grant_items_samples_match_the_handler() {
         ("declined", declined),
         ("changed", changed),
         ("several-changed", several_changed),
+        ("titles-too-long", titles_too_long),
     ] {
         files.insert(format!("{name}.request.json"), exchange.request);
         if let Some(confirm) = exchange.confirm {

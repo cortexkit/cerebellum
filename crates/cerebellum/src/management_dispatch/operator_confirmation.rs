@@ -70,27 +70,77 @@ impl Outcome {
     }
 }
 
+/// What a grant request turns on, as the journal names it: the Fonso and the
+/// abilities, never what was picked for them.
+#[derive(Clone, Copy)]
+pub(crate) struct Subject<'a> {
+    pub(crate) agent_id: &'a str,
+    pub(crate) abilities: &'a [&'a str],
+}
+
+/// The operation named in both journal lines of a grant.
+const OPERATION: &str = super::ability_access::GRANT;
+
+/// What a confirmation is journaled as.
+#[derive(Clone, Copy)]
+struct Request<'a> {
+    operation: &'static str,
+    /// Set only for a grant, which also journals its result.
+    grant: Option<Subject<'a>>,
+}
+
+/// Ask the operator, and journal the answer before returning it. After
+/// `Confirmed`, the caller journals what came of it with [`record_result`].
 pub(crate) async fn confirm(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
     facts: &AcceptedBindFacts,
     planes: &Planes,
-    operation: &'static str,
+    subject: Subject<'_>,
     summary: &str,
 ) -> Check {
-    confirm_as(frame, writer, facts, planes, operation, summary, None).await
+    let request = Request {
+        operation: OPERATION,
+        grant: Some(subject),
+    };
+    run(frame, writer, facts, planes, request, summary, None).await
 }
 
-/// Like [`confirm`]. `daemon_operation`, when given, is the operation the
-/// daemon sees with kind `operation`; `operation` still names the request in
-/// the journal's audit entry. Without it the daemon sees neither and never
-/// skips its prompt.
+/// Like [`confirm`], for a request that turns on no ability. `operation` names
+/// it in the journal. `daemon_operation`, when given, is the operation the
+/// daemon sees with kind `operation`. Without it the daemon sees neither and
+/// never skips its prompt.
 pub(crate) async fn confirm_as(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
     facts: &AcceptedBindFacts,
     planes: &Planes,
     operation: &'static str,
+    summary: &str,
+    daemon_operation: Option<&'static str>,
+) -> Check {
+    let request = Request {
+        operation,
+        grant: None,
+    };
+    run(
+        frame,
+        writer,
+        facts,
+        planes,
+        request,
+        summary,
+        daemon_operation,
+    )
+    .await
+}
+
+async fn run(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+    request: Request<'_>,
     summary: &str,
     daemon_operation: Option<&'static str>,
 ) -> Check {
@@ -122,20 +172,24 @@ pub(crate) async fn confirm_as(
         tokio::select! {
             biased;
             _ = reply => {
-                let reason = if planes.routes.get(route.0, route.1).is_none() {
-                    "route_closed"
-                } else {
-                    "cancelled"
-                };
-                (Outcome::Unavailable(reason), true)
+                (Outcome::Unavailable(stopped_code(planes, route)), true)
             }
             outcome = run => (outcome, false),
         }
     } else {
         (Outcome::from_cause(Cause::NoChannel), false)
     };
-    let audit = record(facts, planes, operation, outcome).await;
+    let mut detail = json!({"event": "operator.confirm", "outcome": outcome.name()});
+    if let Some(reason) = outcome.reason() {
+        detail["reason"] = json!(reason);
+    }
+    let audit = record(facts, planes, request, detail).await;
     if stopped || terminal.is_some_and(|terminal| terminal.gate.stopped()) {
+        if let (Outcome::Confirmed, Ok(()), Some(subject)) = (outcome, &audit, request.grant) {
+            // The request stopped after the operator confirmed it.
+            let refused = Err(stopped_code(planes, route));
+            record_result(facts, planes, subject, refused).await;
+        }
         Check::Stopped
     } else if audit.is_err() {
         // A confirmed check cannot authorize a grant that has no audit record.
@@ -145,26 +199,54 @@ pub(crate) async fn confirm_as(
     }
 }
 
+/// Why a request that stopped has no reply of its own.
+pub(crate) fn stopped_code(planes: &Planes, route: (u16, u32)) -> &'static str {
+    if planes.routes.get(route.0, route.1).is_none() {
+        "route_closed"
+    } else {
+        "cancelled"
+    }
+}
+
+/// Journal what came of a confirmed request: saved, or refused with a code. A
+/// line that can't be written changes nothing, because the grant is already
+/// saved or refused.
+pub(crate) async fn record_result(
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+    subject: Subject<'_>,
+    result: Result<(), &str>,
+) {
+    let mut detail = json!({"event": "ability_access.result", "outcome": "saved"});
+    if let Err(code) = result {
+        detail["outcome"] = json!("refused");
+        detail["code"] = json!(code);
+    }
+    let request = Request {
+        operation: OPERATION,
+        grant: Some(subject),
+    };
+    let _ = record(facts, planes, request, detail).await;
+}
+
 async fn record(
     facts: &AcceptedBindFacts,
     planes: &Planes,
-    operation: &'static str,
-    outcome: Outcome,
+    request: Request<'_>,
+    mut detail: Value,
 ) -> Result<(), JournalError> {
+    detail["operation"] = json!(request.operation);
+    if let Some(subject) = request.grant {
+        detail["agent_id"] = json!(subject.agent_id);
+        detail["abilities"] = json!(subject.abilities);
+    }
+
     planes
         .browser
         .with_ability_journal(|store| {
             let Some(store) = store else {
                 return Ok(());
             };
-            let mut detail = json!({
-                "event": "operator.confirm",
-                "operation": operation,
-                "outcome": outcome.name(),
-            });
-            if let Some(reason) = outcome.reason() {
-                detail["reason"] = json!(reason);
-            }
             store.commit_policy_event(JournalEntry {
                 format_version: FORMAT_VERSION.into(),
                 sequence: 0,

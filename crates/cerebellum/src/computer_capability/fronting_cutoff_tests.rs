@@ -596,3 +596,103 @@ fn accepted_but_unconfirmed_native_request_keeps_pending_activation_cleanup() {
         assert_eq!(restores(&screen), 0);
     });
 }
+
+/// A picture of window 77, as a read that retained window 77 would release.
+fn picture_of_window_77() -> cerebellum_computer::app_state::image::ReleasedImage {
+    use cerebellum_computer::app_state::image::{ImageMapping, ReleasedImage};
+    ReleasedImage {
+        window_id: "77".into(),
+        window_frame: [0.0, 0.0, 8.0, 8.0],
+        jpeg: Vec::new(),
+        width_px: 8,
+        height_px: 8,
+        mapping: ImageMapping::for_window((0.0, 0.0), (8.0, 8.0), (8, 8), (8, 8)).unwrap(),
+    }
+}
+
+fn may_recognize(end: &HookedEnd) -> bool {
+    super::super::read_state::picture_text::released_picture_is_eligible(
+        &picture_of_window_77(),
+        77,
+        Some(end),
+        None,
+    )
+}
+
+/// When the target is already frontmost, the picture read switches nothing
+/// and restores nothing. That picture holds nobody else's application
+/// behind the target, so it may be recognized, and the reply reports that
+/// no front was needed, not that one was cancelled.
+#[test]
+fn an_already_frontmost_picture_may_be_recognized_and_reports_no_front() {
+    let screen = cutoff_screen();
+    screen.desk.state().frontmost = Some(TARGET);
+    let (hooks, releases) = app_use_hooks();
+    let mut boxed = boxed_hooks(&hooks);
+    let mut read_ran = false;
+    let outcome = FakeClock::frozen().run(|| {
+        cerebellum_computer::platform::run_hooked_fronted(
+            &mut FakeBracket(screen.clone()),
+            &mut UserIdleEstimator::new(),
+            plan(),
+            &|| false,
+            boxed.as_mut(),
+            Some(&mut || read_ran = true),
+        )
+    });
+    assert!(read_ran);
+    assert_eq!(outcome.report.restore, RestoreStatus::NotNeeded);
+    assert!(screen.log().is_empty(), "{:?}", screen.log());
+    let end = hooks.end();
+    let decided = end.decided.expect("the no-switch obligation was decided");
+    assert_eq!(decided.restore, RestoreStatus::NotNeeded);
+    assert!(!decided.front_requested);
+    assert_eq!(lock_releases(&releases), 1);
+    assert!(
+        may_recognize(&end),
+        "an already-frontmost picture qualifies"
+    );
+    let fronting = hooked_fronting(AppUse::Background, Purpose::NeedsFront, &end);
+    assert_eq!(
+        fronting,
+        Fronting {
+            purpose: Purpose::NeedsFront,
+            ..Fronting::untouched(AppUse::Background)
+        }
+    );
+    assert!(fronting.to_value().get("not_fronted_reason").is_none());
+}
+
+/// A `not_needed` decision qualifies only when nothing was switched. The
+/// same decision for an obligation registered over another application
+/// (cleanup took it before the front) still withholds recognition and still
+/// reports the front as cancelled.
+#[test]
+fn a_not_needed_decision_qualifies_only_when_the_target_was_already_frontmost() {
+    let screen = cutoff_screen();
+    let decided_end = |previous: u32| {
+        let (hooks, releases) = app_use_hooks();
+        let mut boxed = boxed_hooks(&hooks);
+        let gate = Arc::new(cerebellum_computer::dispatch::CutoffGate::new());
+        assert!(boxed.register(
+            previous,
+            TARGET,
+            Box::new(FakeRestore(screen.clone())),
+            &gate
+        ));
+        assert_eq!(boxed.decide_restore().restore, RestoreStatus::NotNeeded);
+        assert_eq!(lock_releases(&releases), 1);
+        hooks.end()
+    };
+    let switched = decided_end(PREVIOUS);
+    assert_eq!(switched.refusal, None);
+    assert!(!may_recognize(&switched), "a switch must be restored");
+    assert_eq!(
+        hooked_fronting(AppUse::Background, Purpose::NeedsFront, &switched).not_fronted_reason,
+        Some(cerebellum_computer::dispatch::NotFrontedReason::Cancelled)
+    );
+    let unswitched = decided_end(TARGET);
+    assert_eq!(unswitched.refusal, None);
+    assert!(may_recognize(&unswitched), "nothing was switched");
+    assert_eq!(restores(&screen), 0);
+}

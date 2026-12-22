@@ -1,6 +1,6 @@
 use super::*;
 
-const BUILTINS: [(Token, &str, &str); 5] = [
+pub(super) const BUILTINS: [(Token, &str, &str); 5] = [
     (Token::Calendar, CALENDAR, "calendars.list"),
     (
         Token::Reminders,
@@ -230,8 +230,8 @@ fn event(id: &str, calendar: &str, start_ms: i64) -> Event {
 }
 
 #[tokio::test]
-async fn calendar_success_and_paging_match_the_pinned_reply_without_marking_private_content() {
-    let fixture = Fixture::with_source(
+async fn calendar_success_and_paging_match_the_pinned_reply_and_mark_private_content() {
+    let mut fixture = Fixture::with_source(
         Platform::Linux,
         FakeStore {
             events: vec![
@@ -252,11 +252,13 @@ async fn calendar_success_and_paging_match_the_pinned_reply_without_marking_priv
         format!("{}\n", serde_json::to_string_pretty(&first).unwrap()),
         pinned
     );
+    assert_eq!(fixture.marks("ability-head"), json!(["desktop_app"]));
     // The pinned result includes the first page and cursor from the retired ability.call method.
     let pinned: Value = serde_json::from_str(pinned).unwrap();
 
     let mut next = input;
     next["cursor"] = first["result"]["next_cursor"].clone();
+    fixture.forget_marks();
     let second = fixture.native(CALENDAR, "events.list", next.clone()).await;
     let mut next_event = pinned["result"]["items"][0].clone();
     next_event["id"] = json!("event-b");
@@ -264,14 +266,15 @@ async fn calendar_success_and_paging_match_the_pinned_reply_without_marking_priv
     next_event["start_ms"] = json!(20);
     next_event["end_ms"] = json!(25);
     assert_eq!(second["result"], json!({"items":[next_event]}));
-    let (heads, runs) = fixture.planes.private_content.state_for_test();
-    assert!(heads.is_empty() && runs.is_empty());
+    assert_eq!(fixture.marks("ability-head"), json!(["desktop_app"]));
 
+    fixture.forget_marks();
     fixture.seed_picks(AGENT, Token::Calendar, &["first"]);
     assert_eq!(
         fixture.native(CALENDAR, "events.list", next).await["outcome"],
         "ability_args_invalid"
     );
+    assert_eq!(fixture.marks("ability-head"), json!([]));
     assert_eq!(
         *fixture.source.steps.lock().unwrap(),
         ["status", "read", "status", "read"]

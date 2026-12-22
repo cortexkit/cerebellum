@@ -313,6 +313,10 @@ async fn app_use_keeps_its_request_bytes_and_shares_the_wire_with_grant() {
     );
     planes.routes.insert(11, 4, facts.clone());
     let grant_summary = "Turn on Calendar for this Fonso";
+    let subject = grant::Subject {
+        agent_id: "granted-agent",
+        abilities: &["@cortexkit/ability-calendar"],
+    };
     let grant = crate::TerminalArbiter::scope_for_test(
         grant_request.clone(),
         crate::call_context::CALL_DEADLINE.scope(
@@ -322,7 +326,7 @@ async fn app_use_keeps_its_request_bytes_and_shares_the_wire_with_grant() {
                 &writer,
                 &facts,
                 &planes,
-                crate::management_dispatch::ability_access::GRANT,
+                subject,
                 grant_summary,
             ),
         ),

@@ -117,7 +117,7 @@ async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: u
                         }),
                         "app",
                     ),
-                    delivered: Some((
+                    delivered: Some(Delivered::Plane(
                         identity,
                         crate::private_content::ReplyPlane::DesktopApp,
                         value,
