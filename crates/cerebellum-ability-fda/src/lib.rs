@@ -598,9 +598,9 @@ fn conversation_page(
     covering_page_value(scope, page, |item| covering.get(item.id()).cloned()).map_err(|_| FAILED)
 }
 
-/// The most distinct senders one chat may have before a read under picked
-/// people is refused.
-const MAX_CHAT_SENDERS: usize = 1_000;
+/// The most distinct people one chat's messages may name before a read under
+/// picked people is refused.
+const MAX_CHAT_PEOPLE: usize = 1_000;
 
 /// The pick that covers a chat, with the condition that limits its messages to
 /// the ones the picks may show (`None` under "All chats"), or `None` when the
@@ -608,11 +608,13 @@ const MAX_CHAT_SENDERS: usize = 1_000;
 ///
 /// With picked addresses, every current member must be picked. Someone who has
 /// left a group is no longer a member, but the group's title and the person's
-/// own messages were still written for them. So a group that holds a message
-/// from a known sender who isn't picked can't be read at all. In a one-to-one
-/// chat such a sender is another address of the same person, and only those
-/// messages are hidden. A message without a known sender is hidden and doesn't
-/// close a group: group events have none.
+/// own messages were still written for them. So a group can't be read at all if
+/// it holds a message from a known sender who isn't picked, or a record that a
+/// known person who isn't picked was added or removed. Someone who never wrote
+/// leaves only that record. In a one-to-one chat such a sender is another
+/// address of the same person, and only those messages are hidden. A message
+/// or record that names no known person doesn't close a group; such a message
+/// is hidden.
 fn readable(
     reader: &SqliteReader,
     chat: &Chat,
@@ -624,22 +626,22 @@ fn readable(
     if matches!(rule, Rule::All) {
         return Ok(Some((covering, None)));
     }
-    let limit = i64::try_from(MAX_CHAT_SENDERS + 1).expect("the sender cap fits SQLite's LIMIT");
+    let limit = i64::try_from(MAX_CHAT_PEOPLE + 1).expect("the people cap fits SQLite's LIMIT");
     let mut rows = 0;
     let mut picked = Vec::new();
     let mut unpicked = false;
     reader
-        .query(manifest::CHAT_SENDERS, (chat.rowid, limit), |row| {
+        .query(&manifest::chat_people(), (chat.rowid, limit), |row| {
             rows += 1;
-            let sender = row.get_ref(0)?.as_i64().ok();
+            let person = row.get_ref(0)?.as_i64().ok();
             let handle = row
                 .get_ref(1)?
                 .as_str()
                 .ok()
                 .filter(|h| !h.trim().is_empty());
-            if let (Some(sender), Some(handle)) = (sender, handle) {
+            if let (Some(person), Some(handle)) = (person, handle) {
                 if rule.covering_handle(handle).is_some() {
-                    picked.push(sender);
+                    picked.push(person);
                 } else {
                     unpicked = true;
                 }
@@ -647,7 +649,7 @@ fn readable(
             Ok(())
         })
         .map_err(sql_error)?;
-    if rows > MAX_CHAT_SENDERS {
+    if rows > MAX_CHAT_PEOPLE {
         return Err(FAILED);
     }
     if unpicked && !chat.one_to_one() {
