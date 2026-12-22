@@ -67,6 +67,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType, Principal};
 
+use crate::ability_use::KeptGrant;
 use crate::private_content::Source;
 
 mod browser_resume;
@@ -900,7 +901,7 @@ pub enum Begin {
     InFlight,
     /// The first call replied, and its reply is held: send it again.
     Replay(CachedReply),
-    AbilityReplay(CachedReply, Option<crate::ability_grants::Stamp>),
+    AbilityReplay(CachedReply, Option<KeptGrant>),
     /// The recorded call does not belong to this caller and tool.
     ReplayRefused,
     /// The first call replied, and its body is no longer held.
@@ -1019,7 +1020,7 @@ type Key = (String, String);
 #[derive(Debug)]
 struct Entry {
     replay_tool: Option<ReplayTool>,
-    ability_stamp: Option<crate::ability_grants::Stamp>,
+    ability_grant: Option<KeptGrant>,
     ability_sources: Vec<Source>,
     browser_resume: Option<BrowserResume>,
     browser_hold: Option<BrowserHold>,
@@ -1161,7 +1162,7 @@ impl CallRecords {
         &self,
         principal: String,
         key: String,
-        stamp: Option<crate::ability_grants::Stamp>,
+        grant: Option<KeptGrant>,
         sources: Vec<Source>,
     ) {
         if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
@@ -1171,7 +1172,7 @@ impl CallRecords {
                 .is_some_and(ReplayTool::is_ability)
                 && entry.record.state == CallState::Started
             {
-                entry.ability_stamp = stamp;
+                entry.ability_grant = grant;
                 entry.ability_sources = sources;
             }
         }
@@ -1303,7 +1304,7 @@ impl CallRecords {
                 key,
                 Entry {
                     replay_tool: None,
-                    ability_stamp: None,
+                    ability_grant: None,
                     ability_sources: Vec::new(),
                     browser_resume: None,
                     browser_hold: None,
@@ -1632,7 +1633,7 @@ impl CallRecords {
                 | CallState::Asked
                 | CallState::Unknown => match &entry.reply {
                     Some(reply) if replay_tool.as_ref().is_some_and(ReplayTool::is_ability) => {
-                        Begin::AbilityReplay(reply.clone(), entry.ability_stamp)
+                        Begin::AbilityReplay(reply.clone(), entry.ability_grant.clone())
                     }
                     Some(reply) => Begin::Replay(reply.clone()),
                     None => Begin::NotRetained {
@@ -1660,7 +1661,7 @@ impl CallRecords {
         }
         let entry = Entry {
             replay_tool,
-            ability_stamp: None,
+            ability_grant: None,
             ability_sources: Vec::new(),
             browser_resume: None,
             browser_hold: None,

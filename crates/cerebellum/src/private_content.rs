@@ -1207,22 +1207,6 @@ pub(crate) async fn send_reply(
     crate::send(writer, response).await
 }
 
-/// [`send_reply`] for a successful answer read straight from a personal store
-/// (calendar, reminders, contacts, mail, messages). Being the store's answer
-/// makes it private, whatever it holds: an empty page or a list of accounts
-/// marks like any other.
-pub(crate) async fn send_store_reply(
-    planes: &Planes,
-    facts: &AcceptedBindFacts,
-    writer: &tokio::sync::mpsc::Sender<Frame>,
-    (ver, channel, epoch, corr): (u8, u16, u32, u64),
-    reply: Value,
-) -> Result<(), ModuleError> {
-    let response = crate::tool_response_frame(ver, channel, epoch, corr, reply)?;
-    write_delivery_marks(planes, facts, &[Source::DesktopApp]).await;
-    crate::send(writer, response).await
-}
-
 pub(crate) async fn mark_delivered(
     planes: &Planes,
     facts: &AcceptedBindFacts,

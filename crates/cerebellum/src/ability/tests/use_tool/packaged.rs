@@ -408,6 +408,32 @@ async fn an_installed_ability_that_fails_after_reading_a_store_marks_on_every_de
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 #[tokio::test]
+async fn a_failed_installed_call_is_not_repeated_after_its_permission_was_withdrawn() {
+    let folder = ScratchDir::new("packaged-failure-withdrawn");
+    let error = json!({"error":{"code":"guest_gave_up","message":"private title"}});
+    let (mut fixture, input) = reading_fixture(folder.path(), &error);
+    let key = Some("failed-ability-withdrawn");
+    let (_, first) = fixture
+        .call(CHANNEL, NAME, "echo", input.clone(), key)
+        .await;
+    assert_eq!(first["detail"]["message"], "private title", "{first}");
+    fixture.store().revoke(AGENT, NAME).unwrap().unwrap();
+    fixture.forget_marks();
+    for _ in 0..2 {
+        let (_, repeated) = fixture
+            .call(CHANNEL, NAME, "echo", input.clone(), key)
+            .await;
+        assert_eq!(repeated["outcome"], "ability_grant_required", "{repeated}");
+        assert!(!repeated.to_string().contains("private title"));
+        // Turning the ability on again doesn't bring the old reply back.
+        seed(&fixture);
+    }
+    assert_eq!(fixture.marks("ability-head"), json!([]));
+    assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
+}
+
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+#[tokio::test]
 async fn an_installed_ability_with_an_empty_reply_still_marks_the_store_it_read() {
     let folder = ScratchDir::new("packaged-marks-empty");
     let (fixture, input) = reading_fixture(folder.path(), &json!({"ok":{"items":[]}}));

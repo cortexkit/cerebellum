@@ -150,6 +150,29 @@ async fn a_repeated_answer_marks_the_run_and_the_parent_session_receiving_it() {
 }
 
 #[tokio::test]
+async fn a_permission_withdrawn_while_the_mark_is_written_withholds_the_answer() {
+    let scratch = cortexkit_test_support::ScratchDir::new("ability-mark-withdrawn");
+    let mut fixture = Fixture::new(None);
+    let marks = Arc::new(PrivateContent::open(scratch.path().join("marks.json")));
+    marks.set_write_deadline(crate::test_support::HANG_GUARD);
+    fixture.planes.private_content = Arc::clone(&marks);
+    fixture.head();
+    fixture.seed(AGENT);
+    let management = Arc::clone(&fixture.planes.management);
+    *marks.write_hook.lock().unwrap() = Some(Arc::new(move || {
+        let grants = management.ability_grants.as_ref().unwrap();
+        // The second write finds nothing left to withdraw.
+        let _ = grants.revoke(AGENT, CALENDAR).unwrap();
+    }));
+    for _ in 0..2 {
+        let reply = fixture.calendar(Some("withdrawn-while-marking")).await;
+        assert_eq!(reply["outcome"], "ability_grant_required", "{reply}");
+        assert!(reply.get("result").is_none(), "{reply}");
+    }
+    assert_eq!(fixture.source.scopes.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_store_answer_waits_for_its_mark_and_a_late_write_fails_closed() {
     let scratch = cortexkit_test_support::ScratchDir::new("ability-mark-write");
     let mut fixture = Fixture::new(None);
