@@ -54,6 +54,7 @@ for platform in ("linux-x64", "linux-arm64", "windows-x64", "windows-arm64"):
     for binary in ("ck-cerebellum", "ck-cerebellum-native-host"):
         with zipfile.ZipFile(assets / f"{binary}-{platform}.zip", "w") as package:
             package.writestr(binary + suffix, b"image")
+            package.writestr("THIRD-PARTY-NOTICES.md", b"fixture notices")
 PY
 verify=(bash "$here/verify-assets.sh" --verify-trailers "$scratch/assets" '{"linux":"reviewed"}')
 expect 1 '' "${verify[@]}" "$scratch/throwaway" "$scratch/list"

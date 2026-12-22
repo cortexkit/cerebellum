@@ -3,6 +3,7 @@ name = "cerebellum-ability-pim"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/cortexkit/cerebellum"
 publish = false
 description = "macOS Calendar, Reminders and Contacts ability helper"
 

@@ -3,13 +3,15 @@
 # checksum only after this script returns.
 set -euo pipefail
 
-usage="usage: $0 <binary> <archive> [entitlements]"
+usage="usage: $0 <binary> <archive> <THIRD-PARTY-NOTICES.md> [entitlements]"
 binary="${1:?$usage}"
 archive="${2:?$usage}"
+notices="${3:?$usage}"
 : "${APP_STORE_CONNECT_API_KEY_PATH:?App Store Connect API key path is required}"
 : "${APP_STORE_CONNECT_API_KEY_ID:?App Store Connect API key ID is required}"
 : "${APP_STORE_CONNECT_API_ISSUER_ID:?App Store Connect API issuer ID is required}"
 [[ -r "$APP_STORE_CONNECT_API_KEY_PATH" && -f "$binary" && ! -e "$archive" ]]
+[[ ${notices##*/} == THIRD-PARTY-NOTICES.md && -f "$notices" && -s "$notices" ]]
 
 fail() {
   echo "$*" >&2
@@ -27,15 +29,15 @@ fi
 # and Team ID 5R5846NBPW. Another valid Developer ID would notarize an unusable pair.
 name=${binary##*/}
 sign_args=(--force --options runtime --timestamp --identifier "$name" --sign "$identity")
-if [[ $# -ge 3 ]]; then
-  sign_args+=(--entitlements "${3:?$usage}")
+if [[ $# -ge 4 ]]; then
+  sign_args+=(--entitlements "${4:?$usage}")
 fi
 codesign "${sign_args[@]}" "$binary"
 codesign --verify --strict \
   -R="identifier \"$name\" and anchor apple generic and certificate leaf[subject.OU] = \"5R5846NBPW\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" \
   "$binary"
 
-zip -q -j "$archive" "$binary"
+zip -q -j "$archive" "$binary" "$notices"
 result=$(xcrun notarytool submit "$archive" \
   --key "$APP_STORE_CONNECT_API_KEY_PATH" \
   --key-id "$APP_STORE_CONNECT_API_KEY_ID" \
