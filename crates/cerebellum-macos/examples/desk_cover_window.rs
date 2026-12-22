@@ -11,6 +11,8 @@ enum Action {
     Activate,
     Uncover,
     Cover,
+    /// Take the front back from the application with this process ID.
+    Reclaim(i32),
     Quit,
 }
 
@@ -22,7 +24,13 @@ fn command(line: &str) -> Option<(u32, Action)> {
         "uncover" => Action::Uncover,
         "cover" => Action::Cover,
         "quit" => Action::Quit,
-        _ => return None,
+        _ => Action::Reclaim(
+            action
+                .strip_prefix("reclaim ")?
+                .parse()
+                .ok()
+                .filter(|&pid| pid > 0)?,
+        ),
     };
     Some((id.parse().ok()?, action))
 }
@@ -30,11 +38,11 @@ fn command(line: &str) -> Option<(u32, Action)> {
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{command, Action};
-    use objc2::{msg_send, rc::Retained, MainThreadMarker, MainThreadOnly};
+    use objc2::{msg_send, rc::Retained, ClassType, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEventMask,
-        NSScreen, NSWindow, NSWindowAnimationBehavior, NSWindowSharingType, NSWindowStyleMask,
-        NSWorkspace,
+        NSRunningApplication, NSScreen, NSWindow, NSWindowAnimationBehavior, NSWindowSharingType,
+        NSWindowStyleMask, NSWorkspace,
     };
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRect};
     use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration, time::Instant};
@@ -139,7 +147,7 @@ mod mac {
                 Action::Uncover => {
                     window.setFrame_display(uncovered_frame(screen.visibleFrame()), true)
                 }
-                Action::Cover | Action::Activate => {
+                Action::Cover | Action::Activate | Action::Reclaim(_) => {
                     window.setFrame_display(screen.visibleFrame(), true);
                     window.orderFrontRegardless();
                 }
@@ -161,7 +169,36 @@ mod mac {
                 // scratch window while this cover is small.
                 NSWorkspace::sharedWorkspace().hideOtherApplications();
             }
+            if let Action::Reclaim(pid) = action {
+                reclaim_front(&app, pid)?;
+                window.orderFrontRegardless();
+            }
             println!("READY {id}");
+        }
+    }
+
+    /// macOS ignores a background program that asks for the front while another
+    /// application holds it. Hiding that application makes macOS pass the front
+    /// to the next visible one, and showing it again doesn't take the front.
+    fn reclaim_front(app: &NSApplication, pid: i32) -> Result<(), String> {
+        // SAFETY: the class method takes a process ID and returns an object or nil.
+        let other: Option<Retained<NSRunningApplication>> = unsafe {
+            msg_send![NSRunningApplication::class(), runningApplicationWithProcessIdentifier: pid]
+        };
+        let other = other.ok_or("the application in front has ended")?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        other.hide();
+        while !app.isActive() && Instant::now() < deadline {
+            pump(app);
+        }
+        other.unhide();
+        while other.isHidden() && Instant::now() < deadline {
+            pump(app);
+        }
+        if app.isActive() && !other.isHidden() {
+            Ok(())
+        } else {
+            Err("could not take the front back from the scratch application".into())
         }
     }
 
@@ -248,10 +285,21 @@ mod tests {
             ("uncover", Action::Uncover),
             ("cover", Action::Cover),
             ("quit", Action::Quit),
+            ("reclaim 123", Action::Reclaim(123)),
         ] {
             assert_eq!(command(&format!("9 {verb}\n")), Some((9, action)));
         }
-        for invalid in ["quit", "x quit", "4 terminate", "1 quit now", "-1 quit"] {
+        for invalid in [
+            "quit",
+            "x quit",
+            "4 terminate",
+            "1 quit now",
+            "-1 quit",
+            "1 reclaim",
+            "1 reclaim 0",
+            "1 reclaim -5",
+            "1 reclaim 5 6",
+        ] {
             assert_eq!(command(invalid), None, "{invalid}");
         }
     }

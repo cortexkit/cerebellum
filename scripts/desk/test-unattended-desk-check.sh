@@ -87,7 +87,7 @@ case $FAKE_SCENARIO in
         if [[ $arm == first-chord-restart ]]; then
             echo 'WAITING for the desk cover to return from scratch TextEdit PID 123'
             for ((i=0; i<40; i++)); do
-                if [[ $(wc -l < "$FAKE_ROOT/opened") -eq 3 ]]; then break; fi
+                if grep -Fxq 'reclaim 123' "$FAKE_ROOT/cover-actions"; then break; fi
                 sleep 0.05
             done
             if (( i == 40 )); then echo 'UNMEASURABLE: cover did not return'; exit 2; fi
@@ -162,9 +162,9 @@ grep -Fxq 'RECORD takeover-timing' "${archives[0]}" || fail 'did not preserve th
 printf 'PASS eight-arm schedule, shared cold data and preserved logs\n'
 
 scenario scratch-in-front --first-chord-cold --first-chord-restart
-[[ $status == 0 && $(wc -l < "$FAKE_ROOT/opened") -eq 3 ]] || fail 'did not reactivate the cover at the scratch probe request'
+[[ $status == 0 && $(grep -c '^reclaim' "$FAKE_ROOT/cover-actions") == 1 ]] || fail 'did not take the front back at the scratch probe request'
 scenario other-app-in-front --first-chord-cold --first-chord-restart --covered-picture
-[[ $status == 1 && $(wc -l < "$FAKE_ROOT/opened") -eq 3 ]] || fail 'reactivated the cover over an unrelated app'
+[[ $status == 1 && $(grep -c '^reclaim' "$FAKE_ROOT/cover-actions") == 0 ]] || fail 'took the front from an unrelated app'
 grep -Fq -- $'--first-chord-restart\t2\t-' "$FAKE_ROOT/table" || fail 'did not report an unmeasurable arm'
 grep -Fq -- $'--covered-picture\t0\tRECORD covered-picture' "$FAKE_ROOT/table" || fail 'did not continue after an unmeasurable arm'
 printf 'PASS cover reactivation only from scratch TextEdit; unmeasurable arms do not stop the run\n'

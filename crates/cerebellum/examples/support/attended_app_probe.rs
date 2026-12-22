@@ -282,21 +282,23 @@ async fn hidden_ruler_baseline<F: Future<Output = Value>>(
         return None;
     }
     let mut before = call("computer.read_state", json!({"target": TARGET})).await;
-    let (mut id, shown) = read_ruler_menu(safe_to_start, call).await.or_else(|| {
+    let (mut id, title_says_shown) = read_ruler_menu(safe_to_start, call).await.or_else(|| {
         eprintln!("UNMEASURABLE: the scratch rich-text document has no uniquely addressable Show Ruler or Hide Ruler menu item");
         None
     })?;
     eprintln!(
         "Scratch ruler before preparation: menu={}, read outcome={}, outline present={}, ruler element={:?}",
-        if shown { "Hide Ruler" } else { "Show Ruler" }, before["outcome"],
+        if title_says_shown { "Hide Ruler" } else { "Show Ruler" }, before["outcome"],
         read_state_outline(&before).is_some(), ruler_element(&before)
     );
-    if shown {
+    // The window decides: TextEdit updates the menu item's title only when the
+    // menu opens, so a new document with a ruler still offers "Show Ruler".
+    if ruler_element(&before).is_some() {
         if !safe_to_start() {
             return None;
         }
-        // Hide any ruler TextEdit opened by default, then sample the window and
-        // find the current Show Ruler element rather than reuse the old menu ID.
+        // Hide the ruler TextEdit opened by default, then read the window and
+        // the menu again rather than reuse the old menu ID.
         let hide = call(
             "computer.press_element",
             json!({"target": TARGET, "element_id": id}),
@@ -305,15 +307,15 @@ async fn hidden_ruler_baseline<F: Future<Output = Value>>(
         tokio::time::sleep(QUIET).await;
         if hide["outcome"] != "completed" || !safe_to_start() {
             eprintln!(
-                "UNMEASURABLE: could not hide the scratch ruler; Hide Ruler reply {}",
+                "UNMEASURABLE: could not hide the scratch ruler; the menu item's reply {}",
                 reply_evidence(&hide)
             );
             return None;
         }
         before = call("computer.read_state", json!({"target": TARGET})).await;
-        let Some((show_id, false)) = read_ruler_menu(safe_to_start, call).await else {
+        let Some((show_id, _)) = read_ruler_menu(safe_to_start, call).await else {
             eprintln!(
-                "UNMEASURABLE: Show Ruler was not available after the scratch ruler was hidden"
+                "UNMEASURABLE: the ruler's menu item was not available after the scratch ruler was hidden"
             );
             return None;
         };
@@ -642,7 +644,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_default_visible_ruler_is_hidden_before_selecting_show_ruler() {
+    async fn a_visible_ruler_is_hidden_first_whatever_the_menu_title_says() {
         let visible =
             json!({"outcome": "completed", "state_text": "el1 window Scratch\nel2 ruler"});
         let hidden = json!({"outcome": "completed", "state_text": "el1 window Scratch"});
@@ -652,7 +654,7 @@ mod tests {
             (
                 "computer.read_state",
                 json!({"target": TARGET, "zoom": "menubar"}),
-                menu("el3 menu item Hide Ruler"),
+                menu("el3 menu item Show Ruler"),
             ),
             (
                 "computer.press_element",

@@ -131,7 +131,7 @@ run_arm() {
                     reactivated=1
                     # Do not take the front away from an unrelated application.
                     if "$cover" --check-front "$scratch_front" </dev/null; then
-                        activate_cover || failed_cover=1
+                        send_cover "reclaim $scratch_front" || failed_cover=1
                     fi
                 fi
             fi
