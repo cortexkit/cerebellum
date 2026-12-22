@@ -40,7 +40,7 @@ const _: () = {
     assert!(SEND_TIMEOUT.as_millis() + 100 <= WAIT.as_millis());
 };
 
-/// The settings reply for a withdrawal that is saved but not settled.
+/// The settings reply for an ability withdrawal that is saved but not settled.
 pub(crate) fn unconfirmed_withdrawal() -> Value {
     json!({"outcome": "save_unconfirmed", "message": ACCESS_IS_OFF})
 }
@@ -56,6 +56,16 @@ pub(crate) fn unconfirmed_rule() -> Value {
     json!({
         "outcome": "save_unconfirmed",
         "message": "The rule is saved. Apple Mail may still finish an email or draft that was already handed to it.",
+    })
+}
+
+/// The `permissions.revoke` reply for a removed rule that is not settled.
+/// Another rule may still allow the same email, so it doesn't say that access
+/// is off.
+pub(crate) fn unconfirmed_rule_removal() -> Value {
+    json!({
+        "outcome": "save_unconfirmed",
+        "message": "The rule is removed. Apple Mail may still finish an email or draft that was already handed to it.",
     })
 }
 
@@ -102,6 +112,9 @@ struct Entry {
     call: watch::Sender<NativeCall>,
     /// What a Send is allowed to do. Saving a draft has no rule scope.
     send: Option<SendHandoff>,
+    /// Allow rules this Send relies on that were removed while it is
+    /// outstanding. Permissions lists them until the call has returned.
+    removed: Mutex<Vec<Rule>>,
 }
 
 /// A token belongs to the blocking Apple Event sender, not the async task
@@ -146,6 +159,7 @@ impl Registry {
             signal,
             call: watch::channel(NativeCall::Outstanding).0,
             send,
+            removed: Mutex::default(),
         });
         let mut agents = self.0.lock().unwrap_or_else(|error| error.into_inner());
         agents.retain(|_, entries| {
@@ -175,6 +189,31 @@ impl Registry {
                 .as_ref()
                 .is_some_and(|send| send.relies_on(rule_id))
         })
+    }
+
+    /// Keep a removed rule for [`Self::removed_rules`] until every outstanding
+    /// Send that relies on it has returned. Returns whether there is one. The
+    /// rule authorizes nothing: sends are only checked against stored rules.
+    pub(crate) fn keep_listed(&self, rule: &Rule) -> bool {
+        let sends = self.for_allow(&rule.rule_id).entries;
+        for send in &sends {
+            let mut removed = send.removed.lock().unwrap_or_else(|e| e.into_inner());
+            removed.push(rule.clone());
+        }
+        !sends.is_empty()
+    }
+
+    /// The removed rules that an outstanding Send relies on. Several Sends can
+    /// name the same rule.
+    pub(crate) fn removed_rules(&self) -> Vec<Rule> {
+        let sends = self.snapshot(None, |_| true).entries;
+        let removed = |send: &Arc<Entry>| {
+            send.removed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+        sends.iter().flat_map(removed).collect()
     }
 
     pub(crate) fn for_rule_save(
@@ -278,5 +317,30 @@ impl Drain {
             }
         }
         Settlement::Unsettled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Approvals drops a message that breaks one of these rules, and the
+    /// person then sees none.
+    #[test]
+    fn every_unconfirmed_message_is_one_that_approvals_passes_on() {
+        let bidirectional = |c: char| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        for reply in [
+            unconfirmed_rule_removal(),
+            unconfirmed_withdrawal(),
+            unconfirmed_rule(),
+        ] {
+            let message = reply["message"].as_str().unwrap();
+            assert!((1..=200).contains(&message.chars().count()), "{message}");
+            assert_eq!(message.trim(), message);
+            let refused = |c: char| {
+                c.is_control() || bidirectional(c) || matches!(c, '\u{2028}' | '\u{2029}')
+            };
+            assert!(!message.contains(refused), "{message}");
+        }
     }
 }

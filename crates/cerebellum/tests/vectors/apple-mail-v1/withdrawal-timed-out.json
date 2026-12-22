@@ -1,6 +1,29 @@
 [
   {
     "request": {
+      "method": "permissions.revoke",
+      "params": {
+        "id": "email_rule_00000000000000000000000000000001"
+      }
+    },
+    "response": {
+      "message": "The rule is removed. Apple Mail may still finish an email or draft that was already handed to it.",
+      "outcome": "save_unconfirmed"
+    }
+  },
+  {
+    "request": {
+      "method": "permissions.revoke",
+      "params": {
+        "id": "email_rule_00000000000000000000000000000001"
+      }
+    },
+    "response": {
+      "outcome": "not_found"
+    }
+  },
+  {
+    "request": {
       "method": "ability_access.revoke",
       "params": {
         "ability": "@cortexkit/ability-mail-drafts",

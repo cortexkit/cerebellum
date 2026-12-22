@@ -214,8 +214,7 @@ async fn an_unsettled_send_is_reported_uncertain_but_never_confirms_the_revoke()
         assert_audit(&f, "uncertain", None).await;
 
         release.send(()).unwrap();
-        let confirmation = crate::grant_revokes::mail_test_feed::revoke(&f.planes, &allow).await;
-        assert_eq!(confirmation["outcome"], "not_found");
+        revoke_allow_from_feed(&f, &allow).await;
         writes(&fake, 1, 0);
         tokio::time::resume();
     }
@@ -320,8 +319,43 @@ async fn a_feed_revoke_that_waited_on_a_timed_out_send_is_confirmed_on_the_next_
         receive(&mut outgoing).await.1["result"]["status"],
         "uncertain"
     );
-    let confirmation = crate::grant_revokes::mail_test_feed::revoke(&f.planes, &allow).await;
-    assert_eq!(confirmation["outcome"], "not_found");
+    revoke_allow_from_feed(&f, &allow).await;
+}
+
+#[tokio::test]
+async fn a_rule_removed_by_the_feed_stays_listed_but_covers_no_new_send() {
+    let (fake, entered, release) = pause_before_event(Send);
+    let f = rig_for(&fake, false);
+    let allow = add(&f, Effect::Allow).await;
+    let rules = &f.planes.management.email_rules;
+    let before = rules.list_for_permissions(Some(AGENT)).await.unwrap();
+    assert_eq!(before.len(), 1);
+    let (_writer, mut outgoing) = start(&f, SEND).await;
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .unwrap();
+    let first = crate::grant_revokes::mail_test_feed::deliver(&f.planes, &allow).await;
+    assert_eq!(first, None);
+    assert_eq!(
+        rules.list_for_permissions(Some(AGENT)).await.unwrap(),
+        before
+    );
+    assert!(rules.list(Some(AGENT)).await.unwrap().is_empty());
+
+    // The same email again has to be approved, which this rig can't ask for.
+    let second = command("send", SEND, "", Some("send-after-removal"));
+    let reply = exchange(&f, raw(CHANNEL, 8, second)).await.1;
+    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+    assert!(!fake.steps().contains(&Send));
+
+    release.send(()).unwrap();
+    revoke_allow_from_feed(&f, &allow).await;
+    assert_eq!(rules.list_for_permissions(Some(AGENT)).await.unwrap(), []);
+    assert_eq!(
+        receive(&mut outgoing).await.1["result"]["status"],
+        "uncertain"
+    );
+    writes(&fake, 1, 0);
 }
 
 #[tokio::test]

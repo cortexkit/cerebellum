@@ -140,6 +140,9 @@ pub(crate) enum DenialCheck {
 pub(crate) enum Removal {
     Removed,
     NotFound,
+    /// Nothing to remove now, but this process removed the rule while a Send
+    /// it allowed was outstanding, so that removal may still be unconfirmed.
+    RemovedEarlier,
     /// A Block rule was kept because the request carried no device check.
     KeptDenial,
 }
@@ -197,6 +200,9 @@ struct State {
     // file. No send may use the primary rules until recovery is durable.
     recovery: Option<Vec<Rule>>,
     reviews: HashMap<String, matching::PendingReview>,
+    /// Ids of the rules removed while a Send they allowed was outstanding. Rule
+    /// ids are never reused, so an id stays true for as long as this process.
+    removed_during_send: HashSet<String>,
 }
 
 pub(crate) struct Store {
@@ -241,6 +247,37 @@ impl Store {
             rows.retain(|row| row.agent_id == agent);
         }
         Ok(rows)
+    }
+
+    /// The rules Permissions lists: the stored ones, and each removed Allow that
+    /// a Send still outstanding relies on. Its removal isn't confirmed yet, so
+    /// the row stays until then, though it no longer allows anything. Kept only
+    /// in memory: no old call is left after a restart.
+    pub(crate) async fn list_for_permissions(
+        &self,
+        agent: Option<&str>,
+    ) -> Result<Vec<Rule>, Error> {
+        // Rules are removed under this lock too, so a rule can't be missed
+        // between leaving the store and being kept.
+        let mut state = self.state.lock().await;
+        let (mut rows, _) = self.storage.load(&mut state, || true)?;
+        for rule in self.handoffs.removed_rules() {
+            if rows.iter().all(|row| row.rule_id != rule.rule_id) {
+                rows.push(rule);
+            }
+        }
+        if let Some(agent) = agent {
+            rows.retain(|row| row.agent_id == agent);
+        }
+        Ok(rows)
+    }
+
+    /// Keep a rule that is no longer stored in Permissions' list for as long as
+    /// a Send it allowed is outstanding.
+    fn keep_listed(&self, state: &mut State, rule: &Rule) {
+        if self.handoffs.keep_listed(rule) {
+            state.removed_during_send.insert(rule.rule_id.clone());
+        }
     }
 
     pub(crate) async fn replacement_effect(
@@ -347,6 +384,7 @@ impl Store {
                 || (saved == Err(AddError::SaveUnconfirmed) && row.effect == Effect::Allow)
             {
                 state.withdraw_reviews(row);
+                self.keep_listed(&mut state, row);
             }
         }
         saved?;
@@ -382,9 +420,14 @@ impl Store {
             // covered was still being handed over. That Send may still be
             // outstanding, so the rule's absence alone confirms nothing.
             let drain = self.handoffs.for_allow(id);
+            let absent = if state.removed_during_send.contains(id) {
+                Removal::RemovedEarlier
+            } else {
+                Removal::NotFound
+            };
             drop(state);
             settle(drain).await?;
-            return Ok(Removal::NotFound);
+            return Ok(absent);
         };
         if rows[index].effect == Effect::Block && check != DenialCheck::Device {
             return Ok(Removal::KeptDenial);
@@ -399,6 +442,7 @@ impl Store {
             || (saved == Err(AddError::SaveUnconfirmed) && removed.effect == Effect::Allow)
         {
             state.withdraw_reviews(&removed);
+            self.keep_listed(&mut state, &removed);
         }
         saved.map_err(AddError::ordinary)?;
         let drain = (removed.effect == Effect::Allow).then(|| self.handoffs.for_allow(id));
