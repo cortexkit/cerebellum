@@ -639,18 +639,20 @@ impl Probe {
             "\nSeveral events at a time, inbox with {count} mails, newest at position 1"
         ))?;
         self.line(stats::header())?;
+        let at = |position: usize| i32::try_from(position).map(Mails::Position);
         for position in [1, 100, 1_000, 5_000, 20_000] {
-            if position <= count {
-                let mails = range(position, position)?;
+            if let (true, Ok(mails)) = (position <= count, at(position)) {
                 self.measure(
-                    &format!("one event: id of the mail at position {position}"),
+                    &format!("the mail at position {position}, named directly: id"),
                     |_| vec![Question::Inbox(mails, MailField::Id)],
                     |values| single_answers(MailField::Id, values),
                 )?;
             }
         }
         let size = count.min(100);
-        let by_position: Vec<_> = (1..=size).map(|at| range(at, at)).collect::<Outcome<_>>()?;
+        let by_position: Vec<_> = (1..=size)
+            .filter_map(|position| at(position).ok())
+            .collect();
         let ids: Vec<_> = self
             .list(range(1, 20)?, 20)?
             .iter()
@@ -676,6 +678,17 @@ impl Probe {
             for threads in [1, 4, 8, 16] {
                 self.ask_in_parallel(what, &questions, threads)?;
             }
+        }
+        for (field, what) in [
+            (MailField::Id, "ids"),
+            (MailField::Received, "dates"),
+            (MailField::To, "To addresses"),
+        ] {
+            self.measure(
+                &format!("every mail at once: {what}"),
+                |_| vec![Question::Inbox(Mails::Every, field)],
+                |values| range_answer(field, &values[0], count),
+            )?;
         }
         Ok(())
     }

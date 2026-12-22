@@ -59,6 +59,9 @@ pub enum MailField {
 pub enum Mails {
     /// Positions in Mail's own order, counted from 1, both included.
     Range(i32, i32),
+    /// One position, named directly instead of as a range.
+    Position(i32),
+    Every,
     Id(i32),
     IdAbove(i32),
     /// Seconds since 1904 in local time, the unit in which Mail reports dates.
@@ -153,6 +156,10 @@ fn mails(selection: Mails) -> Result<Desc, i32> {
             let range = Desc::range(by_position(first)?, by_position(last)?)?;
             Desc::object(MESSAGE, inbox()?, code(b"rang"), range)
         }
+        Mails::Position(position) => {
+            Desc::object(MESSAGE, inbox()?, code(b"indx"), integer(position)?)
+        }
+        Mails::Every => wire::all(inbox()?, MESSAGE),
         Mails::Id(id) => Desc::object(MESSAGE, inbox()?, wire::ID, integer(id)?),
         Mails::IdAbove(id) => where_greater(wire::ID, integer(id)?),
         Mails::ReceivedAfter(date) => {
