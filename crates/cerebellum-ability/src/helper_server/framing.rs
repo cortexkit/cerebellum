@@ -32,7 +32,8 @@ pub(super) fn read_request(
     transport: &mut impl Transport,
     clock: &impl Clock,
     deadline: Option<Instant>,
-) -> io::Result<Request> {
+    _inspect: bool,
+) -> io::Result<Incoming> {
     let mut header = [0; 4];
     read_exact(transport, clock, &mut header, deadline)?;
     let len = u32::from_be_bytes(header) as usize;
@@ -41,7 +42,25 @@ pub(super) fn read_request(
     }
     let mut body = vec![0; len];
     read_exact(transport, clock, &mut body, deadline)?;
-    serde_json::from_slice(&body).map_err(io::Error::other)
+    decode_request(&body, _inspect)
+}
+
+pub(super) enum Incoming {
+    Read(Request),
+    #[cfg(any(organizer_changes_reviewed, test))]
+    Inspect(super::pim_changes::PimChangeRequest),
+}
+
+pub(super) fn decode_request(body: &[u8], _inspect: bool) -> io::Result<Incoming> {
+    let read = serde_json::from_slice(body).map(Incoming::Read);
+    #[cfg(any(organizer_changes_reviewed, test))]
+    if _inspect && read.is_err() {
+        use super::pim_changes::PimChangeRequest;
+        if let Ok(request @ PimChangeRequest::Inspect { .. }) = PimChangeRequest::from_frame(body) {
+            return Ok(Incoming::Inspect(request));
+        }
+    }
+    read.map_err(io::Error::other)
 }
 
 fn read_exact(

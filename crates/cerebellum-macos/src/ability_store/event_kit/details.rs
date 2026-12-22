@@ -1,7 +1,38 @@
-use objc2_event_kit::{EKAlarm, EKCalendarItem, EKParticipant, EKStructuredLocation};
+use objc2_event_kit::{
+    EKAlarm, EKCalendarItem, EKCalendarType, EKParticipant, EKStructuredLocation,
+};
 use objc2_foundation::NSString;
 
 use super::*;
+
+pub struct CalendarDetails {
+    pub reading: CalendarReading,
+    pub source_id: Option<String>,
+    pub allows_changes: bool,
+    pub is_birthday_calendar: bool,
+    pub is_subscribed: bool,
+}
+
+impl Calendar<'_> {
+    fn details(&self) -> CalendarDetails {
+        autoreleasepool(|_| {
+            // SAFETY: the retained calendar and its source stay live while
+            // their public EventKit properties are copied.
+            unsafe {
+                CalendarDetails {
+                    reading: self.reading(),
+                    source_id: self
+                        .calendar
+                        .source()
+                        .map(|source| source.sourceIdentifier().to_string()),
+                    allows_changes: self.calendar.allowsContentModifications(),
+                    is_birthday_calendar: self.calendar.r#type() == EKCalendarType::Birthday,
+                    is_subscribed: self.calendar.isSubscribed(),
+                }
+            }
+        })
+    }
+}
 
 /// A retained occurrence, used on its store worker after the page is chosen.
 pub struct EventOccurrence<'store> {
@@ -10,6 +41,10 @@ pub struct EventOccurrence<'store> {
 }
 
 impl EventCalendar<'_> {
+    pub fn details(&self) -> CalendarDetails {
+        self.0.details()
+    }
+
     pub fn occurrences_for_revision(&self, start_ms: i64, end_ms: i64) -> Vec<EventOccurrence<'_>> {
         autoreleasepool(|_| {
             let store = &self.0.store.0;
@@ -101,6 +136,14 @@ pub struct ReminderDetails {
 
 impl EventStore {
     pub fn reminder_details(&self, id: &str) -> Option<ReminderDetails> {
+        self.read_reminder_details(id, None).flatten()
+    }
+
+    fn read_reminder_details(
+        &self,
+        id: &str,
+        list: Option<&str>,
+    ) -> Option<Option<ReminderDetails>> {
         autoreleasepool(|_| {
             // SAFETY: EventKit looks up an item for a live string, then the
             // downcast checks that the returned calendar item is a reminder.
@@ -109,19 +152,40 @@ impl EventStore {
             // SAFETY: the reminder belongs to this live store and its returned
             // properties are copied before they leave the pool.
             unsafe {
-                let alerts = alerts(&reminder)?;
+                if let Some(list) = list {
+                    let calendar = reminder.calendar()?;
+                    if calendar.calendarIdentifier().to_string() != list {
+                        return None;
+                    }
+                }
+                let Some(alerts) = alerts(&reminder) else {
+                    return Some(None);
+                };
                 let modified_unix_seconds = reminder
                     .lastModifiedDate()
                     .map(|date| date.timeIntervalSince1970());
                 let recurring = reminder.hasRecurrenceRules();
-                Some(ReminderDetails {
+                Some(Some(ReminderDetails {
                     reading: read_reminder(&reminder),
                     modified_unix_seconds,
                     recurring,
                     alerts,
-                })
+                }))
             }
         })
+    }
+}
+
+impl ReminderList<'_> {
+    pub fn details(&self) -> CalendarDetails {
+        self.0.details()
+    }
+
+    /// Outer None is a miss in this list; inner None is an incomplete reading.
+    pub fn reminder_details(&self, id: &str) -> Option<Option<ReminderDetails>> {
+        self.0
+            .store
+            .read_reminder_details(id, Some(&self.reading().identifier))
     }
 }
 

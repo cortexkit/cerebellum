@@ -28,8 +28,8 @@ pub use event_kit::{
 };
 #[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
 pub use event_kit::{
-    AlertReading, EventDetails, EventOccurrence, ParticipantReading, ReminderDetails,
-    StructuredLocationReading,
+    AlertReading, CalendarDetails, EventDetails, EventOccurrence, ParticipantReading,
+    ReminderDetails, StructuredLocationReading,
 };
 
 #[cfg(feature = "ability-pim")]
