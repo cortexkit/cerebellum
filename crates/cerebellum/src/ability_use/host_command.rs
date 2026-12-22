@@ -12,6 +12,8 @@ use super::{audit_identity, refusal, Audit, Call, Failure};
 
 #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 pub(crate) mod mail;
+#[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+use crate::photoshop_export::command as photoshop;
 
 // Spawned tasks do not inherit task-locals. Pass the original arbiter so the
 // worker marks the dispatch witness that the keyed call record observes.
@@ -45,6 +47,22 @@ pub(crate) struct Context {
     pub(crate) test_checks: mail::TestChecks,
 }
 
+#[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+impl Context {
+    /// The permission, the connection, a stop and the call's own time. An error
+    /// is the code to refuse with.
+    pub(crate) fn check_live(&self) -> Result<(), &'static str> {
+        self.check_before_write().map_err(|refusal| refusal.code)?;
+        // Reading the permission can take a while, so the rest comes last.
+        self.check_connected()
+    }
+
+    /// The same without the permission. This reads no file.
+    pub(crate) fn check_connected(&self) -> Result<(), &'static str> {
+        self.check_pre_make().map_err(|refusal| refusal.code)
+    }
+}
+
 #[cfg(any(test, app_commands_test_support))]
 pub(crate) type TestAdapter = Arc<
     dyn Fn(
@@ -67,6 +85,8 @@ pub(crate) enum Outcome {
     SendUncertain,
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     MailRefused(mail::Refusal),
+    #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+    Photoshop(photoshop::Answer),
 }
 
 impl Outcome {
@@ -80,6 +100,8 @@ impl Outcome {
             Self::DraftUncertain | Self::SendUncertain => "uncertain",
             #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::MailRefused(refusal) => refusal.code,
+            #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+            Self::Photoshop(answer) => answer.code(),
         }
     }
 
@@ -112,6 +134,8 @@ impl Outcome {
             ),
             #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::MailRefused(refusal) => (refusal.reply(), true),
+            #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+            Self::Photoshop(answer) => answer.reply(),
         };
         if !recorded {
             reply["recorded"] = json!(false);
@@ -247,8 +271,11 @@ async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {
         match _args {
             CommandArgs::MailCreateDraft(draft) => mail::native_draft(_context, draft).await,
             CommandArgs::MailSend(draft) => mail::native_send(_context, draft).await,
-            CommandArgs::PhotoshopDocuments | CommandArgs::PhotoshopExport(_) => {
-                Outcome::Refused("internal_error")
+            CommandArgs::PhotoshopDocuments => {
+                Outcome::Photoshop(photoshop::native_documents(_context).await)
+            }
+            CommandArgs::PhotoshopExport(export) => {
+                Outcome::Photoshop(photoshop::native_export(_context, export).await)
             }
         }
     }

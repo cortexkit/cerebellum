@@ -16,7 +16,7 @@ use cerebellum_ability::{
 use tokio::sync::mpsc;
 
 mod automations_discovery;
-#[cfg(app_commands_reviewed)]
+#[cfg(any_app_commands_reviewed)]
 mod commands;
 mod native;
 mod packaged;
