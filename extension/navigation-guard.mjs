@@ -1,3 +1,4 @@
+import { commandFailed, commandRefusal } from "./command-errors.mjs";
 import { bounded, Refusal } from "./errors.mjs";
 import { BLOCKED_BY_CLIENT } from "./error-page.mjs";
 
@@ -127,7 +128,7 @@ export class NavigationGuard {
           // A new document can open a popup as soon as it runs. Add its host
           // before continuing the request, not after a commit notification.
           try { await this.popups.include(url.hostname); }
-          catch { scopeFailed = this.failed = true; }
+          catch (error) { scopeFailed = true; this.fail(error); }
         }
         const allow = !this.cancelled && covered && !scopeFailed;
         await this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
@@ -140,8 +141,8 @@ export class NavigationGuard {
           if (this.blocked?.origin === url.origin) this.blocked.approval = approval;
         }
         if (!allow && !url) this.failed = true;
-      })().catch(() => {
-        if (this.sessions.has(source.sessionId) && !this.stopping) this.failed = true;
+      })().catch(error => {
+        if (this.sessions.has(source.sessionId) && !this.stopping) this.fail(error);
       }).finally(() => this.pending.delete(task));
       this.pending.add(task);
     };
@@ -178,8 +179,14 @@ export class NavigationGuard {
     else this.blocked ??= block;
   }
 
-  send(target, method, params = {}) {
-    return bounded(this.chrome.debugger.sendCommand(target, method, params), "cancel");
+  fail(error) {
+    this.failed = true;
+    this.failure ??= error;
+  }
+
+  async send(target, method, params = {}) {
+    try { return await bounded(this.chrome.debugger.sendCommand(target, method, params), "cancel"); }
+    catch (error) { throw commandFailed(method, error); }
   }
 
   async arm(target) {
@@ -190,8 +197,8 @@ export class NavigationGuard {
       }));
     }
     try { await this.sessions.get(target.sessionId); }
-    catch {
-      if (this.sessions.has(target.sessionId)) this.failed = true;
+    catch (error) {
+      if (this.sessions.has(target.sessionId)) this.fail(error);
       this.check();
     }
   }
@@ -200,7 +207,7 @@ export class NavigationGuard {
 
   check(navigationDispatched = false) {
     if (this.stopped) throw new NavigationBlock(this.blocked ?? this.grantedBlocked, navigationDispatched);
-    if (this.failed) throw new Refusal("cdp_error");
+    if (this.failed) throw commandRefusal(this.failure);
   }
 
   async drain() {
@@ -219,7 +226,7 @@ export class NavigationGuard {
         await enabling.catch(() => {});
         if (!this.sessions.has(sessionId)) return;
         try { await this.send(sessionId ? { tabId: this.tabId, sessionId } : { tabId: this.tabId }, "Fetch.disable"); }
-        catch { if (this.sessions.has(sessionId)) this.failed = true; }
+        catch (error) { if (this.sessions.has(sessionId)) this.fail(error); }
       }));
       await this.drain();
     })();

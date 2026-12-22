@@ -1911,6 +1911,21 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_chrome_command_is_named_with_chromes_message() {
+        let reply = decoded(json!({
+            "browser":"user","outcome":"refused","reason":"cdp_error","input_dispatched":false,
+            "detail":{"method":"DOM.getContentQuads","code":-32000,"message":"No node with given id found"},
+            "remedy":"Take a fresh snapshot, then try again."
+        }));
+        let text = texts(&reply).join("\n");
+        assert!(
+            text.contains("Chrome rejected DOM.getContentQuads: No node with given id found."),
+            "{text}"
+        );
+        assert!(text.contains("Take a fresh snapshot"), "{text}");
+    }
+
+    #[test]
     fn user_browser_status_names_connection_and_available_tabs() {
         let connected = decoded(json!({
             "browser":"user",

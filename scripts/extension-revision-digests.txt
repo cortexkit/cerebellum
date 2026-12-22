@@ -2,4 +2,4 @@
 # the files Chrome runs. scripts/extension-revision-check.sh compares them and
 # prints the line to add or replace. Keep the lines of earlier revisions.
 38 8d91163b238e3cdfd4e531912a01a57a93b8a3701182520672f87222250f5a8a
-39 17baa55bc50ac5d01247116921e39131f8c106cfe4a2084677fd6c898eb19fc9
+39 085e890730cba5d5b384a857f71ba491d3c7a2b88bd986d7f74d6678131883c7

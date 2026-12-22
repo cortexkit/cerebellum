@@ -1,3 +1,4 @@
+import { commandRefusal, debuggerError } from "./command-errors.mjs";
 import { observerUnavailable } from "./epochs.mjs";
 import { bounded, DEADLINES, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
@@ -23,13 +24,12 @@ const HISTORY_LOAD_MS = 250;
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
 
-// chrome.debugger.sendCommand rejects with an Error whose message is Chrome's
-// CDP error object serialized as JSON, for example
-// {"code":-32000,"message":"DOM agent hasn't been enabled"}. Relay only that
-// code and its fixed protocol message, so cerebellum can say which command
-// failed and why. Chrome's optional `data` field is dropped, and any other
-// rejection, or a message that is long or multi-line, keeps the generic text.
-const MAX_CDP_ERROR_MESSAGE = 200;
+// How long an attachment with emulated focus waits for the next plan of its
+// call, and how long the plans of one call may keep it. Cerebellum ends it
+// itself; these only bound a call that stopped without saying so.
+const FOCUS_HOLD_IDLE_MS = 2000;
+const FOCUS_HOLD_TOTAL_MS = 20000;
+const focusLost = () => new Refusal("fresh_read_required", "The page lost the focus it was given for this action, so nothing more was sent. Take a fresh read and try again.");
 
 // The release a press or key-down owes, keyed by the button or key it holds,
 // or null for any other command.
@@ -73,30 +73,21 @@ function isFocusTraversalPair(down, up) {
     && isTab(down.params) && isTab(up.params);
 }
 
-export function debuggerError(error) {
-  try {
-    const cdp = JSON.parse(error?.message);
-    if (Number.isSafeInteger(cdp?.code) && typeof cdp.message === "string" && cdp.message.length <= MAX_CDP_ERROR_MESSAGE && !/[\u0000-\u001f\u007f]/.test(cdp.message)) {
-      return { code: cdp.code, message: cdp.message };
-    }
-  } catch { /* Not a CDP error object. */ }
-  return { code: Number.isInteger(error?.code) ? error.code : -32000, message: "Chrome debugger command failed" };
-}
-
 export function validatePlan(plan) {
-  if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard"]) || plan.version !== 2) throw new Refusal("invalid_plan", "update cerebellum and the Alfonso extension together");
+  if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold"]) || plan.version !== 2) throw new Refusal("invalid_plan", "update cerebellum and the Alfonso extension together");
   const fields = {
     status: ["version", "action"], close: ["version", "action"],
     open_tab: ["version", "action", "url", "opener_tab"], claim_tab: ["version", "action", "tab"],
-    release_tab: ["version", "action", "tab"],
+    release_tab: ["version", "action", "tab"], release_focus: ["version", "action", "tab"],
     present: ["version", "action", "tab"],
-    cdp: ["version", "action", "tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard"],
+    cdp: ["version", "action", "tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold"],
   }[plan.action];
   if (!fields || !closed(plan, fields)) throw new Refusal("invalid_plan", "use a supported extension action");
-  if (["claim_tab", "present", "cdp"].includes(plan.action) && typeof plan.tab !== "string") throw new Refusal("invalid_plan");
+  if (["claim_tab", "present", "release_focus", "cdp"].includes(plan.action) && typeof plan.tab !== "string") throw new Refusal("invalid_plan");
   if (plan.action === "release_tab" && (typeof plan.tab !== "string" || !plan.tab)) throw new Refusal("invalid_plan");
   if ("url" in plan && typeof plan.url !== "string" || "opener_tab" in plan && typeof plan.opener_tab !== "string") throw new Refusal("invalid_plan");
   if (plan.action === "cdp") {
+    if ("focus_hold" in plan && !["begin", "keep", "end"].includes(plan.focus_hold)) throw new Refusal("invalid_plan");
     if (!Array.isArray(plan.commands) || !plan.commands.length || plan.commands.length > 256) throw new Refusal("invalid_plan");
     for (const [index, command] of plan.commands.entries()) {
       // Chrome can expose an empty loader before a document commits. Preserve
@@ -157,6 +148,7 @@ export class Agent {
     this.popupNavigationRules = new PopupNavigationRules(chrome, undefined, members => this.observeGroupMembers(members));
     this.popupFlags = new Set();
     this.pendingAttaches = new Set();
+    this.focusHolds = new Map();
   }
 
   connect(epoch) {
@@ -543,11 +535,17 @@ export class Agent {
         state.tabId = tabId;
         state.tabRecord = record;
         this.releaseTarget(state);
+        await this.endFocus(tabId);
       } else if (plan.action === "cdp") {
         const { tabId, record } = await this.tabs.resolve(plan.tab);
         state.tabId = tabId;
         state.tabRecord = record;
         await this.guard(state);
+        if (["keep", "end"].includes(plan.focus_hold)) {
+          this.adoptFocus(state);
+          return state;
+        }
+        await this.endFocus(tabId);
         if (this.pendingAttaches.size) throw new Refusal("debugger_busy", "wait for debugger cleanup, then read again");
         state.attachSettled = false;
         // Attach is not dispatch: none of the plan's commands run here.
@@ -577,11 +575,69 @@ export class Agent {
       return state;
     } catch (error) {
       state.cancelled = true;
+      if (plan.focus_hold && state.tabId !== undefined) await this.endFocus(state.tabId);
       try { await this.detach(state); } catch { /* Cleanup is unconfirmed; retain the state for disconnect cleanup. */ }
       error.detached = state.attachSettled !== false && !state.attached;
       if (error.detached) this.active.delete(state);
       throw error;
     }
+  }
+
+  // Chrome ends focus emulation with the attachment. A background page then
+  // loses focus and gets it again with the next plan, and many pages reload
+  // their data each time. The plans of one click or typing call therefore
+  // share an attachment: "begin" starts it, "keep" continues it and "end" is
+  // its last plan. Everything else a plan set up is still undone after it.
+  keepsFocus(state) {
+    return ["begin", "keep"].includes(state.plan.focus_hold) && state.completed && state.attached && !state.cancelled
+      && !state.held?.size && this.connectionEpoch === state.epoch && this.claims.get(state.tabId) === state.route
+      && this.tabs.tabs.get(state.tabId) === state.tabRecord;
+  }
+
+  async parkFocus(state) {
+    state.navigationNetwork?.close();
+    // A page opened between two plans is not this plan's popup.
+    state.popupAttributionEnded = true;
+    try {
+      await state.navigationGuard?.finish();
+      await state.navigationGuard?.close();
+    } catch { return this.detach(state); }
+    this.epochs.endAction(state.inputAction);
+    const left = (state.focusHeldSince ??= performance.now()) + FOCUS_HOLD_TOTAL_MS - performance.now();
+    if (!this.keepsFocus(state) || left <= 0) return this.detach(state);
+    // The state stays in `active`, so everything that stops a running plan on
+    // this tab also ends the hold.
+    this.focusHolds.set(state.tabId, state);
+    state.focusTimer = setTimeout(() => { void this.endFocus(state.tabId); }, Math.min(FOCUS_HOLD_IDLE_MS, left));
+  }
+
+  adoptFocus(state) {
+    const held = this.focusHolds.get(state.tabId);
+    if (!held || held.cancelled || !held.attached || held.detaching || held.epoch !== state.epoch
+        || held.route !== state.route || held.tabRecord !== state.tabRecord) throw focusLost();
+    this.forgetFocus(held);
+    held.attached = false;
+    state.attached = true;
+    state.focusHeldSince = held.focusHeldSince;
+    state.frames = held.frames;
+    state.frames?.continueWith(() => this.guard(state));
+    state.inputAction = this.epochs.beginAction(state.tabId);
+  }
+
+  forgetFocus(held) {
+    clearTimeout(held.focusTimer);
+    if (this.focusHolds.get(held.tabId) !== held) return;
+    this.focusHolds.delete(held.tabId);
+    this.active.delete(held);
+  }
+
+  async endFocus(tabId) {
+    const held = this.focusHolds.get(tabId);
+    if (!held) return;
+    held.cancelled = true;
+    // If Chrome keeps the attachment, the next attach takes back our own.
+    try { await this.detach(held); } catch { /* Nothing of the plan still runs. */ }
+    finally { this.forgetFocus(held); }
   }
 
   async attach(state) {
@@ -651,6 +707,7 @@ export class Agent {
             state.attached = false;
             state.frames?.close();
             this.epochs.endAction(state.inputAction);
+            this.forgetFocus(state);
             if (state.cancelled) this.active.delete(state);
             return state.navigationGuard?.close();
           });
@@ -784,6 +841,10 @@ export class Agent {
   }
 
   async finish(state) {
+    if (this.keepsFocus(state)) {
+      try { await this.parkFocus(state); } finally { if (!state.attached) this.active.delete(state); }
+      return;
+    }
     try { await this.detach(state); } finally {
       if (!state.attached) this.active.delete(state);
     }
@@ -851,6 +912,12 @@ export class Agent {
       }
       return { tabs: visible, connection_epoch: state.epoch };
     }
+    if (p.action === "release_focus") {
+      for (const held of [...this.focusHolds.values()]) {
+        if (held.route === state.route && held.plan.tab === p.tab) await this.endFocus(held.tabId);
+      }
+      return { tab: p.tab, connection_epoch: state.epoch };
+    }
     if (p.action === "close") {
       await this.release(state.route);
       return { connection_epoch: state.epoch };
@@ -891,7 +958,9 @@ export class Agent {
       if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
       return { tab: tab.handle, interaction_epoch: this.epochs.record(tab.tabId).epoch, connection_epoch: state.epoch };
     }
-    return this.executeCommands(state);
+    const result = await this.executeCommands(state);
+    state.completed = true;
+    return result;
   }
 
   async executeCommands(state) {
@@ -962,12 +1031,14 @@ export class Agent {
       state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
       await popups.arm();
       await state.frames.guardNavigations(state.navigationGuard);
-      state.navigationNetwork = watchNetwork(this.chrome, root, true);
+      // The first plan of a call exists to see what the page does when it gets
+      // focus. A single request it starts then is what the wait is for.
+      state.navigationNetwork = watchNetwork(this.chrome, root, true, state.plan.focus_hold === "begin" ? 0 : 1);
       await state.navigationNetwork.ready();
       state.navigationGuard.check();
     } catch (error) {
       if (error instanceof Refusal) throw error;
-      throw new Refusal("cdp_error");
+      throw commandRefusal(error);
     }
   }
 
@@ -1022,7 +1093,7 @@ export class Agent {
     let errorPage;
     let previousCapture;
     if (state.plan.commands.some(command => command.frame_id || ["Page.getFrameTree", "DOM.getNodeForLocation", FRAME_RECTS_METHOD].includes(command.method))) {
-      state.frames = new Frames(this.chrome, state, () => this.guard(state), this.peers);
+      state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
       await state.frames.start();
     }
     let readObservation = null;

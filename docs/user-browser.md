@@ -255,7 +255,8 @@ Use an unpacked extension for development. Branded Chrome 137 and later ignores
 
 `status` reports the revision of the Alfonso extension Chrome is running. An older
 extension can support some actions but not others. For example, returning a single tab
-requires revision 36, while input and navigation require revision 38. If an
+requires revision 36, while input and navigation require revision 38. From revision 39,
+a click or typing also works on a page that reloads its data whenever it gets focus. If an
 action reports `extension_outdated` or `extension_newer`, install the extension
 that came with this build and reload it in `chrome://extensions`.
 

@@ -1,3 +1,4 @@
+import { commandFailed } from "./command-errors.mjs";
 import { bounded, Refusal } from "./errors.mjs";
 
 const frameUrl = frame => frame.url + (frame.urlFragment && !frame.url.includes("#") ? frame.urlFragment : "");
@@ -56,10 +57,10 @@ export class Frames {
       if (params.targetInfo.type !== "iframe") return;
       const session = { tabId: state.tabId, sessionId: params.sessionId };
       this.sessions.set(params.targetInfo.targetId, session);
-      const pending = this.configureChild(session, params.waitingForDebugger).catch(() => {
+      const pending = this.configureChild(session, params.waitingForDebugger).catch(error => {
         if (this.sessions.get(params.targetInfo.targetId) !== session) return;
         this.failures.add(params.targetInfo.targetId);
-        if (this.navigationGuard && !this.navigationGuard.stopping) this.navigationGuard.failed = true;
+        if (this.navigationGuard && !this.navigationGuard.stopping) this.navigationGuard.fail(error);
       }).finally(() => this.pending.delete(pending));
       this.pending.add(pending);
     };
@@ -68,7 +69,8 @@ export class Frames {
 
   async send(target, method, params = {}) {
     await this.guard();
-    return bounded(this.chrome.debugger.sendCommand(target, method, params), "reply");
+    try { return await bounded(this.chrome.debugger.sendCommand(target, method, params), "reply"); }
+    catch (error) { throw commandFailed(method, error); }
   }
 
   async autoAttach(target) {
@@ -92,6 +94,13 @@ export class Frames {
     await Promise.all([...this.sessions.values()].map(target => this.configureChild(target, false)));
     while (this.pending.size) await Promise.all([...this.pending]);
     guard.check();
+  }
+
+  // Another plan continues on the same attachment. Chrome doesn't announce its
+  // child sessions a second time, so the sessions found so far stay.
+  continueWith(guard) {
+    this.guard = guard;
+    this.navigationGuard = undefined;
   }
 
   async start() { await this.autoAttach({ tabId: this.state.tabId }); }
