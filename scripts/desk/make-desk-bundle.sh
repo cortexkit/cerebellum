@@ -1,9 +1,17 @@
 #!/bin/bash
 # Build and sign a self-contained bundle on an Apple silicon Mac. This script
 # doesn't launch any of the programs it builds.
+#
+# With only --build it compiles into target/ and signs nothing, for a Mac
+# without the signing identity. --sign then packs what was compiled there.
 set -euo pipefail
+build=1
+case ${1:-} in
+    --build) build=only; shift; set -- none "$PWD/unused" ;;
+    --sign) build=; shift ;;
+esac
 if [[ $# != 2 || -z $1 || -z $2 ]]; then
-    printf 'usage: make-desk-bundle.sh <signing identity> <new output directory>\n' >&2
+    printf 'usage: make-desk-bundle.sh [--sign] <signing identity> <new output directory>\n       make-desk-bundle.sh --build\n' >&2
     exit 2
 fi
 if [[ $(uname -s) != Darwin ]]; then
@@ -26,8 +34,13 @@ if ! grep -Fxq "export CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION=\"$CEREBEL
     exit 2
 fi
 export CARGO_TARGET_DIR=$PWD/target
-cargo build --locked -p cerebellum --features desk-probe --bin ck-cerebellum --example app_use_desk_probe
-cargo build --locked -p cerebellum-macos --features desk-probe --example disclaim_launch --example desk_cover_window
+# The desk check measures times, so its code runs optimized like a release.
+export CARGO_PROFILE_DEV_OPT_LEVEL=2 CARGO_PROFILE_DEV_DEBUG=0
+if [[ -n $build ]]; then
+    cargo build --locked -p cerebellum --features desk-probe --bin ck-cerebellum --example app_use_desk_probe
+    cargo build --locked -p cerebellum-macos --features desk-probe --example disclaim_launch --example desk_cover_window
+fi
+if [[ $build == only ]]; then exit 0; fi
 
 umask 077
 mkdir -m 700 "$out"
