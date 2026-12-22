@@ -133,6 +133,33 @@ actions. If you interact with or activate a controlled tab, an old snapshot can
 no longer authorize input: the Fonso must read again. A worker reconnect also
 invalidates old snapshots; commands are never replayed.
 
+### When an action can't be confirmed
+
+Sometimes a click, key press or typing was sent, but its effect can't be
+confirmed. This happens, for example, when the page replaces an embedded frame
+during the click. The reply then says `outcome_unknown`, and the action must not
+simply be repeated. Browser and Computer Use reads the page once and adds it to
+that reply, so the Fonso can see what the page shows now. This read doesn't prove
+that the action worked, and the outcome stays `outcome_unknown`.
+
+The read uses only the site permissions the action already had. It sends no
+input, shows no permission card and doesn't bring Chrome to the front.
+Unapproved embedded sites are named, not shown. The Fonso can act on the controls
+listed there; controls from the older snapshot stay refused if the page changed.
+
+The reply has no page when:
+
+- you used the tab after the Fonso's last snapshot
+- the guard blocked a page from loading
+- the tab was returned, moved out of the group or closed, or the extension
+  reconnected
+- the action was cancelled or its time was nearly up
+- the page now shows a site that isn't approved
+- the action opened a link in a new tab that didn't load
+- the read failed or took longer than two seconds
+
+The Fonso then needs a new snapshot before it decides what to do.
+
 ## Sign-in and confirmation
 
 When a handed tab's page displays a credential prompt, reads and action replies

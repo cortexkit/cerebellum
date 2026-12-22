@@ -163,7 +163,11 @@ async fn native_option_error_after_dispatch_keeps_the_result_unknown() {
     let (fixture, reply) = selection_with_cdp_error(input::NATIVE_SELECT_METHOD).await;
     assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
     assert_eq!(reply["input_dispatched"], true, "{reply}");
-    assert_eq!(reply["state_text"], "Sent, but not confirmed. Read the state before you try again; trying again may do it twice.\n", "{reply}");
+    assert_eq!(
+        reply["state_text"],
+        "Sent, but not confirmed (see the page below).\nNo change seen since the last read.\n",
+        "{reply}"
+    );
     assert_selection_journal(&fixture, "outcome_unknown", true).await;
 }
 

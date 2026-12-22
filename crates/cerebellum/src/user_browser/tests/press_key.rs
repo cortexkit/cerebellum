@@ -188,7 +188,7 @@ async fn keyboard_input_without_focus_readback_is_sent_but_not_confirmed() {
             reply["remedy"]
                 .as_str()
                 .unwrap()
-                .starts_with("Sent, but not confirmed. Keyboard input may have gone elsewhere."),
+                .contains("Sent, but not confirmed. Keyboard input may have gone elsewhere."),
             "{reply}"
         );
     }

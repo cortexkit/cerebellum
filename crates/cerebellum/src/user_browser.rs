@@ -188,6 +188,17 @@ impl UserExecution {
         state.quarantined |= state.in_flight;
     }
 
+    /// Wait until no plan of this call is left in the extension.
+    async fn idle(&self) {
+        loop {
+            let done = self.done.notified();
+            if !self.state.lock().unwrap().in_flight {
+                return;
+            }
+            done.await;
+        }
+    }
+
     pub(super) fn stopped(&self) -> bool {
         self.state.lock().unwrap().stopped
     }
@@ -4510,6 +4521,7 @@ mod scroll;
 use scroll::{device_pixels_per_css_pixel, scroll};
 mod settle;
 mod typing;
+mod unconfirmed_read;
 mod website_offer;
 
 #[cfg(test)]
