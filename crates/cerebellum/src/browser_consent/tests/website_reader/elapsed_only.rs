@@ -545,6 +545,48 @@ async fn an_always_answer_stamped_in_the_future_still_grants_nothing() {
     fixture.feed(vec![record]).await;
     assert!(fixture.rows().is_empty());
     assert!(!reads_first(&fixture));
+    assert_eq!(fixture.effect("ahead"), Some(WebsiteEffect::NotApplied));
+}
+
+/// An Always answer can't have been given before its card was requested. A
+/// stamp that says so needs an elapsed reading showing that the answer came
+/// after the request and the wall clock was set back in between.
+#[tokio::test]
+async fn an_always_answer_stamped_before_its_request_needs_proof_of_a_clock_change() {
+    for choice in [OriginAlways, AllSitesAlways] {
+        for (stamp, reading, granted) in [
+            (ASKED, None, true),
+            (ASKED - 1, None, false),
+            // This reading is from before the request, so it proves nothing.
+            (ASKED - 1, Some(MINUTE - 1), false),
+            (ASKED - 1, Some(2 * MINUTE), true),
+        ] {
+            let case = format!("{choice:?} stamped {stamp}, accepted {reading:?}");
+            // The card is requested at `ASKED`, one elapsed minute in.
+            let fixture = filed(choice).await;
+            fixture.uptime.advance_ms(MINUTE);
+            fixture
+                .clock
+                .set_ms_for_test(if reading == Some(2 * MINUTE) {
+                    stamp
+                } else {
+                    ASKED + MINUTE
+                });
+            let record = match reading {
+                Some(reading) => accepted("ahead", choice, stamp, reading),
+                None => answer("ahead", choice, stamp),
+            };
+            fixture.feed(vec![record]).await;
+            assert_eq!(fixture.rows().len(), usize::from(granted), "{case}");
+            if !granted {
+                assert_eq!(
+                    fixture.effect("ahead"),
+                    Some(WebsiteEffect::NotApplied),
+                    "{case}"
+                );
+            }
+        }
+    }
 }
 
 /// Deliver the answer on the first page, then advance both clocks while the
