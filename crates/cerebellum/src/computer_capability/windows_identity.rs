@@ -1,5 +1,6 @@
 use super::{operator_apps, target_resolution::names_in_part};
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
+use cerebellum_ability::label::{app_description_or_identity, app_name_or_identity};
 use cerebellum_computer::platform::{
     windows::identity::{
         exact_process_identity, identity_inventory, live_identity, package_requirement,
@@ -236,10 +237,30 @@ pub(crate) fn grant_for_pid(pid: u32) -> Option<ProcessGrant> {
     (!blocked(&identity)).then(|| identity.grant(pid))
 }
 
+/// The application's name and what an approval covers, as shown to the person.
 pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
+    Some(shown_description(&read(grant).ok()?))
+}
+
+/// The same with the name exactly as the application gives it. A check that
+/// must recognise a name would miss one in the part that is cut for showing.
+pub(crate) fn name_to_check(grant: &ProcessGrant) -> Option<String> {
     let identity = read(grant).ok()?;
+    Some(describe(&identity, &identity.display_name))
+}
+
+fn shown_description(identity: &LiveIdentity) -> String {
+    let subject = identity.principal.to_string();
+    // Cut the name before the facts are joined to it: the program chose the
+    // name, and a long one would push away what the person decides on.
+    let name = app_name_or_identity(&identity.display_name, &subject);
+    app_description_or_identity(&describe(identity, &name), &subject)
+}
+
+/// `name` joined with the facts about this program that an approval binds.
+fn describe(identity: &LiveIdentity, name: &str) -> String {
     if identity.session_writable {
-        return Some(identity.display_name);
+        return name.to_owned();
     }
     if let Some(package) = &identity.package {
         // The approval question names the app and who published it; the
@@ -250,30 +271,24 @@ pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
         } else {
             &package.publisher_display_name
         };
-        return Some(format!(
-            "{} (published by {publisher})",
-            identity.display_name
-        ));
+        return format!("{name} (published by {publisher})");
     }
-    Some(match identity.principal {
+    match &identity.principal {
         Principal::Signed {
             cn,
             organization,
             program,
             ..
         } => {
-            let subject = [cn, organization]
+            let subject = [cn.as_str(), organization.as_str()]
                 .into_iter()
                 .filter(|name| !name.is_empty())
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!(
-                "{} (any program this publisher, {}, signs as {})",
-                identity.display_name, subject, program
-            )
+            format!("{name} (any program this publisher, {subject}, signs as {program})")
         }
-        _ => identity.display_name,
-    })
+        _ => name.to_owned(),
+    }
 }
 
 pub(crate) struct RunningCode(pub(crate) ProcessGrant);
@@ -347,6 +362,7 @@ fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppIdentityUnrea
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cerebellum_computer::platform::windows::identity::PackagePublisher;
 
     fn fixture(pid: u32, root: u8, original: &str, display: &str) -> RunningIdentity {
         RunningIdentity {
@@ -368,6 +384,32 @@ mod tests {
                 package: None,
             },
         }
+    }
+
+    #[test]
+    fn a_long_name_is_cut_before_the_publisher_is_added() {
+        let mut app = fixture(1, 1, "one.exe", &format!("{} Alfonso", "x".repeat(300))).identity;
+        let cut = format!("{}…", "x".repeat(117));
+        assert_eq!(
+            shown_description(&app),
+            format!("{cut} (any program this publisher, Publisher, CortexKit, signs as one.exe)")
+        );
+        app.package = Some(PackagePublisher {
+            publisher: "CN=Publisher".into(),
+            publisher_display_name: "Publisher".into(),
+            signature_kind: 3,
+        });
+        assert_eq!(
+            shown_description(&app),
+            format!("{cut} (published by Publisher)")
+        );
+        // The check for the person's own apps still reads the whole name.
+        assert!(operator_apps::title_names_operator_app(&describe(
+            &app,
+            &app.display_name
+        )));
+        app.session_writable = true;
+        assert_eq!(shown_description(&app), cut);
     }
 
     #[test]

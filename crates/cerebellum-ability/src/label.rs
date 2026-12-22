@@ -95,8 +95,9 @@ fn one_line(text: &str) -> String {
 
 /// The name an application chose for itself, safe to show to a person or put
 /// in a reply: one line of at most [`MAX_APP_NAME_BYTES`], without control,
-/// invisible or text-direction characters. `None` when nothing visible is
-/// left, so a caller can go on to the next name it has.
+/// invisible or text-direction characters. A name that was cut ends with "…",
+/// which counts towards the limit. `None` when nothing visible is left, so a
+/// caller can go on to the next name it has.
 ///
 /// Letters of every script stay, right-to-left ones included; only the
 /// characters that could reorder or hide the text around the name go. Clean
@@ -106,7 +107,12 @@ fn one_line(text: &str) -> String {
 /// This is for showing only. A check that must recognise a name reads the
 /// name as the application gave it.
 pub fn clean_app_name(name: &str) -> Option<String> {
-    clean_app_description(name).map(|line| cut_label(&line, MAX_APP_NAME_BYTES).to_owned())
+    clean_app_description(name).map(|line| {
+        if line.len() <= MAX_APP_NAME_BYTES {
+            return line;
+        }
+        format!("{}…", cut_label(&line, MAX_APP_NAME_BYTES - "…".len()))
+    })
 }
 
 /// [`clean_app_name`], or the application's identity when nothing visible is
@@ -117,9 +123,10 @@ pub fn app_name_or_identity(name: &str, identity: &str) -> String {
         .unwrap_or_else(|| identity.to_owned())
 }
 
-/// The same for a description that already joins the application's name with
-/// facts about it, such as who published it. It is cleaned the same way but
-/// never cut, because the facts at its end are what the person decides on.
+/// The same for a description that already joins the application's name, itself
+/// from [`clean_app_name`], with facts about it, such as who published it. It is
+/// cleaned the same way but never cut, because the facts at its end are what
+/// the person decides on.
 pub fn app_description_or_identity(description: &str, identity: &str) -> String {
     clean_app_description(description)
         .or_else(|| clean_app_description(identity))
@@ -269,8 +276,14 @@ mod tests {
             let cleaned = clean_app_name(&name).unwrap();
             assert!(cleaned.len() <= MAX_APP_NAME_BYTES);
             assert!(cleaned.len() > MAX_APP_NAME_BYTES - 5);
+            assert!(cleaned.ends_with('…') && !cleaned.ends_with(" …"));
             assert!(is_label(&format!("Use {cleaned} for 30 minutes")));
+            // Cleaning a name twice changes nothing.
+            assert_eq!(clean_app_name(&cleaned).as_ref(), Some(&cleaned));
         }
+        // A name that just fits is not marked as cut.
+        let fits = "x".repeat(MAX_APP_NAME_BYTES);
+        assert_eq!(clean_app_name(&fits), Some(fits));
     }
 
     #[test]

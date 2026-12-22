@@ -1545,17 +1545,15 @@ fn an_application_name_is_shown_as_one_visible_line() {
         assert!(!remedy.contains(char::is_control), "{remedy:?}");
         assert!(remedy.contains(&format!("window of {shown} than")));
     }
-    #[cfg(not(windows))]
-    {
-        let long: &'static str = Box::leak("Notes ".repeat(100).into_boxed_str());
-        let management = ManagementPlane::new(Arc::new(Arc::new(TwoSources::new(
-            long,
-            Ok(Some("Listed")),
-        ))));
-        let name = management.application_name(&TwoSources::grant());
-        assert!(name.len() <= cerebellum_ability::label::MAX_APP_NAME_BYTES);
-        assert!(name.starts_with("Notes Notes"));
-    }
+    let long: &'static str = Box::leak("Notes ".repeat(100).into_boxed_str());
+    let management = ManagementPlane::new(Arc::new(Arc::new(TwoSources::new(
+        long,
+        Ok(Some("Listed")),
+    ))));
+    let name = management.application_name(&TwoSources::grant());
+    assert!(name.len() <= cerebellum_ability::label::MAX_APP_NAME_BYTES);
+    assert!(name.starts_with("Notes Notes"));
+    assert!(name.ends_with('…'), "{name}");
 }
 
 #[tokio::test]

@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cerebellum_ability::label::{clean_app_description, clean_app_name};
+use cerebellum_ability::label::clean_app_name;
 use cerebellum_computer::app_state::session::AppStateSessions;
 use cerebellum_computer::platform::{ProcessGrant, TargetCandidate, TargetResolution};
 use serde_json::{json, Value};
@@ -182,6 +182,14 @@ pub trait TargetResolver: Send + Sync {
     /// [`ManagementPlane::application_name`], which cleans it.
     fn display_name(&self, _grant: &ProcessGrant) -> Option<String> {
         None
+    }
+
+    /// [`Self::display_name`] ready to show: cleaned, and cut if it is long. A
+    /// platform that names facts the approval covers after the name, such as the
+    /// publisher, adds them here once the name is cut.
+    fn shown_name(&self, grant: &ProcessGrant) -> Option<String> {
+        self.display_name(grant)
+            .and_then(|name| clean_app_name(&name))
     }
 
     /// The name the window server lists for the resolved process, where that
@@ -484,6 +492,13 @@ impl TargetResolver for PlatformResolver {
 
     #[cfg(windows)]
     fn display_name(&self, grant: &ProcessGrant) -> Option<String> {
+        Self::HAS_APP_IDENTITY_READER
+            .then(|| crate::computer_capability::windows_identity::name_to_check(grant))
+            .flatten()
+    }
+
+    #[cfg(windows)]
+    fn shown_name(&self, grant: &ProcessGrant) -> Option<String> {
         Self::HAS_APP_IDENTITY_READER
             .then(|| crate::computer_capability::windows_identity::consent_name(grant))
             .flatten()
@@ -1116,23 +1131,13 @@ impl ManagementPlane {
     /// one visible line. A check that must recognise a name uses
     /// [`Self::names_to_check`] instead.
     pub fn application_name(&self, grant: &ProcessGrant) -> String {
-        let clean = |name: &str| {
-            if cfg!(windows) {
-                // The Windows resolver answers the name together with the
-                // publisher the approval covers, which must not be cut off.
-                clean_app_description(name)
-            } else {
-                clean_app_name(name)
-            }
-        };
         self.resolver
-            .display_name(grant)
-            .and_then(|name| clean(&name))
+            .shown_name(grant)
             .or_else(|| {
                 self.listed_name_to_check(grant)
-                    .and_then(|name| clean(&name))
+                    .and_then(|name| clean_app_name(&name))
             })
-            .or_else(|| clean(&grant.bundle_identity))
+            .or_else(|| clean_app_name(&grant.bundle_identity))
             .unwrap_or_else(|| grant.bundle_identity.clone())
     }
 
