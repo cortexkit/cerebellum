@@ -739,8 +739,27 @@ pub(crate) enum SessionAdmission {
     /// The session's process is no longer the one answering to its bundle
     /// identity, so its ids and images name nothing.
     Gone,
-    /// The grant was refused; the reply says why.
+    /// The grant was refused, or the application's identity could not be
+    /// read; the reply says why.
     Refused(Value),
+}
+
+/// The resolved process when it is the one a session read, or how the
+/// admission ends without it.
+fn session_process(
+    resolved: Result<ProcessGrant, Value>,
+    same_process: impl Fn(&ProcessGrant) -> bool,
+) -> Result<ProcessGrant, SessionAdmission> {
+    match resolved {
+        Ok(grant) if same_process(&grant) => Ok(grant),
+        // The application's identity couldn't be read. That says nothing about
+        // the element or image, whose ids may well still be good, and the
+        // reply says that nothing was done.
+        Err(reply) if reply["outcome"] == "consent_unavailable" => {
+            Err(SessionAdmission::Refused(reply))
+        }
+        _ => Err(SessionAdmission::Gone),
+    }
 }
 
 /// Hold the app grant for the application an element id or image names, and
@@ -768,12 +787,10 @@ pub(crate) async fn admit_session_app(
     if let Err(refusal) = consent.check_process(resolved.as_ref().ok()) {
         return SessionAdmission::Refused(refusal.reply(None));
     }
-    let Ok(grant) = resolved else {
-        return SessionAdmission::Gone;
+    let grant = match session_process(resolved, same_process) {
+        Ok(grant) => grant,
+        Err(ended) => return ended,
     };
-    if !same_process(&grant) {
-        return SessionAdmission::Gone;
-    }
     // A development build its driver may use is admitted as if an "always"
     // app grant were held: nobody is asked and nothing is stored.
     if super::operator_apps::admits_development_build(
@@ -808,9 +825,9 @@ pub(crate) async fn admit_session_app(
         if let Err(refusal) = consent.check_process(current.as_ref().ok()) {
             return SessionAdmission::Refused(refusal.reply(None));
         }
-        match current {
-            Ok(grant) if same_process(&grant) => grant,
-            _ => return SessionAdmission::Gone,
+        match session_process(current, same_process) {
+            Ok(grant) => grant,
+            Err(ended) => return ended,
         }
     } else {
         grant
@@ -4039,6 +4056,38 @@ mod tests {
                 .expect_err("a stopped call is not sent"),
             before_dispatch
         );
+    }
+
+    #[test]
+    fn an_unread_identity_is_not_a_stale_element() {
+        let grant = ProcessGrant {
+            pid: 42,
+            bundle_identity: "win-unsigned:fixture".into(),
+            process_generation_evidence: "7".into(),
+        };
+        let same = |current: &ProcessGrant| current == &grant;
+        assert!(matches!(session_process(Ok(grant.clone()), same), Ok(found) if found == grant));
+
+        let unread = json!({
+            "outcome": "consent_unavailable",
+            "detail": {"reason": "app_identity_unreadable"},
+            "remedy": "the application's identity could not be read; nothing was done, retry",
+        });
+        assert!(matches!(
+            session_process(Err(unread.clone()), same),
+            Err(SessionAdmission::Refused(reply)) if reply == unread
+        ));
+
+        let restarted = ProcessGrant {
+            process_generation_evidence: "8".into(),
+            ..grant.clone()
+        };
+        for gone in [Ok(restarted), Err(json!({"outcome": "not_running"}))] {
+            assert!(matches!(
+                session_process(gone, same),
+                Err(SessionAdmission::Gone)
+            ));
+        }
     }
 
     #[test]

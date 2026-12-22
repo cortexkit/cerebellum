@@ -44,6 +44,8 @@ enum NamespaceWritability {
 
 impl ConsoleLogon {
     pub(super) fn read(deadline: Instant, catalog_proven: bool) -> Result<Self, IdentityError> {
+        #[cfg(test)]
+        tests::LOGON_PROOFS.set(tests::LOGON_PROOFS.get() + 1);
         let account = read_fact(desk_step!("console.account_facts", console_account_facts()))?;
         let shell = input_shell()?;
         let process = desk_step!("console.shell.OpenProcess", retain_image_process(shell.pid))
@@ -546,4 +548,4 @@ fn groups_match(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

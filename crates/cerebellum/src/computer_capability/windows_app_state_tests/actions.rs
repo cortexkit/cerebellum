@@ -304,6 +304,52 @@ async fn addressed_served_rows_require_current_generation_app_grant_and_person_c
     }
 }
 
+/// An app whose identity proof runs out of time on every call.
+struct UnreadResolver;
+impl crate::management::TargetResolver for UnreadResolver {
+    fn resolve(&self, _: &str) -> TargetResolution {
+        panic!("the policy decides on Windows")
+    }
+
+    fn resolve_with_policy(&self, _: &str) -> Result<TargetResolution, Value> {
+        Err(windows_identity::unreadable())
+    }
+}
+
+#[tokio::test]
+async fn an_action_on_an_app_whose_identity_was_not_read_in_time_is_not_answered_as_stale() {
+    for row in ROWS {
+        let grant = ProcessGrant {
+            pid: 4242,
+            bundle_identity: "Action fixture".into(),
+            process_generation_evidence: "42".into(),
+        };
+        let fixture = Arc::new(ActionFixture {
+            pid: grant.pid,
+            frontmost: false,
+            mutations: AtomicUsize::new(0),
+            value: Mutex::new("before".into()),
+            unreadable: Mutex::new(None),
+        });
+        let planes = rig(&inputs(), Arc::new(UnreadResolver), Some(fixture.clone()));
+        let (element, image) = seed(&planes, &grant, &fixture);
+        let action = row.strip_prefix("computer.").unwrap();
+        let arguments = match action {
+            "press_element" => json!({"element_id":element}),
+            "press_point" => json!({"image_id":image,"x":25,"y":20}),
+            _ => json!({"element_id":element,"text":"after","write_mode":"replace_value"}),
+        };
+        let (reply, questions) = wire_with_questions(&planes, action, arguments).await;
+        assert_eq!(reply["outcome"], "consent_unavailable", "{row}: {reply}");
+        assert_eq!(
+            reply["detail"]["reason"], "app_identity_unreadable",
+            "{row}: {reply}"
+        );
+        assert_eq!(questions, 0, "{row}");
+        assert_eq!(fixture.mutations.load(Ordering::SeqCst), 0, "{row}");
+    }
+}
+
 #[tokio::test]
 async fn a_background_app_whose_marks_cannot_be_read_is_refused_until_the_next_read() {
     for unreadable in ["focus", "window", "windows"] {
