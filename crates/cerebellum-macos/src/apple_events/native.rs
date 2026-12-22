@@ -50,6 +50,8 @@ extern "C" {
     fn AEPutParamDesc(record: *mut RawDesc, key: Code, value: *const RawDesc) -> i16;
     fn AEGetParamDesc(record: *const RawDesc, key: Code, kind: Code, out: *mut RawDesc) -> i16;
     #[cfg(test)]
+    fn AEPutDesc(list: *mut RawDesc, index: c_long, value: *const RawDesc) -> i16;
+    #[cfg(test)]
     fn AEGetAttributeDesc(event: *const RawDesc, key: Code, kind: Code, out: *mut RawDesc) -> i16;
     fn AECreateAppleEvent(
         class: Code,
@@ -172,6 +174,25 @@ impl Desc {
         Self::output(|out| unsafe { AEGetAttributeDesc(&self.0, key, WILDCARD, out) })
     }
 
+    #[cfg(test)]
+    pub(crate) fn list(items: &[Self]) -> Result<Self, i32> {
+        // SAFETY: as for a record; index 0 appends a copy of each live item.
+        let mut list = Self::output(|out| unsafe { AECreateList(ptr::null(), 0, 0, out) })?;
+        for item in items {
+            status(i32::from(unsafe { AEPutDesc(&mut list.0, 0, &item.0) }))?;
+        }
+        Ok(list)
+    }
+
+    /// How many entries a record or an event has.
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> Result<c_long, i32> {
+        let mut count = 0;
+        // SAFETY: the descriptor is live and count is writable.
+        status(i32::from(unsafe { AECountItems(&self.0, &mut count) }))?;
+        Ok(count)
+    }
+
     fn process_address(pid: i32) -> Result<Self, i32> {
         Self::data(code(b"kpid"), &pid.to_ne_bytes())
     }
@@ -215,7 +236,7 @@ impl Desc {
         Ok(reply)
     }
 
-    fn bytes(&self, limit: usize) -> Option<Vec<u8>> {
+    pub(crate) fn bytes(&self, limit: usize) -> Option<Vec<u8>> {
         // SAFETY: a live descriptor is readable by Apple Event Manager.
         let len = unsafe { AEGetDescDataSize(&self.0) };
         let size = usize::try_from(len).ok().filter(|len| *len <= limit)?;
