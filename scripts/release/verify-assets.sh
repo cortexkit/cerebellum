@@ -128,7 +128,7 @@ PY
     key_list=${5:?missing file with the signed key list}
     signing="$(dirname "$0")/peer-signing.sh"
     matrix=$(bash "$0" --matrix)
-    python3 - "$archives_dir" "$open" "$verifier" "$matrix" "$key_list" "$signing" <<'PY'
+    python3 -I - "$archives_dir" "$open" "$verifier" "$matrix" "$key_list" "$signing" <<'PY'
 import json
 import shutil
 import subprocess
@@ -139,6 +139,7 @@ from pathlib import Path
 
 assets, open_platforms, verifier, matrix, key_list, signing = sys.argv[1:]
 open_platforms = json.loads(open_platforms)
+notices = "THIRD-PARTY-NOTICES.md"
 for entry in json.loads(matrix)["include"]:
     platform, os, target = (entry[key] for key in ("platform", "os", "target"))
     if os == "darwin":
@@ -150,8 +151,8 @@ for entry in json.loads(matrix)["include"]:
         name = binary + (".exe" if os == "windows" else "")
         archive = Path(assets) / f"{binary}-{platform}.zip"
         with zipfile.ZipFile(archive) as package, tempfile.TemporaryDirectory() as tmp:
-            if package.namelist() != [name]:
-                sys.exit(f"{archive}: expected exactly {name}")
+            if sorted(package.namelist()) != sorted((name, notices)):
+                sys.exit(f"{archive}: expected exactly {name} and {notices}")
             # Never unpack paths supplied by the ZIP or execute candidate code.
             image = Path(tmp) / name
             with package.open(name) as src, image.open("wb") as dst:

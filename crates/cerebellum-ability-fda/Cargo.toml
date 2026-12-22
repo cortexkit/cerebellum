@@ -3,6 +3,7 @@ name = "cerebellum-ability-fda"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/cortexkit/cerebellum"
 publish = false
 description = "Read-only macOS Messages and Mail ability helper"
 

@@ -369,6 +369,56 @@ jobs:
         shell: bash
         run: rm -f "$RUNNER_TEMP/peer-rehearsal/root.pem" "$RUNNER_TEMP/peer-rehearsal/key.pem"
 
+      - name: Install the release Zig distribution for notices
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # The clean release build removes its private copy of Zig on exit.
+          source scripts/release/linux-zigbuild.sh
+          zig_tools=$(mktemp -d "$RUNNER_TEMP/zig-notices.XXXXXX")
+          install_release_zigbuild "$zig_tools" "$TARGET" --zig-only
+          printf '%s\n' "$(dirname "$(command -v zig)")" >> "$GITHUB_PATH"
+
+      - name: Select the packages shipped on this target
+        id: shipped
+        shell: bash
+        run: |
+          manifests=(crates/cerebellum/Cargo.toml)
+          host=no
+          readers=no
+          notices_target=$TARGET
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Use the glibc version passed to cargo zigbuild by the release build.
+            notices_target="$TARGET.2.28"
+          fi
+          if [[ "$RUNNER_OS" == macOS || -n "$BRIDGE_REVIEW" ]]; then
+            host=yes
+            manifests+=(crates/cerebellum-native-host/Cargo.toml)
+          fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            source scripts/release/clean-env.sh
+            readers=$(release_build --readers-bound)
+            if [[ "$readers" == yes ]]; then
+              manifests+=(crates/cerebellum-ability-pim/Cargo.toml crates/cerebellum-ability-fda/Cargo.toml)
+            fi
+          fi
+          {
+            printf '%s\n' "host=$host" "readers=$readers" "target=$notices_target" 'manifests<<EOF'
+            printf '%s\n' "${manifests[@]}"
+            printf '%s\n' EOF
+          } >> "$GITHUB_OUTPUT"
+
+      # Use one report for all downloads built on this target, including the
+      # extension, which has no Cargo manifest of its own.
+      - name: Generate third-party notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        with:
+          manifest-paths: ${{ steps.shipped.outputs.manifests }}
+          target: ${{ steps.shipped.outputs.target }}
+          linker: ${{ matrix.os == 'linux' && 'zig' || '' }}
+          program-name: Cerebellum
+          output: target/release-notices/THIRD-PARTY-NOTICES.md
+
       - name: Import Developer ID certificate
         if: runner.os == 'macOS' && github.event_name == 'push'
         env:
@@ -413,22 +463,21 @@ jobs:
           APP_STORE_CONNECT_API_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          SHIP_READERS: ${{ steps.shipped.outputs.readers }}
         shell: bash
         run: |
           mkdir assets
           binaries=(ck-cerebellum ck-cerebellum-native-host)
-          # The reader helpers ship only from a build that carries the readers key.
-          source scripts/release/clean-env.sh
-          readers=$(release_build --readers-bound)
-          if [[ "$readers" == yes ]]; then
+          notices=target/release-notices/THIRD-PARTY-NOTICES.md
+          if [[ "$SHIP_READERS" == yes ]]; then
             binaries+=(ck-cerebellum-fda)
           fi
           for binary in "${binaries[@]}"; do
-            bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/$binary" "assets/$binary-$PLATFORM.zip"
+            bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/$binary" "assets/$binary-$PLATFORM.zip" "$notices"
           done
-          if [[ "$readers" == yes ]]; then
+          if [[ "$SHIP_READERS" == yes ]]; then
             bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/ck-cerebellum-pim" \
-              "assets/ck-cerebellum-pim-$PLATFORM.zip" crates/cerebellum-ability-pim/entitlements.plist
+              "assets/ck-cerebellum-pim-$PLATFORM.zip" "$notices" crates/cerebellum-ability-pim/entitlements.plist
           fi
 
       - name: Remove temporary macOS signing credentials
@@ -443,36 +492,37 @@ jobs:
       # The bridge verifies the appended Ed25519 trailer; it is not an Authenticode signature.
       - name: Package unsigned darwin rehearsal or Linux and Windows executables
         if: runner.os != 'macOS' || github.event_name == 'workflow_dispatch'
+        env:
+          SHIP_HOST: ${{ steps.shipped.outputs.host }}
+          SHIP_READERS: ${{ steps.shipped.outputs.readers }}
         shell: bash
         run: |
           mkdir assets
           binaries=(ck-cerebellum)
-          if [[ "$RUNNER_OS" == macOS || -n "$BRIDGE_REVIEW" ]]; then
+          notices=target/release-notices/THIRD-PARTY-NOTICES.md
+          if [[ "$SHIP_HOST" == yes ]]; then
             binaries+=(ck-cerebellum-native-host)
           fi
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            source scripts/release/clean-env.sh
-            readers=$(release_build --readers-bound)
-            if [[ "$readers" == yes ]]; then
-              binaries+=(ck-cerebellum-pim ck-cerebellum-fda)
-            fi
+          if [[ "$SHIP_READERS" == yes ]]; then
+            binaries+=(ck-cerebellum-pim ck-cerebellum-fda)
           fi
           for binary in "${binaries[@]}"; do
             archive="assets/$binary-$PLATFORM.zip"
             if [[ "$RUNNER_OS" == Windows ]]; then
-              python -m zipfile -c "$archive" "$RELEASE_BINARIES/$binary.exe"
+              python -m zipfile -c "$archive" "$RELEASE_BINARIES/$binary.exe" "$notices"
             else
-              zip -q -j "$archive" "$RELEASE_BINARIES/$binary"
+              zip -q -j "$archive" "$RELEASE_BINARIES/$binary" "$notices"
             fi
           done
 
       - name: Package extension for macOS and each open platform
-        if: runner.os == 'macOS' || env.BRIDGE_REVIEW != ''
+        if: steps.shipped.outputs.host == 'yes'
         shell: bash
         run: |
           temp=$(cd "$RUNNER_TEMP" && pwd)
           extension_stage="$temp/ck-cerebellum-extension"
           CEREBELLUM_EXTENSION_DIR="$extension_stage" bash scripts/install-extension.sh
+          cp -- target/release-notices/THIRD-PARTY-NOTICES.md "$extension_stage/"
           archive="$GITHUB_WORKSPACE/assets/ck-cerebellum-extension-$PLATFORM.zip"
           cd "$extension_stage"
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -480,6 +530,60 @@ jobs:
           else
             zip -q -X -r "$archive" .
           fi
+
+      - name: Check notices in the module ZIP
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        with:
+          mode: check
+          manifest-paths: ${{ steps.shipped.outputs.manifests }}
+          target: ${{ steps.shipped.outputs.target }}
+          linker: ${{ matrix.os == 'linux' && 'zig' || '' }}
+          program-name: Cerebellum
+          archive: assets/ck-cerebellum-${{ matrix.platform }}.zip
+
+      - name: Check notices in the native-host ZIP
+        if: steps.shipped.outputs.host == 'yes'
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        with:
+          mode: check
+          manifest-paths: ${{ steps.shipped.outputs.manifests }}
+          target: ${{ steps.shipped.outputs.target }}
+          linker: ${{ matrix.os == 'linux' && 'zig' || '' }}
+          program-name: Cerebellum
+          archive: assets/ck-cerebellum-native-host-${{ matrix.platform }}.zip
+
+      - name: Check notices in the extension ZIP
+        if: steps.shipped.outputs.host == 'yes'
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        with:
+          mode: check
+          manifest-paths: ${{ steps.shipped.outputs.manifests }}
+          target: ${{ steps.shipped.outputs.target }}
+          linker: ${{ matrix.os == 'linux' && 'zig' || '' }}
+          program-name: Cerebellum
+          archive: assets/ck-cerebellum-extension-${{ matrix.platform }}.zip
+
+      - name: Check notices in the PIM helper ZIP
+        if: steps.shipped.outputs.readers == 'yes'
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        with:
+          mode: check
+          manifest-paths: ${{ steps.shipped.outputs.manifests }}
+          target: ${{ steps.shipped.outputs.target }}
+          linker: ${{ matrix.os == 'linux' && 'zig' || '' }}
+          program-name: Cerebellum
+          archive: assets/ck-cerebellum-pim-${{ matrix.platform }}.zip
+
+      - name: Check notices in the FDA helper ZIP
+        if: steps.shipped.outputs.readers == 'yes'
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
+        with:
+          mode: check
+          manifest-paths: ${{ steps.shipped.outputs.manifests }}
+          target: ${{ steps.shipped.outputs.target }}
+          linker: ${{ matrix.os == 'linux' && 'zig' || '' }}
+          program-name: Cerebellum
+          archive: assets/ck-cerebellum-fda-${{ matrix.platform }}.zip
 
       - name: Check Windows release ZIPs for dynamic Visual C++ runtime imports
         if: runner.os == 'Windows'
