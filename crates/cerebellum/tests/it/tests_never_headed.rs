@@ -578,6 +578,7 @@ fn linux_bridge_fixture_spawn(words: &[Token], command: usize) -> bool {
                 "#)
                 && has(r#"
                     for image in [&fixture.unsigned, &fixture.parent, &fixture.invalid] {
+                        let _listener = fixture.bind(image);
                         let mut peer = fixture.connect(image, true);
                 "#)
                 && has(r#"

@@ -79,3 +79,52 @@ fn full_linux_socket_backlog_refuses_without_waiting() {
     assert!(flags >= 0);
     assert_eq!(flags & libc::O_NONBLOCK, 0, "handshake needs blocking I/O");
 }
+
+/// The relay is idle: only the recheck of the key list can end it.
+#[cfg(feature = "bridge-test-identities")]
+#[test]
+fn a_withdrawn_server_key_ends_the_idle_relay() {
+    use cerebellum_bridge_protocol::peer_trailer_v2::{append, PeerRole};
+    use cerebellum_bridge_protocol::test_identities::{
+        install_key_list, key, KeyState, TEST_SIGNER,
+    };
+    use std::io::{Cursor, Read};
+
+    const TARGET: &str = "any target";
+    let scratch = Scratch::new("withdrawn");
+    let data = scratch.0.join("data");
+    install_key_list(&data, 1, &[(TEST_SIGNER, KeyState::Active)]).unwrap();
+    let mut image = Cursor::new(b"image".to_vec());
+    let role = PeerRole::Cerebellum;
+    append(
+        &mut image,
+        &key(TEST_SIGNER),
+        TEST_SIGNER,
+        role,
+        TARGET,
+        "1",
+    )
+    .unwrap();
+    let interval = Duration::from_millis(50);
+    let trust = PeerTrust::for_test(data.clone(), scratch.0.clone(), interval);
+    let server = trust.verify(&mut image, role, TARGET).unwrap();
+
+    let (host, mut daemon) = UnixStream::pair().unwrap();
+    let (chrome, _chrome_keeps_open) = UnixStream::pair().unwrap();
+    crate::close_when_withdrawn(&server, &host).unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(relay(host, 1, chrome, &mut io::sink()).into_result());
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+
+    install_key_list(&data, 2, &[(TEST_SIGNER, KeyState::Compromised)]).unwrap();
+    // The host ends like after a closed connection, and the daemon sees the end.
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("the relay outlived the withdrawn key")
+        .unwrap();
+    daemon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+}
