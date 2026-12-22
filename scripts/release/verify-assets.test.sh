@@ -71,4 +71,57 @@ for invalid in '' '{}' '[]' '{' '{"valid":1} {"also-valid":2}' '{"same":1,"same"
   refuses 'release formats pin' "${args[@]}"
 done
 echo 'ok: missing, empty, malformed, multiple, duplicate, or invalid format data refused'
+
+cd "$scratch"
+notices=THIRD-PARTY-NOTICES.md
+matrix=$(bash "$here/verify-assets.sh" --matrix)
+open='{"windows":"fixture-review"}'
+python3 -I - "$matrix" "$open" "$notices" <<'PY'
+import json
+import sys
+from zipfile import ZipFile
+
+matrix, open_platforms, notices = sys.argv[1:]
+for entry in json.loads(matrix)["include"]:
+    platform, os = entry["platform"], entry["os"]
+    if os == "darwin":
+        continue
+    binaries = ["ck-cerebellum"]
+    if os in json.loads(open_platforms):
+        binaries.append("ck-cerebellum-native-host")
+    for binary in binaries:
+        name = binary + (".exe" if os == "windows" else "")
+        with ZipFile(f"{binary}-{platform}.zip", "w") as archive:
+            archive.writestr(name, name)
+            archive.writestr(notices, "fixture notices")
+PY
+
+verifier="$scratch/verifier"
+printf '%s\n' '#!/usr/bin/env bash' '[[ $(<"$2") == "${2##*/}" ]]' > "$verifier"
+chmod +x "$verifier"
+bash "$here/verify-assets.sh" --verify-trailers "$PWD" "$open" "$verifier"
+echo 'ok: release trailer verifier accepts exactly the binary and root notices'
+
+for variant in missing nested duplicate extra; do
+  python3 -I - "$variant" "$notices" <<'PY'
+import sys
+import warnings
+from zipfile import ZipFile
+
+variant, notices = sys.argv[1:]
+warnings.filterwarnings("ignore", message="Duplicate name:")
+with ZipFile("ck-cerebellum-linux-x64.zip", "w") as archive:
+    archive.writestr("ck-cerebellum", "ck-cerebellum")
+    if variant != "missing":
+        archive.writestr(f"docs/{notices}" if variant == "nested" else notices, "fixture notices")
+    if variant in {"duplicate", "extra"}:
+        archive.writestr(notices if variant == "duplicate" else "README.txt", "unexpected")
+PY
+  if bash "$here/verify-assets.sh" --verify-trailers "$PWD" "$open" "$verifier" 2> "$scratch/stderr" ||
+      [[ $(<"$scratch/stderr") != *"expected exactly ck-cerebellum and $notices"* ]]; then
+    printf 'Expected refusal for %s notices: %s\n' "$variant" "$(<"$scratch/stderr")" >&2
+    exit 1
+  fi
+done
+echo 'ok: release trailer verifier rejects missing, nested, duplicate, or extra members'
 finished=1

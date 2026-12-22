@@ -1,0 +1,23 @@
+[
+  {
+    "name": "CortexKit Agent Tabs Chrome extension",
+    "version": "0.2.3",
+    "license": "MIT",
+    "source": "https://github.com/cortexkit/cerebellum/tree/main/extension",
+    "text_file": "cerebellum-MIT.txt"
+  },
+  {
+    "name": "Cerebellum built-in ability manifests and guides",
+    "version": "1.0.0",
+    "license": "MIT",
+    "source": "https://github.com/cortexkit/cerebellum/tree/main/crates/cerebellum-ability/src/package/builtin",
+    "text_file": "cerebellum-MIT.txt"
+  },
+  {
+    "name": "Fiat Cryptography (vendored by ring)",
+    "version": "ring 0.17.14",
+    "license": "Apache-2.0",
+    "source": "https://docs.rs/crate/ring/0.17.14/source/third_party/fiat/",
+    "text_file": "ring-fiat-crypto.txt"
+  }
+]

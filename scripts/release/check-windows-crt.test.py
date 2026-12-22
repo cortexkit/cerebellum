@@ -100,8 +100,9 @@ class WindowsReleaseCrtTests(unittest.TestCase):
                           delay_imports=["ucrtbase.dll"])
         host = pe_image(pe32_plus=False, imports=["USER32.dll"])
         members = (("ck-cerebellum.exe", module), ("ck-cerebellum-native-host.exe", host),
-                   ("README.txt", b"not an executable"))
-        result = self.check(*members, extension=[("manifest.json", b"{}")])
+                   ("THIRD-PARTY-NOTICES.md", b"fixture notices"))
+        extension = [("manifest.json", b"{}"), ("THIRD-PARTY-NOTICES.md", b"fixture notices")]
+        result = self.check(*members, extension=extension)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for line in ("ck-cerebellum.exe: import: KERNEL32.dll",
                      "ck-cerebellum.exe: import: msvcrt.dll",
@@ -109,7 +110,7 @@ class WindowsReleaseCrtTests(unittest.TestCase):
                      "ck-cerebellum-native-host.exe: import: USER32.dll"):
             self.assertIn(line, result.stdout)
         helper = pe_image(pe32_plus=True, delay_imports=["vcruntime140_1.dll"])
-        result = self.check(*members, extension=[("manifest.json", b"{}"), ("helpers/extra.exe", helper)])
+        result = self.check(*members, extension=[*extension, ("helpers/extra.exe", helper)])
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("extension.zip:helpers/extra.exe: imports the Visual C++ runtime: vcruntime140_1.dll",
                       result.stderr)
