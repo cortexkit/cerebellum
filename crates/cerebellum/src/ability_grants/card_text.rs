@@ -182,11 +182,15 @@ pub fn app_option(identity: AppIdentity<'_>, installed_name: Option<&str>) -> St
 /// Where picks are addresses, the address identifies what is granted, so it is
 /// shown exactly or the choice is left out, also when an invisible character
 /// would make it look like another address. It is the detail, or the label of
-/// a choice without a detail.
+/// a choice without a detail or with an empty one.
 pub(super) fn presentable(token: Token, mut choice: ScopeChoice) -> Option<ScopeChoice> {
     choice.account = choice.account.as_deref().and_then(clean_label);
     if let ScopeCheck::Covering { all } = token.info().scope_check {
-        let address = choice.detail.as_deref().unwrap_or(&choice.label);
+        let address = choice
+            .detail
+            .as_deref()
+            .filter(|detail| !detail.is_empty())
+            .unwrap_or(&choice.label);
         if choice.id != all && !is_address_label(address) {
             return None;
         }

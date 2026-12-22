@@ -3,6 +3,7 @@
 //! Source adapters supply data; this crate owns the wire shapes, validation,
 //! ordering and caps. It never opens a store or chooses permissions.
 
+pub mod address;
 pub mod app_command;
 pub mod canonical;
 pub mod caps;

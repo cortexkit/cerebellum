@@ -437,6 +437,38 @@ async fn a_saved_messages_grant_never_defaults_to_all_chats_and_keeps_what_survi
         json!({"conversation": [id_of("+15550110000")]})
     );
 
+    // An older pick holds the address as Messages stored it. It grants the
+    // address, so the settings show the address as picked. A number without
+    // the plus sign is another address, and an old card pick is none.
+    for (saved, picked) in [
+        ("h:+1 (555) 011-0000", Some("+15550110000")),
+        ("h: +15550110000", Some("+15550110000")),
+        ("h:15550110000", Some("15550110000")),
+        ("p:+15550110000", None),
+    ] {
+        save_messages(&f, MESSAGES, messages.clone(), &[saved]);
+        send_choices(&f, &writer).await;
+        let reply: Value = serde_json::from_slice(&response(&mut outgoing).await).unwrap();
+        let options = reply["result"]["sections"][0]["options"]
+            .as_array()
+            .unwrap();
+        let expected: Vec<_> = options
+            .iter()
+            .filter(|option| {
+                picked.is_some_and(|address| {
+                    option["label"] == address || option["detail"] == address
+                })
+            })
+            .map(|option| &option["id"])
+            .collect();
+        assert_eq!(expected.len(), usize::from(picked.is_some()), "{saved}");
+        assert_eq!(
+            reply["result"]["picks"],
+            json!({"conversation": expected}),
+            "{saved}"
+        );
+    }
+
     // No chat names the saved addresses any more, but they still grant: both
     // are listed and picked, and "All chats" is not preselected.
     save_messages(&f, MESSAGES, messages.clone(), &[ada, bea]);

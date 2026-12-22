@@ -692,17 +692,18 @@ async fn dispatch_keyed_tool_request(
     }
     let ticket = match begun {
         Begin::Execute(ticket) => ticket,
-        Begin::AbilityReplay(reply, stamp) => {
+        Begin::AbilityReplay(reply, kept) => {
             let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
             if let Some(body) = reply.result() {
                 let sources = reply.ability_sources();
+                let kept = kept.as_ref();
                 let mut checked =
-                    crate::ability_use::check_replay(planes, agent, &body, stamp).await;
+                    crate::ability_use::check_delivery(planes, agent, &body, kept).await;
                 if matches!(checked, Ok(None)) && !sources.is_empty() {
                     private_content::write_delivery_marks(planes, &facts, sources).await;
                     // Writing the marks can take time. A grant that ended in
                     // the meantime still withholds the kept answer.
-                    checked = crate::ability_use::check_replay(planes, agent, &body, stamp).await;
+                    checked = crate::ability_use::check_delivery(planes, agent, &body, kept).await;
                 }
                 let result = match checked {
                     Ok(Some(refusal)) => refusal,

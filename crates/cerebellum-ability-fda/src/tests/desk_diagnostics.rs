@@ -506,7 +506,6 @@ fn conversation_text_counts_name_why_each_message_has_no_text() {
     let chat = fx.database(CHAT_DB, Token::Messages);
     chat.execute_batch(
         "ALTER TABLE message ADD COLUMN date_retracted INTEGER;
-         ALTER TABLE message ADD COLUMN item_type INTEGER;
          ALTER TABLE message ADD COLUMN cache_has_attachments INTEGER;
          CREATE TABLE chat_recoverable_message_join (chat_id, message_id, delete_date);
          INSERT INTO chat VALUES (1, 'fixture', NULL, 'fallback', 'SMS'),
@@ -534,8 +533,9 @@ fn conversation_text_counts_name_why_each_message_has_no_text() {
     ];
     for (id, text, body, [associated, retracted, item, attachments]) in rows {
         chat.execute(
-            "INSERT INTO message VALUES (?1, 'guid-' || ?1, ?1 * 1000000000, 0, NULL, ?2, ?3,
-                ?4, ?5, ?6, ?7)",
+            "INSERT INTO message (ROWID, guid, date, is_from_me, text, attributedBody,
+                associated_message_type, date_retracted, item_type, cache_has_attachments)
+                VALUES (?1, 'guid-' || ?1, ?1 * 1000000000, 0, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![id, text, body, associated, retracted, item, attachments],
         )
         .unwrap();
@@ -543,7 +543,9 @@ fn conversation_text_counts_name_why_each_message_has_no_text() {
     // A text column holding a blob, which the reader cannot read as text,
     // in a conversation of its own because it also fails the reader's page.
     chat.execute_batch(
-        "INSERT INTO message VALUES (5, 'guid-5', 5000000000, 0, NULL, X'FF', NULL, 0, 0, 0, 0);
+        "INSERT INTO message (ROWID, guid, date, is_from_me, text, associated_message_type,
+             date_retracted, item_type, cache_has_attachments)
+             VALUES (5, 'guid-5', 5000000000, 0, X'FF', 0, 0, 0, 0);
          INSERT INTO chat_message_join SELECT 1, ROWID FROM message WHERE ROWID <> 5;
          INSERT INTO chat_message_join VALUES (1, 999), (3, 5);",
     )
@@ -689,7 +691,8 @@ fn conversation_text_counts_without_newer_columns_report_them_absent() {
         json!({"conversation":"fixture"}),
         json!({"conversation":["all"]}),
     );
-    assert_eq!(reply["value"]["absent_columns"], 3, "{reply}");
+    // `date_retracted` and `cache_has_attachments`; the reader needs the others.
+    assert_eq!(reply["value"]["absent_columns"], 2, "{reply}");
     assert_eq!(reply["value"]["recoverable"], Value::Null);
     assert_eq!(reply["value"]["both_empty"], 1);
     assert_eq!(reply["value"]["joined"], 1);

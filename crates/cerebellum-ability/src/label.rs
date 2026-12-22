@@ -61,16 +61,22 @@ pub fn is_label(text: &str) -> bool {
     text.len() <= MAX_LABEL_BYTES
         && !text.contains(breaks_line)
         && text.trim() == text
-        && !text
-            .chars()
-            .all(|c| c.is_whitespace() || breaks_line(c) || is_invisible(c))
+        && shows_something(text)
+}
+
+/// Whether anything of `text` can be seen.
+pub(crate) fn shows_something(text: &str) -> bool {
+    !text
+        .chars()
+        .all(|c| c.is_whitespace() || breaks_line(c) || is_invisible(c))
 }
 
 /// Whether `text` can be offered as an address the person picks. Besides being
 /// a label, it holds no character that is invisible or changes the direction of
-/// the text: with one, it would look exactly like a different address.
+/// the text, and no white space but the plain space: with one, it would look
+/// exactly like a different address.
 pub fn is_address_label(text: &str) -> bool {
-    is_label(text) && !text.contains(is_invisible)
+    is_label(text) && !text.contains(|c: char| is_invisible(c) || (c.is_whitespace() && c != ' '))
 }
 
 /// `text` as a label, or `None` when nothing readable is left. A text that is
@@ -215,6 +221,14 @@ mod tests {
             ] {
                 assert!(!is_address_label(&address), "{address:?}");
             }
+        }
+        // Wide, thin and no-break spaces look like the plain one.
+        for space in [
+            '\u{a0}', '\u{1680}', '\u{2000}', '\u{2002}', '\u{2003}', '\u{2007}', '\u{2009}',
+            '\u{200a}', '\u{202f}', '\u{205f}', '\u{3000}',
+        ] {
+            let address = format!("Shop{space}Co");
+            assert!(!is_address_label(&address), "{address:?}");
         }
         // What is not a label is not an address either.
         for refused in ["", " boss@example.com", "a\nb"] {

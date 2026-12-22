@@ -24,6 +24,7 @@ mod activated;
 pub(crate) use activated::Activated;
 mod agent_marks;
 mod delivery;
+pub(crate) mod earlier_reads;
 mod format;
 mod recorder;
 use format::SessionKey;
@@ -585,6 +586,9 @@ struct State {
     /// the label file never stores them. `None` while that checkpoint can't
     /// be read: every query then answers marked. See [`activated`].
     activated: Option<activated::Activated>,
+    /// Whether store reads journaled by builds that did not mark sessions
+    /// have been marked. Until they are, every query answers marked.
+    earlier_reads: earlier_reads::Progress,
 }
 
 impl State {
@@ -602,6 +606,7 @@ impl State {
             inherited_until_ms: 0,
             started_ms,
             activated: Some(activated::Activated::new()),
+            earlier_reads: earlier_reads::Progress::Done,
         }
     }
 
@@ -611,6 +616,7 @@ impl State {
             || self.marker_missing
             || self.load_failed
             || self.activated.is_none()
+            || self.earlier_reads != earlier_reads::Progress::Done
             || now < self.inherited_until_ms
     }
 }
@@ -623,6 +629,9 @@ pub(crate) struct PrivateContent {
     path: Option<PathBuf>,
     floor: FormatFloor,
     write_deadline_ms: AtomicU64,
+    /// Held while earlier store reads are being marked, so that the startup
+    /// task and a query never do it at the same time.
+    earlier_reads_turn: tokio::sync::Mutex<()>,
     #[cfg(test)]
     pub(crate) write_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -641,6 +650,7 @@ impl PrivateContent {
             path: None,
             floor: FormatFloor::isolated(),
             write_deadline_ms: AtomicU64::new(crate::budgets::PRIVATE_CONTENT_WRITE.cap_ms),
+            earlier_reads_turn: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             write_hook: Mutex::new(None),
             #[cfg(test)]
@@ -684,6 +694,9 @@ impl PrivateContent {
         // this (see `agent_data::Participant::publish_view_at_start`); until
         // then no query can clear a session.
         store.publish_activated(None);
+        // The journal is read once the planes are running; see
+        // `earlier_reads::settle`.
+        store.expect_earlier_reads();
         store
     }
 
@@ -739,13 +752,55 @@ impl PrivateContent {
         let now = crate::wall_clock_ms();
         if state.activated.is_none() {
             "activated_view_unavailable"
-        } else if state.write_failed || state.marker_missing || state.load_failed || state.keyless {
+        } else if state.write_failed
+            || state.marker_missing
+            || state.load_failed
+            || state.keyless
+            || state.earlier_reads == earlier_reads::Progress::Unreadable
+        {
             "unreadable"
         } else if now < state.inherited_until_ms {
             "unclean_shutdown"
         } else {
             "loaded"
         }
+    }
+
+    /// Try once more to save marks that did not reach the file. Without this, a
+    /// mark whose write failed, with no later read to write it again, is lost
+    /// once the window that the next start opens has passed. The in-use marker
+    /// still stays, so the next start opens that window either way.
+    ///
+    /// Waits at most one write phase, and never past `end`. The write runs on a
+    /// thread of its own, because the runtime waits for its blocking threads
+    /// when it ends: a hung disk would then hold up the exit.
+    pub(crate) async fn save_before_stop(self: &Arc<Self>, end: tokio::time::Instant) {
+        let failures = {
+            let state = self.state.lock().unwrap();
+            if self.path.is_none() || !state.unpersisted {
+                return;
+            }
+            state.failures
+        };
+        let phase = Duration::from_millis(self.write_deadline_ms.load(Ordering::Relaxed));
+        let end = end.min(tokio::time::Instant::now() + phase);
+        let store = Arc::clone(self);
+        let _ = tokio::time::timeout_at(end, async move {
+            // A write that is still hung holds the permit; don't add another.
+            let permit = store.workers.acquire().await;
+            let (done, finished) = tokio::sync::oneshot::channel();
+            let writer = std::thread::Builder::new().name("private-content-save".into());
+            let started = writer.spawn(move || {
+                let _permit = permit;
+                #[cfg(test)]
+                store.run_write_hook();
+                let _ = done.send(store.persist(failures, crate::wall_clock_ms()));
+            });
+            if started.is_ok() {
+                let _ = finished.await;
+            }
+        })
+        .await;
     }
 
     /// Called by the draining (SIGTERM) teardown after the last reply. Removes
@@ -914,6 +969,14 @@ impl PrivateContent {
         })
     }
 
+    #[cfg(test)]
+    fn run_write_hook(&self) {
+        let hook = self.write_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     async fn write(self: &Arc<Self>, failures: u64, now: u64) -> bool {
         // One deadline covers waiting for the single writer permit and the
         // write itself, so a slow or hung disk delays a content reply by at
@@ -930,12 +993,7 @@ impl PrivateContent {
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     #[cfg(test)]
-                    {
-                        let hook = store.write_hook.lock().unwrap().clone();
-                        if let Some(hook) = hook {
-                            hook();
-                        }
-                    }
+                    store.run_write_hook();
                     let written = store.persist(failures, now);
                     if written.is_err() {
                         store.extend_marker(now);
@@ -1278,22 +1336,6 @@ pub(crate) async fn send_reply(
     let response = crate::tool_response_frame(ver, channel, epoch, corr, reply)?;
     let delivered: Value = serde_json::from_slice(&response.body).map_err(ModuleError::Json)?;
     mark_delivered(planes, facts, plane, &delivered).await;
-    crate::send(writer, response).await
-}
-
-/// [`send_reply`] for a successful answer read straight from a personal store
-/// (calendar, reminders, contacts, mail, messages). Being the store's answer
-/// makes it private, whatever it holds: an empty page or a list of accounts
-/// marks like any other.
-pub(crate) async fn send_store_reply(
-    planes: &Planes,
-    facts: &AcceptedBindFacts,
-    writer: &tokio::sync::mpsc::Sender<Frame>,
-    (ver, channel, epoch, corr): (u8, u16, u32, u64),
-    reply: Value,
-) -> Result<(), ModuleError> {
-    let response = crate::tool_response_frame(ver, channel, epoch, corr, reply)?;
-    write_delivery_marks(planes, facts, &[Source::DesktopApp]).await;
     crate::send(writer, response).await
 }
 

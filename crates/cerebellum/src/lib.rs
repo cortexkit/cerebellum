@@ -2159,6 +2159,11 @@ impl ShutdownTeardown {
                 let grants = Arc::clone(&finished.0.agent_grants);
                 let _ =
                     tokio::task::spawn_blocking(move || grants.retry_cleanup_on_shutdown()).await;
+                finished
+                    .0
+                    .private_content
+                    .save_before_stop(resume_deadline)
+                    .await;
                 // Serving has stopped, so no further reply can be delivered:
                 // a clean ending may now tell the next start that every mark
                 // reached disk. A crash never gets here and leaves the marker.
@@ -2306,6 +2311,12 @@ fn prepare_module(
         drop(tokio::task::spawn_blocking(move || {
             capture.sweep_at_startup();
         }));
+    }
+    {
+        // Until this has read the journal, every private-content query
+        // answers private.
+        let planes = planes.clone();
+        tokio::spawn(async move { private_content::earlier_reads::settle(&planes).await });
     }
     let idle_enforcer = browser_config.clone().map(|browser| {
         let sessions = planes.sessions.clone();

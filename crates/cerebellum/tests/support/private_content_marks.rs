@@ -2889,6 +2889,78 @@ async fn a_clean_shutdown_removes_the_marker_and_answers_normally() {
     }
 }
 
+/// Planes whose store holds one head mark that could not be written, on a disk
+/// that works again.
+async fn planes_with_an_unwritten_mark(scratch: &Scratch, head: &str) -> Planes {
+    let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    planes.private_content = Arc::new(durable_store(scratch.path()));
+    // A directory in the file's place makes the replacing rename fail.
+    std::fs::create_dir_all(scratch.path().join("blocked")).unwrap();
+    reply(
+        &planes,
+        &scoped(head, ScopeKind::Head),
+        ReplyPlane::DesktopApp,
+        json!({"state_text":"app"}),
+    )
+    .await;
+    assert_eq!(planes.private_content.health(), "unreadable");
+    std::fs::remove_dir_all(scratch.path()).unwrap();
+    planes
+}
+
+#[tokio::test]
+async fn a_clean_stop_saves_a_mark_whose_write_had_failed() {
+    let scratch = Scratch::new();
+    let planes = planes_with_an_unwritten_mark(&scratch, "unwritten").await;
+    ShutdownTeardown::new(&planes, None, None, None)
+        .run_or_join()
+        .await;
+    // The next start still can't rule out other losses for a day.
+    assert!(marker(&scratch).exists());
+    let start = wall_clock_ms();
+    let restarted = PrivateContent::open_at(scratch.path(), start);
+    let unwritten = head_stamp("unwritten", FIXTURE_AGENT);
+    let unrelated = head_stamp("unrelated", FIXTURE_AGENT);
+    assert_eq!(
+        restarted.answer_exact_at(&unrelated, start)["sources"],
+        json!(ALL_SOURCES)
+    );
+    assert_eq!(
+        restarted.answer_exact_at(&unrelated, start + DAY)["sources"],
+        json!([])
+    );
+    assert_eq!(
+        restarted.answer_exact_at(&unwritten, start + DAY)["sources"],
+        json!(["desktop_app"])
+    );
+}
+
+#[tokio::test]
+async fn a_hung_disk_does_not_hold_up_the_stop() {
+    let scratch = Scratch::new();
+    let planes = planes_with_an_unwritten_mark(&scratch, "unwritten").await;
+    planes
+        .private_content
+        .set_write_deadline(Duration::from_millis(50));
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let hung = std::sync::Mutex::new(hung);
+    let (reached, reaches) = std::sync::mpsc::channel();
+    *planes.private_content.write_hook.lock().unwrap() = Some(Arc::new(move || {
+        reached.send(()).unwrap();
+        let _ = hung.lock().unwrap().recv();
+    }));
+    tokio::time::timeout(
+        HANG_GUARD,
+        ShutdownTeardown::new(&planes, None, None, None).run_or_join(),
+    )
+    .await
+    .expect("the stop waited for a hung write");
+    reaches.try_recv().expect("the write was tried");
+    assert!(!scratch.path().exists());
+    drop(release);
+    planes.private_content.wait_for_writer().await;
+}
+
 /// Without its in-use marker a crash could not be noticed, so a process that
 /// cannot write one answers everything marked until it can.
 #[tokio::test]
