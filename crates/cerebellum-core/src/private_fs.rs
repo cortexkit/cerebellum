@@ -395,6 +395,47 @@ pub fn open_lock(path: &Path) -> io::Result<File> {
     open_private(path, options)
 }
 
+/// [`open_lock`] for a lock file that holds nothing private and whose loss of
+/// privacy must not stop the caller. A missing file is created private. An
+/// existing one is made private if that is possible, and used as it is if not.
+/// Anything other than a regular file, a link included, is still refused.
+///
+/// Another account with access to such a file can hold the lock itself, or, if
+/// it may delete the file, put a new one in its place that a second process can
+/// lock. Use [`open_lock`] for a lock that guards what is written to a store.
+#[cfg(windows)]
+pub fn open_lock_unverified(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    reject_reparse_components(path)?;
+    // Name the user as the owner while creating the file. Windows makes the
+    // Administrators group the owner of a file that an elevated program creates
+    // without saying so. Changing that later needs a right that a folder which
+    // the user may only modify doesn't pass on.
+    match cortexkit_lease::create_private_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        created => return created,
+    }
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if is_reparse_point(&metadata) || !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the lock file is not a regular file",
+        ));
+    }
+    // `tighten_data_tree` tries again and counts the failure for health.
+    let _ = cortexkit_lease::protect_file(path);
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+pub use open_lock as open_lock_unverified;
+
 #[cfg(windows)]
 pub fn create_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
@@ -952,6 +993,85 @@ mod windows_tests {
         if give_to_administrators(&taken) {
             create_dir_all(&taken).unwrap();
             cortexkit_lease::verify_private(&taken).unwrap();
+        }
+    }
+
+    /// Let the user write to a file but not change its access list or its owner,
+    /// while everyone can read it. With an elevated token the file also belongs
+    /// to Administrators, as one made by an elevated program does.
+    fn keep_file_from_being_made_private(path: &Path) {
+        let given = give_to_administrators(path);
+        let user = user_grant("M");
+        let grants = ["/inheritance:r", "/grant:r", &user, "*S-1-1-0:RX"];
+        assert!(icacls(path, &grants));
+        if !given {
+            // The user is still the owner, whose own right to change the list
+            // this entry takes away.
+            assert!(icacls(path, &["/grant", &format!("{OWNER_RIGHTS}:RX")]));
+        }
+    }
+
+    #[test]
+    fn windows_unverified_lock_is_private_when_new_and_usable_when_it_cannot_be() {
+        let scratch = Scratch::broad("startup-lock");
+        let new = scratch.0.join("new");
+        let file = open_lock_unverified(&new).unwrap();
+        file.try_lock().unwrap();
+        assert_protected_owner_only(&new, false);
+        let second = open_lock_unverified(&new).unwrap();
+        assert!(second.try_lock().is_err(), "the lock must exclude");
+
+        let broad = scratch.0.join("broad");
+        fs::write(&broad, b"").unwrap();
+        assert_broad_inherited(&broad);
+        drop(open_lock_unverified(&broad).unwrap());
+        assert_protected_owner_only(&broad, false);
+
+        let browser = scratch.0.join("browser");
+        fs::create_dir(&browser).unwrap();
+        let kept = browser.join("kept");
+        fs::write(&kept, b"").unwrap();
+        keep_file_from_being_made_private(&kept);
+        // Locks that guard a store go through this one, which still refuses.
+        assert_eq!(
+            open_lock(&kept).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let first = open_lock_unverified(&kept).unwrap();
+        first.try_lock().unwrap();
+        let second = open_lock_unverified(&kept).unwrap();
+        assert!(second.try_lock().is_err(), "the lock must exclude");
+        assert_eq!(tighten_data_tree(&scratch.0), 1, "health counts the file");
+    }
+
+    #[test]
+    fn windows_unverified_lock_refuses_links_and_directories() {
+        let scratch = Scratch::broad("startup-lock-link");
+        let outside = scratch.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        assert!(open_lock_unverified(&outside).is_err(), "a directory");
+
+        let junction = scratch.0.join("junction");
+        cerebellum_windows::create_test_junction(&junction, &outside).unwrap();
+        for path in [junction.clone(), junction.join("lock")] {
+            let error = open_lock_unverified(&path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path:?}");
+        }
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        let target = outside.join("target");
+        fs::write(&target, b"").unwrap();
+        let link = scratch.0.join("link");
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {
+                let error = open_lock_unverified(&link).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            }
+            Err(error) => {
+                // Making a file link needs an elevated token or developer mode.
+                assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "{error}");
+                eprintln!("NOT VERIFIED: this account can't create a file link");
+            }
         }
     }
 

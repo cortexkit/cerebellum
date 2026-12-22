@@ -1094,27 +1094,49 @@ async fn live_daemon_fences_every_operator_directory() {
     daemon.stop().await;
 }
 
-/// Let the user write to `folder` but not change its access list, while every
-/// account can read it. The entry for the owner replaces the owner's own right to
-/// change that list; it isn't inherited, so files made inside can be protected.
+/// Run Windows' own tool for access lists on `path`.
 #[cfg(windows)]
-fn keep_from_being_made_private(folder: &Path) {
+fn change_access(path: &Path, arguments: &[&str]) -> bool {
     use std::process::{Command, Stdio};
-    let user = cerebellum_windows::current_process_token_user_sid().unwrap();
     let icacls = cerebellum_windows::windows_system_directory()
         .unwrap()
         .join("icacls.exe");
     let mut command = Command::new(icacls);
     command
-        .arg(folder)
-        .args(["/inheritance:r", "/grant:r"])
-        .arg(format!("*{user}:(OI)(CI)M"))
-        .args(["*S-1-3-4:RX", "*S-1-1-0:(OI)(CI)RX"])
+        .arg(path)
+        .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut child = cerebellum_windows::spawn::spawn_command(&mut command).unwrap();
-    assert!(child.wait().unwrap().success(), "{}", folder.display());
+    child.wait().unwrap().success()
+}
+
+/// Let the user write to `folder` but not change its access list, while every
+/// account can read it. The entry for the owner replaces the owner's own right to
+/// change that list; it isn't inherited, so files made inside can be protected.
+#[cfg(windows)]
+fn keep_from_being_made_private(folder: &Path) {
+    let user = cerebellum_windows::current_process_token_user_sid().unwrap();
+    let user = format!("*{user}:(OI)(CI)M");
+    let others = "*S-1-1-0:(OI)(CI)RX";
+    let access = ["/inheritance:r", "/grant:r", &user, "*S-1-3-4:RX", others];
+    assert!(change_access(folder, &access), "{}", folder.display());
+}
+
+/// How many folders and files the module says it couldn't make private.
+#[cfg(windows)]
+async fn private_state_failures(client: &mut TcpStream) -> Value {
+    // Until the module can bind a route, its health reply has no metrics.
+    managed_settings::record_phase("waiting for the module to bind a route");
+    open_live_route(client).await;
+    managed_settings::record_phase("reading health");
+    let request = ClientControlRequest::SupervisorHealthProbe {
+        module_id: MODULE_ID.into(),
+    };
+    let frame = send_control_request(client, 1 << 33, request).await;
+    let health: Value = serde_json::from_slice(&frame.body).unwrap();
+    health["metrics"]["privateStateTightenFailures"].clone()
 }
 
 /// A module that can't make its folders private must still start, because one
@@ -1152,25 +1174,9 @@ async fn live_module_starts_and_reports_folders_it_cannot_make_private() {
     let mut client = connect_client(&connection).await;
     managed_settings::record_phase("waiting for module registration in the catalog");
     wait_for_cerebellum_catalog(&mut client).await;
-    // Until the module can bind a route, its health reply has no metrics.
-    managed_settings::record_phase("waiting for the module to bind a route");
-    open_live_route(&mut client).await;
-    managed_settings::record_phase("reading health and saving a permission");
-    let frame = send_control_request(
-        &mut client,
-        1 << 33,
-        ClientControlRequest::SupervisorHealthProbe {
-            module_id: MODULE_ID.into(),
-        },
-    )
-    .await;
-    let health: Value = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(
-        health["metrics"]["privateStateTightenFailures"],
-        folders.len(),
-        "{health}"
-    );
+    assert_eq!(private_state_failures(&mut client).await, folders.len());
 
+    managed_settings::record_phase("saving a permission");
     let store = FilesystemAgentGrantStorage::production().unwrap();
     assert!(store.path().starts_with(&module), "{:?}", store.path());
     let error = store.save(&AgentGrantStoreState::default()).unwrap_err();
@@ -1179,6 +1185,54 @@ async fn live_module_starts_and_reports_folders_it_cannot_make_private() {
         "the folder check must be what refuses: {error}"
     );
     assert!(!store.path().exists());
+    drop(client);
+    daemon.stop().await;
+}
+
+/// The module takes a start lock before it registers. A lock file that an
+/// elevated start left behind belongs to Administrators, and the user may not be
+/// allowed to change that. The module must start with it and report it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_module_starts_with_a_start_lock_it_cannot_make_private() {
+    let Some(home) = managed_settings::fenced_home(
+        "live_module_starts_with_a_start_lock_it_cannot_make_private",
+        HANG_GUARD,
+    )
+    .await
+    else {
+        return;
+    };
+    let data_home = cortexkit_test_support::fenced_subc_env_dir(&home, "XDG_DATA_HOME");
+    let browser = cerebellum_core::format_floor::module_directory(&data_home).join("browser");
+    fs::create_dir_all(&browser).unwrap();
+    let lock = browser.join(".ck-cerebellum-module.flock");
+    fs::write(&lock, b"").unwrap();
+
+    let given = change_access(&lock, &["/setowner", "*S-1-5-32-544"]);
+    assert!(
+        given || std::env::var_os("GITHUB_ACTIONS").is_none(),
+        "the hosted runner must be able to change the owner"
+    );
+    let user = cerebellum_windows::current_process_token_user_sid().unwrap();
+    let user = format!("*{user}:M");
+    let access = ["/inheritance:r", "/grant:r", &user, "*S-1-1-0:RX"];
+    assert!(change_access(&lock, &access));
+    if !given {
+        // Giving a file away needs an elevated token. Without one, take the
+        // right to change the access list from the user as the owner instead.
+        managed_settings::record_phase(&format!(
+            "{}NOT VERIFIED: a start lock owned by Administrators",
+            managed_settings::DIAGNOSTIC_PREFIX
+        ));
+        assert!(change_access(&lock, &["/grant", "*S-1-3-4:RX"]));
+    }
+
+    let (mut daemon, connection) = start_live_daemon_with_browser(false, home).await;
+    let mut client = connect_client(&connection).await;
+    managed_settings::record_phase("waiting for module registration in the catalog");
+    wait_for_cerebellum_catalog(&mut client).await;
+    assert_eq!(private_state_failures(&mut client).await, 1);
     drop(client);
     daemon.stop().await;
 }
