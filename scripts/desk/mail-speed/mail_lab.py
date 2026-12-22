@@ -3,9 +3,10 @@
 
 `serve` runs a small IMAP server and an SMTP sink. The other commands talk to
 that running server through a Unix socket: they fill the inbox, add one mail,
-move one out and back, or give every mail a new number. Every name and address
-is invented and belongs to example.com. The SMTP side stores what it gets in a
-local folder and never passes anything on.
+move one out and back, give every mail a new number, or load the mails that Mail
+is asked to reply to. Every name and address is invented and belongs to
+example.com. The SMTP side stores what it gets in a local folder and never passes
+anything on. It can refuse a recipient, and it can be switched off and on.
 
 The server implements the IMAP commands that Mail and Python's imaplib use, not
 the whole standard. A command it refuses is written to its log by name, so a
@@ -19,6 +20,7 @@ import base64
 import bisect
 import binascii
 import email
+import email.header
 import email.utils
 import functools
 import hashlib
@@ -231,6 +233,136 @@ def render(plan):
     return _render(
         plan.seed, plan.number, plan.kind, tuple(plan.to), tuple(plan.cc), plan.date
     )
+
+
+# ---------------------------------------------------------------------------
+# Mails to reply to
+# ---------------------------------------------------------------------------
+
+REFUSED = "refused@example.com"
+# One mail for each case of `mail_inbox_probe reply`, under the name of its case
+# and in the order of the run. Each case has its own mail, because Mail remembers
+# for each mail whether it was answered. Fields a case doesn't name come from
+# reply_mail().
+REPLY_MAILS = {
+    "1": {"Subject": "Invoice 1001", "References": "<earlier-1@example.com>"},
+    "2a": {"Subject": "Invoice 1002"},
+    "2b": {"Subject": "Invoice 1003"},
+    "2c": {"Subject": "Invoice 1004"},
+    "3a": {"Subject": "Invoice 1005", "Reply-To": "Front Desk <desk@example.com>"},
+    "3b": {"Subject": "Invoice 1006", "Reply-To": "Front Desk <desk@example.com>"},
+    "3c": {"Subject": "Invoice 1007", "Reply-To": "Front Desk <desk@example.com>"},
+    "4": {
+        "Subject": "Invoice 1008",
+        "To": "billing@example.com, Ben Sample <ben@example.com>",
+        "Cc": "Carol Sample <carol@example.com>",
+    },
+    "5a": {"Subject": "Invoice 1009"},
+    "5b": {"Subject": "Invoice 1010"},
+    "5c": {"Subject": "Invoice 1011", "To": "old-office@example.com"},
+    "6a": {"Subject": "Invoice 1012"},
+    "6b": {"Subject": "Invoice 1013"},
+    "7a": {"Subject": "Re: Invoice 1014"},
+    "7b": {"Subject": "AW: Rechnung 1015"},
+    "7c": {"Subject": ""},
+    "7d": {"Subject": "Pr\u00fcfung der Rechnung 1016 \U0001f9fe"},
+    "10": {"Subject": "Invoice 1017"},
+    "8a": {"Subject": "Invoice 1018", "From": "Refused Sample <%s>" % REFUSED},
+    "8b": {"Subject": "Invoice 1019"},
+}
+
+
+def reply_message_id(name, seed):
+    # The probe finds the mail of its case by this.
+    return "<reply-%s.s%d@example.com>" % (name, seed)
+
+
+def original_marker(name):
+    return "Original text for case %s." % name
+
+
+def answer_marker(name):
+    """The line that the probe puts into its reply text."""
+    return "Answer for case %s." % name
+
+
+def reply_mail(name, seed, date):
+    when = email.utils.formatdate(date)
+    fields = {
+        "Return-Path": "<ada@example.com>",
+        "Received": "from out.example.com (out.example.com [127.0.0.1])"
+        " by in.example.com with ESMTP id %s; %s" % (name, when),
+        "From": "Ada Sample <ada@example.com>",
+        "To": "billing@example.com",
+        "Subject": "",
+        "Date": when,
+        "Message-ID": reply_message_id(name, seed),
+        "MIME-Version": "1.0",
+        "Content-Type": "text/plain; charset=utf-8",
+    }
+    fields.update(REPLY_MAILS[name])
+    if not fields["Subject"].isascii():
+        fields["Subject"] = email.header.Header(fields["Subject"], "utf-8").encode()
+    head = "".join("%s: %s\r\n" % field for field in fields.items())
+    body = "Hello,\r\n\r\n%s\r\nPlease check the amount.\r\n\r\nAda\r\n"
+    return (head + "\r\n" + body % original_marker(name)).encode()
+
+
+def shown_header(value):
+    """One header value on one line, also decoded when it was encoded."""
+    flat = re.sub(r"\r?\n[ \t]*", " ", str(value)).strip()
+    decoded = str(email.header.make_header(email.header.decode_header(flat)))
+    return flat if decoded == flat else "%s  (reads: %s)" % (flat, decoded)
+
+
+SHOWN_HEADERS = (
+    "From", "Sender", "To", "Cc", "Reply-To", "Subject", "Message-ID", "In-Reply-To",
+    "References", "Date", "Auto-Submitted", "Content-Type",
+)
+
+
+def describe_received(name, raw, envelope, state):
+    """What the server got, as lines for the report. Made-up mail only."""
+    mail = email.message_from_bytes(raw)
+    lines = [
+        "    envelope sender: %s" % envelope["sender"],
+        "    envelope recipients: %s" % (", ".join(envelope["recipients"]) or "none"),
+    ]
+    for field in SHOWN_HEADERS:
+        values = mail.get_all(field) or []
+        shown = " | ".join(shown_header(value) or "(empty)" for value in values)
+        lines.append("    %s: %s" % (field, shown if values else "(no such header)"))
+    others = [key for key in mail.keys() if key.lower() not in map(str.lower, SHOWN_HEADERS)]
+    lines.append("    other headers: %s" % (", ".join(others) or "none"))
+    texts = []
+    for part in mail.walk():
+        if part.is_multipart():
+            continue
+        if part is not mail:
+            lines.append("    part: %s" % shown_header(part.get("Content-Type", "(no type)")))
+        if part.get_content_maintype() == "text":
+            data = part.get_payload(decode=True) or b""
+            try:
+                text = data.decode(part.get_content_charset("us-ascii"), "replace")
+            except LookupError:
+                text = data.decode("utf-8", "replace")
+            texts.append((part.get_content_type(), text))
+    for kind, text in texts:
+        lines.append("    text body (%s):" % kind)
+        lines += ["      | " + line for line in text.splitlines()[:60]]
+    # Line breaks may move when a text is wrapped for sending.
+    everything = " ".join(" ".join(text for _, text in texts).split())
+
+    def yes(value):
+        return "yes" if value else "no"
+
+    copy = mail.get("Message-ID", "").strip() in state["sent"]
+    lines += [
+        "    carries the text of this case: %s" % yes(answer_marker(name) in everything),
+        "    quotes the original's text: %s" % yes(original_marker(name) in everything),
+        "    the server's Sent folder has a copy with this Message-ID: %s" % yes(copy),
+    ]
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +616,37 @@ class Store:
             plan.flags.add("$Junk")
             self.boxes["Junk"].put(Stored(plan), version)
         self.last_number = count
+        self.mark()
+
+    def load_replies(self):
+        """Replace the inbox with the mails of REPLY_MAILS, the first one oldest."""
+        self.load(0)
+        now = int(time.time())
+        for age, name in zip(range(len(REPLY_MAILS), 0, -1), REPLY_MAILS):
+            date = now - age * 600
+            raw = reply_mail(name, self.seed, date)
+            self.boxes["INBOX"].put(Stored(raw=raw, date=date), self.version)
+
+    def mark(self):
+        """From here on, `after_reply` counts what Mail puts into its folders."""
+        self.marks = {name: self.boxes[name].next_uid for name in ("Sent", "Drafts")}
+
+    def after_reply(self, name):
+        def message_id(mail):
+            return Part(mail.bytes()).fields.get("Message-ID", "").strip()
+
+        def new(folder):
+            mails = self.boxes[folder].mails.items()
+            return [message_id(mail) for uid, mail in mails if uid >= self.marks[folder]]
+
+        wanted = reply_message_id(name, self.seed)
+        original = [m for m in self.boxes["INBOX"].mails.values() if message_id(m) == wanted]
+        return {
+            "original": sorted(original[0].flags) if original else None,
+            "sent": new("Sent"),
+            "drafts": new("Drafts"),
+            "drafts_made": self.boxes["Drafts"].next_uid - self.marks["Drafts"],
+        }
 
     def add(self, kind="small"):
         self.last_number += 1
@@ -1220,11 +1383,24 @@ class ImapSession(socketserver.BaseRequestHandler):
 
 
 # ---------------------------------------------------------------------------
-# SMTP: accepts everything and stores it in a folder
+# SMTP: stores what it accepts in a folder
 # ---------------------------------------------------------------------------
 
 
+def envelope_path(sink, name):
+    """Where the envelope of the stored mail `name` is kept, outside its folder."""
+    return os.path.join(os.path.dirname(sink), "envelopes", name + ".json")
+
+
 class SmtpSession(socketserver.BaseRequestHandler):
+    def setup(self):
+        self.sender = None
+        self.recipients = []
+        self.server.live.add(self.request)
+
+    def finish(self):
+        self.server.live.discard(self.request)
+
     def say(self, text):
         self.request.sendall(text.encode() + b"\r\n")
 
@@ -1247,8 +1423,21 @@ class SmtpSession(socketserver.BaseRequestHandler):
             self.say("250 SIZE 67108864")
         elif word == "AUTH":
             self._log_in(lines, line.split())
-        elif word in ("HELO", "MAIL", "RCPT", "RSET", "NOOP"):
+        elif word in ("HELO", "MAIL", "RSET", "NOOP"):
+            if word != "NOOP":
+                self.recipients = []
+                self.sender = self._address(line) if word == "MAIL" else None
             self.say("250 fine")
+        elif word == "RCPT":
+            address = self._address(line)
+            if address.lower() in self.server.refused:
+                self.server.note("550 RCPT: refused as asked")
+                self.say("550 5.1.1 this made-up recipient is refused")
+            else:
+                self.recipients.append(address)
+                self.say("250 fine")
+        elif word == "DATA" and not self.recipients:
+            self.say("503 5.5.1 no recipient")
         elif word == "DATA":
             self.say("354 end with a single dot")
             body = []
@@ -1257,9 +1446,16 @@ class SmtpSession(socketserver.BaseRequestHandler):
                 if part == b".":
                     break
                 body.append(part[1:] if part.startswith(b"..") else part)
-            path = os.path.join(self.server.folder, "%s.eml" % uuid.uuid4().hex)
-            with open(path, "xb") as file:
+            name = uuid.uuid4().hex
+            # The envelope comes first, and the mail gets its name when it is
+            # whole, because others watch for new mails while this writes.
+            envelope = {"sender": self.sender, "recipients": self.recipients}
+            with open(envelope_path(self.server.folder, name), "x", encoding="utf-8") as file:
+                json.dump(envelope, file)
+            path = os.path.join(self.server.folder, name)
+            with open(path + ".part", "xb") as file:
                 file.write(b"\r\n".join(body) + b"\r\n")
+            os.rename(path + ".part", path + ".eml")
             self.say("250 stored here and sent nowhere")
         elif word == "QUIT":
             self.say("221 bye")
@@ -1267,6 +1463,11 @@ class SmtpSession(socketserver.BaseRequestHandler):
         else:
             self.say("502 not known")
         return True
+
+    @staticmethod
+    def _address(line):
+        found = re.search(r":\s*<([^>]*)>", line)
+        return found.group(1) if found else line.partition(":")[2].strip()
 
     def _log_in(self, lines, words):
         method = words[1].upper() if len(words) > 1 else ""
@@ -1303,13 +1504,14 @@ class Lab:
         self.folder = folder
         self.log = os.path.join(folder, "server.log")
         self.store = Store(seed)
-        sink = os.path.join(folder, "sent")
-        os.makedirs(sink, mode=0o700, exist_ok=True)
+        self.sink = os.path.join(folder, "sent")
+        for path in (self.sink, os.path.join(folder, "envelopes")):
+            os.makedirs(path, mode=0o700, exist_ok=True)
         self.imap = Tcp((HOST, imap_port), ImapSession)
         self.imap.store = self.store
-        self.smtp = Tcp((HOST, smtp_port), SmtpSession)
-        self.smtp.folder = sink
-        self.imap.note = self.smtp.note = self.note
+        self.imap.note = self.note
+        self.refused = set()
+        self._open_smtp(smtp_port)
         self.socket_path = os.path.join(folder, "control")
         self.control = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.control.bind(self.socket_path)
@@ -1320,6 +1522,49 @@ class Lab:
         # Command names and reasons only. Nothing a mail contains is written.
         with open(self.log, "a", encoding="utf-8") as log:
             log.write(text + "\n")
+
+    def _open_smtp(self, port):
+        self.smtp = Tcp((HOST, port), SmtpSession)
+        self.smtp.folder = self.sink
+        self.smtp.note = self.note
+        self.smtp.refused = self.refused
+        self.smtp.live = set()
+        self.smtp_port = self.smtp.server_address[1]
+
+    def _close_smtp(self):
+        server, self.smtp = self.smtp, None
+        server.shutdown()
+        server.server_close()
+        # A client may keep its connection for the next mail.
+        for connection in list(server.live):
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def switch_smtp(self, state, address=None):
+        if state == "off" and self.smtp:
+            self._close_smtp()
+        elif state == "on" and not self.smtp:
+            self._open_smtp(self.smtp_port)
+            threading.Thread(target=self.smtp.serve_forever, daemon=True).start()
+        elif state == "refuse":
+            if not address:
+                raise ValueError("an address is missing")
+            self.refused.add(address.lower())
+        elif state == "accept":
+            self.refused.clear()
+        elif state not in ("on", "off"):
+            raise ValueError("unknown state")
+
+    def clear_sent(self):
+        """Forget what was sent. Returns how many mails that were."""
+        mails = [name for name in os.listdir(self.sink) if name.endswith(".eml")]
+        for name in mails:
+            os.unlink(os.path.join(self.sink, name))
+            os.unlink(envelope_path(self.sink, name[: -len(".eml")]))
+        self.store.mark()
+        return len(mails)
 
     def start(self):
         for server in (self.imap, self.smtp):
@@ -1355,14 +1600,23 @@ class Lab:
                 self.store.move_back()
             elif command == "renumber":
                 self.store.renumber()
+            elif command == "load-replies":
+                self.store.load_replies()
+            elif command == "smtp":
+                self.switch_smtp(request["state"], request.get("address"))
+            elif command == "clear-sent":
+                return {"removed": self.clear_sent()}
+            elif command == "after-reply":
+                return self.store.after_reply(request["name"])
             elif command not in ("status", "stop"):
                 raise ValueError("unknown command")
             return self.store.status()
 
     def close(self):
-        for server in (self.imap, self.smtp):
-            server.shutdown()
-            server.server_close()
+        self.imap.shutdown()
+        self.imap.server_close()
+        if self.smtp:
+            self._close_smtp()
         self.control.close()
         os.unlink(self.socket_path)
 
@@ -1374,6 +1628,40 @@ def ask(folder, request):
         connection.connect(os.path.join(folder, "control"))
         connection.sendall(json.dumps(request).encode() + b"\n")
         return json.loads(Lines(connection).line())
+
+
+def received(folder, name, wait=10):
+    """What arrived for the case `name`, and what Mail did to its folders.
+
+    Mail files its copy and marks the original only after the sending, so with
+    a mail in the folder this waits up to `wait` seconds for both.
+    """
+    sink = os.path.join(folder, "sent")
+    mails = sorted(entry for entry in os.listdir(sink) if entry.endswith(".eml"))
+    end = time.monotonic() + (wait if mails else 0)
+    while True:
+        state = ask(folder, {"command": "after-reply", "name": name})
+        if state["sent"] and "\\Answered" in (state["original"] or ()):
+            break
+        if time.monotonic() >= end:
+            break
+        time.sleep(0.5)
+    lines = [] if mails else ["  the server received NOTHING"]
+    for number, entry in enumerate(mails, 1):
+        lines.append("  received by the server, mail %d of %d:" % (number, len(mails)))
+        with open(os.path.join(sink, entry), "rb") as file:
+            raw = file.read()
+        with open(envelope_path(sink, entry[: -len(".eml")]), encoding="utf-8") as file:
+            envelope = json.load(file)
+        lines += describe_received(name, raw, envelope, state)
+    flags = state["original"]
+    lines += [
+        "  on the server, the original has the flags: %s"
+        % ("(the original is gone)" if flags is None else " ".join(flags) or "none"),
+        "  on the server, new in Sent: %d; saved to Drafts: %d, of which %d are still there"
+        % (len(state["sent"]), state["drafts_made"], len(state["drafts"])),
+    ]
+    return lines
 
 
 def profile(imap_port=IMAP_PORT, smtp_port=SMTP_PORT):
@@ -1434,6 +1722,14 @@ def main():
     commands.add_parser("move-out", help="move the newest mail to Archive")
     commands.add_parser("move-back", help="move that mail back to the inbox")
     commands.add_parser("renumber", help="give every mail in the inbox a new number")
+    commands.add_parser("load-replies", help="replace the inbox with the mails to reply to")
+    commands.add_parser("reply-names", help="print the names of these mails")
+    commands.add_parser("clear-sent", help="empty the folder of sent mails")
+    smtp = commands.add_parser("smtp", help="switch the SMTP side, or refuse a recipient")
+    smtp.add_argument("state", choices=("on", "off", "refuse", "accept"))
+    smtp.add_argument("address", nargs="?", default=REFUSED)
+    got = commands.add_parser("received", help="describe what was sent for one case")
+    got.add_argument("name", choices=tuple(REPLY_MAILS))
     commands.add_parser("stop", help="end the server")
     status = commands.add_parser("status", help="print how many mails there are")
     status.add_argument("--field", choices=("inbox", "fetched", "validity"))
@@ -1454,10 +1750,16 @@ def main():
             file.write(profile())
         print(path)
         return 0
+    if args.command == "reply-names":
+        print("\n".join(REPLY_MAILS))
+        return 0
+    if args.command == "received":
+        print("\n".join(received(args.folder, args.name)))
+        return 0
     request = {
         key: value
         for key, value in vars(args).items()
-        if key in ("command", "count", "kind")
+        if key in ("command", "count", "kind", "state", "address")
     }
     answer = ask(args.folder, request)
     if "error" in answer:

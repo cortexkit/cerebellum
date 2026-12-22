@@ -267,6 +267,85 @@ class LabTest(unittest.TestCase):
         self.assertEqual(len(files), 1)
         self.assertEqual(files[0].read_bytes(), b"Subject: Hi\r\n\r\n.dot\r\n")
 
+    def send(self, name, recipients, text, port=None):
+        port = port or self.lab.smtp.server_address[1]
+        with smtplib.SMTP("127.0.0.1", port, timeout=20) as client:
+            client.sendmail(ADDRESS, recipients, text.encode())
+
+    def test_a_reply_is_described_with_its_envelope_headers_and_text(self):
+        self.steer("load-replies")
+        self.assertEqual(self.steer("status")["inbox"], len(mail_lab.REPLY_MAILS))
+        raw = (
+            "From: Billing Example <billing@example.com>\r\n"
+            "To: =?utf-8?Q?B=C3=BCro?= <ada@example.com>\r\n"
+            "Subject: Re: Invoice\r\n 1001\r\n"
+            "Message-ID: <answer@example.com>\r\n"
+            "In-Reply-To: <reply-1.s7@example.com>\r\n"
+            "X-Mailer: test\r\n"
+            "Content-Type: text/plain; charset=utf-8\r\n"
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+            "Gr=C3=BC=C3=9Fe\r\n\r\nAnswer for=\r\n case 1.\r\n"
+        )
+        self.send("1", ["ada@example.com", "ben@example.com"], raw)
+        client = self.client()
+        found = self.uids(client, "HEADER", "Message-ID", '"<reply-1.s7@example.com>"')
+        self.ok(client.uid("STORE", found[0].decode(), "+FLAGS", "(\\Answered)"))
+        self.ok(client.append("Sent", "(\\Seen)", time.time(), raw.encode()))
+        lines = "\n".join(mail_lab.received(self.folder, "1", wait=0))
+        for wanted in (
+            "mail 1 of 1",
+            "envelope sender: billing@example.com",
+            "envelope recipients: ada@example.com, ben@example.com",
+            "To: =?utf-8?Q?B=C3=BCro?= <ada@example.com>  (reads: B\u00fcro <ada@example.com>)",
+            "Subject: Re: Invoice 1001\n",
+            "In-Reply-To: <reply-1.s7@example.com>",
+            "References: (no such header)",
+            "Auto-Submitted: (no such header)",
+            "other headers: X-Mailer, Content-Transfer-Encoding",
+            "| Gr\u00fc\u00dfe",
+            "carries the text of this case: yes",
+            "quotes the original's text: no",
+            "copy with this Message-ID: yes",
+            "the original has the flags: \\Answered",
+            "new in Sent: 1; saved to Drafts: 0",
+        ):
+            self.assertIn(wanted, lines)
+        self.assertEqual(self.steer("clear-sent"), {"removed": 1})
+        self.assertEqual(list(pathlib.Path(self.folder, "envelopes").iterdir()), [])
+        after = "\n".join(mail_lab.received(self.folder, "2a", wait=0))
+        self.assertIn("received NOTHING", after)
+        self.assertIn("flags: none", after)
+        self.assertIn("new in Sent: 0", after)
+
+    def test_a_recipient_is_refused_on_request_and_only_then(self):
+        self.steer("smtp", state="refuse", address=mail_lab.REFUSED)
+        with self.assertRaises(smtplib.SMTPRecipientsRefused) as refusal:
+            self.send("8a", [mail_lab.REFUSED.upper()], "Subject: No\r\n\r\nText\r\n")
+        self.assertEqual(list(refusal.exception.recipients.values())[0][0], 550)
+        self.assertEqual(self.steer("clear-sent"), {"removed": 0})
+        self.send("8a", ["ada@example.com"], "Subject: Yes\r\n\r\nText\r\n")
+        self.steer("smtp", state="accept")
+        self.send("8a", [mail_lab.REFUSED], "Subject: Yes\r\n\r\nText\r\n")
+        self.assertEqual(self.steer("clear-sent"), {"removed": 2})
+
+    def test_the_smtp_side_goes_off_with_its_connections_and_comes_back(self):
+        port = self.lab.smtp.server_address[1]
+        kept = smtplib.SMTP("127.0.0.1", port, timeout=20)
+        kept.ehlo()
+        self.assertNotIn("error", self.steer("smtp", state="off"))
+        with self.assertRaises((smtplib.SMTPServerDisconnected, OSError)):
+            kept.docmd("NOOP")
+            kept.docmd("NOOP")
+        kept.close()
+        with self.assertRaises(ConnectionRefusedError):
+            smtplib.SMTP("127.0.0.1", port, timeout=20)
+        self.steer("smtp", state="off")
+        # Reading mail goes on meanwhile.
+        self.assertEqual(len(self.uids(self.client())), COUNT)
+        self.steer("smtp", state="on")
+        self.send("8b", ["ada@example.com"], "Subject: Back\r\n\r\nText\r\n", port)
+        self.assertEqual(self.steer("clear-sent"), {"removed": 1})
+
     def test_the_control_socket_reports_a_wrong_command(self):
         self.assertIn("unknown command", self.steer("other")["error"])
         with socket.socket(socket.AF_UNIX) as raw:
@@ -299,9 +378,31 @@ class GeneratorTest(unittest.TestCase):
             self.assertTrue(60 <= len(ours) <= 95, len(ours))
             self.assertTrue(any(set(plan.cc) & set(mail_lab.OURS) for plan in newest))
 
+    def test_the_mails_to_reply_to_are_what_their_cases_need(self):
+        def mail(name):
+            return email.message_from_bytes(mail_lab.reply_mail(name, 7, 1000000000))
+
+        ids = {mail(name)["Message-ID"] for name in mail_lab.REPLY_MAILS}
+        self.assertEqual(len(ids), len(mail_lab.REPLY_MAILS))
+        for name in mail_lab.REPLY_MAILS:
+            self.assertIn(mail_lab.original_marker(name), mail(name).get_payload())
+        self.assertIn("desk@example.com", mail("3a")["Reply-To"])
+        self.assertIn("ada@example.com", mail("3a")["From"])
+        self.assertEqual(len(email.utils.getaddresses([mail("4")["To"]])), 2)
+        self.assertIn("carol@example.com", mail("4")["Cc"])
+        self.assertNotIn(ADDRESS, mail("5c")["To"])
+        self.assertEqual(mail("7c")["Subject"], "")
+        self.assertTrue(mail("7d")["Subject"].isascii())
+        self.assertIn("Pr\u00fcfung", mail_lab.shown_header(mail("7d")["Subject"]))
+        self.assertIn(mail_lab.REFUSED, mail("8a")["From"])
+
     def test_every_address_is_under_example_com(self):
-        for number in range(1, 200):
-            raw = mail_lab.render(mail_lab.plan_mail(7, number, 100000, 2000000000))
+        generated = [
+            mail_lab.render(mail_lab.plan_mail(7, number, 100000, 2000000000))
+            for number in range(1, 200)
+        ]
+        generated += [mail_lab.reply_mail(name, 7, 1000000000) for name in mail_lab.REPLY_MAILS]
+        for raw in generated:
             header = raw.split(b"\r\n\r\n", 1)[0]
             for address in re.findall(rb"@([\w.-]+)", header):
                 self.assertTrue((b"." + address).lower().endswith(b".example.com"), address)
