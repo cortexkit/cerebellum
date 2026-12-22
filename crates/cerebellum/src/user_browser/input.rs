@@ -57,6 +57,9 @@ struct Attempt {
     clear_attempted: bool,
     /// The approvals this call acts under, once it holds all of them.
     access: Option<Access>,
+    /// The ref of the element that gets the input, where it has one. The page
+    /// report lists the changes around it first.
+    acted: Option<String>,
     /// The page went quiet after the last input plan.
     settled: bool,
     /// The input replaced the top page with one that has no observer yet.
@@ -116,6 +119,7 @@ pub(super) async fn input(
                 current,
                 &access.once,
                 &access.destinations,
+                attempt.acted.as_deref(),
             ))
             .await
         }
@@ -390,6 +394,14 @@ async fn input_inner(
             .is_some_and(prompts::sign_in_control),
         _ => false,
     };
+    attempt.acted = args["ref"].as_str().map(str::to_owned).or_else(|| {
+        // A point can hit the text inside a control, so name the control.
+        context
+            .target()
+            .prior_refs(&snapshot)
+            .name(&frame, classification.activation_backend_node_id)
+            .cloned()
+    });
     let click_destination = (!keyboard)
         .then(|| {
             crate::browser::navigation::click_destination(dom_object, &classification, &frame.url)
@@ -1120,6 +1132,7 @@ async fn input_inner(
             current,
             once,
             destination_grants,
+            attempt.acted.as_deref(),
             attempt.settled,
             &mut reply,
         ))

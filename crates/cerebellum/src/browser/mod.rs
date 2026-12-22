@@ -2258,7 +2258,7 @@ impl BrowserPlane {
                 capability,
                 BrowserCapability::Click | BrowserCapability::ClickPoint | BrowserCapability::Type
             ) {
-                Box::pin(self.action_readback(identity, reply)).await;
+                Box::pin(self.action_readback(identity, args, reply)).await;
             }
         }
         if let Err(error) = &result {

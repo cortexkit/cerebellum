@@ -406,7 +406,65 @@ struct Snapshot {
     image: Option<Image>,
 }
 
-type StableOutlineRefs = HashMap<(String, u64), (String, FrameDocument)>;
+/// The number in each captured element's ref (`e12` is 12) and the backend
+/// node it names, grouped by the document that holds the element. Many
+/// snapshots each keep one for a whole page, so it repeats neither the
+/// document nor the ref's text per element.
+type StableOutlineRefs = Vec<(FrameDocument, Vec<(u64, u64)>)>;
+
+fn outline_refs(refs: &BTreeMap<String, ShownRef>) -> StableOutlineRefs {
+    let mut documents = StableOutlineRefs::new();
+    for (name, shown) in refs {
+        let Some(number) = name
+            .strip_prefix('e')
+            .and_then(|number| number.parse().ok())
+        else {
+            continue;
+        };
+        let element = (shown.identity.backend_node_id, number);
+        match documents
+            .iter_mut()
+            .find(|(document, _)| document.same_document(&shown.frame))
+        {
+            Some((_, elements)) => elements.push(element),
+            None => documents.push((shown.frame.clone(), vec![element])),
+        }
+    }
+    for (_, elements) in &mut documents {
+        elements.shrink_to_fit();
+    }
+    documents
+}
+
+/// The refs earlier reads of one page gave its elements.
+#[derive(Default)]
+struct PriorRefs {
+    names: Vec<(FrameDocument, HashMap<u64, String>)>,
+    /// The refs those reads printed. Only these are known to the agent.
+    printed: BTreeSet<String>,
+}
+
+impl PriorRefs {
+    fn name(&self, frame: &FrameDocument, backend: u64) -> Option<&String> {
+        self.names
+            .iter()
+            .find(|(document, _)| document.same_document(frame))?
+            .1
+            .get(&backend)
+    }
+
+    fn document(&mut self, frame: &FrameDocument) -> &mut HashMap<u64, String> {
+        let index = self
+            .names
+            .iter()
+            .position(|(document, _)| document.same_document(frame))
+            .unwrap_or_else(|| {
+                self.names.push((frame.clone(), HashMap::new()));
+                self.names.len() - 1
+            });
+        &mut self.names[index].1
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -687,9 +745,9 @@ impl UserBrowser {
         }
     }
 
-    fn prior_refs(&self, snapshot: &Snapshot) -> StableOutlineRefs {
+    fn prior_refs(&self, snapshot: &Snapshot) -> PriorRefs {
         let state = self.state();
-        let mut refs = HashMap::new();
+        let mut refs = PriorRefs::default();
         for previous in state
             .snapshot_order
             .iter()
@@ -704,14 +762,18 @@ impl UserBrowser {
                 continue;
             }
             for (name, shown) in &previous.refs {
-                refs.entry((
-                    shown.identity.frame_id.clone(),
-                    shown.identity.backend_node_id,
-                ))
-                .or_insert_with(|| (name.clone(), shown.frame.clone()));
+                refs.document(&shown.frame)
+                    .entry(shown.identity.backend_node_id)
+                    .or_insert_with(|| name.clone());
+                refs.printed.insert(name.clone());
             }
-            for (key, value) in previous.outline_refs.iter() {
-                refs.entry(key.clone()).or_insert_with(|| value.clone());
+            for (frame, elements) in previous.outline_refs.iter() {
+                let names = refs.document(frame);
+                for (backend, number) in elements {
+                    names
+                        .entry(*backend)
+                        .or_insert_with(|| format!("e{number}"));
+                }
             }
         }
         refs
@@ -3432,7 +3494,7 @@ async fn capture_attempt(
 ) -> Result<Value, Value> {
     let id = opaque("us");
     let mut snapshot = baseline(context, tab, document);
-    let prior_refs = context.target().prior_refs(&snapshot);
+    let mut prior_refs = context.target().prior_refs(&snapshot);
     let mut records = Vec::new();
     let mut record_frames = Vec::new();
     let mut frame_owners = BTreeMap::new();
@@ -3728,11 +3790,12 @@ async fn capture_attempt(
                 continue;
             }
             identity.target_id = tab.into();
+            // Repeated accessibility nodes for one DOM node share a ref in the
+            // first read too, so the next read finds each of them unchanged.
             let fresh = prior_refs
-                .get(&(identity.frame_id.clone(), identity.backend_node_id))
-                .filter(|(_, previous)| previous.same_document(frame))
-                .map(|(name, _)| name.clone())
-                .unwrap_or_else(|| {
+                .document(frame)
+                .entry(identity.backend_node_id)
+                .or_insert_with(|| {
                     // Never recycle numbers after releasing a route or reconnecting:
                     // a ref from another tab must not accidentally name a local node.
                     format!(
@@ -3742,7 +3805,8 @@ async fn capture_attempt(
                             .next_ref
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     )
-                });
+                })
+                .clone();
             if expected_zoom.is_some_and(|expected| expected.identity == identity) {
                 zoom_target = Some(fresh.clone());
             }
@@ -3960,7 +4024,7 @@ async fn capture_attempt(
                 record
                     .reference
                     .as_ref()
-                    .is_some_and(|name| prior_refs.values().any(|(prior, _)| prior == name))
+                    .is_some_and(|name| prior_refs.printed.contains(name))
             }),
         );
         return Ok(
@@ -4123,21 +4187,7 @@ async fn capture_attempt(
         omitted_frames > 0 || zoom_ref.is_some(),
     );
     if zoom_ref.is_none() {
-        snapshot.outline_refs = Arc::new(
-            outline
-                .refs()
-                .filter_map(|reference| {
-                    let shown = snapshot.refs.get(reference)?;
-                    Some((
-                        (
-                            shown.identity.frame_id.clone(),
-                            shown.identity.backend_node_id,
-                        ),
-                        (reference.to_owned(), shown.frame.clone()),
-                    ))
-                })
-                .collect(),
-        );
+        snapshot.outline_refs = Arc::new(outline_refs(&snapshot.refs));
         snapshot.outline = Some(outline);
     }
     let filter_matched = rendered.filter_matched;
