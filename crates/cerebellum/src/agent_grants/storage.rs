@@ -270,6 +270,7 @@ fn decode_state(bytes: &[u8]) -> Result<AgentGrantStoreState, AgentGrantStoreErr
 }
 
 pub(super) fn save_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::permission_files::check(path)?;
     cerebellum_core::private_fs::create_dir_all_durable(directory_of(path))?;
     atomic_replace(path, bytes, FaultPoint::Other).map_err(|failure| failure.error)
 }
