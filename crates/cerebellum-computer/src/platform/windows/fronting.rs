@@ -1,12 +1,14 @@
 //! Windows foreground observations and HWND-bound activation.
 
 use super::app_state::windows;
-use super::identity::{frame_proof, frame_target_pid, reprove_package, FrameProof, IDENTITY_BOUND};
+use super::identity::{
+    frame_proof, frame_target_pid_for_route, reprove_package, FrameProof, IDENTITY_BOUND,
+};
 use super::picture::common_keys;
 use super::*;
 use cerebellum_windows::{
     foreground_window_number, last_input_tick, retain_image_process, set_foreground_window,
-    window_identity_facts, ProcessStartTime, RetainedProcessHandle,
+    window_routing_facts, ProcessStartTime, RetainedProcessHandle, TokenFacts,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -30,6 +32,8 @@ pub(super) use takeover::{dispatch_takeover, physical_pointer_pixel};
 #[cfg(all(feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub use bracket::desk_lose_coverage_on_next_read;
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+pub(super) use bracket::{native_preflight, PreflightRefusal};
 
 pub fn background_restore_admitted(
     inputs: &ImmutableReleaseInputs,
@@ -69,9 +73,22 @@ fn generation(process: &RetainedProcessHandle) -> Option<u64> {
 }
 
 fn readable_integrity(process: &RetainedProcessHandle) -> bool {
-    process
-        .token_facts()
-        .is_some_and(|token| !token.elevated && token.integrity_rid <= 0x2000)
+    token_integrity(process.token_facts()) == TokenIntegrity::Safe
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenIntegrity {
+    Safe,
+    Elevated,
+    Unreadable,
+}
+
+fn token_integrity(token: Option<TokenFacts>) -> TokenIntegrity {
+    match token {
+        None => TokenIntegrity::Unreadable,
+        Some(token) if token.elevated || token.integrity_rid > 0x2000 => TokenIntegrity::Elevated,
+        Some(_) => TokenIntegrity::Safe,
+    }
 }
 
 /// An exact HWND and the retained generation the frame represents. Keep the
@@ -89,10 +106,10 @@ pub(super) struct Binding {
 
 impl Binding {
     fn read(number: u32, target: Option<Arc<RetainedProcessHandle>>) -> Option<Self> {
-        let root = window_identity_facts(number).ok()?;
+        let root = window_routing_facts(number).ok()?;
         let target = match target {
             Some(target) => target,
-            None => Arc::new(retain_image_process(frame_target_pid(&root).ok()?).ok()?),
+            None => Arc::new(retain_image_process(frame_target_pid_for_route(&root).ok()?).ok()?),
         };
         let owner = if root.pid == target.pid() {
             Arc::clone(&target)
@@ -117,7 +134,7 @@ impl Binding {
     fn current(&self) -> bool {
         generation(&self.owner) == Some(self.owner_start)
             && generation(&self.target) == Some(self.target_start)
-            && window_identity_facts(self.number)
+            && window_routing_facts(self.number)
                 .is_ok_and(|root| root.pid == self.owner.pid() && root.class == self.class)
             && frame_proof(&self.target, self.pid(), self.number)
                 .ok()
@@ -132,6 +149,16 @@ impl Binding {
 
     fn safe_integrity(&self) -> bool {
         readable_integrity(&self.owner) && readable_integrity(&self.target)
+    }
+
+    fn preflight_integrity(&self) -> TokenIntegrity {
+        let owner = token_integrity(self.owner.token_facts());
+        // A binding whose frame owner is its target retains the same handle.
+        if owner == TokenIntegrity::Safe && !Arc::ptr_eq(&self.owner, &self.target) {
+            token_integrity(self.target.token_facts())
+        } else {
+            owner
+        }
     }
 
     fn is_shell_desktop(&self) -> bool {

@@ -110,6 +110,15 @@ mod process_readings;
 pub mod profile_fs;
 #[cfg(windows)]
 mod program_names;
+#[cfg(windows)]
+mod raw_input;
+#[cfg(windows)]
+pub use raw_input::{
+    performance_counter, performance_frequency, RawInputKeys, RawInputReadings, RawInputSink,
+};
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use raw_input::{SampledPacket, SinkMeterReading, SinkSample};
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub mod raw_input_probe;
@@ -262,7 +271,8 @@ pub use token_facts::{
 #[cfg(windows)]
 pub use window_identity_facts::{
     child_window_numbers, desktop_window_numbers, direct_child_window_owners,
-    window_identity_facts, windows_system_directory, ChildWindowOwner, WindowIdentityFacts,
+    window_identity_facts, window_routing_facts, windows_system_directory, ChildWindowOwner,
+    WindowIdentityFacts, WindowRoutingFacts,
 };
 #[cfg(windows)]
 pub use window_state_facts::{

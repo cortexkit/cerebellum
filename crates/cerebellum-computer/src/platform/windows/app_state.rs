@@ -25,6 +25,7 @@ use super::identity::{
     LiveIdentity, Principal, IDENTITY_BOUND,
 };
 use super::launch::{script_host, LaunchInventory};
+use super::person_input::PersonInputWatch;
 
 mod actions;
 mod package_names;
@@ -306,6 +307,7 @@ pub struct WindowsAppStateSource {
     cache: Arc<Mutex<WindowCache>>,
     app_blocked: fn(&LiveIdentity) -> bool,
     launch: Option<LaunchInventory>,
+    person_input: Option<Arc<PersonInputWatch>>,
 }
 
 #[derive(Default)]
@@ -358,6 +360,7 @@ impl WindowsAppStateSource {
             cache: Arc::default(),
             app_blocked,
             launch: None,
+            person_input: None,
         }
     }
 
@@ -368,6 +371,12 @@ impl WindowsAppStateSource {
     ) -> std::io::Result<Self> {
         self.launch = Some(LaunchInventory::start(name_blocked)?);
         Ok(self)
+    }
+
+    /// Start the passive watch after the Windows review and startup permission checks pass.
+    pub fn with_person_input_watch(mut self) -> Self {
+        self.person_input = PersonInputWatch::start().map(Arc::new);
+        self
     }
     /// Test the same client setup used for reads, without opening an application window.
     pub fn client_available() -> bool {
@@ -856,6 +865,16 @@ impl AppStateSource for WindowsAppStateSource {
 
     fn frontmost_pid(&self) -> Option<u32> {
         read_foreground_pid()
+    }
+
+    fn hardware_input(
+        &self,
+        target: &ProcessGrant,
+    ) -> Result<(Instant, Option<Instant>), ElementActionError> {
+        self.person_input
+            .as_ref()
+            .and_then(|watch| watch.sample(|| read_foreground_pid() == Some(target.pid)))
+            .ok_or(ElementActionError::UnsupportedOnPlatform)
     }
 
     fn running_apps(&self) -> Result<Vec<RunningApp>, AppStateReadError> {

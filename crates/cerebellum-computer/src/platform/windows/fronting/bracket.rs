@@ -463,6 +463,55 @@ pub fn desk_lose_coverage_on_next_read() {
     DESK_LOSE_COVERAGE.set(true);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::platform::windows) enum PreflightRefusal {
+    UnsafeDesktop,
+    UnboundForeground,
+    UnreadableIntegrity,
+    Elevated,
+    Changed,
+}
+
+fn foreground_preflight<const CONFIRM_ELEVATION: bool, W>(
+    desktop_safe: impl FnOnce() -> bool,
+    read_foreground: impl FnOnce() -> Option<W>,
+    integrity: impl FnOnce(&W) -> TokenIntegrity,
+    is_foreground: impl FnOnce(&W) -> bool,
+) -> Result<W, PreflightRefusal> {
+    if !desktop_safe() {
+        return Err(PreflightRefusal::UnsafeDesktop);
+    }
+    let previous = read_foreground().ok_or(PreflightRefusal::UnboundForeground)?;
+    match integrity(&previous) {
+        TokenIntegrity::Unreadable => return Err(PreflightRefusal::UnreadableIntegrity),
+        TokenIntegrity::Elevated => {
+            // Dispatch already refuses here. An attended receipt needs proof
+            // that the elevated binding is still the actual foreground.
+            return Err(if CONFIRM_ELEVATION && !is_foreground(&previous) {
+                PreflightRefusal::Changed
+            } else {
+                PreflightRefusal::Elevated
+            });
+        }
+        TokenIntegrity::Safe => {}
+    }
+    if !is_foreground(&previous) {
+        return Err(PreflightRefusal::Changed);
+    }
+    Ok(previous)
+}
+
+/// Read admission facts without acquiring the foreground-write lock or starting an observer.
+pub(in crate::platform::windows) fn native_preflight<const CONFIRM_ELEVATION: bool>(
+) -> Result<Binding, PreflightRefusal> {
+    foreground_preflight::<CONFIRM_ELEVATION, _>(
+        desktop_safe,
+        || foreground_window_number().and_then(|hwnd| Binding::read(hwnd, None)),
+        Binding::preflight_integrity,
+        Binding::is_foreground,
+    )
+}
+
 pub(in crate::platform::windows) fn run_native(
     target: &ProcessGrant,
     bound: u64,
@@ -487,22 +536,30 @@ pub(in crate::platform::windows) fn run_native(
     };
     // Check the input desktop and the current foreground window before
     // subscribing to input or sending probes.
-    if !desktop_safe() {
-        cerebellum_windows::desk_note!("input_observer.preflight", "refused=unsafe_desktop");
-        return refuse(hooks, BracketStop::ObserverUnavailable);
-    }
-    let Some(previous) = foreground_window_number().and_then(|hwnd| Binding::read(hwnd, None))
-    else {
-        return refuse(hooks, BracketStop::PreviousUnknown);
+    let previous = match native_preflight::<false>() {
+        Ok(previous) => previous,
+        Err(PreflightRefusal::UnsafeDesktop) => {
+            cerebellum_windows::desk_note!("input_observer.preflight", "refused=unsafe_desktop");
+            return refuse(hooks, BracketStop::ObserverUnavailable);
+        }
+        Err(PreflightRefusal::UnboundForeground) => {
+            return refuse(hooks, BracketStop::PreviousUnknown);
+        }
+        Err(PreflightRefusal::UnreadableIntegrity | PreflightRefusal::Elevated) => {
+            cerebellum_windows::desk_note!(
+                "input_observer.preflight",
+                "refused=previous_integrity"
+            );
+            return refuse(hooks, BracketStop::ObserverUnavailable);
+        }
+        Err(PreflightRefusal::Changed) => {
+            cerebellum_windows::desk_note!(
+                "input_observer.preflight",
+                "refused=foreground_changed"
+            );
+            return refuse(hooks, BracketStop::ObserverUnavailable);
+        }
     };
-    if !previous.safe_integrity() {
-        cerebellum_windows::desk_note!("input_observer.preflight", "refused=previous_integrity");
-        return refuse(hooks, BracketStop::ObserverUnavailable);
-    }
-    if !previous.is_foreground() {
-        cerebellum_windows::desk_note!("input_observer.preflight", "refused=foreground_changed");
-        return refuse(hooks, BracketStop::ObserverUnavailable);
-    }
     let picture = matches!(&work, NativeWork::Read(_));
     let retained = dispatch_process(target);
     // The proof can take up to its whole time limit. A cancel in the meantime
