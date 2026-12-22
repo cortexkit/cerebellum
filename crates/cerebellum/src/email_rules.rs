@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cerebellum_ability::app_command::address_parts;
+use cerebellum_ability::app_command::{address_eq, address_parts};
 use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -10,6 +10,8 @@ use tokio::sync::Mutex;
 use crate::mail_handoffs::{Drain, Settlement};
 
 mod computer;
+#[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
+pub(crate) mod from_card;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 pub(crate) mod matching;
 mod scope;
@@ -184,6 +186,41 @@ pub(crate) struct ReviewedAccount {
     pub(crate) addresses: Vec<String>,
 }
 
+/// One of the accounts Mail has right now.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveAccount<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) enabled: bool,
+    pub(crate) addresses: &'a [String],
+}
+
+impl ReviewedAccount {
+    /// The reviewed addresses a rule can't be saved for any more: the account
+    /// is gone, disabled or no longer has the address, or another account has
+    /// it too. Every way to save a rule makes this one comparison.
+    pub(crate) fn changed_addresses<'a>(&'a self, accounts: &[LiveAccount<'_>]) -> Vec<&'a String> {
+        let has = |account: &LiveAccount<'_>, address: &str| {
+            account
+                .addresses
+                .iter()
+                .any(|candidate| address_eq(address, candidate))
+        };
+        self.addresses
+            .iter()
+            .filter(|address| {
+                let owned = accounts
+                    .iter()
+                    .find(|account| account.id == self.mail_account_id && account.enabled)
+                    .is_some_and(|account| has(account, address));
+                !owned
+                    || accounts
+                        .iter()
+                        .any(|account| account.id != self.mail_account_id && has(account, address))
+            })
+            .collect()
+    }
+}
+
 pub(crate) struct Add<'a> {
     pub(crate) agent_id: &'a str,
     pub(crate) computer: &'a ComputerId,
@@ -310,7 +347,21 @@ impl Store {
         request_live: impl FnOnce() -> bool,
     ) -> Result<Vec<Rule>, AddError> {
         let mut state = self.state.lock().await;
-        let (mut rows, present) = self.storage.load(&mut state, request_live)?;
+        let (created, drain) = self.add_locked(&mut state, add, request_live)?;
+        drop(state);
+        settle(drain).await?;
+        Ok(created)
+    }
+
+    /// Save the rules of `add` while the caller holds the store's lock. The
+    /// caller releases the lock before it waits for the returned handoffs.
+    fn add_locked(
+        &self,
+        state: &mut State,
+        add: Add<'_>,
+        request_live: impl FnOnce() -> bool,
+    ) -> Result<(Vec<Rule>, Drain), AddError> {
+        let (mut rows, present) = self.storage.load(state, request_live)?;
         // The caller read the replaced rule's effect before this lock (to
         // decide which confirmation to ask for). Checking here only that the
         // id is still present is enough, because a rule id's effect never
@@ -371,7 +422,7 @@ impl Store {
             .collect();
         let replaced = replaced.map(|index| rows.remove(index));
         rows.extend(created.iter().cloned());
-        let saved = self.storage.write(&mut state, safe, rows, present);
+        let saved = self.storage.write(state, safe, rows, present);
         for row in &created {
             if saved.is_ok()
                 || (saved == Err(AddError::SaveUnconfirmed) && row.effect == Effect::Block)
@@ -384,7 +435,7 @@ impl Store {
                 || (saved == Err(AddError::SaveUnconfirmed) && row.effect == Effect::Allow)
             {
                 state.withdraw_reviews(row);
-                self.keep_listed(&mut state, row);
+                self.keep_listed(state, row);
             }
         }
         saved?;
@@ -396,9 +447,7 @@ impl Store {
                 .map(|row| row.rule_id.as_str()),
             &created,
         );
-        drop(state);
-        settle(drain).await?;
-        Ok(created)
+        Ok((created, drain))
     }
 
     /// Remove one rule. The effect is checked under the same lock as the

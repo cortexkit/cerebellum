@@ -24,7 +24,11 @@ use cerebellum_ability::app_command::{address_eq, address_parts, MailDraft};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-use crate::mail_handoffs::Token;
+use crate::{
+    email_rules::{LiveAccount, ReviewedAccount},
+    mail_handoffs::Token,
+    mail_rule_save,
+};
 
 use super::{Context, Outcome};
 pub(super) use authority::Bind;
@@ -108,7 +112,18 @@ impl Refusal {
         if matches!(self.code, "consent_unavailable" | "rules_unavailable") {
             reply["retryable"] = json!(true);
         }
-        if let Some(command) = self.residual {
+        if self.code == "rule_not_saved" {
+            reply["message"] = json!(mail_rule_save::NOT_SAVED);
+            if self.cause == Some("automation_permission_required") {
+                reply["message"] = json!(format!(
+                    "{} {}",
+                    mail_rule_save::NOT_SAVED,
+                    crate::email_rules::AUTOMATION_PERMISSION_REMEDY
+                ));
+            }
+        } else if self.code == "save_unconfirmed" {
+            reply["message"] = json!(mail_rule_save::UNCONFIRMED);
+        } else if let Some(command) = self.residual {
             reply["residual_message"] = json!(true);
             reply["message"] = json!(command.left_behind());
         } else if self.code == "mail_failed" {
@@ -163,6 +178,8 @@ struct Sender {
     account_id: String,
     address: String,
     inferred: bool,
+    /// Whether the accounts read at the start allow a rule for this sender.
+    can_have_rule: bool,
 }
 
 fn enabled_accounts<'a>(
@@ -208,11 +225,34 @@ impl Sender {
         } else {
             sole_sender(accounts).ok_or_else(|| Refusal::new("sender_unresolved"))?
         };
-        Ok(Self {
+        let mut sender = Self {
             account_id: account.id.clone(),
             address: address.to_owned(),
             inferred: from.is_none(),
-        })
+            can_have_rule: false,
+        };
+        sender.can_have_rule = sender.may_have_rule(accounts);
+        Ok(sender)
+    }
+
+    /// The comparison that the Permissions page makes before it saves a rule.
+    /// It is stricter than the one for a send: no other account may have the
+    /// address, not even a disabled one.
+    fn may_have_rule(&self, accounts: &[Account]) -> bool {
+        let live: Vec<_> = accounts
+            .iter()
+            .map(|account| LiveAccount {
+                id: &account.id,
+                enabled: account.enabled,
+                addresses: &account.addresses,
+            })
+            .collect();
+        ReviewedAccount {
+            mail_account_id: self.account_id.clone(),
+            addresses: vec![self.address.clone()],
+        }
+        .changed_addresses(&live)
+        .is_empty()
     }
 
     fn check(&self, accounts: &[Account]) -> Result<(), Refusal> {

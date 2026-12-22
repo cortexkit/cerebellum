@@ -1,0 +1,71 @@
+//! What the reply to a Mail send says about the rule its card saved.
+//!
+//! The rule outlives the call. So once it may be saved, every reply says so,
+//! also when a stop chooses the reply instead of the Mail worker. The state
+//! belongs to the call's arbiter, which is the one place both kinds of reply
+//! can read.
+
+use std::sync::{Mutex, PoisonError};
+
+use serde_json::{json, Value};
+
+const SAVED_NOT_SENT: &str = "The rule was saved, but the email wasn't sent.";
+const SAVED_UNCERTAIN: &str = "The rule was saved, but it isn't certain that the email was sent.";
+pub(crate) const NOT_SAVED: &str = "Not sent. The rule couldn't be saved.";
+pub(crate) const UNCONFIRMED: &str =
+    "Not sent. It isn't certain that the rule was saved. Check Permissions before trying again.";
+/// The start of the refusal that says a draft may be left. The rule's own
+/// sentence replaces it.
+pub(crate) const NO_EMAIL: &str = "No email was sent. ";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum State {
+    #[default]
+    None,
+    /// The write has begun and didn't report its end.
+    Unconfirmed,
+    Saved,
+}
+
+#[derive(Default)]
+pub(crate) struct RuleSave(Mutex<State>);
+
+impl RuleSave {
+    fn set(&self, state: State) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+
+    /// Call right before the last check and the write.
+    pub(crate) fn begin(&self) {
+        self.set(State::Unconfirmed);
+    }
+
+    /// The rule isn't there.
+    pub(crate) fn failed(&self) {
+        self.set(State::None);
+    }
+
+    pub(crate) fn saved(&self) {
+        self.set(State::Saved);
+    }
+
+    pub(crate) fn disclose(&self, reply: &mut Value) {
+        let state = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match state {
+            State::None => {}
+            // Nothing is sent before the save has reported its end.
+            State::Unconfirmed => reply["message"] = json!(UNCONFIRMED),
+            State::Saved => {
+                reply["rule_saved"] = json!(true);
+                if reply["effect_status"] == "effect_indeterminate" {
+                    reply["message"] = json!(SAVED_UNCERTAIN);
+                } else if reply.get("result").is_none() {
+                    let rest = reply["message"].as_str().unwrap_or_default();
+                    let rest = rest.strip_prefix(NO_EMAIL).unwrap_or(rest);
+                    let message = format!("{SAVED_NOT_SENT} {rest}");
+                    reply["message"] = json!(message.trim_end());
+                }
+            }
+        }
+    }
+}

@@ -1612,6 +1612,9 @@ pub struct TerminalArbiter {
     pub(crate) fronting_domain: std::sync::atomic::AtomicUsize,
     route_namespace: std::sync::atomic::AtomicUsize,
     host_command: std::sync::atomic::AtomicBool,
+    /// Whether this call's Mail card saved a rule, which its reply must say.
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    pub(crate) rule_save: crate::mail_rule_save::RuleSave,
     #[cfg(test)]
     pub(crate) picture_text_boundary_bytes_for_test: std::sync::OnceLock<usize>,
 }
@@ -1679,6 +1682,8 @@ impl TerminalArbiter {
             fronting_domain: std::sync::atomic::AtomicUsize::new(0),
             route_namespace: std::sync::atomic::AtomicUsize::new(0),
             host_command: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            rule_save: Default::default(),
             #[cfg(test)]
             picture_text_boundary_bytes_for_test: std::sync::OnceLock::new(),
         }
@@ -2587,6 +2592,12 @@ pub(crate) async fn run_arbitrated_route(
                     body["detail"]["dispatched"] = json!(false);
                 }
             });
+        }
+        // The Mail worker says it in its own reply. A stop chose this one
+        // without knowing about the rule.
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        if terminal.state.lock().unwrap().cause.is_some() {
+            chosen = rebuild_body(chosen, |body| terminal.rule_save.disclose(body));
         }
         // Held-input release first, then the restore, within one shared
         // RELEASE_BUDGET_MS: restoring while a key may still be held would

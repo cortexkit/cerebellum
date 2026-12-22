@@ -34,6 +34,7 @@ impl Setup {
         let reads = Arc::new(AtomicUsize::new(0));
         Arc::get_mut(&mut planes.management).unwrap().email_fixture = Fixture {
             reviewed,
+            self_now: Default::default(),
             self_id: computer.then(|| {
                 email_rules::ComputerId::from_connected_devices_self(SELF_ID.into()).unwrap()
             }),

@@ -1,6 +1,7 @@
 //! Authorize one Mail send before constructing or committing the message.
 
 mod card;
+mod rule;
 
 use std::{
     sync::{Arc, OnceLock},
@@ -32,6 +33,25 @@ pub(in super::super) struct Services {
     live: Option<Arc<LiveCall>>,
     agent: String,
     pub(in super::super) review_id: Arc<OnceLock<String>>,
+    /// The id and source of the rule that the card's answer asked for.
+    pub(in super::super) card_rule: Arc<OnceLock<(String, &'static str)>>,
+}
+
+/// When the card must have its answer, so that the rest still fits in the
+/// budget. `None` when it no longer does.
+struct AnswerBy {
+    /// For an answer that only sends this email.
+    send: Option<Instant>,
+    /// For an answer that saves a rule first.
+    rule: Option<Instant>,
+}
+
+enum Approval {
+    /// The send may go ahead.
+    Granted,
+    /// The rule has to be saved first. The channel says that the card's answer
+    /// was applied.
+    SaveRule(oneshot::Sender<()>),
 }
 
 impl Services {
@@ -51,6 +71,7 @@ impl Services {
                 .expect("host command resolved for an admitted agent")
                 .to_owned(),
             review_id: Arc::default(),
+            card_rule: Arc::default(),
         }
     }
 
@@ -112,10 +133,11 @@ impl Services {
         evaluation: &mut Evaluation,
         context: &Context,
         stop: &mut oneshot::Receiver<()>,
-        filing_deadline: Option<Instant>,
-    ) -> Result<(), Refusal> {
-        let Path::Review(review) = &mut evaluation.path else {
-            return Ok(());
+        answer_by: &AnswerBy,
+    ) -> Result<Approval, Refusal> {
+        let Evaluation { computer, path } = evaluation;
+        let Path::Review(review) = path else {
+            return Ok(Approval::Granted);
         };
         let _ = self.review_id.set(review.id().to_owned());
         let live = self
@@ -123,7 +145,7 @@ impl Services {
             .as_ref()
             .ok_or_else(|| Refusal::new("review_unavailable"))?;
         context.check_pre_make()?;
-        let cutoff = filing_deadline.ok_or_else(|| Refusal::new("expired"))?;
+        let cutoff = answer_by.send.ok_or_else(|| Refusal::new("expired"))?;
         let preview = card::preview(&sender.address, draft)?;
         let route = tokio::select! {
             biased;
@@ -132,22 +154,43 @@ impl Services {
             _ = tokio::time::sleep_until(cutoff) => return Err(Refusal::new("expired")),
             opened = card::open(&self.desk, live) => opened?,
         };
+        // An older Approvals would take this answer without a device check.
+        let offer = if route
+            .features()
+            .is_some_and(|features| features.option_presence)
+        {
+            tokio::select! {
+                biased;
+                _ = &mut *stop => return Err(stopped(context)),
+                _ = review.withdrawn() => return Err(Refusal::new("withdrawn")),
+                _ = tokio::time::sleep_until(cutoff) => return Err(Refusal::new("expired")),
+                offer = self.offer_rule(draft, sender, computer, answer_by.rule) => offer,
+            }
+        } else {
+            None
+        };
+        let expires = offer.as_ref().map_or(cutoff, |offer| offer.cutoff);
         let (decision, expires) = card::file(
             route,
             card::Preview {
                 review_id: review.id().to_owned(),
                 text: preview,
+                always: offer.map(|offer| offer.label),
             },
-            cutoff,
+            expires,
         )?;
-        let registered = wait_for_decision(context, review, stop, decision, expires).await?;
+        let (grant, registered) =
+            wait_for_decision(context, review, stop, decision, expires).await?;
+        if grant == card::Grant::Always {
+            return Ok(Approval::SaveRule(registered));
+        }
         tokio::select! {
             biased;
             _ = stop => Err(stopped(context)),
             result = self.management.email_rules.approve(review, cutoff) => result.map_err(rule_refusal),
         }?;
         let _ = registered.send(());
-        Ok(())
+        Ok(Approval::Granted)
     }
 }
 
@@ -155,9 +198,9 @@ async fn wait_for_decision(
     context: &Context,
     review: &mut Review,
     stop: &mut oneshot::Receiver<()>,
-    decision: oneshot::Receiver<Result<oneshot::Sender<()>, Refusal>>,
+    decision: oneshot::Receiver<Result<card::Granted, Refusal>>,
     expires: Instant,
-) -> Result<oneshot::Sender<()>, Refusal> {
+) -> Result<card::Granted, Refusal> {
     tokio::select! {
         biased;
         _ = stop => Err(stopped(context)),
@@ -205,6 +248,12 @@ fn reserve<A: Adapter>(recipients: usize) -> Duration {
         + Work::<A>::COMMIT_RESERVE
 }
 
+/// A card that offers to save a rule leaves time to read the accounts once
+/// more before the save. Only a card for one recipient offers it.
+fn rule_reserve<A: Adapter>() -> Duration {
+    reserve::<A>(1) + A::ACCOUNTS_TIMEOUT
+}
+
 pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter: A) -> Outcome {
     let (Some(_), Some(deadline)) = (context.send.as_ref(), context.deadline) else {
         return Outcome::Refused("internal_error");
@@ -248,21 +297,36 @@ pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter:
         Ok(evaluation) => evaluation,
         Err(refusal) => return Outcome::MailRefused(refusal),
     };
-    let reserve = reserve::<A>(work.draft.to().len());
-    let filing_deadline =
-        (!work.budget.available(reserve).is_zero()).then(|| work.budget.cutoff(reserve));
-    let outcome = match services
+    let cutoff =
+        |reserve| (!work.budget.available(reserve).is_zero()).then(|| work.budget.cutoff(reserve));
+    let answer_by = AnswerBy {
+        send: cutoff(reserve::<A>(work.draft.to().len())),
+        rule: cutoff(rule_reserve::<A>()),
+    };
+    let approved = services
         .approve(
             &work.draft,
             &sender,
             &mut evaluation,
             &context,
             &mut stop,
-            filing_deadline,
+            &answer_by,
         )
-        .await
-    {
-        Ok(()) => {
+        .await;
+    let approved = match (approved, answer_by.send) {
+        (Ok(Approval::Granted), _) => Ok(work),
+        (Ok(Approval::SaveRule(applied)), Some(cutoff)) => {
+            rule::save(&context, services, work, &sender, &mut evaluation, cutoff)
+                .await
+                .inspect(|_| {
+                    let _ = applied.send(());
+                })
+        }
+        (Ok(Approval::SaveRule(_)), None) => Err(Refusal::new("expired")),
+        (Err(refusal), _) => Err(refusal),
+    };
+    let outcome = match approved {
+        Ok(work) => {
             construct_and_send(&context, services, work, sender, &evaluation, &mut stop).await
         }
         Err(refusal) => Outcome::MailRefused(refusal),
@@ -280,6 +344,7 @@ fn production_event_reserve_leaves_budget_for_a_full_size_review() {
     // The account read before filing and every event after approval must fit
     // in the budget.
     assert!(Native::ACCOUNTS_TIMEOUT + reserve::<Native>(50) < ADAPTER_BUDGET);
+    assert!(Native::ACCOUNTS_TIMEOUT + rule_reserve::<Native>() < ADAPTER_BUDGET);
 }
 
 async fn construct_and_send<A: Adapter>(

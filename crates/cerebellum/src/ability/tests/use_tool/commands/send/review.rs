@@ -2,6 +2,7 @@ use super::*;
 
 const ONCE: &str = "transient-preview-once-v1";
 const PREVIEW: &str = "transient-preview-v1";
+pub(super) const OPTION_PRESENCE: &str = "option-presence-v1";
 
 fn vectors(set: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -9,7 +10,7 @@ fn vectors(set: &str) -> std::path::PathBuf {
         .join(set)
 }
 
-fn vector(set: &str, name: &str) -> Value {
+pub(super) fn vector(set: &str, name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(vectors(set).join(name)).unwrap()).unwrap()
 }
 
@@ -24,6 +25,10 @@ fn published_preview_vectors_are_unchanged() {
         (
             ONCE,
             "beca936614abbe66010c44e329e5c92a4a97173af29c52bea46b71e04ef1a55b",
+        ),
+        (
+            OPTION_PRESENCE,
+            "34ccdcaaddd8cb0f2d6d2ea4b21db4f09a8915792740e6435bd2e64c3835824c",
         ),
     ] {
         let directory = vectors(set);
