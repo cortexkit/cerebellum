@@ -332,3 +332,119 @@ async fn a_presented_page_is_checked_for_a_prompt_only_if_its_peer_allows_it() {
         assert_eq!(!captures.is_empty(), readable, "{case}: {captures:?}");
     }
 }
+
+/// A page without any field to fill in, whose only control is `name`.
+fn page_with_control(fixture: &Fixture, role: &str, name: &str, disabled: bool) {
+    page(fixture, name, &["type", "text"], true);
+    let mut state = fixture.state.lock().unwrap();
+    let nodes = &mut state.ax_override.as_mut().unwrap()["nodes"];
+    nodes[1]["role"]["value"] = json!(role);
+    if disabled {
+        nodes[1]["properties"] =
+            json!([{"name":"disabled","value":{"type":"boolean","value":true}}]);
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_waits_only_for_a_passkey_is_reported() {
+    let f = Fixture::new();
+    let tab = f.claim(1).await;
+    for (role, name, disabled, asks) in [
+        ("button", "Use passkey", false, true),
+        ("link", "Use a security key", false, true),
+        ("menuitem", "Continue with passkey", false, true),
+        ("button", "Use passkey", true, false),
+        ("heading", "Use passkey", false, false),
+        ("StaticText", "Use passkey", false, false),
+        ("button", "Add a passkey", false, false),
+        ("link", "Passkeys", false, false),
+        ("link", "Sign in", false, false),
+    ] {
+        page_with_control(&f, role, name, disabled);
+        for action in ["snapshot", "screenshot"] {
+            let reply = call(&f, &tab, action).await;
+            assert_eq!(reply["outcome"], "ok", "{role} {name}: {reply}");
+            let expected = asks.then(|| json!({"kind":"sign_in","site":SITE}));
+            assert_eq!(
+                reply.get("needs_person"),
+                expected.as_ref(),
+                "{role} {name}, disabled {disabled}: {reply}"
+            );
+        }
+    }
+    page_with_control(&f, "button", "Sign out", false);
+    let _ = call(&f, &tab, "snapshot").await;
+    page_with_control(&f, "button", "Use passkey", false);
+    let reply = call(&f, &tab, "snapshot").await;
+    assert_eq!(reply["needs_person"]["kind"], "confirm", "{reply}");
+}
+
+#[tokio::test]
+async fn opening_a_page_that_waits_for_a_passkey_reports_it_once_the_page_can_be_read() {
+    for readable in [true, false] {
+        let f = Fixture::new();
+        let tab = f.claim(1).await;
+        page_with_control(&f, "button", "Use passkey", false);
+        f.state.lock().unwrap().observer_lost_on_navigate = !readable;
+        for request in [
+            json!({"browser":"user","action":"open_tab","url":"https://example.com/confirm"}),
+            json!({"browser":"user","action":"navigate","tab":tab,"url":"https://example.com/confirm",
+                "intent":"open settings","severity":{"tier":1,"credential":false,"financial":false}}),
+        ] {
+            f.state.lock().unwrap().observer_unavailable = false;
+            let reply = f.call(1, request, "allow_30m").await.0;
+            assert_eq!(reply["outcome"], "ok", "{reply}");
+            if readable {
+                assert_eq!(
+                    reply["needs_person"],
+                    json!({"kind":"sign_in","site":SITE}),
+                    "{reply}"
+                );
+                assert_eq!(reply["remedy"], REMEDY, "{reply}");
+                continue;
+            }
+            // Nothing on the page was read, so the reply asks for a snapshot,
+            // and that one reports the prompt.
+            assert!(reply.get("needs_person").is_none(), "{reply}");
+            assert_eq!(reply["observer_available"], false, "{reply}");
+            f.state.lock().unwrap().observer_unavailable = false;
+            let read = call(&f, reply["tab"].as_str().unwrap(), "snapshot").await;
+            assert_eq!(read["needs_person"]["kind"], "sign_in", "{read}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_handoff_for_a_passkey_ends_when_the_person_has_confirmed() {
+    for ends_by_read in [true, false] {
+        let f = Fixture::new();
+        let tab = f.claim(1).await;
+        page_with_control(&f, "button", "Use passkey", false);
+        let read = call(&f, &tab, "snapshot").await;
+        assert_eq!(read["needs_person"]["kind"], "sign_in", "{read}");
+        assert_eq!(call(&f, &tab, "present").await["outcome"], "presented");
+        let held = f.call(1, page_scroll(&tab, "down"), "deny").await.0;
+        assert_eq!(held["reason"], "human_in_control", "{held}");
+        assert_eq!(held["needs_person"]["kind"], "sign_in", "{held}");
+
+        // While Chrome asks for the passkey, the page shows its button
+        // disabled. The person isn't done yet.
+        page_with_control(&f, "button", "Use passkey", true);
+        let waiting = call(&f, &tab, "snapshot").await;
+        assert!(waiting.get("needs_person").is_none(), "{waiting}");
+        let held = f.call(1, page_scroll(&tab, "down"), "deny").await.0;
+        assert_eq!(held["reason"], "human_in_control", "{held}");
+        assert!(!f.state.lock().unwrap().scrolled);
+
+        page_with_control(&f, "button", "Add a passkey", false);
+        if ends_by_read {
+            f.state.lock().unwrap().tabs.get_mut(&tab).unwrap().loader += 1;
+            let done = call(&f, &tab, "snapshot").await;
+            assert!(done.get("needs_person").is_none(), "{done}");
+            assert_eq!(call(&f, &tab, "resume").await["outcome"], "no_handoff");
+        }
+        let scrolled = f.call(1, page_scroll(&tab, "down"), "deny").await.0;
+        assert_eq!(scrolled["outcome"], "ok", "{scrolled}");
+        assert_eq!(call(&f, &tab, "resume").await["outcome"], "no_handoff");
+    }
+}

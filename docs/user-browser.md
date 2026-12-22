@@ -155,7 +155,9 @@ confirmed. This happens, for example, when the page replaces an embedded frame
 during the click. The reply then says `outcome_unknown`, and the action must not
 simply be repeated. Browser and Computer Use reads the page once and adds it to
 that reply, so the Fonso can see what the page shows now. The page is read right
-after the action, at most two seconds later, so it may not show the effect yet. An
+after the action, at most two seconds later, so it may not show the effect yet. If
+the click or key loaded another page, it first waits up to two seconds until that
+page can be watched for your input, and then reports an ordinary result. An
 unchanged page doesn't prove that nothing happened, and a page can say anything
 about itself. The outcome stays `outcome_unknown`. If the page doesn't show what
 happened, the Fonso must not repeat the action; it reads the page again.
@@ -186,12 +188,13 @@ looks unchanged there is no reason to repeat the action either.
 
 ## Sign-in and confirmation
 
-When a handed tab's page displays a credential prompt, reads and action replies
-can include `needs_person: {kind, site}`. `kind` is `sign_in`, or `confirm` when
-the site shows evidence of an existing sign-in. The Fonso should tell you and
-bring the tab to you with `{"browser":"user","action":"present","tab":"…"}`. It
-should not fill the form in or navigate away. Chrome is only brought to the front
-for this handoff when the Fonso calls `present` explicitly.
+When a handed tab's page displays a credential prompt, or a button or link that
+asks for a passkey or security key, reads and action replies can include
+`needs_person: {kind, site}`. `kind` is `sign_in`, or `confirm` when the site
+shows evidence of an existing sign-in. The Fonso should tell you and bring the
+tab to you with `{"browser":"user","action":"present","tab":"…"}`. It should not
+fill the form in or navigate away. Chrome is only brought to the front for this
+handoff when the Fonso calls `present` explicitly.
 
 While you have the tab, the Fonso can read it but its page actions refuse with
 `human_in_control`. The handoff ends when a read or action sees the prompt is
