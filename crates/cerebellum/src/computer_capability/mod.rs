@@ -35,8 +35,6 @@ use cerebellum_computer::app_state::AuditImageCustody;
 use cerebellum_computer::audit::{AuditWriter, ComputerAudit, ComputerCapability, SharedAudit};
 use cerebellum_computer::capture::CaptureBackend;
 use cerebellum_computer::dispatch::post_condition::PostCondition;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use cerebellum_computer::dispatch::{wait_until_predicate, PlatformPredicatePoller};
 use cerebellum_computer::dispatch::{
     AttendanceContext, AttendanceLease, DispatchError, DispatchRequest, Dispatcher,
     ExpectedPostCondition,
@@ -99,7 +97,15 @@ use crate::terminal_arbiter::note_late_fronting_journal_failure;
 
 mod action_effects;
 mod audit_thread;
+mod wait;
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+mod wait_lock_tests;
 mod wait_reply;
+use wait::parse_wait_request;
+#[cfg(test)]
+pub(crate) use wait::MAX_WAIT_TIMEOUT_MS;
+#[cfg(test)]
+use wait::WAIT_REQUEST_FIELDS;
 use wait_reply::*;
 pub(crate) mod ability_reach;
 mod app_use;
@@ -178,6 +184,7 @@ pub(crate) fn preview_diagnostics() -> serde_json::Value {
 #[cfg(test)]
 mod preview_wire_tests;
 mod quarantine;
+mod screen_lock;
 pub(crate) use quarantine::park_clock;
 #[cfg(test)]
 mod bounded_tests;
@@ -660,7 +667,7 @@ where
     /// loop must not refuse or disclose according to whether the developer's
     /// screen happens to be locked while they run.
     #[cfg(test)]
-    session_lock_for_test: Option<Option<bool>>,
+    session_lock_for_test: Option<screen_lock::LockReader>,
     #[cfg(all(test, target_os = "windows"))]
     pub(crate) wire_dispatch_for_test: bool,
     #[cfg(all(test, windows))]
@@ -811,8 +818,21 @@ where
     /// Serve as though the screen-lock reading were `state`, whatever the
     /// machine running the frame-loop test reports.
     #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
-    pub(crate) fn with_session_lock_for_test(mut self, state: Option<bool>) -> Self {
-        self.session_lock_for_test = Some(state);
+    pub(crate) fn with_session_lock_for_test(self, state: Option<bool>) -> Self {
+        self.with_session_locks_for_test(vec![state])
+    }
+
+    /// As [`Self::with_session_lock_for_test`], with a state per reading: each
+    /// one answers with the next of `states`, and the last one stays. A test
+    /// locks the screen between two steps of a running call this way.
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+    pub(crate) fn with_session_locks_for_test(mut self, states: Vec<Option<bool>>) -> Self {
+        assert!(!states.is_empty(), "a reading needs a state");
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        self.session_lock_for_test = Some(Arc::new(move || {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            states[index.min(states.len() - 1)]
+        }));
         self
     }
 
@@ -1181,6 +1201,7 @@ where
             .strip_prefix("computer.")
             .and_then(crate::budgets::computer)
             .map_or(crate::budgets::MAX_ACTION_WORK_MS, |budget| budget.work_ms);
+        let screen = screen_lock::ScreenWatch::new(self.session_lock_reader());
         let work = quarantine::CallWork::new(
             terminal,
             std::time::Duration::from_millis(budget),
@@ -1188,6 +1209,7 @@ where
             Some(Arc::new(permits)),
         )
         .with_cancel(context.cancel.clone())
+        .with_screen(screen.clone())
         .for_expected_app(&context);
         let disclosures = work.clone();
         let _lane = admitted.lane;
@@ -1344,6 +1366,10 @@ where
                 ),
             )
             .await;
+        // The screen may have locked after the check above. The gate and the
+        // reads stopped at their next step; the reply says that, and what had
+        // been sent by then.
+        screen_lock::settle_reply(capability.capability(), &screen, &mut reply);
         // A target that named a running application only in part was taken
         // to mean the one application it fits; the reply names it, so the
         // caller can tell if that was not the application it meant.
@@ -1425,11 +1451,18 @@ where
 
     /// Whether the screen is locked now, read fresh from the platform driver.
     fn session_locked(&self) -> Option<bool> {
+        self.session_lock_reader()()
+    }
+
+    /// The same reading for a call's own workers, which outlive the borrow of
+    /// this plane.
+    fn session_lock_reader(&self) -> screen_lock::LockReader {
         #[cfg(test)]
-        if let Some(state) = self.session_lock_for_test {
-            return state;
+        if let Some(read) = &self.session_lock_for_test {
+            return read.clone();
         }
-        (self.make_synthetic_driver)().session_locked()
+        let make_driver = self.make_synthetic_driver.clone();
+        Arc::new(move || make_driver().session_locked())
     }
 
     /// The refusal for a call whose wait for the person's answer ended with
@@ -1451,131 +1484,6 @@ where
         let mut reply = screen_locked_reply();
         admission.decorate(&mut reply);
         Some(reply)
-    }
-
-    /// Poll one accessibility predicate until it settles, expires, or is cancelled.
-    ///
-    /// The request names the application its predicate's elements live in, and
-    /// the app grant that admits the wait is the grant for that application: a
-    /// wait never borrows whichever application some earlier call selected.
-    async fn serve_wait<C: MonotonicClock>(
-        &self,
-        arguments: &Value,
-        context: ServeContext<'_, C>,
-    ) -> Value {
-        let parsed = match parse_wait_request(arguments) {
-            Ok(parsed) => parsed,
-            Err(refusal) => return refusal,
-        };
-        let ServeContext {
-            cancel,
-            grantee: _,
-            identity,
-            management,
-            consent,
-            clock: _,
-            now_ms: _,
-        } = context;
-        let (grant, admission) = match self
-            .admit_app(management, &parsed.app, &consent, &cancel)
-            .await
-        {
-            Ok(admitted) => admitted,
-            Err(AppRefusal::Consent(ConsentRefusal::Cancelled)) => {
-                return cancelled_before_polling_reply(parsed.predicate)
-            }
-            Err(refusal) => return refusal.reply(&parsed.app),
-        };
-        if let Some(locked) = self.locked_after_wait(admission.waited, &admission) {
-            return locked;
-        }
-
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
-            let predicate = parsed.predicate;
-            // A wait places a reading badge as `read_state` does.
-            self.badges(management.application_name(&grant)).schedule(
-                cursor::Identity::current(identity.agent_project_id.clone()),
-                cerebellum_computer::cursor::CursorKind::Reading,
-                grant.clone(),
-                cursor::ReadAim {
-                    preferred: None,
-                    focused: None,
-                },
-                None,
-                cursor::WindowChoice::Frontmost,
-            );
-            let timeout_ms = parsed.timeout_ms;
-            #[cfg(all(test, windows))]
-            let windows_app_state = self.windows_app_state_for_test.clone();
-            let work = quarantine::CallWork::current();
-            if let Some(busy) = work.bind(&self.serializer.quarantine, &grant).await {
-                return busy;
-            }
-            let mut token =
-                audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
-            match tokio::task::spawn_blocking(move || {
-                let _ax = work.bound_ax();
-                if !work.process_live(&grant) { return None; }
-                let _scope =
-                    cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);
-                Some(token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
-                    #[cfg(all(test, windows))]
-                    if let Some(source) = windows_app_state {
-                        let mut poller = cerebellum_computer::platform::windows::app_state::WindowsAppStatePoller::new(source, grant.clone());
-                        return wait_until_predicate(&mut poller, predicate, timeout_ms, &|| cancel.is_cancelled());
-                    }
-                    let mut poller = PlatformPredicatePoller::new(
-                        NativeComputerPlatformDriver::default(),
-                        grant.clone(),
-                    );
-                    wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
-                        cancel.is_cancelled()
-                    })
-                }))
-            })
-            .await
-            {
-                Ok(Some(Ok(result))) => {
-                    let mut reply = wait_wire_reply(result);
-                    admission.decorate(&mut reply);
-                    reply
-                }
-                _ => {
-                    wait_indeterminate_reply(None, json!({"reason": "polling_task_unavailable"}))
-                }
-            }
-        }
-
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            #[cfg(target_os = "linux")]
-            if let Some(session) = self.linux_session.clone() {
-                let work = quarantine::CallWork::current();
-                if let Some(busy) = work.bind(&self.serializer.quarantine, &grant).await {
-                    return busy;
-                }
-                return linux::poll_wait(
-                    session,
-                    self.audit.clone(),
-                    work,
-                    identity,
-                    grant,
-                    parsed.predicate,
-                    parsed.timeout_ms,
-                    cancel,
-                    admission,
-                )
-                .await;
-            }
-            let _ = (grant, cancel, identity);
-            let mut reply = wait_indeterminate_reply(
-                Some(parsed.predicate),
-                json!({"reason": "scoped_accessibility_read_unsupported"}),
-            );
-            admission.decorate(&mut reply);
-            reply
-        }
     }
 
     /// Post one keystroke action into the application the request names.
@@ -2381,7 +2289,9 @@ where
                 // Once the call has been answered, its reply is out and this
                 // worker only keeps the application marked busy: stop polling
                 // and reading at the next check rather than finishing either.
-                let stopped = || observe_work.stopped();
+                // Nor on a locked screen, whose hidden interface would read as
+                // the action's effect.
+                let stopped = || observe_work.must_end();
                 let mut reversed = false;
                 // Polled up to the row's effect deadline rather than read once:
                 // an application renders typed text some time after the posts
@@ -2561,6 +2471,9 @@ where
             self.filter_ability_apps(context.management, picks, running, installed)
                 .await;
         }
+        // Asked before the list is used, and answered once the read is on
+        // record.
+        let locked = quarantine::CallWork::current().screen_locked();
         let audit = self.audit.clone();
         let identity = context.identity;
         let summary = match &listed {
@@ -2572,6 +2485,9 @@ where
         let journaled = audit_thread::list_apps(audit, identity, summary).await;
         if journaled.is_err() {
             return json!({"outcome":"audit_unavailable","remedy":"the module could not record the listing, so it withheld it; retry shortly"});
+        }
+        if locked {
+            return screen_locked_reply();
         }
         match listed {
             Ok((mut running, installed)) => {
@@ -2820,14 +2736,24 @@ pub(crate) fn parse_state_view(
     })
 }
 
-/// What a call refused for a locked screen tells its caller to do.
+/// What a call refused for a locked screen tells its caller to do: wait for
+/// the person, since asking again cannot unlock the screen.
 ///
 /// The web version is named because a browser page is driven through the
 /// browser's own debugging protocol, which keeps working while the screen is
 /// locked; the remedy is useful to someone away from the machine.
+#[cfg(target_os = "macos")]
 const SCREEN_LOCKED_REMEDY: &str = "The screen is locked. On macOS, every app's interface is \
-     hidden while it is locked. Try again once the screen is unlocked, or use the site's web version \
-     with browser_use, which works while the screen is locked.";
+     hidden while it is locked. Wait until the person has unlocked it, and don't retry in a loop. \
+     Meanwhile a site's web version can be used with browser_use, which works while the screen is \
+     locked.";
+/// As on macOS, without its reason: Windows and Linux can still show an app's
+/// interface to a locked session, but desktop actions stop there all the same.
+#[cfg(not(target_os = "macos"))]
+const SCREEN_LOCKED_REMEDY: &str = "The screen is locked. Desktop actions stop while it is locked \
+     and work again after the person unlocks it. Wait until it is unlocked, and don't retry in a \
+     loop. Meanwhile a site's web version can be used with browser_use, which works while the \
+     screen is locked.";
 
 /// The refusal every served row gives while the screen is locked.
 fn screen_locked_reply() -> Value {
@@ -2950,20 +2876,6 @@ fn read_audit_unavailable_reply() -> Value {
     })
 }
 
-pub(crate) const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedWait {
-    /// The bundle identity of the application the predicate's elements live
-    /// in, and the one the admitting lease must be held for.
-    app: String,
-    predicate: PostCondition,
-    timeout_ms: u64,
-}
-
-/// Every field `computer.wait` accepts. All three are required.
-const WAIT_REQUEST_FIELDS: [&str; 3] = ["app", "predicate", "timeout_ms"];
-
 /// The request fields a served capability's parser accepts, and the subset it
 /// requires, in the parser's own terms.
 ///
@@ -3017,130 +2929,6 @@ pub(crate) fn served_request_fields(
 
 #[cfg(test)]
 pub(crate) use ability_reach::parse_served_request;
-
-fn parse_wait_request(arguments: &Value) -> Result<ParsedWait, Value> {
-    let Some(object) = arguments.as_object() else {
-        return Err(invalid_wait_request("$", "wrong_type"));
-    };
-    if let Some(field) = object
-        .keys()
-        .filter(|field| !WAIT_REQUEST_FIELDS.contains(&field.as_str()))
-        .min()
-    {
-        return Err(invalid_wait_request(field, "unknown_field"));
-    }
-    let app = match object.get("app") {
-        Some(Value::String(app)) if !app.trim().is_empty() => app.clone(),
-        Some(Value::String(_)) => return Err(invalid_wait_request("app", "empty_value")),
-        Some(_) => return Err(invalid_wait_request("app", "wrong_type")),
-        None => return Err(invalid_wait_request("app", "missing_field")),
-    };
-    let Some(predicate) = object.get("predicate") else {
-        return Err(invalid_wait_request("predicate", "missing_field"));
-    };
-    let predicate = parse_wait_predicate(predicate).ok_or_else(invalid_wait_predicate_request)?;
-    if !predicate.element().is_usable() {
-        return Err(invalid_wait_request("predicate", "unusable_element_name"));
-    }
-    let Some(timeout_ms) = object.get("timeout_ms").and_then(Value::as_u64) else {
-        return Err(invalid_wait_request(
-            "timeout_ms",
-            if object.contains_key("timeout_ms") {
-                "wrong_type"
-            } else {
-                "missing_field"
-            },
-        ));
-    };
-    if timeout_ms > MAX_WAIT_TIMEOUT_MS {
-        return Err(invalid_wait_request("timeout_ms", "exceeds_maximum"));
-    }
-    Ok(ParsedWait {
-        app,
-        predicate,
-        timeout_ms,
-    })
-}
-
-/// Flat calls may send readable text or a JSON string; first-party callers
-/// can continue sending the typed object.
-fn parse_wait_predicate(value: &Value) -> Option<PostCondition> {
-    match value {
-        Value::String(text) => serde_json::from_str::<PostCondition>(text)
-            .ok()
-            .or_else(|| parse_text_wait_predicate(text)),
-        _ => serde_json::from_value::<PostCondition>(value.clone()).ok(),
-    }
-}
-
-/// Map each readable spelling directly to the closed predicate vocabulary.
-fn parse_text_wait_predicate(text: &str) -> Option<PostCondition> {
-    let (kind, body) = text.split_once(' ')?;
-    match kind {
-        "element_present" => Some(PostCondition::ElementPresent {
-            element: parse_wait_element(body)?,
-        }),
-        "element_absent" => Some(PostCondition::ElementAbsent {
-            element: parse_wait_element(body)?,
-        }),
-        "element_focused" => Some(PostCondition::ElementFocused {
-            element: parse_wait_element(body)?,
-        }),
-        "element_enabled_is" => {
-            let (expected, element) = body.split_once(' ')?;
-            let expected = match expected {
-                "true" => true,
-                "false" => false,
-                _ => return None,
-            };
-            Some(PostCondition::ElementEnabledIs {
-                element: parse_wait_element(element)?,
-                expected,
-            })
-        }
-        "element_value_equals" => {
-            let (element, expected) = body.split_once(" => ")?;
-            Some(PostCondition::ElementValueEquals {
-                element: parse_wait_element(element)?,
-                expected: expected.to_owned(),
-            })
-        }
-        _ => None,
-    }
-}
-
-/// A selector is either an accessibility identifier or an exact role/title
-/// pair, the two element keys the wait engine can resolve without guessing.
-fn parse_wait_element(selector: &str) -> Option<AccessibilityElementName> {
-    let (form, value) = selector.split_once('=')?;
-    match form {
-        "Identifier" => Some(AccessibilityElementName::Identifier(value.to_owned())),
-        "Role:Title" => {
-            let (role, title) = value.split_once(':')?;
-            Some(AccessibilityElementName::role_and_title(role, title))
-        }
-        _ => None,
-    }
-}
-
-fn invalid_wait_predicate_request() -> Value {
-    json!({
-        "outcome": "invalid_request",
-        "field": "predicate",
-        "reason": "invalid_predicate",
-        "remedy": "Use <kind> Identifier=<identifier> (for example, element_present Identifier=ready) or <kind> Role:Title=<role>:<title> (for example, element_present Role:Title=AXButton:Save on macOS). For element_enabled_is, put true or false before the selector; for element_value_equals, append => <expected text>. JSON strings containing the existing predicate object are also accepted.",
-    })
-}
-
-/// A wait request that could not be parsed, refused as `invalid_request`
-/// naming the field and why, like every other row that parses input.
-fn invalid_wait_request(field: &str, reason: &str) -> Value {
-    json!({
-        "outcome": "invalid_request",
-        "field": field,
-        "reason": reason,
-    })
-}
 
 fn effect_status_name(status: EffectStatus) -> &'static str {
     match status {

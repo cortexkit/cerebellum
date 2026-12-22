@@ -617,9 +617,7 @@ impl LinuxSession {
                 )
                 .map_err(semantic_read_refusal)?;
                 let proof = app.proof.as_ref().expect("a semantic grant has a proof");
-                // Cut the name before facts about the program are joined to it.
-                let name = clean_app_name(&app.name);
-                return Ok(((**grant).clone(), proof.display_name(name.as_deref())));
+                return Ok(((**grant).clone(), describe_app(proof, Some(&app.name))));
             }
             if let Some(reason) = matches.iter().find_map(|app| app.proof.as_ref().err()) {
                 return Err(semantic_read_refusal(reason.reason()));
@@ -687,7 +685,7 @@ impl LinuxSession {
             None => {
                 let source = Source(self.clone());
                 let selected = grant.clone();
-                traced_blocking(move || source.bound_display_name(&selected))
+                traced_blocking(move || source.bound_display_name(&selected, describe_app))
                     .await
                     .unwrap_or(Err("backend_unavailable"))
                     .map_err(|reason| AppRefusal::Resolution(semantic_read_refusal(reason)))?
@@ -1528,6 +1526,20 @@ fn trace_atspi_daemon(enabled: bool, message: std::fmt::Arguments<'_>) {
     }
 }
 
+/// How the person sees a proven program: the name it registered, or its file
+/// name, and then what is known about the program. The program chose its name,
+/// so it is cut before the facts are joined to it: a long one would push away
+/// what the person decides on.
+fn describe_app(app: &VerifiedApp, registered: Option<&str>) -> String {
+    let file_name = || {
+        app.path
+            .file_name()
+            .and_then(|name| clean_app_name(&name.to_string_lossy()))
+    };
+    let name = registered.and_then(clean_app_name).or_else(file_name);
+    app.display_name(name.as_deref())
+}
+
 fn is_accessibility_daemon(proof: &VerifiedApp) -> bool {
     matches!(
         proof.path.file_name().and_then(|name| name.to_str()),
@@ -1869,8 +1881,13 @@ where
     match tokio::task::spawn_blocking(move || {
         let _ax = work.bound_ax();
         let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);
+        let lock_work = work.clone();
         token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
-            let mut poller = PlatformPredicatePoller::new(session.driver(), grant.clone());
+            let mut poller = PlatformPredicatePoller::new(
+                session.driver(),
+                grant.clone(),
+                Box::new(move || lock_work.screen_locked()),
+            );
             wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
                 cancel.is_cancelled()
             })
@@ -1881,10 +1898,7 @@ where
         Ok(Ok(result)) => {
             let terminal_reason = match &result.evidence {
                 cerebellum_computer::dispatch::WaitEvidence::Indeterminate { reason, .. }
-                    if matches!(
-                        reason.as_str(),
-                        "stale_reference" | "no_supported_session" | "screen_locked"
-                    ) =>
+                    if matches!(reason.as_str(), "stale_reference" | "no_supported_session") =>
                 {
                     Some(reason.clone())
                 }
@@ -2831,7 +2845,17 @@ impl PlatformDriver for LinuxDriver {
         &mut self,
         request: AccessibilityElementReadRequest,
     ) -> Result<AccessibilityElementReadResult, DriverError> {
-        self.source().scoped_read(request)
+        let source = self.source();
+        source.scoped_read(request).map_err(|error| {
+            // A read that finished checked the session before and after
+            // itself. One that failed part-way, such as at its deadline, may
+            // have failed because the screen locked, so ask before its own
+            // error is given as the reason.
+            match semantic::Session::current(&*self.session) {
+                Err("screen_locked") => DriverError::StartupRefused("screen_locked"),
+                _ => error,
+            }
+        })
     }
 
     fn resolve_element(
@@ -3139,6 +3163,43 @@ mod tests {
     use cerebellum_computer::platform::vocabulary::validate_capability_result;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use subc_protocol::{Frame, FrameType};
+
+    #[test]
+    fn a_long_name_is_cut_before_the_facts_about_the_program() {
+        let app = |subject: &str, file: &str| VerifiedApp {
+            generation: ProcessGeneration {
+                pid: 1,
+                boot_id: Default::default(),
+                start_ticks: 1,
+            },
+            exe_device: 1,
+            exe_inode: 1,
+            path: format!("/opt/{file}").into(),
+            subject: subject.into(),
+        };
+        let cut = format!("{}…", "x".repeat(117));
+        let long = "x".repeat(300);
+        let unverified = app("sha256:00", "editor");
+        assert_eq!(
+            describe_app(&unverified, Some(&long)),
+            unverified.display_name(Some(&cut))
+        );
+        assert!(
+            describe_app(&unverified, Some(&long)).starts_with(&format!("{cut} (/opt/editor; "))
+        );
+        assert_eq!(
+            describe_app(&app("dpkg:editor", "editor"), Some(&long)),
+            cut
+        );
+        // The file name stands in for a name that shows nothing, and is cut too.
+        for registered in [None, Some("\u{200b}")] {
+            assert_eq!(
+                describe_app(&app("dpkg:editor", &long), registered),
+                cut,
+                "{registered:?}"
+            );
+        }
+    }
 
     #[test]
     fn linux_identity_reader_binds_exactly_with_k1() {

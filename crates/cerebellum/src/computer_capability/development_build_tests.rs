@@ -1033,7 +1033,7 @@ fn an_unidentified_app_is_refused_when_either_of_its_names_says_alfonso() {
         let refusal = rig
             .plane
             .operator_lookup(&management, &head(OTHER_AGENT))
-            .process_refusal(&grant, Vec::new());
+            .process_refusal(&grant, Vec::new(), true);
         assert_eq!(refusal.is_some(), refused, "{running:?} {listed:?}");
         if let Some(reply) = refusal {
             assert_refused(&reply, "unidentified");
@@ -1389,6 +1389,49 @@ fn a_named_app_without_a_readable_process_is_checked_by_both_names() {
     }
 }
 
+/// A known process whose program file or bundle identity can't be read is
+/// checked by its names, so a pointer action needs all of them.
+#[test]
+fn a_known_process_with_an_unread_name_list_stops_only_pointer_actions() {
+    for (executable, identity, listed, refused) in [
+        (None, HELPER, Err(ListedNameUnreadable), true),
+        (Some("Helper"), "", Err(ListedNameUnreadable), true),
+        (Some("Helper"), HELPER, Err(ListedNameUnreadable), false),
+        (None, HELPER, Ok(Some("Helper")), false),
+        // The process is known here, so a missing window says nothing.
+        (None, HELPER, Ok(None), false),
+    ] {
+        let case = format!("{executable:?} {identity:?} {listed:?}");
+        let mut names = TwoSources::new("Helper", listed);
+        names.identified = true;
+        let lookup = rig_with(&Arc::new(names), executable).lookup();
+        let mut grant = TwoSources::grant();
+        grant.bundle_identity = identity.into();
+        assert!(
+            lookup.process_refusal(&grant, Vec::new(), false).is_none(),
+            "{case}"
+        );
+        let mut refusals = vec![lookup.pointer_refusal(&grant, "the app under the pointer")];
+        if !identity.is_empty() {
+            refusals.push(lookup.frontmost_refusal());
+            refusals.push(lookup.named_refusal(HELPER, true));
+            assert!(lookup.named_refusal(HELPER, false).is_none(), "{case}");
+        }
+        for refusal in refusals {
+            assert_eq!(refusal.is_some(), refused, "{case}");
+            if let Some(reply) = refusal {
+                assert_refused(&reply, &case);
+                // It may be any app, so the remedy must not claim that this one
+                // confirms the person's actions.
+                assert!(
+                    reply["remedy"].as_str().unwrap().contains("Retry"),
+                    "{reply}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_takeover_click_is_refused_while_an_app_listed_as_alfonso_is_in_front() {
     use cerebellum_computer::app_state::image::ImageMapping;
@@ -1503,17 +1546,25 @@ fn an_application_name_is_shown_as_one_visible_line() {
         assert!(!remedy.contains(char::is_control), "{remedy:?}");
         assert!(remedy.contains(&format!("window of {shown} than")));
     }
-    #[cfg(not(windows))]
-    {
-        let long: &'static str = Box::leak("Notes ".repeat(100).into_boxed_str());
-        let management = ManagementPlane::new(Arc::new(Arc::new(TwoSources::new(
-            long,
-            Ok(Some("Listed")),
-        ))));
-        let name = management.application_name(&TwoSources::grant());
-        assert!(name.len() <= cerebellum_ability::label::MAX_APP_NAME_BYTES);
-        assert!(name.starts_with("Notes Notes"));
-    }
+    let long: &'static str = Box::leak("Notes ".repeat(100).into_boxed_str());
+    let management = ManagementPlane::new(Arc::new(Arc::new(TwoSources::new(
+        long,
+        Ok(Some("Listed")),
+    ))));
+    let name = management.application_name(&TwoSources::grant());
+    assert!(name.len() <= cerebellum_ability::label::MAX_APP_NAME_BYTES);
+    assert!(name.starts_with("Notes Notes"));
+    assert!(name.ends_with('…'), "{name}");
+
+    // Nothing the application is known by can be seen.
+    let hidden = Arc::new(TwoSources::new("\u{200b}", Ok(None)));
+    let management = ManagementPlane::new(Arc::new(hidden));
+    let mut grant = TwoSources::grant();
+    grant.bundle_identity = "\u{2060}".into();
+    assert_eq!(
+        management.application_name(&grant),
+        "an app without a readable name"
+    );
 }
 
 #[tokio::test]

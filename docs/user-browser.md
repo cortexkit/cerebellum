@@ -239,7 +239,7 @@ Use an unpacked extension for development. Branded Chrome 137 and later ignores
 
 `status` reports the extension revision Chrome is running. An older extension
 can support some actions but not others. For example, returning a single tab
-requires revision 36, while input and navigation require revision 37. If an
+requires revision 36, while input and navigation require revision 38. If an
 action reports `extension_outdated` or `extension_newer`, install the extension
 that came with this build and reload it in `chrome://extensions`.
 

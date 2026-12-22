@@ -1,5 +1,5 @@
 import { Refusal } from "./errors.mjs";
-import { domainAllow, EXACT_GRANT_PRIORITY, publicSiteRules } from "./dnr-grants.mjs";
+import { domainAllow, EXACT_GRANT_PRIORITY, exceedsPublicRuleLabel, publicSiteRules } from "./dnr-grants.mjs";
 import { navigationMatcher, policyLevel } from "./navigation-guard.mjs";
 
 const unavailable = () => new Refusal("cdp_error", "reload the CortexKit extension in chrome://extensions and read again");
@@ -151,8 +151,7 @@ class Scope {
     this.domains = byMethod(load.domains, action.domains);
     this.publicSites = (load.public_sites || action.public_sites) && policy.public_sites;
     this.publicMethods = methodCondition(load.public_sites, action.public_sites);
-    // Chrome's rules match these exactly, unlike public sites.
-    this.named = [load, action].map(level => navigationMatcher({ ...level, public_sites: undefined }));
+    this.levels = ["load", "action"].map(name => policyLevel(policy, name));
     // A granted popup can immediately initiate a new navigation without a
     // debugger attached to its tab. Guard its host before the opener can run.
     this.hosts = new Set([...this.origins.map(([origin]) => webHost(origin)), ...this.domains.map(([domain]) => dnrHost(domain))]);
@@ -172,7 +171,15 @@ class Scope {
   couldBlock(tabId, url) {
     if (tabId !== this.tabId && !this.popupTabs.has(tabId)) return false;
     const origin = webOrigin(url);
-    return !!origin && !this.named.every(covers => covers(new URL(origin)));
+    return !!origin && !this.levels.every(level => this.allows(level, new URL(origin)));
+  }
+
+  // Whether the installed rules let every request of one level through to
+  // `site`. They match named sites exactly, but stop a public site with a long
+  // host label that the approval itself covers.
+  allows(level, site) {
+    return navigationMatcher({ ...level, public_sites: undefined })(site)
+      || !exceedsPublicRuleLabel(site.hostname) && navigationMatcher(level)(site);
   }
 
   enqueue(work) {

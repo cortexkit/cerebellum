@@ -504,6 +504,12 @@ where
                 .stop(work, &context.cancel)
                 .await;
         }
+        if opened.is_ok() {
+            // Opening can wait many seconds for a window. If the screen locked
+            // meanwhile the app is still open, but the reply says that its
+            // window may have been hidden; the front below is then refused.
+            work.screen_locked();
+        }
         let mut observation = Observation::default();
         match &opened {
             Ok(opened) => {
@@ -949,7 +955,7 @@ pub(super) fn launch_live(
     cancel: &crate::CancelHandle,
     deadline: std::time::Instant,
 ) -> bool {
-    !cancel.is_cancelled() && !work.stopped() && std::time::Instant::now() < deadline
+    !cancel.is_cancelled() && !work.must_end() && std::time::Instant::now() < deadline
 }
 
 pub(super) async fn reserve_open_app_audit<

@@ -1559,7 +1559,7 @@ where
                         if cancel.is_cancelled() {
                             return Err(FrontingStop::Cancelled.into());
                         }
-                        if work.stopped() || !work.process_live(&grant) {
+                        if work.must_end() || !work.process_live(&grant) {
                             return Err(FrontingStop::DispatchGateClosed.into());
                         }
                         if !held_input_confirmed(&held_input) {
@@ -1583,7 +1583,7 @@ where
                     let front = front_one_way(&mut session, &mut estimator, &grant, &mut || {
                         if cancel.is_cancelled() {
                             Some(FrontingStop::Cancelled)
-                        } else if work.stopped() || !work.process_live(&grant) {
+                        } else if work.must_end() || !work.process_live(&grant) {
                             Some(FrontingStop::DispatchGateClosed)
                         } else if launch
                             .as_ref()
@@ -1883,7 +1883,7 @@ where
                 }
             }
         }
-        if work.stopped() {
+        if work.must_end() {
             return Err(FrontingStop::DispatchGateClosed.into());
         }
         let parts = ObligationParts {
