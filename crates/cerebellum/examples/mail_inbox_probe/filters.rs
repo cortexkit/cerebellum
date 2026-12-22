@@ -361,7 +361,9 @@ mod tests {
     fn addresses_and_counts_give_only_a_number() {
         let text = || item(b"utf8", RARE.as_bytes());
         let addresses = list(vec![list(vec![text()]), list(vec![]), text()]);
-        assert_eq!(named(Content::Addresses, &addresses), Ok(Named::Number(2)));
+        let addresses = named(Content::Addresses, &addresses).unwrap();
+        assert_eq!((addresses.number(), addresses), (2, Named::Number(2)));
+        assert_eq!(Named::Mails(vec![5, 12, 12]).number(), 3);
         assert!(named(Content::Addresses, &number(2)).is_err());
         assert_eq!(named(Content::Count, &number(20)), Ok(Named::Number(20)));
         assert!(named(Content::Count, &number(-1)).is_err());
