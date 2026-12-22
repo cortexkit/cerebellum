@@ -437,7 +437,7 @@ async fn fixture_with_held_classification(
         } else if block_once == Some("timeout_then_churn") {
             Some("Accessibility.getRootAXNode")
         } else {
-            block_once.filter(|method| *method != "large_fanout")
+            block_once.filter(|method| !matches!(*method, "large_fanout" | "private_frame"))
         },
         release_held,
         large_fanout: block_once == Some("large_fanout"),
@@ -454,13 +454,19 @@ async fn fixture_with_held_classification(
         private_frames: block_once == Some("private_frame"),
         next_dynamic_child: (block_once == Some("timeout_then_churn")).then_some(1000),
     };
+    // Only tests that hold a reply need to wait for a deadline to expire.
+    let deadline_ms = if pipe.block_once.is_some() {
+        150
+    } else {
+        FIXTURE_DEADLINE_MS
+    };
     let process = FixtureProcess {
         driver: CdpNavigationDriver::new(pipe, CdpTransport::new(), CdpFrameDecoder::default()),
         read_document: block_once == Some("Page.getFrameTree") || read_frames,
         read_frames,
         refusal,
     };
-    let plane = plane_with_process(&route, Box::new(process), 150)
+    let plane = plane_with_process(&route, Box::new(process), deadline_ms)
         .with_result_schema_enforcement(
             cerebellum::computer_capability::ResultSchemaEnforcement::Withhold,
         )
@@ -510,14 +516,29 @@ async fn busy_snapshot_timeout_names_step_and_recovers_through_dispatch() {
 
 #[tokio::test]
 async fn busy_snapshot_child_deadline_returns_bounded_partial_through_dispatch() {
-    let (plane, route, _) = fixture(Some("Accessibility.getChildAXNodes"), 42, None).await;
+    let (plane, route, commands) = fixture(Some("Accessibility.getChildAXNodes"), 42, None).await;
+    // Let the root answer, then hold its child reply past the capture deadline.
     let partial = plane
-        .dispatch(&route, BrowserCapability::Snapshot, &json!({"mode":"ax"}))
-        .await;
+        .serve(&route, BrowserCapability::Snapshot, &json!({"mode":"ax"}))
+        .await
+        .unwrap();
+    assert!(commands.lock().unwrap().iter().any(|command| {
+        command["method"] == "Accessibility.getChildAXNodes" && command["params"]["id"] == "1"
+    }));
     assert_eq!(partial["outcome"], "ok", "{partial}");
-    assert_eq!(partial["truncated"], true);
-    assert_eq!(partial["refs_truncated"], true);
-    assert!(partial["state_text"].as_str().unwrap().contains("Events"));
+    assert_eq!(
+        partial["state_text"], "e1 RootWebArea Events\n",
+        "{partial}"
+    );
+    assert_eq!(partial["truncated"], true, "{partial}");
+    assert_eq!(partial["refs_truncated"], true, "{partial}");
+    assert!(
+        partial["remedy"]
+            .as_str()
+            .unwrap()
+            .starts_with("This snapshot is partial. Capture stopped early"),
+        "{partial}"
+    );
     let fresh = plane
         .dispatch(&route, BrowserCapability::Snapshot, &json!({"mode":"ax"}))
         .await;
@@ -845,7 +866,7 @@ async fn an_attachment_click_is_blocked_without_writing_downloads_even_after_rel
             read_frames: false,
             refusal: None,
         };
-        let plane = plane_with_process(&route, Box::new(process), 150)
+        let plane = plane_with_process(&route, Box::new(process), FIXTURE_DEADLINE_MS)
             .with_grants_installed(GrantStore::default().with_public_web_baseline(Arc::new(
                 cerebellum::browser_signed_in::SignedInDomains::default(),
             )))
@@ -858,6 +879,7 @@ async fn an_attachment_click_is_blocked_without_writing_downloads_even_after_rel
             .await
             .unwrap();
         assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+        assert_eq!(snapshot["truncated"], false, "{snapshot}");
         let reply = click_text(&plane, &route, &snapshot).await;
         assert_eq!(
             std::fs::read_dir(&downloads).unwrap().count(),
