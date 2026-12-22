@@ -28,9 +28,13 @@ use crate::{
     AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
 };
 
+/// Calls that run under an ability's permission. They decide themselves whether
+/// to read the person's waiting answers.
 pub(super) fn is_request(frame: &Frame) -> bool {
-    serde_json::from_slice::<Value>(&frame.body)
-        .is_ok_and(|body| body["name"] == crate::flat_tools::ABILITY_USE)
+    serde_json::from_slice::<Value>(&frame.body).is_ok_and(|body| {
+        body["name"] == crate::flat_tools::ABILITY_USE
+            || body["name"] == crate::mail_address::tool::NAME
+    })
 }
 
 /// The grant a call ran under, kept with its reply.
@@ -732,7 +736,7 @@ struct Audit {
     mail_address: Option<Arc<InvocationGuard>>,
 }
 
-fn audit_identity(facts: &AcceptedBindFacts) -> JournalIdentity {
+pub(crate) fn audit_identity(facts: &AcceptedBindFacts) -> JournalIdentity {
     JournalIdentity {
         principal: crate::principal_label(&facts.principal),
         ..crate::browser::journal_identity(&facts.identity)
@@ -774,28 +778,37 @@ impl Audit {
         detail["event"] = json!(crate::flat_tools::ABILITY_USE);
         detail["outcome"] = json!(outcome);
         detail["duration_ms"] = json!(started.elapsed().as_millis() as u64);
-        browser
-            .with_ability_journal(|store| {
-                let Some(store) = store else { return Ok(()) };
-                store.commit_policy_event(JournalEntry {
-                    format_version: crate::journal::FORMAT_VERSION.into(),
-                    sequence: 0,
-                    phase: Phase::PolicyEvent,
-                    identity,
-                    capability: None,
-                    intent_redacted: None,
-                    requested_severity: None,
-                    effective_severity: None,
-                    grant_decision: GrantDecision::not_reached(),
-                    governing_observation: GoverningObservation::observation_not_required(),
-                    action: None,
-                    locator: None,
-                    snapshot_ids: Vec::new(),
-                    outcome: None,
-                    payload: None,
-                    detail: Some(detail),
-                })
-            })
-            .await
+        commit_audit(browser, identity, detail).await
     }
+}
+
+/// Write the journal entry of a call that ran under an ability's permission.
+pub(crate) async fn commit_audit(
+    browser: &crate::browser::BrowserPlane,
+    identity: JournalIdentity,
+    detail: Value,
+) -> Result<(), crate::journal::JournalError> {
+    browser
+        .with_ability_journal(|store| {
+            let Some(store) = store else { return Ok(()) };
+            store.commit_policy_event(JournalEntry {
+                format_version: crate::journal::FORMAT_VERSION.into(),
+                sequence: 0,
+                phase: Phase::PolicyEvent,
+                identity,
+                capability: None,
+                intent_redacted: None,
+                requested_severity: None,
+                effective_severity: None,
+                grant_decision: GrantDecision::not_reached(),
+                governing_observation: GoverningObservation::observation_not_required(),
+                action: None,
+                locator: None,
+                snapshot_ids: Vec::new(),
+                outcome: None,
+                payload: None,
+                detail: Some(detail),
+            })
+        })
+        .await
 }

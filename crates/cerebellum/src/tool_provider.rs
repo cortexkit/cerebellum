@@ -66,6 +66,7 @@ fn catalog_tools(planes: &Planes) -> Vec<CatalogTool> {
         computer_definition(planes),
         browser_definition(planes.browser_admitted()),
         Some(ability_definition()),
+        mail_address_definition(planes),
     ]
     .into_iter()
     .flatten()
@@ -89,6 +90,21 @@ fn ability_definition() -> Arc<CatalogTool> {
     static DEFINITION: LazyLock<Arc<CatalogTool>> =
         LazyLock::new(|| Arc::new(build_ability_definition()));
     Arc::clone(&DEFINITION)
+}
+
+/// Only automations may call this tool, so `flow` is its only call mode.
+fn mail_address_definition(planes: &Planes) -> Option<Arc<CatalogTool>> {
+    static DEFINITION: LazyLock<Arc<CatalogTool>> = LazyLock::new(|| {
+        let definition = new_definition(
+            mail_address::tool::definition(),
+            budgets::MAIL_ADDRESS_NEW_REPLY_MAX_MS,
+            INITIAL_TOOL_VERSION,
+            vec![CallMode::Flow],
+        );
+        Arc::new(definition.with_emits_events(false))
+    });
+    mail_address::tool::served(planes.management.abilities.platform)
+        .then(|| Arc::clone(&DEFINITION))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -141,6 +157,7 @@ fn definition_for_call(
         flat_tools::BROWSER_USE => browser_definition(browser_admitted),
         flat_tools::COMPUTER_USE => computer_definition(planes),
         flat_tools::ABILITY_USE => Some(ability_definition()),
+        mail_address::tool::NAME => mail_address_definition(planes),
         _ => None,
     }
 }
@@ -191,8 +208,6 @@ fn build_definition(
     max_ms: u64,
     version: ToolVersion,
 ) -> CatalogTool {
-    #[cfg(test)]
-    DEFINITION_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let tags = if tag == flat_tools::ABILITY_USE_CAPABILITY {
         vec![tag.to_string()]
     } else {
@@ -201,6 +216,28 @@ fn build_definition(
     for tag in &tags {
         check_capability_tag(tag).expect("provider capability tag is valid");
     }
+    let definition = new_definition(
+        tool,
+        max_ms,
+        version,
+        vec![CallMode::Classic, CallMode::Codemode, CallMode::Flow],
+    )
+    .with_capabilities(tags);
+    if tag == flat_tools::ABILITY_USE_CAPABILITY {
+        definition.with_emits_events(false)
+    } else {
+        definition
+    }
+}
+
+fn new_definition(
+    tool: subc_protocol::manifest::Tool,
+    max_ms: u64,
+    version: ToolVersion,
+    modes: Vec<CallMode>,
+) -> CatalogTool {
+    #[cfg(test)]
+    DEFINITION_BUILDS.with(|builds| builds.set(builds.get() + 1));
     // The bound ends at terminal-frame delivery or connection failure,
     // not at enqueueing the reply on the connection's output channel.
     let mut definition = CatalogTool::new(
@@ -210,12 +247,8 @@ fn build_definition(
         tool.schema,
     )
     .with_version(version)
-    .with_capabilities(tags)
     .with_reply(Reply::new(max_ms));
-    if tag == flat_tools::ABILITY_USE_CAPABILITY {
-        definition = definition.with_emits_events(false);
-    }
-    definition.modes = Some(vec![CallMode::Classic, CallMode::Codemode, CallMode::Flow]);
+    definition.modes = Some(modes);
     definition.result_format = Some(ResultFormat::ToolResultV1);
     cortexkit_role_tool_provider::catalog::check_modes(&definition)
         .expect("only known, unique call modes are declared");

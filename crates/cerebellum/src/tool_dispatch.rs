@@ -451,6 +451,12 @@ async fn dispatch_keyed_tool_request(
         ))
         .await;
     };
+    if let Some(facts) = planes.routes.get(channel, epoch) {
+        let name = object.get("name").and_then(Value::as_str);
+        if let Some(refusal) = mail_address::tool::route_refusal(name, &facts, planes) {
+            return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
+        }
+    }
     if object.contains_key("schema_pin") {
         if let Err(error) = tool_provider::check_tool_call(&object, planes) {
             return tool_provider::send_error(error, (ver, channel, epoch, corr), writer).await;
@@ -1701,7 +1707,12 @@ pub(super) fn admitted_capability<'a>(
     browser_admitted: bool,
 ) -> Option<&'a str> {
     let known_capability = dispatchable_tool_with_browser(name, browser_admitted)
-        .or_else(|| browser::fill::admitted(name, &planes.browser, browser_admitted));
+        .or_else(|| browser::fill::admitted(name, &planes.browser, browser_admitted))
+        .or_else(|| {
+            (name == mail_address::tool::NAME
+                && mail_address::tool::served(planes.management.abilities.platform))
+            .then_some(name)
+        });
     #[cfg(windows)]
     let known_capability = if crate::windows_desktop::is_row(name) {
         crate::windows_desktop::dispatchable(name, &planes.computer_admitted).then_some(name)
@@ -2185,6 +2196,16 @@ pub(super) async fn handle_tool_request_inner(
             planes,
             object.get("arguments"),
             ingress,
+        ))
+        .await;
+    }
+    if name == mail_address::tool::NAME {
+        return Box::pin(mail_address::tool::handle(
+            &frame,
+            writer,
+            &accepted_facts,
+            planes,
+            object.get("arguments"),
         ))
         .await;
     }

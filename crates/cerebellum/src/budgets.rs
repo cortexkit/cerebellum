@@ -1171,6 +1171,10 @@ pub const BROWSER_REPLY_MAX_MS: u64 =
     reply_max_ms(BROWSER_QUEUE_WAIT_LIMIT_MS, 0, BROWSER_MAX_ACTION_MS);
 pub const COMPUTER_ENVELOPE_MS: u64 = COMPUTER_REPLY_MAX_MS - TERMINAL_SUFFIX_MS;
 pub const BROWSER_ENVELOPE_MS: u64 = BROWSER_REPLY_MAX_MS - TERMINAL_SUFFIX_MS;
+/// How long an automation's check for new mail may take in all, waiting for
+/// Mail included. It never asks the person anything.
+pub const MAIL_ADDRESS_NEW_ENVELOPE_MS: u64 = 10_000;
+pub const MAIL_ADDRESS_NEW_REPLY_MAX_MS: u64 = MAIL_ADDRESS_NEW_ENVELOPE_MS + TERMINAL_SUFFIX_MS;
 pub const MAX_ACTION_WORK_MS: u64 = max(
     max(COMPUTER_MAX_WORK_MS, BROWSER_MAX_WORK_MS),
     max_work(&MANAGEMENT_ACTIONS),
