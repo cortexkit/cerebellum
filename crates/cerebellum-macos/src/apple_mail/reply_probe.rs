@@ -193,7 +193,7 @@ impl MailProcess {
 
     fn react(&self, event: Result<Desc, i32>, timeout: Duration) -> Reaction {
         let mut elapsed = Duration::ZERO;
-        let mut exchange = || {
+        let exchange = || {
             let event = event.map_err(|_| MailError::BuildFailed)?;
             self.same_process()?;
             let ticks = Ticks::within(timeout).ok_or(MailError::Expired)?;
