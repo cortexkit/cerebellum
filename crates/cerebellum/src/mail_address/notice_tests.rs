@@ -14,6 +14,8 @@ use super::{
     *,
 };
 
+mod clock_and_limits;
+
 const ADDRESS: &str = "billing@example.com";
 const OTHER: &str = "other@example.com";
 const HOUR: i64 = 60 * 60;
@@ -599,19 +601,4 @@ fn the_longest_cursor_fits_and_keeps_every_member() {
     assert_eq!(pass.bound, START);
     assert_eq!(pass.position, Some(position));
     assert_eq!(pass.newest_second, Some(START - 1));
-}
-
-/// The pass stops in front of mail it has no room for. This doesn't settle what
-/// becomes of that mail.
-#[tokio::test]
-async fn a_cursor_never_remembers_more_than_a_thousand_mails() {
-    let mut checks = Checks::begun(100, 2_000).await;
-    checks.mail.replace(mails(1_001, START + 1, 1));
-    let now = START + 2_000;
-    for _ in 0..20 {
-        assert_eq!(checks.check(now).await, (50, true));
-    }
-    assert_eq!(checks.memory().seen.len(), MAX_SEEN);
-    assert_eq!(checks.check(now).await, (0, true));
-    assert_eq!(checks.memory().seen.len(), MAX_SEEN);
 }

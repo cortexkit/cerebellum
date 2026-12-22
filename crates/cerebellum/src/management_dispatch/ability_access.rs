@@ -845,6 +845,8 @@ pub(crate) struct Fixtures {
     /// call goes on to its reply.
     #[cfg(test)]
     pub(crate) audit_written: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) mail_notice_clock_ms: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 #[cfg(test)]

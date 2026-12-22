@@ -1,5 +1,7 @@
 //! An automation asks `mail_address_new` for its Fonso.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
 use crate::{
     ability::{host_builtin, platform},
@@ -15,6 +17,7 @@ use subc_protocol::{
 const NAME: &str = "mail_address_new";
 const FLOW: u16 = CHANNEL + 5;
 const DESCRIPTION: &str = "Whether new mail arrived for the address you chose for this Fonso, without its sender, subject or text.";
+const TEN_AM_MS: u64 = 36_000_000;
 
 /// An automation's stamp. `agent` is the Fonso it names, `delegates` whether it
 /// may act for that Fonso.
@@ -115,6 +118,15 @@ impl Rig {
         let (ty, reply) = send(&self.f, FLOW, &body).await;
         assert_eq!(ty, FrameType::Response, "{reply}");
         reply
+    }
+
+    fn set_mail_notice_clock(&mut self, now_ms: u64) -> Arc<AtomicU64> {
+        let clock = Arc::new(AtomicU64::new(now_ms));
+        Arc::get_mut(&mut self.f.planes.management)
+            .unwrap()
+            .ability_access_fixture
+            .mail_notice_clock_ms = Some(Arc::clone(&clock));
+        clock
     }
 
     /// From now on the automation's route reads tool-result/v1.
@@ -262,6 +274,62 @@ async fn the_first_check_gives_the_address_a_cursor_and_a_count_of_zero() {
 
     let again = rig.ask(json!({"cursor": cursor}), None).await;
     assert_eq!(again, reply);
+}
+
+#[tokio::test]
+async fn the_first_pass_excludes_even_earlier_mail_from_its_own_second() {
+    let Some(mut rig) = automation().await else {
+        return;
+    };
+    let clock = rig.set_mail_notice_clock(TEN_AM_MS + 900);
+    let received_at_ms = TEN_AM_MS + 100;
+    rig.mail.replace(vec![Message::new(
+        "account-a",
+        1,
+        (received_at_ms / 1_000) as i64,
+        ADDRESS,
+    )]);
+
+    let first = rig.ask(json!({}), None).await;
+    assert_eq!(first["count"], 0);
+    assert_eq!(first["more"], false);
+
+    clock.store(TEN_AM_MS + 1_000, Ordering::Relaxed);
+    let second = rig.ask(json!({"cursor": first["cursor"]}), None).await;
+    assert_eq!(second["count"], 1);
+    let third = rig.ask(json!({"cursor": second["cursor"]}), None).await;
+    assert_eq!(third["count"], 0);
+}
+
+#[tokio::test]
+async fn mail_arriving_while_the_first_check_waits_is_counted_by_the_next_pass() {
+    let Some(mut rig) = automation().await else {
+        return;
+    };
+    let clock = rig.set_mail_notice_clock(TEN_AM_MS);
+    rig.mail.replace(vec![]);
+    let held = rig.mail.hold_next(Question::State);
+
+    let (first, ()) = tokio::join!(rig.ask(json!({}), None), async {
+        tokio::time::timeout(HANG_GUARD, held.started)
+            .await
+            .unwrap()
+            .unwrap();
+        clock.store(TEN_AM_MS + 3_000, Ordering::Relaxed);
+        rig.mail.replace(vec![Message::new(
+            "account-a",
+            1,
+            (TEN_AM_MS / 1_000 + 1) as i64,
+            ADDRESS,
+        )]);
+        held.release.send(()).unwrap();
+    });
+    assert_eq!(first["count"], 0);
+    assert_eq!(first["more"], false);
+    let second = rig.ask(json!({"cursor": first["cursor"]}), None).await;
+    assert_eq!(second["count"], 1);
+    let third = rig.ask(json!({"cursor": second["cursor"]}), None).await;
+    assert_eq!(third["count"], 0);
 }
 
 #[tokio::test]

@@ -48,9 +48,11 @@ pub(super) async fn check(
     cursor: Option<&str>,
     call_second: i64,
 ) -> Result<NewMail, SourceError> {
-    let known = cursor.map(|cursor| Memory::decode(&reader.grant, cursor));
-    let reset = matches!(known, Some(None));
-    let mut memory = known.flatten().unwrap_or_else(|| Memory {
+    let known = cursor
+        .and_then(|cursor| Memory::decode(&reader.grant, cursor))
+        .filter(|memory| memory.floor <= call_second);
+    let reset = cursor.is_some() && known.is_none();
+    let mut memory = known.unwrap_or_else(|| Memory {
         floor: call_second.saturating_sub(WINDOW_SECONDS),
         seen: Default::default(),
         pass: Some(Pass::begin(true, call_second)),
@@ -59,11 +61,23 @@ pub(super) async fn check(
         .pass
         .take()
         .unwrap_or_else(|| Pass::begin(false, call_second));
+    if pass.bound > call_second {
+        pass.bound = call_second;
+        pass.newest_second = pass.newest_second.map(|second| second.min(call_second));
+    }
 
     reader.check_state().await?;
     let mut count = 0;
     let mut looked_at = 0;
     let more = loop {
+        // After a clock correction, the position may already be past the
+        // shortened range. Seen entries beyond the bound still remember mail.
+        if pass
+            .position
+            .is_some_and(|position| position.received_second >= pass.bound)
+        {
+            break false;
+        }
         let query = PageQuery {
             direction: Direction::OldestFirst,
             oldest_second: Some(memory.floor),
@@ -74,24 +88,29 @@ pub(super) async fn check(
         let page = reader.worker.page(query, reader.next_question()).await?;
         let mut processed = 0;
         for entry in page.entries() {
+            // The floor can advance while there are still entries on this page.
             match entry {
-                Entry::Readable(mail) if is_visible(mail, reader.address) => {
+                Entry::Readable(mail)
+                    if mail.key.received_second >= memory.floor
+                        && is_visible(mail, reader.address) =>
+                {
                     let hash = MailHash::new(&reader.grant, mail);
                     let second = mail.key.received_second;
                     if let Some(newest) = memory.seen.get_mut(&hash) {
                         *newest = second.max(*newest);
                     } else {
-                        // The cursor has no room for another mail when
-                        // MAX_SEEN is reached. The check stops there, and so
-                        // would the next one, so the pass can't end yet. The
-                        // rule still to build: count this mail, move the floor
-                        // to the second after the oldest remembered mail,
-                        // forget all mail older than the floor and go on.
-                        if memory.seen.len() == MAX_SEEN || count == MAX_COUNT {
+                        if count == MAX_COUNT {
                             break;
                         }
-                        memory.seen.insert(hash, second);
                         count += u32::from(!pass.first);
+                        memory.seen.insert(hash, second);
+                        // Count the mail before dropping the entire oldest second,
+                        // even if the new entry is itself among the oldest.
+                        if memory.seen.len() > MAX_SEEN {
+                            let oldest =
+                                memory.seen.values().copied().min().expect("full seen map");
+                            memory.advance_floor(oldest.saturating_add(1));
+                        }
                     }
                 }
                 _ => {}
@@ -119,9 +138,7 @@ pub(super) async fn check(
     if more {
         memory.pass = Some(pass);
     } else if let Some(newest) = pass.newest_second {
-        let floor = memory.floor.max(newest.saturating_sub(WINDOW_SECONDS));
-        memory.floor = floor;
-        memory.seen.retain(|_, second| *second >= floor);
+        memory.advance_floor(newest.saturating_sub(WINDOW_SECONDS));
     }
     Ok(NewMail {
         address: reader.address.to_owned(),

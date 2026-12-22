@@ -88,6 +88,13 @@ pub(super) struct Memory {
 }
 
 impl Memory {
+    pub(super) fn advance_floor(&mut self, floor: i64) {
+        if floor > self.floor {
+            self.floor = floor;
+            self.seen.retain(|_, second| *second >= floor);
+        }
+    }
+
     pub(super) fn encode(&self, grant: &GrantDigest) -> String {
         let mut bytes = vec![VERSION];
         bytes.extend(grant.bytes());

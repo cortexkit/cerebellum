@@ -103,6 +103,16 @@ pub(crate) async fn handle(
 ) -> Result<(), ModuleError> {
     let h = &frame.header;
     let started = Instant::now();
+    let began_ms = crate::wall_clock_ms();
+    #[cfg(test)]
+    let began_ms = planes
+        .management
+        .ability_access_fixture
+        .mail_notice_clock_ms
+        .as_ref()
+        .map_or(began_ms, |clock| {
+            clock.load(std::sync::atomic::Ordering::Relaxed)
+        });
     let call = Call {
         frame,
         facts,
@@ -112,9 +122,7 @@ pub(crate) async fn handle(
         deadline: crate::call_context::CALL_DEADLINE
             .try_with(|end| *end)
             .unwrap_or(started + CALL_LIMIT),
-        began_second: (crate::wall_clock_ms() / 1_000)
-            .try_into()
-            .unwrap_or(i64::MAX),
+        began_second: (began_ms / 1_000).try_into().unwrap_or(i64::MAX),
     };
     let mut permission = None;
     let result = call.run(arguments, &mut permission).await;
