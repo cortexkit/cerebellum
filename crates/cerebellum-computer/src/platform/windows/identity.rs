@@ -2,12 +2,16 @@ pub use crate::platform::windows_principal::*;
 
 #[cfg(any(windows, test))]
 mod bounded;
+#[cfg(any(windows, test))]
+mod held_logon;
 pub mod installed_program;
 #[cfg(test)]
 mod installed_program_tests;
 #[cfg(windows)]
 mod live;
 pub mod packaged;
+#[cfg(any(windows, test))]
+mod remembered;
 #[cfg(any(windows, test))]
 mod version;
 #[cfg(windows)]
