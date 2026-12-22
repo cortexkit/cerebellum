@@ -7,6 +7,15 @@ use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
+use crate::computer_capability::PictureTextWorkerTest;
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+use cerebellum_computer::app_state::picture_text::{render_picture_text_suffix, PictureTextRows};
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+use sha2::{Digest, Sha256};
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+use std::sync::{Arc, OnceLock};
+
 mod plain;
 
 const GENERIC_SUCCESS_FALLBACK: &str = "Done.";
@@ -29,6 +38,13 @@ tokio::task_local! {
     /// A background-mode explanation for this call's text, never structured content.
     pub(crate) static APP_USE_NOTE: RefCell<Option<String>>;
     pub(crate) static RETURNED_BROWSER_TAB: ();
+    /// Optional picture rows for this result only, separate from the internal reply.
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+    pub(crate) static PICTURE_TEXT: PictureTextSlot;
+    #[cfg(test)]
+    pub(crate) static PICTURE_TEXT_TEST: PictureTextWorkerTest;
+    #[cfg(test)]
+    pub(crate) static PICTURE_TEXT_TEST_BASE_PADDING: Cell<Option<usize>>;
     /// Why this call's screenshot has no handle, for its text only: the bytes
     /// were returned, but too large for `image.resolve` to send back in one
     /// frame. The structured reply says the same through its own rule.
@@ -44,6 +60,188 @@ pub(crate) fn record_keys_posted() {
 
 pub(crate) fn app_use_note(note: String) {
     let _ = APP_USE_NOTE.try_with(|slot| *slot.borrow_mut() = Some(note));
+}
+
+/// A fresh result scope starts with no rows and an empty shared receipt.
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+#[derive(Default)]
+pub(crate) struct PictureTextSlot {
+    pub(crate) supplement: RefCell<Option<PictureTextSupplement>>,
+    pub(crate) receipt: PictureTextReceiptCell,
+    mint: RefCell<Option<PictureTextMint>>,
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+pub(crate) struct PictureTextSupplement {
+    pub(crate) image_id: String,
+    pub(crate) rows: PictureTextRows,
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+pub(crate) type PictureTextReceiptCell = Arc<OnceLock<PictureTextReceipt>>;
+
+/// Identifies the supplemented text and its paired picture so settlement can
+/// check the chosen reply without retaining copies of either here.
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+pub(crate) struct PictureTextReceipt {
+    pub(crate) original_len: usize,
+    pub(crate) image_id: String,
+    pub(crate) state_text_sha256: [u8; 32],
+    pub(crate) delivery: PictureTextDelivery,
+    removed_state_text_sha256: OnceLock<[u8; 32]>,
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+pub(crate) enum PictureTextDelivery {
+    Direct {
+        part_id: String,
+        data_sha256: [u8; 32],
+    },
+    Program {
+        handle_sha256: [u8; 32],
+    },
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+impl PictureTextReceipt {
+    pub(crate) fn new(
+        original_len: usize,
+        image_id: String,
+        state_text_sha256: [u8; 32],
+        delivery: PictureTextDelivery,
+    ) -> Self {
+        Self {
+            original_len,
+            image_id,
+            state_text_sha256,
+            delivery,
+            removed_state_text_sha256: OnceLock::new(),
+        }
+    }
+
+    /// Record the ordinary text only after the final response has successfully
+    /// rolled back the exact committed projection and passed validation.
+    pub(crate) fn mark_removed(&self, ordinary_state_text: &str) -> bool {
+        self.removed_state_text_sha256
+            .set(Sha256::digest(ordinary_state_text.as_bytes()).into())
+            .is_ok()
+    }
+
+    pub(crate) fn matches_committed_projection(
+        &self,
+        ty: subc_protocol::FrameType,
+        body: &Value,
+    ) -> bool {
+        self.removed_state_text_sha256.get().is_none()
+            && self.matches_projection(ty, body, &self.state_text_sha256)
+    }
+
+    pub(crate) fn matches_removed_projection(
+        &self,
+        ty: subc_protocol::FrameType,
+        body: &Value,
+    ) -> bool {
+        self.removed_state_text_sha256
+            .get()
+            .is_some_and(|hash| self.matches_projection(ty, body, hash))
+    }
+
+    // Bind only the projection, not the surrounding envelope. The encoder has
+    // already validated the committed image data; compare it in place.
+    fn matches_projection(
+        &self,
+        ty: subc_protocol::FrameType,
+        body: &Value,
+        hash: &[u8; 32],
+    ) -> bool {
+        if ty != subc_protocol::FrameType::Response
+            || body.get("held").is_some_and(|held| !held.is_null())
+        {
+            return false;
+        }
+        let Some(content) = body.get("content").and_then(Value::as_array) else {
+            return false;
+        };
+        let structured = &body["structuredContent"];
+        let image = &structured["image"];
+        if image["image_id"].as_str() != Some(&self.image_id)
+            || !has_sha256(structured["state_text"].as_str(), hash)
+            || !has_sha256(content.first().and_then(picture_text_part), hash)
+        {
+            return false;
+        }
+        let mut images = content.iter().filter(|part| part["type"] == "image");
+        let first = images.next();
+        match &self.delivery {
+            PictureTextDelivery::Direct {
+                part_id,
+                data_sha256,
+            } => {
+                image["delivery_status"] != "not_delivered"
+                    && images.next().is_none()
+                    && first.is_some_and(|part| {
+                        part["id"].as_str() == Some(part_id)
+                            && has_sha256(part["data"].as_str(), data_sha256)
+                    })
+            }
+            PictureTextDelivery::Program { handle_sha256 } => {
+                first.is_none()
+                    && image["delivery_status"] == "not_delivered"
+                    && image["delivery_reason"] == "codemode"
+                    && has_sha256(structured["image_handle"].as_str(), handle_sha256)
+            }
+        }
+    }
+
+    /// Even a misplaced copy of the supplemented text must not be replayed.
+    pub(crate) fn contains_committed_text(&self, body: &Value) -> bool {
+        has_sha256(
+            body["structuredContent"]["state_text"].as_str(),
+            &self.state_text_sha256,
+        ) || body["content"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .filter_map(picture_text_part)
+                .any(|text| has_sha256(Some(text), &self.state_text_sha256))
+        })
+    }
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+fn picture_text_part(part: &Value) -> Option<&str> {
+    (part["type"] == "text")
+        .then(|| part["text"].as_str())
+        .flatten()
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+fn has_sha256(text: Option<&str>, expected: &[u8; 32]) -> bool {
+    text.is_some_and(|text| &<[u8; 32]>::from(Sha256::digest(text.as_bytes())) == expected)
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+struct PictureTextMint {
+    image_id: String,
+    handle: String,
+}
+
+/// Remember the picture and handle that `mint_reply` paired for this reply.
+/// A pre-existing handle field is not proof that the handle refers to this picture.
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+pub(crate) fn record_picture_mint(mint: Option<(&str, &str)>) {
+    let _ = PICTURE_TEXT.try_with(|slot| {
+        *slot.mint.borrow_mut() = mint.map(|(image_id, handle)| PictureTextMint {
+            image_id: image_id.to_owned(),
+            handle: handle.to_owned(),
+        });
+    });
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+pub(crate) fn set_picture_text(image_id: String, rows: PictureTextRows) {
+    let _ = PICTURE_TEXT.try_with(|slot| {
+        *slot.supplement.borrow_mut() = Some(PictureTextSupplement { image_id, rows });
+    });
 }
 
 /// Records, for this one call, that a reply's screenshot is too large to have
@@ -327,24 +525,12 @@ pub(crate) fn encode(reply: Value) -> Result<Vec<u8>, ModuleError> {
     encode_with_held(reply, None)
 }
 
-/// Apply the route's negotiated result format to a terminal reply chosen outside
-/// the tool handler's task-local scope. Ordinary handler replies already arrive
-/// encoded; terminal fallbacks and old cached replies can still be legacy JSON.
-/// In either case the bytes that leave must decode and validate as the format
-/// the caller declared.
-pub(crate) fn finish_arbitrated_response(
-    planes: &Planes,
-    request: &Frame,
-    mut response: Frame,
-) -> Frame {
-    if response.header.ty != subc_protocol::FrameType::Response {
-        return response;
-    }
+fn route_negotiates_tool_result(planes: &Planes, request: &Frame) -> bool {
     let Ok(request_body) = serde_json::from_slice::<Value>(&request.body) else {
-        return response;
+        return false;
     };
     let tool = request_body["name"].as_str();
-    let negotiated = tool.is_some_and(|tool| {
+    tool.is_some_and(|tool| {
         matches!(
             tool,
             crate::flat_tools::BROWSER_USE
@@ -358,8 +544,28 @@ pub(crate) fn finish_arbitrated_response(
             cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
                 facts.consumer_capabilities(),
             )
-        });
-    if !negotiated {
+        })
+}
+
+fn has_tool_result_shape(reply: &Value) -> bool {
+    reply.get("content").is_some()
+        || reply.get("structuredContent").is_some()
+        || reply.get("held").is_some()
+}
+
+/// Apply the route's negotiated result format to a terminal reply chosen outside
+/// the tool handler's task-local scope. Ordinary handler replies already arrive
+/// encoded; terminal fallbacks and old cached replies can still be legacy JSON.
+/// In either case the bytes that leave must decode and validate as the format
+/// the caller declared.
+pub(crate) fn finish_arbitrated_response(
+    planes: &Planes,
+    request: &Frame,
+    response: Frame,
+) -> Frame {
+    if response.header.ty != subc_protocol::FrameType::Response
+        || !route_negotiates_tool_result(planes, request)
+    {
         return response;
     }
 
@@ -367,19 +573,20 @@ pub(crate) fn finish_arbitrated_response(
         Ok(reply) => reply,
         Err(_) => return encoding_fallback(response),
     };
-    if reply.get("content").is_some()
-        || reply.get("structuredContent").is_some()
-        || reply.get("held").is_some()
-    {
+    if has_tool_result_shape(&reply) {
         return match serde_json::from_value::<ToolResult>(reply) {
             Ok(result) if result::validate(&result).is_ok() => response,
             _ => encoding_fallback(response),
         };
     }
 
+    project_plain_terminal_response(response, reply)
+}
+
+fn project_plain_terminal_response(mut response: Frame, reply: Value) -> Frame {
     let body = match encode(reply) {
-        Ok(body) => body,
-        Err(_) => return encoding_fallback(response),
+        Ok(body) if body.len() < result::MAX_RESULT_BYTES => body,
+        _ => return encoding_fallback(response),
     };
     match serde_json::from_slice::<ToolResult>(&body) {
         Ok(result) if result::validate(&result).is_ok() => {
@@ -388,6 +595,127 @@ pub(crate) fn finish_arbitrated_response(
         }
         _ => encoding_fallback(response),
     }
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+pub(crate) fn finish_arbitrated_response_with_picture_text(
+    planes: &Planes,
+    request: &Frame,
+    response: Frame,
+    receipt: Option<&PictureTextReceipt>,
+) -> Frame {
+    let Some(receipt) = receipt else {
+        return finish_arbitrated_response(planes, request, response);
+    };
+    if response.header.ty != subc_protocol::FrameType::Response {
+        return response;
+    }
+
+    let mut response = match serde_json::from_slice::<Value>(&response.body) {
+        // Check already encoded replies even if the route binding disappeared.
+        Ok(reply) if has_tool_result_shape(&reply) => {
+            finish_picture_text_response(response, reply, receipt)
+        }
+        // A terminal stop can win after the handler has published a receipt.
+        // The receipt does not negotiate a new format for the plain stop body.
+        Ok(_) if !route_negotiates_tool_result(planes, request) => return response,
+        Ok(reply) if response.body.len() < result::MAX_RESULT_BYTES => {
+            project_plain_terminal_response(response, reply)
+        }
+        _ => encoding_fallback(response),
+    };
+    response.header.len = response
+        .body
+        .len()
+        .try_into()
+        .expect("wire body fits in u32");
+    response
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+fn finish_picture_text_response(
+    mut response: Frame,
+    mut reply: Value,
+    receipt: &PictureTextReceipt,
+) -> Frame {
+    let under_limit = response.body.len() < result::MAX_RESULT_BYTES;
+    if !receipt.matches_committed_projection(response.header.ty, &reply) {
+        if !under_limit {
+            return encoding_fallback(response);
+        }
+        return match serde_json::from_value::<ToolResult>(reply) {
+            Ok(result) if result::validate(&result).is_ok() => response,
+            _ => encoding_fallback(response),
+        };
+    }
+    if under_limit && validate_preserving_picture(&mut reply) {
+        return response;
+    }
+
+    let truncate = |text: &mut Value| match text {
+        Value::String(text) if text.is_char_boundary(receipt.original_len) => {
+            text.truncate(receipt.original_len);
+            true
+        }
+        _ => false,
+    };
+    if !truncate(&mut reply["structuredContent"]["state_text"])
+        || !truncate(&mut reply["content"][0]["text"])
+    {
+        return encoding_fallback(response);
+    }
+
+    // Keep the full envelope: ToolResult does not model the arbiter's fronting report.
+    response.body.clear();
+    if serde_json::to_writer(&mut response.body, &reply).is_err()
+        || response.body.len() >= result::MAX_RESULT_BYTES
+    {
+        return encoding_fallback(response);
+    }
+    let Ok(result) = serde_json::from_value::<ToolResult>(reply) else {
+        return encoding_fallback(response);
+    };
+    if result::validate(&result).is_ok()
+        && matches!(result.content.first(), Some(ContentPart::Text { text }) if receipt.mark_removed(text))
+    {
+        response
+    } else {
+        encoding_fallback(response)
+    }
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+fn validate_preserving_picture(reply: &mut Value) -> bool {
+    use serde::Deserialize as _;
+
+    // The receipt match already established at most one image. Lend its data
+    // to the typed validator so a failed check leaves the parsed envelope
+    // available for rollback without copying the picture.
+    let image = reply["content"]
+        .as_array()
+        .and_then(|parts| parts.iter().position(|part| part["type"] == "image"));
+    let Some(index) = image else {
+        return ToolResult::deserialize(&*reply)
+            .is_ok_and(|result| result::validate(&result).is_ok());
+    };
+    let Value::String(data) = &mut reply["content"][index]["data"] else {
+        return false;
+    };
+    let mut data = std::mem::take(data);
+    let valid = ToolResult::deserialize(&*reply).is_ok_and(|mut result| {
+        let Some(ContentPart::Image(image)) = result.content.get_mut(index) else {
+            return false;
+        };
+        std::mem::swap(&mut image.data, &mut data);
+        let valid = result::validate(&result).is_ok();
+        let ContentPart::Image(image) = &mut result.content[index] else {
+            unreachable!("validation does not change content");
+        };
+        std::mem::swap(&mut image.data, &mut data);
+        valid
+    });
+    reply["content"][index]["data"] = Value::String(data);
+    valid
 }
 
 /// Use a non-fallible, known-good reply when the negotiated envelope itself is
@@ -405,23 +733,147 @@ pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
     );
 }
 
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+fn append_picture_text(
+    result: &mut ToolResult,
+    program: bool,
+) -> Option<(PictureTextReceiptCell, PictureTextReceipt)> {
+    let (supplement, mint, cell) = PICTURE_TEXT
+        .try_with(|slot| {
+            (
+                slot.supplement.take(),
+                slot.mint.take(),
+                Arc::clone(&slot.receipt),
+            )
+        })
+        .ok()?;
+    let PictureTextSupplement { image_id, rows } = supplement?;
+    let negotiated = RESULT_BIND
+        .try_with(|bind| {
+            bind.as_ref().is_some_and(|(tool, facts)| {
+                tool == crate::flat_tools::COMPUTER_USE
+                    && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
+                        facts.consumer_capabilities(),
+                    )
+            })
+        })
+        .unwrap_or(false);
+    if !negotiated || result.held.is_some() || cell.get().is_some() {
+        return None;
+    }
+    let structured = result.structured_content.as_ref()?;
+    if structured.get("outcome")?.as_str()? != "completed" {
+        return None;
+    }
+    let descriptor = structured.get("image")?.as_object()?;
+    if descriptor.get("image_id")?.as_str()? != image_id
+        || descriptor.get("delivery_status").and_then(Value::as_str) == Some("not_delivered")
+    {
+        return None;
+    }
+    let base = structured.get("state_text")?.as_str()?;
+    if base.trim().is_empty()
+        || !matches!(result.content.first(), Some(ContentPart::Text { text }) if text == base)
+    {
+        return None;
+    }
+    let suffix = render_picture_text_suffix(base, &image_id, &rows)?;
+    let original_len = base.len();
+    let mut images = result.content.iter().filter_map(|part| match part {
+        ContentPart::Image(image) => Some(image),
+        _ => None,
+    });
+    let image = images.next()?;
+    if images.next().is_some() || image.id.as_deref() != Some(&image_id) {
+        return None;
+    }
+    let delivery = if program {
+        let mint = mint?;
+        if mint.image_id != image_id
+            || structured.get("image_handle")?.as_str()? != mint.handle
+            || result::validate(result).is_err()
+        {
+            return None;
+        }
+        PictureTextDelivery::Program {
+            handle_sha256: Sha256::digest(mint.handle.as_bytes()).into(),
+        }
+    } else {
+        PictureTextDelivery::Direct {
+            part_id: image_id.clone(),
+            data_sha256: Sha256::digest(image.data.as_bytes()).into(),
+        }
+    };
+    let (structured, body) = picture_text_copies(result)?;
+    structured.push_str(&suffix);
+    body.push_str(&suffix);
+    let receipt = PictureTextReceipt::new(
+        original_len,
+        image_id,
+        Sha256::digest(structured.as_bytes()).into(),
+        delivery,
+    );
+    Some((cell, receipt))
+}
+
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+fn picture_text_copies(result: &mut ToolResult) -> Option<(&mut String, &mut String)> {
+    let Value::String(structured) = result.structured_content.as_mut()?.get_mut("state_text")?
+    else {
+        return None;
+    };
+    let ContentPart::Text { text: body } = result.content.first_mut()? else {
+        return None;
+    };
+    Some((structured, body))
+}
+
 pub(crate) fn encode_with_held(
     reply: Value,
     held: Option<result::HeldReply>,
 ) -> Result<Vec<u8>, ModuleError> {
+    #[cfg(test)]
+    let reply = {
+        let mut reply = reply;
+        if let Ok(Some(padding)) = PICTURE_TEXT_TEST_BASE_PADDING.try_with(Cell::take) {
+            assert!(reply["image"]["data_b64"].is_string());
+            reply["fixture_padding"] = Value::String("x".repeat(padding));
+        }
+        reply
+    };
     let mut result = project(reply);
     if let Some(held) = held {
         result.is_error = None;
         result.error_code = None;
         result.held = Some(held);
     }
+    let program = crate::codemode::active();
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+    let picture_text = append_picture_text(&mut result, program);
     // Programs use screenshot handles and dimensions; image bytes are for the
     // model's direct view, not a JavaScript round trip through the carrier.
-    if crate::codemode::active() {
+    if program {
         strip_inline_image(&mut result, "codemode");
         result
             .content
             .retain(|part| !matches!(part, ContentPart::Image(_)));
+    }
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+    if let Some((cell, receipt)) = picture_text {
+        let len = receipt.original_len;
+        if let Ok(bytes) = serde_json::to_vec(&result) {
+            if bytes.len() < result::MAX_RESULT_BYTES
+                && result::validate(&result).is_ok()
+                && cell.set(receipt).is_ok()
+            {
+                return Ok(bytes);
+            }
+        }
+        // Retry with exactly the original text before the ordinary encoder can
+        // drop an attachment. The body part stays in place during image stripping.
+        let (structured, body) = picture_text_copies(&mut result).unwrap();
+        structured.truncate(len);
+        body.truncate(len);
     }
     loop {
         let bytes = serde_json::to_vec(&result).map_err(ModuleError::Json)?;
@@ -674,6 +1126,423 @@ mod tests {
 
     fn read_state_reply() -> Value {
         json!({"outcome":"ok", "state_text":"app\n  e1 button Save", "image":{"data_b64":"AA==", "mime":"image/png", "width_px":12, "height_px":8, "image_id":"image-1"}})
+    }
+
+    mod picture_delivery {
+        use super::*;
+        use cerebellum_computer::app_state::picture_text::{
+            has_picture_text_prefix, OutlinePass, Pass, PictureTextFacts, RawLine, RawLineGeometry,
+            RawRect, TextPass,
+        };
+
+        const IMAGE_ID: &str = "image-1";
+        const FAKE_HANDLE: &str = "ih0123456789abcdef0123456789abcdef";
+        const SUFFIX: &str = "\nText read from picture image-1 (not control IDs):\nr1 · “fixture picture label” · text\n";
+
+        fn read() -> Value {
+            let mut reply = read_state_reply();
+            reply["outcome"] = json!("completed");
+            reply
+        }
+
+        fn bind(v1: bool) -> crate::AcceptedBindFacts {
+            let capabilities = [cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into()];
+            crate::AcceptedBindFacts::from_bind(
+                &subc_protocol::BindIdentity::new("test", "picture-delivery"),
+                crate::session_caller_principal_for_test(),
+                None,
+                v1.then_some(&capabilities[..]),
+                &subc_protocol::RouteTarget::ToolProvider {
+                    module_id: "cerebellum".into(),
+                },
+            )
+            .with_scope(Some(subc_protocol::scope::ScopeStamp::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                },
+                "picture-delivery-scope",
+                1,
+                subc_protocol::scope::ScopeKind::Head,
+            )))
+        }
+
+        fn seed_rows() {
+            let rows = PictureTextRows::from_facts(
+                PictureTextFacts {
+                    text: Pass::Completed(TextPass {
+                        lines: vec![RawLine {
+                            label: "fixture picture label".into(),
+                            geometry: RawLineGeometry::WindowsWords(vec![RawRect {
+                                x: 1.0,
+                                y: 1.0,
+                                width: 3.0,
+                                height: 2.0,
+                            }]),
+                        }],
+                        offered_over_cap: false,
+                        oversized_labels_skipped: 0,
+                        text_angle_deg: None,
+                    }),
+                    outlines: OutlinePass::NotRun,
+                },
+                12,
+                8,
+            );
+            set_picture_text(IMAGE_ID.into(), rows);
+        }
+
+        fn scoped<T>(
+            tool: &str,
+            facts: crate::AcceptedBindFacts,
+            program: bool,
+            run: impl FnOnce() -> T,
+        ) -> (T, PictureTextReceiptCell) {
+            let slot = PictureTextSlot::default();
+            let receipt = Arc::clone(&slot.receipt);
+            let value = RESULT_BIND.sync_scope(Some((tool.into(), facts)), || {
+                crate::codemode::CALL_DETAIL.sync_scope(
+                    RefCell::new(program.then(|| json!({"action":"read_state"}))),
+                    || PICTURE_TEXT.sync_scope(slot, run),
+                )
+            });
+            (value, receipt)
+        }
+
+        fn ordinary(reply: &Value) -> Vec<u8> {
+            PICTURE_TEXT.sync_scope(PictureTextSlot::default(), || {
+                encode(reply.clone()).unwrap()
+            })
+        }
+
+        fn isolated_planes() -> Planes {
+            Planes::with_browser_config_journaling(
+                Arc::new(cerebellum_core::health::HealthState::default()),
+                None,
+                crate::JournalPersistence::Isolated,
+            )
+        }
+
+        fn check_text_and_receipt(
+            bytes: &[u8],
+            base: &str,
+            cell: &PictureTextReceiptCell,
+        ) -> Value {
+            let delivered: Value = serde_json::from_slice(bytes).unwrap();
+            let state_text = delivered["structuredContent"]["state_text"]
+                .as_str()
+                .unwrap();
+            let suffix = if base.ends_with('\n') {
+                &SUFFIX[1..]
+            } else {
+                SUFFIX
+            };
+            assert_eq!(state_text, format!("{base}{suffix}"));
+            assert_eq!(delivered["content"][0]["text"], state_text);
+            assert!(has_picture_text_prefix(
+                base,
+                &state_text[base.len()..],
+                IMAGE_ID
+            ));
+            let receipt = cell.get().unwrap();
+            assert_eq!(receipt.original_len, base.len());
+            assert_eq!(receipt.image_id, IMAGE_ID);
+            let hash: [u8; 32] = Sha256::digest(state_text.as_bytes()).into();
+            assert_eq!(receipt.state_text_sha256, hash);
+            delivered
+        }
+
+        #[test]
+        fn direct_appends_to_the_final_body_and_commits_the_picture_once() {
+            let mut reply = read();
+            let base = "App\nOnly an empty shell. Background mode was used.\n";
+            reply["state_text"] = json!(base);
+            let expected = encode(reply.clone()).unwrap();
+            let (bytes, receipt) =
+                scoped(crate::flat_tools::COMPUTER_USE, bind(true), false, || {
+                    seed_rows();
+                    let bytes = encode(reply.clone()).unwrap();
+                    PICTURE_TEXT.with(|slot| assert!(slot.supplement.borrow().is_none()));
+                    assert_eq!(encode(reply.clone()).unwrap(), expected);
+                    seed_rows();
+                    assert_eq!(encode(reply.clone()).unwrap(), expected);
+                    bytes
+                });
+            let delivered = check_text_and_receipt(&bytes, base, &receipt);
+            let ordinary: Value = serde_json::from_slice(&expected).unwrap();
+            assert_eq!(
+                delivered["content"].as_array().unwrap()[1..],
+                ordinary["content"].as_array().unwrap()[1..]
+            );
+            assert_eq!(
+                delivered["structuredContent"]["image"],
+                ordinary["structuredContent"]["image"]
+            );
+            let PictureTextDelivery::Direct {
+                part_id,
+                data_sha256,
+            } = &receipt.get().unwrap().delivery
+            else {
+                panic!("the receipt must name the direct attachment");
+            };
+            let data = ordinary["content"][2]["data"].as_str().unwrap();
+            let hash: [u8; 32] = Sha256::digest(data.as_bytes()).into();
+            assert_eq!(part_id, ordinary["content"][2]["id"].as_str().unwrap());
+            assert_eq!(*data_sha256, hash);
+            let (next, empty) = scoped(crate::flat_tools::COMPUTER_USE, bind(true), false, || {
+                encode(reply).unwrap()
+            });
+            assert_eq!(next, expected);
+            assert!(empty.get().is_none());
+        }
+
+        #[test]
+        fn only_a_matching_scoped_mint_can_pair_program_text_with_a_picture() {
+            let planes = isolated_planes();
+            let facts = bind(true);
+            let mut reply = read();
+            let base = reply["state_text"].as_str().unwrap().to_owned();
+            reply["image_handle"] = json!(FAKE_HANDLE);
+            let (bytes, receipt) =
+                scoped(crate::flat_tools::COMPUTER_USE, facts.clone(), true, || {
+                    seed_rows();
+                    crate::image_handles::mint_reply(
+                        &planes,
+                        &facts,
+                        crate::private_content::ReplyPlane::DesktopApp,
+                        &mut reply,
+                    );
+                    encode(reply.clone()).unwrap()
+                });
+            let delivered = check_text_and_receipt(&bytes, &base, &receipt);
+            let handle = reply["image_handle"].as_str().unwrap();
+            assert_ne!(handle, FAKE_HANDLE);
+            assert_eq!(delivered["structuredContent"]["image_handle"], handle);
+            assert_eq!(
+                delivered["structuredContent"]["image"]["delivery_status"],
+                "not_delivered"
+            );
+            assert_eq!(
+                delivered["structuredContent"]["image"]["delivery_reason"],
+                "codemode"
+            );
+            assert!(delivered["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|part| part["type"] != "image"));
+            let PictureTextDelivery::Program { handle_sha256 } = &receipt.get().unwrap().delivery
+            else {
+                panic!("the receipt must name the minted program handle");
+            };
+            let hash: [u8; 32] = Sha256::digest(handle.as_bytes()).into();
+            assert_eq!(*handle_sha256, hash);
+            let published = receipt.get().unwrap();
+            let response = subc_protocol::FrameType::Response;
+            assert!(published.matches_committed_projection(response, &delivered));
+            for (field, substitute) in [
+                ("/structuredContent/image_handle", FAKE_HANDLE),
+                ("/structuredContent/image/delivery_status", "delivered"),
+                ("/structuredContent/image/delivery_reason", "invalid_image"),
+            ] {
+                let mut changed = delivered.clone();
+                *changed.pointer_mut(field).unwrap() = json!(substitute);
+                assert!(!published.matches_committed_projection(response, &changed));
+                assert!(published.contains_committed_text(&changed));
+            }
+            let mut rolled_back = delivered;
+            rolled_back["structuredContent"]["state_text"] = json!(base);
+            rolled_back["content"][0]["text"] = json!(base);
+            assert!(!published.matches_removed_projection(response, &rolled_back));
+            assert!(published.mark_removed(&base));
+            assert!(published.matches_removed_projection(response, &rolled_back));
+            rolled_back["structuredContent"]["image_handle"] = json!(FAKE_HANDLE);
+            assert!(!published.matches_removed_projection(response, &rolled_back));
+
+            for case in [
+                "no_mint",
+                "missing_handle",
+                "wrong_handle",
+                "wrong_minted_id",
+                "invalid_projection",
+            ] {
+                let mut reply = reply.clone();
+                let (_, empty) =
+                    scoped(crate::flat_tools::COMPUTER_USE, facts.clone(), true, || {
+                        if case == "wrong_minted_id" {
+                            reply["image"]["image_id"] = json!("other-image");
+                        }
+                        if case == "invalid_projection" {
+                            reply["image"]["width_px"] = json!(0);
+                        }
+                        if case != "no_mint" {
+                            crate::image_handles::mint_reply(
+                                &planes,
+                                &facts,
+                                crate::private_content::ReplyPlane::DesktopApp,
+                                &mut reply,
+                            );
+                        }
+                        match case {
+                            "missing_handle" => {
+                                reply.as_object_mut().unwrap().remove("image_handle");
+                            }
+                            "wrong_handle" | "no_mint" => {
+                                reply["image_handle"] = json!(FAKE_HANDLE)
+                            }
+                            "wrong_minted_id" => reply["image"]["image_id"] = json!(IMAGE_ID),
+                            "invalid_projection" => assert_ne!(reply["image_handle"], handle),
+                            _ => unreachable!(),
+                        }
+                        let expected = ordinary(&reply);
+                        seed_rows();
+                        assert_eq!(encode(reply).unwrap(), expected, "{case}");
+                    });
+                assert!(empty.get().is_none(), "{case}");
+            }
+        }
+
+        #[test]
+        fn unavailable_picture_stop_and_projection_mismatch_keep_the_ordinary_result() {
+            for case in [
+                "image_id",
+                "body",
+                "no_room",
+                "cancelled",
+                "no_picture",
+                "omitted",
+                "invalid",
+                "empty",
+                "size_drop",
+                "size_fallback",
+                "legacy_reader",
+                "legacy_tool",
+                "other_tool",
+            ] {
+                let mut reply = read();
+                match case {
+                    "image_id" => reply["image"]["image_id"] = json!("other-image"),
+                    "body" => reply["apps"] = json!([]),
+                    "no_room" => {
+                        reply["state_text"] = json!("s"
+                            .repeat(cerebellum_computer::app_state::render::MAX_STATE_TEXT_BYTES))
+                    }
+                    "cancelled" => reply["outcome"] = json!("cancelled"),
+                    "no_picture" => {
+                        reply.as_object_mut().unwrap().remove("image");
+                    }
+                    "omitted" => reply["image"]["delivery_status"] = json!("not_delivered"),
+                    "invalid" => reply["image"]["data_b64"] = json!("%%%"),
+                    "empty" => reply["image"]["data_b64"] = json!(""),
+                    "size_drop" => {
+                        reply["image"]["data_b64"] = json!("A".repeat(result::MAX_RESULT_BYTES))
+                    }
+                    "size_fallback" => reply["extra"] = json!("x".repeat(result::MAX_RESULT_BYTES)),
+                    _ => (),
+                }
+                let tool = match case {
+                    "other_tool" => crate::flat_tools::BROWSER_USE,
+                    "legacy_tool" => "computer.read_state",
+                    _ => crate::flat_tools::COMPUTER_USE,
+                };
+                let (_, receipt) = scoped(tool, bind(case != "legacy_reader"), false, || {
+                    let expected = ordinary(&reply);
+                    seed_rows();
+                    assert!(
+                        encode(reply).unwrap() == expected,
+                        "projection changed: {case}"
+                    );
+                    PICTURE_TEXT.with(|slot| assert!(slot.supplement.borrow().is_none()));
+                });
+                assert!(receipt.get().is_none(), "{case}");
+            }
+        }
+
+        #[test]
+        fn a_held_reply_never_consumes_the_picture_budget() {
+            let reply = read();
+            let held = || result::HeldReply::new("consent");
+            let expected = encode_with_held(reply.clone(), Some(held())).unwrap();
+            let (bytes, receipt) =
+                scoped(crate::flat_tools::COMPUTER_USE, bind(true), false, || {
+                    seed_rows();
+                    encode_with_held(reply, Some(held())).unwrap()
+                });
+            assert_eq!(bytes, expected);
+            assert!(receipt.get().is_none());
+        }
+
+        #[test]
+        fn handle_max_plus_one_is_not_minted_on_either_route() {
+            let planes = isolated_planes();
+            let facts = bind(true);
+            let mut reply = read();
+            let raw = vec![0; crate::image_handles::IMAGE_HANDLE_MAX_BYTES + 1];
+            reply["image"]["data_b64"] = json!(cerebellum_core::serde_base64::encode(&raw));
+            for program in [false, true] {
+                let (bytes, receipt) = scoped(
+                    crate::flat_tools::COMPUTER_USE,
+                    facts.clone(),
+                    program,
+                    || {
+                        let mut reply = reply.clone();
+                        seed_rows();
+                        crate::image_handles::mint_reply(
+                            &planes,
+                            &facts,
+                            crate::private_content::ReplyPlane::DesktopApp,
+                            &mut reply,
+                        );
+                        assert!(reply.get("image_handle").is_none());
+                        let expected = ordinary(&reply);
+                        let bytes = encode(reply).unwrap();
+                        assert!(
+                            bytes == expected,
+                            "oversize image changed the ordinary reply"
+                        );
+                        bytes
+                    },
+                );
+                let delivered: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    delivered["structuredContent"]["image"]["delivery_reason"],
+                    if program {
+                        "codemode"
+                    } else {
+                        "reply_size_limit"
+                    }
+                );
+                assert!(receipt.get().is_none());
+            }
+        }
+
+        #[test]
+        fn projected_wire_size_is_strictly_less_than_the_locked_limit() {
+            let mut reply = read();
+            let base = reply["state_text"].as_str().unwrap().to_owned();
+            reply["extra"] = json!("");
+            let empty_size = encode(reply.clone()).unwrap().len();
+            let escaped_suffix = serde_json::to_string(SUFFIX).unwrap().len() - 2;
+            for target in [result::MAX_RESULT_BYTES - 1, result::MAX_RESULT_BYTES] {
+                reply["extra"] = json!("x".repeat(target - empty_size - 2 * escaped_suffix));
+                let expected = encode(reply.clone()).unwrap();
+                assert_eq!(expected.len() + 2 * escaped_suffix, target);
+                let (bytes, receipt) =
+                    scoped(crate::flat_tools::COMPUTER_USE, bind(true), false, || {
+                        seed_rows();
+                        encode(reply.clone()).unwrap()
+                    });
+                if target < result::MAX_RESULT_BYTES {
+                    assert_eq!(bytes.len(), target);
+                    check_text_and_receipt(&bytes, &base, &receipt);
+                } else {
+                    assert!(bytes == expected, "only the optional suffix may be removed");
+                    assert!(receipt.get().is_none());
+                }
+                let delivered: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(delivered["content"][2]["type"], "image");
+                assert_eq!(delivered["content"][2]["data"], reply["image"]["data_b64"]);
+            }
+        }
     }
 
     #[test]

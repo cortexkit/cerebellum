@@ -360,6 +360,7 @@ dependencies = [
  "cortexkit-test-support",
  "futures-util",
  "getrandom 0.2.17",
+ "jpeg-encoder",
  "png",
  "resvg",
  "rustix",
@@ -450,6 +451,7 @@ dependencies = [
  "cerebellum-linux",
  "cerebellum-macos",
  "cerebellum-windows",
+ "jpeg-encoder",
  "objc2-core-graphics",
  "serde",
  "serde_json",
@@ -458,6 +460,8 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "xkeysym",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2058,6 +2062,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "561f357ba7f3a2a61563a186a163d0a3a5247e1089524a3981d49adb775078bc"
 dependencies = [
  "objc2-encode",
+ "objc2-exception-helper",
 ]
 
 [[package]]
@@ -2188,6 +2193,15 @@ dependencies = [
  "block2",
  "objc2",
  "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-exception-helper"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7a1c5fbb72d7735b076bb47b578523aedc40f3c439bea6dfd595c089d79d98a"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

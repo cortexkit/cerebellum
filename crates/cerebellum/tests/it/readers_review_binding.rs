@@ -4,7 +4,7 @@
 //! without Git.
 
 #[path = "../../readers_review_binding.rs"]
-mod binding;
+pub(super) mod binding;
 
 use binding::{release_script_matches_review, ANCHOR};
 

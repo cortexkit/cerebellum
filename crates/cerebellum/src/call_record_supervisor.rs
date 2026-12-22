@@ -9,6 +9,9 @@ use subc_protocol::{session::ModuleControlResponse, Frame};
 
 use crate::{budgets, build_error_frame, journal, wall_clock_ms, Planes};
 
+#[cfg(test)]
+type SettlementFrameRewrite = Box<dyn FnOnce(Frame) -> Frame + Send>;
+
 pub(crate) struct CallRecordWorkers {
     permits: Arc<tokio::sync::Semaphore>,
     detached: std::sync::atomic::AtomicUsize,
@@ -19,6 +22,9 @@ pub(crate) struct CallRecordWorkers {
     // A per-Planes barrier seam keeps concurrent fixture commits deterministic.
     #[cfg(test)]
     pub(crate) before_settlement: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    // Exercise retention on variants of the chosen reply without changing what was sent.
+    #[cfg(test)]
+    pub(crate) rewrite_settlement_frame: Mutex<Option<SettlementFrameRewrite>>,
 }
 
 #[cfg(test)]
@@ -62,6 +68,8 @@ impl Default for CallRecordWorkers {
             lookup_observations: Mutex::new(Vec::new()),
             #[cfg(test)]
             before_settlement: Mutex::new(None),
+            #[cfg(test)]
+            rewrite_settlement_frame: Mutex::new(None),
         }
     }
 }

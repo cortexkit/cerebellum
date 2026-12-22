@@ -233,8 +233,8 @@ async fn journal_capture_outcome(
     outcome.reply
 }
 
-/// Direct uses of this handler bypass the route's consent drain and ready sweep,
-/// but still need a release hold for the duration of dispatch.
+/// Direct callers skip processing approval answers and resuming waiting calls.
+/// They still need to keep a move from releasing this Fonso during dispatch.
 pub(super) async fn handle_keyed_tool_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -310,6 +310,40 @@ pub(super) async fn handle_admitted_keyed_tool_request(
         std::cell::Cell::new(false),
         handle_keyed_tool_request_inner(frame, writer, planes),
     );
+    // Keep the keyed handler out of the picture scope's stack frame. Otherwise
+    // the wrapper holds both the captured handler and its active await state.
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+    let request = Box::pin(request);
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+    let request = async {
+        // A read fixture may scope its own slot to inspect the receipt from
+        // the actual dispatch. Other requests always get a fresh slot.
+        #[cfg(test)]
+        let fixture_receipt = tool_result::PICTURE_TEXT_TEST
+            .try_with(|_| ())
+            .ok()
+            .and_then(|_| {
+                tool_result::PICTURE_TEXT
+                    .try_with(|slot| Arc::clone(&slot.receipt))
+                    .ok()
+            });
+        #[cfg(not(test))]
+        let fixture_receipt: Option<tool_result::PictureTextReceiptCell> = None;
+        let slot = fixture_receipt
+            .is_none()
+            .then(tool_result::PictureTextSlot::default);
+        if let Some(terminal) = TerminalArbiter::current() {
+            let mut state = terminal.state.lock().unwrap();
+            if state.chosen.is_none() {
+                state.picture_text_receipt =
+                    fixture_receipt.or_else(|| slot.as_ref().map(|slot| Arc::clone(&slot.receipt)));
+            }
+        }
+        match slot {
+            Some(slot) => tool_result::PICTURE_TEXT.scope(slot, request).await,
+            None => request.await,
+        }
+    };
     tool_result::RESULT_BIND
         .scope(
             result_bind,
@@ -642,25 +676,45 @@ pub(super) async fn handle_keyed_tool_request_inner(
             if !reply.permits_disclosure() {
                 return send_not_retained(writer, address, reply.outcome()).await;
             }
+            // A reconnect can change its declared result reader without changing
+            // the recorded action. Adapt only the encoding, never execute again.
+            let wants_content = tool_result::RESULT_BIND
+                .try_with(|binding| {
+                    binding.as_ref().is_some_and(|(_, bind)| {
+                        cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
+                            bind.consumer_capabilities(),
+                        )
+                    })
+                })
+                .unwrap_or(false);
+            let kind = match reply.action() {
+                Some(call_records::ReplayAction::Management(method)) => {
+                    management_dispatch::grant_reply_kind(method)
+                }
+                _ => GrantReply::Detect,
+            };
+            #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+            let original_len = reply.picture_text_original_len();
+            #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+            if let Some(len) = original_len.filter(|_| !wants_content) {
+                let Some(mut legacy) = legacy_picture_text_projection(&reply, len) else {
+                    return send_not_retained(writer, address, reply.outcome()).await;
+                };
+                // The projection is regenerated anyway, so grant fields are
+                // finalized on it exactly as on any other replayed reply.
+                finalize_fenced_reply(&mut legacy, planes.management.agent_grants(), kind);
+                return send_regenerated_replay(writer, planes, &facts, &reply, address, legacy)
+                    .await;
+            }
+            // A supplemented reply to a v1 reader must keep the original frame,
+            // even if an envelope field would otherwise select a projection.
+            let adapt = flat_tool;
+            #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+            let adapt = adapt && original_len.is_none();
             if let Some(mut result) = reply.result() {
-                let was_held = flat_tool && result.get("held").is_some();
+                let was_held = adapt && result.get("held").is_some();
                 let is_content =
                     result.get("content").is_some() && result.get("structuredContent").is_some();
-                let wants_content = tool_result::RESULT_BIND
-                    .try_with(|binding| {
-                        binding.as_ref().is_some_and(|(_, bind)| {
-                            cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
-                                bind.consumer_capabilities(),
-                            )
-                        })
-                    })
-                    .unwrap_or(false);
-                let kind = match reply.action() {
-                    Some(call_records::ReplayAction::Management(method)) => {
-                        management_dispatch::grant_reply_kind(method)
-                    }
-                    _ => GrantReply::Detect,
-                };
                 let structured = if is_content {
                     &mut result["structuredContent"]
                 } else {
@@ -672,20 +726,13 @@ pub(super) async fn handle_keyed_tool_request_inner(
 
                 // If the grant store needs recovery or the caller changes
                 // readers, regenerate the rendered text from the reply being
-                // served. Leave the recorded reply unchanged.
-                if updated || was_held || (flat_tool && is_content != wants_content) {
+                // served. Leave the recorded reply unchanged. Grant recovery
+                // takes precedence over keeping a supplemented reply's frame:
+                // a stale grant field must never be served again.
+                if updated || was_held || (adapt && is_content != wants_content) {
                     let legacy = std::mem::take(structured);
-                    let send_reply = async {
-                        let plane = private_content::replay_plane(&legacy);
-                        let response = tool_response_frame(ver, channel, epoch, corr, legacy)?;
-                        let delivered =
-                            serde_json::from_slice(&response.body).map_err(ModuleError::Json)?;
-                        private_content::mark_delivered(planes, &facts, plane, &delivered).await;
-                        if !reply.permits_disclosure() {
-                            return send_not_retained(writer, address, reply.outcome()).await;
-                        }
-                        send_cached_replay(writer, planes, &reply, address, response).await
-                    };
+                    let send_reply =
+                        send_regenerated_replay(writer, planes, &facts, &reply, address, legacy);
                     if was_held {
                         return call_context::CALL_KEY.scope(call_key, send_reply).await;
                     }
@@ -871,12 +918,58 @@ pub(super) async fn handle_keyed_tool_request_inner(
     result
 }
 
+#[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+fn legacy_picture_text_projection(
+    reply: &journal::call_records::CachedReply,
+    len: usize,
+) -> Option<Value> {
+    use cerebellum_computer::app_state::picture_text::has_picture_text_prefix;
+
+    let mut result = reply.result()?;
+    let mut structured = result.as_object_mut()?.remove("structuredContent")?;
+    let fields = structured.as_object_mut()?;
+    let Value::String(mut text) = fields.remove("state_text")? else {
+        return None;
+    };
+    let image_id = fields.get("image")?.get("image_id")?.as_str()?;
+    // The recorded length is the cut. The prefix only detects corrupt cuts;
+    // the base itself can contain text that looks like a picture header.
+    let (base, suffix) = text.split_at_checked(len)?;
+    if !has_picture_text_prefix(base, suffix, image_id) {
+        return None;
+    }
+    text.truncate(len);
+    fields.insert("state_text".into(), Value::String(text));
+    Some(structured)
+}
+
 async fn send_not_retained(
     writer: &mpsc::Sender<Frame>,
     address: (u8, u16, u32, u64),
     outcome: Option<&str>,
 ) -> Result<(), ModuleError> {
     send(writer, not_retained_frame(address, outcome)?).await
+}
+
+/// Send a recorded reply whose text was rendered again for this caller. Its
+/// permission is checked again here, after the delivery record is written.
+async fn send_regenerated_replay(
+    writer: &mpsc::Sender<Frame>,
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    cached: &crate::journal::call_records::CachedReply,
+    address: (u8, u16, u32, u64),
+    reply: Value,
+) -> Result<(), ModuleError> {
+    let (ver, channel, epoch, corr) = address;
+    let plane = private_content::replay_plane(&reply);
+    let response = tool_response_frame(ver, channel, epoch, corr, reply)?;
+    let delivered = serde_json::from_slice(&response.body).map_err(ModuleError::Json)?;
+    private_content::mark_delivered(planes, facts, plane, &delivered).await;
+    if !cached.permits_disclosure() {
+        return send_not_retained(writer, address, cached.outcome()).await;
+    }
+    send_cached_replay(writer, planes, cached, address, response).await
 }
 
 async fn send_cached_replay(
@@ -938,6 +1031,8 @@ pub(super) struct CallObservation {
     pub(super) origin: cerebellum_core::journal::CallOriginRecord,
     pub(super) call_key: Option<String>,
     reply_release: Option<Arc<grant_enforcement::reply_release::Collector>>,
+    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+    picture_text_receipt: Option<tool_result::PictureTextReceiptCell>,
 }
 
 impl CallObservation {
@@ -956,6 +1051,8 @@ impl CallObservation {
             origin: cerebellum_core::journal::CallOriginRecord::Absent,
             call_key: None,
             reply_release: None,
+            #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+            picture_text_receipt: None,
             terminal: terminal.as_ref().map(Arc::downgrade),
         }
     }
@@ -972,6 +1069,12 @@ impl CallObservation {
 
     fn with_key(mut self, key: String) -> Self {
         self.call_key = Some(key);
+        #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+        {
+            self.picture_text_receipt = tool_result::PICTURE_TEXT
+                .try_with(|slot| Arc::clone(&slot.receipt))
+                .ok();
+        }
         self
     }
 
@@ -1113,6 +1216,30 @@ pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, p
                     .as_ref()
                     .map_or_else(Default::default, |collector| collector.release())
             };
+            #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+            let settlement = {
+                let receipt = pending.observation.picture_text_receipt.take();
+                #[cfg(test)]
+                let rewrite = planes
+                    .call_record_workers
+                    .rewrite_settlement_frame
+                    .lock()
+                    .unwrap()
+                    .take();
+                #[cfg(test)]
+                let rewritten = rewrite.map(|rewrite| rewrite(out.clone()));
+                #[cfg(test)]
+                let frame = rewritten.as_ref().unwrap_or(out);
+                #[cfg(not(test))]
+                let frame = out;
+                journal::call_records::Settlement::from_reply_with_picture_text(
+                    frame,
+                    evidence,
+                    release,
+                    receipt.as_deref().and_then(std::sync::OnceLock::get),
+                )
+            };
+            #[cfg(not(any(test, feature = "desk-probe", macos_picture_text_reviewed)))]
             let settlement =
                 journal::call_records::Settlement::from_reply_with_release(out, evidence, release);
             // Register before queueing: a caller can withdraw as soon as this
