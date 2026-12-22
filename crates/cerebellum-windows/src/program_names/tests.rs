@@ -40,7 +40,9 @@ impl Fixture {
     /// A scratch folder holding `Contoso Application Folder\App.exe`.
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let root = PathBuf::from(r"\tmp").join(format!(
+        // The temp folder's volume assigns 8.3 names on the hosted runners; the
+        // volume that holds the checkout there doesn't.
+        let root = std::env::temp_dir().join(format!(
             "cerebellum-program-names-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
