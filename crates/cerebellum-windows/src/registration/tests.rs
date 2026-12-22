@@ -143,3 +143,73 @@ fn writer_handoff_activates_only_the_create_and_waiter_loss_retires_settlement()
     assert!(matches!(slots.take_create(corr, false), Some(None)));
     assert!(slots.take_create(corr, false).is_none());
 }
+
+/// An owned reader with one active create, and the daemon's end of its stream.
+fn reader_awaiting_a_create() -> (RegistrationReader, SentCreate, tokio::io::DuplexStream) {
+    let replies = LaunchReplies(Arc::new(Mutex::new(Slots::default())));
+    Slots::lock(&replies.0).set_support(Support::Ready);
+    let (writer, _frames) = tokio::sync::mpsc::channel(2);
+    let sent = replies
+        .reserve_create(&writer, launch_request())
+        .unwrap()
+        .handoff(|| Ok::<_, ()>(()))
+        .unwrap()
+        .unwrap();
+    let (module, daemon) = tokio::io::duplex(4096);
+    let (reader, _) = tokio::io::split(Box::new(module) as Stream);
+    let reader = RegistrationReader {
+        reader: Some(reader),
+        hello_corr: None,
+        replies,
+    };
+    (reader, sent, daemon)
+}
+
+#[tokio::test]
+async fn handles_on_a_wrong_frame_type_close_the_registration_without_adoption() {
+    for ty in [FrameType::Push, FrameType::Request, FrameType::StreamData] {
+        for body in [
+            CREATE,
+            br#"{"process_handle":24}"#.as_slice(),
+            br#"{"thread_handle":25}"#,
+        ] {
+            let (reader, sent, mut daemon) = reader_awaiting_a_create();
+            subc_transport::write_frame(&mut daemon, &reply(ty, 0, 0, body))
+                .await
+                .unwrap();
+            let (result, reader) = reader.read_one().await;
+            assert_eq!(result.unwrap_err(), MALFORMED_REPLY, "{ty:?}");
+            assert_eq!(reader.replies.support(), LaunchSupport::LostReader);
+            // The waiting launch learns that the reader is gone. It gets
+            // neither an app nor a refusal that would prove no child exists.
+            assert!(matches!(
+                sent.receive(Duration::ZERO),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            ));
+            // The read half is dropped too, so nothing can be read later.
+            let (result, _) = reader.read_one().await;
+            assert!(matches!(result, Ok(None)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_request_sharing_an_active_create_number_reaches_dispatch() {
+    let (reader, sent, mut daemon) = reader_awaiting_a_create();
+    let request = reply(FrameType::Request, 0, 0, br#"{"op":"health.check"}"#);
+    subc_transport::write_frame(&mut daemon, &request)
+        .await
+        .unwrap();
+    let (result, reader) = reader.read_one().await;
+    assert_eq!(result.unwrap(), Some(request));
+    // The create still waits for its own reply on the open registration.
+    assert_eq!(reader.replies.support(), LaunchSupport::Ready);
+    assert_eq!(
+        Slots::lock(&reader.replies.0).expected(CORR),
+        Some(Expected::Create)
+    );
+    assert!(matches!(
+        sent.receive(Duration::ZERO),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+}

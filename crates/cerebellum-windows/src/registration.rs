@@ -250,13 +250,24 @@ impl RegistrationReader {
 
     fn take_launch_reply(&self, frame: &Frame) -> Result<bool, String> {
         let corr = frame.header.corr;
-        if !slots::contains(corr)
-            || !matches!(frame.header.ty, FrameType::Response | FrameType::Error)
-        {
+        if !slots::contains(corr) {
+            return Ok(false);
+        }
+        let expected = Slots::lock(&self.replies.0).expected(corr);
+        if !matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
+            // The daemon numbers its own requests, so one may share this
+            // correlation and still belongs to general dispatch. A body that
+            // names transferred handles does not: dispatch would leave their
+            // copies in this process with no owner. Never adopt from it.
+            if (frame.header.channel, frame.header.epoch) == (0, 0)
+                && expected == Some(Expected::Create)
+                && serde_json::from_slice(&frame.body).is_ok_and(|body| names_handles(&body))
+            {
+                return Err(MALFORMED_REPLY.into());
+            }
             return Ok(false);
         }
 
-        let expected = Slots::lock(&self.replies.0).expected(corr);
         let answer = Reply::parse(frame, expected)?;
         match answer {
             Reply::OtherTraffic => return Ok(false),
@@ -309,6 +320,10 @@ impl Drop for RegistrationReader {
     }
 }
 
+fn names_handles(body: &serde_json::Value) -> bool {
+    body.get("process_handle").is_some() || body.get("thread_handle").is_some()
+}
+
 enum Reply {
     OtherTraffic,
     Unsolicited,
@@ -325,9 +340,8 @@ impl Reply {
         if frame.header.channel != 0 || frame.header.epoch != 0 {
             // A routed frame may use a correlation from this numeric range.
             // Only a possible transfer on a wrong envelope is a wire error.
-            if body.as_ref().is_ok_and(|body| {
-                body.get("process_handle").is_some() || body.get("thread_handle").is_some()
-            }) || (frame.header.channel == 0 && expected.is_some())
+            if body.as_ref().is_ok_and(names_handles)
+                || (frame.header.channel == 0 && expected.is_some())
             {
                 return Err(MALFORMED_REPLY.into());
             }
