@@ -89,10 +89,10 @@ async fn withdraw(fixture: &Fixture) {
 /// A head call that doesn't share the program's browser lane, as when the
 /// head's relay and runner routes carry different conversation keys. In one
 /// lane the program's call would wait until this one is done with its card.
-fn start_beside_the_lane(fixture: &Fixture, args: Value) -> Started {
+fn start_beside_the_lane(fixture: &Fixture, channel: u16, args: Value) -> Started {
     let corr = fixture.corr.fetch_add(1, Ordering::Relaxed);
-    let frame = tool_frame(1, corr, args);
-    let registration = fixture.planes.cancellations.register((1, 1, corr));
+    let frame = tool_frame(channel, corr, args);
+    let registration = fixture.planes.cancellations.register((channel, 1, corr));
     let (writer, replies) = mpsc::channel(16);
     let planes = fixture.planes.clone();
     let task = tokio::spawn(crate::computer_grants::tests::with_live(async move {
@@ -126,7 +126,9 @@ fn rows(store: &AgentGrants) -> usize {
 
 #[tokio::test]
 async fn ending_the_program_detaches_its_open_site_card_and_keeps_its_offer() {
-    let script = ScriptedCingulate::new().advertise_answer_uptime();
+    let script = ScriptedCingulate::new()
+        .accept_execution_reports()
+        .advertise_answer_uptime();
     let store = store();
     let fixture = fixture(&script, &store, &[]).await;
     raises(&script);
@@ -154,7 +156,9 @@ async fn ending_the_program_detaches_its_open_site_card_and_keeps_its_offer() {
 
 #[tokio::test]
 async fn an_ordinary_call_joining_the_programs_site_card_keeps_its_wake() {
-    let script = ScriptedCingulate::new().advertise_answer_uptime();
+    let script = ScriptedCingulate::new()
+        .accept_execution_reports()
+        .advertise_answer_uptime();
     let store = store();
     let fixture = fixture(&script, &store, &[]).await;
     raises(&script);
@@ -177,7 +181,9 @@ async fn an_ordinary_call_joining_the_programs_site_card_keeps_its_wake() {
 
 #[tokio::test]
 async fn a_joined_call_that_loses_the_service_leaves_the_detach_to_the_program() {
-    let script = ScriptedCingulate::new().advertise_answer_uptime();
+    let script = ScriptedCingulate::new()
+        .accept_execution_reports()
+        .advertise_answer_uptime();
     let store = store();
     let fixture = fixture(&script, &store, &[]).await;
     raises(&script);
@@ -195,14 +201,16 @@ async fn a_joined_call_that_loses_the_service_leaves_the_detach_to_the_program()
 
 #[tokio::test]
 async fn a_program_joining_a_waiting_calls_site_card_saves_no_offer_for_it() {
-    let script = ScriptedCingulate::new().advertise_answer_uptime();
+    let script = ScriptedCingulate::new()
+        .accept_execution_reports()
+        .advertise_answer_uptime();
     let store = store();
     let fixture = fixture(&script, &store, &[]).await;
     raises(&script);
     let (called, waiting) = tokio::sync::oneshot::channel();
     let (answer, reply) = tokio::sync::oneshot::channel();
     script.then(wire::CONSENT_AWAIT, Reply::Controlled { called, reply });
-    let ordinary = start_beside_the_lane(&fixture, open_tab());
+    let ordinary = start_beside_the_lane(&fixture, 1, open_tab());
     waiting.await.unwrap();
     feeds(&script, json!([]));
     hold(&fixture).await;
@@ -224,7 +232,9 @@ async fn a_program_joining_a_waiting_calls_site_card_saves_no_offer_for_it() {
 #[tokio::test]
 async fn a_restart_applies_the_programs_site_answer_once() {
     for answered_first in [false, true] {
-        let script = ScriptedCingulate::new().advertise_answer_uptime();
+        let script = ScriptedCingulate::new()
+            .accept_execution_reports()
+            .advertise_answer_uptime();
         let store = store();
         let before = fixture(&script, &store, &[]).await;
         raises(&script);
@@ -251,5 +261,101 @@ async fn a_restart_applies_the_programs_site_answer_once() {
         assert_eq!(detach_count(&script), 1);
         let card = &saved_registry(&fixture)[0];
         assert!(card.applied && !card.lifecycle.program_waits);
+    }
+}
+
+/// A call that joins the program's card takes its grant offer off the disk,
+/// because it can cancel the card. When it ends it leaves the card to the
+/// program, and the offer goes back once no other call can cancel it.
+#[tokio::test]
+async fn leaving_calls_return_the_site_card_and_its_offer_to_the_program() {
+    for route_closed in [false, true] {
+        let script = ScriptedCingulate::new()
+            .accept_execution_reports()
+            .advertise_answer_uptime();
+        let store = store();
+        let fixture = fixture(&script, &store, &[]).await;
+        raises(&script);
+        hold(&fixture).await;
+        let mut waiting = Vec::new();
+        for joined in 1..=2 {
+            feeds(&script, json!([]));
+            script.then(wire::CONSENT_AWAIT, Reply::Hang);
+            waiting.push(start_beside_the_lane(&fixture, 2, open_tab()));
+            until(|| {
+                script
+                    .methods()
+                    .iter()
+                    .filter(|method| *method == wire::CONSENT_AWAIT)
+                    .count()
+                    == joined
+            })
+            .await;
+        }
+        let offer_on_disk = || {
+            let saved = saved_registry(&fixture);
+            assert_eq!(
+                saved[0].lifecycle.program_waits,
+                saved[0].lifecycle.user_browser_grant.is_some()
+            );
+            assert!(!saved[0].lifecycle.user_browser_detached);
+            saved[0].lifecycle.program_waits
+        };
+        assert!(!offer_on_disk());
+        let first = waiting.remove(0);
+        let cancel = |corr| {
+            fixture
+                .planes
+                .cancellations
+                .get((2, 1, corr))
+                .unwrap()
+                .cancel()
+        };
+        cancel(first.corr);
+        let reply = fixture.finish(first).await;
+        assert_eq!(reply["outcome"], "cancelled", "{reply}");
+        assert!(!offer_on_disk(), "the other call can still cancel the card");
+        let last = waiting.remove(0);
+        if route_closed {
+            fixture.planes.routes.remove(2, 1);
+            tokio::time::timeout(HANG_GUARD, last.task)
+                .await
+                .expect("the call ends with its route")
+                .unwrap();
+        } else {
+            cancel(last.corr);
+            fixture.finish(last).await;
+        }
+        assert!(offer_on_disk());
+        assert_eq!(detach_count(&script), 0);
+        assert!(!script
+            .methods()
+            .iter()
+            .any(|method| method == wire::CONSENT_WITHDRAW));
+
+        let tabs = fixture.state.lock().unwrap().tabs.len();
+        feeds(&script, json!([always(&store)]));
+        let result = tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                let reply = fixture
+                    .finish(start_run_named(
+                        &fixture,
+                        "late_results",
+                        json!({"since":null}),
+                        None,
+                    ))
+                    .await;
+                if let [entry] = reply["entries"].as_array().unwrap().as_slice() {
+                    break entry.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the program goes on with the answer");
+        assert_eq!(result["kind"], "result", "{result}");
+        assert_eq!(structured(&result["result"])["outcome"], "ok", "{result}");
+        assert_eq!(rows(&store), 1);
+        assert_eq!(fixture.state.lock().unwrap().tabs.len(), tabs + 1);
     }
 }

@@ -37,6 +37,7 @@ use super::card::{CardDetails, CardKind, CardRequest, GrantCardRequest};
 use super::live_call::{LiveCall, NotLive, SessionKey};
 use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCode};
+use crate::journal::call_records::ConsentEnding;
 
 mod program;
 use program::Waiting;
@@ -298,8 +299,14 @@ pub enum InCall {
     /// The call was cancelled while it waited; the card was detached or
     /// withdrawn as the cancel asked (see [`LetGo`]).
     Cancelled,
-    /// The call's route unbound while it waited; the card was withdrawn.
+    /// The call's route unbound while it waited; the card was withdrawn, or
+    /// left open for a program that still waits for it.
     RouteClosed,
+    /// This call could not learn the answer, for example because the consent
+    /// service was lost, but a program's call is still suspended on the open
+    /// card. The call replies as for this ending and settles nothing, so the
+    /// answer still finds what it is about.
+    LeftToProgram(Ending),
 }
 
 /// What a cancelled call does with the card it holds, chosen by whoever
@@ -312,7 +319,8 @@ pub enum LetGo {
     Detach,
     /// Nobody is left to want the answer (the conversation is gone, the
     /// session said goodbye, or the module is draining): the card is
-    /// withdrawn.
+    /// withdrawn. A card a program's call is still suspended on is left open
+    /// instead.
     Withdraw,
 }
 
@@ -1802,6 +1810,36 @@ impl DeskSession<'_> {
         park: Duration,
         cancelled: impl Future<Output = LetGo>,
     ) -> (InCall, Option<Record>) {
+        let (ended, record) = Box::pin(self.park_on_card(elicitation_id, park, cancelled)).await;
+        match ended {
+            // The answers feed may never list this card, and no answer can
+            // come any more, so programs suspended on it are told now.
+            InCall::Settled(ending @ (Ending::NoAnswer | Ending::Withdrawn)) => {
+                crate::codemode::end_program_holds(
+                    elicitation_id,
+                    if ending == Ending::Withdrawn {
+                        ConsentEnding::Withdrawn
+                    } else {
+                        ConsentEnding::Expired
+                    },
+                );
+                (InCall::Settled(ending), record)
+            }
+            InCall::Settled(ending)
+                if record.is_none() && crate::codemode::program_holds(elicitation_id) =>
+            {
+                (InCall::LeftToProgram(ending), None)
+            }
+            ended => (ended, record),
+        }
+    }
+
+    async fn park_on_card(
+        &mut self,
+        elicitation_id: &str,
+        park: Duration,
+        cancelled: impl Future<Output = LetGo>,
+    ) -> (InCall, Option<Record>) {
         let Some(card) = self.desk.raised(elicitation_id) else {
             // Never wait on, and never act on, a card this desk did not raise.
             // Being asked to is a defect on this side.
@@ -1827,14 +1865,11 @@ impl DeskSession<'_> {
                 return (InCall::Cancelled, None);
             }
             Woke::Cancelled(LetGo::Withdraw) => {
-                let _ = self.withdraw(elicitation_id).await;
+                self.withdraw_unless_held(&card).await;
                 return (InCall::Cancelled, None);
             }
             Woke::RouteClosed => {
-                if card.kind == CardKind::UserBrowserSite {
-                    self.desk.void_grant_intent(elicitation_id);
-                }
-                let _ = self.withdraw(elicitation_id).await;
+                self.withdraw_unless_held(&card).await;
                 return (InCall::RouteClosed, None);
             }
         };
@@ -1888,14 +1923,9 @@ impl DeskSession<'_> {
         wait: Duration,
         cancelled: impl Future<Output = ()>,
     ) -> (InCall, Option<Record>) {
-        let desk = self.desk;
         let result = self
             .park_recording(elicitation_id, wait, async {
                 cancelled.await;
-                // Void the card's grant intent before the withdrawal is even
-                // sent, so neither a failed withdrawal nor a crash during it
-                // leaves a cancelled card able to grant.
-                desk.void_grant_intent(elicitation_id);
                 LetGo::Withdraw
             })
             .await;
@@ -1911,7 +1941,10 @@ impl DeskSession<'_> {
                 // and acknowledges its answer without granting.
                 let settlement = self.desk.settlement_lock(self.live.session());
                 let _pass = settlement.lock().await;
-                self.desk.void_grant_intent(elicitation_id);
+                // A program that still waits for the card needs its intent.
+                if !crate::codemode::program_holds(elicitation_id) {
+                    self.desk.void_grant_intent(elicitation_id);
+                }
             }
             _ => {}
         }
@@ -1981,14 +2014,14 @@ impl DeskSession<'_> {
                 // would ever clear it from the registry otherwise. A card that
                 // settled first stays, for the feed to apply.
                 if record.state == CardState::Withdrawn {
-                    self.desk.forget(&[elicitation_id.to_string()]);
+                    self.forget_unanswerable(elicitation_id);
                 }
                 Ok(record)
             }
             Err(error) => {
                 if let CallError::Refused(refusal) = &error {
                     if matches!(refusal.code, RefusalCode::NotOwner | RefusalCode::NotFound) {
-                        self.desk.forget(&[elicitation_id.to_string()]);
+                        self.forget_unanswerable(elicitation_id);
                     }
                 }
                 Err(Ending::of_refusal(&error))

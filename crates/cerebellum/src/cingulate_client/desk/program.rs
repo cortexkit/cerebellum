@@ -12,11 +12,16 @@
 //! The detach is only postponed. Once every such call ended with the card
 //! still open, nothing would report the answer any more, so the card is
 //! detached then and the agent hears about a later answer.
+//!
+//! An ordinary call can wait in place on the same card. When it ends without
+//! an answer it leaves the card to the program instead of withdrawing it. A
+//! card that has to be withdrawn all the same settles the program's call as
+//! withdrawn at once.
 
 use super::{lock, ConsentDesk, DeskSession, Detach, Ending, RaisedCard};
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::live_call::LiveCall;
-use crate::journal::call_records::CallRecords;
+use crate::journal::call_records::{CallRecords, ConsentEnding};
 
 /// One call waiting in place on a card, counted until it is dropped. Such a
 /// call takes the answer itself, or detaches the card when it stops waiting.
@@ -56,6 +61,11 @@ fn unheld(desk: &ConsentDesk, card: &RaisedCard, calls: Option<&CallRecords>) ->
 }
 
 impl ConsentDesk {
+    #[cfg(test)]
+    pub(crate) fn waited_on(&self, id: &str) -> bool {
+        lock(&self.waiting).contains_key(id)
+    }
+
     pub(crate) fn owes_program_detach(&self, live: &LiveCall, calls: &CallRecords) -> bool {
         self.unapplied_for(live)
             .iter()
@@ -118,8 +128,37 @@ impl DeskSession<'_> {
                 .try_with(std::sync::Arc::clone)
                 .ok();
             self.detach_unheld_program_card(id, calls.as_deref()).await;
+        } else if self.desk.raised(id).is_none() {
+            // A call that was leaving the card withdrew it before it could
+            // see this hold.
+            crate::codemode::end_program_holds(id, ConsentEnding::Withdrawn);
         }
         held
+    }
+
+    /// Withdraw the card a call stops waiting for, unless a program's call is
+    /// still suspended on it: then it stays open, keeps what its answer would
+    /// grant, and is detached once no program needs it.
+    pub(super) async fn withdraw_unless_held(&mut self, card: &RaisedCard) {
+        let id = &card.elicitation_id;
+        if crate::codemode::program_holds(id) {
+            return;
+        }
+        if card.kind == CardKind::UserBrowserSite {
+            // Void the grant intent before the withdrawal is even sent, so
+            // neither a failed withdrawal nor a crash during it leaves a
+            // cancelled card able to grant.
+            self.desk.void_grant_intent(id);
+        }
+        let _ = self.withdraw(id).await;
+    }
+
+    /// Forget a card no answer can come for, and settle the programs' calls
+    /// suspended on it. Forgetting first lets `hold_for_program` notice a card
+    /// that went away while it was storing its hold.
+    pub(super) fn forget_unanswerable(&self, id: &str) {
+        self.desk.forget(&[id.to_string()]);
+        crate::codemode::end_program_holds(id, ConsentEnding::Withdrawn);
     }
 
     /// Detach those of `cards` that are still open and were kept for programs'

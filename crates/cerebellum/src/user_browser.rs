@@ -2536,8 +2536,32 @@ impl Context<'_> {
         if !matches!(&ended, InCall::Settled(Ending::Granted { .. })) {
             drop(upgrade.take());
         }
+        // A program's call may still be suspended on the card. Then this call
+        // leaves the card and its grant intent alone. The intent goes back on
+        // disk only with the last waiting call: no other can cancel it then.
+        // Always asked under the settlement lock, which a joining call holds.
+        let leave_to_program = || {
+            let held = crate::codemode::program_holds(ask_id);
+            if held && holding.is_last() {
+                self.planes.consent.set_program_waits(ask_id, true);
+            }
+            held
+        };
+        if matches!(&ended, InCall::Cancelled | InCall::RouteClosed) {
+            let _settlement = serialization.lock().await;
+            if !leave_to_program() {
+                self.planes.consent.void_grant_intent(ask_id);
+            }
+        }
         let ending = match ended {
             InCall::Settled(ending) => ending,
+            InCall::LeftToProgram(ending) => {
+                let _settlement = serialization.lock().await;
+                if !leave_to_program() && joined_program && holding.is_last() {
+                    self.planes.consent.set_program_waits(ask_id, true);
+                }
+                return Err(consent_unavailable(&ending));
+            }
             InCall::Cancelled if *self.planes.drain_signal.borrow() => {
                 return Err(refusal("module_draining"))
             }
@@ -2549,9 +2573,10 @@ impl Context<'_> {
             InCall::RouteClosed => return Err(refusal("route_closed")),
             InCall::Pending { ask_id } => {
                 let _settlement = serialization.lock().await;
-                if !session.is_held()
-                    || self.cancel.is_cancelled()
-                    || *self.planes.drain_signal.borrow()
+                if !crate::codemode::program_holds(&ask_id)
+                    && (!session.is_held()
+                        || self.cancel.is_cancelled()
+                        || *self.planes.drain_signal.borrow())
                 {
                     self.planes.consent.void_grant_intent(&ask_id);
                 } else if let Some(reply) = record.as_ref().filter(|_| holding.is_last()) {
@@ -2568,7 +2593,9 @@ impl Context<'_> {
         };
         let _settlement = serialization.lock().await;
         if !session.is_held() || self.cancel.is_cancelled() {
-            self.planes.consent.void_grant_intent(ask_id);
+            if !leave_to_program() {
+                self.planes.consent.void_grant_intent(ask_id);
+            }
             return Err(refusal("consent_unavailable"));
         }
         let decided = match &ending {
@@ -2603,7 +2630,7 @@ impl Context<'_> {
             ending => {
                 if joined_program && holding.is_last() {
                     // This call lost the consent service, not the card. The
-                    // program it joined may still be suspended on it.
+                    // program it joined ended meanwhile, so a detach is owed.
                     self.planes.consent.set_program_waits(ask_id, true);
                 }
                 return Err(consent_unavailable(ending));

@@ -652,7 +652,10 @@ impl Call<'_> {
             CallAnswer::Desk(InCall::Pending { ask_id }) => {
                 Err(Failure::Reply(desk::pending_reply(&ask_id)))
             }
-            CallAnswer::Desk(InCall::Settled(ending)) => Err(desk_failure(ending)),
+            // No program's call is ever suspended on an ability card.
+            CallAnswer::Desk(InCall::Settled(ending) | InCall::LeftToProgram(ending)) => {
+                Err(desk_failure(ending))
+            }
             CallAnswer::Desk(InCall::Cancelled | InCall::RouteClosed) => Err(Failure::Stopped),
             CallAnswer::Denied(_) => unreachable!("denials carry a reply"),
         }
