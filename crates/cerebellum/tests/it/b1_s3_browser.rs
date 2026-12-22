@@ -2243,7 +2243,7 @@ async fn outline_zoom_and_click_pass_the_withholding_serve_boundary() {
     assert!(missing["remedy"]
         .as_str()
         .unwrap()
-        .contains("take a snapshot"));
+        .contains("Take a new one"));
     assert!(missing.get("state_text").is_none(), "{missing}");
     assert!(missing.to_string().len() < 1024, "{missing}");
     let invalid = plane
@@ -3020,7 +3020,7 @@ async fn an_unscrollable_click_names_the_viewport_and_refuses_without_input() {
     assert_eq!(result["detail"]["viewport"]["height_css"], 713.0);
     assert!(result["remedy"]
         .as_str()
-        .is_some_and(|remedy| remedy.contains("fresh snapshot")));
+        .is_some_and(|remedy| remedy.contains("Take a new snapshot")));
     assert!(input_events.lock().unwrap().is_empty());
     assert!(plane.operation_log().await.iter().all(|(_, operation)| {
         !matches!(

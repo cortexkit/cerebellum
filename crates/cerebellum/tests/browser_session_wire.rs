@@ -9179,7 +9179,7 @@ async fn flow_scope_admission_refuses_flat_calls_before_dispatch_and_records_ref
         .ty,
         FrameType::Response
     );
-    let expected = json!({"outcome":"consent_unavailable", "detail":{"reason":"flow_carrier_not_admitted"}, "remedy":"open the flow route through authorized reserved:basal"});
+    let expected = json!({"outcome":"consent_unavailable", "detail":{"reason":"flow_carrier_not_admitted"}, "remedy":"This runs without a person, and it isn't registered as one of their own automations, so it has no permission. Stop here and report this."});
     let (tx, mut rx) = mpsc::channel(8);
     // A build with no computer plane (Linux, Windows today) refuses
     // `computer_use` as a disabled tool before any route is consulted, so only

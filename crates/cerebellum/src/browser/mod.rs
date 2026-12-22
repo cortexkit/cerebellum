@@ -382,7 +382,7 @@ impl BrowserError {
                 crate::classification::CLASSIFICATION_CHANGED_REMEDY
             }
             Self::StaleSnapshot { .. } => {
-                "This snapshot can't be used any more. Take a new one and use only its snapshot_id and refs."
+                "This snapshot, or the ref from it, can't be used any more. Take a new one and use only its snapshot_id and refs."
             }
             Self::PageChangedSinceSnapshot { .. } => {
                 "take a fresh snapshot (or screenshot for click_point) of the page as it is now and act on its snapshot_id; if detail.live_origin is not granted, that read needs open_grant for it first"
@@ -5719,7 +5719,7 @@ mod tests {
                 reason_code: "ref_not_shown"
             }
         ));
-        assert!(error.remedy().contains("take a snapshot"));
+        assert!(error.remedy().contains("Take a new one"));
 
         // The replacement capture reuses e1, but it becomes usable only after
         // a snapshot has actually shown the replacement page to the caller.
@@ -6739,7 +6739,7 @@ mod tests {
                     reason_code: "document_epoch_changed",
                 },
                 "stale_snapshot",
-                "This snapshot can't be used any more. Take a new one and use only its snapshot_id and refs.",
+                "This snapshot, or the ref from it, can't be used any more. Take a new one and use only its snapshot_id and refs.",
             ),
             (
                 "ref_not_found",
@@ -7062,7 +7062,7 @@ mod tests {
             .await;
         assert_eq!(reply["outcome"], "stale_snapshot", "{reply}");
         assert_eq!(reply["detail"]["reason_code"], "classification_changed");
-        assert_eq!(reply["remedy"], "The form or target changed since the last read. Take a new snapshot, then retry with its snapshot_id and refs.");
+        assert_eq!(reply["remedy"], "The form or target changed since the last read. Take a new snapshot and use its snapshot_id and refs.");
     }
 
     /// One name per `BrowserError` variant. The match has no catch-all, so a
