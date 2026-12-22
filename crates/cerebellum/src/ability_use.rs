@@ -382,6 +382,16 @@ impl Call<'_> {
             .as_str()
             .expect("validated operation name");
         audit.operation = Some(action.to_owned());
+        #[cfg(organizer_changes_reviewed)]
+        if operation["changes"] == true {
+            // Until the organizer flow can authorize a write, stop here rather
+            // than treating a change as a read or soliciting a read grant.
+            return Err(refusal(if self.ingress.key.is_none() {
+                "call_key_required"
+            } else {
+                "changes_unavailable"
+            }));
+        }
         let command = package
             .commands()
             .iter()

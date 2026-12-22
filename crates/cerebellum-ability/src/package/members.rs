@@ -61,7 +61,7 @@ pub(super) fn check(manifest: &Value, grammar: Grammar) -> Result<Checked<'_>, P
             }
         })
         .transpose()?;
-    let operation_schemas = operations(&root["operations"])?;
+    let operation_schemas = operations(&root["operations"], grammar)?;
     let declaration = reach(&root["reach"], grammar)?;
     let platforms = unique_strings(&root["platforms"], "/platforms", |value, field| {
         if matches!(value, "macos" | "windows" | "linux") {
@@ -131,7 +131,10 @@ fn version(value: &str) -> bool {
         })
 }
 
-fn operations(value: &Value) -> Result<BTreeMap<String, OperationSchemas>, PackageError> {
+fn operations(
+    value: &Value,
+    grammar: Grammar,
+) -> Result<BTreeMap<String, OperationSchemas>, PackageError> {
     let list = array(value, "/operations")?;
     if !(1..=64).contains(&list.len()) {
         return Err(invalid("/operations", CountOutOfRange));
@@ -145,7 +148,11 @@ fn operations(value: &Value) -> Result<BTreeMap<String, OperationSchemas>, Packa
             operation,
             &field,
             &["name", "title", "summary", "acts", "input", "output"],
-            &[],
+            if grammar.allows_changes() {
+                &["changes"]
+            } else {
+                &[]
+            },
         )?;
         let name_field = format!("{field}/name");
         let name = string(&operation["name"], &name_field)?;
@@ -168,9 +175,21 @@ fn operations(value: &Value) -> Result<BTreeMap<String, OperationSchemas>, Packa
         if !operation["acts"].is_boolean() {
             return Err(invalid(format!("{field}/acts"), WrongType));
         }
+        let changes = operation.get("changes");
+        if let Some(changes) = changes {
+            if !changes.is_boolean() {
+                return Err(invalid(format!("{field}/changes"), WrongType));
+            }
+            if changes != true || operation["acts"] != false {
+                return Err(invalid(format!("{field}/changes"), ValueUnknown));
+            }
+        }
         let input = defaults.check_root(&operation["input"], &format!("{field}/input"), true)?;
-        let output =
-            defaults.check_root(&operation["output"], &format!("{field}/output"), false)?;
+        let output = if changes.is_some() {
+            defaults.check_change_output(&operation["output"], &format!("{field}/output"))?
+        } else {
+            defaults.check_root(&operation["output"], &format!("{field}/output"), false)?
+        };
         schemas.push((name, input, output));
     }
     defaults.validate()?;

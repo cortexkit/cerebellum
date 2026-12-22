@@ -34,6 +34,23 @@ const PAIRS: [(&str, &str, Operation); 15] = {
     ]
 };
 
+#[cfg(any(organizer_changes_reviewed, test))]
+pub(crate) fn organizer_actions(
+    token: crate::Token,
+) -> impl Iterator<Item = (&'static str, Operation)> {
+    let ability = match token {
+        crate::Token::Calendar => Some(CALENDAR),
+        crate::Token::Reminders => Some(REMINDERS),
+        crate::Token::Contacts => Some(CONTACTS),
+        crate::Token::Mail | crate::Token::Messages => None,
+    };
+    PAIRS
+        .into_iter()
+        .filter_map(move |(name, action, operation)| {
+            (Some(name) == ability).then_some((action, operation))
+        })
+}
+
 /// Decode one built-in change from two exact names and a JSON request object.
 pub fn decode(ability: &str, action: &str, input: &[u8]) -> Result<Change, DecodeError> {
     let operation = PAIRS

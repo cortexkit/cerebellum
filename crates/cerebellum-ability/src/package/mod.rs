@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{canonical::canonical_json_bytes, schema::CheckedSchema};
 
+#[cfg(any(organizer_changes_reviewed, test))]
+pub use builtin::builtin_organizer_changes_manifest;
 pub use builtin::{builtin_guide, builtin_mail_drafts_manifest, builtin_manifest};
 pub use guide::{
     check_guide, codemode_operation_name, valid_namespace, GuideProblem, MAX_NAMESPACE_BYTES,
@@ -41,13 +43,26 @@ const BUILTIN_NAMES: [&str; 6] = [
 enum Grammar {
     Builtin,
     BuiltinMailDrafts,
+    #[cfg(any(organizer_changes_reviewed, test))]
+    BuiltinOrganizerChanges,
     Installed,
     Review,
 }
 
 impl Grammar {
     fn is_builtin(self) -> bool {
-        matches!(self, Self::Builtin | Self::BuiltinMailDrafts)
+        matches!(self, Self::Builtin | Self::BuiltinMailDrafts) || self.allows_changes()
+    }
+
+    fn allows_changes(self) -> bool {
+        #[cfg(any(organizer_changes_reviewed, test))]
+        {
+            self == Self::BuiltinOrganizerChanges
+        }
+        #[cfg(not(any(organizer_changes_reviewed, test)))]
+        {
+            false
+        }
     }
 
     fn allows_commands(self) -> bool {
@@ -281,11 +296,8 @@ fn parse(
 ) -> Result<Package, PackageError> {
     let grammar = if module.is_some() {
         Grammar::Installed
-    } else if bytes == builtin_mail_drafts_manifest() {
-        // The reserved name alone does not identify the compiled-in manifest.
-        Grammar::BuiltinMailDrafts
     } else {
-        Grammar::Builtin
+        builtin_grammar(bytes)
     };
     let manifest = read_manifest(bytes, module.as_ref().map_or(0, Vec::len), grammar)?;
     let checked = check_manifest(&manifest, grammar)?;
@@ -321,6 +333,18 @@ fn parse(
         package_digest,
         reach_digest,
     })
+}
+
+fn builtin_grammar(bytes: &[u8]) -> Grammar {
+    // The reserved name alone does not identify a compiled-in manifest.
+    if bytes == builtin_mail_drafts_manifest() {
+        return Grammar::BuiltinMailDrafts;
+    }
+    #[cfg(any(organizer_changes_reviewed, test))]
+    if builtin::is_organizer_changes_manifest(bytes) {
+        return Grammar::BuiltinOrganizerChanges;
+    }
+    Grammar::Builtin
 }
 
 fn read_manifest(bytes: &[u8], module_len: usize, grammar: Grammar) -> Result<Value, PackageError> {

@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use super::{Ability, Change, ChangeData, ContactFields, EventSpan, NullableField, Refuse};
 
 #[derive(Clone, Eq, PartialEq)]
@@ -18,14 +20,16 @@ pub struct Caller {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct GrantGeneration(pub u64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum KnownBool {
     Yes,
     No,
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Access {
     Write,
     ReadOnly,
@@ -43,7 +47,8 @@ pub struct WriteGrant {
     pub picked_places: Option<BTreeSet<String>>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ResolvedPlaceKind {
     List,
     Calendar,
@@ -55,13 +60,15 @@ pub enum ResolvedPlaceKind {
 
 /// A host-verified sharing identity and revision. Both must be nonblank so
 /// that a prior approval cannot match an unversioned sharing claim.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedSharing {
     pub identity: String,
     pub revision: String,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Sharing {
     VerifiedShared(VerifiedSharing),
     VerifiedPrivate(VerifiedSharing),
@@ -69,6 +76,8 @@ pub enum Sharing {
     Unknown,
 }
 
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolvedPlace {
     /// Verified identity of the source/account to which the stable place id
     /// resolves for this grant's lifetime. This is not a display label.
@@ -78,17 +87,23 @@ pub struct ResolvedPlace {
     pub sharing: Sharing,
 }
 
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlaceResolution {
     Unique(ResolvedPlace),
     Ambiguous,
     Unknown,
 }
 
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlaceFact {
     pub id: String,
     pub resolution: PlaceResolution,
 }
 
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TargetStore {
     Unavailable,
     Readable(Vec<PlaceFact>),
@@ -106,7 +121,8 @@ pub struct AuthorizedRead {
     pub untruncated: KnownBool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DueKind {
     None,
     Instant,
@@ -115,13 +131,15 @@ pub enum DueKind {
     Unknown,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReminderFacts {
     pub recurring: KnownBool,
     pub due: DueKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EventRole {
     /// Includes a personal event with no organizer property and no attendees.
     Organizer,
@@ -130,14 +148,16 @@ pub enum EventRole {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SpanKind {
     Timed,
     Date,
     Unknown,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventFacts {
     pub recurring: KnownBool,
     pub role: EventRole,
@@ -146,13 +166,15 @@ pub struct EventFacts {
     pub span_kind: SpanKind,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContactMembership {
     pub id: String,
     pub kind: ResolvedPlaceKind,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContactLocation {
     pub owning_account: String,
     /// Report the complete actual membership set, independent of the scoped
@@ -160,14 +182,19 @@ pub struct ContactLocation {
     pub memberships: Vec<ContactMembership>,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContactNames {
+    #[serde(deserialize_with = "Option::deserialize")]
     pub given_name: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub family_name: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub organization: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LinkedContacts {
     /// Every linked contact is within the grant's place scope. The supplier must
     /// report the owning account and the complete affected membership set,
@@ -180,23 +207,28 @@ pub enum LinkedContacts {
     Unknown,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PostalFacts {
     pub revision_covers_addresses: KnownBool,
     pub current_addresses_displayable: KnownBool,
     pub replacement_preserves_other_content: KnownBool,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContactFacts {
+    #[serde(deserialize_with = "Option::deserialize")]
     pub location: Option<ContactLocation>,
     /// None means unknown. A known set of names can contain absent fields.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub names: Option<ContactNames>,
     pub linked: LinkedContacts,
     pub postal: PostalFacts,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteFacts {
     pub locked: KnownBool,
     pub append_preserves_other_content: KnownBool,
@@ -204,7 +236,8 @@ pub struct NoteFacts {
     pub title_preserves_other_content: KnownBool,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TargetDetails {
     Reminders(ReminderFacts),
     Events(EventFacts),
@@ -212,7 +245,8 @@ pub enum TargetDetails {
     Notes(NoteFacts),
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FreshTarget {
     pub place: String,
     pub item: String,
@@ -222,20 +256,24 @@ pub struct FreshTarget {
     pub details: TargetDetails,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventProjection {
     pub recurring: KnownBool,
     pub role: EventRole,
     pub invitees: KnownBool,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Destination {
     Reminders,
     Events(Option<EventProjection>),
     Contacts {
         /// Obtained from the destination, independently of the projected contact.
+        #[serde(deserialize_with = "Option::deserialize")]
         owning_account: Option<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
         projected: Option<ContactLocation>,
     },
     Notes,
