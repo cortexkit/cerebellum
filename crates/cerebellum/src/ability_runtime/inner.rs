@@ -154,19 +154,6 @@ impl InvocationMarks {
         ));
     }
 
-    /// Record a store answer the guest received. Every successful answer from
-    /// a personal store is private, even an empty one, so nothing in it needs
-    /// inspecting.
-    #[cfg(ability_package_host_reviewed)]
-    pub(super) fn store_delivered(&mut self) {
-        self.0.insert(Source::DesktopApp);
-    }
-
-    #[cfg(ability_package_host_reviewed)]
-    pub(super) fn sources(&self) -> Vec<Source> {
-        self.0.iter().copied().collect()
-    }
-
     /// Consume the accumulator once, on both successful and failed invocation
     /// endings. Deliveries are attributed to the outer route, not a derived
     /// browser context.

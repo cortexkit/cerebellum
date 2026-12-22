@@ -9,7 +9,7 @@ const VALID_WASM: &[u8] = include_bytes!(
 );
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
-use crate::ability_runtime::test_guest::{scripted_returning, STORE_GUEST};
+use crate::ability_runtime::test_guest::STORE_GUEST;
 
 fn write_package(folder: &Path, name: &str, manifest: &[u8], module: &[u8]) {
     let path = folder.join(name);
@@ -215,11 +215,6 @@ async fn platform_input_and_coverage_checks_precede_module_loading() {
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 fn prepare_store_guest(folder: &Path) -> Value {
-    prepare_guest(folder, STORE_GUEST)
-}
-
-#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
-fn prepare_guest(folder: &Path, module: &[u8]) -> Value {
     let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     let operation = &mut manifest["operations"][0];
     operation["input"] = json!({
@@ -239,7 +234,7 @@ fn prepare_guest(folder: &Path, module: &[u8]) -> Value {
         folder,
         NAME,
         &serde_json::to_vec(&manifest).unwrap(),
-        module,
+        STORE_GUEST,
     );
     json!({"args":{"from_ms":0,"to_ms":10}})
 }
@@ -354,7 +349,6 @@ async fn packaged_guest_resumes_after_a_source_refusal() {
         "ability_progress":{"host_calls":1,"acted":false}})
     );
     assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
-    assert_eq!(fixture.marks("ability-head"), json!([]));
 }
 
 /// The guest reads a calendar holding one event, then sends `envelope`.
@@ -385,30 +379,6 @@ fn reading_fixture(folder: &Path, envelope: &Value) -> (Fixture, Value) {
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 #[tokio::test]
-async fn an_installed_ability_that_fails_after_reading_a_store_marks_on_every_delivery() {
-    let folder = ScratchDir::new("packaged-marks-failure");
-    let error = json!({"error":{"code":"guest_gave_up","message":"private title"}});
-    let (mut fixture, input) = reading_fixture(folder.path(), &error);
-    let key = Some("failed-ability-replay");
-    let mut first = None;
-    for _ in 0..2 {
-        assert_eq!(fixture.marks("ability-head"), json!([]));
-        let (ty, reply) = fixture
-            .call(CHANNEL, NAME, "echo", input.clone(), key)
-            .await;
-        assert_eq!(ty, FrameType::Response);
-        assert_eq!(reply["outcome"], "ability_failed", "{reply}");
-        assert_eq!(reply["detail"]["message"], "private title");
-        assert_eq!(fixture.marks("ability-head"), json!(["desktop_app"]));
-        assert_eq!(*first.get_or_insert_with(|| reply.clone()), reply);
-        // Whatever the next round records, the kept reply caused.
-        fixture.forget_marks();
-    }
-    assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
-}
-
-#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
-#[tokio::test]
 async fn a_failed_installed_call_is_not_repeated_after_its_permission_was_withdrawn() {
     let folder = ScratchDir::new("packaged-failure-withdrawn");
     let error = json!({"error":{"code":"guest_gave_up","message":"private title"}});
@@ -419,7 +389,6 @@ async fn a_failed_installed_call_is_not_repeated_after_its_permission_was_withdr
         .await;
     assert_eq!(first["detail"]["message"], "private title", "{first}");
     fixture.store().revoke(AGENT, NAME).unwrap().unwrap();
-    fixture.forget_marks();
     for _ in 0..2 {
         let (_, repeated) = fixture
             .call(CHANNEL, NAME, "echo", input.clone(), key)
@@ -429,19 +398,7 @@ async fn a_failed_installed_call_is_not_repeated_after_its_permission_was_withdr
         // Turning the ability on again doesn't bring the old reply back.
         seed(&fixture);
     }
-    assert_eq!(fixture.marks("ability-head"), json!([]));
     assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
-}
-
-#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
-#[tokio::test]
-async fn an_installed_ability_with_an_empty_reply_still_marks_the_store_it_read() {
-    let folder = ScratchDir::new("packaged-marks-empty");
-    let (fixture, input) = reading_fixture(folder.path(), &json!({"ok":{"items":[]}}));
-    let (_, reply) = fixture.call(CHANNEL, NAME, "echo", input, None).await;
-    assert_eq!(reply["result"], json!({"items":[]}), "{reply}");
-    assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
-    assert_eq!(fixture.marks("ability-head"), json!(["desktop_app"]));
 }
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
@@ -512,11 +469,6 @@ async fn packaged_cancel_after_a_host_call_emits_only_the_arbiter_reply() {
     assert!(
         outgoing.try_recv().is_err(),
         "the bridge must not send a second reply"
-    );
-    assert_eq!(
-        fixture.marks("ability-head"),
-        json!([]),
-        "the guest never received the store's answer"
     );
 }
 
