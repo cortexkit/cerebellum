@@ -8,6 +8,11 @@
 //! still held then, the withdrawal is saved and refuses new calls, but nothing
 //! may report it as complete, because that event can still go out.
 //!
+//! A native call that times out has returned, but Mail may still act on the
+//! event it was given. Each withdrawal that was waiting for that call is
+//! reported as unconfirmed once. A later one finds nothing left to wait for and
+//! is confirmed.
+//!
 //! The events that build the unsaved message hold no token. They recheck the
 //! ability grant before each write instead, and the message is deleted when the
 //! grant is gone, so a withdrawal doesn't wait for them.
@@ -76,10 +81,23 @@ impl Signal {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeCall {
+    Outstanding,
+    /// It gave up waiting for Mail's answer.
+    TimedOut,
+    /// It returned with an answer or any other error.
+    #[cfg_attr(
+        not(any(mail_command_worker, all(test, app_commands_reviewed))),
+        allow(dead_code, reason = "only a build that can call Mail ends a call")
+    )]
+    Returned,
+}
+
 struct Entry {
     signal: Signal,
-    /// Set only when the native call has returned.
-    returned: watch::Sender<bool>,
+    /// Leaves `Outstanding` only when the native call has returned.
+    call: watch::Sender<NativeCall>,
     /// What a Send is allowed to do. Saving a draft has no rule scope.
     send: Option<SendHandoff>,
 }
@@ -90,9 +108,29 @@ struct Entry {
 pub(crate) struct Token(Arc<Entry>);
 
 #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+impl Token {
+    /// End the handoff of a native call whose own result was a timeout.
+    pub(crate) fn timed_out(self) {
+        self.0.call.send_replace(NativeCall::TimedOut);
+    }
+}
+
+#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
 impl Drop for Token {
     fn drop(&mut self) {
-        self.0.returned.send_replace(true);
+        self.0.call.send_if_modified(|call| {
+            let outstanding = *call == NativeCall::Outstanding;
+            if outstanding {
+                *call = NativeCall::Returned;
+            }
+            outstanding
+        });
+    }
+}
+
+impl Entry {
+    fn outstanding(&self) -> bool {
+        *self.call.borrow() == NativeCall::Outstanding
     }
 }
 
@@ -104,7 +142,7 @@ impl Registry {
     pub(crate) fn register(&self, agent: &str, signal: Signal, send: Option<SendHandoff>) -> Token {
         let entry = Arc::new(Entry {
             signal,
-            returned: watch::channel(false).0,
+            call: watch::channel(NativeCall::Outstanding).0,
             send,
         });
         let mut agents = self.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -164,7 +202,8 @@ impl Registry {
             .filter(|(id, _)| agent.is_none_or(|agent| *id == agent))
             .flat_map(|(_, entries)| entries)
             .filter_map(Weak::upgrade)
-            .filter(|entry| matches(entry))
+            // Another withdrawal's wait can keep the entry of an ended call.
+            .filter(|entry| entry.outstanding() && matches(entry))
             .collect();
         Drain {
             entries,
@@ -176,10 +215,11 @@ impl Registry {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an unsettled withdrawal must not be confirmed"]
 pub(crate) enum Settlement {
-    /// Every captured native call has returned.
+    /// Every captured native call has returned, none of them by timing out.
     Settled,
-    /// The wait ran out with a native call still outstanding. Its event can
-    /// still reach Mail, so the withdrawal cannot be reported as complete.
+    /// The wait ran out with a native call still outstanding, or a captured
+    /// call timed out. Mail may still act on that event, so this withdrawal
+    /// cannot be reported as complete.
     Unsettled,
 }
 
@@ -188,21 +228,28 @@ pub(crate) struct Drain {
     cutoff: Instant,
 }
 
-async fn all_returned(entries: Vec<Arc<Entry>>) {
+/// Whether any of the calls timed out, once all of them have returned.
+async fn any_timed_out(entries: Vec<Arc<Entry>>) -> bool {
+    let mut timed_out = false;
     for entry in entries {
-        let _ = entry
-            .returned
+        timed_out |= entry
+            .call
             .subscribe()
-            .wait_for(|returned| *returned)
-            .await;
+            .wait_for(|call| *call != NativeCall::Outstanding)
+            .await
+            .is_ok_and(|call| *call == NativeCall::TimedOut);
     }
+    timed_out
 }
 
 impl Drain {
     /// Resolves once every captured call has returned, however long that
     /// takes. `None` when nothing was captured.
     pub(crate) fn returned(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
-        (!self.entries.is_empty()).then(|| all_returned(self.entries.clone()))
+        let ended = (!self.entries.is_empty()).then(|| any_timed_out(self.entries.clone()))?;
+        Some(async move {
+            ended.await;
+        })
     }
 
     /// Wait up to the cutoff. When it passes, each affected agent's call is
@@ -212,12 +259,14 @@ impl Drain {
         if self.entries.is_empty() {
             return Settlement::Settled;
         }
-        let returned = all_returned(self.entries.clone());
-        if tokio::time::timeout_at(self.cutoff, returned).await.is_ok() {
-            return Settlement::Settled;
+        let ended = any_timed_out(self.entries.clone());
+        match tokio::time::timeout_at(self.cutoff, ended).await {
+            Ok(false) => return Settlement::Settled,
+            Ok(true) => return Settlement::Unsettled,
+            Err(_) => {}
         }
         for entry in &self.entries {
-            if !*entry.returned.borrow() {
+            if entry.outstanding() {
                 entry.signal.0.send_replace(true);
             }
         }

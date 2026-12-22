@@ -13,6 +13,7 @@ read comes first, so even a blocked call may issue that read before the refusal.
 | --- | --- |
 | `management.json` | Sender inventory, adding reviewed rules, save and operator-confirmation refusals, and the actual `permissions.list` provider reply with two Apple Mail `email_scope` rows. Cerebellum always includes `email_scope`; Approvals forwards it only to clients declaring `email-scope`. |
 | `withdrawals-unconfirmed.json` | The `save_unconfirmed` reply to `permissions.revoke`, `email_rules.add` and `ability_access.revoke` when the change is saved but an Apple Mail call it withdraws hasn't returned. `permissions.revoke` and `ability_access.revoke` say "Access is off. …". `email_rules.add` says "The rule is saved. …", because adding a Don't-allow or narrowing an Allow can leave some access on. The test registers a stand-in for the Apple Mail call and never contacts Mail. The rule id in the `permissions.revoke` request is replaced with a fixed one. Repeating either revoke can confirm the withdrawal once the call returns. Repeating `email_rules.add` would save a second rule. |
+| `withdrawal-timed-out.json` | `ability_access.revoke` when the Apple Mail call it waited for ended by timing out, and the same request repeated. Mail may still act on a call that timed out, so the first reply is `save_unconfirmed`. The repeat has no call left to wait for and answers `none`. `permissions.revoke` and `email_rules.add` treat a timeout the same way. A call that ends with any other error counts as returned. |
 | `tool-envelope-refusal.json` | Original tool request body with an escaped duplicate key, and the error frame's body. The dispatcher refuses the duplicate key before replaying the cached result. |
 | `send-card.json` | The request filed with Approvals for a `send` with no matching Allow rule, including the complete transient email preview. |
 
@@ -30,9 +31,10 @@ directory (absolute path), then run with
 cargo test --locked -p cerebellum --features test-support --test mail_privacy
 cargo test --locked -p cerebellum --lib apple_mail_management_recordings_use_real_provider_rows
 cargo test --locked -p cerebellum --lib settings_withdrawals_are_unconfirmed_while_a_mail_call_is_outstanding
+cargo test --locked -p cerebellum --lib a_change_that_waited_on_a_timed_out_mail_call_is_unconfirmed_once
 ```
 
 Copy the JSON files here and regenerate the sums with
-`shasum -a 256 README.md management.json send-card.json tool-envelope-refusal.json withdrawals-unconfirmed.json > SHA256SUMS`
+`shasum -a 256 README.md *.json > SHA256SUMS`
 in this directory. Without `CEREBELLUM_MAIL_RECORDING_OUTPUT` the tests compare
 the handler recordings with the checked-in bytes.

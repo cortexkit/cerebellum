@@ -150,7 +150,7 @@ pub(crate) enum Error {
     RuleUnknown,
     Stopped,
     /// The change is saved and refuses new sends, but a Send it withdraws is
-    /// still being handed to Apple Mail.
+    /// still being handed to Apple Mail, or that call has just timed out.
     HandoffOutstanding,
 }
 

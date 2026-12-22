@@ -49,6 +49,8 @@ pub(crate) enum Change {
     Subject,
     SenderDisplayName,
     LostReply,
+    /// The native call gave up waiting for Mail.
+    TimedOut,
     Unconfirmed,
     ObjectGone,
     Identity,
@@ -246,7 +248,7 @@ impl Driver {
 
 fn failure(change: Option<Change>) -> Result<(), MailError> {
     match change {
-        Some(Change::LostReply) => Err(MailError::Failed),
+        Some(Change::LostReply | Change::TimedOut) => Err(MailError::Failed),
         Some(Change::ObjectGone) => Err(MailError::ObjectGone),
         Some(Change::Identity) => Err(MailError::IdentityChanged),
         Some(Change::Permission) => Err(MailError::AutomationDenied),
@@ -254,6 +256,12 @@ fn failure(change: Option<Change>) -> Result<(), MailError> {
         Some(Change::NotRunning) => Err(MailError::NotRunning),
         Some(Change::Panic) => panic!("planted blocking worker panic"),
         _ => Ok(()),
+    }
+}
+
+fn end(handoff: super::Token, change: Option<Change>) {
+    if matches!(change, Some(Change::TimedOut)) {
+        handoff.timed_out();
     }
 }
 
@@ -405,7 +413,7 @@ impl Adapter for Driver {
         if matches!(change, Some(Change::Identity | Change::Build)) {
             return failure(change);
         }
-        let _handoff = issue()?;
+        let handoff = issue()?;
         #[cfg(test)]
         if let Some(hook) = &self.fake.before_event {
             hook(Save);
@@ -419,6 +427,7 @@ impl Adapter for Driver {
         if let Some(hook) = &self.fake.after_issue {
             hook(Save);
         }
+        end(handoff, change);
         failure(change)
     }
 
@@ -439,7 +448,7 @@ impl Adapter for Driver {
         if matches!(change, Some(Change::Identity | Change::Build)) {
             return failure(change).map(|()| false);
         }
-        let _handoff = prepare()?()?;
+        let handoff = prepare()?()?;
         #[cfg(test)]
         if let Some(hook) = &self.fake.before_event {
             hook(Send);
@@ -453,6 +462,7 @@ impl Adapter for Driver {
         if let Some(hook) = &self.fake.after_issue {
             hook(Send);
         }
+        end(handoff, change);
         failure(change)?;
         Ok(!matches!(change, Some(Change::Unconfirmed)))
     }

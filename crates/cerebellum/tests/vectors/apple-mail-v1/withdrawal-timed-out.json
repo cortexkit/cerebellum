@@ -1,0 +1,29 @@
+[
+  {
+    "request": {
+      "method": "ability_access.revoke",
+      "params": {
+        "ability": "@cortexkit/ability-mail-drafts",
+        "agent_id": "settings-agent"
+      }
+    },
+    "response": {
+      "message": "Access is off. Apple Mail may still finish an email or draft that was already handed to it.",
+      "outcome": "save_unconfirmed"
+    }
+  },
+  {
+    "request": {
+      "method": "ability_access.revoke",
+      "params": {
+        "ability": "@cortexkit/ability-mail-drafts",
+        "agent_id": "settings-agent"
+      }
+    },
+    "response": {
+      "result": {
+        "state": "none"
+      }
+    }
+  }
+]

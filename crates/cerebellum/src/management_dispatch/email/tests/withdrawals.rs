@@ -45,6 +45,16 @@ fn exchange(method: &str, params: &Value, response: &Value) -> Value {
     json!({"request":{"method":method,"params":params},"response":response})
 }
 
+/// Make one settings call that waits for an outstanding Send, and end that Send
+/// by timing out well before the wait would.
+async fn call_until_timeout(f: &Setup, method: &str, params: Value, send: Token) -> Value {
+    let (response, ()) = tokio::join!(f.call(method, params), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        send.timed_out();
+    });
+    response
+}
+
 async fn allow(f: &Setup) -> email_rules::Rule {
     let (writer, mut outgoing) = mpsc::channel(8);
     f.start(&writer, RULES_ADD, add("allow")).await;
@@ -113,4 +123,49 @@ async fn settings_withdrawals_are_unconfirmed_while_a_mail_call_is_outstanding()
     samples.push(exchange(ability_access::REVOKE, &params, &response));
 
     mail_vectors::recording("withdrawals-unconfirmed.json", &json!(samples));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_that_waited_on_a_timed_out_mail_call_is_unconfirmed_once() {
+    let f = Setup::new(Some(true), true);
+    let rule = allow(&f).await;
+    let ids = [rule.rule_id.as_str()];
+    let send = f.outstanding_send(&rule, &ids);
+    f.planes
+        .routes
+        .insert(CHANNEL, EPOCH, reserved("cingulate"));
+    let params = json!({"id":rule.rule_id});
+    assert_eq!(
+        call_until_timeout(&f, crate::permissions::REVOKE, params, send).await,
+        unconfirmed()
+    );
+    assert_eq!(
+        f.revoke_rule(&rule.rule_id).await,
+        json!({"outcome":"not_found"})
+    );
+
+    let send = f.outstanding_send(&rule, &[]);
+    assert_eq!(
+        call_until_timeout(&f, RULES_ADD, add("block"), send).await,
+        unconfirmed_rule()
+    );
+    assert_eq!(
+        f.call(RULES_ADD, add("block")).await["result"]["rules"][0]["effect"],
+        "block"
+    );
+
+    let send = f.outstanding_send(&rule, &[]);
+    let params = json!({"agent_id":AGENT,"ability":crate::ability::MAIL_DRAFTS});
+    let waited = call_until_timeout(&f, ability_access::REVOKE, params.clone(), send).await;
+    assert_eq!(waited, unconfirmed());
+    let repeated = f.call(ability_access::REVOKE, params.clone()).await;
+    assert_eq!(repeated, json!({"result":{"state":"none"}}));
+
+    mail_vectors::recording(
+        "withdrawal-timed-out.json",
+        &json!([
+            exchange(ability_access::REVOKE, &params, &waited),
+            exchange(ability_access::REVOKE, &params, &repeated),
+        ]),
+    );
 }

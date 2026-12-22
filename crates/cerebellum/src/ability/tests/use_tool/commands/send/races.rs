@@ -264,6 +264,66 @@ async fn an_ability_withdrawal_stays_unconfirmed_until_the_unsent_event_call_ret
     }
 }
 
+/// Pause as [`pause_before_event`] does. Once released, the event call ends by
+/// timing out.
+fn pause_before_timeout(step: Step) -> Paused {
+    let (mut fake, entered, release) = pause_before_event(step);
+    fake.hook = Some(Arc::new(move |actual| {
+        (actual == step).then_some(Change::TimedOut)
+    }));
+    (fake, entered, release)
+}
+
+#[tokio::test]
+async fn an_ability_withdrawal_that_waited_on_a_timed_out_call_is_unconfirmed_once() {
+    for (action, event) in [("create_draft", Save), ("send", Send)] {
+        let (fake, entered, release) = pause_before_timeout(event);
+        let f = rig_for(&fake, false);
+        add(&f, Effect::Allow).await;
+        let mut outgoing = start_command(&f, action).await;
+        tokio::time::timeout(HANG_GUARD, entered.notified())
+            .await
+            .unwrap();
+        let waiting = withdraw_mail_ability(&f, AGENT, CHANNEL + 1);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), waiting.as_mut())
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert_eq!(waiting.await, unconfirmed(), "{action}");
+        assert_eq!(
+            receive(&mut outgoing).await.1["result"]["status"],
+            "uncertain"
+        );
+        revoke_mail_ability(&f, AGENT, CHANNEL + 1).await;
+        assert_eq!(wait_for_access_change(&f).await, [off_notice()]);
+    }
+}
+
+#[tokio::test]
+async fn a_feed_revoke_that_waited_on_a_timed_out_send_is_confirmed_on_the_next_pass() {
+    let (fake, entered, release) = pause_before_timeout(Send);
+    let f = rig_for(&fake, false);
+    let allow = add(&f, Effect::Allow).await;
+    let (_writer, mut outgoing) = start(&f, SEND).await;
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .unwrap();
+    let first = crate::grant_revokes::mail_test_feed::deliver(&f.planes, &allow);
+    tokio::pin!(first);
+    assert!(poll_once(first.as_mut()).await.is_pending());
+    release.send(()).unwrap();
+    assert_eq!(first.await, None, "a timeout was confirmed as a return");
+    assert_eq!(
+        receive(&mut outgoing).await.1["result"]["status"],
+        "uncertain"
+    );
+    let confirmation = crate::grant_revokes::mail_test_feed::revoke(&f.planes, &allow).await;
+    assert_eq!(confirmation["outcome"], "not_found");
+}
+
 #[tokio::test]
 async fn an_off_notice_waits_for_the_send_and_the_withdrawal_that_settles_publishes_it() {
     let (fake, entered, release) = pause_before_event(Send);

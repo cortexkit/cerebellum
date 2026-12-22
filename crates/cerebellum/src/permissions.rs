@@ -215,7 +215,8 @@ pub(crate) enum StoreError {
     Agent(crate::agent_grants::AgentGrantStoreError),
     EmailRules,
     /// The rule is gone, but a Send it allowed is still being handed to Apple
-    /// Mail. A durable revoke request must stay outstanding.
+    /// Mail, or that call has just timed out. A durable revoke request must
+    /// stay outstanding.
     HandoffOutstanding,
 }
 
