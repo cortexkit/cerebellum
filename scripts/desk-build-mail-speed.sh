@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Build the kit that measures Apple Mail on a test Mac: the signed probe
 # (crates/cerebellum/examples/mail_inbox_probe.rs), the launcher that makes the
-# probe responsible for its own permission, the made-up mail server and the
-# script that runs them. Copy the printed folder to the test Mac.
+# probe responsible for its own permission, the made-up mail server and the two
+# scripts that run them, for the speed of the inbox and for replies. Copy the
+# printed folder to the test Mac.
 #
 # This only builds and signs. It starts no program of the kit and sends Mail
 # nothing, so it is safe on a Mac with private mail.
@@ -37,11 +38,15 @@ desk_new_dir "$desk_dir"
 mv -- "$probe" "$desk_dir/mail_inbox_probe"
 cp -- "$target_dir/debug/examples/disclaim_launch" \
   "$repo_root/scripts/desk/mail-speed/mail_lab.py" \
-  "$repo_root/scripts/desk/mail-speed/run-mail-speed.sh" "$desk_dir/"
-chmod 700 "$desk_dir/run-mail-speed.sh"
+  "$repo_root/scripts/desk/mail-speed/mail-kit.sh" \
+  "$repo_root/scripts/desk/mail-speed/run-mail-speed.sh" \
+  "$repo_root/scripts/desk/mail-speed/run-mail-reply.sh" "$desk_dir/"
+chmod 700 "$desk_dir/run-mail-speed.sh" "$desk_dir/run-mail-reply.sh"
 
 printf '\nKit: %s\n' "$desk_dir"
 desk_signature_lines "$desk_dir/mail_inbox_probe"
 printf '\nCopy the folder to the test Mac and run there, at its own screen:\n'
 printf '  ./%s/run-mail-speed.sh\n' "$(basename -- "$desk_dir")"
-printf 'It refuses on a Mac that is not a virtual machine.\n'
+printf 'With the account that --keep-account leaves there, this one needs nobody:\n'
+printf '  ./%s/run-mail-reply.sh\n' "$(basename -- "$desk_dir")"
+printf 'They refuse on a Mac that is not a virtual machine.\n'

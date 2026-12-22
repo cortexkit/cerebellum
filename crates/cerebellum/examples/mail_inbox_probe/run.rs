@@ -1,4 +1,4 @@
-//! Asks Mail and writes the report. Only this file needs macOS.
+//! Checks the surroundings, asks Mail about its inbox and writes the report.
 
 use std::cell::Cell;
 use std::fs::{File, OpenOptions};
@@ -17,13 +17,11 @@ use cerebellum_macos::apple_mail::inbox_probe::{
 use cerebellum_macos::apple_mail::{open_events_for_attended_check, MailError, MailProcess};
 
 use crate::decode::{self, Reply, Value};
+use crate::guard::{only_the_made_up_account, ADDRESS};
 use crate::ids::{self, Ids};
 use crate::order::{direction, newest_end, End, Tag};
 use crate::stats;
 
-/// The only address Mail may have. It is fixed here rather than an argument,
-/// so that no command line can point the probe at a real account.
-const ADDRESS: &str = "billing@example.com";
 const REPORTS: &str = "/tmp/cereb-desk";
 const RUNS: usize = 30;
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -44,9 +42,13 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   order                          how Mail orders the inbox
   save-ids NAME                  remember the ids of the newest and oldest mails
   compare-ids NAME               compare them with the ids now
+  reply-check                    Mail's settings, and whether replies may be sent
+  reply-clean                    close outgoing messages and empty the outbox
+  reply CASE                     reply to the made-up mail of this case
+  reply-outbox                   what happens to a message that waits
   quit-mail                      ask Mail to quit";
 
-enum Stop {
+pub enum Stop {
     /// Nothing was asked, or only what the refusal names.
     Refused(String),
     Failed(String),
@@ -58,9 +60,9 @@ impl From<io::Error> for Stop {
     }
 }
 
-type Outcome<T> = Result<T, Stop>;
+pub type Outcome<T> = Result<T, Stop>;
 
-fn failed<T>(text: impl Into<String>) -> Outcome<T> {
+pub fn failed<T>(text: impl Into<String>) -> Outcome<T> {
     Err(Stop::Failed(text.into()))
 }
 
@@ -74,7 +76,7 @@ pub fn run() -> ExitCode {
     code
 }
 
-fn virtual_machine() -> bool {
+pub fn virtual_machine() -> bool {
     Command::new("/usr/sbin/sysctl")
         .args(["-n", "kern.hv_vmm_present"])
         .output()
@@ -113,6 +115,10 @@ fn checked_run() -> Outcome<()> {
             Some(path) => Step::CompareIds(path),
             None => return refuse(USAGE),
         },
+        ["reply-check"] => Step::ReplyCheck,
+        ["reply-clean"] => Step::ReplyClean,
+        ["reply", name] => Step::Reply(name),
+        ["reply-outbox"] => Step::ReplyOutbox,
         ["quit-mail"] => Step::Quit,
         _ => return refuse(USAGE),
     };
@@ -137,17 +143,25 @@ fn checked_run() -> Outcome<()> {
         Step::Order => probe.describe_order(),
         Step::SaveIds(path) => probe.save_ids(&path),
         Step::CompareIds(path) => probe.compare_ids(&path),
+        Step::ReplyCheck => probe.check_replies(),
+        Step::ReplyClean => probe.clean_replies(),
+        Step::Reply(name) => probe.reply_case(name),
+        Step::ReplyOutbox => probe.reply_outbox(),
         Step::Quit => probe.quit_mail(),
     }
 }
 
-enum Step {
+enum Step<'a> {
     Accounts,
     WaitSynced(usize, Duration),
     Measure,
     Order,
     SaveIds(PathBuf),
     CompareIds(PathBuf),
+    ReplyCheck,
+    ReplyClean,
+    Reply(&'a str),
+    ReplyOutbox,
     Quit,
 }
 
@@ -169,7 +183,7 @@ fn id_file(name: &str) -> Option<PathBuf> {
     simple_name(name).then(|| folder.join(format!("{name}.ids")))
 }
 
-fn reply(raw: RawValue) -> Reply {
+pub fn reply(raw: RawValue) -> Reply {
     Reply {
         kind: raw.kind,
         bytes: raw.bytes,
@@ -206,8 +220,8 @@ struct Listed {
     received: i64,
 }
 
-struct Probe {
-    process: MailProcess,
+pub struct Probe {
+    pub process: MailProcess,
     report: File,
 }
 
@@ -260,7 +274,7 @@ fn range(first: usize, last: usize) -> Outcome<Mails> {
 }
 
 impl Probe {
-    fn line(&mut self, text: impl AsRef<str>) -> Outcome<()> {
+    pub fn line(&mut self, text: impl AsRef<str>) -> Outcome<()> {
         Ok(writeln!(self.report, "{}", text.as_ref())?)
     }
 
@@ -287,7 +301,7 @@ impl Probe {
     }
 
     /// Ask one question outside the measurements.
-    fn get(&self, question: Question<'_>) -> Outcome<Value> {
+    pub fn get(&self, question: Question<'_>) -> Outcome<Value> {
         match self.run_once(&[question], PATIENT).result {
             Ok(mut values) => Ok(values.remove(0)),
             Err(MailError::Transport(-1743) | MailError::Reply(-1743)) => Err(Stop::Refused(
@@ -301,13 +315,11 @@ impl Probe {
 
     fn only_the_made_up_account(&self) -> Outcome<()> {
         let ids = self.get(Question::EveryAccount(AccountField::Id))?;
-        let one = decode::texts(&ids, 1);
-        let addresses = match &one {
-            Ok(ids) => self.get(Question::Account(&ids[0], AccountField::Addresses))?,
-            Err(_) => Value::Missing,
+        let addresses = match decode::texts(&ids, 1) {
+            Ok(ids) => Some(self.get(Question::Account(&ids[0], AccountField::Addresses))?),
+            Err(_) => None,
         };
-        let addresses = decode::addresses(&addresses).unwrap_or_default();
-        if matches!(&addresses[..], [only] if only.eq_ignore_ascii_case(ADDRESS)) {
+        if only_the_made_up_account(&ids, addresses.as_ref()) {
             return Ok(());
         }
         // Say no address here: an unexpected one may be a person's own.
@@ -622,7 +634,7 @@ impl Probe {
 
     // -- order
 
-    fn inbox_count(&self) -> Outcome<usize> {
+    pub fn inbox_count(&self) -> Outcome<usize> {
         mail_count(&self.get(Question::InboxCount)?).map_err(Stop::Failed)
     }
 
