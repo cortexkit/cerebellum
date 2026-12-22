@@ -92,6 +92,8 @@ impl Probe {
         }
         let ended = match result {
             Ok(ended) => ended,
+            // Until a person has answered, no case gets anything from Mail.
+            Err(Stop::PermissionAsked) => return Err(Stop::PermissionAsked),
             Err(Stop::Failed(why) | Stop::Refused(why)) => {
                 self.line(format!("  The case ended early: {why}"))?;
                 run.notes.insert(0, why);
