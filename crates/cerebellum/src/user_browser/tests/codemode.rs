@@ -8,6 +8,7 @@ use subc_protocol::call_mode::CallMode;
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{Flags, FrameType, Priority};
 
+mod program_card;
 mod replay_release;
 
 /// The run route's channel. The fixture binds its head routes on channels 1

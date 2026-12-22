@@ -7,6 +7,8 @@ use std::sync::atomic::Ordering;
 
 #[path = "held_browser_tests.rs"]
 pub(crate) mod held_browser_tests;
+#[path = "held_program_card_tests.rs"]
+mod program_card;
 
 fn vectors() -> Value {
     serde_json::from_str(cortexkit_role_tool_provider::vectors::HELD_REPLY_V1_JSON).unwrap()

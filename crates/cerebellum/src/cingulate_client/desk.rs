@@ -408,8 +408,8 @@ pub struct CardLifecycle {
         skip_serializing_if = "Option::is_none"
     )]
     pub user_browser_grant: Option<UserBrowserGrant>,
-    /// Only a pending Your Chrome card whose detach was confirmed may carry
-    /// a grant intent across a restart.
+    /// Only a pending Your Chrome card whose detach was confirmed, or one with
+    /// `program_waits`, may carry a grant intent across a restart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) user_browser_detached: bool,
     /// The card was raised or joined by a program's call that resumes by
