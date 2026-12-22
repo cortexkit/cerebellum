@@ -18,6 +18,8 @@ pub enum Value {
     /// Seconds since 1904 in local time.
     Date(i64),
     Missing,
+    /// One word of a fixed list, as its four letters.
+    Word([u8; 4]),
     List(Vec<Value>),
     /// A type this probe doesn't expect, or bytes that don't fit their type.
     Other([u8; 4]),
@@ -45,6 +47,9 @@ impl Reply {
                 _ => None,
             },
             b"null" => Some(Value::Missing),
+            b"enum" => {
+                number(&self.bytes, u32::from_ne_bytes).map(|word| Value::Word(word.to_be_bytes()))
+            }
             b"type" => (number(&self.bytes, u32::from_ne_bytes)
                 == Some(u32::from_be_bytes(*b"msng")))
             .then_some(Value::Missing),
@@ -86,6 +91,7 @@ pub fn shape(value: &Value) -> String {
         Value::Bool(_) => "a yes or no".into(),
         Value::Date(_) => "a date".into(),
         Value::Missing => "a missing value".into(),
+        Value::Word(_) => "a word of a fixed list".into(),
         Value::Other(kind) => format!("a value of type '{}'", kind.escape_ascii()),
         Value::List(items) => match items.first() {
             None => "an empty list".into(),
@@ -216,6 +222,8 @@ mod tests {
         );
         assert_eq!(reply(b"true", b"").value(), Value::Bool(true));
         assert_eq!(reply(b"bool", &[0]).value(), Value::Bool(false));
+        let plain = u32::from_be_bytes(*b"dmpt").to_ne_bytes();
+        assert_eq!(reply(b"enum", &plain).value(), Value::Word(*b"dmpt"));
         let missing = u32::from_be_bytes(*b"msng").to_ne_bytes();
         assert_eq!(reply(b"type", &missing).value(), Value::Missing);
     }
@@ -260,5 +268,8 @@ mod tests {
         assert_eq!(mail_ids(&short, 1).unwrap(), [7]);
         assert!(mail_ids(&short, 2).is_err());
         assert!(dates(&short, 1).is_err());
+        let states = list(vec![reply(b"true", b""), reply(b"fals", b"")]).value();
+        assert_eq!(yes_or_nos(&states, 2).unwrap(), [true, false]);
+        assert!(yes_or_nos(&short, 1).is_err());
     }
 }

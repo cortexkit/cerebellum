@@ -289,6 +289,189 @@ fn inbox_questions_select_mails_by_range_id_and_date() {
     );
 }
 
+#[cfg(feature = "desk-probe")]
+fn assert_mailbox_mails(mails: &Desc, mailbox: &[u8; 4]) {
+    assert_eq!(
+        assert_property(&assert_all(mails, b"mssg"), mailbox).kind(),
+        code(b"null")
+    );
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn a_reply_is_made_without_a_window_and_only_to_the_sender() {
+    use reply_probe::{change_event, Change};
+
+    let reply = change_event(PID, Change::Reply(FIRST)).unwrap();
+    assert_event(&reply, b"emal", b"rpms");
+    let original = direct_object(&reply);
+    assert_eq!(
+        assert_selector(&original, b"mssg", b"ID  ").as_i32(),
+        Some(FIRST)
+    );
+    assert_eq!(
+        assert_property(&original.get(code(b"from")).unwrap(), b"inmb").kind(),
+        code(b"null")
+    );
+    for option in [b"ropw", b"rpal"] {
+        assert_eq!(reply.get(code(option)).unwrap().as_bool(), Some(false));
+    }
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn changes_to_an_outgoing_message_stay_on_its_id() {
+    use reply_probe::{change_event, Change};
+
+    let event = |change| change_event(PID, change).unwrap();
+    let address = "ada@example.com";
+    for (change, field) in [
+        (Change::Sender(FIRST, address), b"sndr"),
+        (Change::Subject(FIRST, address), b"subj"),
+        (Change::Content(FIRST, address), b"ctnt"),
+    ] {
+        let set = event(change);
+        assert_event(&set, b"core", b"setd");
+        assert_message(&assert_property(&direct_object(&set), field), FIRST);
+        let value = set.get(code(b"data")).unwrap();
+        assert_eq!(value.as_text().as_deref(), Some(address));
+    }
+
+    let set = event(Change::FirstTo(FIRST, address));
+    assert_event(&set, b"core", b"setd");
+    let first = assert_property(&direct_object(&set), b"radd");
+    assert_eq!(assert_selector(&first, b"trcp", b"indx").as_i32(), Some(1));
+    assert_message(&first.get(code(b"from")).unwrap(), FIRST);
+
+    let remove = event(Change::RemoveEveryTo(FIRST));
+    assert_event(&remove, b"core", b"delo");
+    assert_message(&assert_all(&direct_object(&remove), b"trcp"), FIRST);
+
+    let close = event(Change::Close(FIRST));
+    assert_event(&close, b"core", b"clos");
+    assert_message(&direct_object(&close), FIRST);
+    // Without this, closing could leave a draft for the next case.
+    let saving = close.get(code(b"savo")).unwrap();
+    assert_eq!(saving.as_code(code(b"enum")), Some(code(b"no  ")));
+
+    let header = event(Change::AddHeader(FIRST, "Auto-Submitted", "auto-replied"));
+    assert_event(&header, b"core", b"crel");
+    let kind = header.get(code(b"kocl")).unwrap();
+    assert_eq!(kind.as_code(code(b"type")), Some(code(b"mhdr")));
+    let properties = header.get(code(b"prdt")).unwrap();
+    for (key, value) in [(b"pnam", "Auto-Submitted"), (b"ctnt", "auto-replied")] {
+        let found = properties.get(code(key)).unwrap().as_text();
+        assert_eq!(found.as_deref(), Some(value));
+    }
+    let place = header.get(code(b"insh")).unwrap().get(code(b"kobj"));
+    assert_message(&assert_all(&place.unwrap(), b"mhdr"), FIRST);
+
+    let empty = event(Change::EmptyOutbox);
+    assert_event(&empty, b"core", b"delo");
+    assert_mailbox_mails(&direct_object(&empty), b"oumb");
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn readings_around_a_reply_name_what_they_read() {
+    use reply_probe::{
+        reading_event, Mailbox, OriginalField, OutgoingField, Reading, ServerField, WindowField,
+    };
+
+    let ask = |reading| {
+        let event = reading_event(PID, reading).unwrap();
+        assert_event(&event, b"core", b"getd");
+        direct_object(&event)
+    };
+    for (field, name) in [(ServerField::Host, b"host"), (ServerField::Port, b"port")] {
+        let server = assert_property(&ask(Reading::DeliveryServer("account-id", field)), name);
+        let account = assert_property(&server, b"dact");
+        let id = assert_selector(&account, b"mact", b"ID  ").as_text();
+        assert_eq!(id.as_deref(), Some("account-id"));
+        let every = assert_property(&ask(Reading::EveryDeliveryServer(field)), name);
+        assert_eq!(assert_all(&every, b"dact").kind(), code(b"null"));
+    }
+    let titles = assert_property(&ask(Reading::EveryWindow(WindowField::Title)), b"pnam");
+    assert_eq!(assert_all(&titles, b"cwin").kind(), code(b"null"));
+    let ids = assert_property(&ask(Reading::EveryOutgoingId), b"ID  ");
+    assert_eq!(assert_all(&ids, b"bcke").kind(), code(b"null"));
+    for (field, class) in [
+        (OutgoingField::To, b"trcp"),
+        (OutgoingField::Cc, b"crcp"),
+        (OutgoingField::Bcc, b"brcp"),
+    ] {
+        let addresses = assert_property(&ask(Reading::Outgoing(SECOND, field)), b"radd");
+        assert_message(&assert_all(&addresses, class), SECOND);
+    }
+    let everything = ask(Reading::Outgoing(SECOND, OutgoingField::Everything));
+    assert_message(&assert_property(&everything, b"pALL"), SECOND);
+    let answered = ask(Reading::Original(FIRST, OriginalField::WasRepliedTo));
+    let original = assert_property(&answered, b"isrp");
+    assert_eq!(
+        assert_selector(&original, b"mssg", b"ID  ").as_i32(),
+        Some(FIRST)
+    );
+    for (mailbox, name) in [(Mailbox::Sent, b"stmb"), (Mailbox::Outbox, b"oumb")] {
+        let ids = assert_property(&ask(Reading::MessageIds(mailbox)), b"meid");
+        assert_mailbox_mails(&ids, name);
+        let count = reading_event(PID, Reading::MailCount(mailbox)).unwrap();
+        assert_event(&count, b"core", b"cnte");
+        assert_property(&direct_object(&count), name);
+    }
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn a_reply_keeps_its_error_text_its_object_and_its_record() {
+    use reply_probe::reply_value;
+
+    let reply = |entries: &[(&[u8; 4], Desc)]| {
+        let mut reply = Desc::event(PID, code(b"aevt"), code(b"ansr")).unwrap();
+        for (key, value) in entries {
+            reply.put(code(key), value).unwrap();
+        }
+        reply_value(&reply)
+    };
+    let integer = |n: i32| Desc::data(code(b"long"), &n.to_ne_bytes()).unwrap();
+    assert!(matches!(reply(&[]), Ok(None)));
+
+    let failure = reply(&[
+        (b"errn", integer(-10000)),
+        (b"errs", Desc::text("Mail got an error").unwrap()),
+        (b"----", integer(1)),
+    ]);
+    let failure = failure.err().unwrap();
+    assert_eq!(failure.error, MailError::Reply(-10000));
+    assert_eq!(failure.text.as_deref(), Some("Mail got an error"));
+
+    let object = reply(&[(b"----", wire::message(FIRST).unwrap())]);
+    let object = object.ok().unwrap().unwrap();
+    assert_eq!(&object.kind, b"obj ");
+    let [want, form, key, container] = &object.items[..] else {
+        panic!("an object specifier has four parts");
+    };
+    assert_eq!(want.bytes, code(b"bcke").to_ne_bytes());
+    assert_eq!(form.bytes, code(b"ID  ").to_ne_bytes());
+    assert_eq!(
+        (&key.kind, &key.bytes[..]),
+        (b"long", &FIRST.to_ne_bytes()[..])
+    );
+    assert_eq!(&container.kind, b"null");
+
+    let mut record = Desc::record().unwrap();
+    record
+        .put(code(b"subj"), &Desc::text("Re: Invoice").unwrap())
+        .unwrap();
+    record
+        .put(code(b"pvis"), &Desc::boolean(false).unwrap())
+        .unwrap();
+    let record = reply(&[(b"----", record)]).ok().unwrap().unwrap();
+    assert_eq!(&record.kind, b"reco");
+    let keys: Vec<_> = record.items.iter().map(|entry| &entry.kind).collect();
+    assert_eq!(keys, [b"subj", b"pvis"]);
+    assert_eq!(record.items[0].items[0].bytes, b"Re: Invoice");
+}
+
 #[test]
 fn only_a_true_boolean_with_no_nonzero_error_confirms_send() {
     let reply = |error: Option<Desc>, body: Option<Desc>| {
