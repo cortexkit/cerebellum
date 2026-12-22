@@ -14,6 +14,10 @@ mod support {
 }
 
 async fn wait_with_locks(states: Vec<Option<bool>>, timeout_ms: u64) -> (Value, u64) {
+    wait_for("element_absent Identifier=ready", states, timeout_ms).await
+}
+
+async fn wait_for(predicate: &str, states: Vec<Option<bool>>, timeout_ms: u64) -> (Value, u64) {
     let plane: ComputerPlane<InMemoryCaptureBackend, _, _, _> =
         ComputerPlane::with_result_schema_enforcement(
             support::audit(),
@@ -29,7 +33,7 @@ async fn wait_with_locks(states: Vec<Option<bool>>, timeout_ms: u64) -> (Value, 
             servable("computer.wait").unwrap(),
             &json!({
                 "app": support::TARGET_BUNDLE_ID,
-                "predicate": "element_absent Identifier=ready",
+                "predicate": predicate,
                 "timeout_ms": timeout_ms,
             }),
             ServeContext {
@@ -87,4 +91,18 @@ async fn a_wait_goes_on_while_the_lock_state_is_unknown() {
     let (reply, _) = wait_with_locks(vec![None], 0).await;
     assert_ne!(reply["outcome"], "screen_locked", "{reply}");
     assert_eq!(reply["screen_lock_state"], "unknown", "{reply}");
+}
+
+/// Windows answers a wait on an element's value without polling, because this
+/// reader never exposes values. On a locked screen it names the lock instead,
+/// like every other call.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_a_wait_on_a_value_names_the_lock_before_the_missing_reader() {
+    let predicate = "element_value_equals Identifier=ready => done";
+    for (state, outcome) in [(true, "screen_locked"), (false, "indeterminate")] {
+        let (reply, rows) = wait_for(predicate, vec![Some(state)], 0).await;
+        assert_eq!(reply["outcome"], outcome, "{reply}");
+        assert_eq!(rows, 0, "nothing was read");
+    }
 }

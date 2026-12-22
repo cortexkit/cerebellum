@@ -2735,14 +2735,24 @@ pub(crate) fn parse_state_view(
     })
 }
 
-/// What a call refused for a locked screen tells its caller to do.
+/// What a call refused for a locked screen tells its caller to do: wait for
+/// the person, since asking again cannot unlock the screen.
 ///
 /// The web version is named because a browser page is driven through the
 /// browser's own debugging protocol, which keeps working while the screen is
 /// locked; the remedy is useful to someone away from the machine.
+#[cfg(target_os = "macos")]
 const SCREEN_LOCKED_REMEDY: &str = "The screen is locked. On macOS, every app's interface is \
-     hidden while it is locked. Try again once the screen is unlocked, or use the site's web version \
-     with browser_use, which works while the screen is locked.";
+     hidden while it is locked. Wait until the person has unlocked it, and don't retry in a loop. \
+     Meanwhile a site's web version can be used with browser_use, which works while the screen is \
+     locked.";
+/// As on macOS, without its reason: Windows and Linux can still show an app's
+/// interface to a locked session, but desktop actions stop there all the same.
+#[cfg(not(target_os = "macos"))]
+const SCREEN_LOCKED_REMEDY: &str = "The screen is locked. Desktop actions stop while it is locked \
+     and work again after the person unlocks it. Wait until it is unlocked, and don't retry in a \
+     loop. Meanwhile a site's web version can be used with browser_use, which works while the \
+     screen is locked.";
 
 /// The refusal every served row gives while the screen is locked.
 fn screen_locked_reply() -> Value {

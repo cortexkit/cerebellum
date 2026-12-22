@@ -408,6 +408,15 @@ fn assert_screen_locked(name: &str, reply: &Value) {
         "{name}: the remedy names neither way on: {reply}"
     );
     assert!(
+        remedy.contains("don't retry in a loop"),
+        "{name}: the remedy does not say to wait for the unlock: {reply}"
+    );
+    assert_eq!(
+        remedy.contains("macOS"),
+        cfg!(target_os = "macos"),
+        "{name}: the remedy explains another system: {reply}"
+    );
+    assert!(
         reply.get("screen_lock_state").is_none(),
         "{name}: a known lock state is not disclosed as unknown: {reply}"
     );
