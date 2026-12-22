@@ -191,6 +191,11 @@ impl AbilityGrants {
         })
     }
 
+    #[cfg(organizer_changes_reviewed)]
+    pub(crate) fn has_machine_identity(&self) -> bool {
+        self.machine_uuid.is_some()
+    }
+
     /// Open against an explicit data home. The store does not touch the file
     /// until a row operation; a missing file is an empty store.
     pub fn at_data_home(data_home: &Path, machine_uuid: Option<String>) -> Self {

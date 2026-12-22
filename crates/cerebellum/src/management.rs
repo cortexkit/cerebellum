@@ -538,6 +538,12 @@ impl TargetResolver for PlatformResolver {
 pub struct ManagementPlane {
     pub(crate) abilities: crate::ability::AbilityPlane,
     pub(crate) ability_grants: Option<Arc<crate::ability_grants::AbilityGrants>>,
+    #[cfg(any(test, organizer_changes_reviewed))]
+    #[allow(
+        dead_code,
+        reason = "Organizer settings and change calls will use the startup store"
+    )]
+    pub(crate) ability_changes: Option<crate::ability_changes::store::Store>,
     pub(crate) email_rules: crate::email_rules::Store,
     pub(crate) email_computer: OnceLock<crate::email_rules::ComputerReader>,
     #[cfg(any(test, app_commands_test_support))]
@@ -901,6 +907,8 @@ impl ManagementPlane {
         Self {
             abilities: crate::ability::AbilityPlane::default(),
             ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            ability_changes: None,
             email_rules: crate::email_rules::Store::default(),
             email_computer: OnceLock::new(),
             #[cfg(any(test, app_commands_test_support))]

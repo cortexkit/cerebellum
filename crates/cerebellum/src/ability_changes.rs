@@ -1,21 +1,17 @@
-//! Durable opt-ins and standing approvals for organizer changes. The host
-//! must hold its change-store lock from the load through any resulting save.
-//! An invalid floor keeps the store unreadable. Publishing an empty image
-//! withdraws the rows but does not repair or lower the floor.
+//! Durable opt-ins and standing approvals for organizer changes.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use cerebellum_ability::package::parse_json_with_unique_members;
-use cerebellum_core::format_floor::{
-    self, FloorError, FormatFloor, ABILITY_CHANGES_TREE, FORMAT_FLOOR_FILE,
-};
+use cerebellum_core::format_floor::{self, FormatFloor, ABILITY_CHANGES_TREE, FORMAT_FLOOR_FILE};
 
 use crate::durable_formats::ABILITY_CHANGES_FORMAT as FORMAT;
 use crate::private_content::{replace_atomically, sync_directory, ReplaceError};
 
+mod floor;
 pub(crate) mod image;
+pub(crate) mod store;
 use image::Image;
 
 #[cfg(test)]
@@ -29,7 +25,7 @@ enum ReadError {
     Newer,
 }
 
-pub(crate) enum Snapshot {
+enum Snapshot {
     Fresh,
     Usable(Image),
     Unreadable { newer: bool },
@@ -43,12 +39,15 @@ pub(crate) enum SaveError {
     Unconfirmed,
 }
 
-pub(crate) struct Storage {
+struct Storage {
     path: PathBuf,
     pending: PathBuf,
     floor: FormatFloor,
     highest_issued: u64,
     needs_sync: bool,
+    // A failed global withdrawal must be retried primary-first, not as a
+    // normal edit that could publish a pending image before the primary.
+    retry_empty: bool,
     // An uncertain unlink can leave the pending name absent. Do not lose the
     // stricter image while this process is still deciding what is durable.
     recovery: Option<Image>,
@@ -57,7 +56,7 @@ pub(crate) struct Storage {
 }
 
 impl Storage {
-    pub(crate) fn new(data_home: &Path) -> Self {
+    fn new(data_home: &Path) -> Self {
         let directory = format_floor::module_directory(data_home).join(ABILITY_CHANGES_TREE);
         Self {
             path: directory.join(FILE),
@@ -65,6 +64,7 @@ impl Storage {
             floor: FormatFloor::at(directory.join(FORMAT_FLOOR_FILE)),
             highest_issued: 0,
             needs_sync: false,
+            retry_empty: false,
             recovery: None,
             #[cfg(test)]
             fault: None,
@@ -73,13 +73,13 @@ impl Storage {
 
     /// Call after loading the store. A failed operation does not let the next
     /// one reuse an issued number, even if the wall clock moved backwards.
-    pub(crate) fn allocate_generation(&mut self, now_ms: u64) -> Option<u64> {
+    fn allocate_generation(&mut self, now_ms: u64) -> Option<u64> {
         let next = self.highest_issued.max(now_ms).checked_add(1)?;
         self.highest_issued = next;
         Some(next)
     }
 
-    pub(crate) fn load(&mut self, request_live: impl FnOnce() -> bool) -> Snapshot {
+    fn load(&mut self, request_live: impl Fn() -> bool) -> Snapshot {
         let disk = self.read_disk();
         if !request_live() {
             return Snapshot::Stopped;
@@ -98,6 +98,15 @@ impl Storage {
             };
             self.needs_sync = false;
         }
+        if self.retry_empty {
+            if !request_live() {
+                return Snapshot::Stopped;
+            }
+            return match self.empty(|| {}) {
+                Ok(empty) => Snapshot::Usable(empty),
+                Err(_) => Snapshot::Recovering,
+            };
+        }
         let mut primary = match disk.primary {
             Some(primary) => primary,
             None if self.recovery.is_some() => return Snapshot::Recovering,
@@ -110,6 +119,9 @@ impl Storage {
             primary.intersect(fenced);
         }
         if disk.pending.is_some() || self.recovery.is_some() {
+            if !request_live() {
+                return Snapshot::Stopped;
+            }
             self.recovery = Some(primary.clone());
             self.needs_sync = true;
             if self.recover(&primary, disk.pending.is_some()).is_err() {
@@ -123,7 +135,7 @@ impl Storage {
 
     /// Write under the same lock as the load that produced `before`. The
     /// pending image records withdrawals but never contains a new approval.
-    pub(crate) fn save(&mut self, before: &Snapshot, mut image: Image) -> Result<(), SaveError> {
+    fn save(&mut self, before: &Snapshot, mut image: Image) -> Result<Image, SaveError> {
         let mut safe = match before {
             Snapshot::Fresh => Image::default(),
             Snapshot::Usable(image) => image.clone(),
@@ -134,7 +146,7 @@ impl Storage {
             .max(safe.highest_generation)
             .max(self.highest_issued);
         image.sort_rows();
-        if !image.valid() || self.needs_sync || self.recovery.is_some() {
+        if !image.valid() || self.needs_sync || self.retry_empty || self.recovery.is_some() {
             return Err(SaveError::Unavailable);
         }
         self.highest_issued = image.highest_generation;
@@ -161,7 +173,7 @@ impl Storage {
             && self.publish(&self.path, &image, Step::Final).is_ok()
             && self.clear_pending(Step::Cleanup).is_ok()
         {
-            return Ok(());
+            return Ok(image);
         }
 
         self.recovery = Some(safe);
@@ -169,24 +181,25 @@ impl Storage {
         Err(SaveError::Unconfirmed)
     }
 
-    /// Publish an empty image before touching any pending image. The caller
-    /// decides whether an operation authorizes withdrawal of the whole store.
-    pub(crate) fn empty(&mut self) -> Result<(), SaveError> {
-        // Even if only one image is readable, keep its generation watermark.
-        let _ = self.read_disk();
+    /// Publish an empty image before touching any pending image. Keep the
+    /// in-memory withdrawal in place if the write cannot be confirmed.
+    fn empty(&mut self, withdraw_all: impl FnOnce()) -> Result<Image, SaveError> {
+        // The preceding load captured the highest generation from each readable image.
         let empty = Image {
             highest_generation: self.highest_issued,
             ..Image::default()
         };
-        if let Err(error) = self.publish(&self.path, &empty, Step::Final) {
-            return Err(self.publish_error(error));
-        }
+        self.retry_empty = true;
+        let publication = self.publish(&self.path, &empty, Step::Final);
+        withdraw_all();
+        publication.map_err(|error| self.publish_error(error))?;
         self.needs_sync = true;
         self.clear_pending(Step::Cleanup)
             .map_err(|_| SaveError::Unconfirmed)?;
         self.recovery = None;
+        self.retry_empty = false;
         self.needs_sync = false;
-        Ok(())
+        Ok(empty)
     }
 
     fn read_disk(&mut self) -> Result<Disk, ReadError> {
@@ -198,21 +211,55 @@ impl Storage {
         {
             self.highest_issued = self.highest_issued.max(image.highest_generation);
         }
-        let floor = retry(|| read_floor(self.floor.path().expect("file floor")));
+        let floor = self.read_floor();
         // Report a newer writer even when another image is corrupt.
         if matches!(primary, Err(ReadError::Newer))
             || matches!(pending, Err(ReadError::Newer))
-            || floor == Err(ReadError::Newer)
+            || floor == Err(floor::ReadFloorError::Newer)
         {
             return Err(ReadError::Newer);
         }
         let primary = primary?;
         let pending = pending?;
-        let floor_present = floor?;
+        let floor_present = floor.map_err(|_| ReadError::Invalid)?;
         if primary.is_none() && (pending.is_some() || floor_present) {
             return Err(ReadError::Invalid);
         }
         Ok(Disk { primary, pending })
+    }
+
+    fn read_floor(&self) -> Result<bool, floor::ReadFloorError> {
+        retry(|| floor::read(self.floor.path().expect("file floor")))
+    }
+
+    /// Only a save enabling changes can repair a floor, and only after the
+    /// empty primary and removal of the pending image are both durable.
+    fn repair_floor_after_empty(
+        &mut self,
+        request_live: impl Fn() -> bool,
+    ) -> Result<(), SaveError> {
+        match self.read_floor() {
+            Ok(_) => return Ok(()),
+            Err(floor::ReadFloorError::Invalid) => (),
+            Err(_) => return Err(SaveError::Unconfirmed),
+        }
+        if !request_live() {
+            return Err(SaveError::Unconfirmed);
+        }
+        let path = self.floor.path().expect("file floor");
+        self.check_fault(Step::RepairFloor, Phase::Before)
+            .map_err(|_| SaveError::Unconfirmed)?;
+        let result = replace_atomically(path, &floor::current_bytes(), |_| {
+            self.sync(Step::RepairFloor)
+        });
+        if result.is_err() {
+            self.needs_sync = true;
+            return Err(SaveError::Unconfirmed);
+        }
+        if self.read_floor() != Ok(true) {
+            return Err(SaveError::Unconfirmed);
+        }
+        Ok(())
     }
 
     fn recover(&self, image: &Image, pending_present: bool) -> Result<(), ()> {
@@ -282,7 +329,7 @@ fn unreadable(error: ReadError) -> Snapshot {
     }
 }
 
-fn retry<T>(read: impl Fn() -> Result<T, ReadError>) -> Result<T, ReadError> {
+fn retry<T, E>(read: impl Fn() -> Result<T, E>) -> Result<T, E> {
     read().or_else(|_| read())
 }
 
@@ -290,38 +337,23 @@ fn read_optional<T>(
     path: &Path,
     decode: impl FnOnce(&[u8]) -> Result<T, ReadError>,
 ) -> Result<Option<T>, ReadError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => (),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        _ => return Err(ReadError::Invalid),
-    }
-    let bytes = fs::read(path).map_err(|_| ReadError::Invalid)?;
-    decode(&bytes).map(Some)
+    read_bytes(path)
+        .map_err(|_| ReadError::Invalid)?
+        .map(|bytes| decode(&bytes))
+        .transpose()
 }
 
-fn read_floor(path: &Path) -> Result<bool, ReadError> {
-    let floor = read_optional(path, |bytes| {
-        // The general floor decoder accepts maps; check member uniqueness
-        // before any entry is allowed to stand for a missing store.
-        parse_json_with_unique_members(bytes).map_err(|_| ReadError::Invalid)?;
-        format_floor::decode_floors(path, bytes).map_err(|error| match error {
-            FloorError::NewerWriter { .. } => ReadError::Newer,
-            _ => ReadError::Invalid,
-        })
-    })?;
-    let Some(floor) = floor else {
-        return Ok(false);
-    };
-    if floor
-        .iter()
-        .any(|(name, version)| name != FORMAT.name || *version > FORMAT.version)
-    {
-        return Err(ReadError::Newer);
+fn read_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => (),
+        Ok(_) => return Err(io::Error::other("store path is not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     }
-    match floor.get(FORMAT.name) {
-        Some(0) => Err(ReadError::Invalid),
-        Some(_) => Ok(true),
-        None => Ok(false),
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -336,6 +368,7 @@ enum Step {
     Rearm,
     Recovery,
     RecoveryCleanup,
+    RepairFloor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
