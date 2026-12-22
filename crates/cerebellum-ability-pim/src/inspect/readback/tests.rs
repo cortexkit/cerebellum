@@ -297,6 +297,7 @@ fn event() -> EventDetails {
         structured_location: Some(StructuredLocationReading {
             title: Some("Room".into()),
             radius: 5.0,
+            coordinates: Some((41.5, 29.25)),
         }),
     }
 }

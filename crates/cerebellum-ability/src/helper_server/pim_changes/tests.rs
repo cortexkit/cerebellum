@@ -119,3 +119,77 @@ fn inspection_requires_explicit_facts_and_typed_values() {
     assert!(serde_json::from_value::<ItemValues>(values).is_err());
     assert!(serde_json::from_value::<WholeSecondMs>(json!(1001)).is_err());
 }
+
+#[test]
+fn fresh_facts_that_forbid_the_change_are_refused_without_the_host() {
+    let (change, scope) = PimChangeRequest::from_frame(
+        &serde_json::to_vec(&json!({
+            "method": "inspect", "token": Token::Calendar, "op": "events.delete",
+            "args": {"calendar": "picked", "id": "event", "revision": "seen"},
+            "scope": {"calendar": ["picked"]}
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+    .decode()
+    .unwrap();
+    let good = json!({
+        "store": {"readable": [{"id": "picked", "resolution": {"unique": {
+            "source": "account", "kind": "calendar", "access": "write", "sharing": "unknown"
+        }}}]},
+        "place": {"name": "Calendar", "account": "", "name_unique": "yes"},
+        "subject": {"kind": "existing",
+            "fresh": {"place": "picked", "item": "event", "revision": "seen", "complete": "yes",
+                "details": {"events": {
+                    "recurring": "no", "role": "organizer", "invitees": "no", "span_kind": "timed"
+                }}},
+            "before": {"store": "event", "values": {
+                "title": "Event", "notes": "", "location": "", "map_place": false,
+                "span": {"kind": "timed", "start_ms": 1000, "end_ms": 2000},
+                "original_start_ms": 1000, "invitees": [], "alerts": []
+            }}
+        }
+    });
+    let check = |facts: &Value| {
+        check_inspection(
+            &change,
+            &scope,
+            &serde_json::from_value(facts.clone()).unwrap(),
+        )
+        .err()
+    };
+    assert_eq!(check(&good), None);
+
+    let event = "/subject/fresh/details/events";
+    for (pointer, value, code) in [
+        (
+            "/store/readable/0/resolution/unique/access",
+            "read_only",
+            ChangeRefusal::PlaceUnavailable,
+        ),
+        (
+            &format!("{event}/recurring"),
+            "yes",
+            ChangeRefusal::ItemRecurring,
+        ),
+        (
+            &format!("{event}/role"),
+            "invitee",
+            ChangeRefusal::NotOrganizer,
+        ),
+        (
+            &format!("{event}/invitees"),
+            "unknown",
+            ChangeRefusal::ItemUnverifiable,
+        ),
+        (
+            "/subject/fresh/revision",
+            "newer",
+            ChangeRefusal::ItemChanged,
+        ),
+    ] {
+        let mut facts = good.clone();
+        *facts.pointer_mut(pointer).unwrap() = json!(value);
+        assert_eq!(check(&facts), Some(code), "{pointer}");
+    }
+}

@@ -2,7 +2,8 @@
 //! used by the PIM and Full Disk Access helpers.
 //! An organizer reply is the `value` in `helper_server::Reply::Result`; the
 //! framing limit applies to the whole envelope. Transport and dispatcher errors
-//! still use `helper_server::Reply::Error`.
+//! still use `helper_server::Reply::Error`, except that an `apply` which already
+//! reached the store worker and wasn't answered in time is `ApplyReply::Unknown`.
 
 mod expected;
 mod values;
@@ -11,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::{
-    changes::{self, target, Change},
+    changes::{self, target, Change, Refuse},
     package::parse_json_with_unique_members,
     scope::{validate_scope, BoundScope},
     Token,
@@ -192,6 +193,50 @@ pub enum ChangeRefusal {
     ContentWouldBeLost,
     HelperUnavailable,
     NotSaved,
+}
+
+/// Refuse facts the helper just read when they don't permit the change: a
+/// recurring item, someone else's event, a read-only place, or a contact that
+/// is also in an unpicked group. The host already decided this from approved
+/// facts; the helper repeats it so that a save never depends on the host alone.
+pub fn check_inspection(
+    change: &Change,
+    scope: &BoundScope,
+    inspection: &Inspection,
+) -> Result<(), ChangeRefusal> {
+    let subject = match &inspection.subject {
+        InspectedSubject::Existing { fresh, .. } => target::FreshSubject::Existing(fresh),
+        InspectedSubject::Create { destination } => target::FreshSubject::Create(destination),
+    };
+    target::check_fresh_facts(change, scope.ids(), &inspection.store, subject)
+        .map_err(ChangeRefusal::from)
+}
+
+impl From<Refuse> for ChangeRefusal {
+    fn from(refuse: Refuse) -> Self {
+        match refuse {
+            Refuse::Place | Refuse::Projection => Self::PlaceUnavailable,
+            Refuse::StaleRead | Refuse::Diverged => Self::ItemChanged,
+            Refuse::IncompleteTarget | Refuse::Sharing => Self::ItemUnverifiable,
+            Refuse::Recurring => Self::ItemRecurring,
+            Refuse::Role => Self::NotOrganizer,
+            Refuse::SpanKind | Refuse::DueKind => Self::KindMismatch,
+            Refuse::Membership | Refuse::LinkedContact => Self::ContactOutOfScope,
+            Refuse::Preservation | Refuse::PostalFacts => Self::ContentWouldBeLost,
+            // The helper knows no grants, approvals or standing rules, and
+            // serves no notes, so its checks never report these.
+            Refuse::Grant
+            | Refuse::Locked
+            | Refuse::Ambiguous
+            | Refuse::LookupChanged
+            | Refuse::ModeMismatch
+            | Refuse::ContextMismatch
+            | Refuse::Expired
+            | Refuse::NotLive
+            | Refuse::Declined
+            | Refuse::AlwaysNotOfferable => Self::InvalidRequest,
+        }
+    }
 }
 
 #[cfg(test)]

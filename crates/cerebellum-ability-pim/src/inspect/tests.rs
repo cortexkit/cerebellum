@@ -334,6 +334,26 @@ fn contact_details() -> ContactDetails {
     }
 }
 
+fn resolve_source(
+    fixture: &ContactFixture,
+    change: &Change,
+    scope: &BoundScope,
+    unified: impl FnOnce(&str) -> Option<String>,
+) -> InspectResult<Resolved<contacts::ContactTarget<()>>> {
+    contacts::resolve_source(fixture, change, scope, unified, |id| {
+        Some((fixture.details(&[id]).ok()?.pop()?, ()))
+    })
+}
+
+fn inspect_source(
+    fixture: &ContactFixture,
+    change: &Change,
+    scope: &BoundScope,
+    unified: impl FnOnce(&str) -> Option<String>,
+) -> InspectResult<Inspection> {
+    resolve_source(fixture, change, scope, unified).map(|resolved| resolved.inspection)
+}
+
 fn contact_scope() -> BoundScope {
     validate_scope(Token::Contacts, &json!({"group": ["g:picked"]})).unwrap()
 }
@@ -347,7 +367,7 @@ fn contact_outside_requested_pick_is_not_found_before_any_content_fetch() {
     )
     .unwrap();
     let fixture = ContactFixture::new(false);
-    let refused = contacts::inspect_source(&fixture, &change, &contact_scope(), |_| {
+    let refused = inspect_source(&fixture, &change, &contact_scope(), |_| {
         panic!("unscoped linkage lookup")
     });
     assert_eq!(refused.err(), Some(ChangeRefusal::ItemNotFound));
@@ -364,7 +384,7 @@ fn contact_only_exposes_unpicked_memberships_as_ids_and_facts() {
     )
     .unwrap();
     let fixture = ContactFixture::new(true);
-    let inspect = contacts::inspect_source(&fixture, &change, &contact_scope(), |_| {
+    let inspect = inspect_source(&fixture, &change, &contact_scope(), |_| {
         Some("unified-id".into())
     })
     .unwrap();
@@ -413,13 +433,18 @@ fn create_projects_group_and_account_without_fetching_any_item() {
     )
     .unwrap();
     let fixture = ContactFixture::new(false);
-    let wire = serde_json::to_value(
-        contacts::inspect_source(&fixture, &change, &contact_scope(), |_| {
-            panic!("create has no contact to link")
-        })
-        .unwrap(),
-    )
+    let resolved = resolve_source(&fixture, &change, &contact_scope(), |_| {
+        panic!("create has no contact to link")
+    })
     .unwrap();
+    // One save adds the contact to both.
+    assert!(matches!(
+        &resolved.target,
+        contacts::ContactTarget::New { account, group: Some(group) }
+            if account == "home" && group == "picked"
+    ));
+    assert!(resolved.before.is_none());
+    let wire = serde_json::to_value(resolved.inspection).unwrap();
     assert_eq!(
         wire["subject"],
         json!({"kind": "create", "destination": {"contacts": {

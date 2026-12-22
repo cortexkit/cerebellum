@@ -368,7 +368,67 @@ impl ValidatedTarget {
 /// Only affected places are included in the resulting comparison snapshot.
 pub fn validate(change: &Change, facts: &TargetFacts) -> Result<ValidatedTarget, Refuse> {
     let (generation, picks) = check_grant(change, facts)?;
-    let TargetStore::Readable(places) = &facts.store else {
+    let (places, request) = check_place(change, picks, &facts.store)?;
+
+    let (standing_eligible, contact) = if change.operation().is_create() {
+        let Subject::Create(destination) = &facts.subject else {
+            return Err(Refuse::Projection);
+        };
+        (true, check_destination(change, request.kind, destination)?)
+    } else {
+        check_existing(change, request.kind, facts, generation)?
+    };
+    let (affected_places, sharing) = bind_places(change, picks, places, request, contact)?;
+
+    let mut subject = facts.subject.clone();
+    subject.canonicalize_memberships();
+    Ok(ValidatedTarget {
+        caller: facts.caller.clone(),
+        generation,
+        place: change.place().to_owned(),
+        affected_places,
+        sharing,
+        subject,
+        standing_eligible,
+    })
+}
+
+/// The facts one store supplies about the subject of a change, without the
+/// host's record of what the caller read.
+pub(crate) enum FreshSubject<'a> {
+    Existing(&'a FreshTarget),
+    Create(&'a Destination),
+}
+
+/// Apply the place and item rules of [`validate`] to facts that were just read
+/// from the store. The process that calls this does not know the caller or the
+/// grant, so passing says only that the target can be changed, not that anyone
+/// may change it.
+pub(crate) fn check_fresh_facts(
+    change: &Change,
+    picks: &BTreeSet<String>,
+    store: &TargetStore,
+    subject: FreshSubject<'_>,
+) -> Result<(), Refuse> {
+    let (places, request) = check_place(change, picks, store)?;
+    let contact = match (subject, change.existing()) {
+        (FreshSubject::Create(destination), None) => {
+            check_destination(change, request.kind, destination)?
+        }
+        (FreshSubject::Existing(fresh), Some(_)) => {
+            check_fresh(change, request.kind, fresh, KnownBool::Yes)?.1
+        }
+        _ => return Err(Refuse::Projection),
+    };
+    bind_places(change, picks, places, request, contact).map(|_| ())
+}
+
+fn check_place<'a>(
+    change: &Change,
+    picks: &BTreeSet<String>,
+    store: &'a TargetStore,
+) -> Result<(&'a [PlaceFact], &'a ResolvedPlace), Refuse> {
+    let TargetStore::Readable(places) = store else {
         return Err(Refuse::Place);
     };
     let request = resolve(places, change.place(), Refuse::Place)?;
@@ -385,16 +445,16 @@ pub fn validate(change: &Change, facts: &TargetFacts) -> Result<ValidatedTarget,
     {
         return Err(Refuse::Place);
     }
+    Ok((places, request))
+}
 
-    let (standing_eligible, contact) = if change.operation().is_create() {
-        (
-            true,
-            check_destination(change, request.kind, &facts.subject)?,
-        )
-    } else {
-        check_existing(change, request.kind, facts, generation)?
-    };
-
+fn bind_places(
+    change: &Change,
+    picks: &BTreeSet<String>,
+    places: &[PlaceFact],
+    request: &ResolvedPlace,
+    contact: Option<&ContactLocation>,
+) -> Result<(BTreeMap<String, BoundPlace>, SharingBinding), Refuse> {
     let mut affected_places = BTreeMap::new();
     let mut sharing = BTreeMap::new();
     let mut bind = |id: &str, place: &ResolvedPlace| {
@@ -443,18 +503,7 @@ pub fn validate(change: &Change, facts: &TargetFacts) -> Result<ValidatedTarget,
             bind(&member.id, group)?;
         }
     }
-
-    let mut subject = facts.subject.clone();
-    subject.canonicalize_memberships();
-    Ok(ValidatedTarget {
-        caller: facts.caller.clone(),
-        generation,
-        place: change.place().to_owned(),
-        affected_places,
-        sharing,
-        subject,
-        standing_eligible,
-    })
+    Ok((affected_places, sharing))
 }
 
 fn present(value: &str) -> bool {
@@ -522,11 +571,8 @@ fn permits_write(place: &ResolvedPlace) -> bool {
 fn check_destination<'a>(
     change: &Change,
     kind: ResolvedPlaceKind,
-    subject: &'a Subject,
+    destination: &'a Destination,
 ) -> Result<Option<&'a ContactLocation>, Refuse> {
-    let Subject::Create(destination) = subject else {
-        return Err(Refuse::Projection);
-    };
     match (change.ability(), destination) {
         (Ability::Reminders, Destination::Reminders) | (Ability::Notes, Destination::Notes) => {
             Ok(None)
@@ -586,13 +632,23 @@ fn check_existing<'a>(
         return Err(Refuse::StaleRead);
     }
     let fresh = fresh.as_ref().ok_or(Refuse::IncompleteTarget)?;
+    check_fresh(change, kind, fresh, read.untruncated)
+}
+
+fn check_fresh<'a>(
+    change: &Change,
+    kind: ResolvedPlaceKind,
+    fresh: &'a FreshTarget,
+    read_untruncated: KnownBool,
+) -> Result<(bool, Option<&'a ContactLocation>), Refuse> {
+    let selection = change.existing().ok_or(Refuse::StaleRead)?;
     if fresh.place != change.place()
         || fresh.item != selection.id
         || fresh.revision != selection.revision
     {
         return Err(Refuse::StaleRead);
     }
-    if fresh.complete != KnownBool::Yes || read.untruncated != KnownBool::Yes {
+    if fresh.complete != KnownBool::Yes || read_untruncated != KnownBool::Yes {
         return Err(Refuse::IncompleteTarget);
     }
 

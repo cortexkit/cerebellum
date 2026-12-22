@@ -17,8 +17,13 @@ mod details;
 #[cfg(all(feature = "organizer-readings", organizer_changes_reviewed))]
 pub use details::{
     AlertReading, CalendarDetails, EventDetails, EventOccurrence, ParticipantReading,
-    ReminderDetails, StructuredLocationReading,
+    ReminderDetails, ReminderItem, StructuredLocationReading,
 };
+
+#[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
+mod changes;
+#[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
+pub use changes::{EventSpanWrite, EventWrite, ReminderWrite};
 
 /// Foundation's distant date sentinels, as Unix seconds.
 pub fn event_date_bounds() -> (f64, f64) {
