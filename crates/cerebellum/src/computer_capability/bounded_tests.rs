@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cerebellum_computer::app_state::person::OwnInputLedger;
+use cerebellum_computer::dispatch::DispatchError;
 use cerebellum_computer::platform::{
     HeldStateDisposition, ProcessGrant, SyntheticAction, SyntheticKey, SyntheticKeyModifiers,
     SyntheticPoint,
@@ -16,7 +17,9 @@ use serde_json::json;
 use subc_protocol::{Frame, FrameType};
 
 use super::held_input::{self, HeldInput, HeldPress};
+use super::keystrokes;
 use super::quarantine::{self, CallWork, ExecutionQuarantine};
+use super::{settle_held_input, synthetic_wire_envelope};
 use crate::blocking_permits::PermitPool;
 use crate::{HeldState, TerminalArbiter, TerminalCause};
 
@@ -287,6 +290,40 @@ fn a_partial_release_by_a_later_call_confirms_nothing() {
         std::mem::replace(&mut first, false)
     }));
     assert!(held.unconfirmed());
+}
+
+#[test]
+fn a_key_that_may_be_down_is_booked_when_the_journal_fails_with_it() {
+    for (held_state, releases, booked) in [
+        (HeldStateDisposition::NoneHeld, None, false),
+        (
+            HeldStateDisposition::Released { posts_returned: 1 },
+            None,
+            false,
+        ),
+        (HeldStateDisposition::Unknown, Some(true), false),
+        (HeldStateDisposition::Unknown, Some(false), true),
+    ] {
+        let held = Arc::new(HeldInput::default());
+        let session = HeldPress::for_session(&grant(42, EDITOR), &chord()).unwrap();
+        let settled = settle_held_input(
+            Some(held.begin_send(session, Some(terminal()))),
+            &Err::<(), _>(DispatchError::AuditUnavailable { held_state }),
+            &|| UnreachableDriver { release: releases },
+            None,
+        );
+        assert_eq!(held.unconfirmed(), booked, "{held_state:?}");
+        assert_eq!(matches!(settled, Some(HeldState::Unknown)), booked);
+    }
+    // The reply is the one for a failed journal, and leaves open whether the
+    // keys arrived.
+    let error = DispatchError::AuditUnavailable {
+        held_state: HeldStateDisposition::Unknown,
+    };
+    assert_eq!(keystrokes::post_call_made(&error, None), None);
+    let reply = synthetic_wire_envelope(keystrokes::dispatch_refusal_reply(&error, None));
+    assert_eq!(reply["outcome"], "audit_unavailable");
+    assert_eq!(reply["effect_status"], "effect_indeterminate");
 }
 
 #[test]

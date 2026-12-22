@@ -371,13 +371,10 @@ impl Drop for SendTicket {
 pub(crate) fn disposition_of<T>(
     result: &Result<T, cerebellum_computer::dispatch::DispatchError>,
 ) -> HeldStateDisposition {
-    use cerebellum_computer::dispatch::DispatchError;
     match result {
-        Err(DispatchError::Cancelled { held_state, .. })
-        | Err(DispatchError::SyntheticSequenceFailed { held_state, .. }) => *held_state,
-        // A sequence that returned posted each release with its press, and a
-        // refusal other than the two above stopped before any press.
-        Ok(_) | Err(_) => HeldStateDisposition::NoneHeld,
+        // A sequence that returned posted each release with its press.
+        Ok(_) => HeldStateDisposition::NoneHeld,
+        Err(error) => error.held_state(),
     }
 }
 

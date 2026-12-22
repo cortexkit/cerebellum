@@ -324,7 +324,7 @@ fn dispatch_refusals() -> Vec<DispatchError> {
         EffectObservationUnavailable,
         BackgroundUnsupportedTarget,
         Platform,
-        AuditUnavailable,
+        DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
     ]
 }
 

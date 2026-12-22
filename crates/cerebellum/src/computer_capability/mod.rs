@@ -2059,7 +2059,9 @@ where
                 );
                 let result = selection.select(source.as_ref(), &selection_grant, &mut journal);
                 if journal.finish().is_err() {
-                    return Err(synthetic_dispatch_refusal(&DispatchError::AuditUnavailable));
+                    return Err(synthetic_dispatch_refusal(
+                        &DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
+                    ));
                 }
                 result
             })
@@ -2080,7 +2082,9 @@ where
         let Some((mut token, request)) =
             audit_thread::reserve_actuation(token, identity.clone(), request, work.clone()).await
         else {
-            return unposted(synthetic_dispatch_refusal(&DispatchError::AuditUnavailable));
+            return unposted(synthetic_dispatch_refusal(
+                &DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
+            ));
         };
         let ticket = self.track_held_input(held_press, &work);
         // Whether a cancelled dispatch may say in the call's stop reply how
@@ -2190,7 +2194,7 @@ where
         let mut reply = match dispatched {
             Ok(report) => {
                 let Some(containment_rung) = report.containment.rung() else {
-                    return synthetic_dispatch_refusal(&DispatchError::AuditUnavailable);
+                    return synthetic_dispatch_refusal(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
                 };
                 // The rung alone cannot be acted on. Nine typed conditions
                 // reduce to global_none -- coordinate addressing, a

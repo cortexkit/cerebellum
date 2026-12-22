@@ -477,7 +477,7 @@ fn refusal_reply(refusal: &DispatchError) -> Value {
             "reason": "target_focus_mismatch",
             "remedy": NOT_FRONTMOST_REMEDY,
         }),
-        DispatchError::AuditUnavailable => json!({
+        DispatchError::AuditUnavailable { .. } => json!({
             "outcome": "audit_unavailable",
             "remedy": "the action's journal record could not be written; read the state to \
                        see whether anything happened before acting again",
@@ -1400,7 +1400,7 @@ where
         let Some((mut audit, request)) =
             audit_thread::reserve_actuation(audit, identity.clone(), request, work.clone()).await
         else {
-            return refusal_reply(&DispatchError::AuditUnavailable);
+            return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
         };
         let mode =
             super::app_use::call_mode().unwrap_or(cerebellum_core::config::AppUse::Background);
@@ -1417,7 +1417,7 @@ where
                         DispatchError::SyntheticUnavailable
                     };
                     if audit.release_unused(&refusal).is_err() {
-                        return refusal_reply(&DispatchError::AuditUnavailable);
+                        return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
                     }
                     return refusal_reply(&refusal);
                 }
@@ -1440,7 +1440,7 @@ where
                     _ => DispatchError::SyntheticUnavailable,
                 };
                 if audit.release_unused(&reason).is_err() {
-                    return refusal_reply(&DispatchError::AuditUnavailable);
+                    return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
                 }
                 super::fronting::not_fronted_reply(super::fronting::Fronting::stopped(
                     mode,
@@ -1522,7 +1522,7 @@ where
                             .release_unused(&DispatchError::DispatchStopped)
                             .is_err()
                         {
-                            return refusal_reply(&DispatchError::AuditUnavailable);
+                            return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
                         }
                         return super::held_input::held_input_unconfirmed_reply("takeover");
                     }
@@ -1608,7 +1608,7 @@ where
                     .release_unused(&DispatchError::SyntheticUnavailable)
                     .is_err()
                 {
-                    Err(DispatchError::AuditUnavailable)
+                    Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
                 } else {
                     Err(DispatchError::SyntheticUnavailable)
                 };
@@ -1627,7 +1627,7 @@ where
                         .release_unused(&DispatchError::SyntheticUnavailable)
                         .is_err()
                     {
-                        Err(DispatchError::AuditUnavailable)
+                        Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
                     } else {
                         Err(DispatchError::SyntheticUnavailable)
                     };
@@ -1658,7 +1658,7 @@ where
                         None,
                     );
                     return if audit.release_unused(&refusal).is_err() {
-                        Err(DispatchError::AuditUnavailable)
+                        Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
                     } else {
                         Err(refusal)
                     };
@@ -1892,7 +1892,7 @@ mod tests {
             DispatchError::IdentityVerificationUnavailable,
             DispatchError::EffectObservationUnavailable,
             DispatchError::Platform,
-            DispatchError::AuditUnavailable,
+            DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
         ];
         for error in &errors {
             let reply = refusal_reply(error);
