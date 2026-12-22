@@ -14,6 +14,8 @@ use subc_protocol::{
     scope::{ParentState, ScopeParent},
 };
 
+mod resend;
+
 const NAME: &str = "mail_address_new";
 const FLOW: u16 = CHANNEL + 5;
 const DESCRIPTION: &str = "Whether new mail arrived for the address you chose for this Fonso, without its sender, subject or text.";
@@ -695,32 +697,4 @@ async fn an_invalid_input_is_refused_without_repeating_it() {
         .await;
     assert_eq!(longest["count"], 0, "{longest}");
     assert_eq!(longest["reset"], true);
-}
-
-#[tokio::test]
-async fn a_resend_never_repeats_a_count_or_runs_again() {
-    let Some(rig) = automation().await else {
-        return;
-    };
-    let reply = rig.ask(json!({}), Some(KEY)).await;
-    assert_eq!(reply["address"], ADDRESS);
-    let asked = rig.mail.questions();
-    let record = rig.flow_record();
-    assert_eq!(record.state, CallState::Replied);
-    assert!(record.reply.is_none());
-    let resend = json!({"name": NAME, "arguments": {}, "call_key": KEY});
-    let (ty, resent) = send(&rig.f, FLOW, &resend).await;
-    assert_eq!(ty, FrameType::Error, "{resent}");
-    assert_eq!(resent["code"], "call_result_not_retained");
-    assert_eq!(rig.mail.questions(), asked);
-    let stored = String::from_utf8(rig.records.contents().unwrap()).unwrap();
-    assert!(!stored.contains("example.com"), "{stored}");
-    assert!(!stored.contains(reply["cursor"].as_str().unwrap()));
-
-    // Being off says nothing private, so that answer is kept like a refusal.
-    change(&rig.grants(), None);
-    let key = Some("mail-check-key");
-    assert_eq!(rig.ask(json!({}), key).await, off());
-    assert_eq!(rig.ask(json!({}), key).await, off());
-    assert_eq!(rig.journaled().await.len(), 2, "the resend didn't run");
 }

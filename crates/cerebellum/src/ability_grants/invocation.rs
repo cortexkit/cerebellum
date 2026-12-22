@@ -107,6 +107,10 @@ impl InvocationGuard {
         &self.pair.agent_id
     }
 
+    pub(crate) fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
     /// When the person saved the row this call runs under.
     pub(crate) fn granted_at_ms(&self) -> u64 {
         self.granted_at_ms

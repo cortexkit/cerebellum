@@ -591,7 +591,7 @@ async fn dispatch_keyed_tool_request(
         } else {
             call_records::CallScope::Recorded(scope)
         };
-        let agent = if ability_tool {
+        let agent = if crate::ability_use::runs_under_grant(name) {
             crate::ability_use::agent(&facts)
         } else {
             facts
@@ -701,6 +701,21 @@ async fn dispatch_keyed_tool_request(
         Begin::AbilityReplay(reply, kept) => {
             let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
             if let Some(body) = reply.result() {
+                if name == Some(mail_address::tool::NAME) {
+                    return match mail_address::tool::replay(planes, agent, &body, kept.as_ref()) {
+                        Ok(Some(result)) => {
+                            send_tool_response(writer, ver, channel, epoch, corr, result).await
+                        }
+                        Ok(None) => {
+                            send_not_retained(writer, (ver, channel, epoch, corr), reply.outcome())
+                                .await
+                        }
+                        Err(error) => {
+                            tool_provider::send_error(error, (ver, channel, epoch, corr), writer)
+                                .await
+                        }
+                    };
+                }
                 let result =
                     match crate::ability_use::check_replay(planes, agent, &body, kept.as_ref())
                         .await

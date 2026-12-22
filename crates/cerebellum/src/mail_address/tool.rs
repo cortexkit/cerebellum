@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use subc_protocol::{
     call_mode::CallMode,
     manifest::{ExecutionMode, Tool},
-    Frame,
+    ErrorBody, Frame,
 };
 use tokio::{
     sync::mpsc,
@@ -25,7 +25,7 @@ use crate::{
     ability_catalog::reconcile::retryable_error,
     ability_grants::{turn_on::AbilityVersion, GuardRefusal, InvocationGuard, StoreError},
     ability_runtime::{refusal, Failure},
-    ability_use,
+    ability_use::{self, KeptGrant},
     journal::JournalError,
     management_dispatch::ability_access::resolve_local,
     AcceptedBindFacts, ModuleError, Planes, TerminalArbiter,
@@ -147,6 +147,15 @@ pub(crate) async fn handle(
         Some(Err(changed)) => Err(ended(changed)),
         _ => result,
     };
+    // Kept with a refusal too: once the permission changes, a resend of any
+    // reply that was given under it answers that the address is off.
+    if let (Some(permission), Some(key)) = (&permission, crate::call_context::current_call_key()) {
+        planes.calls.bind_ability_grant(
+            crate::journal::call_records::principal_label(facts.principal.as_ref()),
+            key,
+            KeptGrant::new(MAIL_ADDRESS, permission.stamp()),
+        );
+    }
     let reply = match result {
         Ok(new) if recorded.is_ok() => serde_json::to_value(new).map_err(ModuleError::Json)?,
         Ok(_) => json!({"outcome": "journal_unavailable"}),
@@ -162,6 +171,28 @@ pub(crate) async fn handle(
         }
     };
     crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
+}
+
+/// What a resend with the call key of a finished check gets from its held
+/// reply. `None` when that reply may not leave again.
+///
+/// A count, a cursor and the address leave only while the permission they were
+/// found under is still in force. A successful reply doesn't name its ability,
+/// so without a kept grant nothing says which permission that was.
+pub(crate) fn replay(
+    planes: &Planes,
+    agent: &str,
+    held: &Value,
+    kept: Option<&KeptGrant>,
+) -> Result<Option<Value>, ErrorBody> {
+    let result = held.get("structuredContent").unwrap_or(held);
+    let refusal = match kept.map(|kept| kept.still_covers(planes, agent)) {
+        None if result.get("outcome").is_none() => return Ok(None),
+        None | Some(Ok(true)) => return Ok(Some(result.clone())),
+        Some(Ok(false)) => off(),
+        Some(Err(error)) => error.into(),
+    };
+    ability_use::replay_refusal(refusal).map(Some)
 }
 
 struct Call<'a> {
@@ -189,14 +220,6 @@ impl Call<'_> {
             return Err(refusal("internal_error"));
         };
         let address = guard.reach().mail_address().map_err(|_| off())?;
-        // Nothing checks the permission again before a resend, so a reply that
-        // names the address must not be kept for one. Refusals name nothing.
-        if let Some(key) = crate::call_context::current_call_key() {
-            self.planes.calls.never_hold_success(
-                crate::journal::call_records::principal_label(self.facts.principal.as_ref()),
-                key,
-            );
-        }
         *permission = Some(Arc::clone(&guard));
         let reader = Reader {
             worker,

@@ -936,8 +936,12 @@ pub(crate) enum ReplayAction {
 }
 
 impl ReplayTool {
-    fn is_ability(&self) -> bool {
-        self.name.as_deref() == Some(crate::flat_tools::ABILITY_USE)
+    fn runs_under_grant(&self) -> bool {
+        crate::ability_use::runs_under_grant(self.name.as_deref())
+    }
+
+    fn is_mail_notice(&self) -> bool {
+        self.name.as_deref() == Some(crate::mail_address::tool::NAME)
     }
 }
 
@@ -1041,7 +1045,7 @@ impl Entry {
             reply: (!self
                 .replay_tool
                 .as_ref()
-                .is_some_and(ReplayTool::is_ability))
+                .is_some_and(ReplayTool::runs_under_grant))
             .then(|| self.reply.clone())
             .flatten(),
         }
@@ -1152,7 +1156,7 @@ impl CallRecords {
             if entry
                 .replay_tool
                 .as_ref()
-                .is_some_and(ReplayTool::is_ability)
+                .is_some_and(ReplayTool::runs_under_grant)
                 && entry.record.state == CallState::Started
             {
                 entry.ability_grant = Some(grant);
@@ -1603,7 +1607,7 @@ impl CallRecords {
                         && entry.reply.as_ref().is_none_or(|reply| {
                             caller.name.is_some()
                                 && reply.action().is_some()
-                                && (!caller.is_ability() || caller.agent.is_some())
+                                && (!caller.runs_under_grant() || caller.agent.is_some())
                         })
                 }
                 // A reopened record can report that no body is retained, but
@@ -1625,7 +1629,11 @@ impl CallRecords {
                 | CallState::Refused
                 | CallState::Asked
                 | CallState::Unknown => match &entry.reply {
-                    Some(reply) if replay_tool.as_ref().is_some_and(ReplayTool::is_ability) => {
+                    Some(reply)
+                        if replay_tool
+                            .as_ref()
+                            .is_some_and(ReplayTool::runs_under_grant) =>
+                    {
                         Begin::AbilityReplay(reply.clone(), entry.ability_grant.clone())
                     }
                     Some(reply) => Begin::Replay(reply.clone()),
@@ -1716,11 +1724,19 @@ impl CallRecords {
                 .and_then(|held| held.consent.clone());
         }
         // Every refusal and every error names an outcome.
-        if entry.success_unheld && settlement.outcome.is_none() {
+        let unheld_success = entry.success_unheld && settlement.outcome.is_none();
+        if unheld_success {
             settlement.reply = None;
-            // A read leaves no evidence of having acted, which counts as
-            // "unknown" otherwise, and a resend would hear that the call may
-            // never have run. But it did run and reply.
+        }
+        // A read leaves no evidence of having acted, which counts as "unknown"
+        // otherwise. Once its reply is no longer held, a resend would hear that
+        // the call may never have run. But it did run and reply.
+        let answered_notice = settlement.state == CallState::Unknown
+            && entry
+                .replay_tool
+                .as_ref()
+                .is_some_and(ReplayTool::is_mail_notice);
+        if unheld_success || answered_notice {
             settlement.state = CallState::Replied;
             settlement.refusal_reason = None;
         }
