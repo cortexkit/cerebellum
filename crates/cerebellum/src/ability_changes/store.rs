@@ -4,11 +4,12 @@ use std::sync::{Mutex, MutexGuard};
 use super::{Image, SaveError, Snapshot, Storage};
 
 pub(crate) mod mutations;
+pub(crate) mod withdrawals;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) struct Store(Mutex<Storage>);
+pub(crate) struct Store(Mutex<Storage>, withdrawals::Registry);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StoreState {
@@ -32,17 +33,20 @@ pub(crate) enum SettingsSaveError {
 }
 
 /// A loaded store held across synchronous commit checks and writes. Drop the
-/// guard before a confirmation or a wait for a handed-off change to finish.
+/// guard before a confirmation. After a withdrawal, end with `into_drain` and
+/// wait for the changes it returns before confirming.
 pub(crate) struct LockedStore<'a, Live> {
     storage: MutexGuard<'a, Storage>,
     snapshot: Snapshot,
     request_live: Live,
     emptied: bool,
+    registry: &'a withdrawals::Registry,
+    drain: withdrawals::Drain,
 }
 
 impl Store {
     pub(crate) fn open(data_home: &Path) -> Self {
-        let store = Self(Mutex::new(Storage::new(data_home)));
+        let store = Self(Mutex::new(Storage::new(data_home)), Default::default());
         // Finish interrupted work even if nobody opens Settings. Every use
         // loads again; a failure here does not permanently close the store.
         drop(store.load(|| true));
@@ -63,6 +67,8 @@ impl Store {
             snapshot,
             request_live,
             emptied: false,
+            registry: &self.1,
+            drain: Default::default(),
         })
     }
 }
@@ -133,12 +139,18 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
     }
 
     /// Withdraw every opt-in and rule, then let later uses reload the empty
-    /// store. The callback voids in-memory state and captures handoffs while
-    /// this lock is held, even if the withdrawal cannot be confirmed.
+    /// store. This refuses every waiting attempt and captures every handoff.
+    /// The callback voids any other in-memory state. Both happen while this
+    /// lock is held, even if the withdrawal cannot be confirmed.
     pub(crate) fn empty(&mut self, withdraw_all: impl FnOnce()) -> Result<(), SaveError> {
         if !(self.request_live)() {
             return Err(SaveError::Unavailable);
         }
+        let (registry, drain) = (self.registry, &mut self.drain);
+        let withdraw_all = || {
+            registry.withdraw(withdrawals::Scope::All, drain);
+            withdraw_all();
+        };
         let result = self.storage.empty(withdraw_all).map(|_| ());
         if result.is_ok() {
             self.emptied = true;

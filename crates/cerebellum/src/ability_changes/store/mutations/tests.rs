@@ -6,7 +6,7 @@ use cerebellum_ability::changes::{Ability, Operation};
 use cortexkit_test_support::ScratchDir;
 use serde_json::json;
 
-use super::super::Store;
+use super::super::{withdrawals::AttemptRefusal, Store};
 use super::*;
 use crate::ability_changes::{Phase, Step, Storage};
 use crate::ability_grants::AbilityGrants;
@@ -215,6 +215,8 @@ fn a_failed_batch_withdrawal_fences_its_pairs_and_never_replaces_the_grants() {
             40,
         )
         .unwrap();
+    let begin = |grant| locked.begin_attempt(grant).unwrap().unwrap();
+    let (edit, other_edit) = (begin(&calendar), begin(&contacts));
     drop(locked);
 
     store.0.lock().unwrap().fault = Some((Step::Pending, Phase::Before));
@@ -242,6 +244,17 @@ fn a_failed_batch_withdrawal_fences_its_pairs_and_never_replaces_the_grants() {
         Err(SaveError::Unavailable)
     ));
     assert!(locked.live_opt_in(&contacts).unwrap().is_some());
+    // The withdrawal wasn't saved, but it still refuses what had started.
+    assert_eq!(
+        locked.recheck_attempt(&edit, Some(&calendar)),
+        Err(AttemptRefusal::Withdrawn)
+    );
+    assert!(locked.begin_attempt(&calendar).is_err());
+    assert_eq!(locked.recheck_attempt(&other_edit, Some(&contacts)), Ok(()));
+    assert_eq!(
+        locked.recheck_attempt(&other_edit, None),
+        Err(AttemptRefusal::Withdrawn)
+    );
     let batch = [CALENDAR_PAIR, (AGENT, StoredAbility::Contacts)];
     // Simulate a crash after the withdrawal, before the grant save completes.
     let disk = Storage::new(&home);

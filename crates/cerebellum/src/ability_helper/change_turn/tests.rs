@@ -30,6 +30,8 @@ use crate::{
     terminal_arbiter::TerminalCause,
 };
 
+mod withdrawals;
+
 const CALL: Duration = Duration::from_secs(60);
 
 /// What the fake helper does with an `apply`.

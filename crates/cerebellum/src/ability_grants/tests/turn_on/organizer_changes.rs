@@ -16,6 +16,13 @@ async fn answered_access_card_replaces_the_grant_only_after_withdrawing_its_opt_
             .unwrap()
             .enable_grants(&[&previous], 10)
             .unwrap();
+        // A change that waits for its own card when this one is answered.
+        let waiting = changes
+            .load(|| true)
+            .unwrap()
+            .begin_attempt(&previous)
+            .unwrap()
+            .unwrap();
         let changes_path = module_directory(&home.0)
             .join(ABILITY_CHANGES_TREE)
             .join("ability-changes.json");
@@ -74,6 +81,9 @@ async fn answered_access_card_replaces_the_grant_only_after_withdrawing_its_opt_
             assert_eq!(seen.lock().unwrap().len(), 1);
             let loaded = changes.load(|| true).unwrap();
             assert!(loaded.image().unwrap().opt_ins.is_empty());
+            drop(loaded);
+            let withdrawn = tokio::time::timeout(Duration::ZERO, waiting.withdrawn());
+            assert!(withdrawn.await.is_ok());
         }
     }
 }

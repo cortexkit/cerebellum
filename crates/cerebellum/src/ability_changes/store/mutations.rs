@@ -2,7 +2,7 @@ use cerebellum_ability::changes::approval::{RuleKey, SaveExpectation};
 use cerebellum_ability::changes::target::GrantGeneration;
 use sha2::{Digest, Sha256};
 
-use super::{LockedStore, SaveError, StoreState};
+use super::{withdrawals::Scope, LockedStore, SaveError, StoreState};
 use crate::ability_changes::image::{Labels, OptIn, Rule, StoredAbility, StoredKey};
 use crate::ability_grants::GrantRow;
 
@@ -85,6 +85,9 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
     /// Replacements need a durable withdrawal before the grant write; a
     /// revocation proceeds even if the old opt-in could not be removed from
     /// disk, because removing the grant makes that opt-in unusable.
+    ///
+    /// Both refuse the waiting attempts of these pairs and capture their
+    /// handoffs for `into_drain`. `void` drops any other in-memory state.
     pub(crate) fn with_grant_mutation<T>(
         &mut self,
         pairs: &[(&str, StoredAbility)],
@@ -121,6 +124,7 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
                 .owed_withdrawals
                 .insert((agent.into(), ability));
         }
+        self.registry.withdraw(Scope::Pairs(pairs), &mut self.drain);
         void();
         if self.state() != StoreState::Fresh {
             let mut next = self.image().ok_or(SaveError::Unavailable)?.clone();
@@ -227,14 +231,20 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         Ok(row)
     }
 
-    /// Remove only the named row, never a later rule for the same key. The
-    /// callback captures affected attempts and handoffs before unlocking.
+    /// Remove only the named row, never a later rule for the same key. This
+    /// refuses the waiting attempts that rely on it and captures their handoffs
+    /// for `into_drain`, also when the row was already removed but a change it
+    /// allowed is still running. The callback sees the row before it is removed.
     pub(crate) fn remove_rule(
         &mut self,
         id: &str,
         withdraw: impl FnOnce(&Rule),
     ) -> Result<bool, SaveError> {
-        if self.state() == StoreState::Fresh && (self.request_live)() {
+        if !(self.request_live)() {
+            return Err(SaveError::Unavailable);
+        }
+        self.registry.withdraw(Scope::Rule(id), &mut self.drain);
+        if self.state() == StoreState::Fresh {
             return Ok(false);
         }
         let mut next = self.image().ok_or(SaveError::Unavailable)?.clone();
@@ -248,7 +258,7 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
     }
 }
 
-fn grant_pair(grant: &GrantRow) -> Result<(&str, StoredAbility), SaveError> {
+pub(super) fn grant_pair(grant: &GrantRow) -> Result<(&str, StoredAbility), SaveError> {
     let ability = StoredAbility::for_grant(&grant.ability).ok_or(SaveError::Unavailable)?;
     Ok((&grant.agent_id, ability))
 }
