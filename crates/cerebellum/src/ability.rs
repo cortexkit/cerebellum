@@ -174,6 +174,10 @@ pub(crate) struct StoreCall<'a> {
 }
 
 impl<'a> StoreCall<'a> {
+    pub(crate) fn setup_feature(&self) -> crate::permission_setup::Feature {
+        crate::permission_setup::Feature::reader(self.token)
+    }
+
     /// Validate arguments without consulting a source or a grant. The tool can
     /// report the schema problem before asking the person to turn the ability on.
     pub(crate) fn prepare(

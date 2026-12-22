@@ -148,6 +148,7 @@ pub use operator_apps::{ExecutableReader, ProgramLocationUnreadable};
 #[cfg(test)]
 mod permission_tests;
 mod permissions;
+pub(crate) use permissions::setup_observation;
 #[cfg(any(target_os = "linux", windows))]
 mod platform_precheck;
 mod press_reply_windows;

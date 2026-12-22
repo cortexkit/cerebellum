@@ -350,6 +350,20 @@ fn install_helper(abilities: &mut AbilityPlane, config: Config) -> Arc<Fake> {
 }
 
 impl AbilityPlane {
+    pub(crate) fn for_permission_setup_test() -> (Self, impl Fn(PermissionStatus)) {
+        let mut abilities = Self::new(Platform::MacOs, Arc::new(FakeStatus::default()), true);
+        let fake = install_helper(
+            &mut abilities,
+            Config {
+                status: PermissionStatus::Denied,
+                ..Config::default()
+            },
+        );
+        (abilities, move |status| {
+            fake.config.lock().unwrap().status = status
+        })
+    }
+
     pub(crate) fn for_access_setup_tests(unavailable: bool) -> Self {
         let mut abilities = Self::new(Platform::MacOs, Arc::new(FakeStatus::default()), true);
         install_helper(

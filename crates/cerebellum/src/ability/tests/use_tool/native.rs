@@ -1,5 +1,65 @@
 use super::*;
 
+use crate::{ability_helper::PermissionStatus, permission_setup as setup};
+use setup::SetupCall;
+
+#[tokio::test]
+async fn permission_setup_standing_head_grant_needs_no_card_and_never_awaits_daemon() {
+    let mut fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
+    let (reader, status) = AbilityPlane::for_permission_setup_test();
+    Arc::get_mut(&mut fixture.planes.management)
+        .unwrap()
+        .abilities = reader;
+    fixture.head();
+    fixture.seed(AGENT);
+    let (signals, mut calls) = setup::scripted_signals();
+    fixture.planes.permission_setup = signals;
+    let bound = std::time::Duration::from_secs(2);
+    let refusal = json!({
+        "outcome": "permission_missing",
+        "message": "the ability token is unavailable",
+        "ability_progress": {"host_calls": 1, "acted": false},
+    });
+
+    for service_reply in [
+        Err(setup::Error::Refused {
+            code: "desktop_unavailable".into(),
+        }),
+        Ok((setup::RequestId("calendar-request".into()), 300_000)),
+    ] {
+        let reply = tokio::time::timeout(bound, fixture.calendar(None))
+            .await
+            .expect("tool reply does not wait for setup_show");
+        assert_eq!(reply, refusal);
+        let Some(SetupCall::Show(feature, permissions, resolve)) =
+            tokio::time::timeout(bound, calls.recv())
+                .await
+                .expect("standing head grant should signal without a card")
+        else {
+            panic!("expected a setup_show call");
+        };
+        assert_eq!(feature, setup::Feature::Calendar);
+        assert_eq!(permissions, [setup::Permission::Calendars]);
+        // The helper and tool can finish successfully before the daemon has
+        // returned the show id. Withdrawal must still use that id.
+        if service_reply.is_ok() {
+            status(PermissionStatus::Granted);
+            let reply = tokio::time::timeout(bound, fixture.calendar(None))
+                .await
+                .unwrap();
+            assert_eq!(reply["result"], json!({"items":[]}));
+        }
+        resolve
+            .send(service_reply)
+            .expect("setup_show is still pending after the tool replied");
+    }
+    let Some(SetupCall::Withdraw(id)) = tokio::time::timeout(bound, calls.recv()).await.unwrap()
+    else {
+        panic!("expected a setup_withdraw call");
+    };
+    assert_eq!(id, setup::RequestId("calendar-request".into()));
+}
+
 const BUILTINS: [(Token, &str, &str); 5] = [
     (Token::Calendar, CALENDAR, "calendars.list"),
     (

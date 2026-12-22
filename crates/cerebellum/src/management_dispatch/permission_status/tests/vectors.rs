@@ -1,0 +1,147 @@
+use std::collections::BTreeMap;
+
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+const ALL_EIGHT: &[u8] = br#"{"method":"permission.status","params":{"rows":[{"feature":"mail","permission":"full-disk-access"},{"feature":"contacts","permission":"contacts"},{"feature":"computer-use","permission":"accessibility"},{"feature":"computer-use","permission":"screen-recording"},{"feature":"calendar","permission":"calendars"},{"feature":"messages","permission":"full-disk-access"},{"feature":"computer-use","permission":"input-monitoring"},{"feature":"reminders","permission":"reminders"}]}}"#;
+const INVALID: &[u8] = br#"{"method":"permission.status","params":{"rows":[]}}"#;
+
+async fn wire_samples() -> BTreeMap<&'static str, Vec<u8>> {
+    use Row::{Accessibility, Calendars, Contacts, InputMonitoring, Reminders, ScreenRecording};
+
+    let trusted = desktop();
+    let granted_request = request(POSITIVE_REQUEST);
+    let granted = exchange(
+        &granted_request,
+        &trusted,
+        &["computer-use"],
+        |rows| async move {
+            assert_eq!(rows, [Accessibility]);
+            Ok(vec![reading(Accessibility, State::Granted, Some(false))])
+        },
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&granted.body).unwrap(),
+        serde_json::from_slice::<Value>(POSITIVE_RESPONSE).unwrap()
+    );
+
+    let all_request = request(ALL_EIGHT);
+    let all_eight = exchange(&all_request, &trusted, ALL_FEATURES, |rows| async move {
+        assert_eq!(
+            rows,
+            [
+                Contacts,
+                Accessibility,
+                ScreenRecording,
+                Calendars,
+                InputMonitoring,
+                Reminders
+            ]
+        );
+        Ok(vec![
+            reading(ScreenRecording, State::Unknown, None),
+            reading(Accessibility, State::Granted, Some(false)),
+            reading(Reminders, State::Unknown, None),
+            reading(Calendars, State::Denied, Some(true)),
+            reading(Contacts, State::Unavailable, None),
+            reading(InputMonitoring, State::NotRequested, None),
+        ])
+    })
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&all_eight.body).unwrap(),
+        json!({"result":{"rows":[
+            {"feature":"mail","permission":"full-disk-access","state":"unknown"},
+            {"feature":"contacts","permission":"contacts","state":"unavailable"},
+            {"feature":"computer-use","permission":"accessibility","state":"granted","relaunch_required":false},
+            {"feature":"computer-use","permission":"screen-recording","state":"unknown"},
+            {"feature":"calendar","permission":"calendars","state":"denied","relaunch_required":true},
+            {"feature":"messages","permission":"full-disk-access","state":"unknown"},
+            {"feature":"computer-use","permission":"input-monitoring","state":"not_requested"},
+            {"feature":"reminders","permission":"reminders","state":"unknown"}
+        ]}})
+    );
+
+    let invalid_request = request(INVALID);
+    let invalid = exchange(&invalid_request, &trusted, ALL_FEATURES, no_probe).await;
+    assert_eq!(invalid.body.as_slice(), br#"{"outcome":"invalid_request"}"#);
+
+    let unstamped_request = request(POSITIVE_REQUEST);
+    let refused = exchange(&unstamped_request, &unstamped(), ALL_FEATURES, no_probe).await;
+    assert_eq!(
+        refused.body.as_slice(),
+        br#"{"outcome":"operator_authority_required"}"#
+    );
+
+    BTreeMap::from([
+        ("desktop-granted-request.json", granted_request.body),
+        ("desktop-granted-response.json", granted.body),
+        ("desktop-all-eight-request.json", all_request.body),
+        ("desktop-all-eight-response.json", all_eight.body),
+        ("desktop-invalid-request.json", invalid_request.body),
+        ("desktop-invalid-response.json", invalid.body),
+        (
+            "unstamped-direct-refused-request.json",
+            unstamped_request.body,
+        ),
+        ("unstamped-direct-refused-response.json", refused.body),
+    ])
+}
+
+#[tokio::test]
+async fn permission_status_matches_frozen_wire_vectors() {
+    let samples = wire_samples().await;
+    macro_rules! vector {
+        ($name:literal) => {
+            include_bytes!(concat!(
+                "../../../../tests/vectors/permission-status-v1/",
+                $name
+            ))
+        };
+    }
+    let frozen: &[(&str, &[u8])] = &[
+        (
+            "desktop-all-eight-request.json",
+            vector!("desktop-all-eight-request.json"),
+        ),
+        (
+            "desktop-all-eight-response.json",
+            vector!("desktop-all-eight-response.json"),
+        ),
+        (
+            "desktop-granted-request.json",
+            vector!("desktop-granted-request.json"),
+        ),
+        (
+            "desktop-granted-response.json",
+            vector!("desktop-granted-response.json"),
+        ),
+        (
+            "desktop-invalid-request.json",
+            vector!("desktop-invalid-request.json"),
+        ),
+        (
+            "desktop-invalid-response.json",
+            vector!("desktop-invalid-response.json"),
+        ),
+        (
+            "unstamped-direct-refused-request.json",
+            vector!("unstamped-direct-refused-request.json"),
+        ),
+        (
+            "unstamped-direct-refused-response.json",
+            vector!("unstamped-direct-refused-response.json"),
+        ),
+    ];
+    assert_eq!(samples.len(), frozen.len());
+    for (name, body) in frozen {
+        assert_eq!(samples[*name], *body, "{name}");
+    }
+    let checksums: String = samples
+        .iter()
+        .map(|(name, bytes)| format!("{:x}  {name}\n", Sha256::digest(bytes)))
+        .collect();
+    assert_eq!(checksums.as_bytes(), vector!("SHA256SUMS"));
+}
