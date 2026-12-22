@@ -134,6 +134,36 @@ pub(crate) fn previous_run_reply() -> Value {
     })
 }
 
+/// The reply for a press or text write that the application was given, when it
+/// then failed or did not answer in time: it may have happened, so this is
+/// never a refusal that is safe to retry. `call` is the accessibility action
+/// or attribute that was sent.
+fn maybe_sent_reply(call: &str) -> Value {
+    json!({
+        "outcome": "dispatch_outcome_unknown",
+        "effect_status": "effect_indeterminate",
+        "detail": {
+            "reason": "application_did_not_answer",
+            "dispatched": true,
+            "step": "dispatch",
+            "call": call,
+            "held_state": "none_held",
+        },
+        "remedy": "read the state before retrying",
+    })
+}
+
+/// The refusal for an action on an application whose focus could not be read:
+/// nothing says a secure field is there or that the person changed something,
+/// only that neither could be ruled out, so the remedy is a new read.
+pub(super) fn focus_unreadable_reply() -> Value {
+    json!({
+        "outcome": "secure_field_refused",
+        "reason": "focus_unreadable",
+        "remedy": "read the application again before retrying, or use a readable non-sensitive element",
+    })
+}
+
 /// The reply for an action that waited for its badge and was cancelled
 /// before it was sent: by the caller, or by the agent's turn ending while the
 /// badge was still on its way. Nothing was pressed or written.
@@ -299,6 +329,9 @@ pub(crate) enum PersonCheck {
     /// application moved its own focus, often in answer to the agent's own
     /// last action. The marks are refreshed; the line says where focus went.
     AppMovedFocus(String),
+    /// A background application on Windows whose focus, window or window list
+    /// could not be read, so a change cannot be ruled out: refuse.
+    Unreadable,
 }
 
 /// [`person_change_since_seen`] for the check made before an element or
@@ -375,6 +408,15 @@ pub(crate) fn person_check_before_action(
                     "person_check.observer",
                     "branch=background_no_coverage_required"
                 );
+                // The comparison above skips what could not be read. On Windows
+                // that is common: an application that answers slowly is enough.
+                // So a background action there needs every reading, as Linux
+                // element actions need focus and window. On macOS the skip
+                // stands: the element is still found again and checked before
+                // it is acted on.
+                if cfg!(windows) && !(seen.is_fully_read() && now.is_fully_read()) {
+                    return Ok(PersonCheck::Unreadable);
+                }
                 Ok(PersonCheck::Unchanged)
             }
             Some(_) => match source.hardware_input(grant) {
@@ -1372,23 +1414,10 @@ where
     journal.effects.sample(source, grant);
     let (outcome, reply) = match dispatched {
         Ok(()) => ("completed", json!({"outcome": "completed"})),
-        // The action was sent and no answer came back in time: it may have
-        // happened, so this is never a refusal that is safe to retry.
-        Err(ElementActionError::Indeterminate) => (
-            "dispatch_outcome_unknown",
-            json!({
-                "outcome": "dispatch_outcome_unknown",
-                "effect_status": "effect_indeterminate",
-                "detail": {
-                    "reason": "application_did_not_answer",
-                    "dispatched": true,
-                    "step": "dispatch",
-                    "call": action,
-                    "held_state": "none_held",
-                },
-                "remedy": "read the state before retrying",
-            }),
-        ),
+        // The only error that can come from after the action was sent.
+        Err(ElementActionError::Indeterminate) => {
+            ("dispatch_outcome_unknown", maybe_sent_reply(action))
+        }
         Err(ElementActionError::Gone) => ("stale_element", stale_element_reply()),
         #[cfg(target_os = "linux")]
         Err(ElementActionError::PlatformRefused(reason)) => {
@@ -1718,6 +1747,8 @@ where
             "completed",
             json!({"outcome": "completed", "effect_status": "effect_observed"}),
         )
+    } else if written == Err(ElementActionError::Indeterminate) {
+        ("dispatch_outcome_unknown", maybe_sent_reply(action))
     } else {
         (
             "delivery_unconfirmed",
@@ -3130,6 +3161,7 @@ where
                 &management.application_name(grant),
                 change,
             )),
+            Ok(Ok(PersonCheck::Unreadable)) => Some(focus_unreadable_reply()),
             Ok(Ok(PersonCheck::Unchanged)) => None,
             Ok(Ok(PersonCheck::AppMovedFocus(line))) => {
                 super::quarantine::CallWork::current().disclose(line);

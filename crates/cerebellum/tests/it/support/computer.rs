@@ -747,6 +747,8 @@ pub struct DeskState {
     /// Run once, as the next press reaches the desk, after it is recorded.
     pub on_press: Option<DeskHook>,
     pub press_error: Option<ElementActionError>,
+    /// What the next write ends with, after it was recorded and took effect.
+    pub write_error: Option<ElementActionError>,
     /// When each press and write reached the desk, on tokio's clock, so a
     /// test on a paused clock can tell exactly when an action was sent.
     pub dispatched_at: Vec<tokio::time::Instant>,
@@ -866,6 +868,7 @@ impl Desk {
             on_window_minimized: None,
             on_press: None,
             press_error: None,
+            write_error: None,
             on_frontmost_read: None,
             dispatched_at: Vec::new(),
             cursor_visible: false,
@@ -1277,7 +1280,7 @@ impl AppStateSource for Desk {
                 }
             });
         }
-        Ok(())
+        state.write_error.take().map_or(Ok(()), Err)
     }
 
     fn element_at(

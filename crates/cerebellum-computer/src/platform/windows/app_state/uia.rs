@@ -2,6 +2,7 @@ use super::{
     actions::PressPattern, contains, current, same_binding, BoundWindow, Element, ElementKey,
     Fingerprint, ReadError, ReadResult,
 };
+use crate::app_state::handover::Handover;
 use crate::app_state::source::{
     ElementFacts, ElementHandle, ElementValue, RawElement, ReadBounds, ReadLimitsHit,
 };
@@ -274,30 +275,41 @@ impl<'a> UiWindow<'a> {
         self.confirm()
     }
 
-    pub fn press(&self, element: &UiaElementRef, key: &ElementKey) -> ReadResult<()> {
+    pub fn press(
+        &self,
+        element: &UiaElementRef,
+        key: &ElementKey,
+        handover: &Handover,
+    ) -> ReadResult<()> {
         let pattern =
             PressPattern::first(self.uia.patterns(element)?).ok_or(ReadError::Unsupported)?;
-        pattern.run(
-            self.uia,
-            self.window.content(),
-            &key.runtime_id,
-            before_mutation(
-                |found| self.confirm_mutation_target(found, key),
-                session_lock_state,
-            ),
-        )
+        handover.send(|sending| {
+            pattern.run(
+                self.uia,
+                self.window.content(),
+                &key.runtime_id,
+                before_mutation(
+                    |found| self.confirm_mutation_target(found, key),
+                    session_lock_state,
+                ),
+                sending,
+            )
+        })
     }
 
-    pub fn set_value(&self, key: &ElementKey, text: &str) -> ReadResult<()> {
-        self.uia.set_value_at(
-            self.window.content(),
-            &key.runtime_id,
-            text,
-            before_set_value(
-                |found| self.confirm_mutation_target(found, key),
-                session_lock_state,
-            ),
-        )
+    pub fn set_value(&self, key: &ElementKey, text: &str, handover: &Handover) -> ReadResult<()> {
+        handover.send(|sending| {
+            self.uia.set_value_at(
+                self.window.content(),
+                &key.runtime_id,
+                text,
+                before_set_value(
+                    |found| self.confirm_mutation_target(found, key),
+                    session_lock_state,
+                ),
+                sending,
+            )
+        })
     }
 
     pub fn value(&self, element: &UiaElementRef) -> ReadResult<Option<String>> {
