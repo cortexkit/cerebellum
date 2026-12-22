@@ -375,8 +375,9 @@ impl Desk<'_> {
         let before = self.counts()?;
         let trace = self.run.trace.clone();
         let probe = self.probe;
+        let (run, child, frame) = (&mut *self.run, &self.child, self.frame);
+        let arguments = wait_arguments(&self.target, IN_FLIGHT_WAIT);
         let wait = async {
-            let arguments = wait_arguments(&self.target, IN_FLIGHT_WAIT);
             let (reply, _) = probe
                 .serve(&trace, Call::Wait.name(), arguments, false)
                 .await;
@@ -393,8 +394,15 @@ impl Desk<'_> {
             lock_session(permit)?;
             loop {
                 let waited = began.elapsed();
-                match session_wait(self.session()?, true, waited, LOCK_BOUND) {
-                    Waited::Reached => return Ok(Some((Instant::now(), waited))),
+                let session = child.lock_session(frame).ok_or(LOST_FIXTURE)?;
+                match session_wait(session, true, waited, LOCK_BOUND) {
+                    Waited::Reached => {
+                        let at = Instant::now();
+                        run.line(format_args!(
+                            "LOCK reported; locked calls are running, do not unlock yet"
+                        ))?;
+                        return Ok(Some((at, waited)));
+                    }
                     Waited::Expired => return Ok(None),
                     Waited::Pending => tokio::time::sleep(Duration::from_millis(10)).await,
                 }
@@ -430,9 +438,6 @@ impl Desk<'_> {
         let Some(locked_at) = locked_at else {
             return Ok(false);
         };
-        self.run.line(format_args!(
-            "LOCK reported; locked calls are running, do not unlock yet"
-        ))?;
         tokio::time::sleep(QUIET).await;
         let after = self.counts()?;
 
