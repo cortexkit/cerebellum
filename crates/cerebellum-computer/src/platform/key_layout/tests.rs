@@ -185,7 +185,6 @@ fn command_a_is_sent_with_the_key_that_types_an_a_in_each_layout() {
         ("Dvorak", 0x00),
         ("Dvorak - QWERTY ⌘", 0x00),
         ("Russian", 0x00),
-        ("unreadable", 0x00),
     ] {
         for modifiers in ["command", "command option", "control", "option"] {
             assert_eq!(

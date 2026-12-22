@@ -3031,8 +3031,9 @@ fn chord_blocked_refusal(chord: &str, reason: &str) -> Value {
         "chord": chord,
         "reason": reason,
         "remedy": if reason == cerebellum_computer::platform::blocked_chord::MENU_FOCUS {
-            "this shortcut moves the keyboard into the menus, where keys reach commands that end \
-             the session, so no grant admits it. Press the menu item with press_element instead"
+            "do this yourself; no grant admits a shortcut that moves the keyboard into the menus, \
+             where keys reach commands that end the session. A menu item can be pressed with \
+             press_element"
         } else {
             "do this yourself; no grant admits a session-ending chord"
         },

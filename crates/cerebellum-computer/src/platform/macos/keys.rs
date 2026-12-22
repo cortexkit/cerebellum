@@ -12,9 +12,10 @@ use super::super::{
     SequencePostFailure, SyntheticAction, SyntheticKey, SyntheticKeyModifiers, SyntheticStep,
 };
 
-/// How long one read of a layout may take. It usually takes some tens of
-/// milliseconds; a slower one counts as unreadable.
-const LAYOUT_READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long one read of a layout may take. It usually takes about 50 ms, but
+/// more than a second when the system reads its layouts from the disk for the
+/// first time. A slower one counts as unreadable.
+const LAYOUT_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 type ReadLayout = dyn Fn(Option<&str>, Instant) -> Option<KeyboardLayout> + Send + Sync;
 
