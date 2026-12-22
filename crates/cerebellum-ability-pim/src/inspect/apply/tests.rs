@@ -741,7 +741,7 @@ fn new_events_are_written_as_approved() {
     ] {
         let mut fields = span;
         fields["title"] = json!("Created");
-        fields["notes"] = json!("a\r\nb");
+        fields["notes"] = json!("a\nb");
         let change = change(
             "calendar",
             "events.create",

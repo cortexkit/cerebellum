@@ -10,10 +10,8 @@
 //! Google or Exchange accounts then do to a saved item, such as adding an
 //! alert, can't be seen from this process either.
 
-use objc2_event_kit::EKSpan;
-use objc2_foundation::{
-    NSCalendar, NSCalendarIdentifierGregorian, NSCopying, NSError, NSString, NSTimeZone,
-};
+use objc2_event_kit::{EKAlarm, EKSpan};
+use objc2_foundation::{NSCalendar, NSCalendarIdentifierGregorian, NSError, NSString, NSTimeZone};
 
 use super::*;
 use crate::ability_store::{FrameworkError, SaveError};
@@ -209,12 +207,7 @@ impl ReminderItem<'_> {
                     .as_ref()
                     .and_then(|alarms| alarms.get(index))
                     .ok_or(SaveError::NotStarted)?;
-                // A copy keeps the sound and the kind of alert.
-                let moved = at.map(|at| {
-                    let moved = alarm.copy();
-                    moved.setAbsoluteDate(Some(&NSDate::dateWithTimeIntervalSince1970(at)));
-                    moved
-                });
+                let moved = at.map(|at| moved_alarm(alarm, at)).transpose()?;
                 reminder.removeAlarm(alarm);
                 if let Some(moved) = moved {
                     reminder.addAlarm(&moved);
@@ -222,6 +215,26 @@ impl ReminderItem<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// A new alarm at another absolute time, with the sound and email address of
+/// the old one. `EKAlarm`'s own copy drops the sound. An alarm that still turns
+/// out to be of another kind, such as one that opens a file, can't be moved.
+fn moved_alarm(alarm: &EKAlarm, unix_seconds: f64) -> Result<Retained<EKAlarm>, SaveError> {
+    // SAFETY: both alarms are live, and EventKit copies the strings.
+    unsafe {
+        let moved =
+            EKAlarm::alarmWithAbsoluteDate(&NSDate::dateWithTimeIntervalSince1970(unix_seconds));
+        if let Some(sound) = alarm.soundName() {
+            moved.setSoundName(Some(&sound));
+        }
+        if let Some(address) = alarm.emailAddress() {
+            moved.setEmailAddress(Some(&address));
+        }
+        (moved.r#type() == alarm.r#type())
+            .then_some(moved)
+            .ok_or(SaveError::NotStarted)
     }
 }
 
@@ -288,7 +301,7 @@ mod tests {
         rc::Allocated,
         runtime::{AnyClass, AnyObject},
     };
-    use objc2_event_kit::{EKAlarm, EKErrorDomain, EKStructuredLocation};
+    use objc2_event_kit::{EKErrorDomain, EKStructuredLocation};
 
     use super::*;
 
@@ -354,25 +367,37 @@ mod tests {
     }
 
     #[test]
-    fn an_alert_copy_keeps_everything_but_its_moved_time() {
+    fn a_moved_alert_keeps_everything_but_its_time() {
         autoreleasepool(|_| {
-            let date = NSDate::dateWithTimeIntervalSince1970;
-            // SAFETY: an alarm outside any item is a plain value object.
-            unsafe {
-                let alarm = EKAlarm::alarmWithAbsoluteDate(&date(100.0));
-                alarm.setSoundName(Some(&NSString::from_str("Glass")));
+            for (sound, email) in [
+                (None, None),
+                (Some("Glass"), None),
+                (None, Some("person@example.test")),
+            ] {
+                // SAFETY: an alarm outside any item is a plain value object.
+                let alarm = unsafe {
+                    let alarm = EKAlarm::alarmWithAbsoluteDate(
+                        &NSDate::dateWithTimeIntervalSince1970(100.0),
+                    );
+                    if let Some(sound) = sound {
+                        alarm.setSoundName(Some(&NSString::from_str(sound)));
+                    }
+                    if let Some(email) = email {
+                        alarm.setEmailAddress(Some(&NSString::from_str(email)));
+                    }
+                    alarm
+                };
                 let before = details::read_alert(&alarm);
-                let copy = alarm.copy();
-                copy.setAbsoluteDate(Some(&date(200.0)));
-                let moved = details::read_alert(&copy);
+                assert_eq!(before.sound_name.as_deref(), sound);
+                assert_eq!(before.email_address.as_deref(), email);
+                let moved = details::read_alert(&moved_alarm(&alarm, 200.0).unwrap());
                 assert_eq!(moved.absolute_unix_seconds, Some(200.0));
-                assert_eq!(moved.sound_name.as_deref(), Some("Glass"));
+                assert_eq!(moved.sound_name, before.sound_name);
+                assert_eq!(moved.email_address, before.email_address);
                 assert_eq!(moved.kind, before.kind);
+                assert_eq!(moved.proximity, before.proximity);
                 assert_eq!(moved.relative_seconds, before.relative_seconds);
-                assert_eq!(
-                    details::read_alert(&alarm).absolute_unix_seconds,
-                    Some(100.0)
-                );
+                assert!(moved.location.is_none());
             }
         });
     }
