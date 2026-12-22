@@ -17,7 +17,7 @@ use crate::{
     },
     mail_address::{
         fake::{FakeMail, Message, Question},
-        MailWorker,
+        MailWorker, State,
     },
     test_support::HANG_GUARD,
 };
@@ -288,6 +288,38 @@ async fn without_a_permission_mail_is_not_asked() {
     assert_eq!(rig.list().await, required());
     assert!(rig.mail.questions().is_empty());
     assert_eq!(rig.f.service.opens(), 0, "no approval card");
+}
+
+#[tokio::test]
+async fn a_closed_or_refused_mail_gives_its_reason_and_only_its_state_is_read() {
+    let open = "Open Mail on this computer and try again.";
+    // One sentence for a person macOS never asked and for one who refused.
+    let allow = "Allow Alfonso to control Mail when macOS asks or in System Settings if you refused before.";
+    for (state, reason, message) in [
+        (State::NotRunning, "not_running", open),
+        (State::Refused, "not_permitted", allow),
+        (State::NotAskedYet, "not_permitted", allow),
+    ] {
+        let Some(rig) = Rig::new() else { return };
+        rig.mail.set_state(state);
+        for (action, input) in [
+            ("messages.list", json!({})),
+            ("messages.get", json!({"id": "made-up"})),
+        ] {
+            assert_eq!(
+                rig.read(action, input, None).await,
+                json!({"outcome": "mail_unavailable", "reason": reason, "message": message}),
+                "{action} {state:?}"
+            );
+        }
+        // The state question sends Mail nothing, so Mail can't open and macOS
+        // has nothing to ask about.
+        assert_eq!(rig.mail.questions(), [Question::State; 2]);
+        assert_eq!(rig.f.service.opens(), 0, "no approval card");
+        for line in rig.journaled().await {
+            assert_eq!(line["outcome"], "mail_unavailable");
+        }
+    }
 }
 
 #[tokio::test]
