@@ -219,13 +219,12 @@ fn a_failed_batch_withdrawal_fences_its_pairs_and_never_replaces_the_grants() {
     let (edit, other_edit) = (begin(&calendar), begin(&contacts));
     drop(locked);
 
-    store.0.lock().unwrap().fault = Some((Step::Pending, Phase::Before));
+    store.0.lock().unwrap().faults = vec![(Step::Pending, Phase::Before)];
     let voided = Cell::new(false);
     let mut locked = store.load(|| true).unwrap();
     assert_eq!(
-        locked.with_grant_mutation(
+        locked.replace_grants(
             &[CALENDAR_PAIR],
-            GrantMutation::Replace,
             || {
                 assert!(store.0.try_lock().is_err());
                 voided.set(true);
@@ -237,7 +236,7 @@ fn a_failed_batch_withdrawal_fences_its_pairs_and_never_replaces_the_grants() {
     assert!(voided.get());
     drop(locked);
 
-    store.0.lock().unwrap().fault = None;
+    store.0.lock().unwrap().faults.clear();
     let mut locked = store.load(|| true).unwrap();
     assert!(matches!(
         locked.live_opt_in(&calendar),
@@ -259,9 +258,8 @@ fn a_failed_batch_withdrawal_fences_its_pairs_and_never_replaces_the_grants() {
     // Simulate a crash after the withdrawal, before the grant save completes.
     let disk = Storage::new(&home);
     let grant_save = locked
-        .with_grant_mutation(
+        .replace_grants(
             &batch,
-            GrantMutation::Replace,
             || {},
             || {
                 let saved = super::super::Image::decode(&fs::read(&disk.path).unwrap()).unwrap();
@@ -337,16 +335,15 @@ fn revoke_proceeds_without_emptying_an_unreadable_store() {
     let mut locked = store.load(|| true).unwrap();
     let voided = Cell::new(false);
     assert_eq!(
-        locked.with_grant_mutation(
+        locked.revoke_grants(
             &[CALENDAR_PAIR],
-            GrantMutation::Revoke,
             || voided.set(true),
             || {
                 assert!(voided.get());
                 "grant removed"
             }
         ),
-        Ok("grant removed")
+        "grant removed"
     );
     assert_eq!(fs::read(disk.path).unwrap(), b"unreadable");
 }

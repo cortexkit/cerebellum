@@ -87,7 +87,7 @@ fn confirmation_rejects_a_changed_state_except_recovering_to_usable() {
     drop(loaded);
 
     publish_test(&paths.pending, &example());
-    store.0.lock().unwrap().fault = Some((Step::Recovery, Phase::Before));
+    store.0.lock().unwrap().faults = vec![(Step::Recovery, Phase::Before)];
     let mut loaded = store.load(|| true).unwrap();
     let captured = loaded.state();
     assert_eq!(captured, StoreState::Recovering);
@@ -98,7 +98,7 @@ fn confirmation_rejects_a_changed_state_except_recovering_to_usable() {
     );
     drop(loaded);
 
-    store.0.lock().unwrap().fault = None;
+    store.0.lock().unwrap().faults.clear();
     let mut loaded = store.load(|| true).unwrap();
     assert_eq!(loaded.state(), StoreState::Usable);
     assert_eq!(
@@ -117,7 +117,7 @@ fn emptying_withdraws_all_under_the_lock_and_a_leftover_pending_cannot_restore_r
     fs::write(&paths.pending, b"bad pending image").unwrap();
 
     // An empty primary becomes visible, but pending cleanup is interrupted.
-    store.0.lock().unwrap().fault = Some((Step::Cleanup, Phase::Before));
+    store.0.lock().unwrap().faults = vec![(Step::Cleanup, Phase::Before)];
     let mut loaded = store.load(|| true).unwrap();
     let captured = loaded.state();
     assert!(captured.needs_emptying());
@@ -152,7 +152,7 @@ fn a_failed_global_withdrawal_is_retried_primary_first() {
     let paths = Storage::new(&home);
     let row = example();
     publish_test(&paths.path, &row);
-    store.0.lock().unwrap().fault = Some((Step::Final, Phase::Before));
+    store.0.lock().unwrap().faults = vec![(Step::Final, Phase::Before)];
 
     let mut loaded = store.load(|| true).unwrap();
     assert_eq!(loaded.empty(|| {}), Err(SaveError::Unavailable));
@@ -164,7 +164,7 @@ fn a_failed_global_withdrawal_is_retried_primary_first() {
     assert!(!paths.pending.exists());
     drop(loaded);
 
-    store.0.lock().unwrap().fault = None;
+    store.0.lock().unwrap().faults.clear();
     let loaded = store.load(|| true).unwrap();
     let image = loaded.image().unwrap();
     assert!(image.opt_ins.is_empty() && image.rules.is_empty());
@@ -315,7 +315,7 @@ fn a_crash_before_floor_repair_keeps_changes_off_until_enabling_again() {
     let floor = paths.floor.path().unwrap();
     fs::write(floor, b"incomplete floor").unwrap();
     let store = Store::open(&home);
-    store.0.lock().unwrap().fault = Some((Step::RepairFloor, Phase::Before));
+    store.0.lock().unwrap().faults = vec![(Step::RepairFloor, Phase::Before)];
     let mut loaded = store.load(|| true).unwrap();
     let captured = loaded.state();
     assert_eq!(

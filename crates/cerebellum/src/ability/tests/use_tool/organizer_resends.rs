@@ -6,10 +6,7 @@ use cortexkit_test_support::ScratchDir;
 
 use super::*;
 use crate::{
-    ability_changes::{
-        image::StoredAbility,
-        store::{mutations::GrantMutation, Store},
-    },
+    ability_changes::{image::StoredAbility, store::Store},
     ability_use::KeptGrant,
     flat_tools::COMPUTER_USE,
     journal::call_records::{
@@ -89,9 +86,7 @@ impl Rig {
 
     fn turn_off(&self) {
         let mut changes = self.changes().load(|| true).unwrap();
-        changes
-            .with_grant_mutation(&[PAIR], GrantMutation::Replace, || {}, || {})
-            .unwrap();
+        changes.replace_grants(&[PAIR], || {}, || {}).unwrap();
     }
 
     fn generation(&self) -> GrantGeneration {

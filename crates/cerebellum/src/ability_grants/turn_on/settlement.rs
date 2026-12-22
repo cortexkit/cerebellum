@@ -560,7 +560,6 @@ impl TurnOnSettlement<'_> {
                 };
                 #[cfg(any(test, organizer_changes_reviewed))]
                 let committed = if let Some(ability) = organizer {
-                    use crate::ability_changes::store::mutations::GrantMutation;
                     let agent_id = row.agent_id.clone();
                     // This card doesn't tell the person that changes would
                     // be turned off for every Fonso. Refuse rather than empty
@@ -572,9 +571,8 @@ impl TurnOnSettlement<'_> {
                         .as_mut()
                         .and_then(|store| {
                             store
-                                .with_grant_mutation(
+                                .replace_grants(
                                     &[(&agent_id, ability)],
-                                    GrantMutation::Replace,
                                     || {},
                                     || {
                                         self.grants.commit_settings_grant_locked(

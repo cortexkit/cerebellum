@@ -10,7 +10,8 @@ use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest},
     card_text,
     turn_on::{map_picks, AbilityVersion},
-    AbilityGrants, GrantCommit, GrantRow, Picks, Snapshot, Stamp, StoreError,
+    AbilityGrants, AccessState, CommittedChange, GrantCommit, GrantRow, Picks, Snapshot, Stamp,
+    StoreError,
 };
 use crate::management_dispatch::operator_confirmation::{self, Check, Subject};
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
@@ -22,7 +23,7 @@ use subc_protocol::Frame;
 use tokio::sync::mpsc;
 
 #[cfg(any(test, organizer_changes_reviewed))]
-use crate::ability_grants::settings_save::{CheckedSave, SaveItem};
+use crate::ability_grants::settings_save::{CheckedSave, SaveItem, SettingsSave, Settling};
 
 /// The longest summary `operator.confirm` accepts, in characters; the operator
 /// confirmation refuses a longer one as `summary_invalid`.
@@ -99,6 +100,52 @@ struct CheckedItem<'r> {
     requested: BTreeMap<String, Vec<String>>,
     checked: Checked,
 }
+
+/// A request whose grant rows are saved.
+struct Saved {
+    /// The rows that were written.
+    rows: Vec<CommittedChange>,
+    /// For each requested ability, whether the Fonso can make changes now.
+    /// `None` for an ability without that choice.
+    changes: Vec<Option<bool>>,
+    /// What an organizer save still has to settle.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    settling: Option<Settling>,
+}
+
+impl Saved {
+    /// A save of these rows and nothing else.
+    fn plain(rows: Vec<CommittedChange>) -> Self {
+        Self {
+            changes: vec![None; rows.len()],
+            rows,
+            #[cfg(any(test, organizer_changes_reviewed))]
+            settling: None,
+        }
+    }
+
+    /// Wait until the save can be confirmed. Returns the reply if it can't be.
+    async fn unconfirmed(self) -> Option<Value> {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        if let Some(settling) = self.settling {
+            return organizer::settle(settling).await;
+        }
+        None
+    }
+}
+
+/// Complete one saved ability's entry in the reply.
+fn granted(mut entry: Value, changes: Option<bool>) -> Value {
+    entry["state"] = json!(AccessState::Granted.as_str());
+    if let Some(changes) = changes {
+        entry["changes"] = json!(changes);
+    }
+    entry
+}
+
+/// `Err` holds the refusal of a request that saved nothing, or `None` if the
+/// request stopped; [`TerminalArbiter`] then sends the only reply.
+type SaveResult = Result<Result<Saved, Option<Value>>, StoreError>;
 
 impl CheckedItem<'_> {
     fn identity(&self) -> Option<&CatalogIdentity> {
@@ -313,9 +360,9 @@ impl Call<'_> {
         self.planes.routes.get(route.channel, route.epoch).is_some() && !self.gate.gate.stopped()
     }
 
-    /// Recheck a confirmed request, then save its row and publish the change.
-    /// `Ok(None)` means the request stopped; [`TerminalArbiter`] sends the
-    /// only reply.
+    /// Recheck a confirmed request, then save its row, publish the change and
+    /// wait for what the save left open. `Ok(None)` means the request stopped;
+    /// [`TerminalArbiter`] sends the only reply.
     async fn commit(
         &self,
         store: &AbilityGrants,
@@ -331,68 +378,84 @@ impl Call<'_> {
         };
         #[cfg(test)]
         self.hold_before_commit().await;
-        let row = grant_row(agent_id, current, checked.picks);
+        let row = grant_row(agent_id, current, checked.picks.clone());
+        let saved = match self.save(store, row, stamp, identity, &checked)? {
+            Ok(saved) => saved,
+            Err(reply) => return Ok(reply),
+        };
+        let result = granted(json!({}), saved.changes.first().copied().flatten());
+        let unconfirmed = saved.unconfirmed().await;
+        Ok(unconfirmed.or_else(|| Some(json!({"result": result}))))
+    }
+
+    /// Save one rechecked row and publish the change. All locks are released
+    /// on return.
+    fn save(
+        &self,
+        store: &AbilityGrants,
+        row: GrantRow,
+        stamp: Stamp,
+        identity: Option<&CatalogIdentity>,
+        _checked: &Checked,
+    ) -> SaveResult {
+        let agent_id = row.agent_id.clone();
         let ability = row.ability.clone();
         let catalog = reconcile::catalog(self.planes, &ability)?;
         let _commit = catalog.map(Reconciler::serving).transpose()?;
-        let mut refused = None;
-        #[cfg_attr(
-            not(any(test, organizer_changes_reviewed)),
-            allow(unused_labels, reason = "Only the organizer save leaves early")
-        )]
-        let committed = 'committed: {
-            #[cfg(any(test, organizer_changes_reviewed))]
-            {
-                let items = vec![SaveItem {
-                    row: row.clone(),
-                    stamp,
-                    organizer: checked.organizer.map(|organizer| organizer.item),
-                }];
-                if store.needs_organizer_recheck(&items) {
-                    // These abilities are built in, so there is no installation
-                    // to verify.
-                    let state = checked.organizer.map(|organizer| organizer.state);
-                    let saved = store
-                        .recheck_settings_save(
-                            _commit.as_ref(),
-                            state,
-                            items,
-                            || self.live(),
-                            |_| true,
-                        )?
-                        .map(CheckedSave::commit)
-                        .transpose()?;
-                    break 'committed match saved.and_then(|mut saved| saved.pop()) {
-                        Some(change) => GrantCommit::Saved(change),
-                        None if self.live() => GrantCommit::Stale,
-                        None => GrantCommit::Stopped,
-                    };
-                }
+        #[cfg(any(test, organizer_changes_reviewed))]
+        {
+            let items = vec![SaveItem {
+                row: row.clone(),
+                stamp,
+                organizer: _checked.organizer.map(|organizer| organizer.item),
+            }];
+            if store.needs_organizer_recheck(&items) {
+                // These abilities are built in, so there is no installation
+                // to verify.
+                let state = _checked.organizer.map(|organizer| organizer.state);
+                let live = || self.live();
+                let save = store
+                    .recheck_settings_save(_commit.as_ref(), state, items, live, |_| true)?
+                    .map(CheckedSave::commit)
+                    .transpose()?;
+                return Ok(match save {
+                    Some(SettingsSave::Saved(saved)) => {
+                        let saved = Saved::from(saved);
+                        self.planes.calls.events.ability_access_batch(&saved.rows);
+                        Ok(saved)
+                    }
+                    _ if !self.live() => Err(None),
+                    Some(SettingsSave::Unconfirmed) => Err(Some(organizer::unconfirmed_save())),
+                    None => Err(Some(refusal("ability_changed"))),
+                });
             }
-            store.commit_settings_grant(row, stamp, || {
-                if !self.live() {
-                    return false;
-                }
-                refused = verify_catalog(catalog, identity, &ability).err();
-                refused.is_none()
-            })?
-        };
-        if let Some(error) = refused {
-            return Ok(Some(catalog_refusal(error.code())));
         }
-        match committed {
+        let mut refused = None;
+        let committed = store.commit_settings_grant(row, stamp, || {
+            if !self.live() {
+                return false;
+            }
+            refused = verify_catalog(catalog, identity, &ability).err();
+            refused.is_none()
+        })?;
+        if let Some(error) = refused {
+            return Ok(Err(Some(catalog_refusal(error.code()))));
+        }
+        Ok(match committed {
             GrantCommit::Saved(change) => {
-                let state = change.state.as_str();
                 if let (Some(catalog), Some(identity)) = (catalog, identity) {
                     // The row is saved, so a failed marker write must not be reported as unsaved.
-                    let _ = catalog.granted(agent_id, identity);
+                    let _ = catalog.granted(&agent_id, identity);
                 }
-                self.planes.calls.events.ability_access_changed(change);
-                Ok(Some(json!({"result": {"state": state}})))
+                self.planes
+                    .calls
+                    .events
+                    .ability_access_changed(change.clone());
+                Ok(Saved::plain(vec![change]))
             }
-            GrantCommit::Stale => Ok(Some(refusal("ability_changed"))),
-            GrantCommit::Stopped => Ok(None),
-        }
+            GrantCommit::Stale => Err(Some(refusal("ability_changed"))),
+            GrantCommit::Stopped => Err(None),
+        })
     }
 
     pub(super) async fn run(
@@ -502,7 +565,29 @@ impl Call<'_> {
         }
         #[cfg(test)]
         self.hold_before_commit().await;
+        let saved = match self.save_items(store, agent_id, &items, grants, refusals)? {
+            Ok(saved) => saved,
+            Err(reply) => return Ok(reply),
+        };
+        let results: Vec<_> = items
+            .iter()
+            .zip(&saved.changes)
+            .map(|(item, changes)| granted(json!({"ability": item.ability}), *changes))
+            .collect();
+        let unconfirmed = saved.unconfirmed().await;
+        Ok(unconfirmed.or_else(|| Some(json!({"result": {"items": results}}))))
+    }
 
+    /// Save the rechecked rows unless an item was refused, and publish the
+    /// changes. All locks are released on return.
+    fn save_items(
+        &self,
+        store: &AbilityGrants,
+        agent_id: &str,
+        items: &[CheckedItem<'_>],
+        grants: Vec<(GrantRow, Stamp)>,
+        mut refusals: Vec<Option<Value>>,
+    ) -> SaveResult {
         let catalogs = items
             .iter()
             .map(|item| reconcile::catalog(self.planes, item.ability))
@@ -528,55 +613,55 @@ impl Call<'_> {
             }
             live && refusals.iter().all(Option::is_none)
         };
-        #[cfg_attr(
-            not(any(test, organizer_changes_reviewed)),
-            allow(unused_labels, reason = "Only the organizer save leaves early")
-        )]
-        let committed = 'committed: {
-            #[cfg(any(test, organizer_changes_reviewed))]
-            {
-                let rechecked: Vec<_> = grants
-                    .iter()
-                    .zip(&items)
-                    .map(|((row, stamp), item)| SaveItem {
-                        row: row.clone(),
-                        stamp: *stamp,
-                        organizer: item.checked.organizer.map(|organizer| organizer.item),
-                    })
-                    .collect();
-                if store.needs_organizer_recheck(&rechecked) {
-                    let state = organizer::confirmed_state(
-                        items.iter().filter_map(|item| item.checked.organizer),
-                    );
-                    let saved = store
-                        .recheck_settings_save(
-                            _commit.as_ref(),
-                            state,
-                            rechecked,
-                            || self.live(),
-                            admit,
-                        )?
-                        .map(CheckedSave::commit)
-                        .transpose()?;
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let committed = {
+            let rechecked: Vec<_> = grants
+                .iter()
+                .zip(items)
+                .map(|((row, stamp), item)| SaveItem {
+                    row: row.clone(),
+                    stamp: *stamp,
+                    organizer: item.checked.organizer.map(|organizer| organizer.item),
+                })
+                .collect();
+            if store.needs_organizer_recheck(&rechecked) {
+                let state = organizer::confirmed_state(
+                    items.iter().filter_map(|item| item.checked.organizer),
+                );
+                let route_live = || self.live();
+                let save = store
+                    .recheck_settings_save(_commit.as_ref(), state, rechecked, route_live, admit)?
+                    .map(CheckedSave::commit)
+                    .transpose()?;
+                match save {
+                    Some(SettingsSave::Saved(saved)) => Some(Saved::from(saved)),
                     // The request can stop before any item is compared.
-                    if saved.is_none() && !self.live() {
-                        return Ok(None);
+                    _ if !self.live() => return Ok(Err(None)),
+                    Some(SettingsSave::Unconfirmed) => {
+                        return Ok(Err(Some(organizer::unconfirmed_save())));
                     }
-                    break 'committed saved;
+                    None => None,
                 }
+            } else {
+                store
+                    .commit_settings_grants(grants, admit)?
+                    .map(Saved::plain)
             }
-            store.commit_settings_grants(grants, admit)?
         };
+        #[cfg(not(any(test, organizer_changes_reviewed)))]
+        let committed = store
+            .commit_settings_grants(grants, admit)?
+            .map(Saved::plain);
         if !live {
-            return Ok(None);
+            return Ok(Err(None));
         }
-        let Some(changes) = committed else {
+        let Some(saved) = committed else {
             let refused = items
                 .iter()
                 .zip(refusals)
                 .filter_map(|(item, refused)| Some((item.ability, refused?)))
                 .collect();
-            return Ok(Some(refused_items(refused)));
+            return Ok(Err(Some(refused_items(refused))));
         };
         if let Some(reconciler) = reconciler {
             let identities: Vec<_> = items.iter().filter_map(CheckedItem::identity).collect();
@@ -586,12 +671,8 @@ impl Call<'_> {
             let _ = reconciler.granted_all(agent_id, &identities);
         }
         // One queue entry, so a full queue can't announce only part of the save.
-        self.planes.calls.events.ability_access_batch(&changes);
-        let results: Vec<_> = changes
-            .iter()
-            .map(|change| json!({"ability": change.ability, "state": change.state.as_str()}))
-            .collect();
-        Ok(Some(json!({"result": {"items": results}})))
+        self.planes.calls.events.ability_access_batch(&saved.rows);
+        Ok(Ok(saved))
     }
 }
 

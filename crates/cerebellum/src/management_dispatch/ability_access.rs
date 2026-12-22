@@ -658,8 +658,7 @@ async fn dispatch(
                     .for_agent(params.agent_id)
             })
         };
-        let (owed, drain) = {
-            let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+        let revoke = || -> Result<_, StoreError> {
             if let Some(catalog) = catalog.filter(|catalog| catalog.installed(params.ability)) {
                 let (change, drain) =
                     store.revoke_then(params.agent_id, params.ability, capture_mail)?;
@@ -669,7 +668,7 @@ async fn dispatch(
                         catalog.revoked(params.agent_id, params.ability)?;
                     }
                 }
-                (None, drain)
+                Ok((None, drain))
             } else {
                 store.revoke_named_then(
                     params.agent_id,
@@ -687,8 +686,23 @@ async fn dispatch(
                     invalidate_external,
                     publish,
                     capture_mail,
-                )?
+                )
             }
+        };
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let started_changes;
+        let (owed, drain) = {
+            let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+            #[cfg(any(test, organizer_changes_reviewed))]
+            {
+                let live = || !gate.gate.stopped();
+                let (revoked, drain) =
+                    store.revoke_with_changes(params.agent_id, params.ability, live, revoke);
+                started_changes = drain;
+                revoked?
+            }
+            #[cfg(not(any(test, organizer_changes_reviewed)))]
+            revoke()?
         };
         if let Some(drain) = drain {
             // A repeat withdrawal may never come, and this request may end
@@ -711,6 +725,13 @@ async fn dispatch(
         }
         if let Some(owed) = owed {
             store.publish_notice(owed, publish)?;
+        }
+        #[cfg(any(test, organizer_changes_reviewed))]
+        {
+            use crate::ability_changes::store::withdrawals::{unconfirmed_withdrawal, Settlement};
+            if started_changes.wait().await == Settlement::Unsettled {
+                return Ok(Some(unconfirmed_withdrawal()));
+            }
         }
         return Ok(Some(
             json!({"result": {"state": AccessState::None.as_str()}}),

@@ -167,6 +167,12 @@ pub(crate) fn title_with_access(ability_title: &str, changes: bool) -> String {
 pub(crate) const ALL_CHANGES_OFF: &str =
     ". It first turns off changes and standing approvals for every Fonso on this computer.";
 
+/// The settings reply when the computer can't tell whether a permission to
+/// make changes was withdrawn or saved. This wording is not final.
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) const SAVE_UNCONFIRMED: &str =
+    "This computer couldn't confirm the change. Check the Fonso's access before trying again.";
+
 pub fn prompt(publisher_scope: &str, version: &str, acts: bool) -> Vec<String> {
     let mut lines = vec![format!("{publisher_scope} · version {version}")];
     if let Some(sentence) = audit_sentence(publisher_scope) {

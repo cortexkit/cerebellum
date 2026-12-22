@@ -1,5 +1,5 @@
-//! A settings save that includes Calendar, Contacts or Reminders on a computer
-//! that can change their items.
+//! A settings save or removal of a grant for Calendar, Contacts or Reminders on
+//! a computer that can change their items.
 //!
 //! What the person confirms depends on three things that can move while they
 //! are asked: whether this computer supports changes, the saved grants, and
@@ -7,7 +7,7 @@
 //! [`AbilityGrants::recheck_settings_save`] compares them again while it holds
 //! every lock a commit needs, and is the only way to build a [`CheckedSave`].
 
-use std::sync::MutexGuard;
+use std::{collections::BTreeSet, sync::MutexGuard};
 
 use cerebellum_ability::changes::target::GrantGeneration;
 
@@ -16,13 +16,12 @@ use super::{
 };
 use crate::ability_changes::{
     image::StoredAbility,
-    store::{LoadError, LockedStore, StoreState},
+    store::{withdrawals::Drain, LoadError, LockedStore, StoreState},
 };
 
 /// What a save asks for one ability whose items this computer can change, and
 /// what held when the save was checked.
 #[derive(Clone, Copy)]
-#[allow(dead_code, reason = "The commit doesn't write these abilities yet")]
 pub(crate) struct OrganizerItem {
     /// Whether the Fonso may make changes afterwards.
     pub(crate) changes: bool,
@@ -36,6 +35,7 @@ pub(crate) struct OrganizerItem {
 
 /// One ability of a settings save: the row to write and the grant stamp
 /// captured before the confirmation.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct SaveItem {
     pub(crate) row: GrantRow,
     pub(crate) stamp: Stamp,
@@ -46,7 +46,6 @@ pub(crate) struct SaveItem {
 
 /// A confirmed save whose captured facts all still hold. It keeps every commit
 /// lock, so nothing can change before [`Self::commit`] is done with it.
-#[allow(dead_code, reason = "The commit doesn't write these abilities yet")]
 pub(crate) struct CheckedSave<'a, Live> {
     grants: &'a AbilityGrants,
     /// The catalog's serving guard, for a batch that also has an installed
@@ -60,35 +59,163 @@ pub(crate) struct CheckedSave<'a, Live> {
     items: Vec<SaveItem>,
 }
 
+/// What became of a [`CheckedSave`].
+#[must_use = "a save may still have to wait for changes that already started"]
+pub(crate) enum SettingsSave {
+    Saved(SavedAccess),
+    /// The old opt-ins couldn't be durably removed, so no grant was written.
+    /// Until a later removal, recovery or emptying of the change store is
+    /// durable, the store refuses the changes this save had to withdraw.
+    Unconfirmed,
+}
+
+/// A save whose grant rows are written. All its locks are released.
+pub(crate) struct SavedAccess {
+    /// The rows that were written. An ability whose access and opt-in already
+    /// matched the request has none.
+    pub(crate) rows: Vec<CommittedChange>,
+    /// For each item, whether the Fonso can make changes now. `None` for an
+    /// ability without that choice.
+    pub(crate) changes: Vec<Option<bool>>,
+    pub(crate) settling: Settling,
+}
+
+/// What a save still has to settle before its reply may confirm it.
+pub(crate) enum Settling {
+    /// The changes that were already handed to the helper.
+    Handoffs(Drain),
+    /// A new opt-in failed to save and couldn't be proven absent. The change
+    /// store refuses every change until it has finished that write.
+    OptInUnknown,
+}
+
 impl<Live: Fn() -> bool> CheckedSave<'_, Live> {
-    /// Write the save. Until this is implemented it refuses every save, as any
-    /// other write of these grants without a withdrawal is refused, and writes
-    /// nothing.
-    ///
-    /// The finished commit has to work in this order, with one write per step
-    /// for the whole batch:
+    /// Write the save in three steps, each with one write for all items:
     ///
     /// 1. Durably remove the opt-ins and standing rules of every organizer
-    ///    item whose grant row will be written, live or dead. If the captured
-    ///    store state is unreadable, empty the store instead.
-    /// 2. Save the grant rows of all items.
-    /// 3. Save a new opt-in, with a new generation and bound to its saved row,
-    ///    for every organizer item that asks for changes.
+    ///    item whose grant row will be written, live or dead. If the change
+    ///    store is unreadable, empty it instead.
+    /// 2. Save the grant rows.
+    /// 3. Save a new opt-in, bound to its saved row, for every organizer item
+    ///    that asks for changes.
     ///
     /// An organizer item whose picks and changes already match its live opt-in
-    /// is left out of all three. A failed step 1 writes nothing later. Only
-    /// after the last write, and with all these locks released, may the save
-    /// wait for changes that were already handed to the helper.
-    pub(crate) fn commit(self) -> Result<Vec<CommittedChange>, StoreError> {
+    /// is left out of all three, so nothing that relies on it is withdrawn. A
+    /// failed step 1 writes nothing later. An error means that step 2 failed;
+    /// changes then stay off for the items step 1 handled.
+    pub(crate) fn commit(self) -> Result<SettingsSave, StoreError> {
         #[cfg(test)]
         self.grants
             .settings_save_probe
             .reached
             .lock()
             .unwrap()
-            .push((self.captured, self.items));
-        Err(AbilityGrants::unguarded_organizer_write())
+            .push((self.captured, self.items.clone()));
+        let Self {
+            grants,
+            serving: _serving,
+            captured,
+            mut changes,
+            mut state,
+            stored,
+            items,
+        } = self;
+        let mut now_on: Vec<_> = items
+            .iter()
+            .map(|item| item.organizer.map(|organizer| organizer.changes))
+            .collect();
+        let written: Vec<_> = items
+            .iter()
+            .filter(|item| {
+                let keeps_opt_in = item
+                    .organizer
+                    .is_some_and(|organizer| organizer.changes && organizer.generation.is_some());
+                let pair = Pair::from(&item.row);
+                let saved = grants.snapshot_locked(&state, &stored, &pair).row;
+                !(keeps_opt_in && saved.is_some_and(|saved| same_access(&saved, &item.row)))
+            })
+            .collect();
+        if written.is_empty() {
+            return Ok(SettingsSave::Saved(SavedAccess {
+                rows: Vec::new(),
+                changes: now_on,
+                settling: Settling::Handoffs(Drain::default()),
+            }));
+        }
+
+        let organizers = || written.iter().filter(|item| item.organizer.is_some());
+        let pairs: Vec<_> = organizers()
+            .filter_map(|item| {
+                let ability = StoredAbility::for_grant(&item.row.ability)?;
+                Some((item.row.agent_id.as_str(), ability))
+            })
+            .collect();
+        let enabling: Vec<_> = organizers()
+            .filter(|item| item.organizer.is_some_and(|organizer| organizer.changes))
+            .map(|item| GrantRow {
+                // The save below gives every row this identity.
+                machine_uuid: grants.machine_uuid.clone(),
+                ..item.row.clone()
+            })
+            .collect();
+        // Every other state goes through the ordinary removal, which also
+        // refuses these pairs in memory when it can't be saved.
+        if changes.state().needs_emptying()
+            && changes
+                .prepare_settings_save(captured, !enabling.is_empty(), || {})
+                .is_err()
+        {
+            return Ok(SettingsSave::Unconfirmed);
+        }
+        let rows = written.iter().map(|item| item.row.clone()).collect();
+        let Ok(saved) = changes.replace_grants(
+            &pairs,
+            || {},
+            || grants.save_grants_locked(&mut state, stored, rows),
+        ) else {
+            return Ok(SettingsSave::Unconfirmed);
+        };
+        let rows = saved?;
+
+        let mut opt_in_known = true;
+        let enabled = enabling.iter().collect::<Vec<_>>();
+        if changes
+            .enable_grants(&enabled, crate::wall_clock_ms())
+            .is_err()
+        {
+            opt_in_known = changes.proves_opted_out(&pairs);
+            for (on, item) in now_on.iter_mut().zip(&items) {
+                if written.iter().any(|written| std::ptr::eq(*written, item)) {
+                    *on = on.map(|_| false);
+                }
+            }
+        }
+        drop(state);
+        let drain = changes.into_drain();
+        Ok(SettingsSave::Saved(SavedAccess {
+            rows,
+            changes: now_on,
+            settling: if opt_in_known {
+                Settling::Handoffs(drain)
+            } else {
+                Settling::OptInUnknown
+            },
+        }))
     }
+}
+
+/// Whether two rows of one pair give the same access, whatever the order of
+/// their picks. These abilities pick only places in stores.
+fn same_access(saved: &GrantRow, requested: &GrantRow) -> bool {
+    fn places(row: &GrantRow) -> BTreeSet<(&String, &String)> {
+        let stores = row.picks.stores.iter();
+        stores
+            .flat_map(|(store, ids)| ids.iter().map(move |id| (store, id)))
+            .collect()
+    }
+    saved.reach_digest == requested.reach_digest
+        && saved.acts_allowed == requested.acts_allowed
+        && places(saved) == places(requested)
 }
 
 /// Lets tests watch and influence a settings save.
@@ -168,6 +295,34 @@ impl AbilityGrants {
                 (row, on)
             })
             .collect())
+    }
+
+    /// Turn changes off for this pair, then remove its grant with `revoke`,
+    /// which takes the grant store. Return its result and the changes the
+    /// removal has to wait for.
+    ///
+    /// `revoke` also runs when the opt-in can't be removed from the change
+    /// store. That alone withdraws the changes, because an opt-in without its
+    /// grant allows nothing. The store is never emptied here: nobody told the
+    /// person that this would affect other Fonsos.
+    pub(crate) fn revoke_with_changes<T>(
+        &self,
+        agent_id: &str,
+        ability: &str,
+        request_live: impl Fn() -> bool,
+        revoke: impl FnOnce() -> T,
+    ) -> (T, Drain) {
+        let changes = self
+            .organizer_ability(ability)
+            .zip(self.organizer_changes.as_ref())
+            .and_then(|(ability, store)| {
+                Some((ability, store.load_for_revoke(request_live).ok()?))
+            });
+        let Some((ability, mut changes)) = changes else {
+            return (revoke(), Drain::default());
+        };
+        let revoked = changes.revoke_grants(&[(agent_id, ability)], || {}, revoke);
+        (revoked, changes.into_drain())
     }
 
     /// Whether a save needs [`Self::recheck_settings_save`]: it has an ability

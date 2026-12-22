@@ -213,7 +213,7 @@ fn first_save_does_not_raise_a_floor_over_a_missing_primary() {
         let scratch = ScratchDir::new("ability-changes-bootstrap");
         let mut store = Storage::new(&scratch);
         let before = store.load(|| true);
-        store.fault = Some((step, phase));
+        store.faults = vec![(step, phase)];
         assert!(store.save(&before, example()).is_err());
         let mut reopened = Storage::new(&scratch);
         if has_primary {
@@ -259,7 +259,7 @@ fn crash_during_save_never_revives_a_removed_opt_in_or_rule() {
         let fresh = store.load(|| true);
         store.save(&fresh, before.clone()).unwrap();
         let prior = store.load(|| true);
-        store.fault = Some((step, phase));
+        store.faults = vec![(step, phase)];
         assert!(store.save(&prior, after.clone()).is_err());
         let mut reopened = Storage::new(&scratch);
         assert!(
@@ -296,9 +296,9 @@ fn stopped_load_does_not_repair_and_recovery_can_resume_after_each_failed_step()
         assert_eq!(fs::read(&store.path).unwrap(), example().encode().unwrap());
         assert_eq!(fs::read(&store.pending).unwrap(), empty.encode().unwrap());
 
-        store.fault = Some((step, phase));
+        store.faults = vec![(step, phase)];
         assert!(matches!(store.load(|| true), Snapshot::Recovering));
-        store.fault = None;
+        store.faults.clear();
         assert!(usable(store.load(|| true)) == empty);
         assert!(usable(Storage::new(&scratch).load(|| true)) == empty);
     }
@@ -309,17 +309,17 @@ fn failed_cleanup_fences_new_authority_until_recovery_is_durable() {
     let scratch = ScratchDir::new("ability-changes-fenced-cleanup");
     let mut store = Storage::new(&scratch);
     let before = store.load(|| true);
-    store.fault = Some((Step::Cleanup, Phase::Sync));
+    store.faults = vec![(Step::Cleanup, Phase::Sync)];
     assert!(matches!(
         store.save(&before, example()),
         Err(SaveError::Unconfirmed)
     ));
     assert!(!store.pending.exists());
-    store.fault = Some((Step::Recheck, Phase::Sync));
+    store.faults = vec![(Step::Recheck, Phase::Sync)];
     assert!(matches!(store.load(|| true), Snapshot::Recovering));
-    store.fault = Some((Step::Rearm, Phase::Before));
+    store.faults = vec![(Step::Rearm, Phase::Before)];
     assert!(matches!(store.load(|| true), Snapshot::Recovering));
-    store.fault = None;
+    store.faults.clear();
     let image = usable(store.load(|| true));
     assert!(image.opt_ins.is_empty() && image.rules.is_empty());
     assert_eq!(image.highest_generation, 19);
@@ -339,12 +339,12 @@ fn missing_or_unreadable_images_distinguish_loss_from_a_new_store() {
     fs::remove_file(&store.pending).unwrap();
     store.floor.raise(FORMAT).unwrap();
     store.needs_sync = true;
-    store.fault = Some((Step::Recheck, Phase::Sync));
+    store.faults = vec![(Step::Recheck, Phase::Sync)];
     assert!(matches!(
         store.load(|| true),
         Snapshot::Unreadable { newer: false }
     ));
-    store.fault = None;
+    store.faults.clear();
     fs::write(&store.path, b"broken").unwrap();
     fs::write(&store.pending, br#"{"format": 2, "new_field": true}"#).unwrap();
     assert!(matches!(
@@ -376,12 +376,12 @@ fn empty_replaces_the_primary_before_removing_an_unreadable_pending_image() {
     let fresh = store.load(|| true);
     store.save(&fresh, example()).unwrap();
     fs::write(&store.pending, b"broken pending").unwrap();
-    store.fault = Some((Step::Final, Phase::Before));
+    store.faults = vec![(Step::Final, Phase::Before)];
     assert!(matches!(store.empty(|| {}), Err(SaveError::Unavailable)));
     assert_eq!(fs::read(&store.path).unwrap(), example().encode().unwrap());
     assert_eq!(fs::read(&store.pending).unwrap(), b"broken pending");
 
-    store.fault = Some((Step::Cleanup, Phase::Before));
+    store.faults = vec![(Step::Cleanup, Phase::Before)];
     assert!(matches!(store.empty(|| {}), Err(SaveError::Unconfirmed)));
     let empty = Image {
         highest_generation: 19,

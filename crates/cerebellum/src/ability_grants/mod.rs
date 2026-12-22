@@ -20,13 +20,11 @@ mod tests;
 #[cfg(all(test, organizer_changes_reviewed))]
 mod organizer_wiring_tests {
     // Saving a read grant from an approval card already takes the change-store
-    // lock. Catalog commits can't edit built-in grants, and the attended test
-    // driver uses a separate grant name. These routes still need wiring.
-    const UNWIRED_ORGANIZER_MUTATIONS: &[&str] = &[
-        "ability_access.grant (single and batch, commit only): s13",
-        "ability_access.revoke: s13",
-        "permissions.revoke and grant-revoke/v1 (standing rule ids): s14",
-    ];
+    // lock, and so do settings saves and removals. Catalog commits can't edit
+    // built-in grants, and the attended test driver uses a separate grant name.
+    // These routes still need wiring.
+    const UNWIRED_ORGANIZER_MUTATIONS: &[&str] =
+        &["permissions.revoke and grant-revoke/v1 (standing rule ids): s14"];
 
     #[test]
     fn keyed_build_has_no_unwired_organizer_mutations() {

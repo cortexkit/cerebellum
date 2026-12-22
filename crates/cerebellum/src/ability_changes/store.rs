@@ -57,11 +57,33 @@ impl Store {
         &self,
         request_live: Live,
     ) -> Result<LockedStore<'_, Live>, LoadError> {
-        let mut storage = self.0.lock().map_err(|_| LoadError::Unavailable)?;
-        let snapshot = storage.load(&request_live);
-        if matches!(snapshot, Snapshot::Stopped) {
+        let store = self.lock(request_live)?;
+        if matches!(store.snapshot, Snapshot::Stopped) {
             return Err(LoadError::Stopped);
         }
+        Ok(store)
+    }
+
+    /// Load to remove a grant, which goes ahead even if its request has
+    /// stopped. A stopped request writes nothing here, so its guard can only
+    /// void the opt-in in memory.
+    pub(crate) fn load_for_revoke<Live: Fn() -> bool>(
+        &self,
+        request_live: Live,
+    ) -> Result<LockedStore<'_, Live>, LoadError> {
+        let mut store = self.lock(request_live)?;
+        if matches!(store.snapshot, Snapshot::Stopped) {
+            store.snapshot = Snapshot::Recovering;
+        }
+        Ok(store)
+    }
+
+    fn lock<Live: Fn() -> bool>(
+        &self,
+        request_live: Live,
+    ) -> Result<LockedStore<'_, Live>, LoadError> {
+        let mut storage = self.0.lock().map_err(|_| LoadError::Unavailable)?;
+        let snapshot = storage.load(&request_live);
         Ok(LockedStore {
             storage,
             snapshot,
@@ -70,6 +92,18 @@ impl Store {
             registry: &self.1,
             drain: Default::default(),
         })
+    }
+
+    /// Fail every write that reaches one of these points.
+    #[cfg(test)]
+    pub(crate) fn fail_at(&self, faults: &[(super::Step, super::Phase)]) {
+        self.0.lock().unwrap().faults = faults.to_vec();
+    }
+
+    /// How many saves and emptyings were started, failed ones included.
+    #[cfg(test)]
+    pub(crate) fn write_count(&self) -> usize {
+        self.0.lock().unwrap().writes
     }
 }
 

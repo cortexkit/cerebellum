@@ -1,23 +1,23 @@
-//! Saves of Calendar and Reminders on a computer that can change their items,
-//! up to the point where the checked save is handed to the commit.
+//! What a save of Calendar and Reminders checks before and after the
+//! confirmation, on a computer that can change their items.
 
 use super::grant::{allow, confirmation, confirmed_lines, grant_lines};
 use super::grant_items::{fixture, grant_frame, notices, reply, start, LONG, NOTES, REMINDERS};
 use super::*;
 use crate::ability_changes::{
     image::StoredAbility,
-    store::{mutations::GrantMutation, withdrawals::Attempt, Store, StoreState},
+    store::{withdrawals::Attempt, Store, StoreState},
 };
 use crate::ability_grants::settings_save::SaveItem;
 use cerebellum_core::format_floor::{module_directory, ABILITY_CHANGES_TREE};
 use std::sync::mpsc as std_mpsc;
 
-const CALENDAR: &str = ABILITY;
+pub(super) const CALENDAR: &str = ABILITY;
 const NOTICE: &str = crate::ability_grants::card_text::ALL_CHANGES_OFF;
 
-struct Rig {
-    f: Fixture,
-    changes: Arc<Store>,
+pub(super) struct Rig {
+    pub(super) f: Fixture,
+    pub(super) changes: Arc<Store>,
 }
 
 impl std::ops::Deref for Rig {
@@ -39,7 +39,7 @@ fn version(ability: &str) -> AbilityVersion {
     AbilityVersion::from_package(&parse_builtin(builtin_manifest(token(ability))).unwrap())
 }
 
-fn saved_grant(agent: &str, ability: &str, places: &[&str]) -> GrantRow {
+pub(super) fn saved_grant(agent: &str, ability: &str, places: &[&str]) -> GrantRow {
     let version = version(ability);
     let places = places.iter().map(|id| (*id).into()).collect();
     GrantRow {
@@ -61,7 +61,7 @@ fn saved_grant(agent: &str, ability: &str, places: &[&str]) -> GrantRow {
 
 /// A computer that supports changes, with these grants saved. Changes are on
 /// for the ones marked true.
-fn rig(grants: &[(&str, &[&str], bool)]) -> Rig {
+pub(super) fn rig(grants: &[(&str, &[&str], bool)]) -> Rig {
     let mut f = fixture();
     let rows: Vec<_> = grants
         .iter()
@@ -89,30 +89,30 @@ fn rig(grants: &[(&str, &[&str], bool)]) -> Rig {
 }
 
 impl Rig {
-    fn row(&self, ability: &str) -> Option<GrantRow> {
+    pub(super) fn row(&self, ability: &str) -> Option<GrantRow> {
         self.store().snapshot(AGENT, ability).unwrap().row
     }
 
-    fn generation(&self, ability: &str) -> Option<u64> {
+    pub(super) fn generation(&self, ability: &str) -> Option<u64> {
         let row = self.row(ability)?;
         let changes = self.changes.load(|| true).unwrap();
         let live = changes.live_opt_in(&row).unwrap();
         live.map(|generation| generation.0)
     }
 
-    fn begin_attempt(&self, ability: &str) -> Attempt {
+    pub(super) fn begin_attempt(&self, ability: &str) -> Attempt {
         let row = self.row(ability).unwrap();
         let changes = self.changes.load(|| true).unwrap();
         changes.begin_attempt(&row).unwrap().unwrap()
     }
 
-    fn assert_attempt_waits(&self, attempt: &Attempt, ability: &str) {
+    pub(super) fn assert_attempt_waits(&self, attempt: &Attempt, ability: &str) {
         let row = self.row(ability);
         let changes = self.changes.load(|| true).unwrap();
         assert_eq!(changes.recheck_attempt(attempt, row.as_ref()), Ok(()));
     }
 
-    fn changes_file(&self) -> std::path::PathBuf {
+    pub(super) fn changes_file(&self) -> std::path::PathBuf {
         module_directory(self.home.path())
             .join(ABILITY_CHANGES_TREE)
             .join("ability-changes.json")
@@ -126,7 +126,7 @@ impl Rig {
         self.source_calls.load(Ordering::SeqCst)
     }
 
-    fn both_files(&self) -> (Vec<u8>, Option<Vec<u8>>) {
+    pub(super) fn both_files(&self) -> (Vec<u8>, Option<Vec<u8>>) {
         (
             fs::read(self.journal().join(STORE_FILE)).unwrap(),
             fs::read(self.changes_file()).ok(),
@@ -134,7 +134,7 @@ impl Rig {
     }
 }
 
-fn item(ability: &str, places: &[&str], changes: Option<bool>) -> Value {
+pub(super) fn item(ability: &str, places: &[&str], changes: Option<bool>) -> Value {
     let version = version(ability);
     let token = token(ability);
     let ids: Vec<_> = places
@@ -152,12 +152,12 @@ fn item(ability: &str, places: &[&str], changes: Option<bool>) -> Value {
     item
 }
 
-fn single(mut item: Value) -> Value {
+pub(super) fn single(mut item: Value) -> Value {
     item["agent_id"] = json!(AGENT);
     item
 }
 
-fn batch(items: &[Value]) -> Value {
+pub(super) fn batch(items: &[Value]) -> Value {
     json!({"agent_id": AGENT, "items": items})
 }
 
@@ -171,7 +171,12 @@ async fn refused(r: &Rig, params: Value) -> Value {
 }
 
 /// Confirm a request, running `meanwhile` while the person is asked.
-async fn confirmed(r: &Rig, params: &Value, summary: &str, meanwhile: impl FnOnce()) -> Value {
+pub(super) async fn confirmed(
+    r: &Rig,
+    params: &Value,
+    summary: &str,
+    meanwhile: impl FnOnce(),
+) -> Value {
     let (writer, mut outgoing) = mpsc::channel(8);
     start(r, &writer, 7, params).await;
     let check = confirmation(&mut outgoing, summary).await;
@@ -199,8 +204,21 @@ fn handed(items: &[SaveItem]) -> Vec<Handed> {
         .collect()
 }
 
-fn unwritten() -> Value {
-    refusal("ability_grants_unavailable")
+/// The reply to a saved single form.
+pub(super) fn saved(changes: bool) -> Value {
+    json!({"result": {"state": "granted", "changes": changes}})
+}
+
+/// The reply to a saved batch. An ability without the choice has no `changes`.
+pub(super) fn saved_items(items: &[(&str, Option<bool>)]) -> Value {
+    let items = items.iter().map(|(ability, changes)| {
+        let mut item = json!({"ability": ability, "state": "granted"});
+        if let Some(changes) = changes {
+            item["changes"] = json!(changes);
+        }
+        item
+    });
+    json!({"result": {"items": items.collect::<Vec<_>>()}})
 }
 
 #[tokio::test]
@@ -301,7 +319,7 @@ async fn a_client_that_does_not_know_changes_cannot_save_over_them() {
     let r = rig(&[(CALENDAR, &["live"], false)]);
     let summary = "Turn on Calendar (read only) for this Fonso";
     let reply = confirmed(&r, &single(old), summary, || ()).await;
-    assert_eq!(reply, unwritten());
+    assert_eq!(reply, saved(false));
     let (state, items) = r.reached().pop().unwrap();
     assert_eq!(state, StoreState::Fresh);
     assert_eq!(
@@ -319,7 +337,6 @@ async fn a_confirmed_save_reaches_the_commit_once_with_its_captured_facts() {
     let r = rig(&[(CALENDAR, &["live", "other"], true)]);
     let generation = r.generation(CALENDAR);
     assert!(generation.is_some());
-    let before = r.both_files();
     let stamp = |ability| r.store().snapshot(AGENT, ability).unwrap().stamp;
     let stamps = [CALENDAR, REMINDERS].map(stamp);
     let items = [
@@ -330,7 +347,7 @@ async fn a_confirmed_save_reaches_the_commit_once_with_its_captured_facts() {
         "Turn on Calendar (read and change) and Reminders (read and change) for this Fonso";
     assert_eq!(
         confirmed(&r, &batch(&items), summary, || ()).await,
-        unwritten()
+        saved_items(&[(CALENDAR, Some(true)), (REMINDERS, Some(true))])
     );
     let reached = r.reached();
     let [(StoreState::Usable, items)] = reached.as_slice() else {
@@ -352,11 +369,10 @@ async fn a_confirmed_save_reaches_the_commit_once_with_its_captured_facts() {
         ]
     );
     assert_eq!([items[0].stamp, items[1].stamp], stamps);
-    assert_eq!(r.both_files(), before);
-    assert!(notices(&r).is_empty());
+    assert_eq!(notices(&r).len(), 2);
     assert_eq!(
         grant_lines(&r).await,
-        confirmed_lines(&[CALENDAR, REMINDERS], Some("ability_grants_unavailable"))
+        confirmed_lines(&[CALENDAR, REMINDERS], None)
     );
 }
 
@@ -402,9 +418,7 @@ async fn any_difference_after_the_confirmation_refuses_the_whole_save() {
                 "generation" => {
                     let pair = (AGENT, StoredAbility::Calendar);
                     let mut changes = r.changes.load(|| true).unwrap();
-                    changes
-                        .with_grant_mutation(&[pair], GrantMutation::Replace, || {}, || {})
-                        .unwrap();
+                    changes.replace_grants(&[pair], || {}, || {}).unwrap();
                 }
                 "state" => {
                     // Another Fonso's changes are turned on for the first time.
@@ -435,12 +449,12 @@ async fn any_difference_after_the_confirmation_refuses_the_whole_save() {
 #[tokio::test]
 async fn a_pure_withdrawal_never_reads_the_live_places() {
     // Neither saved place is listed any more, so a live read would refuse.
-    let r = rig(&[
-        (CALENDAR, &["gone", "gone-too"], true),
-        (REMINDERS, &["gone"], true),
-    ]);
-    let before = (r.both_files(), r.reads());
-    let generation = r.generation(CALENDAR);
+    let with_gone_places = || {
+        rig(&[
+            (CALENDAR, &["gone", "gone-too"], true),
+            (REMINDERS, &["gone"], true),
+        ])
+    };
     let off = item(CALENDAR, &["gone-too", "gone"], Some(false));
     let fewer = item(CALENDAR, &["gone"], Some(true));
     let reminders = item(REMINDERS, &["gone"], Some(false));
@@ -468,7 +482,10 @@ async fn a_pure_withdrawal_never_reads_the_live_places() {
             2,
         ),
     ] {
-        assert_eq!(confirmed(&r, &params, summary, || ()).await, unwritten());
+        let r = with_gone_places();
+        let (generation, reads) = (r.generation(CALENDAR), r.reads());
+        let reply = confirmed(&r, &params, summary, || ()).await;
+        assert!(reply["result"].is_object(), "{reply}");
         let (_, items) = r.reached().pop().expect("the save reaches the commit");
         assert_eq!(items.len(), count);
         assert!(items
@@ -482,8 +499,12 @@ async fn a_pure_withdrawal_never_reads_the_live_places() {
                 Some((changes, true, generation))
             )
         );
-        assert_eq!(r.reads(), before.1);
+        assert_eq!(r.reads(), reads);
+        assert_eq!(r.generation(CALENDAR).is_some(), changes);
+        assert_ne!(r.generation(CALENDAR), generation);
     }
+    let r = with_gone_places();
+    let before = (r.both_files(), r.reads());
     let id = earlier_option_id(Token::Calendar, "gone");
     for (picks, reason) in [
         (json!({"reminders": [id]}), "not_offered"),
@@ -577,31 +598,35 @@ async fn a_save_waiting_for_a_running_change_has_withdrawn_nothing() {
     r.assert_attempt_waits(&attempt, CALENDAR);
     assert_eq!(r.both_files(), files);
     running.end();
-    assert_eq!(reply(&mut outgoing, 7).await, unwritten());
+    assert_eq!(
+        reply(&mut outgoing, 7).await,
+        saved_items(&[(CALENDAR, Some(false)), (REMINDERS, Some(false))])
+    );
     let (_, items) = r.reached().pop().unwrap();
     let withdrawals: Vec<_> = items
         .iter()
         .map(|item| item.organizer.unwrap().pure_withdrawal)
         .collect();
     assert_eq!(withdrawals, [true, false]);
-    r.assert_attempt_waits(&attempt, CALENDAR);
+    let withdrawn = tokio::time::timeout(Duration::ZERO, attempt.withdrawn());
+    assert!(withdrawn.await.is_ok());
 }
 
 #[tokio::test]
 async fn an_unreadable_store_is_announced_and_its_text_is_never_cut() {
     let r = rig(&[(CALENDAR, &["live"], true)]);
     fs::write(r.changes_file(), b"unreadable").unwrap();
-    let files = r.both_files();
     // The opt-in can't be read, so changes are off and a missing member is fine.
     let calendar = item(CALENDAR, &["live"], None);
     let summary = format!("Turn on Calendar (read only) for this Fonso{NOTICE}");
     let single_save = single(calendar.clone());
     assert_eq!(
         confirmed(&r, &single_save, &summary, || ()).await,
-        unwritten()
+        saved(false)
     );
     let (state, _) = r.reached().pop().unwrap();
     assert_eq!(state, StoreState::Unreadable { newer: false });
+    fs::write(r.changes_file(), b"unreadable again").unwrap();
 
     // With the notice only the first title fits. Without it both would.
     let offer = call(
@@ -634,18 +659,22 @@ async fn an_unreadable_store_is_announced_and_its_text_is_never_cut() {
         "Long title "
     );
     assert!(r.reached().is_empty());
-    assert_eq!(confirmed(&r, &both, &summary, || ()).await, unwritten());
+    assert_eq!(
+        confirmed(&r, &both, &summary, || ()).await,
+        saved_items(&[(LONG[0], None), (CALENDAR, Some(false))])
+    );
     let (state, items) = r.reached().pop().unwrap();
     assert_eq!((state, items.len()), (StoreState::Usable, 2));
 
     // A newer build's store can't take an opt-in, so nobody is asked.
     fs::write(r.changes_file(), br#"{"format": 99}"#).unwrap();
+    let grants = r.both_files().0;
     let on = item(CALENDAR, &["live"], Some(true));
     assert_eq!(
         refused(&r, single(on)).await,
         refusal("changes_unavailable")
     );
-    assert_eq!(r.both_files().0, files.0);
+    assert_eq!(r.both_files().0, grants);
     assert_eq!(r.both_files().1.unwrap(), br#"{"format": 99}"#);
 }
 

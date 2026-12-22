@@ -114,21 +114,14 @@ impl Permissions {
     fn withdraw(&self, withdrawal: Withdrawal) -> Drain {
         let mut store = self.store.load(|| true).unwrap();
         let pairs = [("lin", StoredAbility::Reminders)];
-        let kind = match withdrawal {
-            Withdrawal::Save => GrantMutation::Replace,
-            Withdrawal::Grant => GrantMutation::Revoke,
+        match withdrawal {
+            Withdrawal::Save => store.replace_grants(&pairs, || {}, || ()).unwrap(),
+            Withdrawal::Grant => store.revoke_grants(&pairs, || {}, || ()),
             Withdrawal::Rule => {
                 store.remove_rule(&self.rules[0].id, |_| {}).unwrap();
-                return store.into_drain();
             }
-            Withdrawal::Everything => {
-                store.empty(|| {}).unwrap();
-                return store.into_drain();
-            }
-        };
-        store
-            .with_grant_mutation(&pairs, kind, || {}, || ())
-            .unwrap();
+            Withdrawal::Everything => store.empty(|| {}).unwrap(),
+        }
         store.into_drain()
     }
 
@@ -386,9 +379,7 @@ async fn one_save_waits_once_and_a_repeated_rule_removal_waits_again() {
         ("lin", StoredAbility::Reminders),
         ("lin", StoredAbility::Calendar),
     ];
-    store
-        .with_grant_mutation(&batch, GrantMutation::Replace, || {}, || ())
-        .unwrap();
+    store.replace_grants(&batch, || {}, || ()).unwrap();
     let drain = store.into_drain();
     // The time counts from the wait, not from the save.
     sleep(Duration::from_secs(1)).await;

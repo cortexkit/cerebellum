@@ -2,7 +2,7 @@ use cerebellum_ability::changes::approval::{RuleKey, SaveExpectation};
 use cerebellum_ability::changes::target::GrantGeneration;
 use sha2::{Digest, Sha256};
 
-use super::{withdrawals::Scope, LockedStore, SaveError, StoreState};
+use super::{withdrawals::Scope, LockedStore, SaveError, Snapshot, StoreState};
 use crate::ability_changes::image::{Labels, OptIn, Rule, StoredAbility, StoredKey};
 use crate::ability_grants::GrantRow;
 
@@ -13,12 +13,6 @@ const RULE_PREFIX: &str = "change-rule-";
 
 pub(crate) fn is_rule_id(id: &str) -> bool {
     id.starts_with(RULE_PREFIX)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum GrantMutation {
-    Replace,
-    Revoke,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -81,17 +75,15 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
             .collect())
     }
 
-    /// The caller has rechecked the grant stamps while holding both locks.
-    /// Replacements need a durable withdrawal before the grant write; a
-    /// revocation proceeds even if the old opt-in could not be removed from
-    /// disk, because removing the grant makes that opt-in unusable.
+    /// Durably withdraw the changes of these pairs, then write their new grant
+    /// rows. If the withdrawal isn't durable, `commit_grants` doesn't run. The
+    /// caller has rechecked the grant stamps while holding both locks.
     ///
-    /// Both refuse the waiting attempts of these pairs and capture their
+    /// This refuses the waiting attempts of these pairs and captures their
     /// handoffs for `into_drain`. `void` drops any other in-memory state.
-    pub(crate) fn with_grant_mutation<T>(
+    pub(crate) fn replace_grants<T>(
         &mut self,
         pairs: &[(&str, StoredAbility)],
-        kind: GrantMutation,
         void: impl FnOnce(),
         commit_grants: impl FnOnce() -> T,
     ) -> Result<T, SaveError> {
@@ -101,15 +93,26 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         // A durable empty image already withdrew every pair, even if the
         // format floor still prevents ordinary edits to the store.
         if !std::mem::take(&mut self.emptied) {
-            let withdrawal = self.withdraw_grants(pairs, void);
-            if matches!(kind, GrantMutation::Replace) {
-                withdrawal?;
-            }
+            self.withdraw_grants(pairs, void)?;
         }
         if !(self.request_live)() {
             return Err(SaveError::Unavailable);
         }
         Ok(commit_grants())
+    }
+
+    /// Withdraw the changes of these pairs like `replace_grants`, then remove
+    /// their grants. The grants are removed even if the withdrawal could not
+    /// be saved, because an opt-in without its grant allows nothing. The next
+    /// `replace_grants` for the pair removes what is left of it.
+    pub(crate) fn revoke_grants<T>(
+        &mut self,
+        pairs: &[(&str, StoredAbility)],
+        void: impl FnOnce(),
+        remove_grants: impl FnOnce() -> T,
+    ) -> T {
+        let _ = self.withdraw_grants(pairs, void);
+        remove_grants()
     }
 
     /// One replacement for the whole batch. Remove dead rows too: a grant
@@ -182,6 +185,18 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
             });
         }
         self.save(next)
+    }
+
+    /// After a failed `enable_grants`, whether none of these pairs can have a
+    /// live opt-in, now or after a restart. This first finishes the
+    /// interrupted write, which keeps only what was already allowed before it.
+    pub(crate) fn proves_opted_out(&mut self, pairs: &[(&str, StoredAbility)]) -> bool {
+        self.refresh();
+        match &self.snapshot {
+            Snapshot::Fresh => true,
+            Snapshot::Usable(image) => image.opt_ins.iter().all(|row| !pairs.contains(&row.pair())),
+            _ => false,
+        }
     }
 
     /// A completed change may add the exact rule it was offered only under
