@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::package::contains_control;
 
-use super::{raw::unique_all_levels, DraftError, DraftReason, DraftReason::*};
+use super::{raw::unique_all_levels, CommandError, CommandReason, CommandReason::*};
 
 #[cfg(test)]
 mod tests;
@@ -41,7 +41,7 @@ impl MailDraft {
     }
 }
 
-pub(super) fn decode(raw: &[u8]) -> Result<MailDraft, DraftError> {
+pub(super) fn decode(raw: &[u8]) -> Result<MailDraft, CommandError> {
     if raw.len() > MAX_RAW_BYTES {
         return Err(refuse("", TooLarge));
     }
@@ -154,7 +154,7 @@ enum TextField {
     Body,
 }
 
-fn check_text(text: &str, field: TextField) -> Result<(), DraftError> {
+fn check_text(text: &str, field: TextField) -> Result<(), CommandError> {
     let (pointer, length, max) = match field {
         TextField::Subject => ("/subject", text.chars().count(), MAX_SUBJECT_SCALARS),
         TextField::Body => ("/body", text.len(), MAX_BODY_BYTES),
@@ -182,9 +182,6 @@ fn is_joiner(c: char) -> bool {
     matches!(c, '\u{200c}' | '\u{200d}')
 }
 
-fn refuse(field: impl Into<String>, reason: DraftReason) -> DraftError {
-    DraftError {
-        field: field.into(),
-        reason,
-    }
+fn refuse(field: impl Into<String>, reason: CommandReason) -> CommandError {
+    CommandError::new(field, reason)
 }

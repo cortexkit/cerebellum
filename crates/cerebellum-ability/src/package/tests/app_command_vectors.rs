@@ -12,7 +12,7 @@ use crate::{
     canonical::canonical_json_bytes,
     package::{
         builtin_names, review_manifest, valid_namespace, PackageReason, ReviewedManifest,
-        MAIL_ADDRESS,
+        MAIL_ADDRESS, PHOTOSHOP_EXPORT,
     },
 };
 
@@ -33,9 +33,9 @@ fn read_json(path: &Path) -> Value {
 }
 
 fn historical_reserved_names() -> Vec<&'static str> {
-    // Both app-command registries were published before Mail to one address.
+    // App-command vectors v1 and v2 predate Mail to one address and Photoshop export.
     let mut reserved_names: Vec<_> = builtin_names()
-        .filter(|name| *name != MAIL_ADDRESS)
+        .filter(|name| ![MAIL_ADDRESS, PHOTOSHOP_EXPORT].contains(name))
         .collect();
     reserved_names.sort_unstable();
     reserved_names

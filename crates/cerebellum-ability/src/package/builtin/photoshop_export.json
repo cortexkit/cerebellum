@@ -1,0 +1,83 @@
+{
+  "format": "ck-ability/1",
+  "name": "@cortexkit/ability-photoshop-export",
+  "namespace": "photoshop_export",
+  "version": "1.0.0",
+  "title": "Photoshop export",
+  "operations": [
+    {
+      "name": "documents",
+      "title": "List open Photoshop documents",
+      "summary": "Lists open Photoshop documents and identifies the front document if it is in the list.",
+      "acts": true,
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "documents": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+                "name": {"type": "string", "maxLength": 255},
+                "front": {"type": "boolean"}
+              },
+              "required": ["id", "name", "front"],
+              "additionalProperties": false
+            }
+          },
+          "more": {"type": "boolean"}
+        },
+        "required": ["documents", "more"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "export",
+      "title": "Export a Photoshop document",
+      "summary": "Saves an open Photoshop document as a picture in Pictures › Alfonso.",
+      "acts": true,
+      "input": {
+        "type": "object",
+        "properties": {
+          "document": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+          "format": {"type": "string", "enum": ["png", "jpeg"]},
+          "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG only; defaults to 80."},
+          "name": {"type": "string", "x-maxUtf8Bytes": 1024, "description": "Optional file name without the PNG or JPEG extension or any path separators."}
+        },
+        "required": ["document", "format"],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "description": "A saved picture returns file (the full path), width, height and bytes, with no status. An uncertain export returns only status: uncertain.",
+        "properties": {
+          "file": {"type": "string"},
+          "width": {"type": "integer", "minimum": 1},
+          "height": {"type": "integer", "minimum": 1},
+          "bytes": {"type": "integer", "minimum": 1, "maximum": 209715200},
+          "status": {"type": "string", "enum": ["uncertain"]}
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "reach": {
+    "apps": [],
+    "sites": [],
+    "stores": [],
+    "app_commands": [
+      {"platform": "macos", "app": "com.adobe.Photoshop", "command": "documents", "operation": "documents", "outside": false},
+      {"platform": "macos", "app": "com.adobe.Photoshop", "command": "export", "operation": "export", "outside": false}
+    ]
+  },
+  "platforms": ["macos"]
+}

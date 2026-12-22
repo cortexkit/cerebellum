@@ -131,6 +131,10 @@ async fn evicted_and_restarted_records_reply_from_their_state_not_the_adapter() 
                                     Outcome::Uncertain
                                 }
                                 CommandArgs::MailSend(_) => Outcome::Sent,
+                                CommandArgs::PhotoshopDocuments
+                                | CommandArgs::PhotoshopExport(_) => {
+                                    panic!("the Mail fixture received a Photoshop command")
+                                }
                             }
                         }
                     }

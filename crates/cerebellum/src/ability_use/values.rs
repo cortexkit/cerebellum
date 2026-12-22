@@ -1,5 +1,5 @@
 use cerebellum_ability::{
-    app_command::{self, raw, AppCommand, CommandArgs, DraftError},
+    app_command::{self, raw, AppCommand, CommandArgs, CommandError},
     package::{CheckedCommand, Package},
     schema::SchemaValidationError,
     Token, ValidationError,
@@ -60,11 +60,15 @@ pub(super) fn prepare_host_command<'a>(
     key: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<PreparedInput<'a>, Failure> {
-    let invalid = |error: DraftError| {
-        Failure::Reply(json!({
+    let invalid = |error: CommandError| {
+        let mut reply = json!({
             "outcome": "ability_input_invalid",
             "detail": {"field": error.field, "reason_code": error.reason.as_str()},
-        }))
+        });
+        if let Some(hint) = command.command().input_hint(&error.field) {
+            reply["message"] = json!(hint);
+        }
+        Failure::Reply(reply)
     };
     check_deadline(deadline)?;
     if command.command() == AppCommand::MailSend && key.is_none() {

@@ -127,6 +127,9 @@ impl Fake {
                     Box::pin(create_draft(context, draft, driver))
                 }
                 CommandArgs::MailSend(draft) => Box::pin(send::run(context, draft, driver)),
+                CommandArgs::PhotoshopDocuments | CommandArgs::PhotoshopExport(_) => {
+                    panic!("the Mail fixture received a Photoshop command")
+                }
             }
         })
     }

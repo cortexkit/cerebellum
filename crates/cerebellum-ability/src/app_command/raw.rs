@@ -7,10 +7,10 @@ use crate::package::{
     PackageReason,
 };
 
-use super::{DraftError, DraftReason};
+use super::{CommandError, CommandReason};
 
 /// Return every top-level `name` value in wire order, including repeated names.
-pub fn top_level_names(bytes: &[u8]) -> Result<Vec<Value>, DraftError> {
+pub fn top_level_names(bytes: &[u8]) -> Result<Vec<Value>, CommandError> {
     let mut spans = Vec::new();
     scan::inspect(bytes, |path, span| {
         if matches!(path, [Key(name)] if name == "name") {
@@ -28,18 +28,18 @@ pub fn top_level_names(bytes: &[u8]) -> Result<Vec<Value>, DraftError> {
 }
 
 /// Refuse duplicate members at the request root, but allow nested duplicates.
-pub fn unique_top_level(bytes: &[u8]) -> Result<(), DraftError> {
+pub fn unique_top_level(bytes: &[u8]) -> Result<(), CommandError> {
     unique(bytes, Mode::UniqueTopLevel)
 }
 
 /// Refuse duplicate members at any object level, including objects inside arrays.
-pub fn unique_all_levels(bytes: &[u8]) -> Result<(), DraftError> {
+pub fn unique_all_levels(bytes: &[u8]) -> Result<(), CommandError> {
     unique(bytes, Mode::UniqueMembers)
 }
 
 /// Borrow the original `arguments.input` JSON token, preserving internal whitespace
 /// and escapes. Refuse an ambiguous `arguments` or `input` member.
-pub fn input_span(bytes: &[u8]) -> Result<Option<&[u8]>, DraftError> {
+pub fn input_span(bytes: &[u8]) -> Result<Option<&[u8]>, CommandError> {
     let mut arguments_seen = false;
     let mut input = None;
     let mut duplicate = false;
@@ -60,18 +60,18 @@ pub fn input_span(bytes: &[u8]) -> Result<Option<&[u8]>, DraftError> {
     Ok(input.map(|span| &bytes[span]))
 }
 
-fn unique(bytes: &[u8], mode: Mode) -> Result<(), DraftError> {
+fn unique(bytes: &[u8], mode: Mode) -> Result<(), CommandError> {
     scan::check_with_path(bytes, mode).map_err(|(reason, _)| refusal(reason))
 }
 
-fn refusal(reason: PackageReason) -> DraftError {
-    DraftError {
-        field: String::new(),
-        reason: match reason {
-            PackageReason::DuplicateMember => DraftReason::DuplicateMember,
-            _ => DraftReason::NotJson,
+fn refusal(reason: PackageReason) -> CommandError {
+    CommandError::new(
+        "",
+        match reason {
+            PackageReason::DuplicateMember => CommandReason::DuplicateMember,
+            _ => CommandReason::NotJson,
         },
-    }
+    )
 }
 
 #[cfg(test)]
