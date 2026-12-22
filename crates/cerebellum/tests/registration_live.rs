@@ -644,21 +644,8 @@ impl Fixture {
 }
 
 /// Binds, health and an outbound route, all answered promptly.
-async fn registration_home(test: &str) -> Option<PathBuf> {
-    // Each parent call waits for a separate daemon and its supervised programs
-    // to exit. With concurrent cold launches on macOS, even the test daemon's
-    // own control replies queued for several seconds. Keep the four head opens
-    // and health probe concurrent within each otherwise isolated run.
-    #[cfg(target_os = "macos")]
-    let _launch = {
-        static LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        LAUNCH.lock().await
-    };
-    managed_settings::fenced_home(test, HANG_GUARD).await
-}
-
 async fn serves_binds_health_and_outbound_routes(test: &str, registration_channel: bool) {
-    let Some(homes) = registration_home(test).await else {
+    let Some(homes) = managed_settings::fenced_home(test, HANG_GUARD).await else {
         return;
     };
     let fixture = std::sync::Arc::new(Fixture::start(registration_channel, &homes, None).await);
@@ -868,7 +855,7 @@ async fn managed_settings_capture_refusal_does_not_apply_legacy_settings() {
 }
 
 async fn check_managed_settings(test: &str, queue_age_stale_ms: u64, refusal: Option<&str>) {
-    let Some(homes) = registration_home(test).await else {
+    let Some(homes) = managed_settings::fenced_home(test, HANG_GUARD).await else {
         return;
     };
 
