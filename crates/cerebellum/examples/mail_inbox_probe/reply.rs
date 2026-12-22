@@ -241,8 +241,8 @@ impl Probe {
             end: Instant::now() + CASE,
             sent: None,
         };
+        let started = Instant::now();
         let result = std::thread::scope(|scope| {
-            let started = Instant::now();
             scope.spawn(|| {
                 while !done.load(Ordering::Acquire) {
                     let seen = look(&process);
