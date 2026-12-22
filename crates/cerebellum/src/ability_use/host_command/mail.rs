@@ -1,4 +1,9 @@
-//! Message construction, verification and delete-only cleanup for one Mail invocation.
+//! Message construction and verification for one Mail invocation.
+//!
+//! Mail can't be made to forget an outgoing message: neither `delete` nor
+//! closing it without saving works on macOS 27, and Mail saves it as a draft
+//! within 30 seconds. So a command that gives up after Make removes nothing and
+//! says that a draft may be left.
 
 mod authority;
 #[cfg(any(all(feature = "desk-probe", target_os = "macos"), all(test, unix)))]
@@ -8,8 +13,12 @@ mod native;
 mod send;
 #[cfg(any(app_commands_test_support, all(test, app_commands_reviewed)))]
 pub(crate) mod tests;
+mod text;
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use cerebellum_ability::app_command::{address_eq, address_parts, MailDraft};
 use serde_json::{json, Value};
@@ -24,13 +33,36 @@ pub(super) use authority::Commit;
 pub(crate) use authority::TestChecks;
 pub(super) use send::Services as SendServices;
 
-const ADAPTER_BUDGET: Duration = Duration::from_secs(20);
-// Leave time for the cutoff timer to wake and the blocking delete task to start.
-const DELETE_START_MARGIN: Duration = Duration::from_millis(400);
+const ADAPTER_BUDGET: Duration = Duration::from_secs(30);
+/// Event time for the sender, the subject and all recipients together, so that
+/// 50 recipients can't add up to 50 times the limit of one event.
+const FIELDS_TIMEOUT: Duration = Duration::from_secs(5);
+// Leave time for the cutoff timer to wake and the blocking task to start.
+const COMMIT_START_MARGIN: Duration = Duration::from_millis(400);
+
+/// What the person asked for. It decides what a refusal says about the message
+/// that is left behind.
+#[derive(Clone, Copy)]
+enum Command {
+    CreateDraft,
+    Send,
+}
+
+impl Command {
+    fn left_behind(self) -> &'static str {
+        match self {
+            Self::CreateDraft => {
+                "The draft wasn't finished. An incomplete one may be in Drafts in Apple Mail."
+            }
+            Self::Send => "No email was sent. A draft of it may be in Drafts in Apple Mail.",
+        }
+    }
+}
 
 pub(crate) struct Refusal {
     pub(super) code: &'static str,
-    pub(super) residual_message: bool,
+    /// The command whose outgoing message Mail may keep as a draft.
+    residual: Option<Command>,
     cause: Option<&'static str>,
     from: Option<String>,
 }
@@ -39,17 +71,30 @@ impl Refusal {
     fn new(code: &'static str) -> Self {
         Self {
             code,
-            residual_message: false,
+            residual: None,
             cause: None,
             from: None,
         }
     }
 
-    fn possible_residual() -> Self {
+    /// For a worker that ended without saying whether it had issued Make.
+    fn possible_residual(command: Command) -> Self {
         Self {
-            residual_message: true,
+            residual: Some(command),
             ..Self::new("mail_failed")
         }
+    }
+
+    /// A message whose content or signature isn't the one that was set.
+    fn mismatch(cause: &'static str) -> Self {
+        Self {
+            cause: Some(cause),
+            ..Self::new("content_mismatch")
+        }
+    }
+
+    pub(super) fn residual_message(&self) -> bool {
+        self.residual.is_some()
     }
 
     pub(super) fn reply(&self) -> Value {
@@ -63,9 +108,9 @@ impl Refusal {
         if matches!(self.code, "consent_unavailable" | "rules_unavailable") {
             reply["retryable"] = json!(true);
         }
-        if self.residual_message {
+        if let Some(command) = self.residual {
             reply["residual_message"] = json!(true);
-            reply["message"] = json!("An unsaved outgoing message may remain in Apple Mail.");
+            reply["message"] = json!(command.left_behind());
         } else if self.code == "mail_failed" {
             reply["message"] = json!("No draft was created and no email was sent in Apple Mail.");
         } else if self.code == "automation_permission_required" {
@@ -75,7 +120,7 @@ impl Refusal {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MailError {
     NotRunning,
     IdentityChanged,
@@ -99,17 +144,11 @@ impl MailError {
         })
     }
 
-    fn make_may_have_issued(self) -> bool {
+    /// Whether Mail may have got the event all the same.
+    fn may_have_issued(self) -> bool {
         matches!(
             self,
             Self::Failed | Self::ObjectGone | Self::AutomationDenied
-        )
-    }
-
-    fn cannot_delete(self) -> bool {
-        matches!(
-            self,
-            Self::ObjectGone | Self::IdentityChanged | Self::NotRunning
         )
     }
 }
@@ -222,15 +261,14 @@ impl ReadBack {
             "cc_bcc"
         } else if self.subject != draft.subject() {
             "subject"
-        } else if self.attachment_count != 0 || self.content != draft.body() {
+        } else if self.attachment_count != 0 || !self.content.is_empty() {
+            // The text is in the message's signature, which isn't part of its
+            // content. Anything in the content came from somewhere else.
             "content"
         } else {
             return Ok(());
         };
-        Err(Refusal {
-            cause: Some(cause),
-            ..Refusal::new("content_mismatch")
-        })
+        Err(Refusal::mismatch(cause))
     }
 }
 
@@ -250,20 +288,22 @@ fn read_back_address(sender: &str) -> &str {
 enum Set<'a> {
     Sender(&'a str),
     Subject(&'a str),
-    Content(&'a str),
     Recipient(&'a str),
-    SignatureNone,
 }
 
 trait Adapter: Send + 'static {
     type Message: Send;
     const MAKE_TIMEOUT: Duration;
-    const DELETE_TIMEOUT: Duration;
-    const SET_TIMEOUT: Duration;
+    /// One event without a limit of its own.
+    const EVENT_TIMEOUT: Duration;
     const READ_BACK_TIMEOUT: Duration;
     const ACCOUNTS_TIMEOUT: Duration;
-    const SEND_TIMEOUT: Duration;
+    /// The Save or Send that carries out what the person allowed.
+    const COMMIT_TIMEOUT: Duration;
 
+    /// Held from the clean-up of old temporary signatures until this call's own
+    /// is deleted. All calls that use the same Mail share it.
+    fn text_lock(&self) -> Arc<Mutex<()>>;
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError>;
     fn set(
@@ -272,11 +312,37 @@ trait Adapter: Send + 'static {
         target: &mut Self::Message,
         field: Set<'_>,
     ) -> Result<(), MailError>;
+    fn signature_names(&mut self, time: &mut Window) -> Result<Vec<String>, MailError>;
+    fn make_signature(
+        &mut self,
+        time: &mut Window,
+        name: &str,
+        text: &str,
+    ) -> Result<(), MailError>;
+    fn signature_text(&mut self, time: &mut Window, name: &str) -> Result<String, MailError>;
+    fn delete_signature(&mut self, time: &mut Window, name: &str) -> Result<(), MailError>;
+    fn set_message_signature(
+        &mut self,
+        time: &mut Window,
+        target: &mut Self::Message,
+        name: &str,
+    ) -> Result<(), MailError>;
+    fn message_signature(
+        &mut self,
+        time: &mut Window,
+        target: &mut Self::Message,
+    ) -> Result<String, MailError>;
     fn read_back(
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,
     ) -> Result<ReadBack, MailError>;
+    /// Save a message that is about to be sent.
+    fn save_before_send(
+        &mut self,
+        time: &mut Window,
+        target: &mut Self::Message,
+    ) -> Result<(), MailError>;
     fn save(
         &mut self,
         time: &mut Window,
@@ -290,13 +356,16 @@ trait Adapter: Send + 'static {
         prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<bool, MailError>;
     fn id(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError>;
-    fn delete(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError>;
 }
 
 struct Window {
     deadline: Instant,
     budget: Duration,
     spent: Duration,
+    /// The adapter's own words for the last failure, which the attended
+    /// programs report.
+    #[cfg(all(feature = "desk-probe", target_os = "macos"))]
+    detail: Option<String>,
 }
 
 struct Budget {
@@ -318,19 +387,34 @@ impl Budget {
 
     fn event<T>(
         &mut self,
-        reserve: Duration,
-        read: impl FnOnce(&mut Window) -> Result<T, MailError>,
+        run: impl FnOnce(&mut Window) -> Result<T, MailError>,
     ) -> Result<T, MailError> {
-        if self.available(reserve).is_zero() {
+        let mut everything = self.remaining;
+        self.event_in(&mut everything, Duration::ZERO, run)
+    }
+
+    /// One event of a group that shares the event time `left`. `reserve` is
+    /// kept for a later event.
+    fn event_in<T>(
+        &mut self,
+        left: &mut Duration,
+        reserve: Duration,
+        run: impl FnOnce(&mut Window) -> Result<T, MailError>,
+    ) -> Result<T, MailError> {
+        let budget = self.available(reserve).min(left.saturating_sub(reserve));
+        if budget.is_zero() {
             return Err(MailError::Expired);
         }
         let mut window = Window {
             deadline: self.cutoff(reserve),
-            budget: self.remaining - reserve,
+            budget,
             spent: Duration::ZERO,
+            #[cfg(all(feature = "desk-probe", target_os = "macos"))]
+            detail: None,
         };
-        let result = read(&mut window);
+        let result = run(&mut window);
         self.remaining = self.remaining.saturating_sub(window.spent);
+        *left = left.saturating_sub(window.spent);
         result
     }
 }
@@ -339,11 +423,14 @@ struct Work<A: Adapter> {
     adapter: A,
     budget: Budget,
     draft: MailDraft,
+    command: Command,
+    /// Whether Mail may have got the event that makes the message.
+    make_issued: bool,
     message: Option<A::Message>,
 }
 
 impl<A: Adapter> Work<A> {
-    fn new(adapter: A, draft: MailDraft, deadline: Instant) -> Self {
+    fn new(adapter: A, draft: MailDraft, command: Command, deadline: Instant) -> Self {
         Self {
             adapter,
             budget: Budget {
@@ -351,6 +438,8 @@ impl<A: Adapter> Work<A> {
                 remaining: ADAPTER_BUDGET,
             },
             draft,
+            command,
+            make_issued: false,
             message: None,
         }
     }
@@ -359,7 +448,7 @@ impl<A: Adapter> Work<A> {
         context.check_pre_make()?;
         let accounts = self
             .budget
-            .event(Duration::ZERO, |time| self.adapter.accounts(time))
+            .event(|time| self.adapter.accounts(time))
             .map_err(MailError::refusal)?;
         Sender::resolve(&accounts, self.draft.from())
     }
@@ -379,27 +468,19 @@ impl<A: Adapter> Work<A> {
         check_before_write: impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
         check_before_write()?;
-        if self
-            .budget
-            .available(A::DELETE_TIMEOUT + DELETE_START_MARGIN)
-            <= A::MAKE_TIMEOUT
-        {
+        // A Make that is stopped early would leave a draft for nothing.
+        if self.budget.available(Self::COMMIT_RESERVE) <= A::MAKE_TIMEOUT {
             return Err(Refusal::new("expired"));
         }
-        self.message = Some(
-            self.budget
-                .event(A::DELETE_TIMEOUT + DELETE_START_MARGIN, |time| {
-                    self.adapter.make(time)
-                })
-                .map_err(|error| Refusal {
-                    residual_message: error.make_may_have_issued(),
-                    ..error.refusal()
-                })?,
-        );
+        let made = self.budget.event(|time| self.adapter.make(time));
+        self.make_issued = made
+            .as_ref()
+            .err()
+            .is_none_or(|error| error.may_have_issued());
+        self.message = Some(made.map_err(MailError::refusal)?);
         let fields = [
             Set::Sender(&sender.address),
             Set::Subject(self.draft.subject()),
-            Set::Content(self.draft.body()),
         ]
         .into_iter()
         .chain(
@@ -407,80 +488,58 @@ impl<A: Adapter> Work<A> {
                 .to()
                 .iter()
                 .map(|address| Set::Recipient(address)),
-        )
-        .chain([Set::SignatureNone]);
+        );
+        let mut left = FIELDS_TIMEOUT;
         for field in fields {
             check_before_write()?;
             let target = self.message.as_mut().expect("constructed message");
             self.budget
-                .event(A::DELETE_TIMEOUT + DELETE_START_MARGIN, |time| {
+                .event_in(&mut left, Duration::ZERO, |time| {
                     self.adapter.set(time, target, field)
                 })
-                .map_err(|error| Self::message_error(&mut self.message, error))?;
+                .map_err(MailError::refusal)?;
         }
-        Ok(())
+        // After the sender, because Mail may put in the signature of the
+        // sender's account when the sender changes.
+        self.put_text(&check_before_write)
     }
 
     fn reread_accounts(&mut self) -> Result<Vec<Account>, Refusal> {
         self.budget
-            .event(A::DELETE_TIMEOUT + DELETE_START_MARGIN, |time| {
-                self.adapter.accounts(time)
-            })
-            .map_err(|error| {
-                // An account disappearing does not invalidate the outgoing
-                // message specifier. It still needs delete-only cleanup.
-                if error == MailError::ObjectGone {
-                    error.refusal()
-                } else {
-                    Self::message_error(&mut self.message, error)
-                }
-            })
+            .event(|time| self.adapter.accounts(time))
+            .map_err(MailError::refusal)
     }
 
     fn read_back(&mut self, sender: &Sender) -> Result<(), Refusal> {
         let target = self.message.as_mut().expect("constructed message");
-        let read = self
-            .budget
-            .event(A::DELETE_TIMEOUT + DELETE_START_MARGIN, |time| {
-                self.adapter.read_back(time, target)
-            })
-            .map_err(|error| Self::message_error(&mut self.message, error))?;
-        read.compare(sender, &self.draft)
+        self.budget
+            .event(|time| self.adapter.read_back(time, target))
+            .map_err(MailError::refusal)?
+            .compare(sender, &self.draft)
     }
 
-    fn message_error(message: &mut Option<A::Message>, error: MailError) -> Refusal {
-        let mut refusal = error.refusal();
-        if error.cannot_delete() {
-            refusal.residual_message = message.take().is_some();
-        }
-        refusal
-    }
-
-    fn cleanup(mut self, mut refusal: Refusal) -> Outcome {
-        if let Some(mut target) = self.message.take() {
-            refusal.residual_message = self
-                .budget
-                .event(Duration::ZERO, |time| {
-                    self.adapter.delete(time, &mut target)
-                })
-                .is_err();
-        }
-        Outcome::MailRefused(refusal)
+    /// End the command without its effect. After Make, Mail keeps the message
+    /// as a draft, so the refusal says so.
+    fn give_up(&self, refusal: Refusal) -> Outcome {
+        Outcome::MailRefused(Refusal {
+            residual: self.make_issued.then_some(self.command),
+            ..refusal
+        })
     }
 
     fn save(mut self, sender: &Sender, mark: authority::AuthorizedCommit) -> Outcome {
         if let Err(refusal) = self.read_back(sender) {
-            return self.cleanup(refusal);
+            return self.give_up(refusal);
         }
         let issue = match tokio::runtime::Handle::current()
-            .block_on(mark.prepare_issue(self.cutoff_for_cleanup()))
+            .block_on(mark.prepare_issue(self.commit_cutoff()))
         {
             Ok(issue) => issue,
-            Err(refusal) => return self.cleanup(refusal),
+            Err(refusal) => return self.give_up(refusal),
         };
         let mut issued = false;
         let target = self.message.as_mut().expect("constructed message");
-        let result = self.budget.event(A::DELETE_TIMEOUT, |time| {
+        let result = self.budget.event(|time| {
             let deadline = time.deadline;
             self.adapter.save(time, target, || {
                 let handoff = issue
@@ -491,15 +550,14 @@ impl<A: Adapter> Work<A> {
             })
         });
         if !issued {
-            let refusal =
-                Self::message_error(&mut self.message, result.err().unwrap_or(MailError::Failed));
-            return self.cleanup(refusal);
+            let error = result.err().unwrap_or(MailError::Failed);
+            return self.give_up(error.refusal());
         }
-        // Once issued, even a failed Save may have taken effect. Never delete.
+        // Once issued, even a failed Save may have taken effect.
         if result.is_err()
             || self
                 .budget
-                .event(Duration::ZERO, |time| self.adapter.id(time, target))
+                .event(|time| self.adapter.id(time, target))
                 .is_err()
         {
             Outcome::DraftUncertain
@@ -507,17 +565,27 @@ impl<A: Adapter> Work<A> {
             Outcome::Created
         }
     }
+
+    const COMMIT_RESERVE: Duration = A::COMMIT_TIMEOUT.saturating_add(COMMIT_START_MARGIN);
+
+    /// When the checks before the committed Save or Send must have ended, so
+    /// that the event still gets its whole time.
+    fn commit_cutoff(&self) -> Instant {
+        if self.budget.remaining <= Self::COMMIT_RESERVE {
+            Instant::now()
+        } else {
+            self.budget.cutoff(Self::COMMIT_RESERVE)
+        }
+    }
 }
 
 async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter) -> Outcome {
-    use std::sync::Arc;
-
     let Some(deadline) = context.deadline else {
         return Outcome::Refused("internal_error");
     };
     let context = Arc::new(context);
     let prepare_context = Arc::clone(&context);
-    let work = Work::new(adapter, draft, deadline);
+    let work = Work::new(adapter, draft, Command::CreateDraft, deadline);
     let (work, sender_and_accounts) = match tokio::task::spawn_blocking(move || {
         let mut work = work;
         let prepared = work.resolve_sender(&prepare_context).and_then(|sender| {
@@ -530,12 +598,14 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
     {
         Ok(joined) => joined,
         // The blocking worker owned the message. A JoinError cannot establish
-        // that Make was never issued or that delete-only cleanup ran.
-        Err(_) => return Outcome::MailRefused(Refusal::possible_residual()),
+        // that Make was never issued.
+        Err(_) => {
+            return Outcome::MailRefused(Refusal::possible_residual(Command::CreateDraft));
+        }
     };
     let save = async {
         let (sender, accounts) = sender_and_accounts?;
-        let cutoff = work.cutoff_for_cleanup();
+        let cutoff = work.commit_cutoff();
         let mark = context
             .commit
             .mark(&context, cutoff, || sender.check(&accounts))
@@ -544,16 +614,17 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
         Ok((sender, authorized))
     }
     .await;
+    let (sender, mark) = match save {
+        Ok(authorized) => authorized,
+        Err(refusal) => return work.give_up(refusal),
+    };
     // Keep ownership of the one message while the arbiter can detach its route.
     // The context also keeps the agent's call counted as running until the
     // native work ends, even if the call has already answered `uncertain`.
     let worker_context = Arc::clone(&context);
     let worker = tokio::task::spawn_blocking(move || {
         let _context = worker_context;
-        match save {
-            Ok((sender, mark)) => work.save(&sender, mark),
-            Err(refusal) => work.cleanup(refusal),
-        }
+        work.save(&sender, mark)
     });
     let result = tokio::select! {
         biased;
@@ -564,7 +635,7 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
         _ if context.handoff.is_unknown() => Outcome::DraftUncertain,
         Ok(outcome) => outcome,
         Err(_) if context.terminal.witness.committed() => Outcome::DraftUncertain,
-        Err(_) => Outcome::MailRefused(Refusal::possible_residual()),
+        Err(_) => Outcome::MailRefused(Refusal::possible_residual(Command::CreateDraft)),
     }
 }
 
@@ -576,17 +647,6 @@ pub(super) async fn native_draft(context: Context, draft: MailDraft) -> Outcome 
 #[cfg(target_os = "macos")]
 pub(super) async fn native_send(context: Context, draft: MailDraft) -> Outcome {
     send::run(context, draft, native::Native::default()).await
-}
-
-impl<A: Adapter> Work<A> {
-    fn cutoff_for_cleanup(&self) -> Instant {
-        let reserve = A::DELETE_TIMEOUT + DELETE_START_MARGIN;
-        if self.budget.remaining <= reserve {
-            Instant::now()
-        } else {
-            self.budget.cutoff(reserve)
-        }
-    }
 }
 
 #[cfg(test)]

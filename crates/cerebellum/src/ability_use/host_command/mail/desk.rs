@@ -12,13 +12,12 @@ use std::{
 use cerebellum_ability::app_command::address_parts;
 
 #[cfg(not(test))]
-use super::{native::Native, *};
-#[cfg(not(test))]
-use crate::mail_handoffs::{Registry, Signal};
-#[cfg(not(test))]
-use cerebellum_ability::app_command::{decode, AppCommand, CommandArgs};
-#[cfg(not(test))]
 use std::{env, io::Write};
+
+#[cfg(not(test))]
+mod message;
+#[cfg(not(test))]
+pub use message::{CommandMessage, Email};
 
 #[cfg(test)]
 use self::tests::{draft_probe, env, owner, scratch_root, send_probe};
@@ -84,6 +83,19 @@ impl Args {
             send_to,
         })
     }
+}
+
+/// Whether the person approved this run and gave it a private folder. The other
+/// attended Mail program asks here too, so both accept the same conditions.
+#[cfg(not(test))]
+pub fn attended_run_ready() -> bool {
+    approved(env::var_os("CK_DESK_PROBE_APPROVED"))
+        && scratch_ready(
+            env::var_os("XDG_DATA_HOME"),
+            &scratch_root(Path::new(ROOT)),
+            rustix::process::geteuid().as_raw(),
+            &owner,
+        )
 }
 
 fn create_log(root: &Path) -> io::Result<fs::File> {
@@ -152,224 +164,90 @@ fn run_with<T>(
 }
 
 #[cfg(not(test))]
-fn draft_probe(args: &Args, log: &mut fs::File) -> io::Result<Option<(Native, Sender)>> {
+fn draft_probe(args: &Args, log: &mut fs::File) -> io::Result<Option<String>> {
     // `run_with` has checked the person's approval before it calls this.
     cerebellum_macos::apple_mail::open_events_for_attended_check();
-    let mut adapter = Native::default();
-    let mut budget = Budget {
-        deadline: Instant::now() + ADAPTER_BUDGET,
-        remaining: ADAPTER_BUDGET,
-    };
-    let accounts = match budget.event(Duration::ZERO, |time| adapter.accounts(time)) {
-        Ok(accounts) => accounts,
-        Err(error) => {
-            refused(log, "accounts", error.refusal())?;
-            return Ok(None);
-        }
-    };
-    writeln!(
-        log,
-        "accounts: total={} enabled={} eligible_addresses={}",
-        accounts.len(),
-        accounts.iter().filter(|account| account.enabled).count(),
-        accounts
-            .iter()
-            .flat_map(|account| &account.addresses)
-            .filter(|address| address_parts(address).is_some())
-            .count(),
-    )?;
-    let sender = match Sender::resolve(&accounts, Some(&args.from)) {
-        Ok(sender) => sender,
-        Err(error) => {
-            refused(log, "sender", error)?;
-            return Ok(None);
-        }
-    };
     let one = ["probe-0@example.invalid".to_owned()];
     let many: Vec<_> = (0..50)
         .map(|i| format!("probe-{i}@example.invalid"))
         .collect();
     let big = "内容\n".repeat(9_362) + "ab";
     assert_eq!(big.len(), 65_536);
-    for (name, to, body, effect) in [
-        (
-            "multi-line LF",
-            one.as_slice(),
-            "First\nSecond",
-            Effect::ReadBack,
-        ),
-        (
-            "trailing newline",
-            one.as_slice(),
-            "First\n",
-            Effect::ReadBack,
-        ),
-        (
-            "non-ASCII",
-            one.as_slice(),
-            "日本語 café 🧪",
-            Effect::ReadBack,
-        ),
-        (
-            "65,536-byte body",
-            one.as_slice(),
-            big.as_str(),
-            Effect::ReadBack,
-        ),
+    for (name, to, body) in [
+        ("multi-line LF", one.as_slice(), "First\nSecond"),
+        ("trailing newline", one.as_slice(), "First\n"),
+        ("non-ASCII", one.as_slice(), "日本語 café 🧪"),
+        ("65,536-byte body", one.as_slice(), big.as_str()),
         (
             "50 recipients",
             many.as_slice(),
             "Attended Apple Mail draft check",
-            Effect::Save,
         ),
     ] {
-        let (next, passed) = sample(adapter, &sender, name, to, body, effect, log)?;
-        if !passed {
+        if !sample(&args.from, name, to, body, false, log)? {
             return Ok(None);
         }
-        adapter = next;
     }
-    Ok(Some((adapter, sender)))
+    Ok(Some(args.from.clone()))
 }
 
 #[cfg(not(test))]
-fn send_probe(
-    (adapter, sender): (Native, Sender),
-    recipient: String,
-    log: &mut fs::File,
-) -> io::Result<bool> {
+fn send_probe(from: String, recipient: String, log: &mut fs::File) -> io::Result<bool> {
     sample(
-        adapter,
-        &sender,
+        &from,
         "explicit send",
         &[recipient],
         "Attended Apple Mail send check",
-        Effect::Send,
+        true,
         log,
     )
-    .map(|(_, passed)| passed)
 }
 
-#[derive(Clone, Copy)]
-#[cfg(not(test))]
-enum Effect {
-    ReadBack,
-    Save,
-    Send,
-}
-
+/// Make one message as the commands do and save or send it. Nothing can remove
+/// an unfinished one, so a sample that stops may leave a draft, as a command
+/// does.
 #[cfg(not(test))]
 fn sample(
-    adapter: Native,
-    sender: &Sender,
+    from: &str,
     name: &str,
     to: &[String],
     body: &str,
-    effect: Effect,
+    send: bool,
     log: &mut impl Write,
-) -> io::Result<(Native, bool)> {
-    let input =
-        json!({"from":sender.address,"to":to,"subject":"Apple Mail desk check","body":body});
-    let CommandArgs::MailCreateDraft(draft) = decode(
-        AppCommand::MailCreateDraft,
-        &serde_json::to_vec(&input).map_err(io::Error::other)?,
-    )
-    .map_err(|_| io::Error::other("probe input refused"))?
-    else {
-        return Err(io::Error::other("unexpected probe input"));
+) -> io::Result<bool> {
+    let email = Email {
+        from,
+        to,
+        subject: "Apple Mail desk check",
+        body,
+        send,
     };
-    let mut work = Work::new(adapter, draft, Instant::now() + ADAPTER_BUDGET);
-    let compare = work
-        .make_and_set(sender, || Ok(()))
-        .and_then(|()| work.read_back(sender));
-    let result = compare.and_then(|()| match effect {
-        Effect::ReadBack => Ok(("checked", true)),
-        _ => issue(&mut work, sender, effect),
-    });
-    // The target is removed from work as soon as Save or Send is issued.
-    // Otherwise delete only the unsaved message this sample made.
-    let remaining = work.message.take().is_some_and(|mut target| {
-        work.budget
-            .event(Duration::ZERO, |time| {
-                work.adapter.delete(time, &mut target)
-            })
-            .is_err()
-    });
-    let passed = match result {
-        Err(mut error) => {
-            error.residual_message |= remaining;
-            refused(log, name, error)?
+    let mut message = CommandMessage::new(&email).map_err(io::Error::other)?;
+    let ready = message.build().and_then(|()| message.complete());
+    let (outcome, passed) = match ready {
+        Err(why) => {
+            let left = if message.may_be_left() {
+                "; an incomplete draft may be in Drafts"
+            } else {
+                ""
+            };
+            (format!("refused: {why}{left}"), false)
         }
-        Ok((status, passed)) => {
-            writeln!(
-                log,
-                "{name}: read-back matched; {status}; residual_unsaved={remaining}"
-            )?;
-            passed && !remaining
-        }
+        Ok(()) if send => match message.send() {
+            Ok(true) => ("sent".into(), true),
+            Ok(false) => ("send uncertain; not retried".into(), false),
+            Err(why) => (format!("send uncertain; not retried: {why}"), false),
+        },
+        Ok(()) => match message.save() {
+            Ok(()) => ("saved in Drafts".into(), true),
+            Err(why) => (format!("save uncertain; not retried: {why}"), false),
+        },
     };
-    Ok((work.adapter, passed))
-}
-
-#[cfg(not(test))]
-fn issue(
-    work: &mut Work<Native>,
-    sender: &Sender,
-    effect: Effect,
-) -> Result<(&'static str, bool), Refusal> {
-    sender.check(&work.reread_accounts()?)?;
-    work.read_back(sender)?;
-    let target = work.message.as_mut().expect("constructed specimen");
-    let mut issued = false;
-    let result = work.budget.event(Native::DELETE_TIMEOUT, |time| {
-        let on_issue = || {
-            issued = true;
-            // No withdrawal runs in this program, so nothing waits for this.
-            Ok(Registry::default().register("", Signal::default(), None))
-        };
-        match effect {
-            Effect::Save => work.adapter.save(time, target, on_issue).map(|()| true),
-            Effect::Send => work.adapter.send(time, target, || Ok(on_issue)),
-            Effect::ReadBack => unreachable!(),
-        }
-    });
-    if !issued {
-        return Err(Work::<Native>::message_error(
-            &mut work.message,
-            result.err().unwrap_or(MailError::Failed),
-        ));
+    writeln!(log, "{name}: {outcome}")?;
+    for event in message.events() {
+        writeln!(log, "  {event}")?;
     }
-    let mut target = work.message.take().expect("issued against own specimen");
-    match (effect, result) {
-        (Effect::Save, Ok(true)) => {
-            let observation = work
-                .budget
-                .event(Duration::ZERO, |time| work.adapter.id(time, &mut target));
-            Ok(match observation {
-                Ok(()) => ("save confirmed; outgoing object still addressable", true),
-                Err(MailError::ObjectGone) => {
-                    ("save replied; outgoing object no longer addressable", true)
-                }
-                Err(_) => ("save replied; outgoing object state unknown", false),
-            })
-        }
-        (Effect::Send, Ok(true)) => Ok(("send confirmed", true)),
-        (Effect::Save, _) => Ok(("save uncertain; not retried", false)),
-        (Effect::Send, _) => Ok(("send uncertain; not retried", false)),
-        (Effect::ReadBack, _) => unreachable!(),
-    }
-}
-
-#[cfg(not(test))]
-fn refused(log: &mut impl Write, name: &str, error: Refusal) -> io::Result<bool> {
-    writeln!(
-        log,
-        "{name}: {}; cause={}; residual_unsaved={}",
-        error.code,
-        error.cause.unwrap_or("none"),
-        error.residual_message
-    )?;
-    Ok(false)
+    Ok(passed)
 }
 
 #[cfg(test)]

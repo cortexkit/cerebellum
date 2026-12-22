@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::{
-    ability_use::host_command::mail::tests::{Change, Fake, Step, Step::*},
+    ability_use::host_command::mail::tests::{Change, Fake, Step, Step::*, TEXT},
     cingulate_client::{double::Reply, wire},
     email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount},
 };
@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 mod races;
 mod review;
+mod text;
 
 const SEND: &str = r#"{"from":"From@example.net","to":["test@example.com","other@example.com"],"subject":"private-message-marker","body":"private-body-marker\n日本語\n"}"#;
 const MACHINE: &str = "11223344556677889900aabbccddeeff";
@@ -73,13 +74,44 @@ fn evidence(fake: &Fake, marked: bool, issued: bool) {
     assert_eq!(terminal.witness_committed.load(Ordering::SeqCst), issued);
 }
 
-fn writes(fake: &Fake, sends: usize, deletes: usize) {
-    let events = fake.events();
-    assert_eq!(events.iter().filter(|(s, _)| *s == Send).count(), sends);
-    assert_eq!(events.iter().filter(|(s, _)| *s == Delete).count(), deletes);
-    assert!(!events.iter().any(|(s, _)| matches!(s, Save | Id)));
-    for (event, target) in events {
-        let expected = (!matches!(event, Accounts | Make | ReReadAccounts)).then_some(0);
+const NOT_SENT: &str = "No email was sent. A draft of it may be in Drafts in Apple Mail.";
+
+/// The reply when the call gave up after Make.
+fn left(mut reply: Value) -> Value {
+    reply["residual_message"] = json!(true);
+    reply["message"] = json!(NOT_SENT);
+    reply
+}
+
+/// All steps until the email is complete, for a message to two recipients.
+fn built() -> Vec<Step> {
+    let mut steps = vec![Accounts, Make, SetSender, SetSubject, AddTo, AddTo];
+    steps.extend(TEXT);
+    steps.extend([ReadBack, ReReadAccounts]);
+    steps
+}
+
+/// How many emails went out. Each was saved once before, and nothing is left in
+/// the person's list of signatures.
+fn writes(fake: &Fake, sends: usize) {
+    let steps = fake.steps();
+    let at = |wanted: Step| -> Vec<usize> {
+        let steps = steps.iter().enumerate();
+        steps
+            .filter(|(_, step)| **step == wanted)
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let (saves, sent) = (at(SaveBeforeSend), at(Send));
+    assert_eq!(sent.len(), sends);
+    assert!(saves.len() <= 1, "{steps:?}");
+    if let [sent] = sent[..] {
+        assert!(matches!(saves[..], [saved] if saved < sent), "{steps:?}");
+    }
+    assert!(!steps.iter().any(|s| matches!(s, Save | Id)));
+    assert_eq!(fake.signatures(), Vec::<String>::new());
+    for (event, target) in fake.events() {
+        let expected = event.names_the_message().then_some(0);
         assert_eq!(target, expected, "{event:?}");
     }
 }
@@ -108,25 +140,12 @@ async fn covered_send_never_files_and_replays_while_block_stops_before_make() {
     assert_eq!(sent["result"]["status"], "sent");
     assert_eq!(sent, send(&f, SEND).await);
     assert_eq!(snapshot(&f, "send-key").state, CallState::Replied);
-    assert_eq!(
-        fake.steps(),
-        [
-            Accounts,
-            Make,
-            SetSender,
-            SetSubject,
-            SetContent,
-            AddTo,
-            AddTo,
-            Signature,
-            ReadBack,
-            ReReadAccounts,
-            FinalReadBack,
-            Send
-        ]
-    );
+    let mut steps = built();
+    steps.extend([SaveBeforeSend, FinalReadBack, Send]);
+    assert_eq!(fake.steps(), steps);
+    assert_eq!(fake.texts(), ["private-body-marker\n日本語\n"]);
     evidence(&fake, true, true);
-    writes(&fake, 1, 0);
+    writes(&fake, 1);
     no_card_or_read(&f);
     assert_audit(&f, "sent", None).await;
 
@@ -152,26 +171,22 @@ async fn omitted_from_refuses_an_alias_added_before_send() {
     add(&f, Effect::Allow).await;
     assert_eq!(
         send(&f, INPUT).await,
-        json!({"outcome":"sender_unresolved"})
+        left(json!({"outcome":"sender_unresolved"}))
     );
     let steps = fake.steps();
     assert!(steps.starts_with(&[Accounts, Make, SetSender]), "{steps:?}");
-    assert!(
-        steps.ends_with(&[ReadBack, ReReadAccounts, Delete]),
-        "{steps:?}"
-    );
+    assert!(steps.ends_with(&[ReadBack, ReReadAccounts]), "{steps:?}");
     evidence(&fake, false, false);
-    writes(&fake, 0, 1);
+    writes(&fake, 0);
 }
 
 #[tokio::test]
-async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_after_send() {
-    for (stage, change, expected, marked, issued, deleted) in [
+async fn send_issue_boundary_preserves_call_record_evidence_and_says_what_is_left() {
+    for (stage, change, expected, marked, issued) in [
         (
             Accounts,
             Change::Permission,
             "automation_permission_required",
-            false,
             false,
             false,
         ),
@@ -181,24 +196,15 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_af
             "automation_permission_required",
             false,
             false,
-            false,
         ),
-        (Make, Change::LostReply, "mail_failed", false, false, false),
-        (
-            ReadBack,
-            Change::AppendSignature,
-            "content_mismatch",
-            false,
-            false,
-            true,
-        ),
+        (Make, Change::LostReply, "mail_failed", false, false),
+        (ReadBack, Change::Content, "content_mismatch", false, false),
         (
             ReadBack,
             Change::Attachment,
             "content_mismatch",
             false,
             false,
-            true,
         ),
         (
             ReReadAccounts,
@@ -206,7 +212,6 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_af
             "sender_unresolved",
             false,
             false,
-            true,
         ),
         (
             ReReadAccounts,
@@ -214,7 +219,6 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_af
             "mail_failed",
             false,
             false,
-            true,
         ),
         (
             FinalReadBack,
@@ -222,7 +226,6 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_af
             "content_mismatch",
             true,
             false,
-            true,
         ),
         (
             FinalReadBack,
@@ -230,20 +233,26 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_af
             "content_mismatch",
             true,
             false,
-            true,
         ),
         (
-            Send,
-            Change::Identity,
-            "mail_identity_refused",
-            true,
+            SaveBeforeSend,
+            Change::TimedOut,
+            "mail_failed",
             false,
             false,
         ),
-        (Send, Change::Build, "mail_failed", true, false, true),
-        (Send, Change::Permission, "uncertain", true, true, false),
-        (Send, Change::Unconfirmed, "uncertain", true, true, false),
-        (Send, Change::LostReply, "uncertain", true, true, false),
+        (
+            SaveBeforeSend,
+            Change::ObjectGone,
+            "mail_failed",
+            false,
+            false,
+        ),
+        (Send, Change::Identity, "mail_identity_refused", true, false),
+        (Send, Change::Build, "mail_failed", true, false),
+        (Send, Change::Permission, "uncertain", true, true),
+        (Send, Change::Unconfirmed, "uncertain", true, true),
+        (Send, Change::LostReply, "uncertain", true, true),
     ] {
         let fake = fake_at(stage, change);
         let f = rig_for(&fake, false);
@@ -255,6 +264,13 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_af
             assert!(reply.get("outcome").is_none());
         } else {
             assert_eq!(reply["outcome"], expected, "{stage:?}: {reply}");
+            let made = stage != Accounts;
+            assert_eq!(
+                reply["residual_message"] == true,
+                made,
+                "{stage:?}: {reply}"
+            );
+            assert_eq!(reply["message"] == NOT_SENT, made, "{stage:?}: {reply}");
         }
         assert_eq!(send(&f, SEND).await, reply);
         evidence(&fake, marked, issued);
@@ -266,7 +282,7 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_af
                 CallState::Refused
             }
         );
-        writes(&fake, usize::from(issued), usize::from(deleted));
+        writes(&fake, usize::from(issued));
         assert_audit(&f, expected, None).await;
     }
 }
@@ -274,7 +290,7 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_never_deletes_af
 #[tokio::test]
 async fn join_errors_after_make_disclose_a_possible_residual_message() {
     for (stage, state) in [
-        (SetContent, CallState::Refused),
+        (SetSignature, CallState::Refused),
         (FinalReadBack, CallState::Unknown),
     ] {
         let fake = fake_at(stage, Change::Panic);
@@ -285,8 +301,12 @@ async fn join_errors_after_make_disclose_a_possible_residual_message() {
         assert_eq!(reply["residual_message"], true, "{stage:?}: {reply}");
         assert_eq!(send(&f, SEND).await, reply);
         assert_eq!(snapshot(&f, "send-key").state, state);
+        assert_eq!(reply["message"], NOT_SENT);
         evidence(&fake, stage == FinalReadBack, false);
-        writes(&fake, 0, 0);
+        // A panic is the one way out that leaves the signature. The next call
+        // deletes it.
+        fake.clear_signatures();
+        writes(&fake, 0);
         assert_audit(&f, "mail_failed", None).await;
     }
 }
@@ -326,7 +346,7 @@ async fn grant_loss_through_final_read_back_prevents_send() {
             }
         );
         evidence(&fake, marked, false);
-        writes(&fake, 0, 1);
+        writes(&fake, 0);
         assert_audit(&f, "withdrawn", None).await;
     }
 }

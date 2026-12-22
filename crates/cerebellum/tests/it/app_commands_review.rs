@@ -141,6 +141,30 @@ const MARKERS: &[&str] = &[
 /// Files that name the Mail commands but can't change what a build does.
 const NOT_IN_A_BUILD: &[(&str, &str)] = &[
     (
+        "scripts/desk-build-mail-speed.sh",
+        "builds the programs that measure Mail",
+    ),
+    (
+        "scripts/desk/mail-speed/mail-kit.sh",
+        "measures Mail on a test computer",
+    ),
+    (
+        "scripts/desk/mail-speed/mail_lab.py",
+        "the made-up mail server for that",
+    ),
+    (
+        "scripts/desk/mail-speed/run-mail-reply.sh",
+        "measures Mail on a test computer",
+    ),
+    (
+        "scripts/desk/mail-speed/run-mail-speed.sh",
+        "measures Mail on a test computer",
+    ),
+    (
+        "scripts/desk/mail-speed/test_mail_lab.py",
+        "tests the made-up mail server",
+    ),
+    (
         "scripts/lib/fast-gate-plan.sh",
         "chooses the tests to run before a merge",
     ),

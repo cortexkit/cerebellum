@@ -106,11 +106,9 @@ impl Fixture {
     pub fn assert_only_one_send(&self) {
         let events = self.fake.events();
         assert_eq!(events.iter().filter(|(step, _)| *step == Send).count(), 1);
-        assert!(!events
-            .iter()
-            .any(|(step, _)| matches!(step, Delete | Save | Id)));
+        assert!(!events.iter().any(|(step, _)| matches!(step, Save | Id)));
         for (event, target) in events {
-            let expected = (!matches!(event, Accounts | Make | ReReadAccounts)).then_some(0);
+            let expected = event.names_the_message().then_some(0);
             assert_eq!(target, expected, "{event:?}");
         }
     }

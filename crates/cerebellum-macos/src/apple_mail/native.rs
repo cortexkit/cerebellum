@@ -17,6 +17,9 @@ pub(super) const OBJECT: Code = code(b"obj ");
 pub(super) const TYPE: Code = code(b"type");
 pub(super) const ENUM: Code = code(b"enum");
 pub(super) const INTEGER: Code = code(b"long");
+/// Mail answers Make with an id of this 64-bit type, although the ids it lists
+/// are of the 32-bit one.
+pub(super) const WIDE_INTEGER: Code = code(b"comp");
 pub(super) const DIRECT: Code = code(b"----");
 pub(super) const NOT_FOUND: i32 = -1701;
 
@@ -68,6 +71,32 @@ extern "C" {
         out: *mut RawDesc,
     ) -> i16;
     fn AESendMessage(event: *const RawDesc, reply: *mut RawDesc, mode: i32, ticks: c_long) -> i32;
+    #[cfg(feature = "desk-probe")]
+    fn CreateRangeDescriptor(
+        start: *mut RawDesc,
+        stop: *mut RawDesc,
+        dispose_inputs: u8,
+        out: *mut RawDesc,
+    ) -> i16;
+    #[cfg(feature = "desk-probe")]
+    fn CreateCompDescriptor(
+        operator: Code,
+        left: *mut RawDesc,
+        right: *mut RawDesc,
+        dispose_inputs: u8,
+        out: *mut RawDesc,
+    ) -> i16;
+    #[cfg(feature = "desk-probe")]
+    fn CreateLogicalDescriptor(
+        terms: *mut RawDesc,
+        operator: Code,
+        dispose_inputs: u8,
+        out: *mut RawDesc,
+    ) -> i16;
+    #[cfg(any(test, feature = "desk-probe"))]
+    fn AEPutDesc(list: *mut RawDesc, index: c_long, value: *const RawDesc) -> i16;
+    #[cfg(feature = "desk-probe")]
+    fn AESizeOfFlattenedDesc(desc: *const RawDesc) -> c_long;
 }
 
 /// Closed in every process until its program opens it, so a program that never
@@ -183,6 +212,50 @@ impl Desc {
         })
     }
 
+    /// The elements from `start` to `stop`, both included.
+    #[cfg(feature = "desk-probe")]
+    pub(super) fn range(mut start: Self, mut stop: Self) -> Result<Self, i32> {
+        // SAFETY: both input descriptors are live; disposeInputs=0 leaves them owned here.
+        Self::output(|out| unsafe { CreateRangeDescriptor(&mut start.0, &mut stop.0, 0, out) })
+    }
+
+    /// The test `left operator right` that selects elements by a property.
+    #[cfg(feature = "desk-probe")]
+    pub(super) fn comparison(operator: Code, mut left: Self, mut right: Self) -> Result<Self, i32> {
+        // SAFETY: both input descriptors are live; disposeInputs=0 leaves them owned here.
+        Self::output(|out| unsafe {
+            CreateCompDescriptor(operator, &mut left.0, &mut right.0, 0, out)
+        })
+    }
+
+    #[cfg(any(test, feature = "desk-probe"))]
+    pub(super) fn list(values: &[Self]) -> Result<Self, i32> {
+        // SAFETY: no shared list data is supplied (null pointer, zero length),
+        // and out points to an initialized empty descriptor.
+        let mut list = Self::output(|out| unsafe { AECreateList(ptr::null(), 0, 0, out) })?;
+        for value in values {
+            // SAFETY: both descriptors are live; index 0 appends a copy of value.
+            status(i32::from(unsafe { AEPutDesc(&mut list.0, 0, &value.0) }))?;
+        }
+        Ok(list)
+    }
+
+    /// Joins tests with `AND ` or `OR  `, or turns the only one round with
+    /// `NOT `.
+    #[cfg(feature = "desk-probe")]
+    pub(super) fn logical(operator: Code, tests: &[Self]) -> Result<Self, i32> {
+        let mut tests = Self::list(tests)?;
+        // SAFETY: the input list is live; disposeInputs=0 leaves it owned here.
+        Self::output(|out| unsafe { CreateLogicalDescriptor(&mut tests.0, operator, 0, out) })
+    }
+
+    /// How many bytes this descriptor takes when it is sent.
+    #[cfg(feature = "desk-probe")]
+    pub(super) fn flattened_size(&self) -> usize {
+        // SAFETY: a live descriptor is readable by Apple Event Manager.
+        usize::try_from(unsafe { AESizeOfFlattenedDesc(&self.0) }).unwrap_or(0)
+    }
+
     pub(super) fn send<T>(
         &self,
         timeout: Ticks,
@@ -210,7 +283,7 @@ impl Desc {
         Ok(reply)
     }
 
-    fn bytes(&self, limit: usize) -> Option<Vec<u8>> {
+    pub(super) fn bytes(&self, limit: usize) -> Option<Vec<u8>> {
         // SAFETY: a live descriptor is readable by Apple Event Manager.
         let len = unsafe { AEGetDescDataSize(&self.0) };
         let size = usize::try_from(len).ok().filter(|len| *len <= limit)?;
@@ -243,8 +316,14 @@ impl Desc {
         self.bytes(N)?.try_into().ok()
     }
 
+    /// A whole number of either size that fits 32 bits.
     pub(super) fn as_i32(&self) -> Option<i32> {
-        self.fixed_data(INTEGER).map(i32::from_ne_bytes)
+        match self.kind() {
+            WIDE_INTEGER => i64::from_ne_bytes(self.fixed_data(WIDE_INTEGER)?)
+                .try_into()
+                .ok(),
+            _ => self.fixed_data(INTEGER).map(i32::from_ne_bytes),
+        }
     }
 
     pub(super) fn as_bool(&self) -> Option<bool> {
@@ -258,6 +337,28 @@ impl Desc {
             kind if kind == code(b"fals") => self.fixed_data::<0>(kind).map(|_| false),
             _ => None,
         }
+    }
+
+    /// The entries of a record, each with its key.
+    #[cfg(feature = "desk-probe")]
+    pub(super) fn entries(&self) -> Option<Vec<(Code, Self)>> {
+        if self.kind() != code(b"reco") {
+            return None;
+        }
+        let mut count = 0;
+        // SAFETY: the descriptor is a live record and count is writable.
+        status(i32::from(unsafe { AECountItems(&self.0, &mut count) })).ok()?;
+        (1..=count)
+            .map(|index| {
+                let mut key = NULL;
+                // SAFETY: index is within the reported length, key is writable, and
+                // the getter copies the entry into the initialized out descriptor.
+                let value = Self::output(|out| unsafe {
+                    AEGetNthDesc(&self.0, index, WILDCARD, &mut key, out)
+                });
+                Some((key, value.ok()?))
+            })
+            .collect()
     }
 
     pub(super) fn items(&self) -> Option<impl Iterator<Item = Option<Self>> + '_> {
@@ -282,7 +383,7 @@ pub(super) struct Ticks(c_long);
 impl Ticks {
     pub(super) fn within(timeout: Duration) -> Option<Self> {
         // Apple's timeout units are 1/60 s. Round down so an event can never
-        // borrow time from the caller's cleanup window. Zero is not bounded.
+        // borrow time from what the caller reserved. Zero is not bounded.
         let ticks = c_long::try_from(timeout.as_nanos() * 60 / 1_000_000_000).ok()?;
         (ticks > 0).then_some(Self(ticks))
     }
