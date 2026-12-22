@@ -359,6 +359,44 @@ impl AbilityPlane {
         token: Token,
         request: PickRequest,
     ) -> Result<Vec<ScopeChoice>, PickError> {
+        let operation = ReadOperation::OfferChoices(request);
+        match self.offer(browser, facts, gate, token, operation).await? {
+            ReadReply::OfferChoices(choices) => Ok(choices),
+            _ => unreachable!("offer choices return internal records"),
+        }
+    }
+
+    /// What a turn-on card offers for a store, and what its answer is checked
+    /// against. A store with an id covering everything offers only that id on
+    /// a card. The store is checked to be available, but nothing in it is
+    /// listed: the person has not agreed to a read yet, and the card must not
+    /// carry the names or addresses of the people they write with.
+    pub(crate) async fn card_choices(
+        &self,
+        browser: &BrowserPlane,
+        facts: &AcceptedBindFacts,
+        gate: Arc<TerminalArbiter>,
+        token: Token,
+        request: PickRequest,
+    ) -> Result<Vec<ScopeChoice>, PickError> {
+        let ScopeCheck::Covering { all } = token.info().scope_check else {
+            return self
+                .offer_choices(browser, facts, gate, token, request)
+                .await;
+        };
+        let operation = ReadOperation::OfferReady(request);
+        self.offer(browser, facts, gate, token, operation).await?;
+        Ok(vec![card_text::covering_choice(all)])
+    }
+
+    async fn offer(
+        &self,
+        browser: &BrowserPlane,
+        facts: &AcceptedBindFacts,
+        gate: Arc<TerminalArbiter>,
+        token: Token,
+        operation: ReadOperation,
+    ) -> Result<ReadReply, PickError> {
         if !self.platform.tokens().contains(&token) {
             return Err(PickError::unavailable(
                 token.as_str(),
@@ -376,7 +414,7 @@ impl AbilityPlane {
                 detail,
                 token,
                 gate.clone(),
-                ReadOperation::OfferChoices(request),
+                operation,
                 || Ok(()),
             )
             .await;
@@ -384,8 +422,7 @@ impl AbilityPlane {
             return Err(PickError::Stopped);
         }
         match result {
-            Ok(Some(ReadReply::OfferChoices(choices))) => Ok(choices),
-            Ok(Some(ReadReply::Wire(_))) => unreachable!("offer choices return internal records"),
+            Ok(Some(reply)) => Ok(reply),
             Ok(None) => Err(PickError::Stopped),
             Err(Refusal::OfferSetupDeclined) => Err(PickError::SetupDeclined),
             Err(refusal) => Err(PickError::unavailable(token.as_str(), refusal.wire().0)),
@@ -458,7 +495,9 @@ impl AbilityPlane {
 fn wire_read(reply: ReadReply) -> Value {
     match reply {
         ReadReply::Wire(value) => value,
-        ReadReply::OfferChoices(_) => unreachable!("wire reads do not return internal choices"),
+        ReadReply::OfferChoices(_) | ReadReply::OfferReady => {
+            unreachable!("wire reads do not return internal replies")
+        }
     }
 }
 

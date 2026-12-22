@@ -75,11 +75,9 @@ when present.
   carries this section explicitly, with exactly the saved picks still
   offered, or an empty list when none are.
 - Section `exclusive` (array of option IDs): an option that must be the only
-  pick in its own section; picks in other sections don't count. A grant or a
-  turn-on card answer that names one together with any other option of that
-  section is refused with `invalid_request` and
-  `detail.reason: "exclusive_conflict"` (the card's refusal is
-  `consent_denied` with the same reason).
+  pick in its own section; picks in other sections don't count. A grant that
+  names one together with any other option of that section is refused with
+  `invalid_request` and `detail.reason: "exclusive_conflict"`.
 - Section `searchable: true`: the section can be long; filter `options`
   locally by `label` and `detail`.
 - Section `empty` (string): show it when `options` has no person entries, for
@@ -92,17 +90,26 @@ for a store, even when it lists more options; a grant or card answer picking
 more is refused with `detail.reason: "too_many_picks"`. App and site
 sections ask for up to all their options.
 
+Labels and details are one line of 1 to 200 bytes, without control characters
+or line separators. A name that has them is cleaned; an address that has them
+is left out.
+
+The members above appear only in `choices`. The Cingulate turn-on card carries
+none of them: a scope with an option covering everything offers only that
+option there, with `min` and `max` 1, so the Messages card offers "All chats"
+and no address. Its option id is the one `choices` gives, and granting either
+saves the same grant, but the two offers have different `picks_digest` values.
+
 ## Picks that changed meaning on macOS
 
-On macOS, Mail picks are accounts (they were mailboxes) and Messages picks are
-participant addresses or "All chats" (they were chats). A grant saved before those scope changes
-grants nothing for the changed scope, whatever its saved ids are, until the
-person picks again: `get` and `list` report `none`, `choices` returns an
-explicit empty list for that section in `picks` and no `default` for it, and
-the turn-on card preselects nothing there. The option ids of these two scopes
-on macOS changed too, so a pick from an offer made before the change is
-refused as `not_offered`. Other scopes, other platforms and Outlook Mail on
-Windows keep their option ids.
+On macOS, Messages picks are participant addresses or "All chats"; they were
+chats before. A grant saved before that change grants nothing for Messages,
+whatever its saved ids are, until the person picks again: `get` and `list`
+report `none`, and `choices` returns an explicit empty list for the section in
+`picks` and no `default` for it. The option ids of Messages on macOS changed
+too, so a pick from an offer made before the change is refused as
+`not_offered`. Every other scope, Mail's mailboxes included, keeps its option
+ids and its saved grants.
 
 ## Messages
 

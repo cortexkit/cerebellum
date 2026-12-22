@@ -1,5 +1,5 @@
 use super::*;
-use cerebellum_ability::{tokens::ScopeCheck, Token};
+use cerebellum_ability::{label::MAX_LABEL_BYTES, tokens::ScopeCheck, Token};
 
 fn names(entries: &[(&str, &[&str])]) -> ContactNames {
     let mut names = ContactNames::new();
@@ -227,10 +227,10 @@ fn repeated_names_are_deduplicated_and_shared_addresses_name_each_contact() {
 
 #[test]
 fn joined_names_are_capped_but_an_unshowable_address_is_not_offered() {
-    let first = "a".repeat(800);
+    let first = "a".repeat(150);
     let last = "é".repeat(200);
     let names = names(&[(&first, &["+15551234567"]), (&last, &["+15551234567"])]);
-    let too_long = "é".repeat(513);
+    let too_long = "é".repeat(101);
     let choices = choices(
         &names,
         vec![
@@ -240,11 +240,48 @@ fn joined_names_are_capped_but_an_unshowable_address_is_not_offered() {
     );
     assert_eq!(choices.len(), 2);
     assert_eq!(choices[1].detail.as_deref(), Some("+15551234567"));
-    assert_eq!(choices[1].label, format!("{first}, {}", "é".repeat(111)));
-    assert_eq!(
-        caps::serialized_string_bytes(&choices[1].label),
-        CHOICE_LABEL_BYTES
-    );
+    assert_eq!(choices[1].label, format!("{first}, {}", "é".repeat(24)));
+    assert_eq!(choices[1].label.len(), MAX_LABEL_BYTES);
+}
+
+#[test]
+fn names_and_addresses_with_unshowable_characters_leave_only_valid_labels() {
+    let cases = [
+        ("Ada\nLovelace", "+15550000001", "Ada Lovelace"),
+        ("Bea\tB", "+15550000002", "Bea B"),
+        ("Cy\u{2028}C", "+15550000003", "Cy C"),
+        // Nothing readable is left, so the address names the option.
+        ("  \u{2029} ", "+15550000004", "+15550000004"),
+        ("\u{200f}\u{200f}", "+15550000005", "+15550000005"),
+        ("\u{200f}דנה", "+15550000006", "\u{200f}דנה"),
+        ("👩‍👩‍👧 Family", "+15550000007", "👩‍👩‍👧 Family"),
+    ];
+    let mut names = ContactNames::new();
+    let mut participants = Vec::new();
+    for (name, address, _) in cases {
+        let owners = names.entry(Address::parse(address)).or_default();
+        owners.extend(card_name(Some(name), None, None));
+        participants.push(participant(address, None));
+    }
+    // An address is never cleaned: it would then name someone else.
+    for refused in [
+        "ada\n@example.com",
+        "ada\u{2028}@example.com",
+        "biz\tchat",
+        "\u{feff}",
+    ] {
+        participants.push(participant(refused, None));
+    }
+    let choices = choices(&names, participants);
+    assert_eq!(choices.len(), 1 + cases.len());
+    for (name, address, label) in cases {
+        let choice = choices
+            .iter()
+            .find(|choice| choice.id == format!("h:{address}"))
+            .unwrap();
+        assert_eq!(choice.label, label, "{name:?}");
+        assert_eq!(choice.detail.as_deref(), Some(address));
+    }
 }
 
 #[test]
@@ -339,4 +376,8 @@ fn card_names_prefer_given_and_family_name_then_organization() {
         Some("Org")
     );
     assert_eq!(card_name(None, None, Some(" ")), None);
+    assert_eq!(
+        card_name(Some("\n"), Some("\u{200f}"), Some("Org\nLtd")).as_deref(),
+        Some("Org Ltd")
+    );
 }

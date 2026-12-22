@@ -149,7 +149,6 @@ impl AbilityGrants {
         alfonso_name: Option<&str>,
         identity: Option<&CatalogIdentity>,
     ) -> Result<FiledTurnOn, FilingError> {
-        let mut offered = offered;
         let agent_id = session
             .agent_id()
             .ok_or(FilingError::Desk(Ending::NoCard(NoCard::NoAgentSession)))?
@@ -170,21 +169,6 @@ impl AbilityGrants {
             })
         };
         let _filing_lock = lock.lock().await;
-        // A default such as "All chats" is only for a scope this agent was
-        // never granted. When a saved grant (current, narrower or saved by an
-        // earlier build) already named the scope, the card preselects nothing
-        // there, so the person picks it rather than accepting a default.
-        let granted_before = if offered.has_defaults() {
-            let mut state = self.lock().map_err(FilingError::Store)?;
-            let stored = self.load_locked(&mut state).map_err(FilingError::Store)?;
-            self.snapshot_locked(&state, &stored, &pair)
-                .row
-                .map(|row| row.scopes_granted_before(&version.reach))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        offered.without_defaults(&granted_before);
         // A drain must not see the desk's registry entry before the returned
         // id is bound to the offer that supplies its picks.
         let settlement_lock = session.settlement_lock();

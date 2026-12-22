@@ -26,6 +26,8 @@ impl Summary {
             Err(refusal) => (refusal.wire().0.to_owned(), None),
             Ok(None) => ("stopped".into(), None),
             Ok(Some(ReadReply::OfferChoices(choices))) => ("ok".into(), Some(choices.len())),
+            // Nothing was listed, so there is no count to record.
+            Ok(Some(ReadReply::OfferReady)) => ("ok".into(), None),
             Ok(Some(ReadReply::Wire(reply))) => {
                 if let Some(state) = reply.get("state").and_then(Value::as_str) {
                     (state.to_owned(), None)

@@ -50,15 +50,26 @@ pub enum ScopeCheck {
     /// own containers against them.
     Containers,
     /// Scope ids name rules that only the source can resolve, on every read,
-    /// into records: for Messages, the people whose chats may be read. The
+    /// into records: for Messages, the addresses whose chats may be read. The
     /// host cannot map them to records, so the source refuses a requested
     /// container outside the rules as an unknown one, and every item it returns
     /// carries a `scope` member naming the bound id that covers it. The host
     /// checks that member against the bound ids and removes it.
     ///
-    /// `all` is the id that covers every record. It is preselected and must
-    /// be the only pick in its section.
+    /// `all` is the id that covers every record. On the settings page it is
+    /// preselected and must be the only pick in its section; a turn-on card
+    /// offers nothing else.
     Covering { all: &'static str },
+}
+
+impl ScopeCheck {
+    /// The id that covers every record, if this scope has one.
+    pub fn covering_id(&self) -> Option<&'static str> {
+        match *self {
+            Self::Covering { all } => Some(all),
+            Self::Containers => None,
+        }
+    }
 }
 
 /// The member a covering-scope source adds to each returned item.
@@ -125,8 +136,8 @@ pub const TOKENS: [TokenInfo; 5] = [
     TokenInfo {
         token: Token::Messages,
         scope_key: "conversation",
-        // Picks are people (or every chat); the FDA helper resolves them
-        // against Contacts and chat.db on each read.
+        // Picks are participant addresses (or every chat); the FDA helper
+        // resolves them against chat.db on each read.
         scope_check: ScopeCheck::Covering { all: "all" },
         ops: &[
             list(

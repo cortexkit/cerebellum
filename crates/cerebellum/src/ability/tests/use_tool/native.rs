@@ -515,8 +515,8 @@ async fn journal_has_one_whitelisted_entry_per_call_and_no_requested_text() {
 
 /// A grant file as an earlier macOS build wrote it: Mail mailbox picks and
 /// Messages chat-id picks under the public tokens. One chat id is literally
-/// `all`, and both scopes saved the same id a fresh grant picks, so only the
-/// saved meaning tells them apart.
+/// `all`, and another is the id a fresh grant picks, so only the saved meaning
+/// tells them apart.
 fn earlier_macos_grants() -> Vec<u8> {
     let rows: Vec<_> = [
         (Token::Mail, &["first"][..]),
@@ -550,7 +550,7 @@ fn earlier_macos_grants() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn an_earlier_macos_mail_or_messages_grant_refuses_the_call_until_picked_again() {
+async fn an_earlier_macos_messages_grant_must_be_picked_again_and_a_mail_grant_keeps_working() {
     let home = DataHome::new();
     let mut fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
     Arc::get_mut(&mut fixture.planes.management)
@@ -563,34 +563,33 @@ async fn an_earlier_macos_mail_or_messages_grant_refuses_the_call_until_picked_a
     std::fs::create_dir_all(home.grants_path().parent().unwrap()).unwrap();
     std::fs::write(home.grants_path(), earlier_macos_grants()).unwrap();
     fixture.flow();
-    for (token, ability, action) in &BUILTINS[3..] {
-        assert_eq!(
-            fixture.native(ability, action, json!({})).await,
-            json!({"outcome":"ability_grant_required",
-                "remedy":"Turn on this ability in this Fonso's settings."}),
-            "{ability}"
-        );
-        let saved = fixture.store().snapshot(AGENT, ability).unwrap().row;
-        assert!(saved.is_some(), "the earlier row is kept: {token:?}");
-    }
+    let (messages, mail) = (BUILTINS[3], BUILTINS[4]);
+    let ran = |(_, ability, action): (Token, &str, &str)| json!({"ability":ability, "version":"1.0.0", "action":action, "result":{"items":[]}});
+    assert_eq!(
+        fixture.native(messages.1, messages.2, json!({})).await,
+        json!({"outcome":"ability_grant_required",
+            "remedy":"Turn on this ability in this Fonso's settings."})
+    );
+    let saved = fixture.store().snapshot(AGENT, messages.1).unwrap().row;
+    assert!(saved.is_some(), "the earlier row is kept");
     assert!(fixture.source.steps.lock().unwrap().is_empty());
 
-    // A fresh grant of the same id runs with it.
-    for (token, ability, action) in BUILTINS[3..].iter().copied() {
-        fixture.seed_picks(AGENT, token, &["first"]);
-        assert_eq!(
-            fixture.native(ability, action, json!({})).await,
-            json!({"ability":ability, "version":"1.0.0", "action":action, "result":{"items":[]}})
-        );
-    }
+    // The saved mailbox runs unchanged, with nothing picked again.
+    assert_eq!(fixture.native(mail.1, mail.2, json!({})).await, ran(mail));
+    // A fresh Messages grant of an id the earlier row also held runs with it.
+    fixture.seed_picks(AGENT, messages.0, &["first"]);
+    assert_eq!(
+        fixture.native(messages.1, messages.2, json!({})).await,
+        ran(messages)
+    );
     let seen = fixture.source.scopes.lock().unwrap();
     assert_eq!(
         seen.iter()
             .map(|(scope, _, _)| scope.as_json())
             .collect::<Vec<_>>(),
         [
-            json!({"conversation":["first"]}),
-            json!({"mailbox":["first"]})
+            json!({"mailbox":["first"]}),
+            json!({"conversation":["first"]})
         ]
     );
 }

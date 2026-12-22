@@ -30,16 +30,28 @@ fn live_call(session: &str) -> LiveCall {
     LiveCall::new(Some(&stamp), Arc::new(Held)).unwrap()
 }
 
-fn calendar_reach() -> Reach {
+fn reach_of(token: Token) -> Reach {
     Reach {
         apps: vec![],
         sites: vec![],
-        stores: vec![Token::Calendar.as_str().into()],
+        stores: vec![token.as_str().into()],
     }
 }
 
+fn calendar_reach() -> Reach {
+    reach_of(Token::Calendar)
+}
+
 async fn offer(planes: &Planes, request_kind: PickRequest) -> Result<OfferedPicks, PickError> {
-    let reach = calendar_reach();
+    offer_of(planes, request_kind, Token::Calendar).await
+}
+
+async fn offer_of(
+    planes: &Planes,
+    request_kind: PickRequest,
+    token: Token,
+) -> Result<OfferedPicks, PickError> {
+    let reach = reach_of(token);
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"}))));
     if request_kind == PickRequest::AttendedCall {
         let peer = ScriptedCingulate::new();
@@ -233,6 +245,109 @@ async fn reads_every_helper_page_and_disambiguates_across_page_boundaries() {
             id: "b".into()
         })
     );
+}
+
+/// Before the person agrees, a Messages card only learns whether the store can
+/// be read: the helper is asked for its status and never for choices, so no
+/// name, number or address can reach the card. Its answer is checked the same
+/// way.
+#[tokio::test]
+async fn a_messages_card_checks_readiness_without_listing_a_single_chat() {
+    use crate::ability_grants::turn_on::{CallChoices, FreshChoices};
+
+    let person = "private-marker@example.com";
+    let (planes, fake) = fixture_helper(Config {
+        result: json!({"choices":[
+            {"id":"all","label":"All chats"},
+            {"id":format!("h:{person}"),"label":person}]}),
+        ..Config::default()
+    });
+    let card = offer_of(&planes, PickRequest::AttendedCall, Token::Messages)
+        .await
+        .unwrap();
+    assert_eq!(methods(&fake), ["status"]);
+    let sent = json!(card.card_picks);
+    crate::cingulate_client::double::card_picks::decode(&sent).unwrap();
+    assert_eq!(sent["sections"][0]["options"].as_array().unwrap().len(), 1);
+    assert_eq!(sent["sections"][0]["options"][0]["label"], "All chats");
+
+    let facts = facts("prefrontal");
+    let listed = CallChoices {
+        planes: &planes,
+        facts: &facts,
+        gate: Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
+    }
+    .list(Token::Messages)
+    .await
+    .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "all");
+    assert_eq!(methods(&fake), ["status", "status"]);
+
+    // The settings page lists everyone, and offers "All chats" as the same
+    // option id.
+    let settings = offer_of(&planes, PickRequest::DesktopChoices, Token::Messages)
+        .await
+        .unwrap();
+    assert_eq!(methods(&fake)[2..], ["status", "choices"]);
+    assert_eq!(settings.card_picks.sections[0].options.len(), 2);
+    assert_eq!(
+        settings.card_picks.sections[0].options[0],
+        card.card_picks.sections[0].options[0]
+    );
+}
+
+/// A card must not promise access that would fail: when the store can't be
+/// read, the call is refused before any card, for the same reason and with the
+/// same remedy as before.
+#[tokio::test]
+async fn an_unavailable_messages_store_refuses_the_card_without_listing() {
+    for (status, reason, remedy, expected) in [
+        (
+            PermissionStatus::PermissionMissing,
+            "setup_needed",
+            Some("Finish setting this up on the computer, then try again."),
+            &["status", "setup"][..],
+        ),
+        (
+            PermissionStatus::SourceMissing,
+            "source_missing",
+            None,
+            &["status"][..],
+        ),
+        (
+            PermissionStatus::FormatUnrecognized,
+            "format_unrecognized",
+            None,
+            &["status"][..],
+        ),
+    ] {
+        let (planes, fake) = fixture_helper(Config {
+            status,
+            ..Config::default()
+        });
+        let error = offer_of(&planes, PickRequest::AttendedCall, Token::Messages)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            PickError::StoreUnavailable {
+                token: Token::Messages.as_str().into(),
+                reason,
+            }
+        );
+        assert_eq!(error.remedy(), remedy);
+        assert_eq!(methods(&fake), expected, "{reason}");
+    }
+    let (planes, fake) = fixture_helper(Config {
+        start_error: true,
+        ..Config::default()
+    });
+    let error = offer_of(&planes, PickRequest::AttendedCall, Token::Messages)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("ability_store_unavailable"));
+    assert!(methods(&fake).is_empty());
 }
 
 #[tokio::test]

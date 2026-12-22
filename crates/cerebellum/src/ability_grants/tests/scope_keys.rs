@@ -1,4 +1,4 @@
-//! The grant file's saved names for the macOS scopes whose picks changed
+//! The grant file's saved names for the macOS scope whose picks changed
 //! meaning. The codec takes the platform explicitly, so these run anywhere.
 
 use std::fs;
@@ -56,18 +56,18 @@ fn stored_names(bytes: &[u8], agent: &str, ability: &str) -> (Value, Value) {
     )
 }
 
-fn mail_row(ids: &[&str]) -> GrantRow {
+fn messages_row(ids: &[&str]) -> GrantRow {
     GrantRow {
         agent_id: AGENT.into(),
-        ability: MAIL.into(),
-        reach: current(Token::Mail),
-        reach_digest: "sha256:mail".into(),
+        ability: MESSAGES.into(),
+        reach: current(Token::Messages),
+        reach_digest: "sha256:messages".into(),
         acts_allowed: false,
         picks: Picks {
             apps: vec![],
             sites: vec![],
             stores: [(
-                Token::Mail.as_str().into(),
+                Token::Messages.as_str().into(),
                 ids.iter().map(|id| (*id).into()).collect(),
             )]
             .into(),
@@ -87,35 +87,38 @@ fn every_platform_writes_an_earlier_file_back_byte_for_byte() {
 }
 
 #[test]
-fn on_macos_an_earlier_mail_or_messages_grant_grants_nothing_even_for_matching_ids() {
+fn on_macos_an_earlier_messages_grant_grants_nothing_and_mail_and_calendar_still_cover() {
     let rows = decode(EARLIER_MACOS, Platform::MacOs).unwrap();
-    for (ability, token) in [(MAIL, Token::Mail), (MESSAGES, Token::Messages)] {
+    let row = &rows[&pair(AGENT, MESSAGES)];
+    let token = Token::Messages;
+    let reach = current(token);
+    assert!(!row.covers(&reach, false));
+    assert_eq!(row.allowed_reach(&reach, false), None);
+    assert!(row.preselected_picks(&reach, |_, _| true).stores.is_empty());
+    assert_eq!(row.scopes_to_pick_again(&reach), [token]);
+    // The public token appears nowhere in memory, so nothing can read the
+    // saved ids, `all` included, with the new meaning.
+    assert!(!row.reach.stores.contains(&token.as_str().to_owned()));
+    assert!(!row.picks.stores.contains_key(token.as_str()));
+    // A saved Mail mailbox and a saved calendar still cover.
+    for (ability, token, id) in [
+        (MAIL, Token::Mail, "imap://work@example.test/INBOX"),
+        (CALENDAR, Token::Calendar, "work"),
+    ] {
         let row = &rows[&pair(AGENT, ability)];
         let reach = current(token);
-        assert!(!row.covers(&reach, false), "{ability}");
-        assert_eq!(row.allowed_reach(&reach, false), None, "{ability}");
-        assert!(row.preselected_picks(&reach, |_, _| true).stores.is_empty());
-        assert_eq!(row.scopes_to_pick_again(&reach), [token], "{ability}");
-        // The public token appears nowhere in memory, so nothing can read
-        // the saved ids, `all` included, with the new meaning.
-        assert!(!row.reach.stores.contains(&token.as_str().to_owned()));
-        assert!(!row.picks.stores.contains_key(token.as_str()));
+        assert_eq!(
+            row.allowed_reach(&reach, false)
+                .unwrap()
+                .store_ids(token.as_str()),
+            Ok(&[id.to_owned()][..])
+        );
+        assert!(row.scopes_to_pick_again(&reach).is_empty());
     }
-    // Calendar is unaffected and still covers with its saved pick.
-    let calendar = &rows[&pair(AGENT, CALENDAR)];
-    let reach = current(Token::Calendar);
-    assert_eq!(
-        calendar
-            .allowed_reach(&reach, false)
-            .unwrap()
-            .store_ids(Token::Calendar.as_str()),
-        Ok(&["work".to_owned()][..])
-    );
-    assert!(calendar.scopes_to_pick_again(&reach).is_empty());
 }
 
 #[test]
-fn other_platforms_read_mail_and_messages_grants_as_before() {
+fn other_platforms_read_every_grant_as_before() {
     for platform in [Platform::Windows, Platform::Linux] {
         let rows = decode(EARLIER_MACOS, platform).unwrap();
         let outlook = &rows[&pair("outlook-agent", MAIL)];
@@ -141,7 +144,7 @@ fn an_unrelated_save_on_macos_keeps_earlier_rows_and_other_machines_rows_unchang
     store.rows_for_agent(AGENT).unwrap();
     assert_eq!(fs::read(home.path()).unwrap(), EARLIER_MACOS);
 
-    let mut contacts = mail_row(&["family"]);
+    let mut contacts = messages_row(&["family"]);
     contacts.ability = "@cortexkit/ability-contacts".into();
     contacts.reach = current(Token::Contacts);
     contacts.picks.stores = [(Token::Contacts.as_str().into(), vec!["family".into()])].into();
@@ -154,14 +157,15 @@ fn an_unrelated_save_on_macos_keeps_earlier_rows_and_other_machines_rows_unchang
         assert!(after.contains(row), "changed on an unrelated save: {row}");
     }
 
-    // Reopening still finds the earlier grants inactive.
+    // Reopening still finds the earlier Messages grant inactive.
     let reopened = AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
+    let reach = current(Token::Messages);
+    let messages = reopened.snapshot(AGENT, MESSAGES).unwrap().row.unwrap();
+    assert!(!messages.covers(&reach, false));
+    assert_eq!(messages.scopes_to_pick_again(&reach), [Token::Messages]);
+    // Mail keeps working with its saved mailbox.
     let mail = reopened.snapshot(AGENT, MAIL).unwrap().row.unwrap();
-    assert!(!mail.covers(&current(Token::Mail), false));
-    assert_eq!(
-        mail.scopes_to_pick_again(&current(Token::Mail)),
-        [Token::Mail]
-    );
+    assert!(mail.covers(&current(Token::Mail), false));
 }
 
 #[test]
@@ -169,41 +173,42 @@ fn a_fresh_macos_grant_is_saved_privately_and_an_earlier_reader_cannot_use_it() 
     let home = DataHome::new();
     home.seed(EARLIER_MACOS);
     let store = AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
-    save(&store, mail_row(&["ACCOUNT-1"]));
+    let reach = current(Token::Messages);
+    save(&store, messages_row(&["h:+15551234567"]));
     let saved = fs::read(home.path()).unwrap();
+    assert_eq!(
+        stored_names(&saved, AGENT, MESSAGES),
+        (
+            json!(["macos:messages.people/v1"]),
+            json!({"macos:messages.people/v1": ["h:+15551234567"]})
+        )
+    );
+    // Mail grants keep the public token.
     assert_eq!(
         stored_names(&saved, AGENT, MAIL),
         (
-            json!(["macos:mail.accounts/v1"]),
-            json!({"macos:mail.accounts/v1": ["ACCOUNT-1"]})
-        )
-    );
-    // The Windows machine's Outlook grant keeps its public token.
-    assert_eq!(
-        stored_names(&saved, "outlook-agent", MAIL),
-        (
             json!(["cap/mail.read@1"]),
-            json!({"cap/mail.read@1": ["AAMkOutlookInbox"]})
+            json!({"cap/mail.read@1": ["imap://work@example.test/INBOX"]})
         )
     );
 
-    // This build covers the new grant with the account it picked.
+    // This build covers the new grant with the address it picked.
     let reopened = AbilityGrants::at_data_home_on(&home.0, Some(MACHINE.into()), Platform::MacOs);
-    let mail = reopened.snapshot(AGENT, MAIL).unwrap().row.unwrap();
-    assert_eq!(mail, {
-        let mut expected = mail_row(&["ACCOUNT-1"]);
+    let messages = reopened.snapshot(AGENT, MESSAGES).unwrap().row.unwrap();
+    assert_eq!(messages, {
+        let mut expected = messages_row(&["h:+15551234567"]);
         expected.machine_uuid = Some(MACHINE.into());
         expected
     });
-    assert!(mail.scopes_to_pick_again(&current(Token::Mail)).is_empty());
+    assert!(messages.scopes_to_pick_again(&reach).is_empty());
 
-    // A reader that predates the private names (it reads every name as
-    // written, like the other platforms) finds no Mail grant it can use.
+    // A reader that predates the private name (it reads every name as
+    // written, like the other platforms) finds no Messages grant it can use.
     let earlier_reader = decode(&saved, Platform::Linux).unwrap();
-    let mail = &earlier_reader[&pair(AGENT, MAIL)];
-    assert!(!mail.covers(&current(Token::Mail), false));
-    assert!(mail
-        .preselected_picks(&current(Token::Mail), |_, _| true)
+    let messages = &earlier_reader[&pair(AGENT, MESSAGES)];
+    assert!(!messages.covers(&reach, false));
+    assert!(messages
+        .preselected_picks(&reach, |_, _| true)
         .stores
         .is_empty());
 }
@@ -324,28 +329,28 @@ fn assert_current_messages_grant_survives_an_earlier_writer(ids: &[&str]) {
 fn ambiguous_or_unknown_private_names_refuse_the_whole_file_on_macos() {
     let mutate = |change: &dyn Fn(&mut Value)| {
         let mut document: Value = serde_json::from_slice(EARLIER_MACOS).unwrap();
-        change(&mut document["rows"][1]);
+        change(&mut document["rows"][2]);
         serde_json::to_vec(&document).unwrap()
     };
     let cases = [
         (
             "unknown private name",
-            mutate(&|row| row["reach"]["stores"] = json!(["macos:mail.accounts/v2"])),
+            mutate(&|row| row["reach"]["stores"] = json!(["macos:messages.people/v2"])),
         ),
         (
             "in-memory name on disk",
-            mutate(&|row| row["reach"]["stores"] = json!(["earlier macos cap/mail.read@1"])),
+            mutate(&|row| row["reach"]["stores"] = json!(["earlier macos cap/messages.read@1"])),
         ),
         (
             "earlier reach, current picks",
             mutate(&|row| {
-                row["picks"]["stores"] = json!({"macos:mail.accounts/v1": ["ACCOUNT-1"]});
+                row["picks"]["stores"] = json!({"macos:messages.people/v1": ["all"]});
             }),
         ),
         (
             "both names in the reach",
             mutate(&|row| {
-                row["reach"]["stores"] = json!(["cap/mail.read@1", "macos:mail.accounts/v1"]);
+                row["reach"]["stores"] = json!(["cap/messages.read@1", "macos:messages.people/v1"]);
             }),
         ),
     ];
@@ -378,7 +383,7 @@ fn saving_borrows_every_row_whose_names_do_not_change() {
     for platform in ALL_PLATFORMS {
         let rows = decode(EARLIER_MACOS, platform).unwrap();
         for (pair, row) in &rows {
-            let renamed = platform == Platform::MacOs && pair.ability != CALENDAR;
+            let renamed = platform == Platform::MacOs && pair.ability == MESSAGES;
             assert_eq!(
                 matches!(saved_form(row, platform), Cow::Owned(_)),
                 renamed,
@@ -387,7 +392,7 @@ fn saving_borrows_every_row_whose_names_do_not_change() {
         }
     }
     // A current row is copied only where its saved name differs.
-    let fresh = mail_row(&["ACCOUNT-1"]);
+    let fresh = messages_row(&["all"]);
     assert!(matches!(saved_form(&fresh, Platform::MacOs), Cow::Owned(_)));
     for platform in [Platform::Windows, Platform::Linux] {
         assert!(matches!(saved_form(&fresh, platform), Cow::Borrowed(_)));
@@ -397,7 +402,7 @@ fn saving_borrows_every_row_whose_names_do_not_change() {
 #[test]
 fn a_refused_file_names_no_store_from_its_contents() {
     let mut document: Value = serde_json::from_slice(EARLIER_MACOS).unwrap();
-    document["rows"][1]["reach"]["stores"] = json!(["macos:private-marker"]);
+    document["rows"][2]["reach"]["stores"] = json!(["macos:private-marker"]);
     let bytes = serde_json::to_vec(&document).unwrap();
     let Err(StoreError::Malformed(error)) = decode(&bytes, Platform::MacOs) else {
         panic!("refused");

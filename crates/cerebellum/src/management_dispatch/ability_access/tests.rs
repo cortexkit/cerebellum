@@ -229,8 +229,8 @@ impl Fixture {
     }
 }
 
-/// The option id an offer made before Mail and Messages picks changed meaning
-/// on macOS gave `source_id`: the token itself was hashed then.
+/// The option id an offer made before Messages picks changed meaning on macOS
+/// gave `source_id`: the token itself was hashed then.
 fn earlier_option_id(token: Token, source_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = format!(

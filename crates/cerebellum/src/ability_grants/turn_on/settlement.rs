@@ -137,8 +137,8 @@ pub trait FreshChoices: Sync {
     fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>>;
 }
 
-/// Use the same complete source listing as the card, but do not run setup
-/// again while applying an answer.
+/// Use the same store offer as the card, but do not run setup again while
+/// applying an answer.
 pub struct CallChoices<'a> {
     pub planes: &'a Planes,
     pub facts: &'a AcceptedBindFacts,
@@ -147,7 +147,7 @@ pub struct CallChoices<'a> {
 
 impl FreshChoices for CallChoices<'_> {
     fn list(&self, token: Token) -> BoxFuture<'_, Result<Vec<ScopeChoice>, PickError>> {
-        Box::pin(self.planes.management.abilities.offer_choices(
+        Box::pin(self.planes.management.abilities.card_choices(
             &self.planes.browser,
             self.facts,
             self.gate.clone(),

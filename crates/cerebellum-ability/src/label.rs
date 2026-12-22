@@ -1,0 +1,143 @@
+//! The text rule for the option labels and details a person picks from.
+//!
+//! The Approvals service refuses a whole card when one label breaks this rule,
+//! and many labels come from the person's own data, such as a contact's name.
+//! So every label is checked, and cleaned where that is safe, before it leaves
+//! for a card or the settings page.
+//!
+//! A label is one line of 1 to `MAX_LABEL_BYTES` UTF-8 bytes, without control
+//! characters or line or paragraph separators, and without white space at
+//! either end. A text that shows nothing, such as a lone text-direction mark,
+//! is not a label either: the service would accept it, but the person would see
+//! an option without a name.
+
+pub const MAX_LABEL_BYTES: usize = 200;
+
+/// Characters that end or break a line, or that the service refuses.
+fn breaks_line(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Characters that take no space on screen by themselves: text-direction
+/// marks, joiners, zero-width spaces and the soft hyphen. They are kept inside
+/// a name, where they shape the text around them.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Whether `text` can be shown exactly as it is. Use this, not `clean_label`,
+/// for a text that identifies what is granted, such as an address: a changed
+/// address would name something else.
+pub fn is_label(text: &str) -> bool {
+    text.len() <= MAX_LABEL_BYTES
+        && !text.contains(breaks_line)
+        && text.trim() == text
+        && !text
+            .chars()
+            .all(|c| c.is_whitespace() || breaks_line(c) || invisible(c))
+}
+
+/// `text` as a label, or `None` when nothing readable is left. A text that is
+/// already a label is returned unchanged. Otherwise line breaks, control
+/// characters and runs of white space become one space, and a long text is cut
+/// at a character boundary.
+pub fn clean_label(text: &str) -> Option<String> {
+    if is_label(text) {
+        return Some(text.to_owned());
+    }
+    let line = text
+        .split(|c: char| c.is_whitespace() || breaks_line(c))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(cut_label(&line, MAX_LABEL_BYTES).to_owned()).filter(|line| is_label(line))
+}
+
+/// The longest prefix of `text` within `bytes`, cut at a character boundary
+/// and without trailing white space.
+pub fn cut_label(text: &str, bytes: usize) -> &str {
+    let mut end = text.len().min(bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].trim_end()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_label_is_one_visible_trimmed_line_of_at_most_two_hundred_bytes() {
+        for label in [
+            "a",
+            "Ada  Lovelace",
+            "+15551234567",
+            "👩‍👩‍👧 Family",
+            "שלום\u{200f}",
+        ] {
+            assert!(is_label(label), "{label:?}");
+            assert_eq!(clean_label(label).as_deref(), Some(label));
+        }
+        for refused in [
+            "",
+            " ",
+            " a",
+            "a ",
+            "a\u{a0}",
+            "a\nb",
+            "a\tb",
+            "a\u{7f}b",
+            "a\u{85}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "\u{200f}",
+            "\u{200f} \u{200e}",
+        ] {
+            assert!(!is_label(refused), "{refused:?}");
+        }
+        assert!(is_label(&"é".repeat(100)));
+        assert!(!is_label(&format!("{}a", "é".repeat(100))));
+    }
+
+    #[test]
+    fn names_are_cleaned_to_one_line_or_to_nothing() {
+        for (name, cleaned) in [
+            ("Ada\nLovelace", Some("Ada Lovelace")),
+            ("Ada\r\n\t Lovelace ", Some("Ada Lovelace")),
+            ("Ada\u{2028}\u{2029}Lovelace", Some("Ada Lovelace")),
+            ("\u{0}Ada\u{1b}", Some("Ada")),
+            // Direction marks and emoji are part of the name.
+            ("\u{200f}דנה\n", Some("\u{200f}דנה")),
+            ("👩‍👩‍👧\tFamily", Some("👩‍👩‍👧 Family")),
+            ("   ", None),
+            ("\u{2028}", None),
+            ("\u{200f}\n\u{200f}", None),
+            ("", None),
+        ] {
+            assert_eq!(clean_label(name).as_deref(), cleaned, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_name_is_cut_between_characters_and_stays_a_label() {
+        for name in [
+            "é".repeat(300),
+            "👩‍👩‍👧".repeat(40),
+            format!("{} b", "a".repeat(199)),
+            "a\n".repeat(400),
+        ] {
+            let label = clean_label(&name).unwrap();
+            assert!(is_label(&label), "{label:?}");
+            assert!(label.len() > MAX_LABEL_BYTES - 5, "{}", label.len());
+        }
+    }
+}

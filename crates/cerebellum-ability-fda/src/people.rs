@@ -22,9 +22,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use cerebellum_ability::{
-    caps,
     ids::MAX_ID_BYTES,
-    page::{ScopeChoice, CHOICE_LABEL_BYTES},
+    label::{clean_label, is_label},
+    page::ScopeChoice,
 };
 
 /// The pick that covers every chat. The Messages token declares the same id
@@ -40,6 +40,8 @@ pub(crate) const MAX_PEOPLE: usize = 999;
 pub(crate) type ContactNames = HashMap<Address, BTreeSet<String>>;
 
 /// The card's display name: given and family name, else its organization.
+/// Names are the person's own text, so each part is cleaned to one readable
+/// line first, and a part with nothing left counts as missing.
 pub(crate) fn card_name(
     first: Option<&str>,
     last: Option<&str>,
@@ -48,16 +50,12 @@ pub(crate) fn card_name(
     let parts: Vec<_> = [first, last]
         .into_iter()
         .flatten()
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
+        .filter_map(clean_label)
         .collect();
     if parts.is_empty() {
-        organization
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
+        organization.and_then(clean_label)
     } else {
-        Some(parts.join(" "))
+        clean_label(&parts.join(" "))
     }
 }
 
@@ -137,12 +135,10 @@ pub(crate) fn choices(names: &ContactNames, participants: Vec<Participant>) -> V
     for Participant { handle, last_date } in participants {
         let address = Address::parse(&handle);
         let canonical = address.canonical();
-        // The entire address must fit on the card; a prefix can look like a
-        // different address, even though its hidden id would grant the full one.
-        if canonical.is_empty()
-            || HANDLE.len() + canonical.len() > MAX_ID_BYTES
-            || caps::serialized_string_bytes(canonical) > CHOICE_LABEL_BYTES
-        {
+        // The address must be shown exactly as it is. A cut or cleaned one can
+        // look like a different address, even though its hidden id would grant
+        // the original, so an address that can't be shown is not offered.
+        if !is_label(canonical) || HANDLE.len() + canonical.len() > MAX_ID_BYTES {
             continue;
         }
         let date = activity.entry(address).or_insert(last_date);
@@ -162,17 +158,12 @@ pub(crate) fn choices(names: &ContactNames, participants: Vec<Participant>) -> V
         .map(|(address, _)| {
             let canonical = address.canonical();
             let owners = names.get(&address);
-            let mut label = owners.filter(|names| !names.is_empty()).map_or_else(
-                || canonical.to_owned(),
-                |names| {
-                    names
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                },
-            );
-            caps::cut_string(&mut label, CHOICE_LABEL_BYTES);
+            let label = owners
+                .and_then(|names| {
+                    let names: Vec<_> = names.iter().map(String::as_str).collect();
+                    clean_label(&names.join(", "))
+                })
+                .unwrap_or_else(|| canonical.to_owned());
             ScopeChoice {
                 id: format!("{HANDLE}{canonical}"),
                 label,

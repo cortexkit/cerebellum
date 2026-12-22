@@ -244,7 +244,7 @@ fn read_contact_names(reader: &SqliteReader) -> Result<ContactNames> {
             };
             let owners = names.entry(people::Address::parse(address)).or_default();
             if let Some(name) = people::card_name(text(row, 0)?, text(row, 1)?, text(row, 2)?) {
-                owners.insert(caps::string_prefix(&name, CHOICE_LABEL_BYTES).to_owned());
+                owners.insert(name);
             }
             Ok(())
         })
