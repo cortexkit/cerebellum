@@ -171,6 +171,25 @@ async fn native_option_error_after_dispatch_keeps_the_result_unknown() {
     assert_selection_journal(&fixture, "outcome_unknown", true).await;
 }
 
+#[tokio::test]
+async fn a_lost_confirmation_is_never_a_refusal_even_if_the_journal_fails_too() {
+    let fixture = fixture();
+    let (_, _, args) = prepare(&fixture).await;
+    fixture.state.lock().unwrap().hang_method = Some(input::NATIVE_SELECT_METHOD);
+    let started = fixture.start(1, args, "allow_30m");
+    until(|| !fixture.state.lock().unwrap().inputs.is_empty()).await;
+    let browser = &fixture.planes.browser;
+    browser.fail_next_user_journal_commit_for_test().await;
+    let bridge = &fixture.planes.user_browser;
+    bridge.disconnect_for_policy_test(fixture.epoch);
+    let reply = fixture.finish(started).await;
+    assert_eq!(reply["reason"], "journal_unavailable", "{reply}");
+    assert_eq!(reply.get("input_dispatched"), Some(&Value::Null), "{reply}");
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["remedy"], UNKNOWN_DISPATCH_REMEDY, "{reply}");
+    crate::browser::validate_user_browser_result("click", &reply).unwrap();
+}
+
 async fn selection_with_cdp_error(method: &'static str) -> (Fixture, Value) {
     let fixture = fixture();
     let (_, _, args) = prepare(&fixture).await;

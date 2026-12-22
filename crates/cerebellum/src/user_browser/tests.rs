@@ -2437,6 +2437,15 @@ fn a_post_dispatch_refusal_is_unknown_without_discarding_the_reason() {
         dispatched_outcome(observer::unavailable(None))["outcome"],
         "refused"
     );
+    // Without the field nothing says that a plan ran.
+    assert_eq!(
+        dispatched_outcome(json!({"outcome":"refused"}))["outcome"],
+        "refused"
+    );
+    assert_eq!(
+        dispatched_outcome(json!({"outcome":"refused","input_dispatched":null}))["outcome"],
+        "outcome_unknown"
+    );
 }
 
 #[tokio::test]

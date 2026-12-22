@@ -1970,10 +1970,15 @@ async fn serve_scoped(
         .is_err()
     {
         let mut failure = refusal("journal_unavailable");
-        failure["input_dispatched"] = reply
-            .get("input_dispatched")
-            .cloned()
-            .unwrap_or(Value::Null);
+        // Only a reply made without running a plan leaves this out, so the
+        // refusal's `false` is right for it.
+        if let Some(input) = reply.get("input_dispatched") {
+            failure["input_dispatched"] = input.clone();
+        }
+        failure = dispatched_outcome(failure);
+        if failure["outcome"] != "refused" && reply["outcome"] != "ok" {
+            failure["outcome"] = reply["outcome"].clone();
+        }
         if action == "release_tab"
             && (reply["outcome"] == "ok" || reply["effect_status"] == "effect_indeterminate")
         {
@@ -1983,7 +1988,7 @@ async fn serve_scoped(
         if POPUP_SEEN.with(Cell::get) {
             failure["popup_activated_briefly"] = json!(true);
         }
-        return static_refusal(dispatched_outcome(failure));
+        return static_refusal(failure);
     }
     reply
 }
@@ -4708,14 +4713,21 @@ pub(crate) const UNKNOWN_DISPATCH_REMEDY: &str =
     "The action may already have taken effect, so don't repeat it. Read the page again.";
 
 fn dispatched_outcome(mut reply: Value) -> Value {
-    if reply["outcome"] == "refused" && reply["input_dispatched"] == true {
-        // A refusal promises that nothing ran. Once input was sent, failed
-        // observation cannot make that promise or safely invite a retry.
+    let dispatched = reply.get("input_dispatched");
+    // Null means the action was sent but its confirmation was lost.
+    let unknown = dispatched == Some(&Value::Null);
+    if reply["outcome"] == "refused" && (unknown || dispatched == Some(&json!(true))) {
+        // A refusal promises that nothing ran. Once input was or may have been
+        // sent, a later failure cannot make that promise or safely invite a retry.
         reply["outcome"] = json!("outcome_unknown");
         if reply["reason"] == "navigation_blocked" {
             return reply;
         }
-        let warning = "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next.";
+        let warning = if unknown {
+            UNKNOWN_DISPATCH_REMEDY
+        } else {
+            "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next."
+        };
         let remedy = if reply["reason"] == "observer_unavailable" {
             format!("{warning} {}", reply["remedy"].as_str().unwrap_or_default())
         } else {
