@@ -3,7 +3,8 @@
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 scratch=$(mktemp -d /tmp/cereb-desk-script-test.XXXXXXXX)
-trap 'rm -rf "$scratch"' EXIT
+source "$here/../lib/fail-closed-exit.sh"
+trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 bundle=$scratch/bundle
 mkdir -p "$bundle/examples"
 cp "$here/run-unattended-desk-check.sh" "$bundle/"
@@ -200,3 +201,4 @@ PATH="$scratch/bin:$PATH" bash "$checkout/scripts/desk/make-desk-bundle.sh" 'Fak
 [[ $(grep -c '^--verify --strict ' "$FAKE_BUNDLE_LOG") == 4 ]] || fail 'did not verify all executables'
 (cd "$out" && shasum -c SHA256SUMS)
 printf 'PASS bundle staging, signing arguments and manifest\n'
+finished=1
