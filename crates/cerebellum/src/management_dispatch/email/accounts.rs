@@ -95,6 +95,11 @@ impl Reader {
     async fn production(&mut self, deadline: Instant) -> Result<Vec<MailAccount>, &'static str> {
         use cerebellum_macos::apple_mail::{EventWindow, MailProcess, ACCOUNTS_TIMEOUT};
 
+        // A unit test that installs no account reading gets the same answer
+        // here as on a host without Mail, and never reaches the real one.
+        if cfg!(test) {
+            return Err("route_not_reviewed");
+        }
         let process = self.process;
         let (process, accounts) = tokio::task::spawn_blocking(move || {
             let deadline = deadline.into_std();

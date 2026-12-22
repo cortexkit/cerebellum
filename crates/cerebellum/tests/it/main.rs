@@ -32,6 +32,7 @@ mod insulated_health;
 #[cfg(not(windows))] // Needs Windows present/resume for the held handoff fixtures.
 mod late_results;
 mod launch_outcome_vocabulary;
+mod mail_events;
 mod no_reverse_lane;
 mod no_runtime_output;
 mod once_dispatch_token_site;

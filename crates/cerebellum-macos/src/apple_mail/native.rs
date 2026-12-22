@@ -2,6 +2,7 @@
 
 use std::ffi::{c_long, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::MailError;
@@ -67,6 +68,18 @@ extern "C" {
         out: *mut RawDesc,
     ) -> i16;
     fn AESendMessage(event: *const RawDesc, reply: *mut RawDesc, mode: i32, ticks: c_long) -> i32;
+}
+
+/// Closed in every process until its program opens it, so a program that never
+/// does, such as a test, can't send Mail an event whatever code it reaches.
+static EVENTS_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn open_events() {
+    EVENTS_OPEN.store(true, Ordering::Release);
+}
+
+pub(super) fn events_open() -> bool {
+    EVENTS_OPEN.load(Ordering::Acquire)
 }
 
 pub(super) struct Desc(RawDesc);
@@ -178,6 +191,9 @@ impl Desc {
         // Wait for a reply, without requesting interaction, switching layers, reconnecting,
         // or recording the event in a script recorder.
         const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
+        if !events_open() {
+            return Err(MailError::EventsClosed);
+        }
         let mut reply = Self::empty();
         let handoff = on_issue()?;
         // SAFETY: the event is already constructed and the reply is initialized. The mode
