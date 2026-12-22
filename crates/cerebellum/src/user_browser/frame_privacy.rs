@@ -19,16 +19,20 @@ impl<'a> From<&'a InvocationGrant> for ReadGrants<'a> {
 }
 
 impl ReadGrants<'_> {
-    pub(super) fn covers(self, context: &Context<'_>, origin: &str) -> bool {
-        self.covers_with_peer(context, origin, PeerScope::Eligible)
-    }
-
     pub(super) fn covers_frame(self, context: &Context<'_>, frame: &FrameDocument) -> bool {
         let peer = context.peer_scope(&frame.origin, frame.network);
         self.covers_with_peer(context, &frame.origin, peer)
     }
 
-    fn covers_with_peer(self, context: &Context<'_>, origin: &str, peer: PeerScope) -> bool {
+    /// Whether page text or pixels from `origin` may be read. `peer` must come
+    /// from the document being read: a public name can resolve to a private
+    /// address, which only an approval of the site itself covers.
+    pub(super) fn covers_with_peer(
+        self,
+        context: &Context<'_>,
+        origin: &str,
+        peer: PeerScope,
+    ) -> bool {
         let grant = self
             .destinations
             .and_then(|grants| grants.get(origin))

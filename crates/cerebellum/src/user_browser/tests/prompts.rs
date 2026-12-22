@@ -291,3 +291,44 @@ async fn only_an_unchanged_sign_in_click_gets_the_system_prompt_hint() {
         );
     }
 }
+
+/// While the person holds a presented tab, a refused action still checks the
+/// page for a sign-in prompt. "All public sites" must not let it read a page
+/// at a private or unknown address.
+#[tokio::test]
+async fn a_presented_page_is_checked_for_a_prompt_only_if_its_peer_allows_it() {
+    use crate::agent_grants::{BrowserTarget, GrantSubject};
+    for (peer, approve_site, readable) in [
+        (Some("10.0.0.4"), false, false),
+        (None, false, false),
+        (Some("8.8.8.8"), false, true),
+        (Some("10.0.0.4"), true, true),
+        (None, true, true),
+    ] {
+        let case = format!("peer {peer:?}, site approved {approve_site}");
+        let f = Fixture::new();
+        let store = f.planes.management.unified_agent_grants().unwrap();
+        let mut subjects = vec![GrantSubject::AllSites];
+        if approve_site {
+            subjects.push(GrantSubject::Origin(SITE.into()));
+        }
+        for subject in subjects {
+            super::agent_enforcement::seed_level(store, BrowserTarget::UserBrowser, subject, 2);
+        }
+        let tab = f.claim(1).await;
+        page(&f, "Go", &["type", "password"], true);
+        f.state.lock().unwrap().main_peer = peer;
+        assert_eq!(call(&f, &tab, "present").await["outcome"], "presented");
+        f.state.lock().unwrap().captures.clear();
+        let held = f.call(1, page_scroll(&tab, "down"), "deny").await.0;
+        assert_eq!(held["reason"], "human_in_control", "{case}: {held}");
+        assert_eq!(held["input_dispatched"], false, "{case}: {held}");
+        assert_eq!(
+            held.get("needs_person").is_some(),
+            readable,
+            "{case}: {held}"
+        );
+        let captures = f.state.lock().unwrap().captures.clone();
+        assert_eq!(!captures.is_empty(), readable, "{case}: {captures:?}");
+    }
+}

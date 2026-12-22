@@ -22,8 +22,9 @@ pub(super) async fn capture(
 ) -> Result<Value, Value> {
     let grants = frame_privacy::ReadGrants::from(once);
     let top_origin = origin(&document.committed.url)?;
-    if !grants.covers(context, &top_origin) {
-        return Err(refusal("landing_site_not_authorized"));
+    let top_peer = context.peer_scope(&top_origin, document.root_network());
+    if !grants.covers_with_peer(context, &top_origin, top_peer) {
+        return Err(top_peer.refusal());
     }
     check_frame_peers(context, document, once)?;
     let hidden = frame_privacy::hidden(context, document, grants);
@@ -167,10 +168,13 @@ pub(super) async fn capture(
         }
     };
     let confirmed = confirm(context, tab, document).await?;
-    if !grants.covers(context, &top_origin)
-        || frame_privacy::hidden(context, &confirmed, grants)
-            .keys()
-            .ne(hidden.keys())
+    let top_peer = context.peer_scope(&top_origin, confirmed.root_network());
+    if !grants.covers_with_peer(context, &top_origin, top_peer) {
+        return Err(top_peer.refusal());
+    }
+    if frame_privacy::hidden(context, &confirmed, grants)
+        .keys()
+        .ne(hidden.keys())
     {
         return Err(geometry_unavailable());
     }

@@ -317,6 +317,83 @@ async fn a_chrome_always_answer_stamped_in_the_future_still_grants_nothing() {
     assert!(rows(&store).is_empty());
 }
 
+/// An Always answer can't have been given before its card was requested. A
+/// stamp that says so needs an elapsed reading showing that the answer came
+/// after the request and the wall clock was set back in between.
+#[tokio::test]
+async fn a_chrome_always_answer_stamped_before_its_request_needs_proof_of_a_clock_change() {
+    for choice in [ALWAYS, PUBLIC_ALWAYS] {
+        for (stamp, accepted, granted) in [
+            (T, None, true),
+            (T - 1, None, false),
+            // This reading is from before the request, so it proves nothing.
+            (T - 1, Some(MINUTE - 1), false),
+            (T - 1, Some(2 * MINUTE), true),
+        ] {
+            let case = format!("{choice} stamped {stamp}, accepted {accepted:?}");
+            // The card is requested at wall time T, one elapsed minute in.
+            let (store, wall, uptime) = elapsed_store();
+            let card = saved_card("el_always", ORIGIN, WebsiteAccessOffer::Edit, &[choice]);
+            let fixture = detach_offers(&store, &[card], None).await;
+            uptime.advance_ms(MINUTE);
+            wall.set_ms_for_test(if accepted == Some(2 * MINUTE) {
+                stamp
+            } else {
+                T + MINUTE
+            });
+            let record = match accepted {
+                Some(accepted) => accepted_at("el_always", choice, stamp, accepted),
+                None => answer("el_always", choice, Some(stamp)),
+            };
+            drain(&fixture, vec![record]).await;
+            assert_eq!(rows(&store).len(), usize::from(granted), "{case}");
+            if !granted {
+                assert_eq!(
+                    effect(&fixture, "el_always"),
+                    Some(WebsiteEffect::NotApplied),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// After a restart no elapsed reading can be tied to the request, so the
+/// saved request time alone decides.
+#[tokio::test]
+async fn a_restored_chrome_always_answer_stamped_before_its_request_grants_nothing() {
+    for (stamp, granted) in [(T - 1, false), (T, true)] {
+        let (store, wall, uptime) = elapsed_store();
+        let card = saved_card("el_always", ORIGIN, WebsiteAccessOffer::Edit, &[ALWAYS]);
+        let saved = persisted_after_detach(&store, &[card]).await;
+        assert_eq!(saved[0].lifecycle.raised_at_ms, Some(T));
+        let fixture = recovered(&store, &saved);
+        uptime.advance_ms(MINUTE);
+        wall.advance_ms(MINUTE);
+        let record = accepted_at("el_always", ALWAYS, stamp, 2 * MINUTE);
+        drain(&fixture, vec![record]).await;
+        assert_eq!(rows(&store).len(), usize::from(granted), "stamped {stamp}");
+    }
+}
+
+/// Cards raised before choices were bound to their sites keep accepting an
+/// early stamp.
+#[tokio::test]
+async fn an_old_format_chrome_always_answer_keeps_its_early_stamp() {
+    let bare = subject::user_browser_site(ORIGIN);
+    for old_subject in [bare.clone(), format!("{bare}:demand=[1,[]]")] {
+        let (store, wall, uptime) = elapsed_store();
+        let mut card = saved_card("el_old", ORIGIN, Edit, &[PUBLIC_ALWAYS]);
+        card.subject = old_subject.clone();
+        let fixture = detach_offers(&store, &[card], None).await;
+        uptime.advance_ms(MINUTE);
+        wall.advance_ms(MINUTE);
+        let record = answer("el_old", PUBLIC_ALWAYS, Some(T - 1));
+        drain(&fixture, vec![record]).await;
+        assert_eq!(rows(&store).len(), 1, "{old_subject}");
+    }
+}
+
 /// The arrival bound is read when the feed page carrying the answer arrives,
 /// not when the answer is applied after the rest of the walk. An acceptance
 /// reported after that page arrived is refused even though it precedes the

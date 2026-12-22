@@ -774,21 +774,21 @@ impl ConsentDesk {
             return Ok(false);
         }
         let observation = website.registered.get(&current.elicitation_id);
+        let accepted_after_request = observation.is_some_and(|observed| {
+            observed
+                .before_request
+                .verified_answer_end_ns(
+                    &settled,
+                    record.received_uptime_ns,
+                    record.answered_uptime_ms(),
+                )
+                .is_some()
+        });
         // A temporary grant whose acceptance reading is verified for this
         // request runs on the elapsed clock alone, so its wall stamp may look
         // later than this computer's wall clock (set back since the answer).
         // Every other answer still needs a stamp no later than now.
-        let elapsed_verified = !selection.always
-            && observation.is_some_and(|observed| {
-                observed
-                    .before_request
-                    .verified_answer_end_ns(
-                        &settled,
-                        record.received_uptime_ns,
-                        record.answered_uptime_ms(),
-                    )
-                    .is_some()
-            });
+        let elapsed_verified = !selection.always && accepted_after_request;
         if answered_at.is_some_and(|at| at > now && !elapsed_verified)
             || (answered_at.is_none()
                 && (selection.frozen || record.raw.get("answered_at_ms").is_some()))
@@ -821,6 +821,21 @@ impl ConsentDesk {
         // Refusing here holds the waiting action and closes the card, so the
         // next request asks again; earlier receipts and rows are untouched.
         if selection.always && !selection.frozen && selection.identity.subject != Site::AllPublic {
+            return Ok(false);
+        }
+        // Nobody can answer a card before it was requested. An Always answer
+        // stamped earlier is refused, unless the elapsed clock shows that it was
+        // accepted after the request: then the wall clock was set back between
+        // the two. A restored card has no elapsed reading to compare. Cards that
+        // never bound their choices to a site keep the looser rule they were
+        // raised under.
+        if selection.always
+            && selection.frozen
+            && !accepted_after_request
+            && answered_at
+                .zip(current.lifecycle.raised_at_ms)
+                .is_some_and(|(answered, requested)| answered < requested)
+        {
             return Ok(false);
         }
         let start = match answered_at {
