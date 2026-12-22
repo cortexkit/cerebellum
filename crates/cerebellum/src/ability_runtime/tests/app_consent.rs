@@ -91,6 +91,7 @@ async fn late_inner_app_approval_grants_access_without_executing_or_publishing()
             agent_id: facts.identity.agent_project_id.clone(),
             ability: "@fixture/ability-editor".into(),
             reach: Reach {
+                mail_address: false,
                 app_commands: vec![],
                 apps: vec![app.clone()],
                 sites: vec![],
@@ -99,6 +100,7 @@ async fn late_inner_app_approval_grants_access_without_executing_or_publishing()
             reach_digest: "sha256:test".into(),
             acts_allowed: true,
             picks: Picks {
+                mail_address: None,
                 apps: vec![app.title],
                 sites: vec![],
                 stores: Default::default(),

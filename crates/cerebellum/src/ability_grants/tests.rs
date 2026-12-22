@@ -11,6 +11,7 @@ use super::*;
 mod app_commands;
 mod coverage;
 mod invocation;
+mod mail_address;
 mod removal;
 mod scope_keys;
 mod turn_on;
@@ -225,7 +226,7 @@ fn permission_denial_corrupt_bytes_and_future_format_fail_closed() {
     for (bytes, fault) in [
         (fs::read(home.path()).unwrap(), Some(Fault::Read)),
         (b"\xffnot JSON".to_vec(), None),
-        (br#"{"format":3,"rows":[]}"#.to_vec(), None),
+        (br#"{"format":4,"rows":[]}"#.to_vec(), None),
     ] {
         home.seed(&bytes);
         store.grants.storage_mut().fault = fault;
@@ -236,7 +237,7 @@ fn permission_denial_corrupt_bytes_and_future_format_fail_closed() {
                 assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             }
             StoreError::Malformed(_) => assert_eq!(bytes, b"\xffnot JSON"),
-            StoreError::UnsupportedFormat(version) => assert_eq!(version, 3),
+            StoreError::UnsupportedFormat(version) => assert_eq!(version, 4),
             other => panic!("unexpected refusal: {other:?}"),
         }
         assert_unavailable(&error);

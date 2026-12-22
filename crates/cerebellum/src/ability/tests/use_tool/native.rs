@@ -598,6 +598,7 @@ fn earlier_macos_grants() -> Vec<u8> {
             granted_at_ms: 1,
             machine_uuid: Some("fixture-machine".into()),
             picks: Picks {
+                mail_address: None,
                 apps: vec![],
                 sites: vec![],
                 stores: [(

@@ -8,7 +8,7 @@ use cerebellum_ability::app_command::{AppCommand, CommandArgs};
 #[cfg(app_commands_reviewed)]
 const READER: &str = "@cortexkit/ability-mail";
 
-fn fixture(platform: Platform) -> Fixture {
+pub(super) fn fixture(platform: Platform) -> Fixture {
     let mut f = Fixture::new();
     Arc::get_mut(&mut f.planes.management).unwrap().abilities =
         crate::ability::AbilityPlane::for_access_tests(
@@ -19,7 +19,7 @@ fn fixture(platform: Platform) -> Fixture {
     f
 }
 
-fn stored_version(f: &Fixture, manifest: &[u8]) -> GrantRow {
+pub(super) fn stored_version(f: &Fixture, manifest: &[u8]) -> GrantRow {
     let version = AbilityVersion::from_package(&parse_builtin(manifest).unwrap());
     let row = GrantRow {
         agent_id: AGENT.into(),
@@ -28,6 +28,7 @@ fn stored_version(f: &Fixture, manifest: &[u8]) -> GrantRow {
         reach_digest: version.reach_digest,
         acts_allowed: version.acts,
         picks: Picks {
+            mail_address: None,
             apps: vec![],
             sites: vec![],
             stores: Default::default(),
@@ -43,7 +44,7 @@ fn stored_version(f: &Fixture, manifest: &[u8]) -> GrantRow {
     row
 }
 
-async fn invoke(
+pub(super) async fn invoke(
     f: &Fixture,
     ability: &str,
     action: &str,
@@ -94,7 +95,7 @@ async fn invoke(
     response
 }
 
-fn draft() -> Value {
+pub(super) fn draft() -> Value {
     json!({"to": ["test@example.com"], "subject": "Subject", "body": "Body"})
 }
 

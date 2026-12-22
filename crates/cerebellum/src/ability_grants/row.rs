@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use cerebellum_ability::app_command::AppCommand;
-use serde::de::{MapAccess, Visitor};
+use cerebellum_ability::{app_command::AppCommand, mail_address::valid_mail_address};
+use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -25,6 +25,46 @@ impl GrantRow {
     pub fn durable(&self) -> bool {
         self.machine_uuid.is_some()
     }
+
+    /// The one email address this row is for, if it is for one. The reach says
+    /// that the permission is for one address and the picks say which, so
+    /// either without the other makes the row invalid.
+    pub(super) fn mail_address(&self) -> Result<Option<&str>, &'static str> {
+        match (self.reach.mail_address, &self.picks.mail_address) {
+            (true, Some(address)) => Ok(Some(address)),
+            (false, None) => Ok(None),
+            _ => Err("a mail address grant must have the address in both reach and picks"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl GrantRow {
+    /// A permission for one email address, as a later build saves it. Nothing
+    /// in this build offers such a permission, so tests write the row directly.
+    pub(crate) fn for_mail_address(agent_id: &str, address: &str, machine_uuid: &str) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            ability: crate::ability::MAIL_ADDRESS.into(),
+            reach: Reach {
+                apps: vec![],
+                sites: vec![],
+                stores: vec![],
+                app_commands: vec![],
+                mail_address: true,
+            },
+            reach_digest: "sha256:mail-address".into(),
+            acts_allowed: true,
+            picks: Picks {
+                apps: vec![],
+                sites: vec![],
+                stores: BTreeMap::new(),
+                mail_address: Some(address.into()),
+            },
+            granted_at_ms: 1,
+            machine_uuid: Some(machine_uuid.into()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -33,6 +73,13 @@ pub struct Picks {
     pub apps: Vec<String>,
     pub sites: Vec<String>,
     pub stores: BTreeMap<String, Vec<String>>,
+    /// The one email address a mail permission is limited to.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "mail_address"
+    )]
+    pub mail_address: Option<String>,
 }
 
 /// A snapshot of the whole manifest reach, including identities for other systems.
@@ -49,6 +96,14 @@ pub struct Reach {
         deserialize_with = "objects"
     )]
     pub app_commands: Vec<AppCommandReach>,
+    /// Whether the permission is for one email address, named in the picks.
+    /// Left out of the saved row unless true, so other rows keep their bytes.
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "only_true"
+    )]
+    pub mail_address: bool,
 }
 
 /// A checked command declaration as recorded in a grant's reach snapshot.
@@ -119,6 +174,22 @@ pub struct WindowsIdentity {
 #[serde(deny_unknown_fields)]
 pub struct LinuxIdentity {
     pub desktop_id: String,
+}
+
+// `false` would be a second spelling of an absent member.
+fn only_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    bool::deserialize(deserializer)?
+        .then_some(true)
+        .ok_or_else(|| D::Error::custom("a member that is only ever true is false"))
+}
+
+// The error leaves the address out: saved contents stay out of diagnostics.
+fn mail_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let address = String::deserialize(deserializer)?;
+    if !valid_mail_address(&address) {
+        return Err(D::Error::custom("a saved mail address is invalid"));
+    }
+    Ok(Some(address))
 }
 
 fn optional_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {

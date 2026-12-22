@@ -21,6 +21,7 @@ pub(super) fn command_row() -> GrantRow {
         reach_digest: version.reach_digest,
         acts_allowed: version.acts,
         picks: Picks {
+            mail_address: None,
             apps: vec![],
             sites: vec![],
             stores: Default::default(),
