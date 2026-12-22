@@ -11,7 +11,7 @@ use crate::ability_grants::{
 };
 use crate::management_dispatch::operator_confirmation::{self, Check, Subject};
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
-use cerebellum_ability::package::Package;
+use cerebellum_ability::{package::Package, tokens::TOKENS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -112,7 +112,11 @@ impl Call<'_> {
     /// by its title. A batch whose titles don't all fit is refused before
     /// anyone is asked. `Err(None)` means the request stopped during the
     /// confirmation.
-    async fn confirm(&self, subject: Subject<'_>, titles: &[&str]) -> Result<(), Option<Value>> {
+    async fn confirm(
+        &self,
+        subject: Subject<'_>,
+        titles: &[Named<'_>],
+    ) -> Result<(), Option<Value>> {
         let name = match self.planes.management.ability_fleet_identity() {
             Some(fleet) => fleet.name(subject.agent_id).await,
             None => None,
@@ -289,7 +293,8 @@ impl Call<'_> {
             agent_id,
             abilities: &[&ability],
         };
-        if let Err(reply) = self.confirm(subject, &[title(package)]).await {
+        let named = Named::new(title(package), &checked.picks);
+        if let Err(reply) = self.confirm(subject, &[named]).await {
             return Ok(reply);
         }
         let result = self
@@ -331,7 +336,7 @@ impl Call<'_> {
 
         let titles: Vec<_> = checked
             .iter()
-            .map(|item| title(item.resolved.package()))
+            .map(|item| Named::new(title(item.resolved.package()), &item.checked.picks))
             .collect();
         let abilities: Vec<_> = checked.iter().map(|item| item.ability).collect();
         let subject = Subject {
@@ -491,7 +496,7 @@ fn refused_items(refused: Vec<(&str, Value)>) -> Value {
 }
 
 /// How many titles from the start of the list fit in one confirmation summary.
-fn titles_that_fit(titles: &[&str], name: Option<&str>) -> usize {
+fn titles_that_fit(titles: &[Named<'_>], name: Option<&str>) -> usize {
     (1..=titles.len())
         .take_while(|&count| {
             summary(&titles[..count], name).chars().count() <= CONFIRM_SUMMARY_LIMIT
@@ -499,12 +504,51 @@ fn titles_that_fit(titles: &[&str], name: Option<&str>) -> usize {
         .count()
 }
 
+/// An ability in the confirmation, with whether its picks open every chat.
+#[derive(Clone, Copy)]
+struct Named<'a> {
+    title: &'a str,
+    all_chats: bool,
+}
+
+impl<'a> Named<'a> {
+    fn new(title: &'a str, picks: &Picks) -> Self {
+        let all_chats = TOKENS.iter().any(|info| {
+            info.scope_check.covering_id().is_some_and(|all| {
+                picks
+                    .stores
+                    .get(info.token.as_str())
+                    .is_some_and(|ids| ids.iter().any(|id| id == all))
+            })
+        });
+        Self { title, all_chats }
+    }
+}
+
+const ALL_CHATS_PICKED: &str = " (all chats)";
+
 /// The confirmation summary, naming every ability: "Turn on Calendar,
 /// Contacts and Reminders for Lin". It never stands in a count for the names:
-/// the person must see what they turn on.
-fn summary(titles: &[&str], name: Option<&str>) -> String {
-    let listed = match titles {
-        [] | [_] => titles.concat(),
+/// the person must see what they turn on. It also says when every chat was
+/// picked: "Turn on Messages for Lin (all chats)", or next to the title when
+/// it names several abilities.
+fn summary(titles: &[Named<'_>], name: Option<&str>) -> String {
+    let note = |named: &Named<'_>| {
+        if named.all_chats {
+            ALL_CHATS_PICKED
+        } else {
+            ""
+        }
+    };
+    if let [named] = titles {
+        return card_text::summary(named.title, name) + note(named);
+    }
+    let titles: Vec<_> = titles
+        .iter()
+        .map(|named| format!("{}{}", named.title, note(named)))
+        .collect();
+    let listed = match titles.as_slice() {
+        [] => String::new(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     };
     card_text::summary(&listed, name)
@@ -513,6 +557,41 @@ fn summary(titles: &[&str], name: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summary(titles: &[&str], name: Option<&str>) -> String {
+        super::summary(&plain(titles), name)
+    }
+
+    fn titles_that_fit(titles: &[&str], name: Option<&str>) -> usize {
+        super::titles_that_fit(&plain(titles), name)
+    }
+
+    fn plain<'a>(titles: &[&'a str]) -> Vec<Named<'a>> {
+        titles
+            .iter()
+            .map(|title| Named {
+                title,
+                all_chats: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_summary_says_when_every_chat_was_picked() {
+        let messages = Named {
+            title: "Messages",
+            all_chats: true,
+        };
+        assert_eq!(
+            super::summary(&[messages], Some("Lin")),
+            "Turn on Messages for Lin (all chats)"
+        );
+        let calendar = plain(&["Calendar"])[0];
+        assert_eq!(
+            super::summary(&[calendar, messages, calendar], Some("Lin")),
+            "Turn on Calendar, Messages (all chats) and Calendar for Lin"
+        );
+    }
 
     #[test]
     fn a_summary_lists_every_title_and_never_counts_them() {
