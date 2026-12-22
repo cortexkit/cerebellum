@@ -355,7 +355,7 @@ fn a_withdrawal_during_a_batch_save_waits_for_it_and_then_wins() {
             start.recv().unwrap();
             store.revoke(AGENT, &ability)
         });
-        let saved = store.commit_settings_grants(stamped(&store, [row(), command.clone()]), |_| {
+        let saved = store.commit_settings_grants(stamped(store, [row(), command.clone()]), |_| {
             // The batch holds the store here, so the withdrawal can't
             // finish between its check and its save.
             asked.send(()).unwrap();

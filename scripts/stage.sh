@@ -72,8 +72,9 @@ if [ "${1:-}" = "--check-hardening-only" ]; then
   check_args=("${@:3}")
   if [ "$#" -eq 2 ]; then
     # With no options, the file name decides what is expected, as it does when
-    # staging a build without the Mail commands: the PIM helper must carry
-    # exactly its own entitlements, and every other binary none.
+    # staging a build without the Mail commands: the Calendar and Contacts
+    # helper must carry exactly its own entitlements, and every other binary
+    # none.
     args_text="$(hardening_check_args no "$(basename -- "$2")")"
     while IFS= read -r arg; do
       [ -z "$arg" ] || check_args+=("$arg")

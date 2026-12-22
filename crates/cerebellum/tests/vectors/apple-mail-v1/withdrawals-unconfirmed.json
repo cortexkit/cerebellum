@@ -32,7 +32,7 @@
       }
     },
     "response": {
-      "message": "Access is off. Apple Mail may still finish an email or draft that was already handed to it.",
+      "message": "The rule is saved. Apple Mail may still finish an email or draft that was already handed to it.",
       "outcome": "save_unconfirmed"
     }
   },

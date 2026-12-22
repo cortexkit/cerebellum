@@ -238,6 +238,11 @@ pub(super) async fn invoke(
 async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {
     #[cfg(target_os = "macos")]
     {
+        // A unit test that installs no fake adapter gets the same answer here
+        // as on a host without Mail, and never reaches the real one.
+        if cfg!(test) {
+            return Outcome::Refused("internal_error");
+        }
         match _args {
             CommandArgs::MailCreateDraft(draft) => mail::native_draft(_context, draft).await,
             CommandArgs::MailSend(draft) => mail::native_send(_context, draft).await,

@@ -330,7 +330,10 @@ async fn a_mail_withdrawal_during_a_batch_refuses_it_and_stays_unconfirmed() {
         let params = json!({"agent_id": AGENT, "ability": MAIL_DRAFTS});
         call(&f.planes, REVOKE, params)
     };
-    assert_eq!(withdraw().await, crate::mail_handoffs::unconfirmed_reply());
+    assert_eq!(
+        withdraw().await,
+        crate::mail_handoffs::unconfirmed_withdrawal()
+    );
     allow(&f, check);
     assert_eq!(
         reply(&mut outgoing, 8).await,

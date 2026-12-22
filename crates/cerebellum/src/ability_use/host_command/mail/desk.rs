@@ -14,6 +14,8 @@ use cerebellum_ability::app_command::address_parts;
 #[cfg(not(test))]
 use super::{native::Native, *};
 #[cfg(not(test))]
+use crate::mail_handoffs::{Registry, Signal};
+#[cfg(not(test))]
 use cerebellum_ability::app_command::{decode, AppCommand, CommandArgs};
 #[cfg(not(test))]
 use std::{env, io::Write};
@@ -151,6 +153,8 @@ fn run_with<T>(
 
 #[cfg(not(test))]
 fn draft_probe(args: &Args, log: &mut fs::File) -> io::Result<Option<(Native, Sender)>> {
+    // `run_with` has checked the person's approval before it calls this.
+    cerebellum_macos::apple_mail::open_events_for_attended_check();
     let mut adapter = Native::default();
     let mut budget = Budget {
         deadline: Instant::now() + ADAPTER_BUDGET,
@@ -320,7 +324,8 @@ fn issue(
     let result = work.budget.event(Native::DELETE_TIMEOUT, |time| {
         let on_issue = || {
             issued = true;
-            Ok(())
+            // No withdrawal runs in this program, so nothing waits for this.
+            Ok(Registry::default().register("", Signal::default(), None))
         };
         match effect {
             Effect::Save => work.adapter.save(time, target, on_issue).map(|()| true),

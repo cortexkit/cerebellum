@@ -34,6 +34,13 @@ fn unconfirmed() -> Value {
     })
 }
 
+fn unconfirmed_rule() -> Value {
+    json!({
+        "outcome":"save_unconfirmed",
+        "message":"The rule is saved. Apple Mail may still finish an email or draft that was already handed to it."
+    })
+}
+
 fn exchange(method: &str, params: &Value, response: &Value) -> Value {
     json!({"request":{"method":method,"params":params},"response":response})
 }
@@ -75,7 +82,7 @@ async fn settings_withdrawals_are_unconfirmed_while_a_mail_call_is_outstanding()
         let ids = [rule.rule_id.as_str()];
         let outstanding = f.outstanding_send(&rule, if covered { &ids } else { &[] });
         let response = f.call(RULES_ADD, add("block")).await;
-        assert_eq!(response, unconfirmed());
+        assert_eq!(response, unconfirmed_rule());
         assert_eq!(f.rows().await.len(), 2, "the Block was not saved");
         drop(outstanding);
         let saved = f.call(RULES_ADD, add("block")).await;
@@ -95,7 +102,7 @@ async fn settings_withdrawals_are_unconfirmed_while_a_mail_call_is_outstanding()
     let (writer, mut outgoing) = mpsc::channel(8);
     f.start(&writer, RULES_ADD, narrower).await;
     f.approve(confirmation(&mut outgoing).await);
-    assert_eq!(reply(&mut outgoing).await, unconfirmed());
+    assert_eq!(reply(&mut outgoing).await, unconfirmed_rule());
     let rows = f.rows().await;
     assert_eq!(rows.len(), 1);
     assert_ne!(rows[0].rule_id, rule.rule_id);

@@ -332,3 +332,23 @@ fn stale_handles_and_exhausted_windows_do_not_reach_the_issue_notification() {
     );
     assert_eq!(window.spent(), Duration::ZERO);
 }
+
+#[test]
+fn a_test_build_cannot_open_mail_events_or_issue_one() {
+    const { assert!(!MODULE_CAN_SEND) };
+    open_events_for_module();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert!(matches!(
+        MailProcess::running(deadline),
+        Err(MailError::EventsClosed)
+    ));
+    // The event is addressed to this process, and the hook panics before the
+    // send, so a missing refusal fails here without an event being sent.
+    let event = wire::make(std::process::id() as i32).unwrap();
+    let hook = || -> Result<(), MailError> { panic!("a closed event reached its issue hook") };
+    let ticks = Ticks::within(Duration::from_secs(1)).unwrap();
+    assert!(matches!(
+        event.send(ticks, hook),
+        Err(MailError::EventsClosed)
+    ));
+}

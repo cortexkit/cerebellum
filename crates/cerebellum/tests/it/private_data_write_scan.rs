@@ -61,7 +61,7 @@ fn direct_write_violations(source: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
-fn function_body<'a>(code: &'a str, signature: &str) -> &'a str {
+pub(crate) fn function_body<'a>(code: &'a str, signature: &str) -> &'a str {
     let start = code.find(signature).expect("function signature exists");
     let body_start = start + code[start..].find('{').expect("function body starts") + 1;
     let mut depth = 1usize;
