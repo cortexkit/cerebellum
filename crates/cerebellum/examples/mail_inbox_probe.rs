@@ -26,6 +26,12 @@ mod decode;
 #[cfg(any(target_os = "macos", test))]
 #[path = "mail_inbox_probe/describe.rs"]
 mod describe;
+#[cfg(target_os = "macos")]
+#[path = "mail_inbox_probe/filter_run.rs"]
+mod filter_run;
+#[cfg(any(target_os = "macos", test))]
+#[path = "mail_inbox_probe/filters.rs"]
+mod filters;
 #[cfg(any(target_os = "macos", test))]
 #[path = "mail_inbox_probe/guard.rs"]
 mod guard;

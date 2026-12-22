@@ -18,6 +18,9 @@ const RECEIVED: Code = code(b"rdrc");
 const LONG_DATE: Code = code(b"ldt ");
 const LIST: Code = code(b"list");
 const GREATER: Code = code(b">   ");
+const EQUAL: Code = code(b"=   ");
+const CONTAINS: Code = code(b"cont");
+const MESSAGE_ID: Code = code(b"meid");
 
 /// More than a mail with a large text needs. A longer value is reported empty.
 const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
@@ -69,6 +72,72 @@ pub enum Mails {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipientField {
+    To,
+    Cc,
+    /// Every recipient, whatever its field.
+    Any,
+}
+
+/// How a filter asks whether an address is among the recipients of a mail.
+/// Recipients are objects of their own with an `address`, and Mail's dictionary
+/// doesn't say which tests Mail can apply to them, so there are several ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressTest {
+    /// The addresses of all recipients contain the address.
+    AllContain,
+    /// The same, with the address in a list. AppleScript sends a value in a
+    /// list when it asks whether one list contains another.
+    AllContainList,
+    /// The addresses of all recipients equal the address.
+    AllEqual,
+    /// They equal the list of only this address.
+    AllEqualList,
+    /// The address of the first recipient equals it. This can't find a mail
+    /// that names somebody else first.
+    FirstEquals,
+    /// The recipients with this address, a filter inside the filter, are not
+    /// an empty list.
+    AnyWithAddress,
+}
+
+/// One condition on a mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailTest<'a> {
+    /// Seconds since 1904 in local time, as in [`Mails::ReceivedAfter`].
+    ReceivedAfter(i64),
+    MessageId(&'a str),
+    Recipient(RecipientField, AddressTest, &'a str),
+}
+
+/// What a filter over the inbox names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter<'a> {
+    Mails(MailTest<'a>),
+    /// Mails that pass both tests, joined in one condition.
+    Both(MailTest<'a>, MailTest<'a>),
+    /// Mails that pass the first test, and of these the ones that pass the
+    /// second.
+    Chained(MailTest<'a>, MailTest<'a>),
+    /// Recipients instead of mails: those with this address, of every mail or
+    /// of every mail received after a date.
+    Recipients(RecipientField, &'a str, Option<i64>),
+}
+
+/// What to say about the objects that a filter names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterAnswer {
+    Id,
+    Address,
+    /// The objects themselves. A recipient then comes with the mail it is in.
+    Object,
+    Count,
+    /// The number of `item`, the word AppleScript uses when a script counts
+    /// what a filter names. Mail may need it or may refuse it.
+    CountItems,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Question<'a> {
     AppName,
     BackgroundActivities,
@@ -76,6 +145,7 @@ pub enum Question<'a> {
     Account(&'a str, AccountField),
     InboxCount,
     Inbox(Mails, MailField),
+    Filtered(Filter<'a>, FilterAnswer),
 }
 
 /// A value exactly as Mail sent it: its four-letter type with its bytes, or
@@ -95,7 +165,41 @@ pub struct Answer {
     pub result: Result<RawValue, MailError>,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct MachTimebase {
+    numer: u32,
+    denom: u32,
+}
+
+extern "C" {
+    fn mach_timebase_info(info: *mut MachTimebase) -> i32;
+}
+
 impl MailProcess {
+    /// The processor time Mail has used since it started.
+    pub fn processor_time(&self) -> Option<Duration> {
+        // SAFETY: all fields are integers, for which zero is a valid value.
+        let mut usage: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+        // SAFETY: the buffer is a live rusage_info_v0, which this flavor writes.
+        let status = unsafe {
+            libc::proc_pid_rusage(
+                self.pid,
+                libc::RUSAGE_INFO_V0,
+                std::ptr::from_mut(&mut usage).cast(),
+            )
+        };
+        let mut timebase = MachTimebase::default();
+        // SAFETY: the timebase is live and has the layout of the C struct.
+        if status != 0 || unsafe { mach_timebase_info(&mut timebase) } != 0 || timebase.denom == 0 {
+            return None;
+        }
+        // The kernel reports ticks, which are longer than a nanosecond on Apple silicon.
+        let ticks = u128::from(usage.ri_user_time) + u128::from(usage.ri_system_time);
+        let nanos = ticks * u128::from(timebase.numer) / u128::from(timebase.denom);
+        u64::try_from(nanos).ok().map(Duration::from_nanos)
+    }
+
     pub fn ask(&self, question: Question<'_>, timeout: Duration) -> Answer {
         let event = question_event(self.pid, question);
         let (elapsed, reply) = self.timed(event, timeout);
@@ -146,10 +250,94 @@ fn integer(value: i32) -> Result<Desc, i32> {
     Desc::data(super::native::INTEGER, &value.to_ne_bytes())
 }
 
+/// The object that a filter is looking at.
+fn examined() -> Result<Desc, i32> {
+    Desc::data(code(b"exmn"), &[])
+}
+
+/// Every element of `container` that passes `test`.
+fn every_where(class: Code, container: Desc, test: Desc) -> Result<Desc, i32> {
+    Desc::object(class, container, code(b"test"), test)
+}
+
 fn where_greater(property: Code, value: Desc) -> Result<Desc, i32> {
-    let examined = wire::property(Desc::data(code(b"exmn"), &[])?, property)?;
-    let test = Desc::comparison(GREATER, examined, value)?;
-    Desc::object(MESSAGE, inbox()?, code(b"test"), test)
+    let test = Desc::comparison(GREATER, wire::property(examined()?, property)?, value)?;
+    every_where(MESSAGE, inbox()?, test)
+}
+
+fn date(seconds: i64) -> Result<Desc, i32> {
+    Desc::data(LONG_DATE, &seconds.to_ne_bytes())
+}
+
+impl RecipientField {
+    fn class(self) -> Code {
+        match self {
+            Self::To => wire::TO,
+            Self::Cc => wire::CC,
+            Self::Any => wire::RECIPIENT,
+        }
+    }
+}
+
+/// The test of a recipient for its address.
+fn has_address(address: &str) -> Result<Desc, i32> {
+    let examined = wire::property(examined()?, wire::ADDRESS)?;
+    Desc::comparison(EQUAL, examined, Desc::text(address)?)
+}
+
+fn recipient_test(field: RecipientField, how: AddressTest, address: &str) -> Result<Desc, i32> {
+    let class = field.class();
+    let all = || wire::property(wire::all(examined()?, class)?, wire::ADDRESS);
+    let text = || Desc::text(address);
+    let list = || Desc::list(&[text()?]);
+    match how {
+        AddressTest::AllContain => Desc::comparison(CONTAINS, all()?, text()?),
+        AddressTest::AllContainList => Desc::comparison(CONTAINS, all()?, list()?),
+        AddressTest::AllEqual => Desc::comparison(EQUAL, all()?, text()?),
+        AddressTest::AllEqualList => Desc::comparison(EQUAL, all()?, list()?),
+        AddressTest::FirstEquals => {
+            let first = Desc::object(class, examined()?, code(b"indx"), integer(1)?)?;
+            let address = wire::property(first, wire::ADDRESS)?;
+            Desc::comparison(EQUAL, address, text()?)
+        }
+        AddressTest::AnyWithAddress => {
+            let found = every_where(class, examined()?, has_address(address)?)?;
+            let none = Desc::comparison(EQUAL, found, Desc::list(&[])?)?;
+            Desc::logical(code(b"NOT "), &[none])
+        }
+    }
+}
+
+fn mail_test(test: MailTest<'_>) -> Result<Desc, i32> {
+    let property = |property| wire::property(examined()?, property);
+    match test {
+        MailTest::ReceivedAfter(seconds) => {
+            Desc::comparison(GREATER, property(RECEIVED)?, date(seconds)?)
+        }
+        MailTest::MessageId(id) => Desc::comparison(EQUAL, property(MESSAGE_ID)?, Desc::text(id)?),
+        MailTest::Recipient(field, how, address) => recipient_test(field, how, address),
+    }
+}
+
+fn filtered(filter: Filter<'_>) -> Result<Desc, i32> {
+    match filter {
+        Filter::Mails(test) => every_where(MESSAGE, inbox()?, mail_test(test)?),
+        Filter::Both(first, second) => {
+            let tests = [mail_test(first)?, mail_test(second)?];
+            let both = Desc::logical(code(b"AND "), &tests)?;
+            every_where(MESSAGE, inbox()?, both)
+        }
+        Filter::Chained(first, second) => {
+            every_where(MESSAGE, filtered(Filter::Mails(first))?, mail_test(second)?)
+        }
+        Filter::Recipients(field, address, received_after) => {
+            let mails = match received_after {
+                Some(date) => filtered(Filter::Mails(MailTest::ReceivedAfter(date)))?,
+                None => mails(Mails::Every)?,
+            };
+            every_where(field.class(), mails, has_address(address)?)
+        }
+    }
 }
 
 pub(super) fn mails(selection: Mails) -> Result<Desc, i32> {
@@ -164,9 +352,7 @@ pub(super) fn mails(selection: Mails) -> Result<Desc, i32> {
         Mails::Every => wire::all(inbox()?, MESSAGE),
         Mails::Id(id) => Desc::object(MESSAGE, inbox()?, wire::ID, integer(id)?),
         Mails::IdAbove(id) => where_greater(wire::ID, integer(id)?),
-        Mails::ReceivedAfter(date) => {
-            where_greater(RECEIVED, Desc::data(LONG_DATE, &date.to_ne_bytes())?)
-        }
+        Mails::ReceivedAfter(date) => where_greater(RECEIVED, self::date(date)?),
     }
 }
 
@@ -188,7 +374,7 @@ pub(super) fn question_event(pid: i32, question: Question<'_>) -> Result<Desc, i
             let mails = mails(selection)?;
             let (container, property) = match field {
                 MailField::Id => (mails, wire::ID),
-                MailField::MessageId => (mails, code(b"meid")),
+                MailField::MessageId => (mails, MESSAGE_ID),
                 MailField::Received => (mails, RECEIVED),
                 MailField::Junk => (mails, code(b"isjk")),
                 MailField::Deleted => (mails, code(b"isdl")),
@@ -203,6 +389,16 @@ pub(super) fn question_event(pid: i32, question: Question<'_>) -> Result<Desc, i
                 wire::read_text(pid, subject)
             } else {
                 wire::read(pid, subject)
+            }
+        }
+        Question::Filtered(filter, answer) => {
+            let named = filtered(filter)?;
+            match answer {
+                FilterAnswer::Id => wire::read(pid, wire::property(named, wire::ID)?),
+                FilterAnswer::Address => wire::read(pid, wire::property(named, wire::ADDRESS)?),
+                FilterAnswer::Object => wire::read(pid, named),
+                FilterAnswer::Count => wire::count_named(pid, named, None),
+                FilterAnswer::CountItems => wire::count_named(pid, named, Some(code(b"cobj"))),
             }
         }
     }

@@ -20,7 +20,7 @@ pub fn value(value: &Value) -> String {
     }
 }
 
-fn four_letters(reply: &Reply) -> Option<[u8; 4]> {
+pub fn four_letters(reply: &Reply) -> Option<[u8; 4]> {
     let word = u32::from_ne_bytes(reply.bytes[..].try_into().ok()?);
     matches!(&reply.kind, b"type" | b"enum").then(|| word.to_be_bytes())
 }

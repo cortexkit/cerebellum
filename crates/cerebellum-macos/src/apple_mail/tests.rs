@@ -290,6 +290,209 @@ fn inbox_questions_select_mails_by_range_id_and_date() {
 }
 
 #[cfg(feature = "desk-probe")]
+fn assert_in_inbox(mails: &Desc) {
+    let inbox = assert_property(&mails.get(code(b"from")).unwrap(), b"inmb");
+    assert_eq!(inbox.kind(), code(b"null"));
+}
+
+/// Checks the operator of a comparison and returns both sides.
+#[cfg(feature = "desk-probe")]
+fn assert_comparison(test: &Desc, operator: &[u8; 4]) -> [Desc; 2] {
+    assert_eq!(test.kind(), code(b"cmpd"));
+    assert_eq!(
+        test.get(code(b"relo")).unwrap().as_code(code(b"enum")),
+        Some(code(operator))
+    );
+    [b"obj1", b"obj2"].map(|side| test.get(code(side)).unwrap())
+}
+
+/// Checks the operator of a joined test and returns the tests in it.
+#[cfg(feature = "desk-probe")]
+fn assert_logical(test: &Desc, operator: &[u8; 4]) -> Vec<Desc> {
+    assert_eq!(test.kind(), code(b"logi"));
+    assert_eq!(
+        test.get(code(b"logc")).unwrap().as_code(code(b"enum")),
+        Some(code(operator))
+    );
+    let terms = test.get(code(b"term")).unwrap();
+    let terms = terms.items().unwrap().map(Option::unwrap).collect();
+    terms
+}
+
+#[cfg(feature = "desk-probe")]
+fn assert_after(test: &Desc, date: i64) {
+    let [received, limit] = assert_comparison(test, b">   ");
+    assert_eq!(assert_property(&received, b"rdrc").kind(), code(b"exmn"));
+    assert_eq!(
+        limit.fixed_data(code(b"ldt ")).map(i64::from_ne_bytes),
+        Some(date)
+    );
+}
+
+#[cfg(feature = "desk-probe")]
+fn assert_address_is(test: &Desc, address: &str) {
+    let [examined, wanted] = assert_comparison(test, b"=   ");
+    assert_eq!(assert_property(&examined, b"radd").kind(), code(b"exmn"));
+    assert_eq!(wanted.as_text().as_deref(), Some(address));
+}
+
+#[cfg(feature = "desk-probe")]
+const FILTER_DATE: i64 = 3_900_000_000;
+#[cfg(feature = "desk-probe")]
+const FILTER_ADDRESS: &str = "list@example.com";
+
+/// The object of a reading event for a filter.
+#[cfg(feature = "desk-probe")]
+fn filter_event(filter: inbox_probe::Filter<'_>, answer: inbox_probe::FilterAnswer) -> Desc {
+    let question = inbox_probe::Question::Filtered(filter, answer);
+    let event = inbox_probe::question_event(PID, question).unwrap();
+    assert_event(&event, b"core", b"getd");
+    direct_object(&event)
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn a_recipient_test_looks_at_the_addresses_in_the_way_it_names() {
+    use inbox_probe::{AddressTest, Filter, FilterAnswer, MailTest, RecipientField};
+
+    let test = |field, how| {
+        let filter = Filter::Mails(MailTest::Recipient(field, how, FILTER_ADDRESS));
+        let mails = assert_property(&filter_event(filter, FilterAnswer::Id), b"ID  ");
+        assert_in_inbox(&mails);
+        assert_selector(&mails, b"mssg", b"test")
+    };
+    let assert_all_of_examined = |addresses: &Desc, class| {
+        let mail = assert_all(&assert_property(addresses, b"radd"), class);
+        assert_eq!(mail.kind(), code(b"exmn"));
+    };
+    for (field, class) in [
+        (RecipientField::To, b"trcp"),
+        (RecipientField::Cc, b"crcp"),
+        (RecipientField::Any, b"rcpt"),
+    ] {
+        for (how, operator, in_list) in [
+            (AddressTest::AllContain, b"cont", false),
+            (AddressTest::AllContainList, b"cont", true),
+            (AddressTest::AllEqual, b"=   ", false),
+            (AddressTest::AllEqualList, b"=   ", true),
+        ] {
+            let [addresses, wanted] = assert_comparison(&test(field, how), operator);
+            assert_all_of_examined(&addresses, class);
+            if in_list {
+                let list = wire::text_list(&wanted);
+                assert_eq!(list, Some(vec![FILTER_ADDRESS.to_owned()]));
+            } else {
+                assert_eq!(wanted.as_text().as_deref(), Some(FILTER_ADDRESS));
+            }
+        }
+
+        let [address, wanted] = assert_comparison(&test(field, AddressTest::FirstEquals), b"=   ");
+        let first = assert_property(&address, b"radd");
+        assert_eq!(assert_selector(&first, class, b"indx").as_i32(), Some(1));
+        assert_eq!(first.get(code(b"from")).unwrap().kind(), code(b"exmn"));
+        assert_eq!(wanted.as_text().as_deref(), Some(FILTER_ADDRESS));
+
+        let terms = assert_logical(&test(field, AddressTest::AnyWithAddress), b"NOT ");
+        let [none] = &terms[..] else {
+            panic!("a turned test has one part");
+        };
+        let [found, nothing] = assert_comparison(none, b"=   ");
+        assert_address_is(&assert_selector(&found, class, b"test"), FILTER_ADDRESS);
+        assert_eq!(found.get(code(b"from")).unwrap().kind(), code(b"exmn"));
+        assert_eq!(wire::text_list(&nothing), Some(vec![]));
+    }
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn a_message_id_a_date_and_a_recipient_can_be_joined_or_applied_in_turn() {
+    use inbox_probe::{AddressTest, Filter, FilterAnswer, MailTest, RecipientField};
+
+    let id = "small.000001.s7@example.com";
+    let one = filter_event(Filter::Mails(MailTest::MessageId(id)), FilterAnswer::Id);
+    let mails = assert_property(&one, b"ID  ");
+    assert_in_inbox(&mails);
+    let test = assert_selector(&mails, b"mssg", b"test");
+    let [examined, wanted] = assert_comparison(&test, b"=   ");
+    assert_eq!(assert_property(&examined, b"meid").kind(), code(b"exmn"));
+    assert_eq!(wanted.as_text().as_deref(), Some(id));
+
+    let after = MailTest::ReceivedAfter(FILTER_DATE);
+    let how = AddressTest::AllContain;
+    let recipient = MailTest::Recipient(RecipientField::To, how, FILTER_ADDRESS);
+    let both = filter_event(Filter::Both(after, recipient), FilterAnswer::Id);
+    let mails = assert_property(&both, b"ID  ");
+    assert_in_inbox(&mails);
+    let terms = assert_logical(&assert_selector(&mails, b"mssg", b"test"), b"AND ");
+    let [date, address] = &terms[..] else {
+        panic!("two tests are joined");
+    };
+    assert_after(date, FILTER_DATE);
+    assert_comparison(address, b"cont");
+
+    let chained = filter_event(Filter::Chained(after, recipient), FilterAnswer::Id);
+    let outer = assert_property(&chained, b"ID  ");
+    assert_comparison(&assert_selector(&outer, b"mssg", b"test"), b"cont");
+    let inner = outer.get(code(b"from")).unwrap();
+    assert_after(&assert_selector(&inner, b"mssg", b"test"), FILTER_DATE);
+    assert_in_inbox(&inner);
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn a_filter_can_name_the_recipients_and_be_counted() {
+    use inbox_probe::{Filter, FilterAnswer, MailTest, Question, RecipientField};
+
+    let every = Filter::Recipients(RecipientField::To, FILTER_ADDRESS, None);
+    let addresses = filter_event(every, FilterAnswer::Address);
+    let recipients = assert_property(&addresses, b"radd");
+    let test = assert_selector(&recipients, b"trcp", b"test");
+    assert_address_is(&test, FILTER_ADDRESS);
+    let inbox = assert_all(&recipients.get(code(b"from")).unwrap(), b"mssg");
+    assert_property(&inbox, b"inmb");
+
+    let newer = Filter::Recipients(RecipientField::Cc, FILTER_ADDRESS, Some(FILTER_DATE));
+    let recipients = filter_event(newer, FilterAnswer::Object);
+    let test = assert_selector(&recipients, b"crcp", b"test");
+    assert_address_is(&test, FILTER_ADDRESS);
+    let mails = recipients.get(code(b"from")).unwrap();
+    assert_after(&assert_selector(&mails, b"mssg", b"test"), FILTER_DATE);
+    assert_in_inbox(&mails);
+
+    let filter = Filter::Mails(MailTest::ReceivedAfter(FILTER_DATE));
+    for (answer, each) in [
+        (FilterAnswer::Count, None),
+        (FilterAnswer::CountItems, Some(code(b"cobj"))),
+    ] {
+        let question = Question::Filtered(filter, answer);
+        let count = inbox_probe::question_event(PID, question).unwrap();
+        assert_event(&count, b"core", b"cnte");
+        let mails = direct_object(&count);
+        assert_after(&assert_selector(&mails, b"mssg", b"test"), FILTER_DATE);
+        let class = count.get(code(b"kocl")).ok();
+        assert_eq!(class.and_then(|class| class.as_code(code(b"type"))), each);
+    }
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn processor_time_grows_with_work_and_is_unknown_without_a_process() {
+    let process = |pid| MailProcess { pid, started: 0 };
+    let own = process(std::process::id() as i32);
+    let before = own.processor_time().unwrap();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(200) {
+        std::hint::black_box(started);
+    }
+    let used = own.processor_time().unwrap() - before;
+    // Other tests run at the same time and only add to it. A busy computer can
+    // take most of the 200 ms away, but not a unit that is wrong by 40 times.
+    assert!(used > Duration::from_millis(10), "{used:?}");
+    assert!(used < Duration::from_secs(60), "{used:?}");
+    assert_eq!(process(-1).processor_time(), None);
+}
+
+#[cfg(feature = "desk-probe")]
 fn assert_mailbox_mails(mails: &Desc, mailbox: &[u8; 4]) {
     assert_eq!(
         assert_property(&assert_all(mails, b"mssg"), mailbox).kind(),

@@ -4,7 +4,13 @@
 # must be at its screen for the first run, because macOS asks two questions.
 #
 # Usage: ./run-mail-speed.sh [--sizes "200 5000 30000"] [--hand-move] [--keep-account]
+#        ./run-mail-speed.sh --only filters [--sizes "2000 30000"]
 #
+#   --only filters  measure only Mail's own filters, and from 30,000 mails on also
+#                   several events at a time. This asks nobody anything: the
+#                   made-up account must already be in Mail, as --keep-account
+#                   leaves it, and it stays there. mail_inbox_probe must already
+#                   be allowed to control Mail, in this same folder.
 #   --sizes         inbox sizes to measure, one after the other
 #   --hand-move     also ask the person to move one mail out and back in Mail
 #   --keep-account  leave the made-up account in Mail for another run
@@ -14,7 +20,8 @@
 set -uo pipefail
 
 kit="$(cd -P -- "$(dirname -- "$0")" >/dev/null && pwd -P)"
-sizes="200 5000 30000"
+sizes=
+only=
 hand_move=no
 keep_account=no
 # shellcheck source=mail-kit.sh
@@ -22,6 +29,11 @@ source "$kit/mail-kit.sh" || exit 2
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --only)
+      only="${2:?--only needs a value}"
+      [ "$only" = filters ] || refuse "--only knows filters, not $only"
+      shift
+      ;;
     --sizes) sizes="${2:?--sizes needs a value}"; shift ;;
     --hand-move) hand_move=yes ;;
     --keep-account) keep_account=yes ;;
@@ -29,16 +41,26 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+smallest=200
+if [ "$only" = filters ]; then
+  [ "$hand_move" = no ] || refuse "--hand-move needs a run without --only"
+  sizes="${sizes:-2000 30000}"
+  smallest=1000
+  keep_account=yes
+fi
+sizes="${sizes:-200 5000 30000}"
 for size in $sizes; do
   case "$size" in
     *[!0-9]* | 0*) refuse "a size must be a number: $size" ;;
   esac
-  [ "$size" -ge 200 ] || refuse "a size must be at least 200"
+  [ "$size" -ge "$smallest" ] || refuse "a size must be at least $smallest"
 done
 
 refuse_unless_ready
 start_report mail-speed
 
+# How long Mail gets to read an inbox of this size from the server. Afterwards it
+# gets as long again to become quiet.
 minutes_for() {
   if [ "$1" -le 1000 ]; then
     echo 10
@@ -47,6 +69,16 @@ minutes_for() {
   else
     echo 180
   fi
+}
+
+load_inbox() {
+  local size="$1"
+  progress "Loading $size mails"
+  quit_mail
+  lab load "$size" >/dev/null || stop "the server could not load $size mails"
+  open_mail
+  wait_for_mail "$size" "$(minutes_for "$size")"
+  progress "Measuring $size mails"
 }
 
 compare_ids_after() {
@@ -99,6 +131,21 @@ note "Started $(date '+%Y-%m-%d %H:%M'). Made-up mail only. Times are in millise
 # checked before a large inbox is loaded.
 start_server 200
 
+if [ "$only" = filters ]; then
+  open_mail
+  check_account
+  for size in $sizes; do
+    load_inbox "$size"
+    probe filters || note "The filters at $size mails ended early"
+    if [ "$size" -ge 30000 ]; then
+      probe parallel || note "Several events at a time at $size mails ended early"
+    fi
+  done
+  note ""
+  note "Finished $(date '+%Y-%m-%d %H:%M')."
+  exit 0
+fi
+
 if ! profile_listed; then
   mail_runs && stop "quit Mail first, then start this script again"
   account="$(lab profile)" || stop "the account profile could not be written"
@@ -121,12 +168,7 @@ check_account
 
 first=yes
 for size in $sizes; do
-  progress "Loading $size mails"
-  quit_mail
-  lab load "$size" >/dev/null || stop "the server could not load $size mails"
-  open_mail
-  wait_for_mail "$size" "$(minutes_for "$size")"
-  progress "Measuring $size mails"
+  load_inbox "$size"
   probe measure || note "The measurements at $size mails ended early"
   probe order || note "The order at $size mails could not be read"
   if [ "$first" = yes ]; then

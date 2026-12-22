@@ -84,6 +84,15 @@ extern "C" {
         out: *mut RawDesc,
     ) -> i16;
     #[cfg(feature = "desk-probe")]
+    fn CreateLogicalDescriptor(
+        terms: *mut RawDesc,
+        operator: Code,
+        dispose_inputs: u8,
+        out: *mut RawDesc,
+    ) -> i16;
+    #[cfg(feature = "desk-probe")]
+    fn AEPutDesc(list: *mut RawDesc, index: c_long, value: *const RawDesc) -> i16;
+    #[cfg(feature = "desk-probe")]
     fn AESizeOfFlattenedDesc(desc: *const RawDesc) -> c_long;
 }
 
@@ -214,6 +223,27 @@ impl Desc {
         Self::output(|out| unsafe {
             CreateCompDescriptor(operator, &mut left.0, &mut right.0, 0, out)
         })
+    }
+
+    #[cfg(feature = "desk-probe")]
+    pub(super) fn list(values: &[Self]) -> Result<Self, i32> {
+        // SAFETY: no shared list data is supplied (null pointer, zero length),
+        // and out points to an initialized empty descriptor.
+        let mut list = Self::output(|out| unsafe { AECreateList(ptr::null(), 0, 0, out) })?;
+        for value in values {
+            // SAFETY: both descriptors are live; index 0 appends a copy of value.
+            status(i32::from(unsafe { AEPutDesc(&mut list.0, 0, &value.0) }))?;
+        }
+        Ok(list)
+    }
+
+    /// Joins tests with `AND ` or `OR  `, or turns the only one round with
+    /// `NOT `.
+    #[cfg(feature = "desk-probe")]
+    pub(super) fn logical(operator: Code, tests: &[Self]) -> Result<Self, i32> {
+        let mut tests = Self::list(tests)?;
+        // SAFETY: the input list is live; disposeInputs=0 leaves it owned here.
+        Self::output(|out| unsafe { CreateLogicalDescriptor(&mut tests.0, operator, 0, out) })
     }
 
     /// How many bytes this descriptor takes when it is sent.
