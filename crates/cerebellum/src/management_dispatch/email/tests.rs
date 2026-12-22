@@ -184,7 +184,7 @@ async fn confirmation(outgoing: &mut mpsc::Receiver<Frame>) -> u64 {
     confirmation_request(
         outgoing,
         json!({
-            "op":"operator.confirm", "summary":"Change Apple Mail sending permissions for this Alfonso",
+            "op":"operator.confirm", "summary":"Change Apple Mail sending permissions for this Fonso",
             "route_channel":CHANNEL, "route_epoch":EPOCH
         }),
     )

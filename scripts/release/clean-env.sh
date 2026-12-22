@@ -31,9 +31,6 @@ readonly ATTESTATIONS=(
   CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION
   # Windows agent browser, independent of Chrome handoff.
   CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
-  # Public bridge signing key, unbound until the release workflow signs with
-  # the vault key so no build trusts a signature nothing produced.
-  CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY
   CEREBELLUM_APP_STATE_REVIEW_REVISION
   CEREBELLUM_ELEMENT_ADDRESSED_REVIEW_REVISION
   CEREBELLUM_TAKEOVER_DISPATCH_REVIEW_REVISION
@@ -67,7 +64,8 @@ readonly RELEASE_UNFINISHED_ERROR='error: release-build.sh exited 0 without its 
 # release-build.sh. An unbound anchor must stay unbound regardless of the caller.
 release_env_is_source_owned() {
   case "$1" in
-    CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION | CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION) return 0 ;;
+    CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION | CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION | \
+      CEREBELLUM_APP_COMMANDS_REVIEW_REVISION) return 0 ;;
     *) return 1 ;;
   esac
 }

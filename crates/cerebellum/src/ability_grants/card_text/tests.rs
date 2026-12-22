@@ -47,6 +47,25 @@ async fn title_and_summary_use_fleet_identity_or_the_same_fallback() {
     }
 }
 
+#[tokio::test]
+async fn a_name_loses_characters_the_operator_confirmation_refuses() {
+    let named = |name: &str| {
+        let response = serde_json::to_vec(&serde_json::json!({
+            "result": {"token": "fleet", "agents": [{"agentId": "a", "displayName": name}]}
+        }));
+        Vec::leak(response.unwrap())
+    };
+    for (name, shown) in [
+        ("Lin\u{61c}\u{202e}a\u{180e}\u{206f}\u{fffb}", Some("Lina")),
+        ("Ada\n Lovelace", Some("Ada Lovelace")),
+        ("\u{200f}\u{fff9}", None),
+        ("لينا", Some("لينا")),
+    ] {
+        let name = read_name(&Entorhinal(Some(named(name))), "a").await;
+        assert_eq!(name.as_deref(), shown);
+    }
+}
+
 #[test]
 fn publisher_and_authority_lines_have_exact_wording() {
     assert_eq!(

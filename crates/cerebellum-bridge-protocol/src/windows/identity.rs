@@ -1,8 +1,10 @@
 use super::{
     retain_process_handle_for_image, verify_installed_chrome, verify_system_cmd, ImageRefusal,
-    OpenedProcessImage, ProcessHandleError, RetainedProcessHandle, VerifyingKey,
+    OpenedProcessImage, ProcessHandleError, RetainedProcessHandle,
 };
-use crate::peer_trailer::{self, PeerRole};
+use crate::install_place;
+use crate::peer_trailer_v2::PeerRole;
+use crate::peer_trust::{OpenPeer, PeerTrust};
 use crate::{AttestationV1, HostParentAttestation, PlatformParentAttestation, WindowsProcess};
 use cerebellum_windows::{
     current_process_token_user_sid, lock_image_file, measure_image_check, named_pipe_client_pid,
@@ -84,21 +86,34 @@ fn observe_peer(
 }
 
 impl PeerIdentity {
-    pub fn verify_cerebellum(self, key: &VerifyingKey) -> io::Result<()> {
-        self.verify_image(key, PeerRole::Cerebellum)
+    pub fn verify_cerebellum(self, trust: &PeerTrust) -> io::Result<OpenPeer> {
+        self.verify_image(trust, PeerRole::Cerebellum)
     }
 
-    pub fn verify_host(self, key: &VerifyingKey) -> io::Result<VerifiedHost> {
-        self.verify_image(key, PeerRole::Host)?;
-        Ok(VerifiedHost(self.0))
+    pub fn verify_host(self, trust: &PeerTrust) -> io::Result<(VerifiedHost, OpenPeer)> {
+        let open = self.verify_image(trust, PeerRole::Host)?;
+        Ok((VerifiedHost(self.0), open))
     }
 
-    fn verify_image(&self, key: &VerifyingKey, role: PeerRole) -> io::Result<()> {
+    fn verify_image(&self, trust: &PeerTrust, role: PeerRole) -> io::Result<OpenPeer> {
         let process = &self.0.handle;
         let image = lock_image_file(&process.image_path()?)?;
         require_mapped_image(process.image_mapping(&image)?)?;
-        peer_trailer::verify(&mut image.read_only_handle(), key, role, TARGET)?;
-        self.0.require_live()
+        // An update moves the running file aside and puts a new one in its place.
+        // Until it restarts, the old program then has another name, or doesn't map
+        // the file that is at the install path now.
+        let installed = trust.installed_program(role)?;
+        if image.final_path()? != installed
+            || !matches!(
+                process.image_mapping(&lock_image_file(&installed)?)?,
+                ImageMappingReading::SameFile(_)
+            )
+        {
+            return Err(install_place::wrong_place());
+        }
+        let open = trust.verify(&mut image.read_only_handle(), role, TARGET)?;
+        self.0.require_live()?;
+        Ok(open)
     }
 }
 
@@ -119,10 +134,10 @@ impl VerifiedHost {
     pub fn recheck_parent(
         self,
         attestation: &HostParentAttestation,
-        key: &VerifyingKey,
+        trust: &PeerTrust,
     ) -> io::Result<()> {
         let evidence = measure_image_check("native parent launch-chain walk", || {
-            attest_chain(&self.0, key)
+            attest_chain(&self.0, trust)
         })?;
         require_matching_parent(attestation, evidence.attestation())?;
         evidence.check_before_connect()?;
@@ -165,10 +180,10 @@ impl ParentEvidence {
     }
 }
 
-pub fn attest_parent(key: &VerifyingKey) -> io::Result<ParentEvidence> {
+pub fn attest_parent(trust: &PeerTrust) -> io::Result<ParentEvidence> {
     let host = measure_image_check("host process open", || Process::open(std::process::id()))?;
     let evidence = measure_image_check("native parent launch-chain walk", || {
-        attest_chain(&host, key)
+        attest_chain(&host, trust)
     })?;
     // Only the native host can directly read its inherited standard handles.
     // The listener independently verifies the host's mapped image before it
@@ -214,14 +229,14 @@ fn require_chrome_pipe_reading(
     Ok(())
 }
 
-fn attest_chain(host: &Process, _key: &VerifyingKey) -> io::Result<ParentEvidence> {
+fn attest_chain(host: &Process, _trust: &PeerTrust) -> io::Result<ParentEvidence> {
     let launcher = measure_image_check("host to cmd", || host.parent())?;
     let launcher_image = measure_image_check("cmd image open", || launcher.open_image())?;
     #[cfg(feature = "bridge-test-identities")]
-    let launcher_image = if peer_trailer::is_test_peer_key(_key) {
+    let launcher_image = {
         use std::io::{Seek, SeekFrom};
         let mut image = launcher_image;
-        if peer_trailer::verify(image.file_mut(), _key, PeerRole::TestParent, TARGET).is_ok() {
+        if _trust.verify_test_parent(image.file_mut(), TARGET).is_ok() {
             let attestation = PlatformParentAttestation::WindowsTest {
                 v: AttestationV1,
                 parent: launcher.generation,
@@ -230,8 +245,6 @@ fn attest_chain(host: &Process, _key: &VerifyingKey) -> io::Result<ParentEvidenc
         }
         image.file_mut().seek(SeekFrom::Start(0))?;
         image
-    } else {
-        launcher_image
     };
     measure_image_check("cmd verification", || verify_system_cmd(&launcher_image))
         .map_err(io::Error::other)?;

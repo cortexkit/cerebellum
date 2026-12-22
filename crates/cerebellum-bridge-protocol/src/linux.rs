@@ -3,14 +3,15 @@
 //! These checks do blocking work. The caller owns the handshake deadlines and
 //! maps an error to the refusal for its current step.
 
-use crate::peer_trailer::{self, PeerRole};
+use crate::install_place;
+use crate::peer_trailer_v2::PeerRole;
+use crate::peer_trust::{OpenPeer, PeerTrust};
 use crate::{AttestationV1, HostParentAttestation, PlatformParentAttestation};
 use cerebellum_linux::bridge::{
     observe_kernel_pidfds, open_executable, read_effective_uid, read_executable_metadata,
     read_executable_path, read_parent_pid, read_peer_credentials, read_process_environment,
     read_process_threads, PidFd, ProcessStat, ProcessThread,
 };
-pub use ed25519_dalek::VerifyingKey;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
@@ -83,25 +84,34 @@ pub fn observe_peer(socket: &impl AsFd) -> Result<PeerIdentity, PeerObservationE
 
 impl PeerIdentity {
     /// Verify a daemon peer before the host writes its hello.
-    pub fn verify_cerebellum(self, key: &VerifyingKey) -> io::Result<()> {
-        self.verify_image(key, PeerRole::Cerebellum)?;
-        Ok(())
+    pub fn verify_cerebellum(self, trust: &PeerTrust) -> io::Result<OpenPeer> {
+        let (_, open) = self.verify_image(trust, PeerRole::Cerebellum)?;
+        Ok(open)
     }
 
     /// Before reading the hello, verify the host and retain its identity for the parent re-check.
-    pub fn verify_host(self, key: &VerifyingKey) -> io::Result<VerifiedHost> {
-        let image = self.verify_image(key, PeerRole::Host)?;
-        Ok(VerifiedHost { peer: self, image })
+    pub fn verify_host(self, trust: &PeerTrust) -> io::Result<(VerifiedHost, OpenPeer)> {
+        let (image, open) = self.verify_image(trust, PeerRole::Host)?;
+        Ok((VerifiedHost { peer: self, image }, open))
     }
 
-    fn verify_image(&self, key: &VerifyingKey, role: PeerRole) -> io::Result<VerifiedImage> {
+    fn verify_image(
+        &self,
+        trust: &PeerTrust,
+        role: PeerRole,
+    ) -> io::Result<(VerifiedImage, OpenPeer)> {
         let mut image = open_executable(self.pid)?;
         let stat = ProcessStat::read(self.pid)?;
         require_pid(&self.pidfd, self.pid)?;
         require_live(&self.pidfd)?;
         require_peer_environment(&read_process_environment(self.pid)?)?;
-        peer_trailer::verify(&mut image, key, role, TARGET)?;
         let metadata = image.metadata()?;
+        require_installed(
+            &trust.installed_program(role)?,
+            &read_executable_path(self.pid)?,
+            (metadata.dev(), metadata.ino()),
+        )?;
+        let open = trust.verify(&mut image, role, TARGET)?;
         // Keep only readings across the hello so all image I/O, including
         // closing the file, stays on the blocking verifier.
         let verified = VerifiedImage {
@@ -110,7 +120,7 @@ impl PeerIdentity {
         };
         verified.require_unchanged(self.pid)?;
         require_live(&self.pidfd)?;
-        Ok(verified)
+        Ok((verified, open))
     }
 }
 
@@ -124,7 +134,7 @@ pub struct ParentEvidence {
 
 /// Derive the current parent's Linux attestation without connecting.
 /// Call [`ParentEvidence::check_before_connect`] again at the connection decision.
-pub fn attest_parent(key: &VerifyingKey) -> io::Result<ParentEvidence> {
+pub fn attest_parent(trust: &PeerTrust) -> io::Result<ParentEvidence> {
     let child = ProcessStat::read(std::process::id())?;
     let pid = child.parent_pid;
     let pidfd = PidFd::open_process(pid)?;
@@ -132,7 +142,7 @@ pub fn attest_parent(key: &VerifyingKey) -> io::Result<ParentEvidence> {
         return Err(invalid("launching parent changed"));
     }
     let mut process = ParentProcess::observe(pid, pidfd)?;
-    let attestation = process.attest(key, child.start_ticks)?;
+    let attestation = process.attest(trust, child.start_ticks)?;
     let evidence = ParentEvidence {
         process,
         thread_start_before: required_thread_order(&attestation, child.start_ticks),
@@ -181,13 +191,13 @@ impl VerifiedHost {
     pub fn recheck_parent(
         self,
         attestation: &HostParentAttestation,
-        key: &VerifyingKey,
+        trust: &PeerTrust,
     ) -> io::Result<()> {
         let pid = self.image.stat.parent_pid;
         let pidfd = PidFd::open_process(pid)?;
         self.image.require_unchanged(self.peer.pid)?;
         let mut parent = ParentProcess::observe(pid, pidfd)?;
-        let observed = parent.attest(key, self.image.stat.start_ticks)?;
+        let observed = parent.attest(trust, self.image.stat.start_ticks)?;
         let thread_start_before = required_thread_order(&observed, self.image.stat.start_ticks);
         require_matching_parent(attestation, observed)?;
         parent.require_unchanged()?;
@@ -216,6 +226,24 @@ impl VerifiedImage {
         )?;
         require_peer_environment(&read_process_environment(pid)?)
     }
+}
+
+/// The process must run the very file at the install path. An update replaces that
+/// file, so a program that was started before it is refused until it restarts. The
+/// kernel then reports its path with " (deleted)" added, or under a new name.
+fn require_installed(
+    installed: &Path,
+    running: &Path,
+    running_image: (u64, u64),
+) -> io::Result<()> {
+    if running != installed {
+        return Err(install_place::wrong_place());
+    }
+    let file = std::fs::symlink_metadata(installed)?;
+    if (file.dev(), file.ino()) != running_image {
+        return Err(install_place::wrong_place());
+    }
+    Ok(())
 }
 
 fn require_same_peer(
@@ -270,7 +298,7 @@ impl ParentProcess {
 
     fn attest(
         &mut self,
-        _key: &VerifyingKey,
+        _trust: &PeerTrust,
         child_start_ticks: u64,
     ) -> io::Result<PlatformParentAttestation> {
         let error = match dpkg::verify_image(&self.path, &self.image) {
@@ -287,8 +315,8 @@ impl ParentProcess {
             Err(error) => error,
         };
         #[cfg(feature = "bridge-test-identities")]
-        if peer_trailer::is_test_peer_key(_key) {
-            peer_trailer::verify(&mut self.image, _key, PeerRole::TestParent, TARGET)?;
+        if crate::peer_trailer_v2::has_trailer_marker(&mut self.image)? {
+            _trust.verify_test_parent(&mut self.image, TARGET)?;
             ParentLaunchReadings::read(self.pid)?.require(self.pid, None)?;
             return Ok(PlatformParentAttestation::LinuxTest {
                 v: AttestationV1,

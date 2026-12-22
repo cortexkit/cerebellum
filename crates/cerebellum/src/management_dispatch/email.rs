@@ -179,7 +179,7 @@ impl Call<'_> {
             const SUMMARY_PREFIX: &str = "Change Apple Mail sending permissions for ";
             let summary = format!(
                 "{SUMMARY_PREFIX}{}",
-                name.as_deref().unwrap_or("this Alfonso")
+                name.as_deref().unwrap_or("this Fonso")
             );
             (summary, None)
         };

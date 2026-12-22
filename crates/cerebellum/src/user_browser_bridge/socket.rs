@@ -10,6 +10,8 @@ use tokio::net::{UnixListener, UnixStream};
 #[cfg(test)]
 use super::admission::{check_legacy_parent, CheckParent, PeerEvidence, VerifyPeer};
 #[cfg(test)]
+use super::withdrawal::Withdrawal;
+#[cfg(test)]
 use super::BridgeListener;
 #[cfg(test)]
 use std::path::Path;
@@ -242,7 +244,7 @@ pub(super) fn test_listener(
     }
 
     let verifier: VerifyPeer = if signed {
-        Arc::new(|_| Ok(PeerEvidence::Test { _retained: None }))
+        Arc::new(|_| Ok((PeerEvidence::Test { _retained: None }, Withdrawal::never())))
     } else {
         Arc::new(|_| Err(Reason::UnsignedPeer))
     };

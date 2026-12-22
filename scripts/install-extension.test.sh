@@ -78,6 +78,12 @@ check "files removed from the source are removed" test ! -e "$dest/removed-upstr
 check "no staging or retired copy is left behind" \
   test -z "$(find "$TMP_DIR/installed" -maxdepth 1 -name '.cerebellum-extension.*' -print)"
 
+unpacked="$TMP_DIR/unpacked-release"
+cp -R "$SOURCE" "$unpacked"
+printf '%s\n' 'fixture notices' > "$unpacked/THIRD-PARTY-NOTICES.md"
+expect "an unpacked release with notices is accepted" 0 "Installed" run "$dest" "$unpacked"
+check "the notices are preserved" cmp -s "$unpacked/THIRD-PARTY-NOTICES.md" "$dest/THIRD-PARTY-NOTICES.md"
+
 mkdir -p "$TMP_DIR/elsewhere"
 echo 'keep' > "$TMP_DIR/elsewhere/keep"
 ln -s "$TMP_DIR/elsewhere" "$TMP_DIR/linked"

@@ -16,7 +16,7 @@ fn fixture_entry() {
     wait_for("the expected parent image", || {
         root.join("begin").exists().then_some(())
     });
-    match linux::attest_parent(&parse_public_key(NATIVE_PARENT_KEY).unwrap()) {
+    match linux::attest_parent(&PeerTrust::for_build(|| ())) {
         Ok(evidence) => fs::write(
             root.join("attestation"),
             serde_json::to_vec(evidence.attestation()).unwrap(),

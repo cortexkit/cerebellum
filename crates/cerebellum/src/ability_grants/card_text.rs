@@ -7,7 +7,7 @@ use std::{
 };
 
 use cerebellum_ability::{
-    label::{clean_label, cut_label, is_address_label, MAX_LABEL_BYTES},
+    label::{clean_app_description, clean_label, cut_label, is_address_label, MAX_LABEL_BYTES},
     page::ScopeChoice,
     tokens::ScopeCheck,
     Token,
@@ -117,7 +117,11 @@ async fn read_name(route: &dyn CookieVault, agent_id: &str) -> Option<String> {
         if !names.apply(&response) {
             return None;
         }
-        names.known(agent_id)
+        // The operator confirmation refuses a text with characters that show
+        // nothing or change its direction, so a name loses them here.
+        names
+            .known(agent_id)
+            .and_then(|name| clean_app_description(&name))
     })
     .await
     .ok()

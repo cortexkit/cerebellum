@@ -813,6 +813,16 @@ fn owner_and_dacl(file: &File) -> io::Result<String> {
         .owner_and_dacl()
 }
 
+/// Read the owner and DACL of an existing directory, following links in the path.
+pub fn directory_owner_and_dacl(path: &Path) -> io::Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    owner_and_dacl(&directory)
+}
+
 fn owner_sid(file: &File) -> io::Result<String> {
     let descriptor = security_descriptor(file, OWNER_SECURITY_INFORMATION)?;
     // The returned SID points into `descriptor`, which stays live here.

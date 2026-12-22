@@ -58,6 +58,7 @@ agent_key=CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
 takeover_key=CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
 readers_key=CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION
 picture_key=CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
+commands_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
 unset "$readers_key" "$picture_key"
 set_macos_exports() {
   git show "$review_commit:scripts/release-build.sh" | awk -v readers="$1" -v picture="$2" '
@@ -395,9 +396,10 @@ if [[ $1 == -vV ]]; then exec "$real_cargo" "$@"; fi
 if [[ $1 == run && ${10-} == what_ships ]]; then exit 0; fi
 [[ $# == 9 && $1 == build && $2 == --release && $3 == --locked &&
    $4 == --target-dir && $6 == -p && $8 == --bin ]]
-printf 'release-build-env %s %s %s\n' "$7" \
+printf 'release-build-env %s %s %s %s\n' "$7" \
   "${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION-<unset>}" \
-  "${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION-<unset>}"
+  "${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION-<unset>}" \
+  "${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION-<unset>}"
 mkdir -p "$5/release"
 touch "$5/release/$9"
 EOF
@@ -416,11 +418,11 @@ check_build_env() {
   observed=$(awk '/^release-build-env /' <<< "$output")
   expected=$(
     for package in cerebellum cerebellum-native-host; do
-      printf 'release-build-env %s %s %s\n' "$package" "$readers" "$picture"
+      printf 'release-build-env %s %s %s %s\n' "$package" "$readers" "$picture" "$commands"
     done
     if [[ $readers != '<unset>' ]]; then
       for package in cerebellum-ability-pim cerebellum-ability-fda; do
-        printf 'release-build-env %s %s %s\n' "$package" "$readers" "$picture"
+        printf 'release-build-env %s %s %s %s\n' "$package" "$readers" "$picture" "$commands"
       done
     fi
   )
@@ -436,6 +438,10 @@ fixture_readers="macos-ability-readers-review/v1@$review_commit"
 fixture_picture="macos-picture-text-review/v1@$review_commit"
 ambient_readers="$readers_key=macos-ability-readers-review/v1@$build_commit"
 ambient_picture="$picture_key=macos-picture-text-review/v1@$build_commit"
+# The Mail commands key must also come only from the script's own export.
+ambient_commands="$commands_key=macos-app-commands-review/v1@$build_commit"
+commands=$(sed -n "s/^export $commands_key=//p" scripts/release-build.sh | tr -d '"')
+commands=${commands:-<unset>}
 for readers in '<unset>' "$fixture_readers"; do
   for picture in '<unset>' "$fixture_picture"; do
     readers_export='' picture_export=''
@@ -446,7 +452,7 @@ for readers in '<unset>' "$fixture_readers"; do
     check_build_env "$readers" "$picture" empty "$readers_key=" "$picture_key="
     check_build_env "$readers" "$picture" readers-only "$ambient_readers"
     check_build_env "$readers" "$picture" picture-only "$ambient_picture"
-    check_build_env "$readers" "$picture" paired "$ambient_readers" "$ambient_picture"
+    check_build_env "$readers" "$picture" paired "$ambient_readers" "$ambient_picture" "$ambient_commands"
   done
 done
 set_macos_exports '' ''

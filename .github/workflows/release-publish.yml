@@ -112,6 +112,13 @@ jobs:
               -p cerebellum-bridge-protocol --bin peer-trailer
           printf 'PEER_TRAILER=%s/release/peer-trailer\n' "$verifier_target" >> "$GITHUB_ENV"
 
+      - name: Fetch CortexKit's signed key list
+        shell: bash
+        run: |
+          key_list="$RUNNER_TEMP/key-list.json"
+          bash trusted/scripts/release/fetch-key-list.sh "$PEER_TRAILER" "$key_list"
+          printf 'PEER_KEY_LIST=%s\n' "$key_list" >> "$GITHUB_ENV"
+
       - uses: actions/download-artifact@v4
         with:
           name: release-candidate-${{ steps.run.outputs.attempt }}
@@ -150,14 +157,7 @@ jobs:
             echo '::error::Candidate hash or executable metadata differs from the authorized inventory'
             exit 1
           fi
-          pin=$(sed -nE 's/^  BRIDGE_PEER_SIGNING_FINGERPRINT: "([0-9a-f]{64})"$/\1/p' trusted/.github/workflows/release.yml)
-          if [[ ! "$pin" =~ ^[0-9a-f]{64}$ ]]; then
-            echo '::error::Missing or invalid BRIDGE_PEER_SIGNING_FINGERPRINT in the trusted release workflow'
-            exit 1
-          fi
-          key=$(jq -er '.public_key | select(type == "string" and test("^[A-Fa-f0-9]{64}$"))' "$manifest")
-          CEREBELLUM_BRIDGE_PEER_PUBLIC_KEY="$key" BRIDGE_PEER_SIGNING_FINGERPRINT="$pin" \
-            bash "$checker" --verify-trailers "$assets" "$open" "$PEER_TRAILER"
+          bash "$checker" --verify-trailers "$assets" "$open" "$PEER_TRAILER" "$PEER_KEY_LIST"
 
       - name: Stage the authorized bytes as a draft
         env:
