@@ -1680,3 +1680,27 @@ fn an_app_name_with_a_colon_stays_readable_on_its_card() {
         assert!(texts.iter().any(|text| text == expected), "{texts:?}");
     }
 }
+
+/// An app is recognised by its signature. An approval given while its card
+/// named a publisher still holds when no publisher is shown any more.
+#[tokio::test]
+async fn an_approval_outlives_the_publisher_line_it_was_given_under() {
+    let service = CardService::new();
+    let grants = grants();
+    let consent = context(TestCarrier::new(&service));
+    let need = |code: Arc<dyn AppCode>| GrantNeed::App {
+        bundle_identity: "com.example.Editor".into(),
+        display_name: "Editor".into(),
+        code,
+    };
+    let named = need(Arc::new(SignedByFixtureTeam));
+    let params =
+        approve_settings_fixture_card(&service, &grants, &named, &consent, ALLOW_ALWAYS).await;
+    assert_eq!(
+        params["facts"][0]["value"],
+        "Fixture Publisher. App: com.example.Editor"
+    );
+    let unnamed = SignerFixture(SignedByFixtureTeam.identity().unwrap());
+    assert_eq!(unnamed.provenance().publisher, None);
+    assert!(grants.holds(&consent.caller, &need(Arc::new(unnamed))));
+}
