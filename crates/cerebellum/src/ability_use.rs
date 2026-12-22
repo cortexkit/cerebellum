@@ -521,7 +521,14 @@ impl Call<'_> {
             .filter(|_| !catalog_locked)
             .map(reconcile::Reconciler::serving)
             .transpose()?;
-        let abilities = listed_abilities(store, self.planes, catalog, agent, ListView::Unknown)?;
+        let abilities = listed_abilities(
+            store,
+            self.planes,
+            catalog,
+            agent,
+            ListView::Unknown,
+            || !self.gate.gate.stopped(),
+        )?;
         Ok(Failure::Reply(
             json!({"outcome": "ability_unknown", "detail": {"abilities": abilities}}),
         ))

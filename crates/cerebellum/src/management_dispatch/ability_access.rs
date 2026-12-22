@@ -153,6 +153,11 @@ struct Params<'a> {
 struct GrantParams<'a> {
     reach_digest: &'a str,
     picks: BTreeMap<String, Vec<String>>,
+    /// Whether the Fonso may also change items. `None` when the member is
+    /// absent, as from a client that doesn't know it.
+    changes: Option<bool>,
+    /// The JSON pointer of the `changes` member.
+    changes_path: String,
 }
 
 /// One ability of a grant in the `items` form, shaped like the single form.
@@ -176,7 +181,7 @@ impl<'a> Params<'a> {
         let allowed: &[_] = match method {
             LIST | GUIDES => &["agent_id"],
             GRANT if batch => &["agent_id", "items"],
-            GRANT => &["agent_id", "ability", "reach_digest", "picks"],
+            GRANT => &["agent_id", "ability", "reach_digest", "picks", "changes"],
             _ => &["agent_id", "ability"],
         };
         if let Some(key) = params
@@ -235,7 +240,9 @@ impl<'a> GrantItem<'a> {
                 .ok_or_else(|| invalid(&prefix, "wrong_type"))?;
             if let Some(key) = item
                 .keys()
-                .filter(|key| !["ability", "reach_digest", "picks"].contains(&key.as_str()))
+                .filter(|key| {
+                    !["ability", "reach_digest", "picks", "changes"].contains(&key.as_str())
+                })
                 .min()
             {
                 return Err(invalid(pointer(&prefix, key), "unknown_field"));
@@ -281,9 +288,20 @@ impl<'a> GrantParams<'a> {
                 Ok((section.clone(), ids))
             })
             .collect::<Result<_, Value>>()?;
+        let changes_path = format!("{prefix}/changes");
+        let changes = params
+            .get("changes")
+            .map(|changes| {
+                changes
+                    .as_bool()
+                    .ok_or_else(|| invalid(&changes_path, "wrong_type"))
+            })
+            .transpose()?;
         Ok(Self {
             reach_digest,
             picks,
+            changes,
+            changes_path,
         })
     }
 }
@@ -595,8 +613,14 @@ async fn dispatch(
     if method == LIST {
         let catalog = reconcile::installations(planes)?;
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-        let abilities =
-            listed_abilities(store, planes, catalog, params.agent_id, ListView::Settings)?;
+        let abilities = listed_abilities(
+            store,
+            planes,
+            catalog,
+            params.agent_id,
+            ListView::Settings,
+            || !gate.gate.stopped(),
+        )?;
         return Ok(Some(json!({"result": {
             "abilities": abilities,
             "grant_items": {"max": MAX_GRANT_ITEMS},

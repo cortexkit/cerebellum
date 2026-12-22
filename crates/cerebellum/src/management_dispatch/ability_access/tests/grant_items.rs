@@ -65,7 +65,7 @@ fn fixture_with(
     f
 }
 
-fn grant_frame(corr: u64, params: &Value) -> Frame {
+pub(super) fn grant_frame(corr: u64, params: &Value) -> Frame {
     Frame::build(
         FrameType::Request,
         crate::control_flags(),
@@ -77,13 +77,13 @@ fn grant_frame(corr: u64, params: &Value) -> Frame {
     .unwrap()
 }
 
-async fn start(f: &Fixture, writer: &mpsc::Sender<Frame>, corr: u64, params: &Value) {
+pub(super) async fn start(f: &Fixture, writer: &mpsc::Sender<Frame>, corr: u64, params: &Value) {
     crate::handle_frame(grant_frame(corr, params), writer, &f.planes)
         .await
         .unwrap();
 }
 
-async fn reply(outgoing: &mut mpsc::Receiver<Frame>, corr: u64) -> Value {
+pub(super) async fn reply(outgoing: &mut mpsc::Receiver<Frame>, corr: u64) -> Value {
     let reply = recv(outgoing).await;
     assert_eq!(
         (
@@ -137,7 +137,7 @@ fn rows(f: &Fixture, abilities: &[&str]) -> Vec<bool> {
         .collect()
 }
 
-fn notices(f: &Fixture) -> Vec<Value> {
+pub(super) fn notices(f: &Fixture) -> Vec<Value> {
     f.planes.calls.events.drain_queued_access_changes()
 }
 

@@ -9,6 +9,8 @@ mod publication;
 mod removal;
 mod row;
 mod scope_keys;
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) mod settings_save;
 mod storage;
 pub mod turn_on;
 
@@ -21,7 +23,7 @@ mod organizer_wiring_tests {
     // lock. Catalog commits can't edit built-in grants, and the attended test
     // driver uses a separate grant name. These routes still need wiring.
     const UNWIRED_ORGANIZER_MUTATIONS: &[&str] = &[
-        "ability_access.grant (single and batch): s12/s13",
+        "ability_access.grant (single and batch, commit only): s13",
         "ability_access.revoke: s13",
         "permissions.revoke and grant-revoke/v1 (standing rule ids): s14",
     ];
@@ -172,6 +174,8 @@ pub struct AbilityGrants {
     filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
     #[cfg(any(test, organizer_changes_reviewed))]
     organizer_changes: Option<std::sync::Arc<crate::ability_changes::store::Store>>,
+    #[cfg(test)]
+    pub(crate) settings_save_probe: settings_save::Probe,
 }
 
 impl AbilityGrants {
@@ -199,6 +203,8 @@ impl AbilityGrants {
             filings: Mutex::default(),
             #[cfg(any(test, organizer_changes_reviewed))]
             organizer_changes: None,
+            #[cfg(test)]
+            settings_save_probe: Default::default(),
         }
     }
 
@@ -211,6 +217,8 @@ impl AbilityGrants {
             filings: Mutex::default(),
             #[cfg(any(test, organizer_changes_reviewed))]
             organizer_changes: None,
+            #[cfg(test)]
+            settings_save_probe: Default::default(),
         })
     }
 
@@ -245,11 +253,53 @@ impl AbilityGrants {
     #[cfg(any(test, organizer_changes_reviewed))]
     fn reject_unguarded_organizer_write(&self, ability: &str) -> Result<(), StoreError> {
         if self.organizer_ability(ability).is_some() {
-            return Err(StoreError::Write(io::Error::other(
-                "organizer grant replacement requires a locked changes store",
-            )));
+            return Err(Self::unguarded_organizer_write());
         }
         Ok(())
+    }
+
+    #[cfg(any(test, organizer_changes_reviewed))]
+    fn unguarded_organizer_write() -> StoreError {
+        StoreError::Write(io::Error::other(
+            "organizer grant replacement requires a locked changes store",
+        ))
+    }
+
+    /// Whether this computer can change items of this ability. Always false in
+    /// a build that doesn't include the change operations.
+    pub(crate) fn supports_changes(&self, _ability: &str) -> bool {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        return self.organizer_changes_supported(_ability);
+        #[cfg(not(any(test, organizer_changes_reviewed)))]
+        false
+    }
+
+    /// Whether a confirmation has to say if the Fonso can only read this
+    /// ability or can also make changes. That holds for Calendar, Contacts and
+    /// Reminders in every build that includes the change operations, also on a
+    /// computer that doesn't support changes.
+    pub(crate) fn confirmation_states_changes(&self, _ability: &str) -> bool {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        return self.is_organizer(_ability);
+        #[cfg(not(any(test, organizer_changes_reviewed)))]
+        false
+    }
+
+    /// [`Self::rows_for_agent`], with whether changes are on for each row. A
+    /// stopped request may read the change store but not repair it.
+    pub(crate) fn rows_with_changes(
+        &self,
+        agent_id: &str,
+        _request_live: impl Fn() -> bool,
+    ) -> Result<Vec<(GrantRow, bool)>, StoreError> {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        return self.rows_and_opt_ins(agent_id, _request_live);
+        #[cfg(not(any(test, organizer_changes_reviewed)))]
+        Ok(self
+            .rows_for_agent(agent_id)?
+            .into_iter()
+            .map(|row| (row, false))
+            .collect())
     }
 
     /// Open against an explicit data home. The store does not touch the file
@@ -266,6 +316,8 @@ impl AbilityGrants {
             filings: Mutex::default(),
             #[cfg(any(test, organizer_changes_reviewed))]
             organizer_changes: None,
+            #[cfg(test)]
+            settings_save_probe: Default::default(),
         }
     }
 

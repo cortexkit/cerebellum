@@ -149,6 +149,24 @@ pub fn summary(ability_title: &str, name: Option<&str>) -> String {
     format!("Turn on {ability_title} for {}", alfonso_name(name))
 }
 
+/// How a settings confirmation names an ability whose items can also be
+/// changed. It says what the Fonso can do after the save. This wording is not
+/// final.
+pub(crate) fn title_with_access(ability_title: &str, changes: bool) -> String {
+    let access = if changes {
+        "read and change"
+    } else {
+        "read only"
+    };
+    format!("{ability_title} ({access})")
+}
+
+/// Added to a settings confirmation when the saved permissions to make changes
+/// can't be read and the save therefore withdraws all of them. This wording is
+/// not final.
+pub(crate) const ALL_CHANGES_OFF: &str =
+    ". It first turns off changes and standing approvals for every Fonso on this computer.";
+
 pub fn prompt(publisher_scope: &str, version: &str, acts: bool) -> Vec<String> {
     let mut lines = vec![format!("{publisher_scope} · version {version}")];
     if let Some(sentence) = audit_sentence(publisher_scope) {
