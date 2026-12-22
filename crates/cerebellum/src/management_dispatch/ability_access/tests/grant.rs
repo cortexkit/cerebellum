@@ -51,6 +51,40 @@ async fn catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the
     assert_eq!(reports_queued(&catalog), 1);
 }
 
+#[tokio::test]
+async fn a_grant_whose_marker_write_fails_still_succeeds_and_publishes() {
+    use crate::ability_catalog::reconcile::tests::{
+        apply_card_version, fail_marker_writes, grant_store, mark_withdrawn, Home, ROOT,
+    };
+
+    let home = Home::new();
+    let catalog = home.load();
+    apply_card_version(&catalog, 1, "1.0.0", "first", false).await;
+    let mut f = Fixture::new();
+    f.planes.catalog = Some(home.consumer(&catalog));
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .ability_grants = Some(grant_store(&catalog).clone());
+    mark_withdrawn(&catalog, AGENT);
+    fail_marker_writes(&catalog);
+    let (writer, mut outgoing) = mpsc::channel(8);
+    let offer = choices(&f, ROOT).await;
+    start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;
+    let check = confirmation(&mut outgoing, "Turn on Package sample for this Fonso").await;
+    allow(&f, check);
+    assert_eq!(
+        reply(&mut outgoing, 7).await,
+        json!({"result":{"state":"granted"}})
+    );
+    assert!(f.store().snapshot(AGENT, ROOT).unwrap().row.is_some());
+    assert_eq!(
+        notices(&f),
+        [json!({"agent_id":AGENT,"ability":ROOT,"state":"granted"})]
+    );
+    // The write really failed: the marker is still there.
+    assert!(catalog.withdrawn(AGENT, ROOT).unwrap());
+}
+
 const EXAMPLE: &str = "@example/ability-notes";
 
 fn frame(ty: FrameType, channel: u16, epoch: u32, corr: u64, body: Value) -> Frame {

@@ -4248,6 +4248,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             .position(|capability| capability == "ck-catalog-consumer-check-replaces/v1")
             .unwrap();
         provides.remove(index);
+        // The ability_access.grant items opt-in followed it, later still.
+        assert_eq!(provides.remove(index), "ability-access-grant-items/v1");
         let index = provides
             .iter()
             .position(|capability| capability == "ck-catalog-consumer-ability/v1")

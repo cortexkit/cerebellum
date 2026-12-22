@@ -300,6 +300,90 @@ fn write_or_rename_failure_leaves_rows_bytes_generations_and_changes_alone() {
     }
 }
 
+fn batch(store: &AbilityGrants, abilities: &[&str]) -> Vec<(GrantRow, Stamp)> {
+    abilities
+        .iter()
+        .map(|ability| {
+            let mut row = row();
+            row.ability = (*ability).into();
+            (row, store.snapshot(AGENT, ability).unwrap().stamp)
+        })
+        .collect()
+}
+
+#[test]
+fn a_settings_batch_saves_every_row_in_one_write_or_none() {
+    const MAIL: &str = "@cortexkit/ability-mail";
+    const NOTES: &str = "@cortexkit/ability-notes";
+    let order = [NOTES, ABILITY, MAIL];
+    for machine in [Some(MACHINE), None] {
+        let home = DataHome::new();
+        let store = home.store(machine);
+        let abilities = || {
+            store
+                .rows_for_agent(AGENT)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.ability)
+                .collect::<Vec<_>>()
+        };
+
+        // A stale stamp writes nothing even when the caller would admit it.
+        let grants = batch(&store, &order);
+        store.revoke(AGENT, ABILITY).unwrap();
+        let mut seen = Vec::new();
+        let refused = store.commit_settings_grants(grants, |stale| {
+            seen = stale.to_vec();
+            true
+        });
+        assert_eq!(refused.unwrap(), None);
+        assert_eq!(seen, [false, true, false]);
+        // So does a caller that declines current stamps.
+        let declined = store.commit_settings_grants(batch(&store, &order), |_| false);
+        assert_eq!(declined.unwrap(), None);
+        assert!(abilities().is_empty());
+        assert_eq!(store.save_count(), 0);
+
+        let saved = store
+            .commit_settings_grants(batch(&store, &order), |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved,
+            order.map(|ability| CommittedChange::new(
+                Pair::new(AGENT, ability),
+                AccessState::Granted,
+                false
+            ))
+        );
+        assert_eq!(store.save_count(), u64::from(machine.is_some()));
+        assert_eq!(abilities(), [ABILITY, MAIL, NOTES]);
+        assert_eq!(snapshot(&store).stamp.generation, 2);
+        assert_eq!(store.snapshot(AGENT, MAIL).unwrap().stamp.generation, 1);
+    }
+}
+
+#[test]
+fn a_settings_batch_that_cannot_be_written_changes_nothing() {
+    for fault in [Fault::Write, Fault::Rename] {
+        let home = DataHome::new();
+        let mut store = home.store(Some(MACHINE));
+        save(&store, row());
+        let before = snapshot(&store);
+        let contents = fs::read(home.path()).unwrap();
+        let mut grants = batch(&store, &[ABILITY, "@cortexkit/ability-mail"]);
+        grants[0].0.granted_at_ms = 9;
+        store.storage.fault = Some(fault);
+        assert!(matches!(
+            store.commit_settings_grants(grants, |_| true),
+            Err(StoreError::Write(_))
+        ));
+        assert_eq!(snapshot(&store), before);
+        assert_eq!(store.rows_for_agent(AGENT).unwrap(), [row()]);
+        assert_eq!(fs::read(home.path()).unwrap(), contents);
+    }
+}
+
 #[test]
 fn no_machine_keeps_grants_in_memory_without_creating_a_file() {
     let home = DataHome::new();

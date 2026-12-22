@@ -201,8 +201,20 @@ impl Reconciler {
         agent: &str,
         identity: &CatalogIdentity,
     ) -> Result<(), StoreError> {
-        self.report(Kind::Set, agent, &identity.name, &identity.incarnation);
-        self.clear_marker(agent, &identity.name)
+        self.granted_all(agent, &[identity])
+    }
+
+    /// Report several new grants of one agent and clear their withdrawn
+    /// markers in a single write.
+    pub(crate) fn granted_all(
+        &self,
+        agent: &str,
+        identities: &[&CatalogIdentity],
+    ) -> Result<(), StoreError> {
+        for identity in identities {
+            self.report(Kind::Set, agent, &identity.name, &identity.incarnation);
+        }
+        self.clear_markers(agent, identities.iter().map(|identity| &*identity.name))
     }
 
     pub(crate) fn revoked(&self, agent: &str, name: &str) -> Result<(), StoreError> {
@@ -210,7 +222,7 @@ impl Reconciler {
         if let Some(entry) = applied.packages.get(name) {
             self.report(Kind::Clear, agent, name, &entry.incarnation);
         }
-        self.clear_marker(agent, name)
+        self.clear_markers(agent, [name])
     }
 
     fn report(&self, kind: Kind, agent: &str, name: &str, incarnation: &str) {
@@ -220,9 +232,26 @@ impl Reconciler {
         }
     }
 
-    fn clear_marker(&self, agent: &str, name: &str) -> Result<(), StoreError> {
+    fn clear_markers<'n>(
+        &self,
+        agent: &str,
+        names: impl IntoIterator<Item = &'n str>,
+    ) -> Result<(), StoreError> {
         let mut markers = self.records.withdrawn().map_err(StoreError::Read)?;
-        if markers.remove(&GrantPair::new(agent, name)) {
+        let before = markers.len();
+        for name in names {
+            markers.remove(&GrantPair::new(agent, name));
+        }
+        if markers.len() != before {
+            #[cfg(test)]
+            if self
+                .marker_writes_fail
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(StoreError::Write(std::io::Error::other(
+                    "withdrawn markers cannot be written",
+                )));
+            }
             self.records
                 .write_withdrawn(&markers)
                 .map_err(StoreError::Write)?;

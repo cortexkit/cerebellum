@@ -332,6 +332,46 @@ async fn startup_replays_all_three_notices_after_the_first_was_delivered() {
     replay_after_interruption(commit::ReplayStop::Notices).await;
 }
 
+/// A crash after saving a grant can leave the marker of an earlier withdrawal
+/// behind. Startup keeps the marker, and it must not turn the new grant off.
+#[tokio::test]
+async fn a_marker_left_beside_a_saved_grant_does_not_turn_it_off_after_a_restart() {
+    let home = Home::new();
+    let install = home.load();
+    apply_card_version(&install, 1, "1.0.0", "inc", false).await;
+    mark_withdrawn(&install, "agent");
+    let saved = row(&install, "agent").0;
+    seed(&install, saved.clone());
+    drop(install);
+
+    let reopened = home.load();
+    reopened.set_host_reviewed(true);
+    assert!(reopened.withdrawn("agent", ROOT).unwrap());
+    let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
+    planes.catalog = Some(home.consumer(&reopened));
+    Arc::get_mut(&mut planes.management).unwrap().ability_grants = Some(reopened.grants.clone());
+    // `invoke` sends an invalid input, which is refused only after the marker
+    // check has passed.
+    assert_eq!(
+        reply(&invoke(&planes, ROOT, false).await)["outcome"],
+        "ability_input_invalid"
+    );
+    let stored = reopened
+        .grants
+        .snapshot("agent", ROOT)
+        .unwrap()
+        .row
+        .unwrap();
+    assert_eq!(stored.picks, saved.picks);
+
+    // Without the row, the same marker refuses the call.
+    reopened.grants.revoke("agent", ROOT).unwrap();
+    assert_eq!(
+        reply(&invoke(&planes, ROOT, false).await)["outcome"],
+        "ability_off"
+    );
+}
+
 fn principal(module: &str) -> Principal {
     Principal::Reserved {
         module_id: module.into(),

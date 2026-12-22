@@ -1,0 +1,1 @@
+{"capability":"ability-access-grant-items/v1","declared_in":"capabilities.provides","operation":{"description":"Grant one agent the selected ability access after the operator confirms.","kind":"mutate","name":"ability_access.grant"}}

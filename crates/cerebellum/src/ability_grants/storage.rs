@@ -35,6 +35,8 @@ pub(super) struct Filesystem {
     pub(super) fault: Option<Fault>,
     #[cfg(test)]
     pub(super) loads: AtomicU64,
+    #[cfg(test)]
+    pub(super) saves: AtomicU64,
 }
 
 impl Filesystem {
@@ -46,6 +48,8 @@ impl Filesystem {
             fault: None,
             #[cfg(test)]
             loads: AtomicU64::new(0),
+            #[cfg(test)]
+            saves: AtomicU64::new(0),
         }
     }
 
@@ -57,6 +61,8 @@ impl Filesystem {
             fault: None,
             #[cfg(test)]
             loads: AtomicU64::new(0),
+            #[cfg(test)]
+            saves: AtomicU64::new(0),
         }
     }
 
@@ -100,6 +106,8 @@ impl Filesystem {
     }
 
     pub(super) fn save(&self, rows: &Rows) -> Result<(), StoreError> {
+        #[cfg(test)]
+        self.saves.fetch_add(1, Ordering::Relaxed);
         let bytes = Self::encode(rows, self.platform)?;
         self.replace(&bytes).map_err(StoreError::Write)
     }
