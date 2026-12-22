@@ -612,7 +612,7 @@ async fn dispatch_keyed_tool_request(
         })
         .await
     };
-    if let Begin::Replay(reply) | Begin::AbilityReplay(reply, _) = &begun {
+    if let Begin::Replay(reply) | Begin::AbilityReplay(reply, ..) = &begun {
         // The journal only returns a cached reply with matching caller facts
         // and a remembered original action.
         let name = name.expect("a replay has a recorded tool name");
@@ -692,35 +692,52 @@ async fn dispatch_keyed_tool_request(
     }
     let ticket = match begun {
         Begin::Execute(ticket) => ticket,
-        Begin::AbilityReplay(reply, kept) => {
+        Begin::AbilityReplay(reply, state, kept) => {
+            use crate::ability_use::Replay;
+
             let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
-            if let Some(body) = reply.result() {
-                let result =
-                    match crate::ability_use::check_replay(planes, agent, &body, kept.as_ref())
-                        .await
-                    {
-                        Ok(Some(refusal)) => refusal,
-                        Ok(None) => {
-                            let mut result = body.get("structuredContent").cloned().unwrap_or(body);
-                            crate::permission_cards::finalize_fenced_reply(
-                                &mut result,
-                                planes.management.agent_grants(),
-                                crate::permission_cards::GrantReply::OtherConsent,
-                            );
-                            result
-                        }
-                        Err(error) => {
-                            return crate::tool_provider::send_error(
-                                error,
-                                (ver, channel, epoch, corr),
-                                writer,
-                            )
-                            .await
-                        }
-                    };
-                return send_tool_response(writer, ver, channel, epoch, corr, result).await;
-            }
-            return send(writer, reply.readdressed(ver, channel, epoch, corr)).await;
+            let body = reply.result();
+            let checked = crate::ability_use::check_replay(
+                planes,
+                agent,
+                body.as_ref(),
+                state,
+                kept.as_ref(),
+            )
+            .await;
+            let result = match (checked, body) {
+                (Ok(Replay::Refused(refusal)), _) => refusal,
+                (Ok(Replay::Kept), Some(body)) => {
+                    let mut result = body.get("structuredContent").cloned().unwrap_or(body);
+                    crate::permission_cards::finalize_fenced_reply(
+                        &mut result,
+                        planes.management.agent_grants(),
+                        crate::permission_cards::GrantReply::OtherConsent,
+                    );
+                    result
+                }
+                (Ok(Replay::Kept), None) => {
+                    return send(writer, reply.readdressed(ver, channel, epoch, corr)).await;
+                }
+                #[cfg(any(test, organizer_changes_reviewed))]
+                (Ok(Replay::NotRetained), _) => {
+                    return send_not_retained(writer, (ver, channel, epoch, corr), reply.outcome())
+                        .await;
+                }
+                #[cfg(any(test, organizer_changes_reviewed))]
+                (Ok(Replay::OutcomeUnknown), _) => {
+                    return send_outcome_unknown(writer, (ver, channel, epoch, corr)).await;
+                }
+                (Err(error), _) => {
+                    return crate::tool_provider::send_error(
+                        error,
+                        (ver, channel, epoch, corr),
+                        writer,
+                    )
+                    .await
+                }
+            };
+            return send_tool_response(writer, ver, channel, epoch, corr, result).await;
         }
         Begin::ReplayRefused => {
             return send_route_error(
@@ -841,18 +858,7 @@ async fn dispatch_keyed_tool_request(
                 .await;
         }
         Begin::OutcomeUnknown => {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "call_outcome_unknown",
-                "a call with this call_key started and no reply was recorded (the module \
-                 restarted or the route closed first); it may or may not have run, and it is \
-                 not run again",
-            )
-            .await;
+            return send_outcome_unknown(writer, (ver, channel, epoch, corr)).await;
         }
         Begin::ScopeMismatch => {
             return send_route_error(
@@ -1026,6 +1032,24 @@ async fn send_not_retained(
     outcome: Option<&str>,
 ) -> Result<(), ModuleError> {
     send(writer, not_retained_frame(address, outcome)?).await
+}
+
+async fn send_outcome_unknown(
+    writer: &mpsc::Sender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        ver,
+        channel,
+        epoch,
+        corr,
+        "call_outcome_unknown",
+        "a call with this call_key started and no reply was recorded (the module \
+         restarted or the route closed first); it may or may not have run, and it is \
+         not run again",
+    )
+    .await
 }
 
 /// Send a recorded reply whose text was rendered again for this caller. Its

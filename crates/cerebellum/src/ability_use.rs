@@ -1,5 +1,7 @@
 //! The outer ability tool owns admission, grant lookup, and the reply.
 
+#[cfg(any(test, organizer_changes_reviewed))]
+mod change_replay;
 pub(crate) mod host_command;
 #[cfg(test)]
 mod tests;
@@ -37,6 +39,24 @@ pub(super) fn is_request(frame: &Frame) -> bool {
 pub struct KeptGrant {
     ability: String,
     stamp: Stamp,
+    /// The opt-in generation, for a change to Calendar, Reminders or Contacts.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    change: Option<u64>,
+}
+
+/// What a resend of a finished ability call is answered with.
+#[derive(Debug, PartialEq)]
+pub(super) enum Replay {
+    /// The kept reply.
+    Kept,
+    /// This refusal instead.
+    Refused(Value),
+    /// As if the reply of this finished change were no longer kept.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    NotRetained,
+    /// As if no reply was recorded for this change, which may have been made.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    OutcomeUnknown,
 }
 
 /// A finished call's reply can contain data read under the agent's grant.
@@ -45,55 +65,74 @@ pub struct KeptGrant {
 /// `kept` decides which grant that is, not the reply: a failed call's reply
 /// names no ability, but its message can still repeat what the ability read.
 /// A reply without a kept grant is a refusal with a fixed text.
+///
+/// `body` is absent for an error frame, and `state` is what the call record
+/// says. A change never gets a new refusal here; see `change_replay`.
 pub(super) async fn check_replay(
     planes: &Planes,
     agent: &str,
-    body: &Value,
+    body: Option<&Value>,
+    #[cfg_attr(
+        not(any(test, organizer_changes_reviewed)),
+        allow(unused_variables, reason = "Only a change's reply depends on it")
+    )]
+    state: crate::journal::call_records::CallState,
     kept: Option<&KeptGrant>,
-) -> Result<Option<Value>, subc_protocol::ErrorBody> {
-    let body = body.get("structuredContent").unwrap_or(body);
+) -> Result<Replay, subc_protocol::ErrorBody> {
+    let body = body.map(|body| body.get("structuredContent").unwrap_or(body));
+    #[cfg(any(test, organizer_changes_reviewed))]
+    if change_replay::is_change(kept, body) {
+        return Ok(change_replay::check(planes, agent, body, state, kept));
+    }
+    let Some(body) = body else {
+        return Ok(Replay::Kept);
+    };
     let stamp = kept.map(|kept| kept.stamp);
     let Some(name) = kept
         .map(|kept| kept.ability.as_str())
         .or_else(|| body.get("ability").and_then(Value::as_str))
     else {
-        return Ok(None);
+        return Ok(Replay::Kept);
     };
     if !reconcile::builtin(name) {
         crate::ability_catalog::reconcile_in_call(planes).await;
     }
-    let result = (|| {
-        let store = planes
-            .management
-            .ability_grants
-            .as_ref()
-            .ok_or(StoreError::DataHomeUnavailable)?;
-        let catalog = reconcile::catalog(planes, name)?;
-        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-        let current = store.snapshot(agent, name)?;
-        let version = resolve_package(planes, catalog, name)
-            .ok()
-            .flatten()
-            .map(|resolved| AbilityVersion::from_package(resolved.package()));
-        Ok::<_, StoreError>(
-            stamp == Some(current.stamp)
-                && version.is_some_and(|version| {
-                    current
-                        .row
-                        .is_some_and(|row| row.covers(&version.reach, version.acts))
-                }),
-        )
-    })();
-    let refusal = match result {
-        Ok(true) => return Ok(None),
-        Ok(false) => grant_required(),
+    let refusal = match covering_row(planes, agent, name, stamp) {
+        Ok(Some(_)) => return Ok(Replay::Kept),
+        Ok(None) => grant_required(),
         Err(error) => error.into(),
     };
     match refusal {
-        Failure::Reply(reply) => Ok(Some(reply)),
+        Failure::Reply(reply) => Ok(Replay::Refused(reply)),
         Failure::CommitInProgress => Err(reconcile::retryable_error()),
         Failure::Stopped => unreachable!("replay refusals carry a reply"),
     }
+}
+
+/// The agent's current grant, if it is still the one with `stamp` and covers the
+/// ability as it is now.
+fn covering_row(
+    planes: &Planes,
+    agent: &str,
+    name: &str,
+    stamp: Option<Stamp>,
+) -> Result<Option<GrantRow>, StoreError> {
+    let store = planes
+        .management
+        .ability_grants
+        .as_ref()
+        .ok_or(StoreError::DataHomeUnavailable)?;
+    let catalog = reconcile::catalog(planes, name)?;
+    let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+    let current = store.snapshot(agent, name)?;
+    let version = resolve_package(planes, catalog, name)
+        .ok()
+        .flatten()
+        .map(|resolved| AbilityVersion::from_package(resolved.package()));
+    Ok(current.row.filter(|row| {
+        stamp == Some(current.stamp)
+            && version.is_some_and(|version| row.covers(&version.reach, version.acts))
+    }))
 }
 
 pub(super) fn agent(facts: &AcceptedBindFacts) -> Option<&str> {
@@ -437,6 +476,8 @@ impl Call<'_> {
         audit.grant = Some(KeptGrant {
             ability: version.ability.clone(),
             stamp,
+            #[cfg(any(test, organizer_changes_reviewed))]
+            change: None,
         });
         let guard = InvocationGuard::bind(
             store,
