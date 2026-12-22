@@ -711,6 +711,7 @@ async fn status_shows_the_host_of_an_unclaimed_tab_and_nothing_else() {
 async fn a_key_press_follows_the_row_too() {
     let page = Devices::open(|count| table(count, &devices(), None)).await;
     let args = json!({"browser":"user","action":"press_key","tab":page.tab,
+        "snapshot_id":page.snapshot["snapshot_id"],
         "ref":reference(&page.snapshot, "Stop"),"key":"escape"});
     let (reply, _) = page.fixture.call(1, args, "allow_30m").await;
     assert_eq!(reply["outcome"], "ok", "{reply}");

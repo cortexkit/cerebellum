@@ -730,7 +730,8 @@ async fn input_inner(
             role_name,
             click_destination.as_deref(),
         ),
-        used: native_option,
+        allowed: !native_option,
+        used: false,
     };
     if physical_input || holds {
         give_focus(context, tab, &snapshot, &frame, policy(), holds).await?;

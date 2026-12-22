@@ -95,8 +95,10 @@ impl<'a> Tree<'a> {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default()
-            .chunks_exact(2)
-            .filter_map(|pair| Some((pair[0].as_str()?, pair[1].as_str()?)))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter_map(|[name, value]| Some((name.as_str()?, value.as_str()?)))
     }
 
     fn is_one_of(&self, id: u64, tags: &[&str], roles: &[&str]) -> bool {
@@ -508,6 +510,8 @@ pub(super) struct SecondTry<'a, 'c> {
     pub tab: &'a str,
     pub snapshot: &'a Snapshot,
     pub original: Original,
+    /// Native selection gives the page no focus, so it gets no second try.
+    pub allowed: bool,
     pub used: bool,
 }
 
@@ -522,7 +526,7 @@ impl SecondTry<'_, '_> {
         focus: Option<(&FrameDocument, navigation_guard::Policy)>,
     ) -> Result<Option<Box<Replacement>>, Value> {
         let lost = reply["reason"] == "fresh_read_required" && focus.is_some();
-        if !lost && !may_be_replaced(&reply) {
+        if !self.allowed || !lost && !may_be_replaced(&reply) {
             return Err(reply);
         }
         if std::mem::replace(&mut self.used, true) {

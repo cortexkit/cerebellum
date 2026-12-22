@@ -372,7 +372,7 @@ person_metadata_test!(
     person_status_metadata_does_not_mark,
     "status",
     json!({"browser":"user","outcome":"ok","connected":true,"connection_epoch":1,
-        "tabs":[{"tab":"opaque-tab","claim":"unclaimed_handed","interaction_epoch":1}]})
+        "tabs":[{"tab":"opaque-tab","claim":"unclaimed_handed","site":"example.com","interaction_epoch":1}]})
 );
 person_metadata_test!(
     person_open_tab_metadata_does_not_mark,
