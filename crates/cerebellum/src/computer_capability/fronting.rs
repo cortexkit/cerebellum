@@ -1250,7 +1250,9 @@ impl FrontedDispatchHooks for CellHooks {
     }
 
     fn finished(&mut self, outcome: &BracketOutcome) {
-        #[cfg(windows)]
+        // A bracket that stopped before it asked for a front, because the
+        // person was typing for example, registered no restore. Its reason is
+        // only in the report, and the caller has to be told it.
         {
             let mut state = self.state();
             if state.refusal.is_none() && state.cell.is_none() {

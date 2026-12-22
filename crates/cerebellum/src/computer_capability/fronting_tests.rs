@@ -2365,6 +2365,46 @@ fn cleanup_before_the_front_leaves_the_worker_unfronted() {
     );
 }
 
+/// A bracket refused before it asks for a front still says why: without the
+/// reason, a caller cannot tell a person who is typing from a build that
+/// cannot bring applications forward.
+#[test]
+fn a_front_refused_while_the_person_is_active_says_so() {
+    let screen = Screen::new(&mail_desk());
+    screen.state().idle_ms = 200;
+    let hooks = CellHooks::new(ObligationParts {
+        terminal: under_terminal(),
+        lock: None,
+        target_name: "Mail".into(),
+        mode: crate::terminal_arbiter::FrontingMode::Background,
+        purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
+        restore_fallback: true,
+    });
+    let outcome = FakeClock::frozen().run(|| {
+        cerebellum_computer::platform::run_hooked_fronted(
+            &mut FakeBracket(screen.clone()),
+            &mut UserIdleEstimator::new(),
+            cerebellum_computer::dispatch::BracketPlan {
+                target_pid: TARGET,
+                units: 1,
+                maximum_interval_ms: 100,
+                maximum_seize_detection_latency_ms: 50,
+            },
+            &|| false,
+            &mut hooks.clone(),
+            None,
+        )
+    });
+    assert!(screen.log().is_empty(), "{:?}", screen.log());
+    assert_eq!(outcome.report.units_posted, 0);
+    let fronting = hooked_fronting(AppUse::Background, Purpose::NeedsFront, &hooks.end());
+    assert_eq!(
+        fronting.not_fronted_reason,
+        Some(NotFrontedReason::PersonActive)
+    );
+    assert!(!fronting.to_value()["fronted"].as_bool().unwrap());
+}
+
 // ---------------------------------------------------------------------------
 // Through the call's route: terminal cleanup and the worker share one
 // restore obligation.
