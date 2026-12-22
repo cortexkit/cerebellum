@@ -1370,7 +1370,7 @@ mod tests {
     }
 
     /// A target the window server does not list gets a remedy that names that
-    /// cause and says to It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first..
+    /// cause and says to read the state first.
     #[test]
     fn a_target_the_window_server_does_not_list_gets_a_remedy_to_read_and_retry() {
         let refusal = DispatchError::SyntheticSequenceFailed {

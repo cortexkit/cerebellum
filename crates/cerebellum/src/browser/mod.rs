@@ -765,20 +765,17 @@ fn navigate_reply(tracker: &Tracker, should_settle: bool) -> Value {
             response["suggested_filename"] = json!(filename);
         }
         response["remedy"] = json!(
-            "the download was blocked because the Fonso browser does not save files; Downloads aren't allowed in this browser, so it was stopped. Don't start it again. Ask the person to download the file."
+            "Downloads aren't allowed in this browser, so it was stopped. Don't start it again. Ask the person to download the file."
         );
     } else if should_settle && !loaded {
         response["outcome"] = json!("not_settled");
-        let pending = if tracker.url_final.is_none() {
-            "main document has not committed"
+        response["remedy"] = json!(if tracker.url_final.is_none() {
+            "The new page didn't appear in time, so the tab may still show the old one. Take a snapshot to see what it shows before you navigate again.".to_owned()
+        } else if let Some(failure) = tracker.main_frame_failure() {
+            format!("Chrome couldn't load the page completely ({failure}). Take a snapshot to see what the tab shows. If the page is missing, check the address before you navigate again.")
         } else {
-            tracker
-                .main_frame_failure()
-                .unwrap_or("main document load event is still pending")
-        };
-        response["remedy"] = json!(format!(
-            "navigation deadline expired: {pending}; take a snapshot to inspect the page before retrying"
-        ));
+            "The page appeared, but it didn't finish loading in time. Take a snapshot: it can often be used already. Navigate again only if something is missing.".to_owned()
+        });
     }
     response
 }

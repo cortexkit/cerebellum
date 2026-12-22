@@ -9217,7 +9217,7 @@ mod tests {
         assert!(reply["remedy"]
             .as_str()
             .unwrap()
-            .contains("main document has not committed"));
+            .contains("The new page didn't appear in time"));
     }
 
     #[test]
