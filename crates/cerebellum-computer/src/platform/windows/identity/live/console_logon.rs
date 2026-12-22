@@ -119,28 +119,6 @@ impl ConsoleLogon {
         .map(|_| ())
     }
 
-    /// The executable namespace reading for a package image, with the
-    /// package's install directory (at `install_index` among the image's
-    /// ancestors) also checked for added files. `None` means the reading did
-    /// not establish either answer.
-    pub(super) fn package_namespace_writable(
-        &self,
-        namespace: &ImageNamespace<'_>,
-        install_index: usize,
-    ) -> Result<Option<bool>, IdentityError> {
-        let volume = read_fact(desk_step!("console.package_volume", namespace.volume()))?;
-        let reading = self.namespace_reading(
-            namespace.executable_namespace_access_with_load_directory(&self.token, install_index),
-        );
-        match signer_namespace_writable(&volume, reading, true) {
-            Ok(writable) => Ok(Some(writable)),
-            Err(IdentityError::ReadingUnavailable) if reading == NamespaceWritability::Unknown => {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     fn namespace_reading(&self, access: NamespaceAccessFacts) -> NamespaceWritability {
         desk_note!("console.namespace_access", "dacl_write={:?} acl_token_ownership_privilege={:?} evaluated_ownership_privilege={:?} witness_ownership_privilege={:?}", access.dacl_grants_write, access.evaluated_ownership_privilege, self.sample.evaluated.ownership_privilege, self.sample.witness.ownership_privilege);
         Self::namespace_ownership_floor(

@@ -7,10 +7,9 @@
 //! It first checks that open_app refuses a closed packaged app with the
 //! packaged-app remedy. Then it opens Settings and Calculator itself, runs
 //! the package check on each, reads the app and presses one control that is
-//! safe to press, and closes the app it opened. Calculator lives in
-//! WindowsApps, which a standard user's programs may not be allowed to read,
-//! so either a verified package or the package_files_unreadable refusal
-//! passes; with the refusal, the agent must get the same reason. An app
+//! safe to press, and closes the app it opened. Both must verify: the check
+//! trusts Windows' records of a Store or System package rather than reading
+//! its files, so Calculator in WindowsApps passes like Settings. An app
 //! that was already running before the probe started is not read, pressed
 //! or closed.
 //!
@@ -21,7 +20,7 @@
 
 use super::*;
 use crate::readback::{element_count, first_element_named, text};
-use cerebellum_computer::platform::windows::identity::{packaged::PackageRefusal, IdentityError};
+use cerebellum_computer::platform::windows::identity::IdentityError;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_windows::process::{current_process_creation_time, retain_process_for_termination};
 use cerebellum_windows::{ProcessStartTime, RetainedProcessHandle};
@@ -88,9 +87,9 @@ pub(super) async fn check(run: &mut Run) -> Result<()> {
         &SETTINGS
     };
     open_app_refusal(run, &probe, closed).await?;
-    for (app, unreadable_allowed) in [(&SETTINGS, false), (&CALCULATOR, true)] {
+    for app in [&SETTINGS, &CALCULATOR] {
         if is_registered(app) {
-            opened_here(run, &probe, app, unreadable_allowed).await?;
+            opened_here(run, &probe, app).await?;
         } else {
             run.row(
                 "P",
@@ -211,23 +210,13 @@ async fn open_app_refusal(run: &mut Run, probe: &Probe, app: &Packaged) -> Resul
 
 /// What the package check settled on for the app this phase opened.
 enum Checked {
-    Verified {
-        grant: ProcessGrant,
-        kind: i32,
-    },
-    /// Windows denied a read of the package's files.
-    FilesUnreadable,
+    Verified { grant: ProcessGrant, kind: i32 },
     Failed(String),
 }
 
 /// Open the app, check that this probe started its process, run the package
-/// check, then read and press it or check the agent's refusal, and close it.
-async fn opened_here(
-    run: &mut Run,
-    probe: &Probe,
-    app: &Packaged,
-    unreadable_allowed: bool,
-) -> Result<()> {
+/// check, then read and press it, and close it.
+async fn opened_here(run: &mut Run, probe: &Probe, app: &Packaged) -> Result<()> {
     let ProcessStartTime::Started(probe_started) = current_process_creation_time() else {
         return Err("could not read the probe's own start time".into());
     };
@@ -261,7 +250,7 @@ async fn opened_here(
     };
 
     let mut trace = TraceLines::default();
-    let (checked, attempts) = package_check(run, app, pid, unreadable_allowed, &mut trace);
+    let (checked, attempts) = package_check(run, app, pid, &mut trace);
     let (pass, detail, show_trace) = match checked {
         Checked::Verified { grant, kind } => {
             let (pass, detail) = read_and_press(run, probe, app, grant, &mut trace).await;
@@ -269,30 +258,6 @@ async fn opened_here(
                 pass,
                 format!("package=verified signature_kind={kind} {detail}"),
                 !pass,
-            )
-        }
-        Checked::FilesUnreadable => {
-            // The agent gets the same refusal, with its reason, and nothing
-            // is read.
-            let (read, cards) = served(
-                run,
-                probe,
-                "computer.read_state",
-                json!({"target":format!("win-package:{}", app.aumid)}),
-            )
-            .await;
-            trace.absorb(run);
-            let pass = read["outcome"] == "consent_unavailable"
-                && reason(&read) == PackageRefusal::FilesUnreadable.reason();
-            (
-                pass,
-                format!(
-                    "package=refused reason={} agent_read={} agent_reason={} cards={cards}",
-                    PackageRefusal::FilesUnreadable.reason(),
-                    read["outcome"],
-                    reason(&read)
-                ),
-                true,
             )
         }
         Checked::Failed(error) => (false, format!("package=unsettled last_error={error}"), true),
@@ -311,17 +276,16 @@ async fn opened_here(
     Ok(())
 }
 
-/// Retry the package check until it verifies the app or, when allowed,
-/// settles on this app's files-unreadable refusal.
+/// Retry the package check until it verifies the app or the bound runs out.
+/// A refusal is retried too, and fails the row with its code once the bound
+/// runs out.
 fn package_check(
     run: &mut Run,
     app: &Packaged,
     pid: u32,
-    unreadable_allowed: bool,
     trace: &mut TraceLines,
 ) -> (Checked, usize) {
     let until = Instant::now() + PACKAGE_CHECK_BOUND;
-    let claimed = format!("win-package:{}", app.aumid);
     let prefix = format!("win-package:{}!", app.family);
     let mut attempts = 0;
     loop {
@@ -350,12 +314,6 @@ fn package_check(
                     None => Checked::Failed("read_as_a_classic_program".into()),
                 };
                 return (checked, attempts);
-            }
-            Err(IdentityError::Package {
-                refusal: PackageRefusal::FilesUnreadable,
-                claimed: Some(principal),
-            }) if unreadable_allowed && principal.to_string() == claimed => {
-                return (Checked::FilesUnreadable, attempts);
             }
             Err(error) => code(&error),
         };

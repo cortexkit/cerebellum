@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::MutexGuard;
 
 use crate::authorization::{HazardClass, Severity};
 use crate::browser_standing_grants::{
@@ -11,9 +12,11 @@ use crate::browser_standing_grants::{
 };
 use crate::computer_grants::{AppCode, GrantNeed};
 
+#[cfg(any(windows, test))]
+use super::publication::HeldPublications;
 use super::{
     lock, AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, BrowserTarget,
-    GrantHolder, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
+    GrantCell, GrantHolder, GrantState, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
 };
 
 pub(super) mod classification;
@@ -172,7 +175,7 @@ impl GrantUseState {
         }
     }
 
-    fn usable(&self, state: &super::GrantState, row: &AgentGrant, now: u64) -> bool {
+    fn usable(&self, state: &GrantState, row: &AgentGrant, now: u64) -> bool {
         let issuance = state.websites.issuance(row);
         (!row.temporary_website() || issuance.is_some())
             && self.same_issuance(issuance)
@@ -194,15 +197,39 @@ impl GrantUse {
     }
 
     pub fn is_live(&self) -> bool {
+        self.confirmed_row(|_, _| ()).is_some()
+    }
+
+    /// The full check for a launch: the current row that still covers the
+    /// original demand, and the store's publication count read while that row
+    /// was confirmed. Signature checks can read the process, so call this
+    /// outside any lock whose holder must not wait.
+    ///
+    /// A temporary website grant refuses. No launch selects one, and the final
+    /// admission checks only wall-clock expiry, which does not end it.
+    #[cfg(any(windows, test))]
+    pub(crate) fn prove_for_launch(&self) -> Option<LaunchRowProof> {
+        if self.inner.row.temporary_website() {
+            return None;
+        }
+        self.confirmed_row(|store, state| store.state.publication(state))
+            .map(|(row, publication)| LaunchRowProof { row, publication })
+    }
+
+    /// `under_state` runs while the confirmed row is still the stored one.
+    fn confirmed_row<T>(
+        &self,
+        under_state: impl Fn(&AgentGrants, &MutexGuard<'_, GrantState>) -> T,
+    ) -> Option<(AgentGrant, T)> {
         let store = &self.inner.store;
         loop {
             let current = {
-                let mut state = lock(&store.state);
+                let mut state = store.state.lock();
                 let now = store.now_ms();
                 if self.inner.issuance.is_some() {
                     state.websites.refresh(store);
                 }
-                state.stored.as_ref().ok().and_then(|stored| {
+                state.stored().as_ref().ok().and_then(|stored| {
                     stored
                         .grants
                         .iter()
@@ -213,25 +240,23 @@ impl GrantUse {
                         })
                         .cloned()
                 })
-            };
-            let Some(current) = current else {
-                return false;
-            };
+            }?;
             // Signature verification may read the process. Do not hold the
             // store lock across that work; then confirm the row did not change.
             if !self.inner.demand.covers(&current) {
-                return false;
+                return None;
             }
-            let mut state = lock(&store.state);
+            let mut state = store.state.lock();
             let now = store.now_ms();
             if self.inner.issuance.is_some() {
                 state.websites.refresh(store);
             }
-            let Ok(stored) = state.stored.as_ref() else {
-                return false;
-            };
+            let stored = state.stored().as_ref().ok()?;
             if stored.grants.contains(&current) {
-                return self.inner.usable(&state, &current, now);
+                return self
+                    .inner
+                    .usable(&state, &current, now)
+                    .then(|| (current, under_state(store, &state)));
             }
         }
     }
@@ -249,8 +274,12 @@ impl GrantUse {
             // Other uses wake at their row's wall expiry.
             let remaining = match &self.inner.issuance {
                 Some(deadline) => self.inner.store.website_remaining_ms(deadline),
-                None => lock(&self.inner.store.state)
-                    .stored
+                None => self
+                    .inner
+                    .store
+                    .state
+                    .lock()
+                    .stored()
                     .as_ref()
                     .ok()
                     .and_then(|state| {
@@ -284,6 +313,71 @@ impl GrantUse {
     }
 }
 
+/// What a launch's full check proved for one selected row.
+#[cfg(any(windows, test))]
+pub(crate) struct LaunchRowProof {
+    row: AgentGrant,
+    publication: u64,
+}
+
+#[cfg(any(windows, test))]
+impl GrantUse {
+    /// The final admission step before an irreversible launch effect. The
+    /// caller may hold a lock other threads wait on, so this never waits for
+    /// the store, never reads its rows and never allocates. It refuses when a
+    /// publication is in progress or has completed since any row in `proven`
+    /// was proved, when the publication count is poisoned, or when `uses` span
+    /// more than one store. Any publication counts, even of unrelated rows. On
+    /// success no publication can start until the returned value is dropped.
+    /// Check `proven_rows_unexpired` after this and the other final checks.
+    pub(crate) fn admit_proven<'a>(
+        uses: &'a [GrantUse],
+        proven: &[LaunchRowProof],
+    ) -> Option<impl Sized + 'a> {
+        let Some(first) = uses.first() else {
+            return proven.is_empty().then_some(None::<HeldPublications<'a>>);
+        };
+        let store = &first.inner.store;
+        if uses.len() != proven.len()
+            || !uses
+                .iter()
+                .all(|grant| Arc::ptr_eq(&grant.inner.store, store))
+        {
+            return None;
+        }
+        let publications = store.state.exclude_writers()?;
+        uses.iter()
+            .zip(proven)
+            .all(|(grant, proof)| {
+                proof.publication == publications.count()
+                    && proof.row.id == grant.inner.row.id
+                    && proof.row.holder == grant.inner.row.holder
+            })
+            .then_some(Some(publications))
+    }
+
+    /// Whether every proved row is still unexpired by its store's clock. The
+    /// last grant check before a launch's irreversible step.
+    pub(crate) fn proven_rows_unexpired(uses: &[GrantUse], proven: &[LaunchRowProof]) -> bool {
+        uses.len() == proven.len()
+            && uses.iter().zip(proven).all(|(grant, proof)| {
+                proof.row.is_usable(
+                    grant.inner.store.now_ms(),
+                    grant.inner.store.machine_uuid.as_deref(),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+impl AgentGrants {
+    /// Lets a test read-lock the rows, as an ordinary reader does, while a
+    /// launch makes its final check.
+    pub(crate) fn hold_state_for_test(&self) -> impl Sized + '_ {
+        self.state.lock()
+    }
+}
+
 struct EmptyLegacy;
 impl LegacyGrantSource for EmptyLegacy {
     fn load(&self) -> Result<AgentGrantStoreState, AgentGrantStoreError> {
@@ -293,8 +387,8 @@ impl LegacyGrantSource for EmptyLegacy {
 
 impl AgentGrants {
     pub fn unavailable(error: AgentGrantStoreError) -> Self {
-        let store = Self::in_memory(None);
-        lock(&store.state).stored = Err(error);
+        let mut store = Self::in_memory(None);
+        store.state = GrantCell::new(Arc::new(InMemoryAgentGrantStorage::default()), Err(error));
         store
     }
     pub fn in_memory(machine_uuid: Option<String>) -> Self {
@@ -453,11 +547,11 @@ impl AgentGrants {
             // Browser demands are pure comparisons. Select the row and its
             // issuance together, so even an identical replacement cannot lend
             // a new witness to a caller that used the previous row.
-            let mut state = lock(&self.state);
+            let mut state = self.state.lock();
             state.websites.refresh(self);
             let now = self.now_ms();
             let row = state
-                .stored
+                .stored()
                 .as_ref()
                 .ok()?
                 .grants

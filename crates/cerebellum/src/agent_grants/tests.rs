@@ -15,6 +15,7 @@ mod durable_projection;
 mod elapsed_only;
 #[cfg(unix)]
 mod pending_write;
+mod publication;
 mod store_version;
 
 const NOW: u64 = 1_000;

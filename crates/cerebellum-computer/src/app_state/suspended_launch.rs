@@ -3,15 +3,18 @@ use std::io;
 
 pub(crate) const EXIT_WAIT_MS: u32 = 1_000;
 
-pub(crate) trait SuspendedChild {
-    type Process;
-
-    fn resume(&mut self) -> Result<Self::Process, WindowsResumeFailure>;
+pub(crate) trait ExitCleanup {
     fn terminate(&self) -> io::Result<()>;
     fn wait_for_exit(&mut self, timeout_ms: u32) -> io::Result<bool>;
 }
 
-pub(crate) fn terminate_and_wait(child: &mut impl SuspendedChild, timeout_ms: u32) -> bool {
+pub(crate) trait SuspendedChild: ExitCleanup {
+    type Process;
+
+    fn resume(&mut self) -> Result<Self::Process, WindowsResumeFailure>;
+}
+
+pub(crate) fn terminate_and_wait(child: &mut impl ExitCleanup, timeout_ms: u32) -> bool {
     // Terminate can fail if the child has already exited. Only the creation
     // handle's wait result proves exit, so always wait even on that error.
     let _ = child.terminate();
@@ -223,7 +226,9 @@ mod tests {
                 panic!("a rejected child must not resume")
             }
         }
+    }
 
+    impl ExitCleanup for FakeChild<'_> {
         fn terminate(&self) -> io::Result<()> {
             self.gate.calls.borrow_mut().push("terminate");
             Err(io::ErrorKind::PermissionDenied.into())

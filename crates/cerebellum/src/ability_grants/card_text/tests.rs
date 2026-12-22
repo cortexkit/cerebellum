@@ -57,7 +57,7 @@ async fn a_name_loses_characters_the_operator_confirmation_refuses() {
     };
     for (name, shown) in [
         ("Lin\u{61c}\u{202e}a\u{180e}\u{206f}\u{fffb}", Some("Lina")),
-        ("Ada\n Lovelace", Some("Ada Lovelace")),
+        ("Ada\n Lovelace", Some("Ada · Lovelace")),
         ("\u{200f}\u{fff9}", None),
         ("لينا", Some("لينا")),
     ] {

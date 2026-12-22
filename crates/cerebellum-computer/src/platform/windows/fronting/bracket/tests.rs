@@ -441,6 +441,76 @@ fn previous_window_missing_or_a_same_pid_sibling_refuses_without_probes() {
 }
 
 #[test]
+fn native_preflight_distinguishes_refusals_and_blocks_posting() {
+    use std::cell::Cell;
+
+    fn check<const CONFIRM_ELEVATION: bool>(
+        desktop_safe: bool,
+        bound: bool,
+        token: Option<TokenFacts>,
+        still_foreground: bool,
+        expected: Result<(), PreflightRefusal>,
+        checks: usize,
+    ) {
+        let stage = Cell::new(0);
+        let visited = |next| {
+            assert_eq!(stage.replace(next), next - 1);
+        };
+        let result = foreground_preflight::<CONFIRM_ELEVATION, _>(
+            || {
+                visited(1);
+                desktop_safe
+            },
+            || {
+                visited(2);
+                bound.then_some(())
+            },
+            |()| {
+                visited(3);
+                token_integrity(token)
+            },
+            |()| {
+                visited(4);
+                still_foreground
+            },
+        );
+        let mut posted = false;
+        // A fake post records entry past the same Result gate as native dispatch.
+        let dispatch = result.map(|()| posted = true);
+        assert_eq!(dispatch, expected);
+        assert_eq!(stage.get(), checks);
+        assert_eq!(posted, expected.is_ok());
+    }
+
+    use PreflightRefusal::*;
+    let medium = Some(TokenFacts {
+        elevated: false,
+        integrity_rid: 0x2000,
+    });
+    let elevated = Some(TokenFacts {
+        elevated: true,
+        integrity_rid: 0x2000,
+    });
+    let high = Some(TokenFacts {
+        elevated: false,
+        integrity_rid: 0x3000,
+    });
+
+    check::<true>(false, true, medium, true, Err(UnsafeDesktop), 1);
+    check::<true>(true, false, medium, true, Err(UnboundForeground), 2);
+    check::<true>(true, true, None, true, Err(UnreadableIntegrity), 3);
+    check::<true>(true, true, elevated, true, Err(Elevated), 4);
+    check::<true>(true, true, high, true, Err(Elevated), 4);
+    check::<true>(true, true, elevated, false, Err(Changed), 4);
+    check::<true>(true, true, medium, false, Err(Changed), 4);
+    check::<true>(true, true, medium, true, Ok(()), 4);
+
+    // Native dispatch still refuses at the token read, before rechecking the route.
+    check::<false>(true, true, elevated, false, Err(Elevated), 3);
+    check::<false>(true, true, None, false, Err(UnreadableIntegrity), 3);
+}
+
+#[test]
 fn non_default_desktop_or_unreadable_foreground_integrity_sends_no_probes() {
     for screen in [
         Screen {
@@ -640,7 +710,9 @@ fn native_fronting_picture_interval_matches_win_event_clock() {
     let original_pid = number("CK_WINDOWS_FRONTING_ORIGINAL_PID");
     assert_ne!(pid, original_pid);
     assert_eq!(foreground_window_number(), Some(original));
-    let original_proof = Binding::read(original, None).expect("retain the original fixture");
+    let soon = || Instant::now() + Duration::from_secs(2);
+    let original_proof =
+        Binding::read(original, None, soon()).expect("retain the original fixture");
     assert_eq!(original_proof.pid(), original_pid);
     let signed = |fixture_pid| {
         let identity = super::super::super::identity::live_identity(
@@ -654,7 +726,7 @@ fn native_fronting_picture_interval_matches_win_event_clock() {
     let _original = signed(original_pid);
     let target = signed(pid);
     let retained = target_process(&target).expect("retained fixture process");
-    let bound = Binding::read(hwnd, Some(retained)).expect("the exact fixture HWND");
+    let bound = Binding::read(hwnd, Some(retained), soon()).expect("the exact fixture HWND");
     let sampled =
         super::super::snapshot(&target).expect("foreground and target window observations");
     assert!(sampled
@@ -673,7 +745,8 @@ fn native_fronting_picture_interval_matches_win_event_clock() {
         Arc::new(NativeDesktop {
             _lane: Some(lane),
             picture: true,
-            previous: Binding::read(original, None).expect("saved foreground binding"),
+            previous: Binding::read(original, None, soon()).expect("saved foreground binding"),
+            check_limit: Duration::from_millis(BOUND),
         }),
         || Ok(bound),
         Some(Arc::new(Echo::default())),
@@ -687,7 +760,9 @@ fn native_fronting_picture_interval_matches_win_event_clock() {
         &|| false,
         Work::Read(&mut |binding: &Binding| {
             let binding_for_fence = binding.clone();
-            let fence: AcquisitionFence = Arc::new(move || binding_for_fence.is_foreground());
+            let fence: AcquisitionFence = Arc::new(move || {
+                binding_for_fence.is_foreground(Instant::now() + Duration::from_millis(BOUND))
+            });
             super::super::super::picture::with_fronted_window(binding, &mut || {
                 captured = super::super::super::picture::capture(
                     &target,

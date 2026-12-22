@@ -531,7 +531,8 @@ impl AppIdentity {
             return true;
         }
         // A Windows package that passed the package check (Store or System
-        // signed, protected files): the requirement binds its family,
+        // signed, running a program from its own install folder): the
+        // requirement binds its family,
         // application and publisher, which survive the package's updates.
         // Only that check builds a requirement of this shape; classic Windows
         // programs carry no lasting signer.

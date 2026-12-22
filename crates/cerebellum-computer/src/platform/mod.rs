@@ -28,6 +28,8 @@ pub mod macos;
 mod macos_synthetic;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows;
+#[cfg(any(windows, test))]
+mod windows_input_coverage;
 
 /// Converts raw operating-system permission readings into the
 /// [`PermissionProbeResult`] values the startup probe consumes.

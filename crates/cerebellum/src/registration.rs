@@ -2,6 +2,7 @@
 //! A channel-launched process must bind each consumer with a fresh self claim;
 //! failure to obtain or present one never permits a direct/nonce fallback.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -11,18 +12,246 @@ use subc_protocol::claim::{
     ClaimRateLimitedDetail,
 };
 use subc_protocol::{Frame, FrameType};
-use subc_transport::{read_frame, write_frame};
-use tokio::io::{AsyncRead, AsyncWrite};
+use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+#[cfg(unix)]
+use tokio::io::WriteHalf;
+use tokio::io::{AsyncRead, AsyncWrite, ReadHalf};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::scope_watch::{ControlAnswer, ControlRequests};
+use crate::scope_watch::{ControlAnswer, ControlRequests, CorrelationRange};
+use crate::{configure_tcp_keepalive, ModuleError};
+#[cfg(windows)]
+use cerebellum_windows::{LaunchReplies, RegistrationHandoff, RegistrationReader};
+
+#[cfg(windows)]
+const _: () = {
+    assert!(LaunchReplies::CORRELATIONS.start == CorrelationRange::Launch as u64);
+    assert!(LaunchReplies::CORRELATIONS.end == CorrelationRange::Config as u64);
+};
+
+/// A typed reply source paired with the egress queue of the same connection.
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct LaunchConnection {
+    replies: LaunchReplies,
+    writer: mpsc::Sender<Frame>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Default)]
+pub(crate) enum LaunchRoute {
+    #[default]
+    InJob,
+    Refused,
+    Daemon(LaunchConnection),
+}
+
+#[cfg(windows)]
+impl LaunchRoute {
+    pub(super) fn negotiate(
+        eligible_registration: bool,
+        capabilities: &[String],
+        operations: &[String],
+        replies: Option<LaunchReplies>,
+        writer: mpsc::Sender<Frame>,
+    ) -> Self {
+        match launch_selection(eligible_registration, capabilities, operations) {
+            LaunchSelection::InJob => Self::InJob,
+            LaunchSelection::Refused => Self::Refused,
+            LaunchSelection::Daemon => match replies {
+                Some(replies) if replies.support() == cerebellum_windows::LaunchSupport::Ready => {
+                    Self::Daemon(LaunchConnection { replies, writer })
+                }
+                _ => Self::Refused,
+            },
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchSelection {
+    InJob,
+    Refused,
+    Daemon,
+}
+
+#[cfg(any(windows, test))]
+fn launch_selection(
+    eligible: bool,
+    capabilities: &[String],
+    operations: &[String],
+) -> LaunchSelection {
+    use subc_protocol::session::{
+        APP_LAUNCH_SETTLED_OP, APP_LAUNCH_SUSPENDED_CAPABILITY, APP_LAUNCH_SUSPENDED_OP,
+    };
+    if !eligible
+        || !capabilities
+            .iter()
+            .any(|cap| cap == APP_LAUNCH_SUSPENDED_CAPABILITY)
+    {
+        LaunchSelection::InJob
+    } else if [APP_LAUNCH_SUSPENDED_OP, APP_LAUNCH_SETTLED_OP]
+        .into_iter()
+        .all(|op| operations.iter().any(|present| present == op))
+    {
+        LaunchSelection::Daemon
+    } else {
+        LaunchSelection::Refused
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn launch_selection_requires_trusted_registration_capability_and_both_operations() {
+    use subc_protocol::session::{
+        APP_LAUNCH_SETTLED_OP, APP_LAUNCH_SUSPENDED_CAPABILITY, APP_LAUNCH_SUSPENDED_OP,
+    };
+    let ops = [APP_LAUNCH_SUSPENDED_OP.into(), APP_LAUNCH_SETTLED_OP.into()];
+    let cap = [APP_LAUNCH_SUSPENDED_CAPABILITY.into()];
+    assert_eq!(launch_selection(false, &cap, &ops), LaunchSelection::InJob);
+    assert_eq!(launch_selection(true, &[], &ops), LaunchSelection::InJob);
+    assert_eq!(
+        launch_selection(true, &["app-launch-suspended".into()], &ops),
+        LaunchSelection::InJob
+    );
+    assert_eq!(launch_selection(true, &cap, &ops), LaunchSelection::Daemon);
+    for incomplete in [&ops[..1], &ops[1..], &[]] {
+        assert_eq!(
+            launch_selection(true, &cap, incomplete),
+            LaunchSelection::Refused
+        );
+    }
+}
+
+#[cfg(windows)]
+impl LaunchConnection {
+    pub(crate) fn reserve_create(
+        &self,
+        request: subc_protocol::session::AppLaunchSuspended,
+    ) -> Option<cerebellum_windows::PreparedCreate> {
+        self.replies.reserve_create(&self.writer, request)
+    }
+}
 
 pub(crate) trait ModuleStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ModuleStream for T {}
 pub(crate) type Stream = Box<dyn ModuleStream>;
 
-// Scope requests start at 2^40; operator confirmation starts at 2^63.
-const FIRST_CLAIM_CORR: u64 = 1 << 48;
+pub(super) enum Handoff {
+    #[cfg(windows)]
+    Inherited(RegistrationHandoff),
+    #[cfg(unix)]
+    Inherited(Stream),
+    #[cfg(all(windows, test))]
+    Fixture(Stream),
+}
+
+/// The authentication handshake does not turn a TCP connection into an
+/// inherited registration. Keep the connection's origin past the handshake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Origin {
+    Inherited,
+    #[default]
+    Tcp,
+}
+
+pub(super) enum Authenticated {
+    Plain(Stream, Origin),
+    #[cfg(windows)]
+    Inherited(RegistrationReader, Writer),
+}
+
+#[cfg(unix)]
+type Writer = WriteHalf<Stream>;
+#[cfg(windows)]
+type Writer = Box<dyn AsyncWrite + Unpin + Send>;
+
+pub(super) enum Reader {
+    Plain(ReadHalf<Stream>),
+    #[cfg(windows)]
+    Inherited(RegistrationReader),
+}
+
+impl Reader {
+    pub(super) async fn read_one(self) -> (Result<Option<Frame>, String>, Self) {
+        match self {
+            Self::Plain(mut reader) => {
+                let (frame, _) = crate::read_one(&mut reader).await;
+                (frame, Self::Plain(reader))
+            }
+            #[cfg(windows)]
+            Self::Inherited(reader) => {
+                let (frame, reader) = reader.read_one().await;
+                (frame, Self::Inherited(reader))
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn launch_replies(&self) -> Option<LaunchReplies> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Inherited(reader) => Some(reader.launch_replies()),
+        }
+    }
+}
+
+impl Authenticated {
+    pub(super) async fn connect(
+        path: &Path,
+        handoff: Option<Handoff>,
+    ) -> Result<Self, ModuleError> {
+        let conn = connection_file::read(path)
+            .map_err(|e| ModuleError::Message(format!("reading connection file: {e}")))?;
+        let (mut stream, origin) = match handoff {
+            #[cfg(windows)]
+            Some(Handoff::Inherited(handoff)) => {
+                let (reader, writer) = handoff
+                    .authenticate(&conn, Duration::from_secs(5), crate::HELLO_CORR)
+                    .await
+                    .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
+                return Ok(Self::Inherited(reader, Box::new(writer)));
+            }
+            #[cfg(unix)]
+            Some(Handoff::Inherited(stream)) => (stream, Origin::Inherited),
+            #[cfg(all(windows, test))]
+            Some(Handoff::Fixture(stream)) => (stream, Origin::Inherited),
+            None => {
+                let endpoint = conn.endpoints.first().ok_or_else(|| {
+                    ModuleError::Message("connection file has no endpoints".into())
+                })?;
+                let addr = format!("{}:{}", endpoint.host, endpoint.port);
+                let stream = TcpStream::connect(&addr)
+                    .await
+                    .map_err(|e| ModuleError::Message(format!("connect {addr}: {e}")))?;
+                configure_tcp_keepalive(&stream)?;
+                (Box::new(stream) as Stream, Origin::Tcp)
+            }
+        };
+        authenticate_client(&mut stream, &conn, Duration::from_secs(5))
+            .await
+            .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
+        Ok(Self::Plain(stream, origin))
+    }
+
+    pub(super) fn split(self) -> (Origin, Reader, Writer) {
+        match self {
+            Self::Plain(stream, origin) => {
+                let (reader, writer) = tokio::io::split(stream);
+                #[cfg(windows)]
+                let writer = Box::new(writer);
+                (origin, Reader::Plain(reader), writer)
+            }
+            #[cfg(windows)]
+            Self::Inherited(reader, writer) => {
+                (Origin::Inherited, Reader::Inherited(reader), writer)
+            }
+        }
+    }
+}
+
 static OWNER: OnceLock<ControlRequests> = OnceLock::new();
 static LIVE: AtomicBool = AtomicBool::new(false);
 
@@ -33,30 +262,41 @@ impl Drop for RegistrationLease {
     }
 }
 
-/// Called only by the production entry point, before config probes or helpers.
-/// subc-os validates the handoff and sets close-on-exec before it returns.
-pub(crate) fn take_before_any_spawn() -> Result<Option<Stream>, crate::ModuleError> {
+/// Take the SDK's one handoff inside the runtime, before config probes or helpers.
+/// On Windows the SDK consumes the decision pinned by main; on Unix adoption
+/// sets close-on-exec before returning the channel.
+pub(super) fn take_before_any_spawn() -> Result<Option<Handoff>, ModuleError> {
+    #[cfg(windows)]
+    let channel = RegistrationHandoff::take_before_any_spawn();
+    #[cfg(unix)]
     let channel = subc_client_rs::registration::adopt_channel()
-        .map_err(|error| crate::ModuleError::Message(format!("registration channel: {error}")))?;
+        .map(|channel| channel.map(|stream| Box::new(stream) as Stream));
+    let channel =
+        channel.map_err(|error| ModuleError::Message(format!("registration channel: {error}")))?;
     let Some(channel) = channel else {
         return Ok(None);
     };
     OWNER
-        .set(ControlRequests::starting_at(FIRST_CLAIM_CORR))
-        .map_err(|_| crate::ModuleError::Message("registration owner already installed".into()))?;
-    Ok(Some(Box::new(channel)))
+        .set(ControlRequests::new(CorrelationRange::Claim))
+        .map_err(|_| ModuleError::Message("registration owner already installed".into()))?;
+    Ok(Some(Handoff::Inherited(channel)))
 }
 
-pub(crate) fn connect(
+pub(super) fn connect(
+    origin: Origin,
     writer: &mpsc::Sender<Frame>,
-) -> Result<RegistrationLease, crate::ModuleError> {
-    if let Some(owner) = OWNER.get() {
-        owner.connect(writer);
-        subc_client_rs::registration::install_claim_minter(Arc::new(Minter))
-            .map_err(|error| crate::ModuleError::Message(format!("claim minter: {error}")))?;
-        LIVE.store(true, Ordering::Release);
+) -> Result<Option<RegistrationLease>, ModuleError> {
+    if origin == Origin::Tcp {
+        return Ok(None);
     }
-    Ok(RegistrationLease)
+    let owner = OWNER
+        .get()
+        .ok_or_else(|| ModuleError::Message("registration owner is missing".into()))?;
+    owner.connect(writer);
+    subc_client_rs::registration::install_claim_minter(Arc::new(Minter))
+        .map_err(|error| ModuleError::Message(format!("claim minter: {error}")))?;
+    LIVE.store(true, Ordering::Release);
+    Ok(Some(RegistrationLease))
 }
 
 struct Minter;

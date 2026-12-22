@@ -22,6 +22,7 @@ pub use guide::{
     RESERVED_NAMESPACES,
 };
 pub(crate) use members::contains_control;
+pub use members::{is_text_control, MAX_TITLE_CHARS};
 pub use review::{review_manifest, CheckedCommand, ReviewedManifest};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;

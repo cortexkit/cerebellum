@@ -1,23 +1,35 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
-const ARMED: u8 = 0;
 const STOPPED: u8 = 1;
 const LAUNCHING: u8 = 2;
 const LAUNCHED: u8 = 4;
 const FRONT_ADMITTED: u8 = 8;
+const CREATION_COMMITTED: u8 = 16;
 const LAUNCH_ADMITTED: u8 = LAUNCHING | LAUNCHED;
 
-/// A stop closes admission to both the launch and the separate foreground
-/// write. The launch's admission stays recorded, even if stop prevents the
-/// later foreground write.
+/// A stop closes admission to daemon creation, native resume and the separate
+/// foreground write. A create request alone is not evidence that the app ran.
 #[derive(Debug, Default)]
 pub struct LaunchLatch(AtomicU8);
 
 impl LaunchLatch {
     pub fn start(&self) -> bool {
         self.0
-            .compare_exchange(ARMED, LAUNCHING, Ordering::AcqRel, Ordering::Acquire)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & !CREATION_COMMITTED == 0).then_some(state | LAUNCHING)
+            })
             .is_ok()
+    }
+
+    /// Commits the daemon create handoff, without admitting native resume.
+    pub fn commit_creation(&self) -> bool {
+        self.0
+            .compare_exchange(0, CREATION_COMMITTED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn creation_committed(&self) -> bool {
+        self.0.load(Ordering::Acquire) & CREATION_COMMITTED != 0
     }
 
     /// True if a native launch or a foreground write was already admitted.
@@ -58,6 +70,31 @@ impl LaunchLatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_creation_orders_against_stop_without_admitting_resume() {
+        let stopped = LaunchLatch::default();
+        assert!(!stopped.stop());
+        assert!(!stopped.commit_creation());
+        assert!(!stopped.creation_committed());
+
+        let committed = LaunchLatch::default();
+        assert!(committed.commit_creation());
+        assert!(!committed.commit_creation());
+        assert!(committed.creation_committed());
+        assert!(!committed.started());
+        assert!(!committed.may_have_acted());
+        assert!(!committed.stop());
+        assert!(!committed.start());
+
+        let resumed = LaunchLatch::default();
+        assert!(resumed.commit_creation());
+        assert!(resumed.start());
+        resumed.complete();
+        assert!(resumed.creation_committed());
+        assert!(!resumed.start());
+        assert!(resumed.stop());
+    }
 
     #[test]
     fn stopping_closes_foreground_admission_with_or_without_a_launch() {

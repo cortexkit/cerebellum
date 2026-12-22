@@ -1,33 +1,31 @@
 use super::{
-    lock, store_version, AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants,
-    GrantState, GrantSubject, GrantWriteDirection, GrantWriteFailure, PendingGrantHealth,
+    store_version, AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, GrantState,
+    GrantSubject, GrantWriteDirection, GrantWriteFailure, GrantWriter, PendingGrantHealth,
 };
 
 impl AgentGrants {
     /// Retry reconciliation on a write path, never on a grant lookup.
     pub(crate) fn resume_pending_write(&self) -> Result<(), AgentGrantStoreError> {
-        self.recover_for_write(&mut lock(&self.state))
+        self.recover_for_write(&mut self.state.write())
     }
 
     pub(super) fn recover_for_write(
         &self,
-        state: &mut GrantState,
+        state: &mut GrantWriter<'_>,
     ) -> Result<(), AgentGrantStoreError> {
-        if state.after_recovery.is_some() {
-            self.storage.retry_recovery()?;
-            state.stored = Ok(state.after_recovery.take().expect("fenced projection"));
+        if state.recover()? {
             self.changed
                 .send_modify(|version| *version = version.wrapping_add(1));
         }
-        state.stored.as_ref().map_err(Clone::clone)?;
-        let result = self.storage.retry_cleanup();
+        state.stored().as_ref().map_err(Clone::clone)?;
+        let result = state.retry_cleanup();
         self.refresh_durable_health(state);
         result
     }
 
     pub(super) fn save_transition(
         &self,
-        state: &mut GrantState,
+        state: &mut GrantWriter<'_>,
         next: &mut AgentGrantStoreState,
         answered: &[String],
     ) -> Result<(), AgentGrantStoreError> {
@@ -38,17 +36,17 @@ impl AgentGrants {
 
     fn save_transition_locked(
         &self,
-        state: &mut GrantState,
+        state: &mut GrantWriter<'_>,
         next: &mut AgentGrantStoreState,
         answered: &[String],
     ) -> Result<(), AgentGrantStoreError> {
         use GrantWriteDirection::{Narrowing, Widening};
-        let current = state.stored.as_ref().map_err(Clone::clone)?;
+        let current = state.stored().as_ref().map_err(Clone::clone)?;
         next.version =
             store_version::version_to_save(current, next, answered, |row| self.is_durable(row));
         let (narrows, widens) = self.durable_changes(current, next);
         if !widens {
-            if let Err(failure) = self.save_without_temporary_websites(next, Narrowing) {
+            if let Err(failure) = self.save_without_temporary_websites(state, next, Narrowing) {
                 let narrowed = self.narrowed_projection(current, next);
                 return Err(self.failed_transition(state, failure, Some(narrowed)));
             }
@@ -58,22 +56,24 @@ impl AgentGrants {
             // Hold the state lock through both saves. If the second fails,
             // publish only the withdrawal, never the unconfirmed authority.
             let mut narrowed = self.narrowed_projection(current, next);
-            if let Err(failure) = self.save_without_temporary_websites(&mut narrowed, Narrowing) {
+            if let Err(failure) =
+                self.save_without_temporary_websites(state, &mut narrowed, Narrowing)
+            {
                 return Err(self.failed_transition(state, failure, Some(narrowed)));
             }
-            if let Err(failure) = self.save_without_temporary_websites(next, Widening) {
+            if let Err(failure) = self.save_without_temporary_websites(state, next, Widening) {
                 self.publish_withdrawal(state, narrowed);
                 return Err(self.failed_transition(state, failure, None));
             }
             return Ok(());
         }
-        self.save_without_temporary_websites(next, Widening)
+        self.save_without_temporary_websites(state, next, Widening)
             .map_err(|failure| self.failed_transition(state, failure, None))
     }
 
     fn failed_transition(
         &self,
-        state: &mut GrantState,
+        state: &mut GrantWriter<'_>,
         failure: GrantWriteFailure,
         narrowed: Option<AgentGrantStoreState>,
     ) -> AgentGrantStoreError {
@@ -92,7 +92,7 @@ impl AgentGrants {
                 let fence = AgentGrantStoreError::Unreadable {
                     detail: format!("grant write requires recovery: {original}; {recovery}"),
                 };
-                state.after_recovery = std::mem::replace(&mut state.stored, Err(fence)).ok();
+                state.suspend(fence);
                 self.changed
                     .send_modify(|version| *version = version.wrapping_add(1));
                 original
@@ -100,26 +100,24 @@ impl AgentGrants {
         }
     }
 
-    fn publish_withdrawal(&self, state: &mut GrantState, narrowed: AgentGrantStoreState) {
-        state
-            .websites
-            .publish(&narrowed.grants, &[], None, self.machine_uuid.as_deref());
-        state.stored = Ok(narrowed);
+    fn publish_withdrawal(&self, state: &mut GrantWriter<'_>, narrowed: AgentGrantStoreState) {
+        state.issue_websites(&narrowed.grants, &[], None, self.machine_uuid.as_deref());
+        state.install(narrowed);
         self.changed
             .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     pub(crate) fn retry_cleanup_on_shutdown(&self) {
-        let state = lock(&self.state);
+        let state = self.state.write();
         // Removing a marker that still needs reconciliation could expose an
         // unconfirmed grant. Shutdown retries only known-safe cleanup.
-        let _ = self.storage.retry_cleanup();
+        let _ = state.retry_cleanup();
         self.refresh_durable_health(&state);
     }
 
     pub(crate) fn pending_recovery_remedy(&self) -> Option<&'static str> {
         matches!(
-            self.storage.pending_health(),
+            self.state.pending_health(),
             Some(PendingGrantHealth::RecoveryRequired)
         )
         .then_some(super::PENDING_GRANT_RECOVERY_REMEDY)
@@ -133,7 +131,7 @@ impl AgentGrants {
     }
 
     pub(crate) fn note_durable_store_health(&self) {
-        self.publish_durable_health(&lock(&self.state));
+        self.publish_durable_health(&self.state.lock());
     }
 
     fn refresh_durable_health(&self, state: &GrantState) {
@@ -144,8 +142,8 @@ impl AgentGrants {
 
     fn publish_durable_health(&self, state: &GrantState) {
         crate::computer_grants::note_durable_grant_store_health(
-            state.stored.is_ok(),
-            self.storage.pending_health(),
+            state.stored().is_ok(),
+            self.state.pending_health(),
         );
     }
 

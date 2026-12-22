@@ -201,9 +201,20 @@ fn cursor_avatar_work_never_runs_on_the_frame_reader() {
     let start = startup.find("pub(super) async fn run(").unwrap();
     let end = startup[start..].find("fn is_draining(").unwrap() + start;
     let startup_reader = &startup[start..end];
-    assert!(startup_reader.contains("Incoming::new(&mut read_half, read_one)"));
+    assert!(startup_reader.contains("Incoming::new(reader, registration::Reader::read_one)"));
     assert!(startup_reader.contains("incoming.read()"));
     assert!(startup_reader.contains("spawn_blocking(move ||"));
+
+    // The registration reader keeps the same pending read across startup and
+    // normal service. On Windows the inherited connection reads its own frames.
+    let adapter = source_scan::shipped_code(include_str!("../../src/registration.rs"));
+    assert!(adapter.contains("crate::read_one(&mut reader).await"));
+    assert!(adapter.contains("reader.read_one().await"));
+    let windows = source_scan::shipped_code(include_str!(
+        "../../../cerebellum-windows/src/registration.rs"
+    ));
+    assert!(windows.contains("read_frame(reader)"));
+    assert!(windows.contains("self.take_launch_reply(&frame)"));
 
     let source = source_scan::shipped_code(include_str!("../../src/lib.rs"));
     let start = source.find("async fn serve_registered<").unwrap();
@@ -211,7 +222,7 @@ fn cursor_avatar_work_never_runs_on_the_frame_reader() {
     let steady_reader = &source[start..end];
     assert!(steady_reader.contains("read_frame(reader)"));
     assert!(steady_reader.contains("incoming.read()"));
-    for reader in [startup_reader, steady_reader] {
+    for reader in [startup_reader, steady_reader, &adapter, &windows] {
         for token in ["avatar", "render_tree", "fetch_and_render", "rasterize"] {
             assert!(
                 !reader.contains(token),

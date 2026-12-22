@@ -7,12 +7,12 @@
 //! elevated, so on these runners the only packaged-app behaviour that can be
 //! checked is that refusal: the desktop rows are withheld for this token,
 //! and the package check never verifies Settings, because the console-logon
-//! check its file-writability reading rests on refuses an elevated process.
+//! check it includes refuses an elevated process.
 //!
 //! The medium-integrity checks (open_app on a closed packaged app, Settings
-//! verified, read and pressed, Calculator verified or refused as unreadable)
-//! run in the `--packaged-apps` phase of the Windows desk check
-//! (`examples/windows_desk_check`), on a VM desktop with UAC turned on.
+//! and Calculator verified, read and pressed) run in the `--packaged-apps`
+//! phase of the Windows desk check (`examples/windows_desk_check`), on a VM
+//! desktop with UAC turned on.
 
 use super::*;
 use cerebellum_computer::platform::windows::identity::{

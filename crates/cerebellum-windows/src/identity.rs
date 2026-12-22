@@ -401,83 +401,6 @@ pub(crate) fn attribute_tag(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> 
     Ok(tag)
 }
 
-/// Names and IDs observed through no-follow, attribute-only opens.
-pub struct DosPathReading {
-    /// Absent if the traversal encountered a reparse point.
-    pub normalized: Option<String>,
-    /// The drive root, each ancestor, and the leaf, in order.
-    pub identities: Vec<crate::FileIdentity>,
-    pub is_directory: bool,
-}
-
-pub fn read_dos_path(path: &str) -> io::Result<DosPathReading> {
-    if !matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
-        || path.encode_utf16().count() > 32763
-        || (!path[3..].is_empty()
-            && path[3..]
-                .split('\\')
-                .any(|name| ambiguous_component(name) || name.encode_utf16().count() > 255))
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    const ACCESS: u32 = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    // The trace names a failing component by its position (the drive root
-    // is 0), never by name: callers pass paths that can hold user names.
-    let mut file = OpenOptions::new()
-        .access_mode(ACCESS)
-        .share_mode(SHARE_ALL)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(format!("{VERBATIM}{}", &path[..3]))
-        .inspect_err(|_error| crate::desk_note!("read_dos_path", "component=0 open: {_error:?}"))?;
-    let mut names = path[3..]
-        .split('\\')
-        .filter(|name| !name.is_empty())
-        .peekable();
-    let mut identities = Vec::new();
-    loop {
-        let tag = attribute_tag(&file).inspect_err(|_error| {
-            crate::desk_note!(
-                "read_dos_path",
-                "component={} attributes: {_error:?}",
-                identities.len()
-            )
-        })?;
-        let is_directory = tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Ok(DosPathReading {
-                normalized: None,
-                identities,
-                is_directory,
-            });
-        }
-        let identity = crate::file_identity(&file).inspect_err(|_error| {
-            crate::desk_note!(
-                "read_dos_path",
-                "component={} file ID: {_error:?}",
-                identities.len()
-            )
-        })?;
-        identities.push(identity);
-        let Some(name) = names.next() else {
-            return Ok(DosPathReading {
-                normalized: Some(final_path(&file, VOLUME_NAME_DOS)?),
-                identities,
-                is_directory,
-            });
-        };
-        if !is_directory {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        file = open_relative_component(&file, name, ACCESS, SHARE_ALL).inspect_err(|_error| {
-            crate::desk_note!(
-                "read_dos_path",
-                "component={} open: {_error:?}",
-                identities.len()
-            )
-        })?;
-    }
-}
-
 pub(crate) fn check_attribute_kind(
     tag: FILE_ATTRIBUTE_TAG_INFO,
     directory: bool,
@@ -606,7 +529,7 @@ pub struct SpawnedImageReading {
     pub parent_identity: crate::FileIdentity,
 }
 
-fn process_native_path(process: BorrowedHandle<'_>) -> io::Result<String> {
+pub(crate) fn process_native_path(process: BorrowedHandle<'_>) -> io::Result<String> {
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
     // The caller retains the live process object and the buffer is writable.

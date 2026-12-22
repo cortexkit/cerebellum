@@ -697,6 +697,23 @@ pub(super) struct Fresh {
     _entry_lock: File,
 }
 
+#[cfg(test)]
+impl Fresh {
+    pub(super) fn mapping_fixture(path: PathBuf) -> Self {
+        Self {
+            file: lock_image_file(&path).unwrap(),
+            _entry_lock: File::open(&path).unwrap(),
+            final_path: path,
+            principal: Principal::Signed {
+                root: [0; 32],
+                cn: "fixture".into(),
+                organization: "fixture".into(),
+                program: "fixture.exe".into(),
+            },
+        }
+    }
+}
+
 #[test]
 fn windows_stream_image_hash_timeout_leaves_the_cache_unverified_and_retryable() {
     let slot = verification_state(Err(IdentityError::ImageHashDeadline));
@@ -775,6 +792,25 @@ pub fn installed_for_open_app_test(target: &str) -> (InstalledApps, String) {
         inventory.list_candidates(end, end, vec![entry], true, true, Some(target)),
         principal.to_string(),
     )
+}
+
+/// A classic entry for a mock source that does not launch a process.
+#[cfg(feature = "test-support")]
+pub fn installed_launch_fixture() -> InstalledApp {
+    let (inventory, _wake, candidate) = inventory_fixture::fixture();
+    let principal = inventory_fixture::verified(&inventory, &candidate, "fixture-editor.exe");
+    InstalledApp {
+        name: candidate.title.clone(),
+        bundle_identity: principal.to_string(),
+        path: candidate.entry.clone(),
+        version: None,
+        build_version: None,
+        windows_entry: Some(Arc::new(InstalledWindowsEntry {
+            candidate,
+            principal,
+            session_writable: false,
+        })),
+    }
 }
 
 #[cfg(test)]

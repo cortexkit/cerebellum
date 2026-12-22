@@ -1,16 +1,65 @@
 use super::*;
+use crate::scope_watch::Correlations;
 use serde_json::json;
 use std::sync::Arc;
 
+#[test]
+fn windows_startup_pins_registration_before_dpi_and_runtime() {
+    let main = include_str!("../main.rs")
+        .split_once("fn main()")
+        .unwrap()
+        .1;
+    let main = main.split_once("\n}").unwrap().0;
+    let pin = main
+        .find("subc_os::supervised()")
+        .expect("main pins the SDK decision");
+    for before in [
+        "subc_os::windows_acl::restrict_current_process()",
+        "subc_os::protect_current_thread()",
+        "print_usage()",
+        "cerebellum::doctor::run(",
+        "print_version()",
+        "print_manifest()",
+        "agent_cursor()",
+    ] {
+        assert!(
+            main.find(before).unwrap() < pin,
+            "{before} must precede registration validation"
+        );
+    }
+    assert!(main.rfind("return Ok(").unwrap() < pin);
+    assert!(
+        pin < main
+            .find("cerebellum_windows::set_process_per_monitor_v2()")
+            .unwrap()
+    );
+    assert!(
+        pin < main
+            .find("tokio::runtime::Builder::new_multi_thread()")
+            .unwrap()
+    );
+    assert!(main.find("runtime.on_thread_start").unwrap() < main.find(".build()").unwrap());
+    assert!(
+        !main.contains("adopt_channel("),
+        "adoption needs a live runtime"
+    );
+    assert!(
+        main.find(".build()").unwrap()
+            < main
+                .find("runtime.block_on(cerebellum::run_entry())")
+                .unwrap()
+    );
+}
+
 #[tokio::test]
 async fn channel_consumer_mints_then_presents_before_opening_routes() {
-    let owner = Arc::new(ControlRequests::starting_at(FIRST_CLAIM_CORR));
+    let owner = Arc::new(ControlRequests::new(CorrelationRange::Claim));
     let (tx, mut rx) = mpsc::channel::<Frame>(4);
     owner.connect(&tx);
     let (mut client, mut daemon) = tokio::io::duplex(4096);
     let fake = async {
         let mint = rx.recv().await.unwrap();
-        assert_eq!(mint.header.corr, FIRST_CLAIM_CORR);
+        assert_eq!(mint.header.corr, 1 << 48);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&mint.body).unwrap(),
             json!({"op":"claim.mint","purpose":"self"})
@@ -52,14 +101,14 @@ async fn channel_consumer_mints_then_presents_before_opening_routes() {
 
 #[tokio::test]
 async fn channel_claim_mint_unavailable_or_timed_out_never_continues_as_direct() {
-    let owner = ControlRequests::starting_at(FIRST_CLAIM_CORR);
+    let owner = ControlRequests::new(CorrelationRange::Claim);
     let (mut client, mut daemon) = tokio::io::duplex(4096);
     assert_eq!(
         bind_with_owner(&mut client, &owner, Duration::from_millis(10)).await,
         Err(ClaimError::MintUnavailable)
     );
     let (tx, _rx) = mpsc::channel::<Frame>(4);
-    let owner = ControlRequests::starting_at(FIRST_CLAIM_CORR);
+    let owner = ControlRequests::new(CorrelationRange::Claim);
     owner.connect(&tx);
     assert_eq!(
         bind_with_owner(&mut client, &owner, Duration::from_millis(10)).await,
@@ -75,7 +124,7 @@ async fn channel_claim_mint_unavailable_or_timed_out_never_continues_as_direct()
 
 #[tokio::test]
 async fn channel_claim_refusal_is_typed_and_does_not_present() {
-    let owner = ControlRequests::starting_at(FIRST_CLAIM_CORR);
+    let owner = ControlRequests::new(CorrelationRange::Claim);
     let (tx, mut rx) = mpsc::channel::<Frame>(4);
     owner.connect(&tx);
     let (mut client, _daemon) = tokio::io::duplex(4096);
@@ -95,8 +144,8 @@ async fn channel_claim_refusal_is_typed_and_does_not_present() {
 
 #[tokio::test]
 async fn claim_and_scope_responses_do_not_cross_even_with_colliding_ids() {
-    let claims = ControlRequests::starting_at(FIRST_CLAIM_CORR);
-    let scopes = ControlRequests::starting_at(FIRST_CLAIM_CORR);
+    let claims = ControlRequests::new(CorrelationRange::Claim);
+    let scopes = ControlRequests::new(CorrelationRange::Claim);
     let (tx, mut rx) = mpsc::channel::<Frame>(4);
     let mint = ClaimMintRequest::new(ClaimPurpose::SelfConnection);
     let scope = json!({"op":"scope.describe","ref":"test"});
@@ -120,6 +169,44 @@ async fn claim_and_scope_responses_do_not_cross_even_with_colliding_ids() {
     );
     assert!(matches!(claim, Some(ControlAnswer::Response(_))));
     assert!(matches!(scope, Some(ControlAnswer::Response(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn claim_correlation_boundary_refuses_without_sending() {
+    let last = (1 << 52) - 1;
+    let mut owner = ControlRequests::new(CorrelationRange::Claim);
+    owner.seed_last_allocated(last - 1);
+    let (writer, mut outgoing) = mpsc::channel(4);
+    assert!(owner.connect(&writer));
+    let deadline = Duration::from_secs(1);
+
+    assert_eq!(
+        mint(&owner, deadline).await.err(),
+        Some(ClaimError::MintUnavailable)
+    );
+    assert_eq!(outgoing.try_recv().unwrap().header.corr, last);
+    for _ in 0..2 {
+        assert_eq!(
+            mint(&owner, deadline).await.err(),
+            Some(ClaimError::MintUnavailable)
+        );
+        assert!(matches!(
+            outgoing.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+    assert_eq!(owner.outstanding(), 0);
+}
+
+#[test]
+fn launch_correlation_boundary_never_reuses_a_value() {
+    let last = (1 << 56) - 1;
+    let mut correlations = Correlations::new(CorrelationRange::Launch);
+    correlations.seed_last_allocated(last - 2);
+    assert_eq!(correlations.allocate(), Some(last - 1));
+    assert_eq!(correlations.allocate(), Some(last));
+    assert_eq!(correlations.allocate(), None);
+    assert_eq!(correlations.allocate(), None);
 }
 
 #[test]
@@ -183,7 +270,7 @@ fn channel_route_body_keeps_target_identity_and_scope_without_a_nonce() {
 
 #[tokio::test]
 async fn channel_claim_presentation_refusal_never_continues_as_direct() {
-    let owner = ControlRequests::starting_at(FIRST_CLAIM_CORR);
+    let owner = ControlRequests::new(CorrelationRange::Claim);
     let (tx, mut rx) = mpsc::channel::<Frame>(4);
     owner.connect(&tx);
     let (mut client, mut daemon) = tokio::io::duplex(4096);
@@ -216,6 +303,34 @@ async fn channel_claim_presentation_refusal_never_continues_as_direct() {
 
 #[tokio::test]
 async fn primary_channel_runs_hmac_and_hello_without_dialing_an_endpoint() {
+    let (client, daemon) = tokio::io::duplex(128 * 1024);
+    #[cfg(unix)]
+    let handoff = Handoff::Inherited(Box::new(client));
+    #[cfg(windows)]
+    let handoff = Handoff::Fixture(Box::new(client));
+    check_connection(Some(handoff), 1, async { daemon }, Origin::Inherited).await;
+}
+
+#[tokio::test]
+async fn authenticated_tcp_stays_tcp_even_with_launch_capability() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    check_connection(
+        None,
+        listener.local_addr().unwrap().port(),
+        async { listener.accept().await.unwrap().0 },
+        Origin::Tcp,
+    )
+    .await;
+}
+
+async fn check_connection<S: ModuleStream>(
+    handoff: Option<Handoff>,
+    port: u16,
+    accept: impl std::future::Future<Output = S>,
+    expected_origin: Origin,
+) {
+    use subc_protocol::session::APP_LAUNCH_SUSPENDED_CAPABILITY;
+
     let directory = cortexkit_test_support::ScratchDir::new("cerebellum-registration");
     let path = directory.join("connection.json");
     let key = subc_transport::connection_file::generate_key().unwrap();
@@ -227,7 +342,7 @@ async fn primary_channel_runs_hmac_and_hello_without_dialing_an_endpoint() {
             wire_version: None,
             endpoints: vec![subc_transport::Endpoint {
                 host: "127.0.0.1".into(),
-                port: 1,
+                port,
             }],
             key: key.clone(),
             daemon_id,
@@ -236,11 +351,11 @@ async fn primary_channel_runs_hmac_and_hello_without_dialing_an_endpoint() {
         },
     )
     .unwrap();
-    let (client, mut daemon) = tokio::io::duplex(128 * 1024);
     let module = async {
-        let mut stream = crate::connect_to_subc(&path, Some(Box::new(client)))
-            .await
-            .unwrap();
+        let connection = Authenticated::connect(&path, handoff).await.unwrap();
+        let (origin, reader, mut writer) = connection.split();
+        #[cfg(windows)]
+        assert!(reader.launch_replies().is_none());
         let (tx, mut rx) = mpsc::channel(1);
         crate::send_hello_for_test(
             &tx,
@@ -250,12 +365,19 @@ async fn primary_channel_runs_hmac_and_hello_without_dialing_an_endpoint() {
         )
         .await
         .unwrap();
-        write_frame(&mut stream, &rx.recv().await.unwrap())
+        write_frame(&mut writer, &rx.recv().await.unwrap())
             .await
             .unwrap();
-        crate::expect_hello_ack(&mut stream).await.unwrap();
+        let (frame, _) = reader.read_one().await;
+        let ack = crate::decode_hello_ack(frame).unwrap();
+        assert_eq!(ack.subc_capabilities, [APP_LAUNCH_SUSPENDED_CAPABILITY]);
+        assert_eq!(origin, expected_origin);
+        if expected_origin == Origin::Tcp {
+            assert!(connect(origin, &tx).unwrap().is_none());
+        }
     };
     let serve = async {
+        let mut daemon = accept.await;
         subc_transport::authenticate_server(
             &mut daemon,
             &key,
@@ -279,8 +401,7 @@ async fn primary_channel_runs_hmac_and_hello_without_dialing_an_endpoint() {
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&json!({"negotiated_ver":2,"subc_ops":[],"subc_capabilities":[]}))
-                .unwrap(),
+            serde_json::to_vec(&json!({"negotiated_ver":2,"subc_ops":[],"subc_capabilities":[APP_LAUNCH_SUSPENDED_CAPABILITY]})).unwrap(),
         )
         .unwrap();
         write_frame(&mut daemon, &ack).await.unwrap();

@@ -189,20 +189,6 @@ impl DesktopAclToken {
     ) -> NamespaceAccessFacts {
         namespace_access_facts(&self.0, ancestors, leaf, executable)
     }
-
-    pub(crate) fn namespace_access_facts_with_load_directory(
-        &self,
-        ancestors: &[File],
-        leaf: &File,
-        extra_load_directory: usize,
-    ) -> NamespaceAccessFacts {
-        super::namespace_access_facts_with_load_directory(
-            &self.0,
-            ancestors,
-            leaf,
-            extra_load_directory,
-        )
-    }
 }
 
 impl crate::RetainedProcessHandle {

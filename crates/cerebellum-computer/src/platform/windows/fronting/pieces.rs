@@ -312,18 +312,22 @@ impl Sequence {
 }
 
 pub(super) fn query(target: &Binding, end: Instant) -> bool {
-    target.is_foreground() && read_focus(target, false, end).is_ok() && target.is_foreground()
+    target.is_foreground(end) && read_focus(target, false, end).is_ok() && target.is_foreground(end)
 }
 
 struct PostBound<'a> {
+    /// When to stop posting, which leaves time to restore the person's window.
     end: Instant,
+    /// `deadline_ms` as an `Instant`. The recipient is still checked between
+    /// `end` and this, because held keys may only be released to it.
+    deadline: Instant,
     deadline_ms: u64,
     cutoff: Option<&'a CutoffGate>,
     cancelled: &'a dyn Fn() -> bool,
 }
 
-fn recipient(target: &Binding) -> Result<(), &'static str> {
-    if !desktop_safe() || !target.is_foreground() {
+fn recipient(target: &Binding, deadline: Instant) -> Result<(), &'static str> {
+    if !desktop_safe() || !target.is_foreground(deadline) {
         return Err("foreground_changed");
     }
     if !target.safe_integrity() {
@@ -342,16 +346,17 @@ impl Sequence {
         cutoff: Option<&CutoffGate>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<UnitPosted, SequencePostFailure> {
-        let end = Instant::now() + Duration::from_millis(deadline_ms.saturating_sub(now_ms()));
+        let deadline = Instant::now() + Duration::from_millis(deadline_ms.saturating_sub(now_ms()));
         let end = cutoff
             .and_then(CutoffGate::reserve_start)
-            .map_or(end, |reserve| reserve.min(end));
+            .map_or(deadline, |reserve| reserve.min(deadline));
         self.deliver(
             index,
             target,
             observer,
             PostBound {
                 end,
+                deadline,
                 deadline_ms,
                 cutoff,
                 cancelled,
@@ -368,7 +373,7 @@ impl Sequence {
     ) -> Result<UnitPosted, SequencePostFailure> {
         use super::observer::MARKER;
         let piece = &self.pieces[index];
-        recipient(target).map_err(failure)?;
+        recipient(target, bound.deadline).map_err(failure)?;
         self.read_same_focus(target, false, bound.end)
             .map_err(failure)?;
         if observer.person() {
@@ -399,7 +404,7 @@ impl Sequence {
         // fences a focus/foreground change during routing of that batch.
         events.push(MARKER);
         let counts = observer.counts();
-        recipient(target).map_err(failure)?;
+        recipient(target, bound.deadline).map_err(failure)?;
         if observer.person() {
             return Err(failure("person_active"));
         }
@@ -418,7 +423,10 @@ impl Sequence {
         let mut held_state = HeldStateDisposition::NoneHeld;
         let mut fenced_posts = payload;
         let mut marker_posted = sent == events.len();
-        if !marker_posted && recipient(target).is_ok() && now_ms() < bound.deadline_ms {
+        if !marker_posted
+            && recipient(target, bound.deadline).is_ok()
+            && now_ms() < bound.deadline_ms
+        {
             let mut release = releases(&events[..payload]);
             let ups = release.len();
             release.push(MARKER);
@@ -454,7 +462,10 @@ impl Sequence {
             Err(uncertain("observer_lost"))
         } else if observer.person() {
             Err(uncertain("person_active"))
-        } else if sent != events.len() || observer.route_changed() || recipient(target).is_err() {
+        } else if sent != events.len()
+            || observer.route_changed()
+            || recipient(target, bound.deadline).is_err()
+        {
             Err(uncertain("piece_uncertain"))
         } else {
             self.confirm_piece(target, observer, &bound, start, piece.text)
@@ -489,7 +500,9 @@ impl Sequence {
             let focused = self
                 .read_same_focus(target, track.is_some(), bound.end)
                 .map_err(|_| "piece_uncertain")?;
-            if observer.route_changed() || recipient(target).is_err() || Instant::now() >= bound.end
+            if observer.route_changed()
+                || recipient(target, bound.deadline).is_err()
+                || Instant::now() >= bound.end
             {
                 return Err("piece_uncertain");
             }

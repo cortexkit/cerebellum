@@ -1,5 +1,5 @@
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 const HWND: u32 = 10;
 
@@ -24,6 +24,85 @@ const OUTSIDE: FakeElement = FakeElement {
     runtime_id: 3,
     ..VIRTUAL
 };
+
+struct MutationFixture {
+    confirm_result: ReadResult<()>,
+    lock: Option<bool>,
+    steps: RefCell<Vec<&'static str>>,
+}
+
+impl MutationFixture {
+    fn confirm(&self, found: &FakeElement) -> ReadResult<()> {
+        assert_eq!(found.runtime_id, VIRTUAL.runtime_id);
+        self.steps.borrow_mut().push("confirm target");
+        self.confirm_result
+    }
+
+    fn read_lock(&self) -> Option<bool> {
+        self.steps.borrow_mut().push("read lock");
+        self.lock
+    }
+
+    fn press(&self, before: impl FnOnce(&FakeElement) -> ReadResult<()>) -> ReadResult<()> {
+        before(&VIRTUAL)?;
+        self.steps.borrow_mut().push("post");
+        Ok(())
+    }
+
+    fn set_value(
+        &self,
+        before: impl FnOnce(&FakeElement, bool) -> ReadResult<()>,
+    ) -> ReadResult<()> {
+        before(&VIRTUAL, false)?;
+        self.steps.borrow_mut().push("post");
+        Ok(())
+    }
+}
+
+fn check_mutation_dispatch(dispatch: impl Fn(&MutationFixture) -> ReadResult<()>) {
+    let refused = ["confirm target", "read lock"];
+    let posted = ["confirm target", "read lock", "post"];
+    for (confirm_result, lock, expected, steps) in [
+        (Ok(()), Some(false), Ok(()), posted.as_slice()),
+        (Ok(()), Some(true), Err(ReadError::Locked), &refused),
+        (Ok(()), None, Err(ReadError::NotInspectable), &refused),
+        (
+            Err(ReadError::Unreadable),
+            Some(false),
+            Err(ReadError::Unreadable),
+            &["confirm target"],
+        ),
+    ] {
+        let fixture = MutationFixture {
+            confirm_result,
+            lock,
+            steps: RefCell::default(),
+        };
+        let result = dispatch(&fixture);
+        assert_eq!(fixture.steps.into_inner(), steps, "lock reading: {lock:?}");
+        assert_eq!(result, expected, "lock reading: {lock:?}");
+    }
+}
+
+#[test]
+fn mutation_dispatch_press_requires_fresh_unlocked_console() {
+    check_mutation_dispatch(|fixture| {
+        fixture.press(before_mutation(
+            |found| fixture.confirm(found),
+            || fixture.read_lock(),
+        ))
+    });
+}
+
+#[test]
+fn mutation_dispatch_set_value_requires_fresh_unlocked_console() {
+    check_mutation_dispatch(|fixture| {
+        fixture.set_value(before_set_value(
+            |found| fixture.confirm(found),
+            || fixture.read_lock(),
+        ))
+    });
+}
 
 struct Provider {
     focus: Cell<Option<FakeElement>>,

@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use crate::private_content::ReplaceError;
 
 use super::{
-    AbilityGrants, AccessState, CommittedChange, Pair, ProcessState, Rows, Snapshot, StoreError,
+    AbilityGrants, AccessState, CommittedChange, Pair, ProcessState, Publishing, Rows, Snapshot,
+    StoreError,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,7 +142,9 @@ impl AbilityGrants {
             let mut lookup = self.lookup_locked(&mut state, &pair, resolve, invalidate_offers)?;
             let revoked = if matches!(lookup.resolution, NamedResolution::Missing(_)) {
                 if self.machine_uuid.is_some() && lookup.changes.is_empty() {
-                    self.storage.confirm_survivor(&lookup.stored)?;
+                    self.grants
+                        .publish(&mut state)
+                        .confirm_survivor(&lookup.stored)?;
                 }
                 if self.machine_uuid.is_none() && lookup.stored.contains_key(&pair) {
                     Err(StoreError::MachineUnknown)
@@ -174,9 +177,10 @@ impl AbilityGrants {
         invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
     ) -> Result<Lookup<T, E>, StoreError> {
         let mut stored = self.load_locked(state)?;
-        let mut removal = if state.removal_owed.contains_key(&pair.ability) {
+        let mut removal = if state.removal_owed(&pair.ability) {
             // Retry before consulting the resolver, even if the package is back.
-            Some(self.finish_removal(state, &mut stored, &pair.ability)?)
+            let mut publishing = self.grants.publish(state);
+            Some(self.finish_removal(&mut publishing, &mut stored, &pair.ability)?)
         } else {
             None
         };
@@ -190,16 +194,16 @@ impl AbilityGrants {
                 let removed = match &removal {
                     Some(removed) => removed,
                     None => {
-                        let epoch = state
-                            .removal_epochs
-                            .entry(pair.ability.clone())
-                            .or_default();
-                        *epoch = epoch.wrapping_add(1);
                         let mut pending = state.offers.remove_ability(&pair.ability);
                         pending.extend(invalidate_offers(&pair.ability));
-                        state.removal_owed.insert(pair.ability.clone(), pending);
-                        state.signal_invocations(|key| key.ability == pair.ability);
-                        removal.insert(self.finish_removal(state, &mut stored, &pair.ability)?)
+                        // The offer callback runs before the publication starts.
+                        let mut publishing = self.grants.publish(state);
+                        publishing.owe_removal(&pair.ability, pending);
+                        removal.insert(self.finish_removal(
+                            &mut publishing,
+                            &mut stored,
+                            &pair.ability,
+                        )?)
                     }
                 };
                 let known = removed.pending_agents.contains(&pair.agent_id)
@@ -223,14 +227,14 @@ impl AbilityGrants {
 
     fn finish_removal(
         &self,
-        state: &mut ProcessState,
+        publishing: &mut Publishing<'_>,
         stored: &mut Rows,
         ability: &str,
     ) -> Result<Removal, StoreError> {
         let rows = if self.machine_uuid.is_some() {
             &mut *stored
         } else {
-            &mut state.rows
+            publishing.rows_mut()
         };
         let mut removed = BTreeSet::new();
         rows.retain(|pair, row| {
@@ -242,24 +246,24 @@ impl AbilityGrants {
         });
         if self.machine_uuid.is_some() {
             if removed.is_empty() {
-                if state
+                if publishing
                     .unconfirmed_revokes
                     .keys()
                     .any(|pair| pair.ability == ability)
                 {
-                    self.storage.confirm_survivor(stored)?;
+                    publishing.confirm_survivor(stored)?;
                 }
-            } else if let Err(error) = self.storage.save(stored) {
+            } else if let Err(error) = publishing.save(stored) {
                 if matches!(error, ReplaceError::AfterRename(_)) {
                     for pair in removed {
-                        state.bump(pair.clone());
-                        state.owe_notice(pair);
+                        publishing.bump(pair.clone());
+                        publishing.owe_notice(pair);
                     }
                 }
                 return Err(error.into());
             }
             // Only report known removals once the surviving absence is durable.
-            state.unconfirmed_revokes.retain(|pair, _| {
+            publishing.unconfirmed_revokes.retain(|pair, _| {
                 if pair.ability != ability {
                     return true;
                 }
@@ -269,11 +273,11 @@ impl AbilityGrants {
                 false
             });
         }
-        let pending_agents = state.removal_owed.remove(ability).unwrap_or_default();
+        let pending_agents = publishing.settle_removal(ability);
         let changes = removed
             .into_iter()
             .map(|pair| {
-                state.bump(pair.clone());
+                publishing.bump(pair.clone());
                 CommittedChange::new(pair, AccessState::None, true)
             })
             .collect();

@@ -140,6 +140,8 @@ mod windows_app_state_tests;
 mod windows_desk_source;
 #[cfg(windows)]
 pub(crate) mod windows_identity;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_identity_card;
 #[cfg(windows)]
 mod windows_source;
 #[doc(hidden)]
@@ -614,6 +616,10 @@ where
     /// module, a fixture in tests.
     process_executable: ExecutableReader,
     launch_history: Arc<crate::open_app_history::LaunchHistory>,
+    #[cfg(windows)]
+    launch_route: std::sync::OnceLock<crate::registration::LaunchRoute>,
+    #[cfg(all(windows, test))]
+    launch_script: StdMutex<Option<open_app::LaunchScript>>,
     image_freshness_source: Arc<dyn ImageFreshnessSource>,
     result_schema_enforcement: ResultSchemaEnforcement,
     result_schema_findings: StdMutex<BTreeMap<CapabilityResultValidationError, u64>>,
@@ -745,6 +751,10 @@ where
             app_state_source: native_app_state_source(),
             process_executable: Arc::new(operator_apps::native_executable),
             launch_history: Arc::new(crate::open_app_history::LaunchHistory::in_memory()),
+            #[cfg(windows)]
+            launch_route: std::sync::OnceLock::new(),
+            #[cfg(all(windows, test))]
+            launch_script: StdMutex::new(None),
             image_freshness_source: Arc::new(NativeImageFreshnessSource),
             result_schema_enforcement,
             result_schema_findings: StdMutex::new(BTreeMap::new()),

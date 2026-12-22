@@ -144,12 +144,20 @@ jobs:
           if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
             git fetch --quiet --unshallow origin
           fi
+          # The check also refuses new and ignored files under the reviewed
+          # paths, and the steps above leave some, such as Python's caches.
+          clean="$RUNNER_TEMP/review-keys"
+          git clone --quiet --no-checkout . "$clean"
+          git -C "$clean" checkout --quiet --detach "$(git rev-parse HEAD)"
+          export CARGO_TARGET_DIR="$PWD/target"
           (
             set -euo pipefail
+            cd "$clean"
             exports=$(grep -E '^export CEREBELLUM_[A-Z0-9_]+=' scripts/release-build.sh)
             eval "$exports"
             cargo check --locked -p cerebellum --release
           )
+          rm -rf -- "$clean"
 
       # `!cancelled()` runs this even when the gate failed. Without it GitHub
       # skips every later step on a failure, so a formatting slip in phase 1

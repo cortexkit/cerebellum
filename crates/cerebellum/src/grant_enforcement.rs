@@ -19,6 +19,8 @@ pub(crate) struct CallGrants {
     rows: Mutex<Vec<TrackedGrant>>,
     invocation: Mutex<Option<Arc<InvocationGuard>>>,
     #[cfg(any(windows, test))]
+    parent_launch_invocation: Option<Arc<InvocationGuard>>,
+    #[cfg(any(windows, test))]
     processes: Mutex<Vec<ProcessApprovalUse>>,
     changed: tokio::sync::Notify,
 }
@@ -62,6 +64,12 @@ impl CallGrants {
 
     fn invocation(&self) -> Option<Arc<InvocationGuard>> {
         self.invocation.lock().unwrap().clone()
+    }
+
+    #[cfg(any(windows, test))]
+    fn launch_invocation(&self) -> Option<Arc<InvocationGuard>> {
+        self.invocation()
+            .or_else(|| self.parent_launch_invocation.clone())
     }
 
     pub(crate) fn ordinary_grants_live(&self) -> bool {
@@ -194,8 +202,126 @@ pub(crate) fn commit_current() -> bool {
         .unwrap_or(true)
 }
 
+/// A blocking launch worker has no task-local grant scope. Carry the selected
+/// uses and invocation from its calling task rather than selecting new grants.
+#[cfg(any(windows, test))]
+pub(crate) struct LaunchGrantWitness {
+    call: Arc<CallGrants>,
+    rows: Vec<GrantUse>,
+    processes: Vec<ProcessApprovalUse>,
+    invocation: Option<Arc<InvocationGuard>>,
+}
+
+#[cfg(any(windows, test))]
+impl LaunchGrantWitness {
+    pub(crate) fn capture() -> Option<Self> {
+        CALL_GRANTS
+            .try_with(|call| {
+                // A website read held for its own approval may follow the row
+                // that replaced its grant. A launch never does: it checks the
+                // row the call selected.
+                let rows: Vec<_> = call
+                    .rows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|grant| grant.row.clone())
+                    .collect();
+                let processes = call.processes.lock().unwrap().clone();
+                if rows.is_empty() && processes.is_empty() {
+                    return None;
+                }
+                Some(Self {
+                    call: Arc::clone(call),
+                    rows,
+                    processes,
+                    invocation: call.launch_invocation(),
+                })
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// The full check, which can read the grant files and the process. Call it
+    /// with no lock held that another thread may wait on. `admit` later
+    /// confirms the returned proof without blocking.
+    pub(crate) fn prove(&self) -> Option<LaunchProof> {
+        // Read before the guard's full check, so a publication during that
+        // check refuses at the final step as well.
+        let invocation = match &self.invocation {
+            Some(guard) => Some(guard.launch_publication()?),
+            None => None,
+        };
+        if !self.active() || !self.processes.iter().all(ProcessApprovalUse::is_live) {
+            return None;
+        }
+        let rows = self
+            .rows
+            .iter()
+            .map(GrantUse::prove_for_launch)
+            .collect::<Option<Vec<_>>>()?;
+        let invocation_live = self
+            .invocation
+            .as_ref()
+            .is_none_or(|guard| guard.check().is_ok());
+        (invocation_live && self.active()).then_some(LaunchProof { rows, invocation })
+    }
+
+    /// The final admission step immediately before an irreversible launch
+    /// effect, which may run under a lock other threads wait on. It never
+    /// waits, reads files, asks the OS about a process, allocates or notifies:
+    /// each check is on in-memory state already selected by `prove`, and any
+    /// that cannot be made without waiting refuses. The rows' expiry is checked
+    /// last. Hold the returned value only across the decision itself; while it
+    /// is held, no grant publication can start.
+    pub(crate) fn admit(&self, proof: &LaunchProof) -> Option<impl Sized + '_> {
+        if !self.active() {
+            return None;
+        }
+        let publications = GrantUse::admit_proven(&self.rows, &proof.rows)?;
+        if !self
+            .processes
+            .iter()
+            .all(ProcessApprovalUse::still_approved)
+        {
+            return None;
+        }
+        let invocation = match (&self.invocation, proof.invocation) {
+            (Some(guard), Some(publication)) => Some(guard.hold_final(publication)?),
+            (None, None) => None,
+            _ => return None,
+        };
+        (GrantUse::proven_rows_unexpired(&self.rows, &proof.rows) && self.active())
+            .then_some((publications, invocation))
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.call.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// What a launch's full check proved about each selected grant row. Only
+/// `admit` uses it, so the final step confirms those rows without selecting
+/// others.
+#[cfg(any(windows, test))]
+pub(crate) struct LaunchProof {
+    rows: Vec<crate::agent_grants::LaunchRowProof>,
+    /// The ability store's publication count, read before the invocation's
+    /// full check.
+    invocation: Option<u64>,
+}
+
 pub(crate) async fn scope<F: std::future::Future>(cancel: CancelHandle, future: F) -> F::Output {
-    let grants = Arc::new(CallGrants::default());
+    let grants = Arc::new(CallGrants {
+        // A computer call in an ability block installs its own app-grant
+        // scope. Its daemon worker still needs the invoking ability's guard.
+        #[cfg(any(windows, test))]
+        parent_launch_invocation: CALL_GRANTS
+            .try_with(|parent| parent.launch_invocation())
+            .ok()
+            .flatten(),
+        ..CallGrants::default()
+    });
     grants
         .active
         .store(true, std::sync::atomic::Ordering::Release);

@@ -696,43 +696,8 @@ async fn open_app_journal_keeps_planted_name_only_in_app() {
     desk.state().installed.apps[0].name = PLANTED.into();
     let (reply, _) = wire(&planes, "open_app", json!({"target":PLANTED})).await;
     assert_eq!(reply["outcome"], "launched", "{reply}");
-    let durable = storage.load().unwrap();
-    fn expand(value: &mut Value) {
-        match value {
-            Value::String(text) => {
-                if let Ok(bytes) = cerebellum_core::serde_base64::decode(text) {
-                    if let Ok(decoded) = serde_json::from_slice::<Value>(&bytes) {
-                        *value = decoded;
-                        expand(value);
-                    }
-                }
-            }
-            Value::Object(object) => {
-                for child in object.values_mut() {
-                    expand(child);
-                }
-            }
-            Value::Array(values) => {
-                let bytes: Option<Vec<u8>> = values
-                    .iter()
-                    .map(|value| value.as_u64().and_then(|n| u8::try_from(n).ok()))
-                    .collect();
-                if let Some(decoded) =
-                    bytes.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                {
-                    *value = decoded;
-                    expand(value);
-                } else {
-                    for child in values {
-                        expand(child);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut journal = serde_json::to_value(&durable).unwrap();
-    expand(&mut journal);
+    let mut journal = serde_json::to_value(storage.load().unwrap()).unwrap();
+    expand_journal_values(&mut journal);
     // The positive control proves the scanner reaches the stored outcome.
     assert!(journal.to_string().contains(PLANTED), "{journal}");
     fn strip_app(value: &mut Value) {
@@ -753,6 +718,41 @@ async fn open_app_journal_keeps_planted_name_only_in_app() {
     }
     strip_app(&mut journal);
     assert!(!journal.to_string().contains(PLANTED), "{journal}");
+}
+
+fn expand_journal_values(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if let Ok(bytes) = cerebellum_core::serde_base64::decode(text) {
+                if let Ok(decoded) = serde_json::from_slice::<Value>(&bytes) {
+                    *value = decoded;
+                    expand_journal_values(value);
+                }
+            }
+        }
+        Value::Object(object) => {
+            for child in object.values_mut() {
+                expand_journal_values(child);
+            }
+        }
+        Value::Array(values) => {
+            let bytes: Option<Vec<u8>> = values
+                .iter()
+                .map(|value| value.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect();
+            if let Some(decoded) =
+                bytes.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            {
+                *value = decoded;
+                expand_journal_values(value);
+            } else {
+                for child in values {
+                    expand_journal_values(child);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[tokio::test]
@@ -795,6 +795,254 @@ async fn windows_open_app_refuses_unlisted_script_host_before_consent() {
         assert_eq!(reply["installed_list"], "complete");
         assert_eq!(questions, 0);
         assert!(desk.state().opens.is_empty());
+    }
+}
+
+#[cfg(windows)]
+mod daemon_calls {
+    use super::*;
+    use crate::cingulate_client::wire::Execution;
+    use cerebellum_computer::app_state::source::{
+        OpenedApp, WindowsLaunchGate, WindowsResumeFailure,
+    };
+    use cerebellum_computer::platform::windows::launch::installed_launch_fixture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy, Debug)]
+    enum WorkerResult {
+        Negative,
+        Disconnected,
+        ImageRefused,
+        ImageExitUnconfirmed,
+        NotResumed,
+        AlreadyRunnable,
+        Unwound,
+        NoWindow,
+    }
+
+    #[tokio::test]
+    async fn daemon_worker_reply_and_card_use_the_same_launch_evidence() {
+        use WorkerResult::*;
+        for (case, outcome, dispatched, unconfirmed, execution) in [
+            (
+                Negative,
+                "launch_failed",
+                false,
+                false,
+                Execution::ApprovedNotExecuted,
+            ),
+            (
+                Disconnected,
+                "launch_failed",
+                false,
+                true,
+                Execution::ApprovedNotExecuted,
+            ),
+            (
+                ImageRefused,
+                "launch_failed",
+                false,
+                false,
+                Execution::ApprovedNotExecuted,
+            ),
+            (
+                ImageExitUnconfirmed,
+                "launch_failed",
+                false,
+                true,
+                Execution::ApprovedNotExecuted,
+            ),
+            (
+                NotResumed,
+                "launch_failed",
+                false,
+                false,
+                Execution::ApprovedNotExecuted,
+            ),
+            (
+                AlreadyRunnable,
+                "dispatch_outcome_unknown",
+                true,
+                false,
+                Execution::OutcomeUnknown,
+            ),
+            (
+                Unwound,
+                "dispatch_outcome_unknown",
+                true,
+                false,
+                Execution::OutcomeUnknown,
+            ),
+            (
+                NoWindow,
+                "launched_no_window",
+                true,
+                false,
+                Execution::Executed,
+            ),
+        ] {
+            let (planes, desk, storage) = rig();
+            let app = installed_launch_fixture();
+            desk.state().installed.apps = vec![app.clone()];
+            let plane = planes.computer.as_ref().unwrap();
+            let creates = Arc::new(AtomicUsize::new(0));
+            let native = Arc::new(AtomicUsize::new(0));
+            let creates_worker = creates.clone();
+            let native_worker = native.clone();
+            *plane.launch_script.lock().unwrap() = Some(Box::new(move |attempt, evidence| {
+                let (_, cleanup) = attempt.handoff(
+                    || Some(()),
+                    |(), cleanup| {
+                        cleanup.commit()?;
+                        creates_worker.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )?;
+                let ((), cleanup) = cleanup.receive(|_| match case {
+                    Negative => Ok(None),
+                    Disconnected => Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+                    _ => Ok(Some(())),
+                })?;
+                let gate = open_app::daemon_resume_gate(&cleanup, evidence);
+                let finish_cleanup = cleanup.into_cleanup();
+                if matches!(case, ImageRefused | ImageExitUnconfirmed) {
+                    gate.refuse_image();
+                    finish_cleanup(matches!(case, ImageRefused));
+                    return Err(OpenAppError::IdentityMismatch);
+                }
+                let result = gate.resume(&mut || {
+                    native_worker.fetch_add(1, Ordering::SeqCst);
+                    match case {
+                        NotResumed => Err(WindowsResumeFailure::NotResumed),
+                        AlreadyRunnable | Unwound | NoWindow => {
+                            gate.note_possible_resume();
+                            assert!(
+                                !matches!(case, Unwound),
+                                "worker unwound after native success"
+                            );
+                            if matches!(case, AlreadyRunnable) {
+                                Err(WindowsResumeFailure::AlreadyRunnable)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        _ => panic!("a launch refusal reached native resume"),
+                    }
+                });
+                match result {
+                    Some(Ok(())) => Ok(OpenedApp {
+                        pid: 42,
+                        already_running: false,
+                        has_window: false,
+                        frontmost: false,
+                        process_started_ms: 3,
+                        first_window_ms: None,
+                        windows_process_generation: None,
+                    }),
+                    Some(Err(WindowsResumeFailure::AlreadyRunnable)) => {
+                        Err(OpenAppError::ResumeOutcomeUnknown)
+                    }
+                    Some(Err(WindowsResumeFailure::NotResumed)) => {
+                        finish_cleanup(true);
+                        Err(OpenAppError::ResumeFailed)
+                    }
+                    None => Err(gate.resume_refusal()),
+                }
+            }));
+            let (reply, questions) =
+                wire(&planes, "open_app", json!({"target": app.bundle_identity})).await;
+            assert_eq!(questions, 1, "{case:?}: {reply}");
+            assert_eq!(reply["outcome"], outcome, "{case:?}: {reply}");
+            assert_eq!(
+                reply["detail"]["dispatched"], dispatched,
+                "{case:?}: {reply}"
+            );
+            assert_eq!(
+                reply["detail"]["exit_confirmed"].as_bool(),
+                unconfirmed.then_some(false),
+                "{case:?}: {reply}"
+            );
+            assert!(reply.get("launch_note").is_none(), "{case:?}: {reply}");
+            if matches!(case, Unwound | AlreadyRunnable) {
+                assert!(
+                    !reply["remedy"].as_str().unwrap().contains("retry"),
+                    "{reply}"
+                );
+            }
+            assert_eq!(creates.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                native.load(Ordering::SeqCst),
+                usize::from(matches!(
+                    case,
+                    NotResumed | AlreadyRunnable | Unwound | NoWindow
+                ))
+            );
+            assert!(desk.state().opens.is_empty(), "the worker fell back in-job");
+            let card = planes.consent.raised("el_test_1").unwrap();
+            assert_eq!(
+                card.lifecycle.final_report.unwrap().execution,
+                execution,
+                "{case:?}: {reply}"
+            );
+            // A join failure leaves the worker's audit finalization in the
+            // writer queue. A round trip waits for that finalization.
+            plane.audit.request(|_| Ok(())).receive().await.unwrap();
+            let mut journal = serde_json::to_value(storage.load().unwrap()).unwrap();
+            expand_journal_values(&mut journal);
+            let summary = find_summary(&journal, outcome).expect("launch outcome was journaled");
+            assert_eq!(
+                summary["detail"]["dispatched"], dispatched,
+                "{case:?}: {summary}"
+            );
+            assert_eq!(
+                summary["detail"]["exit_confirmed"].as_bool(),
+                unconfirmed.then_some(false),
+                "{case:?}: {summary}"
+            );
+            assert!(
+                !journal.to_string().contains("fixtures"),
+                "an app path reached the journal"
+            );
+        }
+    }
+
+    fn find_summary<'a>(value: &'a Value, outcome: &str) -> Option<&'a Value> {
+        if value["outcome"] == outcome && value["detail"]["dispatched"].is_boolean() {
+            return Some(value);
+        }
+        match value {
+            Value::Array(values) => values.iter().find_map(|child| find_summary(child, outcome)),
+            Value::Object(values) => values
+                .values()
+                .find_map(|child| find_summary(child, outcome)),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_and_incomplete_daemon_launches_do_not_start_the_fake_target() {
+        for (decision, expected) in [("deny", "consent_denied"), ("allow_30m", "launch_failed")] {
+            let (planes, desk, _) = rig();
+            let app = installed_launch_fixture();
+            desk.state().installed.apps = vec![app.clone()];
+            let plane = planes.computer.as_ref().unwrap();
+            if decision == "deny" {
+                *plane.launch_script.lock().unwrap() =
+                    Some(Box::new(|_, _| panic!("launch called after denial")));
+            } else {
+                plane.install_launch_route(crate::registration::LaunchRoute::Refused);
+            }
+            let (reply, questions) = wire_with_decision(
+                &planes,
+                "open_app",
+                json!({"target": app.bundle_identity}),
+                decision,
+            )
+            .await;
+            assert_eq!(questions, 1, "{reply}");
+            assert_eq!(reply["outcome"], expected, "{reply}");
+            assert!(desk.state().opens.is_empty());
+        }
     }
 }
 

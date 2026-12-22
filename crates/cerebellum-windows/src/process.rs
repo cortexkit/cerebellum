@@ -1,5 +1,7 @@
 //! Creation-time and exit observations for browser custody.
 
+use std::io;
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::SYNCHRONIZE,
@@ -45,22 +47,33 @@ pub fn retain_process_for_termination(
 }
 
 impl RetainedProcessHandle {
-    pub fn terminate(&self) -> std::io::Result<()> {
-        // SAFETY: This is the live retained handle, not a process ID or pseudo-handle.
-        if unsafe { TerminateProcess(self.raw_handle(), 1) } == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+    pub fn terminate(&self) -> io::Result<()> {
+        terminate(self.as_handle())
     }
 
-    pub fn wait_for_exit_signal(&self, timeout_ms: u32) -> std::io::Result<bool> {
-        // SAFETY: The process handle stays live until the wait returns.
-        match unsafe { WaitForSingleObject(self.raw_handle(), timeout_ms) } {
-            WAIT_OBJECT_0 => Ok(true),
-            WAIT_TIMEOUT => Ok(false),
-            _ => Err(std::io::Error::last_os_error()),
-        }
+    pub fn wait_for_exit_signal(&self, timeout_ms: u32) -> io::Result<bool> {
+        wait_for_exit_signal(self.as_handle(), timeout_ms)
+    }
+}
+
+pub(crate) fn terminate(process: BorrowedHandle<'_>) -> io::Result<()> {
+    // SAFETY: The process handle stays live until TerminateProcess returns.
+    if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn wait_for_exit_signal(
+    process: BorrowedHandle<'_>,
+    timeout_ms: u32,
+) -> io::Result<bool> {
+    // SAFETY: The process handle stays live until the wait returns.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), timeout_ms) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
