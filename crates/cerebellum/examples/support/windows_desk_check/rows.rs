@@ -15,8 +15,8 @@ use cerebellum_windows::{
 };
 use std::{process::Command, sync::OnceLock};
 
-const CLASSIC: &str = "Character Map";
-const FIXTURE: &str = "Win32 fixture";
+pub(super) const CLASSIC: &str = "Character Map";
+pub(super) const FIXTURE: &str = "Win32 fixture";
 const INVENTORY_WARMUP_BOUND: Duration = Duration::from_secs(30);
 const EDGE_FOCUS_BOUND: Duration = Duration::from_secs(2);
 const EDGE_OPERATOR_FOCUS_BOUND: Duration = Duration::from_secs(90);
@@ -66,7 +66,7 @@ fn system_program(relative: &str) -> Result<PathBuf> {
 }
 
 #[derive(Default)]
-struct Launched(Option<launch_trace::Child>);
+pub(super) struct Launched(pub(super) Option<launch_trace::Child>);
 
 impl Drop for Launched {
     fn drop(&mut self) {
@@ -345,7 +345,7 @@ async fn edge_identity(run: &mut Run, child: &mut Process) -> Result<Option<Proc
     record_identity_result(run, "Edge", pid, evidence)
 }
 
-async fn owned_windows(
+pub(super) async fn owned_windows(
     child: &mut Process,
     count: usize,
 ) -> Result<Vec<cerebellum_windows::WindowIdentityFacts>> {
@@ -1076,7 +1076,7 @@ async fn stale_actions(
     Ok(())
 }
 
-fn image_evidence(probe: &Probe, reply: &Value) -> Option<(u32, String)> {
+pub(super) fn image_evidence(probe: &Probe, reply: &Value) -> Option<(u32, String)> {
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
     let hwnd = probe
@@ -1170,7 +1170,7 @@ async fn capture(
     Ok(())
 }
 
-async fn establish_cover_foreground(
+pub(super) async fn establish_cover_foreground(
     child: &mut Process,
     target: u32,
     cover: &mut Process,
