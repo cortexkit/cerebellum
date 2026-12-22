@@ -61,9 +61,14 @@ pub fn is_label(text: &str) -> bool {
     text.len() <= MAX_LABEL_BYTES
         && !text.contains(breaks_line)
         && text.trim() == text
-        && !text
-            .chars()
-            .all(|c| c.is_whitespace() || breaks_line(c) || is_invisible(c))
+        && shows_something(text)
+}
+
+/// Whether anything of `text` can be seen.
+pub(crate) fn shows_something(text: &str) -> bool {
+    !text
+        .chars()
+        .all(|c| c.is_whitespace() || breaks_line(c) || is_invisible(c))
 }
 
 /// Whether `text` can be offered as an address the person picks. Besides being

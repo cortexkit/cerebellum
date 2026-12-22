@@ -5,7 +5,7 @@ use std::{
 
 use serde_json::{Map, Value};
 
-use crate::{canonical::canonical_grant_origin, Token};
+use crate::{canonical::canonical_grant_origin, label::shows_something, Token};
 
 use super::{
     invalid, pointer, schema, valid_namespace, OperationSchemas, PackageError, PackageReason::*,
@@ -298,7 +298,13 @@ fn unique_strings<'a>(
 }
 
 fn title<'a>(value: &'a Value, field: &str) -> Result<&'a str, PackageError> {
-    text(value, field, 80, |s| s.chars().count())
+    let title = text(value, field, 80, |s| s.chars().count())?;
+    // The person decides by titles, so none may look empty. An invisible
+    // character inside a visible title is fine: many emoji carry one.
+    if title.trim() != title || !shows_something(title) {
+        return Err(invalid(field, TextControl));
+    }
+    Ok(title)
 }
 
 fn text<'a>(

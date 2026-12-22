@@ -345,6 +345,36 @@ fn members_and_operation_shape_report_exact_pointers() {
 }
 
 #[test]
+fn a_title_that_looks_empty_or_padded_is_refused() {
+    for (pointer, title) in ["/title", "/operations/0/title", "/reach/apps/0/title"]
+        .into_iter()
+        .flat_map(|pointer| {
+            [
+                " ",
+                "\u{a0}",
+                "\u{3164}",
+                "\u{2800} \u{fe0f}",
+                " Sample",
+                "Sample\u{3000}",
+            ]
+            .map(|title| (pointer, title))
+        })
+    {
+        let mut value = manifest();
+        *value.pointer_mut(pointer).unwrap() = json!(title);
+        refused(parse(&value), pointer, TextControl);
+    }
+    let mut value = manifest();
+    value["title"] = json!("");
+    refused(parse(&value), "/title", LengthOutOfRange);
+    // Invisible characters inside a visible title stay allowed.
+    for title in ["\u{26a0}\u{fe0f} Alerts", "Two\u{a0}words", "\u{fe0f}A"] {
+        value["title"] = json!(title);
+        parse(&value).unwrap();
+    }
+}
+
+#[test]
 fn text_rejects_cc_and_cf_and_counts_the_right_units() {
     let mut value = manifest();
     for c in [
