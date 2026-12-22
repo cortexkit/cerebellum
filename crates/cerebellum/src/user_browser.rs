@@ -1533,7 +1533,7 @@ fn decode_invocation(
                         reply["detail"][key] = json!(word);
                     }
                 }
-                // Extension copies before revision 39 sent "read again" for
+                // Older copies of the extension sent "read again" for
                 // every refusal without a remedy, which tells an agent nothing.
                 let remedy = detail["remedy"]
                     .as_str()

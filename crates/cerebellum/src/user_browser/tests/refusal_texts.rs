@@ -40,7 +40,7 @@ fn told(reply: &Value) -> String {
 
 #[test]
 fn an_extension_refusal_is_worded_by_its_reason_in_text_and_in_the_reply() {
-    // Copies before revision 39 send a remedy that says nothing.
+    // Older copies of the extension send a remedy that says nothing.
     for detail in [
         json!({"reason":"element_intercepted"}),
         json!({"reason":"element_intercepted","remedy":"read again"}),

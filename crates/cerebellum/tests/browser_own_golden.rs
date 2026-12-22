@@ -337,7 +337,8 @@ fn with_golden_snapshot_id(reply: Vec<u8>, golden: &str) -> Vec<u8> {
     serde_json::to_vec(&value).unwrap()
 }
 
-/// What the pre-user build told a caller about a wrong argument. That sentence
+/// What the build that recorded the goldens, before the person's browser was
+/// served, told a caller about a wrong argument. That sentence
 /// named fields of the reply instead of saying what to correct, and was
 /// reworded since. Put it back, so the comparison still covers every byte that
 /// serving the person's browser could have changed.

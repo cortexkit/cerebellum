@@ -94,7 +94,6 @@ const WORDED_ELSEWHERE: &[(&str, &str)] = &[
         "plain::wait_reason_words",
     ),
     ("fronted", "a journal row, never a reply"),
-    ("restart", "a journal row, never a reply"),
     (
         "would_revoke",
         "an answer to the person's own settings, not to an agent",
@@ -362,12 +361,14 @@ fn every_refusal_reason_has_its_own_remedy_or_a_text() {
         "only {} codes were found, so the scan reads too little",
         found.len()
     );
-    for (code, place) in WORDED_ELSEWHERE {
-        assert!(
-            found.contains_key(*code),
-            "{code} ({place}) isn't sent any more; remove it from WORDED_ELSEWHERE"
-        );
-    }
+    let gone: Vec<_> = WORDED_ELSEWHERE
+        .iter()
+        .filter(|(code, _)| !found.contains_key(*code))
+        .collect();
+    assert!(
+        gone.is_empty(),
+        "these codes aren't sent any more; remove them from WORDED_ELSEWHERE: {gone:?}"
+    );
 }
 
 /// A new code is seen in every form the sources write one in, and one that
