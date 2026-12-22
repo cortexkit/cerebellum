@@ -6,8 +6,8 @@ use crate::changes::{
         validate, Access, Destination, DueKind, EventFacts, EventProjection, EventRole,
         GrantGeneration,
         KnownBool::{No, Unknown, Yes},
-        LinkedContacts, NoteFacts, PlaceResolution, ReminderFacts, ResolvedPlaceKind, SpanKind,
-        Subject, TargetDetails, TargetFacts, TargetStore, ValidatedTarget,
+        LinkedContacts, NoteFacts, PlaceResolution, ReminderFacts, ResolvedPlaceKind, Sharing,
+        SpanKind, Subject, TargetDetails, TargetFacts, TargetStore, ValidatedTarget,
     },
     Ability, Change, Refuse,
 };
@@ -143,6 +143,40 @@ fn write_gates_refuse_before_a_matching_rule_can_authorize() {
 }
 
 #[test]
+fn unknown_place_access_is_allowed_only_for_contacts() {
+    for (request, ability) in [
+        (COMPLETE, Ability::Reminders),
+        (EVENT_TITLE, Ability::Calendar),
+        (NOTE_TITLE, Ability::Notes),
+    ] {
+        let change = request.decode();
+        let mut facts = existing(ability);
+        valid(&change, &facts);
+        resolved_mut(&mut facts, change.place()).access = Access::Unknown;
+        refuses(&change, &facts, Refuse::Place);
+    }
+
+    for request_place in [GROUP, ACCOUNT] {
+        let input = format!(
+            r#"{{"group":"{request_place}","id":"I","revision":"R","fields":{{"given_name":"A"}}}}"#
+        );
+        let change = decode(CONTACTS, "contacts.edit", input.as_bytes()).unwrap();
+        let mut facts = facts_for(&change);
+        for id in standing_places(&change) {
+            resolved_mut(&mut facts, id).access = Access::Unknown;
+        }
+        valid(&change, &facts);
+
+        if request_place == GROUP {
+            resolved_mut(&mut facts, ACCOUNT).access = Access::ReadOnly;
+            refuses(&change, &facts, Refuse::Membership);
+        }
+        resolved_mut(&mut facts, request_place).access = Access::ReadOnly;
+        refuses(&change, &facts, Refuse::Place);
+    }
+}
+
+#[test]
 fn removing_authority_refuses_both_finalizers_even_for_a_create_without_a_read() {
     for (request, ability, create) in [
         (COMPLETE, Ability::Reminders, false),
@@ -240,7 +274,6 @@ fn every_existing_operation_requires_a_scoped_current_and_complete_read() {
         (Refuse::IncompleteTarget, |f| {
             fresh_mut(f).complete = Unknown
         }),
-        (Refuse::Sharing, |f| resolved_mut(f, "L").sharing = None),
     ];
     for (request, ability) in all_existing() {
         let change = request.decode();
@@ -552,7 +585,7 @@ fn account_versus_group_membership_matrix() {
 }
 
 #[test]
-fn every_affected_contact_place_needs_verified_sharing() {
+fn every_affected_contact_place_binds_unknown_sharing() {
     let change = CONTACT_EDIT.decode();
     for affected in [ACCOUNT, GROUP, SECOND_GROUP] {
         let mut facts = existing(Ability::Contacts);
@@ -566,8 +599,11 @@ fn every_affected_contact_place_needs_verified_sharing() {
             .insert(SECOND_GROUP.into());
         contact_mut(&mut facts).location = Some(location(&[GROUP, SECOND_GROUP]));
         valid(&change, &facts);
-        resolved_mut(&mut facts, affected).sharing = None;
-        refuses(&change, &facts, Refuse::Sharing);
+        resolved_mut(&mut facts, affected).sharing = Sharing::Unknown;
+        assert!(matches!(
+            valid(&change, &facts).sharing().get(affected),
+            Some(Sharing::Unknown)
+        ));
     }
     let mut facts = existing(Ability::Contacts);
     facts
@@ -579,6 +615,7 @@ fn every_affected_contact_place_needs_verified_sharing() {
         .unwrap()
         .insert(SECOND_GROUP.into());
     contact_mut(&mut facts).location = Some(location(&[GROUP, SECOND_GROUP]));
+    resolved_mut(&mut facts, SECOND_GROUP).access = Access::Unknown;
     valid(&change, &facts);
     resolved_mut(&mut facts, SECOND_GROUP).access = Access::ReadOnly;
     refuses(&change, &facts, Refuse::Membership);
@@ -648,8 +685,11 @@ fn contact_create_binds_exactly_the_destination_memberships_and_owner_sharing() 
                 .collect::<Vec<_>>(),
             expected
         );
-        resolved_mut(&mut facts, ACCOUNT).sharing = None;
-        refuses(&change, &facts, Refuse::Sharing);
+        resolved_mut(&mut facts, ACCOUNT).sharing = Sharing::Unknown;
+        assert!(matches!(
+            valid(&change, &facts).sharing().get(ACCOUNT),
+            Some(Sharing::Unknown)
+        ));
 
         for (owner, projected) in [
             (Some(ACCOUNT.into()), None),

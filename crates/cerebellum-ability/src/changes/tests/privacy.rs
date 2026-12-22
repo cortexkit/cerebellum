@@ -8,7 +8,7 @@ use crate::changes::{
         decide, CardAnswer, Choice, Decision, Outcome, Provenance, RuleLookup, SaveExpectation,
     },
     decode,
-    target::{KnownBool, VerifiedSharing},
+    target::{KnownBool, Sharing, VerifiedSharing},
     Ability, DecodeError, Refuse,
 };
 
@@ -150,7 +150,7 @@ fn private_contact_entries_and_trusted_identities_do_not_escape_policy_debug() {
     for id in [PLACE, owner] {
         let place = resolved_mut(&mut facts, id);
         place.source = "PRIVATE_SYNTHETIC_SOURCE".into();
-        place.sharing = Some(VerifiedSharing {
+        place.sharing = Sharing::VerifiedShared(VerifiedSharing {
             identity: "PRIVATE_SYNTHETIC_SHARE_IDENTITY".into(),
             revision: "PRIVATE_SYNTHETIC_SHARE_REVISION".into(),
         });

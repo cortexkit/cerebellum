@@ -4,10 +4,12 @@
 
 use std::fmt;
 
-use super::target::{self, Caller, GrantGeneration, SharingBinding, TargetFacts, ValidatedTarget};
+use super::target::{
+    self, Caller, GrantGeneration, Sharing, SharingBinding, TargetFacts, ValidatedTarget,
+};
 use super::{Ability, Change, Operation, Refuse};
 
-/// Exact standing rule scope. It includes no item, revision or change data.
+/// Exact standing rule scope. It includes no item identity, item revision or change data.
 #[derive(Clone, Eq, PartialEq)]
 pub struct RuleKey {
     caller: Caller,
@@ -162,6 +164,34 @@ pub enum Decision {
         pending: Pending,
     },
     Refuse(Refuse),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CardSharing {
+    KnownShared,
+    MayBeShared,
+    KnownPrivate,
+}
+
+impl Decision {
+    /// Sharing disclosure for the change card, including a change covered by a
+    /// standing rule. Any affected shared place makes the change known shared;
+    /// it is known private only if every affected place is verified private.
+    pub fn card_sharing(&self) -> Option<CardSharing> {
+        let pending = match self {
+            Self::AskOnce { pending, .. } | Self::AllowedByStandingRule { pending } => pending,
+            Self::Refuse(_) => return None,
+        };
+        let mut sharing = CardSharing::KnownPrivate;
+        for place in pending.target.sharing().values() {
+            match place {
+                Sharing::VerifiedShared(_) => return Some(CardSharing::KnownShared),
+                Sharing::Unknown => sharing = CardSharing::MayBeShared,
+                Sharing::VerifiedPrivate(_) => {}
+            }
+        }
+        Some(sharing)
+    }
 }
 
 enum Prompt {
@@ -419,11 +449,11 @@ mod tests {
         }
     }
 
-    fn sharing() -> VerifiedSharing {
-        VerifiedSharing {
+    fn sharing() -> Sharing {
+        Sharing::VerifiedPrivate(VerifiedSharing {
             identity: "private-folder".into(),
             revision: "first-sharing-revision".into(),
-        }
+        })
     }
 
     fn facts(change: &Change) -> TargetFacts {
@@ -471,7 +501,7 @@ mod tests {
                     source: "notes-account".into(),
                     kind: ResolvedPlaceKind::Folder,
                     access: Access::Write,
-                    sharing: Some(sharing()),
+                    sharing: sharing(),
                 }),
             }]),
             subject,

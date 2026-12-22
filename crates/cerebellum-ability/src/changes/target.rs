@@ -53,10 +53,20 @@ pub enum ResolvedPlaceKind {
     Unknown,
 }
 
+/// A host-verified sharing identity and revision. Both must be nonblank so
+/// that a prior approval cannot match an unversioned sharing claim.
 #[derive(Clone, Eq, PartialEq)]
 pub struct VerifiedSharing {
     pub identity: String,
     pub revision: String,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum Sharing {
+    VerifiedShared(VerifiedSharing),
+    VerifiedPrivate(VerifiedSharing),
+    /// Lack of sharing information does not establish that a place is private.
+    Unknown,
 }
 
 pub struct ResolvedPlace {
@@ -65,7 +75,7 @@ pub struct ResolvedPlace {
     pub source: String,
     pub kind: ResolvedPlaceKind,
     pub access: Access,
-    pub sharing: Option<VerifiedSharing>,
+    pub sharing: Sharing,
 }
 
 pub enum PlaceResolution {
@@ -159,7 +169,7 @@ pub struct ContactNames {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkedContacts {
-    /// Every linked contact is in picked, writable places. The supplier must
+    /// Every linked contact is within the grant's place scope. The supplier must
     /// report the owning account and the complete affected membership set,
     /// including memberships of linked records. The complete item revision must
     /// bind the actual identities and revisions of the affected records. If
@@ -270,7 +280,7 @@ pub struct TargetFacts {
 }
 
 /// Exact per-place sharing binding, ordered by stable place id.
-pub type SharingBinding = BTreeMap<String, VerifiedSharing>;
+pub type SharingBinding = BTreeMap<String, Sharing>;
 
 #[derive(Eq, PartialEq)]
 struct BoundPlace {
@@ -350,11 +360,14 @@ pub fn validate(change: &Change, facts: &TargetFacts) -> Result<ValidatedTarget,
     let mut affected_places = BTreeMap::new();
     let mut sharing = BTreeMap::new();
     let mut bind = |id: &str, place: &ResolvedPlace| {
-        let verified = place
-            .sharing
-            .as_ref()
-            .filter(|s| present(&s.identity) && present(&s.revision))
-            .ok_or(Refuse::Sharing)?;
+        match &place.sharing {
+            Sharing::VerifiedShared(fact) | Sharing::VerifiedPrivate(fact)
+                if !present(&fact.identity) || !present(&fact.revision) =>
+            {
+                return Err(Refuse::Sharing);
+            }
+            _ => {}
+        }
         affected_places.insert(
             id.to_owned(),
             BoundPlace {
@@ -363,7 +376,7 @@ pub fn validate(change: &Change, facts: &TargetFacts) -> Result<ValidatedTarget,
                 access: place.access,
             },
         );
-        sharing.insert(id.to_owned(), verified.clone());
+        sharing.insert(id.to_owned(), place.sharing.clone());
         Ok(())
     };
     bind(change.place(), request)?;
@@ -374,9 +387,9 @@ pub fn validate(change: &Change, facts: &TargetFacts) -> Result<ValidatedTarget,
             Refuse::Membership
         };
         let owner = resolve(places, &location.owning_account, code)?;
-        // The owning account is affected even for a group request. It must be
-        // writable and have verified sharing, but does not have to be picked.
-        if owner.kind != ResolvedPlaceKind::ContactAccount || owner.access != Access::Write {
+        // A group change also affects the owning account, even though the
+        // account itself does not have to be picked.
+        if owner.kind != ResolvedPlaceKind::ContactAccount || !permits_write(owner) {
             return Err(code);
         }
         bind(&location.owning_account, owner)?;
@@ -453,7 +466,19 @@ fn resolve<'a>(
 }
 
 fn can_write(picks: &BTreeSet<String>, id: &str, place: &ResolvedPlace) -> bool {
-    place.access == Access::Write && picks.contains(id)
+    picks.contains(id) && permits_write(place)
+}
+
+fn permits_write(place: &ResolvedPlace) -> bool {
+    // Contacts cannot confirm writability in advance; it rejects a save to a read-only place.
+    matches!(
+        (place.kind, place.access),
+        (_, Access::Write)
+            | (
+                ResolvedPlaceKind::ContactAccount | ResolvedPlaceKind::ContactGroup,
+                Access::Unknown
+            )
+    )
 }
 
 fn check_destination<'a>(
@@ -702,7 +727,7 @@ mod tests {
                 source: format!("source-{id}"),
                 kind,
                 access: Access::Write,
-                sharing: Some(VerifiedSharing {
+                sharing: Sharing::VerifiedShared(VerifiedSharing {
                     identity: format!("sharing-{id}"),
                     revision: "s0".into(),
                 }),
@@ -827,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn requires_a_unique_picked_writable_resolved_place_and_known_sharing() {
+    fn requires_a_unique_picked_writable_resolved_place() {
         let change = request(List, "reminders.complete", "");
         let good = || existing(&change, List, reminder(No, DueKind::None));
         let failures: &[fn(&mut TargetFacts)] = &[
@@ -857,16 +882,22 @@ mod tests {
             fail(&mut facts);
             refused(&change, &facts, Refuse::Place);
         }
-        let mut facts = good();
-        resolved(&mut facts, "P")
-            .sharing
-            .as_mut()
-            .unwrap()
-            .identity
-            .clear();
-        refused(&change, &facts, Refuse::Sharing);
-        resolved(&mut facts, "P").sharing = None;
-        refused(&change, &facts, Refuse::Sharing);
+    }
+
+    #[test]
+    fn verified_sharing_requires_both_identity_and_revision() {
+        let change = request(List, "reminders.complete", "");
+        let mut facts = existing(&change, List, reminder(No, DueKind::None));
+        for claim in [Sharing::VerifiedShared, Sharing::VerifiedPrivate] {
+            for (identity, revision) in [("", "s0"), ("share", ""), (" \t", "s0"), ("share", " \t")]
+            {
+                resolved(&mut facts, "P").sharing = claim(VerifiedSharing {
+                    identity: identity.into(),
+                    revision: revision.into(),
+                });
+                refused(&change, &facts, Refuse::Sharing);
+            }
+        }
     }
 
     #[test]
@@ -1285,10 +1316,15 @@ mod tests {
         for id in ["A", "P", "Q"] {
             let mut changed = contact_setup(&change, ContactGroup, &["P", "Q"]);
             let place = resolved(&mut changed, id);
-            place.sharing.as_mut().unwrap().revision = "s1".into();
+            let Sharing::VerifiedShared(sharing) = &mut place.sharing else {
+                panic!("expected a verified shared place");
+            };
+            sharing.revision = "s1".into();
             assert!(validate(&change, &changed).unwrap() != bound);
-            resolved(&mut changed, id).sharing = None;
-            refused(&change, &changed, Refuse::Sharing);
+            resolved(&mut changed, id).sharing = Sharing::Unknown;
+            let unknown = validate(&change, &changed).unwrap();
+            assert!(matches!(unknown.sharing().get(id), Some(Sharing::Unknown)));
+            assert!(unknown != bound);
         }
     }
 
@@ -1361,8 +1397,8 @@ mod tests {
             facts.grant.as_mut().unwrap().write_opt_in = No;
             refused(&change, &facts, Refuse::Grant);
             facts.grant.as_mut().unwrap().write_opt_in = Yes;
-            resolved(&mut facts, "P").sharing = None;
-            refused(&change, &facts, Refuse::Sharing);
+            resolved(&mut facts, "P").sharing = Sharing::Unknown;
+            assert!(validate(&change, &facts).is_ok());
         }
     }
 
@@ -1408,7 +1444,7 @@ mod tests {
     }
 
     #[test]
-    fn contact_creation_checks_projection_and_needs_sharing_for_an_unpicked_owner() {
+    fn contact_creation_checks_projection_and_binds_an_unpicked_owner() {
         for (kind, memberships) in [(ContactGroup, &["P"][..]), (ContactAccount, &[][..])] {
             let change = request(
                 kind,
@@ -1438,8 +1474,9 @@ mod tests {
                 if kind == ContactGroup { 2 } else { 1 }
             );
             assert!(validated.sharing().contains_key("A"));
-            resolved(&mut facts, "A").sharing = None;
-            refused(&change, &facts, Refuse::Sharing);
+            resolved(&mut facts, "A").sharing = Sharing::Unknown;
+            let unknown = validate(&change, &facts).unwrap();
+            assert!(matches!(unknown.sharing().get("A"), Some(Sharing::Unknown)));
             for facts in [
                 snapshot(Some("A"), None),
                 snapshot(None, Some(location("A", memberships))),
@@ -1459,11 +1496,7 @@ mod tests {
         }
     }
 
-    fn assert_unpicked_owner_must_be_writable(
-        change: &Change,
-        mut facts: TargetFacts,
-        code: Refuse,
-    ) {
+    fn assert_unpicked_owner_access(change: &Change, mut facts: TargetFacts, code: Refuse) {
         let picks = facts
             .grant
             .as_ref()
@@ -1473,19 +1506,14 @@ mod tests {
             .unwrap();
         assert!(!picks.contains("A"));
         assert!(validate(change, &facts).is_ok());
-        for access in [Access::ReadOnly, Access::Unknown] {
-            resolved(&mut facts, "A").access = access;
-            assert_eq!(
-                validate(change, &facts).err(),
-                Some(code),
-                "{:?} with owner access {access:?}",
-                change.operation(),
-            );
-        }
+        resolved(&mut facts, "A").access = Access::Unknown;
+        assert!(validate(change, &facts).is_ok());
+        resolved(&mut facts, "A").access = Access::ReadOnly;
+        refused(change, &facts, code);
     }
 
     #[test]
-    fn group_contact_owner_must_be_writable_for_create() {
+    fn group_contact_owner_cannot_be_read_only_for_create() {
         let change = request(
             ContactGroup,
             "contacts.create",
@@ -1500,18 +1528,18 @@ mod tests {
             }),
         );
         places(&mut facts).push(place("A", ContactAccount));
-        assert_unpicked_owner_must_be_writable(&change, facts, Refuse::Projection);
+        assert_unpicked_owner_access(&change, facts, Refuse::Projection);
     }
 
     #[test]
-    fn group_contact_owner_must_be_writable_for_edit_and_delete() {
+    fn group_contact_owner_cannot_be_read_only_for_edit_and_delete() {
         for (action, members) in [
             ("contacts.edit", r#", "fields":{"given_name":"A"}"#),
             ("contacts.delete", ""),
         ] {
             let change = request(ContactGroup, action, members);
             let facts = contact_setup(&change, ContactGroup, &["P"]);
-            assert_unpicked_owner_must_be_writable(&change, facts, Refuse::Membership);
+            assert_unpicked_owner_access(&change, facts, Refuse::Membership);
         }
     }
 }

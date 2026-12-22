@@ -5,7 +5,10 @@ use crate::changes::{
         RuleLookup, RuleRow,
     },
     decode,
-    target::{GrantGeneration, KnownBool, LinkedContacts, TargetDetails, TargetFacts, TargetStore},
+    target::{
+        GrantGeneration, KnownBool, LinkedContacts, Sharing, TargetDetails, TargetFacts,
+        TargetStore,
+    },
     Change, Refuse,
 };
 
@@ -236,7 +239,9 @@ fn either_sharing_component_of_either_affected_place_is_bound_on_both_paths() {
     for id in [GROUP, ACCOUNT] {
         for change_identity in [true, false] {
             let mut fresh = facts_for(&candidate);
-            let sharing = resolved_mut(&mut fresh, id).sharing.as_mut().unwrap();
+            let Sharing::VerifiedShared(sharing) = &mut resolved_mut(&mut fresh, id).sharing else {
+                panic!("expected a verified shared place");
+            };
             if change_identity {
                 sharing.identity = "new-sharing-identity".into();
             } else {

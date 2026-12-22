@@ -103,7 +103,7 @@ pub enum DecodeError {
 pub enum Refuse {
     /// Missing, disabled, stale, or mismatched write grant or caller identity.
     Grant,
-    /// The request place cannot be uniquely resolved as a picked writable place.
+    /// The request place cannot be uniquely resolved as a picked place that permits writes.
     /// This also covers an unavailable target store.
     Place,
     /// The authorized read or fresh item does not match the request and its scope.
@@ -123,7 +123,7 @@ pub enum Refuse {
     PostalFacts,
     /// The destination's projected create result is unknown or differs from the required result.
     Projection,
-    /// Sharing identity or revision is not verified for an affected place.
+    /// A verified sharing claim for an affected place lacks an identity or revision.
     Sharing,
     Ambiguous,
     LookupChanged,

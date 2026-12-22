@@ -7,6 +7,7 @@ mod pairs;
 mod policy;
 mod postal;
 mod privacy;
+mod sharing;
 mod targets;
 
 const REMINDERS: &str = "@cortexkit/ability-reminders";

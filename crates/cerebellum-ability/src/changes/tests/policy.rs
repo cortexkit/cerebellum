@@ -6,7 +6,7 @@ use crate::{
             RuleVersion, SaveExpectation,
         },
         decode,
-        target::{GrantGeneration, KnownBool, TargetFacts, VerifiedSharing},
+        target::{GrantGeneration, KnownBool, Sharing, TargetFacts},
         Ability, Operation, Refuse,
     },
     items::Container,
@@ -89,9 +89,14 @@ fn standing_lookup_compares_every_key_dimension_independently() {
             Action => action = Operation::ContactsCreate,
             Place => place = SECOND_GROUP.into(),
             Generation => generation = GrantGeneration(generation.0 + 1),
-            SharingIdentity(id) => sharing.get_mut(id).unwrap().identity = "another-share".into(),
-            SharingRevision(id) => {
-                sharing.get_mut(id).unwrap().revision = "another-share-rev".into()
+            SharingIdentity(id) | SharingRevision(id) => {
+                let Sharing::VerifiedShared(fact) = sharing.get_mut(id).unwrap() else {
+                    panic!("expected a verified shared place");
+                };
+                match dimension {
+                    SharingIdentity(_) => fact.identity = "another-share".into(),
+                    _ => fact.revision = "another-share-rev".into(),
+                }
             }
             MissingSharing(id) => assert!(sharing.remove(id).is_some()),
         }
@@ -252,10 +257,10 @@ fn same_display_label_in_two_accounts_does_not_share_approval() {
 fn a_private_place_becoming_shared_between_invocations_requires_a_new_card() {
     let candidate = COMPLETE.decode();
     let mut facts = facts_for(&candidate);
-    resolved_mut(&mut facts, "L").sharing = Some(VerifiedSharing {
-        identity: "private".into(),
-        revision: "first-revision".into(),
-    });
+    let Sharing::VerifiedShared(sharing) = resolved_mut(&mut facts, "L").sharing.clone() else {
+        panic!("expected a verified shared place");
+    };
+    resolved_mut(&mut facts, "L").sharing = Sharing::VerifiedPrivate(sharing.clone());
     let rows = [row(&candidate, &facts, &["L"])];
     assert_standing(
         standing(decide(
@@ -274,10 +279,7 @@ fn a_private_place_becoming_shared_between_invocations_requires_a_new_card() {
         VERSION,
     );
 
-    resolved_mut(&mut facts, "L").sharing = Some(VerifiedSharing {
-        identity: "shared-household".into(),
-        revision: "next-revision".into(),
-    });
+    resolved_mut(&mut facts, "L").sharing = Sharing::VerifiedShared(sharing);
     let pending = prompted(
         decide(
             COMPLETE.decode(),

@@ -10,7 +10,7 @@ use crate::changes::{
         GrantGeneration,
         KnownBool::{No, Yes},
         LinkedContacts, NoteFacts, PlaceFact, PlaceResolution, PostalFacts, ReminderFacts,
-        ResolvedPlace, ResolvedPlaceKind, SpanKind, Subject, TargetDetails, TargetFacts,
+        ResolvedPlace, ResolvedPlaceKind, Sharing, SpanKind, Subject, TargetDetails, TargetFacts,
         TargetStore, VerifiedSharing, WriteGrant,
     },
     Ability, Change, Refuse,
@@ -38,7 +38,7 @@ pub(super) fn place(id: &str, kind: ResolvedPlaceKind) -> PlaceFact {
             source: "synthetic-source".into(),
             kind,
             access: Access::Write,
-            sharing: Some(VerifiedSharing {
+            sharing: Sharing::VerifiedShared(VerifiedSharing {
                 identity: format!("sharing-{id}"),
                 revision: "share-rev-1".into(),
             }),
@@ -240,7 +240,7 @@ pub(super) fn row(change: &Change, facts: &TargetFacts, ids: &[&str]) -> RuleRow
             let PlaceResolution::Unique(resolved) = &place.resolution else {
                 panic!("expected a unique place")
             };
-            (id.into(), resolved.sharing.clone().unwrap())
+            (id.into(), resolved.sharing.clone())
         })
         .collect();
     RuleRow {

@@ -3,7 +3,7 @@ use crate::changes::{
     approval::{
         decide, Choice, Decision, Outcome, RuleLookup, RuleRow, RuleVersion, SaveExpectation,
     },
-    target::{KnownBool, TargetDetails, TargetFacts, TargetStore},
+    target::{KnownBool, Sharing, TargetDetails, TargetFacts, TargetStore, VerifiedSharing},
     Refuse,
 };
 
@@ -201,7 +201,11 @@ fn every_delete_ignores_matching_rules_and_store_availability() {
         .filter(|request| request.1.ends_with(".delete"))
     {
         let change = request.decode();
-        assert_always_confirm(request, &facts_for(&change), &standing_places(&change));
+        assert_always_confirm_for_each_sharing_state(
+            request,
+            &mut facts_for(&change),
+            &standing_places(&change),
+        );
     }
 }
 
@@ -217,7 +221,28 @@ fn organizer_events_with_invitees_ignore_matching_rules_and_store_availability()
             panic!("expected event facts");
         };
         event.invitees = KnownBool::Yes;
-        assert_always_confirm(request, &facts, &[change.place()]);
+        assert_always_confirm_for_each_sharing_state(request, &mut facts, &[change.place()]);
+    }
+}
+
+fn assert_always_confirm_for_each_sharing_state(
+    request: Request,
+    facts: &mut TargetFacts,
+    places: &[&str],
+) {
+    let fact = VerifiedSharing {
+        identity: "s0".into(),
+        revision: "r0".into(),
+    };
+    for sharing in [
+        Sharing::VerifiedShared(fact.clone()),
+        Sharing::VerifiedPrivate(fact),
+        Sharing::Unknown,
+    ] {
+        for id in places {
+            resolved_mut(facts, id).sharing = sharing.clone();
+        }
+        assert_always_confirm(request, facts, places);
     }
 }
 
