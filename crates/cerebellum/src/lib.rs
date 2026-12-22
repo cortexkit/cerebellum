@@ -1981,7 +1981,9 @@ pub async fn run_entry() -> Result<(), ModuleError> {
         ModuleError::Message("an absolute module data home is required for startup".into())
     })?;
     module_liveness::hold_until_exit(&data_home)?;
-    #[cfg(target_os = "macos")]
+    // Without the review key nothing here sends Mail an event, so keep the
+    // events closed as well.
+    #[cfg(all(target_os = "macos", app_commands_reviewed))]
     cerebellum_macos::apple_mail::open_events_for_module();
     record_private_state_tightening();
     record_engram_catalog_write();

@@ -6,7 +6,8 @@ scratch=$(mktemp -d)
 scratch=$(cd "$scratch" && pwd -P)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
-unset CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
+unset CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION \
+  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
 
 # Use the real build script in a small Cargo workspace so this checks Cargo's
 # cached build-script output, not just a fresh invocation of its stale check.
@@ -363,6 +364,53 @@ for flag in assume-unchanged skip-worktree; do
 done
 paired_build
 
+# The Mail commands key covers the same paths. Its review can be a later one
+# than that of the readers and picture-text keys bound in the same build.
+commands_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
+commands="macos-app-commands-review/v1@$bound_tip"
+commands_build() {
+  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="$commands" paired_build
+}
+commands_build
+for unreviewed in app-commands-ci desk-check-only/fixture; do
+  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="$unreviewed" \
+    CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION="$picture" reader_build
+  commands="$unreviewed" expect_refused "Mail key $unreviewed in a release build" \
+    'must not be used in a release build' commands_build
+done
+for malformed in x "macos-app-commands-review/v2@$bound_tip" "$bound_tip" "$commands "; do
+  commands="$malformed" expect_refused "Mail key '$malformed'" \
+    "$commands_key: must have the form" commands_build
+done
+commands="macos-app-commands-review/v1@$unknown" expect_refused 'unknown Mail review revision' \
+  'names an unknown or ambiguous commit' commands_build
+commands="macos-app-commands-review/v1@$descendant" expect_refused 'non-ancestor Mail review revision' \
+  'is not an ancestor of the commit being built' commands_build
+
+commands_anchor='# The app commands binding line goes directly below this line.'
+awk -v a="$commands_anchor" -v c="$commands" '
+  {print}
+  $0 == a { print "export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=" c }
+' "$release_script" > "$scratch/commands-script"
+cat "$scratch/commands-script" > "$release_script"
+grep -Fqx -- "export $commands_key=$commands" "$release_script"
+git add "$release_script"
+git commit -qm 'Bind the Mail commands fixture review'
+commands_build
+expect_refused 'the Mail binding line in a build without the key' 'the key is stale' paired_build
+printf '\necho unreviewed\n' >> "$release_script"
+expect_refused 'release script edit beside the Mail binding line' \
+  "$commands_key ($commands): scripts/release-build.sh changed after" commands_build
+git restore -- "$release_script"
+
+mail_source=crates/cerebellum-macos/src/apple_mail/native.rs
+printf '\n// unreviewed edit\n' >> "$mail_source"
+expect_refused 'uncommitted Mail source edit' \
+  "$commands_key ($commands): the reviewed app-commands paths hold files that differ" commands_build
+git commit -qam 'Unreviewed Mail edit'
+expect_refused 'committed Mail source edit' \
+  "$commands_key ($commands): the reviewed app-commands paths changed after" commands_build
+
 if [ "$failures" -ne 0 ]; then exit 1; fi
-echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe and paired reviews checked'
+echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe, paired and Mail commands reviews checked'
 finished=1
