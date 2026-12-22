@@ -109,9 +109,15 @@ struct ActionFixture {
     frontmost: bool,
     mutations: AtomicUsize,
     value: Mutex<String>,
+    /// The reading that cannot be taken: "focus", "window" or "windows".
+    unreadable: Mutex<Option<&'static str>>,
 }
 
 impl ActionFixture {
+    fn readable(&self, reading: &str) -> bool {
+        *self.unreadable.lock().unwrap() != Some(reading)
+    }
+
     fn edit(&self) -> RawElement {
         let mut edit = RawElement::fixture(2, "AXTextField").titled("Action fixture edit");
         edit.value = ElementValue::Text(self.value.lock().unwrap().clone());
@@ -182,11 +188,15 @@ impl AppStateSource for ActionFixture {
         &self,
         _: &ProcessGrant,
     ) -> Result<Option<ElementHandle>, ElementActionError> {
-        Ok(None)
+        self.readable("focus")
+            .then_some(None)
+            .ok_or(ElementActionError::Failed)
     }
 
     fn focused_window(&self, _: &ProcessGrant) -> Result<Option<WindowMark>, ElementActionError> {
-        Ok(None)
+        self.readable("window")
+            .then_some(None)
+            .ok_or(ElementActionError::Failed)
     }
 
     fn frontmost_pid(&self) -> Option<u32> {
@@ -194,7 +204,7 @@ impl AppStateSource for ActionFixture {
     }
 
     fn visible_window_numbers(&self, _: &ProcessGrant) -> Option<Vec<u32>> {
-        Some(vec![WINDOW])
+        self.readable("windows").then(|| vec![WINDOW])
     }
 
     fn element_window_number(&self, _: &ElementHandle) -> Option<u32> {
@@ -266,6 +276,7 @@ async fn addressed_served_rows_require_current_generation_app_grant_and_person_c
                 frontmost: case == "person",
                 mutations: AtomicUsize::new(0),
                 value: Mutex::new("before".into()),
+                unreadable: Mutex::new(None),
             });
             let planes = rig(&inputs(), Arc::new(Resolver(live)), Some(fixture.clone()));
             let (element, image) = seed(&planes, &grant, &fixture);
@@ -289,6 +300,54 @@ async fn addressed_served_rows_require_current_generation_app_grant_and_person_c
                 fixture.mutations.load(Ordering::SeqCst),
                 usize::from(case == "current")
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_background_app_whose_marks_cannot_be_read_is_refused_until_the_next_read() {
+    for unreadable in ["focus", "window", "windows"] {
+        // The reading can be missing now, or already when the app was shown.
+        for missing_when_shown in [false, true] {
+            for row in ROWS {
+                let grant = ProcessGrant {
+                    pid: 4242,
+                    bundle_identity: "Action fixture".into(),
+                    process_generation_evidence: "42".into(),
+                };
+                let fixture = Arc::new(ActionFixture {
+                    pid: grant.pid,
+                    frontmost: false,
+                    mutations: AtomicUsize::new(0),
+                    value: Mutex::new("before".into()),
+                    unreadable: Mutex::new(missing_when_shown.then_some(unreadable)),
+                });
+                let planes = rig(
+                    &inputs(),
+                    Arc::new(Resolver(grant.clone())),
+                    Some(fixture.clone()),
+                );
+                let (element, image) = seed(&planes, &grant, &fixture);
+                *fixture.unreadable.lock().unwrap() = (!missing_when_shown).then_some(unreadable);
+                let action = row.strip_prefix("computer.").unwrap();
+                let arguments = match action {
+                    "press_element" => json!({"element_id":element}),
+                    "press_point" => json!({"image_id":image,"x":25,"y":20}),
+                    _ => json!({"element_id":element,"text":"after","write_mode":"replace_value"}),
+                };
+                let (reply, _) =
+                    wire_with_decision(&planes, action, arguments, "allow_30m", || {}).await;
+                let case = format!("{unreadable}/{missing_when_shown}/{row}: {reply}");
+                assert_eq!(reply["outcome"], "secure_field_refused", "{case}");
+                assert_eq!(reply["reason"], "focus_unreadable", "{case}");
+                assert_eq!(fixture.mutations.load(Ordering::SeqCst), 0, "{case}");
+
+                // A complete read is all it takes.
+                *fixture.unreadable.lock().unwrap() = None;
+                let (element, _) = seed(&planes, &grant, &fixture);
+                let reply = wire(&planes, "press_element", json!({"element_id":element})).await;
+                assert_eq!(reply["outcome"], "completed", "{case} then {reply}");
+            }
         }
     }
 }
@@ -570,6 +629,7 @@ async fn windows_foreground_read_is_unavailable_with_all_windows_review_keys() {
         frontmost: false,
         mutations: AtomicUsize::new(0),
         value: Mutex::new("before".into()),
+        unreadable: Mutex::new(None),
     });
     let mut context = inputs();
     all_fronting_inputs(&mut context);

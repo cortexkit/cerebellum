@@ -1877,11 +1877,7 @@ pub(super) fn semantic_element_refusal(reason: &'static str) -> Value {
         "secure_field_focused" => json!({
             "outcome": "secure_field_refused", "reason": reason,
             "remedy": "use a readable non-sensitive element or ask the person to act directly"}),
-        // The focus check itself failed: nothing says a secure field is there,
-        // only that one could not be ruled out, so the remedy is a new read.
-        "focus_unreadable" => json!({
-            "outcome": "secure_field_refused", "reason": reason,
-            "remedy": "read the application again before retrying, or use a readable non-sensitive element"}),
+        "focus_unreadable" => super::element_actions::focus_unreadable_reply(),
         "web_content_needs_type" => json!({"outcome": "web_content_needs_type", "reason": reason,
             "remedy": "edit this web field directly; this semantic action does not send keystrokes"}),
         _ => json!({"outcome": "stale_element", "reason": reason,

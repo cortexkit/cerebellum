@@ -309,6 +309,38 @@ async fn action_result_lines_follow_desktop_dispatch_and_readback() {
 }
 
 #[tokio::test]
+async fn a_write_that_was_sent_and_then_failed_may_have_happened() {
+    let desk = desk();
+    let storage = InMemoryJournalStorage::new();
+    let plane: Plane = ComputerPlane::with_result_schema_enforcement(
+        support::computer::audit_with_storage(storage.clone()),
+        ResultSchemaEnforcement::Withhold,
+    )
+    .with_permission_liveness(support::computer::live_permissions())
+    .with_app_state_source(desk.source());
+    let management = granted_management().await;
+    let tree = read(&plane, &management).await;
+    desk.state().write_error = Some(ElementActionError::Indeterminate);
+    let reply = write(
+        &plane,
+        &management,
+        &id_of(&tree, "Composer"),
+        "draft",
+        "replace_value",
+    )
+    .await;
+    assert_eq!(desk.state().writes.len(), 1);
+    assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
+    assert_eq!(reply["detail"]["dispatched"], true, "{reply}");
+    assert_eq!(reply["detail"]["call"], "AXValue", "{reply}");
+    assert_action_result_line(&reply, "Maybe sent: the app didn't answer. Read the state before you try again; trying again may do it twice.");
+    assert!(journal_contains(
+        &storage,
+        r#""outcome":"dispatch_outcome_unknown""#
+    ));
+}
+
+#[tokio::test]
 async fn action_result_lines_report_a_toggles_readback() {
     for (role, before, after, expected) in [
         ("AXCheckBox", ElementValue::Number(0.0), ElementValue::Number(1.0), "Done: it is now on."),

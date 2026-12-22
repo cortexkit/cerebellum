@@ -1,3 +1,4 @@
+use crate::app_state::handover::Handover;
 use crate::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementFacts, ElementReadError,
     RunningApp, TextAttribute, WindowMark,
@@ -12,13 +13,19 @@ fn action_error(reason: &'static str) -> ElementActionError {
     ElementActionError::PlatformRefused(reason)
 }
 
-fn post_result(result: Result<bool, Error>) -> Result<(), ElementActionError> {
-    match result {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(ElementActionError::Failed),
-        Err(Error::Timeout | Error::Unreadable) => Err(ElementActionError::Indeterminate),
-        Err(Error::Stale) => Err(action_error(STALE)),
-    }
+/// Send one action and wait for the application's answer. A press can close
+/// the element's own window before the answer, so an object that is gone by
+/// then, or an application that answers "no", proves nothing about the press.
+fn post(call: impl Future<Output = Result<bool, Error>>) -> Result<(), ElementActionError> {
+    Handover::act(|handover| {
+        handover.send(|sending| {
+            sending();
+            match atspi::bounded(Instant::now() + QUERY_LIMIT, call) {
+                Ok(true) => Ok(()),
+                Ok(false) | Err(_) => Err(ElementActionError::Failed),
+            }
+        })
+    })
 }
 
 fn byte_offset(text: &str, character: i32) -> Option<usize> {
@@ -755,10 +762,7 @@ impl AppStateSource for Source {
         let index = press_index(&actions).ok_or(ElementActionError::Unsupported)?;
         self.action_floor(element, false).map_err(action_error)?;
         self.verify(&token.grant).map_err(action_error)?;
-        post_result(atspi::bounded(
-            Instant::now() + QUERY_LIMIT,
-            open.live.bus.action(&token.object, index),
-        ))
+        post(open.live.bus.action(&token.object, index))
     }
 
     fn text_value(&self, element: &ElementHandle) -> Result<Option<String>, ElementActionError> {
@@ -834,10 +838,7 @@ impl AppStateSource for Source {
         self.action_floor(element, true).map_err(action_error)?;
         self.verify(&token.grant).map_err(action_error)?;
         let started = Instant::now();
-        let result = post_result(atspi::bounded(
-            started + QUERY_LIMIT,
-            open.live.bus.set_text(&token.object, &text),
-        ));
+        let result = post(open.live.bus.set_text(&token.object, &text));
         #[cfg(feature = "test-support")]
         self.0.record_write_setter_ack_for_test(started.elapsed());
         result
