@@ -18,7 +18,8 @@
 //!    return, which is allowed only once no worker with a possibly-held send
 //!    is alive, so a delayed press cannot land after the release;
 //! 4. the target process generations exit, which discharges only presses
-//!    routed exclusively to those processes. Global input stays quarantined.
+//!    routed exclusively to those processes. Keys that are down for the whole
+//!    session and global input stay quarantined.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +38,10 @@ use crate::{HeldState, TerminalArbiter};
 pub(crate) enum HeldRoute {
     /// Posted to one process generation; that process exiting releases it.
     Process { pid: u32, generation: String },
+    /// Posted through one process's window, but down on the keyboard that the
+    /// whole session shares, as every key on Windows is. No process exit
+    /// releases it; its paired release does.
+    Session,
     /// Posted to the session as a whole; no process exit releases it.
     Global,
 }
@@ -64,6 +69,12 @@ impl HeldPress {
             grant,
             action,
         )
+    }
+
+    /// The press of a key that stays down for the whole session, whatever
+    /// happens to the process whose window it was posted through.
+    pub(crate) fn for_session(grant: &ProcessGrant, action: &SyntheticAction) -> Option<Self> {
+        Self::new(HeldRoute::Session, grant, action)
     }
 
     pub(crate) fn global(grant: &ProcessGrant, action: &SyntheticAction) -> Option<Self> {
@@ -255,12 +266,12 @@ impl HeldInput {
 
     /// Discharge presses routed only to process generations that have exited.
     /// `alive` answers whether the pid still runs the generation the press
-    /// was posted to. Global presses are never discharged this way.
+    /// was posted to. Session and global presses are never discharged this way.
     pub(crate) fn discharge_exited(&self, alive: impl Fn(u32, &str) -> bool) {
         let mut state = self.state.lock().unwrap();
         let exited = |press: &HeldPress| match &press.route {
             HeldRoute::Process { pid, generation } => !alive(*pid, generation),
-            HeldRoute::Global => false,
+            HeldRoute::Session | HeldRoute::Global => false,
         };
         state.quarantined.retain(|_, press| !exited(press));
         for outstanding in state.outstanding.values_mut() {
@@ -370,9 +381,9 @@ pub(crate) fn disposition_of<T>(
     }
 }
 
-/// Post the paired releases for one press. Only a press posted to one
-/// process can be released this way; global input has no per-process route,
-/// so it stays unconfirmed.
+/// Post the paired releases for one press. Only a press posted to one process
+/// or through its window can be released this way; global input has no such
+/// route, so it stays unconfirmed.
 pub(crate) fn release_one<D: PlatformDriver>(press: &HeldPress, driver: &mut D) -> bool {
     release_one_observed(press, driver, None)
 }
@@ -383,7 +394,7 @@ pub(crate) fn release_one_observed<D: PlatformDriver>(
     cutoff: Option<&cerebellum_computer::dispatch::CutoffGate>,
 ) -> bool {
     match press.route {
-        HeldRoute::Process { .. } => {
+        HeldRoute::Process { .. } | HeldRoute::Session => {
             let started = cutoff.map(|_| std::time::Instant::now());
             let released = driver.release_held(&press.grant, &press.action).is_ok();
             if let Some((cutoff, started)) = cutoff.zip(started) {

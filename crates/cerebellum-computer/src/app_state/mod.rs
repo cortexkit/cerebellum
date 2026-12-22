@@ -8,6 +8,7 @@
 
 #[cfg(any(windows, test))]
 pub(crate) mod daemon_launch;
+pub mod handover;
 pub mod image;
 mod launch_latch;
 pub use launch_latch::LaunchLatch;

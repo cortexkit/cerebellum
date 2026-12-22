@@ -27,7 +27,7 @@ labels and remaining fields come from the handlers.
 
 To regenerate, point `CEREBELLUM_MAIL_RECORDING_OUTPUT` at a new writable output
 directory (absolute path), then run with
-`CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=mail-recordings-test`:
+`CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci`:
 
 ```sh
 cargo test --locked -p cerebellum --features test-support --test mail_privacy

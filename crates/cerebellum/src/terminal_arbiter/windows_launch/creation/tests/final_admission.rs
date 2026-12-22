@@ -11,7 +11,7 @@ use crate::agent_grants::{
     AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, GrantUse,
     InMemoryAgentGrantStorage, LegacyGrantSource,
 };
-use crate::terminal_arbiter::windows_launch::WindowsLaunch;
+use crate::terminal_arbiter::windows_launch::{in_job::InJobLaunch, WindowsLaunch};
 use std::sync::Mutex;
 
 const GRANTED_AT_MS: u64 = 100;
@@ -612,4 +612,76 @@ async fn a_nested_ability_invocation_is_rechecked_at_final_admission_without_wai
             }
         }
     }
+}
+
+/// A launch without the service: the child already exists suspended, and
+/// `change` runs before resume's full check or right before its final one.
+#[tokio::test]
+async fn a_launch_without_the_service_rechecks_its_grant_before_resume() {
+    type Lapse = fn(&AppGrant) -> (Change, Release);
+    let changes: [(&str, bool, Lapse); 5] = [
+        ("unchanged", true, |_| (Box::new(|| {}), Box::new(|| {}))),
+        ("expired", false, |app| (app.expire(), Box::new(|| {}))),
+        ("replaced", false, |app| (app.extend(), Box::new(|| {}))),
+        ("another row published", false, |app| {
+            (app.publish_unrelated(), Box::new(|| {}))
+        }),
+        ("publishing", false, AppGrant::publication_in_progress),
+    ];
+    for (name, allowed, change) in changes {
+        for terminal in [None, Some(open_app_terminal())] {
+            let cancel = cancel_for(terminal.as_ref());
+            let app = app_grant();
+            grant_enforcement::scope(cancel.clone(), async {
+                grant_enforcement::track(&app.grant);
+                let latch = terminal
+                    .as_ref()
+                    .map_or_else(Arc::default, |terminal| terminal.arm_open_app());
+                let mut launch = InJobLaunch::capture(
+                    terminal.clone(),
+                    cancel.clone(),
+                    latch.clone(),
+                    Instant::now() + crate::test_support::HANG_GUARD,
+                )
+                .unwrap();
+                let (start, release) = change(&app);
+                launch.before_final_admission = Some(start);
+                assert!(launch.begin_creation());
+                let (done, outcome) = mpsc::channel();
+                std::thread::spawn(move || done.send(launch.resume(|| Ok(()))));
+                // A final check that waited for a busy store would never answer.
+                let resumed = outcome
+                    .recv_timeout(crate::test_support::HANG_GUARD)
+                    .expect("the worker waited at its final admission check");
+                release();
+                assert_eq!(resumed, allowed.then_some(Ok(())), "{name}");
+                assert_eq!(latch.started(), allowed, "{name}");
+                assert_eq!(latch.stopped(), !allowed, "{name}");
+                assert!(!cancel.is_cancelled(), "{name}: the grant watcher ran");
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_launch_without_the_service_needs_a_grant_that_is_still_valid() {
+    let deadline = Instant::now() + crate::test_support::HANG_GUARD;
+    let cancel = cancel_for(None);
+    let app = app_grant();
+    let capture = |latch: &Arc<LaunchLatch>| {
+        InJobLaunch::capture(None, cancel.clone(), latch.clone(), deadline)
+    };
+    grant_enforcement::scope(cancel.clone(), async {
+        let latch = Arc::default();
+        assert!(capture(&latch).is_none(), "the call selected no grant");
+        grant_enforcement::track(&app.grant);
+        let launch = capture(&latch).unwrap();
+        app.expire()();
+        let worker = std::thread::spawn(move || launch.resume(|| panic!("the grant expired")));
+        assert_eq!(worker.join().unwrap(), None);
+        assert!(latch.stopped());
+        assert!(!cancel.is_cancelled(), "the grant watcher ran");
+    })
+    .await;
 }

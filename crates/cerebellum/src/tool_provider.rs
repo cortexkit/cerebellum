@@ -31,7 +31,7 @@ const INITIAL_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
 // description-only change. Computer Use stays at 1.0.0: its description has
 // not changed, and the capability guides are catalog text outside any tool
 // definition, so a guide edit alone does not bump a tool.
-const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 5, 0);
+const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 6, 0);
 
 #[cfg(test)]
 thread_local! {
@@ -870,7 +870,7 @@ mod tests {
         (
             "browser.use/v1",
             [
-                "b525fc5579e2e32eacc38da6d38d670c7de38a12edaca70256b3b1c1ad17a894",
+                "572758f673bc9d986f3a00b57dc06d410c4d5f145e59f5fe9d7a01dbc998b147",
                 "b4cbaccc52a7367754918b1d93f438a32692afaca9fbd94bd92e5c0b55ffa506",
                 "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
             ],
@@ -1038,9 +1038,7 @@ mod tests {
                 // shared builder, so editing both advertisement paths cannot hide drift.
                 let bytes = serde_json::to_vec(&json!({"name":definition.name,"description":definition.description,"input_schema":definition.input_schema})).unwrap();
                 let frozen = match definition.name.as_str() {
-                    "browser_use" => {
-                        "91e5b155a33359d1f6ad963c759db603172c91027871e400caab39e6e3b1768a"
-                    }
+                    "browser_use" => crate::flat_tools::REVIEWED_BROWSER_DEFINITION_SHA256,
                     "computer_use" if !pointer_fronting => {
                         "76491f4fde457660f1697f85a3eddc3df244b6008c3ed0751afb2dad8da28b11"
                     }

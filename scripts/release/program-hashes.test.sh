@@ -41,6 +41,14 @@ expect 'an added program stops the release' 1 'changed between building and sign
 rm "$programs/extra" "$programs/ck-cerebellum-native-host"
 expect 'a removed program stops the release' 1 'changed between building and signing' \
   "${hashes[@]}" check "$programs" "$recorded"
+mkdir "$programs/ck-cerebellum-native-host"
+expect 'a folder is not a program' 1 'expected only programs' "${hashes[@]}" record "$programs"
+rmdir "$programs/ck-cerebellum-native-host"
 ln -s "$programs/ck-cerebellum" "$programs/ck-cerebellum-native-host"
-expect 'a link is not a program' 1 'expected only programs' "${hashes[@]}" record "$programs"
+if [[ -L $programs/ck-cerebellum-native-host ]]; then
+  expect 'a link is not a program' 1 'expected only programs' "${hashes[@]}" record "$programs"
+else
+  # Git Bash on Windows makes a copy instead of a link unless told otherwise.
+  printf 'skipped: a link is not a program (this shell makes no links)\n'
+fi
 finished=1

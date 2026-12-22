@@ -33,6 +33,7 @@ const REMEMBERED_POSTS: usize = 64;
 
 /// One reading, or the fact that it could not be taken. A reading that
 /// could not be taken never counts as a change: it says nothing either way.
+/// A caller that must rule a change out asks [`SeenMarks::is_fully_read`].
 #[derive(Debug, Clone)]
 pub enum Reading<T> {
     Read(T),
@@ -89,6 +90,16 @@ impl SeenMarks {
             after_agent_input: false,
             at,
         }
+    }
+
+    /// Whether the focused element, the focused window and the window list were
+    /// all read. [`person_change`] skips the ones that were not, so without
+    /// this "no change" can also mean "could not tell".
+    pub fn is_fully_read(&self) -> bool {
+        matches!(
+            (&self.focused, &self.window, &self.windows),
+            (Reading::Read(_), Reading::Read(_), Reading::Read(_))
+        )
     }
 }
 
@@ -293,6 +304,36 @@ pub fn last_input_instant(source: &dyn AppStateSource) -> Option<Instant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_with_any_reading_missing_are_not_fully_read() {
+        let read = SeenMarks {
+            focused: Reading::Read(None),
+            window: Reading::Read(None),
+            windows: Reading::Read(Vec::new()),
+            press_reply_windows: None,
+            after_agent_input: false,
+            at: Instant::now(),
+        };
+        assert!(read.is_fully_read());
+        for missing in [
+            SeenMarks {
+                focused: Reading::Unreadable,
+                ..read.clone()
+            },
+            SeenMarks {
+                window: Reading::Unreadable,
+                ..read.clone()
+            },
+            SeenMarks {
+                windows: Reading::Unreadable,
+                ..read.clone()
+            },
+        ] {
+            assert_eq!(person_change(&read, &missing, false, None), None);
+            assert!(!missing.is_fully_read(), "{missing:?}");
+        }
+    }
 
     #[test]
     fn input_inside_or_just_after_a_post_is_this_module_s_own() {

@@ -1,5 +1,6 @@
 //! Windows application state and addressed actions. AppStateSessions assigns the public element IDs.
 
+use crate::app_state::handover::Handover;
 use crate::app_state::source::*;
 use crate::platform::ProcessGrant;
 #[cfg(not(test))]
@@ -373,7 +374,8 @@ impl WindowsAppStateSource {
         Ok(self)
     }
 
-    /// Start watching for the person's keyboard and mouse input. Call this
+    /// Start watching for the person's keyboard and mouse input. Touch and pen
+    /// input isn't seen directly: it counts as a gap in the watch. Call this
     /// only in a build whose release keys admit input to the front app, and
     /// only when the startup check found that input can be observed.
     pub fn with_person_input_watch(mut self) -> Self {
@@ -416,6 +418,24 @@ impl WindowsAppStateSource {
             let result = read(&scope, &found)?;
             scope.confirm()?;
             Ok(result)
+        })
+    }
+
+    /// Act on an element. The checks after `act` still run, but `Handover`
+    /// decides what their errors mean once the application has the action.
+    fn act_on_element(
+        &self,
+        element: &ElementHandle,
+        act: impl FnOnce(&UiWindow<'_>, &cerebellum_windows::UiaElementRef, &Handover) -> ReadResult<()>
+            + Send
+            + 'static,
+    ) -> Result<(), ElementActionError> {
+        Handover::act(|handover| {
+            let handover = handover.clone();
+            self.with_element(element, read_deadline(), move |ui, found| {
+                act(ui, found, &handover)
+            })
+            .map_err(actions::mutation_error)
         })
     }
 
@@ -701,10 +721,9 @@ impl AppStateSource for WindowsAppStateSource {
 
     fn press(&self, element: &ElementHandle) -> Result<(), ElementActionError> {
         let key = element_token(element)?.key.clone();
-        self.with_element(element, read_deadline(), move |ui, found| {
-            ui.press(found, &key)
+        self.act_on_element(element, move |ui, found, handover| {
+            ui.press(found, &key, handover)
         })
-        .map_err(actions::mutation_error)
     }
 
     fn write_text(
@@ -718,10 +737,9 @@ impl AppStateSource for WindowsAppStateSource {
         }
         let text = text.to_owned();
         let key = element_token(element)?.key.clone();
-        self.with_element(element, read_deadline(), move |ui, _| {
-            ui.set_value(&key, &text)
+        self.act_on_element(element, move |ui, _, handover| {
+            ui.set_value(&key, &text, handover)
         })
-        .map_err(actions::mutation_error)
     }
 
     fn focused_window(

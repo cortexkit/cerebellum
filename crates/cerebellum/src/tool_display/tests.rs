@@ -1425,7 +1425,7 @@ async fn presenting_a_tab_in_the_persons_chrome_is_a_finished_call() {
     let writes = planes.routes.display.recorded();
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].kind, DisplayKind::Record);
-    assert_eq!(writes[0].body["outcome"], "success", "{}", writes[0].body);
+    assert_eq!(writes[0].body["outcome"], "success");
 }
 
 #[tokio::test]

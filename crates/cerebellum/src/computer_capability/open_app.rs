@@ -81,24 +81,16 @@ impl AppCode for BundleCode {
 
     fn provenance(&self) -> crate::computer_grants::AppProvenance {
         #[cfg(windows)]
-        let identifier = {
-            use cerebellum_computer::platform::windows_principal::Principal;
-            match self.app.bundle_identity.parse() {
-                Ok(Principal::Signed { program, .. }) => {
-                    Some(super::windows_identity::any_signed_program(&program))
-                }
-                _ => None,
-            }
-        };
-        #[cfg(not(windows))]
-        let identifier = None;
+        if let Some(provenance) = windows::provenance(&self.app) {
+            return provenance;
+        }
         crate::computer_grants::AppProvenance {
             publisher: self
                 .source
                 .bundle_signature(&self.app)
                 .ok()
                 .and_then(|signature| signature.publisher),
-            identifier,
+            identifier: None,
         }
     }
 }
@@ -252,7 +244,16 @@ where
         let history_key = AppKey::verified(&app.bundle_identity, &identity);
         let need = GrantNeed::App {
             bundle_identity: app.bundle_identity.clone(),
-            display_name: app_name_or_identity(&app.name, &app.bundle_identity),
+            display_name: {
+                #[cfg(windows)]
+                {
+                    windows::shown_name(&app)
+                }
+                #[cfg(not(windows))]
+                {
+                    app_name_or_identity(&app.name, &app.bundle_identity)
+                }
+            },
             code: code.clone(),
         };
         let admission = match context

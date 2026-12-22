@@ -23,7 +23,7 @@ screenshots, scroll, click, type, fill a saved login from your vault, and hand
 a sign-in page to you and take it back.
 
 **Your own Chrome.** With the CortexKit Chrome extension installed, you can
-hand a tab to a Fonso by moving it into the extension's Agent group. The Fonso
+hand a tab to a Fonso by moving it into the extension's Fonso group. The Fonso
 works only in tabs you hand over.
 
 **Desktop applications.** Cerebellum reads an application's accessibility tree

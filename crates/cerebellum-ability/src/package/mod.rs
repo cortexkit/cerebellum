@@ -37,6 +37,11 @@ const BUILTIN_NAMES: [&str; 6] = [
     "@cortexkit/ability-mail-drafts",
 ];
 
+/// Names for abilities this build knows but has no manifest for. A package
+/// published under one could otherwise be installed, and removing it would
+/// delete the permissions saved for the ability of that name.
+const RESERVED_NAMES: [&str; 1] = ["@cortexkit/ability-mail-address"];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Grammar {
     Builtin,
@@ -345,7 +350,8 @@ fn check_manifest(
     grammar: Grammar,
 ) -> Result<members::Checked<'_>, PackageError> {
     let checked = members::check(manifest, grammar)?;
-    if !grammar.is_builtin() && BUILTIN_NAMES.contains(&checked.name) {
+    let taken = BUILTIN_NAMES.iter().chain(&RESERVED_NAMES);
+    if !grammar.is_builtin() && taken.into_iter().any(|name| *name == checked.name) {
         return Err(invalid("/name", PackageReason::BuiltinName));
     }
     Ok(checked)

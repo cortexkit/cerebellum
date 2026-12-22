@@ -1,4 +1,4 @@
-//! What a person is told about a verified Windows packaged app.
+//! What a person is told about a Windows app.
 //!
 //! Windows reads a package's display name from the package's files through the
 //! session's own drive letters, which an ordinary account can redirect. So the
@@ -7,9 +7,73 @@
 //! itself, which such a redirection does not change, and they are what the
 //! approval binds to. A card therefore names them on a line of their own, apart
 //! from the display name.
+//!
+//! Any other program writes its description itself, and anyone can write a
+//! shortcut's title. Its line names the signer Windows checked and the program.
 
 use crate::computer_grants::AppProvenance;
-use cerebellum_ability::label::clean_app_name;
+use cerebellum_ability::label::{
+    app_name_or_identity, clean_app_description, clean_app_name, cut_label,
+    MAX_APP_IDENTIFIER_BYTES, MAX_APP_NAME_BYTES,
+};
+use cerebellum_computer::platform::windows_principal::Principal;
+use sha2::{Digest, Sha256};
+
+/// A signer's name on the line, which leaves room for the longest words behind
+/// it within [`MAX_APP_NAME_BYTES`].
+const MAX_SIGNER_BYTES: usize = MAX_APP_NAME_BYTES - ", part of Windows".len();
+
+const ANY_SIGNED_PROGRAM: &str = "any program this publisher signs as ";
+
+/// Whether `c` looks like a colon.
+fn is_colon(c: char) -> bool {
+    matches!(
+        c,
+        ':' | '\u{2D0}' | '\u{2F8}' | '\u{589}' | '\u{5C3}' | '\u{703}'
+            ..='\u{704}'
+                | '\u{16EC}'
+                | '\u{1803}'
+                | '\u{205A}'
+                | '\u{2236}'
+                | '\u{A789}'
+                | '\u{FE13}'
+                | '\u{FE30}'
+                | '\u{FE55}'
+                | '\u{FF1A}'
+    )
+}
+
+/// `text` as one fact of the publisher line in at most `max` bytes, or `None`
+/// when it shows nothing. It loses every colon but a drive letter's, so that
+/// ". App: " stands on the line only once, and the "…" that marks a shortened
+/// fact. A shortened one names a digest of the whole, so another fact with the
+/// same beginning and end never looks the same.
+fn fact(text: &str, max: usize) -> Option<String> {
+    let mut rest = text.chars().peekable();
+    let mut kept = String::new();
+    while let Some(c) = rest.next() {
+        let drive = c == ':' && rest.peek() == Some(&'\\');
+        if drive || !(is_colon(c) || c == '…') {
+            kept.push(c);
+        }
+    }
+    let line = clean_app_description(&kept)?;
+    if line.len() <= max {
+        return Some(line);
+    }
+    let digest = Sha256::digest(&line);
+    let digest: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut tail = line.len() - max / 4;
+    while !line.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let middle = format!("…{digest}…");
+    let head = cut_label(&line, max - middle.len() - (line.len() - tail));
+    Some(format!("{head}{middle}{}", &line[tail..]))
+}
 
 /// The value of the only common name (`CN`) in a certificate subject such as
 /// `CN=Contoso, O="Contoso, Ltd."`. A value with a separator in it is quoted,
@@ -66,7 +130,9 @@ pub(crate) fn package_provenance(
     publisher: &str,
     part_of_windows: bool,
 ) -> AppProvenance {
-    let signer = common_name(publisher).filter(|name| !name.is_empty() && !is_id(name));
+    let signer = common_name(publisher)
+        .filter(|name| !is_id(name))
+        .and_then(|name| fact(&name, MAX_SIGNER_BYTES));
     let publisher = match (signer, part_of_windows) {
         (Some(signer), true) => format!("{signer}, part of Windows"),
         (None, true) => "unknown, part of Windows".to_owned(),
@@ -76,6 +142,40 @@ pub(crate) fn package_provenance(
     AppProvenance {
         publisher: Some(publisher),
         identifier: Some(package_name(family).to_owned()),
+    }
+}
+
+/// The name of any other program, for a card. `words` is the program's own
+/// description or the title of the shortcut that starts it. When they show
+/// nothing the file's name stands in their place.
+pub(crate) fn program_card_name(words: &str, principal: &Principal) -> String {
+    let file = principal
+        .executable()
+        .map_or_else(|| principal.to_string(), str::to_owned);
+    app_name_or_identity(words, &file)
+}
+
+/// The publisher line of any other program, both for the card of a running one
+/// and for the question before a start. `path` is its file, where known.
+pub(crate) fn program_provenance(
+    principal: &Principal,
+    path: Option<&str>,
+    files_can_change: bool,
+) -> AppProvenance {
+    let identifier = match principal {
+        // The approval holds for this program from this publisher wherever it
+        // runs, unless other programs can change its files.
+        Principal::Signed { program, .. } if !files_can_change => {
+            fact(program, MAX_APP_IDENTIFIER_BYTES - ANY_SIGNED_PROGRAM.len())
+                .map(|program| format!("{ANY_SIGNED_PROGRAM}{program}"))
+        }
+        _ => path.and_then(|path| fact(path, MAX_APP_IDENTIFIER_BYTES)),
+    };
+    AppProvenance {
+        publisher: principal
+            .signer_name()
+            .and_then(|name| fact(&name, MAX_SIGNER_BYTES)),
+        identifier,
     }
 }
 
@@ -127,7 +227,7 @@ mod tests {
             package_card_name("Windows Calculator", CALCULATOR),
             "Windows Calculator"
         );
-        for empty in ["", "  \r\n", "\u{202e}\u{200b}", "()"] {
+        for empty in ["", "  \r\n", "\u{202e}\u{200b}", "\u{3164}\u{2800}", "()"] {
             assert_eq!(
                 package_card_name(empty, CALCULATOR),
                 "Microsoft.WindowsCalculator",
@@ -180,6 +280,7 @@ mod tests {
                 "unknown, from the Microsoft Store",
             ),
             ("CN=", "unknown, from the Microsoft Store"),
+            ("CN=\u{3164}", "unknown, from the Microsoft Store"),
             (
                 "CN={24803d75-212c-471a-bc57-9ef86ab91435}",
                 "unknown, from the Microsoft Store",
@@ -192,5 +293,82 @@ mod tests {
                 "{publisher}"
             );
         }
+    }
+
+    fn signed(cn: &str, organization: &str, program: &str) -> Principal {
+        Principal::Signed {
+            root: [1; 32],
+            cn: cn.into(),
+            organization: organization.into(),
+            program: program.into(),
+        }
+    }
+
+    fn program_line(principal: &Principal, path: &str, files_can_change: bool) -> String {
+        program_provenance(principal, Some(path), files_can_change)
+            .fact(&principal.to_string())
+            .value
+    }
+
+    #[test]
+    fn a_program_that_names_itself_with_nothing_visible_is_shown_by_its_file_name() {
+        let program = signed("Contoso", "", "x.exe");
+        for hidden in ["", " \r\n", "\u{3164}\u{2800}", "[]"] {
+            assert_eq!(program_card_name(hidden, &program), "x.exe", "{hidden:?}");
+        }
+        assert_eq!(program_card_name("Editor (new)", &program), "Editor new");
+    }
+
+    #[test]
+    fn a_file_name_cannot_add_a_second_app_to_the_publisher_line() {
+        let calculator = line(CALCULATOR, MICROSOFT, false);
+        for colon in [":", "\u{A789}", "\u{FF1A}", "\u{2236}"] {
+            let file = format!("x. App{colon} Microsoft.WindowsCalculator");
+            let unsigned = Principal::Unsigned {
+                sha256: [7; 32],
+                image_name: file.clone(),
+            };
+            let path = format!(r"C:\Tools\{file}");
+            assert_eq!(
+                program_line(&unsigned, &path, false),
+                r"unknown. App: C:\Tools\x. App Microsoft.WindowsCalculator"
+            );
+            let contoso = signed("Contoso", "", &file);
+            assert_eq!(
+                program_line(&contoso, &path, false),
+                "Contoso. App: any program this publisher signs as x. App Microsoft.WindowsCalculator"
+            );
+            assert_eq!(
+                program_line(&contoso, &path, true),
+                r"Contoso. App: C:\Tools\x. App Microsoft.WindowsCalculator"
+            );
+            // Not even a signer whose own name holds the whole line.
+            let copied = calculator.replace(':', colon);
+            assert!(program_line(&signed(&copied, "", "x.exe"), &path, false)
+                .starts_with("Microsoft Corporation. App Microsoft.WindowsCalculator. App: any"));
+        }
+    }
+
+    #[test]
+    fn a_shortened_fact_keeps_the_signer_and_never_looks_like_another() {
+        let long = |middle: &str| format!("Contoso Industrial {}{middle} Ltd", "é".repeat(100));
+        for show in [
+            |text: &str| program_line(&signed(text, "", "x.exe"), "", false),
+            |text: &str| line(WHATSAPP, &format!("CN={text}"), true),
+            |text: &str| program_line(&signed("A", "", &text.repeat(2)), "", false),
+            |text: &str| program_line(&signed("A", "", "x"), &text.repeat(2), true),
+        ] {
+            let shown = show(&long("a"));
+            assert!(shown.contains("Contoso Industrial é"), "{shown}");
+            assert_eq!(shown.matches('…').count(), 2, "{shown}");
+            assert_ne!(shown, show(&long("b")));
+        }
+        // The words behind a package's signer are never cut off.
+        assert!(line(WHATSAPP, &format!("CN={}", long("")), true)
+            .contains(" Ltd, part of Windows. App: "));
+        // A signer really called what the shortened name shows looks different.
+        let shown = program_provenance(&signed(&long("a"), "", "x.exe"), None, false);
+        let copy = signed(shown.publisher.as_deref().unwrap(), "", "x.exe");
+        assert_ne!(program_provenance(&copy, None, false), shown);
     }
 }

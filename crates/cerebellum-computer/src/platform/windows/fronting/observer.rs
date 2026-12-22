@@ -2,10 +2,15 @@
 //!
 //! A program can imitate a no-op move at the cursor's own pixel within the
 //! heartbeat window; it can't hide a real move.
+//!
+//! The hooks see keys and the mouse. Touch and pen contacts reach an app that
+//! handles them itself without passing either hook.
 
+use super::super::held_keys::{is_button_release, HeldKeys};
 use super::super::observer_heartbeat::Window;
 use super::super::person_input::{
-    is_person_input_heartbeat, note_swallowed_foreign_input, process_input_tag,
+    is_person_input_heartbeat, note_swallowed_foreign_input, note_unseen_input, post_own,
+    process_input_tag, PUMP_LAG,
 };
 use super::super::*;
 use super::{now_ms, Observer};
@@ -70,7 +75,7 @@ struct Record {
     route_start: AtomicU32,
     route_changed: AtomicBool,
     route_hwnd: AtomicU32,
-    automation_held: AtomicUsize,
+    automation_held: HeldKeys,
     callback_slow: AtomicBool,
     pointer: Mutex<Option<PointerEcho>>,
     pointer_passed: AtomicBool,
@@ -129,7 +134,7 @@ impl Record {
             route_start: AtomicU32::new(0),
             route_changed: AtomicBool::new(false),
             route_hwnd: AtomicU32::new(0),
-            automation_held: AtomicUsize::new(0),
+            automation_held: HeldKeys::default(),
             callback_slow: AtomicBool::new(false),
             pointer: Mutex::new(None),
             pointer_passed: AtomicBool::new(false),
@@ -208,7 +213,7 @@ impl Record {
             .or_else(|| self.first_person.get())
     }
 
-    fn observe(&self, event: RawInputEvent, held: &std::cell::RefCell<Vec<u32>>) -> bool {
+    fn observe(&self, event: RawInputEvent) -> bool {
         if !self.armed.load(Acquire) {
             return false;
         }
@@ -242,6 +247,15 @@ impl Record {
                 self.marker.fetch_add(1, Release);
                 true
             }
+            // The paired release of a key an earlier batch left down. It carries
+            // no observer's tag, and a restore that is still pending keeps this
+            // hook running while it is sent.
+            RawInputEvent::Keyboard {
+                tag,
+                up: true,
+                injected: true,
+                ..
+            } if tag == process_input_tag() as usize => false,
             RawInputEvent::Keyboard {
                 tag,
                 key,
@@ -262,22 +276,10 @@ impl Record {
                     if !same_window {
                         self.route_changed.store(true, Release);
                     }
-                    let mut held = held.borrow_mut();
-                    let pass = if !same_window {
-                        false
-                    } else if up {
-                        held.iter().rposition(|vk| *vk == key).is_some_and(|index| {
-                            held.remove(index);
-                            true
-                        })
-                    } else if self.person.load(Acquire) != NEVER || self.route_changed.load(Acquire)
-                    {
-                        false
-                    } else {
-                        held.push(key);
-                        true
-                    };
-                    self.automation_held.store(held.len(), Release);
+                    let may_press = same_window
+                        && self.person.load(Acquire) == NEVER
+                        && !self.route_changed.load(Acquire);
+                    let pass = self.automation_held.let_through(key, up, may_press);
                     self.payload.fetch_add(1, Release);
                     !pass
                 }
@@ -333,11 +335,20 @@ impl Record {
             }
             RawInputEvent::Keyboard { event_tick, .. }
             | RawInputEvent::Mouse { event_tick, .. } => {
-                // Raw Input may not see an event the routing hook suppresses.
-                // Invalidate continuity without recording a hook timestamp.
-                note_swallowed_foreign_input();
-                if self.hold_untagged_move(event) {
-                    return true;
+                // The person may have pressed this key or button before the
+                // hooks started. Swallowing its release would leave it down.
+                let release = match event {
+                    RawInputEvent::Keyboard { up, .. } => up,
+                    RawInputEvent::Mouse { message, .. } => is_button_release(message),
+                    _ => false,
+                };
+                if !release {
+                    // Raw Input may not see an event the routing hook suppresses.
+                    // Invalidate continuity without recording a hook timestamp.
+                    note_swallowed_foreign_input();
+                    if self.hold_untagged_move(event) {
+                        return true;
+                    }
                 }
                 #[cfg(all(feature = "desk-probe", debug_assertions))]
                 self.desk_hook(event, Some(Use::Person));
@@ -345,7 +356,7 @@ impl Record {
                     .first_person
                     .set((event_tick, input_tick().wrapping_sub(event_tick)));
                 self.person.store(now_ms(), Release);
-                true
+                !release
             }
         }
     }
@@ -384,12 +395,15 @@ pub(super) struct NativeObserver {
 
 impl NativeObserver {
     pub(super) fn start(pid: u32, floor: impl FnOnce() -> bool) -> Option<Arc<Self>> {
+        // Our own events are about to move Windows' last-input time, which hides
+        // what it says now. Ask before the hooks start, so that the wait for a
+        // slow Raw Input thread holds up nobody's keys.
+        note_unseen_input(PUMP_LAG);
         let record = Arc::new(Record::new());
         let observer = Arc::clone(&record);
-        let held = std::cell::RefCell::new(Vec::with_capacity(4));
         let hooks = InputHooks::start(Some(pid), PUMP_START, move |event| {
             let started = Instant::now();
-            let swallow = observer.observe(event, &held);
+            let swallow = observer.observe(event);
             if started.elapsed() > CALLBACK_BUDGET {
                 observer.callback_slow.store(true, Release);
             }
@@ -447,6 +461,15 @@ impl NativeObserver {
     }
 
     #[cfg(test)]
+    pub(super) fn held_button_for_test(posts: Arc<AtomicUsize>) -> Arc<Self> {
+        let mut observer = Self::keyboard_only_probe_for_test(posts);
+        Arc::get_mut(&mut observer)
+            .expect("a new fixture has one owner")
+            .held_at_start = true;
+        observer
+    }
+
+    #[cfg(test)]
     fn probe_for_test(fixture: ProbeFixture) -> Arc<Self> {
         assert_eq!(
             ECHO_MS, 30,
@@ -495,8 +518,9 @@ impl NativeObserver {
         self.record.route_changed.load(Acquire)
     }
 
-    pub(super) fn automation_held(&self) -> bool {
-        self.record.automation_held.load(Acquire) != 0
+    /// The keys our own events pressed and the hook has not seen released.
+    pub(super) fn automation_held(&self) -> &HeldKeys {
+        &self.record.automation_held
     }
 
     pub(super) fn stop_tracking_route(&self) {
@@ -507,7 +531,7 @@ impl NativeObserver {
     pub(super) fn post(&self, events: &[RawInputPost]) -> usize {
         #[cfg(test)]
         assert!(self.probe_fixture.is_none(), "fixture cannot post payload");
-        post_input(self.record.tag, events)
+        post_own(|| post_input(self.record.tag, events))
     }
 
     fn post_heartbeat(&self, mouse: RawInputPost) -> usize {
@@ -515,52 +539,44 @@ impl NativeObserver {
         if let Some(fixture) = &self.probe_fixture {
             assert!(matches!(mouse, RawInputPost::AbsoluteMouseProbe { .. }));
             fixture.posts.fetch_add(2, Relaxed);
-            let held = std::cell::RefCell::new(Vec::new());
             if let Some(tagged) = fixture.mouse_tagged {
-                assert!(self.record.observe(
-                    RawInputEvent::Mouse {
-                        tag: if tagged { self.record.tag } else { 0 },
-                        message: WM_MOUSEMOVE,
-                        point: ProbeFixture::START,
-                        flags: 1,
-                        injected: true,
-                        event_tick: 0,
-                    },
-                    &held,
-                ));
-            }
-            if fixture.foreign_move {
-                assert!(self.record.observe(
-                    RawInputEvent::Mouse {
-                        tag: 0,
-                        message: WM_MOUSEMOVE,
-                        point: ProbeFixture::START,
-                        flags: 1,
-                        injected: true,
-                        event_tick: 0,
-                    },
-                    &held,
-                ));
-            }
-            assert!(self.record.observe(
-                RawInputEvent::Keyboard {
-                    tag: self.record.heartbeat_tag,
-                    key: u32::from(UNASSIGNED),
-                    #[cfg(all(feature = "desk-probe", debug_assertions))]
-                    message: 0x0101,
-                    flags: 0x90,
-                    up: true,
+                assert!(self.record.observe(RawInputEvent::Mouse {
+                    tag: if tagged { self.record.tag } else { 0 },
+                    message: WM_MOUSEMOVE,
+                    point: ProbeFixture::START,
+                    flags: 1,
                     injected: true,
                     event_tick: 0,
-                },
-                &held,
-            ));
+                },));
+            }
+            if fixture.foreign_move {
+                assert!(self.record.observe(RawInputEvent::Mouse {
+                    tag: 0,
+                    message: WM_MOUSEMOVE,
+                    point: ProbeFixture::START,
+                    flags: 1,
+                    injected: true,
+                    event_tick: 0,
+                },));
+            }
+            assert!(self.record.observe(RawInputEvent::Keyboard {
+                tag: self.record.heartbeat_tag,
+                key: u32::from(UNASSIGNED),
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                message: 0x0101,
+                flags: 0x90,
+                up: true,
+                injected: true,
+                event_tick: 0,
+            },));
             return 2;
         }
-        post_tagged_input([
-            (self.record.tag, mouse),
-            (self.record.heartbeat_tag, MARKER),
-        ])
+        post_own(|| {
+            post_tagged_input([
+                (self.record.tag, mouse),
+                (self.record.heartbeat_tag, MARKER),
+            ])
+        })
     }
 
     fn probe_position(&self) -> Option<(i32, i32)> {
@@ -822,7 +838,6 @@ mod tests {
     fn passes_only_the_pending_raw_input_watch_marker_through_the_hook() {
         let record = Record::new();
         record.armed.store(true, Release);
-        let held = std::cell::RefCell::new(Vec::new());
         let key = |tag, up| RawInputEvent::Keyboard {
             tag,
             key: u32::from(UNASSIGNED),
@@ -837,14 +852,103 @@ mod tests {
             event_tick: input_tick(),
         };
         super::super::super::person_input::with_test_marker(|tag| {
-            assert!(!record.observe(key(tag, true), &held));
+            assert!(!record.observe(key(tag, true)));
             assert_eq!(record.person.load(Acquire), NEVER);
             assert_eq!(record.marker.load(Acquire), 0);
-            assert!(record.observe(key(record.tag, true), &held));
+            assert!(record.observe(key(record.tag, true)));
             assert_eq!(record.marker.load(Acquire), 1);
-            assert!(record.observe(key(tag, false), &held));
+            assert!(record.observe(key(tag, false)));
             assert_ne!(record.person.load(Acquire), NEVER);
         });
+    }
+
+    #[test]
+    fn the_persons_own_releases_pass_and_still_count_as_their_input() {
+        let observes = |event| {
+            let record = Record::new();
+            record.armed.store(true, Release);
+            let swallowed = record.observe(event);
+            assert_ne!(record.person.load(Acquire), NEVER);
+            swallowed
+        };
+        for (up, message, swallowed) in [
+            (true, 0x0202, false),
+            (true, 0x0205, false),
+            (true, 0x020C, false),
+            (false, 0x0201, true),
+            (false, WM_MOUSEMOVE, true),
+        ] {
+            assert_eq!(
+                observes(RawInputEvent::Mouse {
+                    tag: 0,
+                    message,
+                    point: (1, 1),
+                    flags: 0,
+                    injected: false,
+                    event_tick: 0,
+                }),
+                swallowed
+            );
+            // Key remappers inject the person's releases.
+            for injected in [false, true] {
+                assert_eq!(
+                    observes(RawInputEvent::Keyboard {
+                        tag: 0,
+                        key: 0xA2,
+                        #[cfg(all(feature = "desk-probe", debug_assertions))]
+                        message: if up { 0x0101 } else { 0x0100 },
+                        flags: 0,
+                        up,
+                        injected,
+                        event_tick: 0,
+                    }),
+                    !up
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn our_release_passes_when_the_addressed_window_is_no_longer_in_front() {
+        let record = Record::new();
+        record.armed.store(true, Release);
+        // Route 0 never matches the window in front.
+        let release = RawInputEvent::Keyboard {
+            tag: record.tag,
+            key: 0xA4,
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            message: 0x0101,
+            flags: 0,
+            up: true,
+            injected: true,
+            event_tick: 0,
+        };
+        assert!(record.observe(release), "a release without our press");
+        assert!(record.automation_held.let_through(0xA4, false, true));
+        assert!(!record.observe(release));
+        assert!(!record.automation_held.any());
+        assert!(record.route_changed.load(Acquire));
+    }
+
+    #[test]
+    fn the_paired_release_sent_after_a_batch_passes_and_is_not_the_person() {
+        let record = Record::new();
+        record.armed.store(true, Release);
+        let event = |up| RawInputEvent::Keyboard {
+            tag: process_input_tag() as usize,
+            key: 0xA4,
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            message: if up { 0x0101 } else { 0x0100 },
+            flags: 0,
+            up,
+            injected: true,
+            event_tick: 0,
+        };
+        assert!(!record.observe(event(true)));
+        assert_eq!(record.person.load(Acquire), NEVER);
+        // This process never sends a press with that tag.
+        assert!(record.observe(event(false)));
+        assert_ne!(record.person.load(Acquire), NEVER);
     }
 
     #[test]

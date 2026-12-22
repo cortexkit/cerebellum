@@ -42,10 +42,10 @@ The Fonso's browser closes automatically after a period of inactivity (see `/bro
 ### Hand a tab in your own Chrome to a Fonso
 
 1. Install the CortexKit Chrome extension (below).
-2. In Chrome, click the extension's toolbar button, **Hand this tab to Agent / take it back**, or right-click the page and choose **Hand tab to Agent / take it back**. The tab joins a blue tab group named **Agent**. You can also drag a tab into that group.
+2. In Chrome, click the extension's toolbar button, **Hand this tab to a Fonso / take it back**, or right-click the page and choose **Hand tab to a Fonso / take it back**. The tab stays in its window and joins that window's blue tab group named **Fonso**. You can also drag a tab into such a group.
 3. If an existing approval does not cover the site and action, the Fonso asks for permission. Approving a site in your Chrome does not approve it in the Fonso's own browser, or vice versa.
 
-Chrome shows a debugging bar while the Fonso acts. To take a tab back, click the toolbar button again or drag the tab out of the **Agent** group. Tabs outside the group are invisible to the Fonso.
+Chrome shows a debugging bar while the Fonso acts. To take a tab back, click the toolbar button again or drag the tab out of the **Fonso** group. Tabs outside these groups are invisible to the Fonso.
 
 You can also ask the Fonso to return one tab you handed over and keep working in the others. The tab stays open in Chrome. Returning it doesn't change your site permissions.
 
@@ -58,7 +58,7 @@ The extension works with Google Chrome only. It isn't in the Chrome Web Store ye
 1. Unzip the extension into a folder you will keep.
 2. Register the connection between Chrome and CortexKit by running `ck-cerebellum-native-host --register` (see Commands).
 3. Open `chrome://extensions` in Chrome.
-4. Turn on **Developer mode**, click **Load unpacked**, and choose the folder from step 1.
+4. Turn on **Developer mode**, click **Load unpacked**, and choose the folder from step 1. Chrome lists the extension as **Alfonso**.
 5. After installing a newer copy, click the extension's reload button on the same page.
 
 Chrome 137 and later ignores the `--load-extension` command-line switch, so don't use it to install the extension.
@@ -108,7 +108,7 @@ If you set `/computer_use/app_use` to `foreground`, Fonsos bring apps to the fro
 
 - **Stop the Fonso's turn** in the CortexKit apps. Every browser or app action still in progress is cancelled. An action that hadn't started is dropped; one that may already have had an effect is reported as unknown, and the Fonso reads again before retrying. When typing or key presses in a background app on macOS stop cleanly, the Fonso is also told how many key events were sent and whether a key may still be held.
 - **Touch the mouse or keyboard** to stop a takeover: once it sees your input it sends nothing further.
-- **Take your Chrome tab back** with the extension's toolbar button, or drag it out of the **Agent** group.
+- **Take your Chrome tab back** with the extension's toolbar button, or drag it out of the **Fonso** group.
 - **Revoke an approval** in the CortexKit apps. Fonsos can also give up their own site approvals.
 
 ## Features
@@ -140,7 +140,7 @@ Where the platforms differ:
 ### What it can reach
 
 - **Separate browser profiles**, one per Fonso, kept apart from your own browsing.
-- **Only the Chrome tabs you hand over**, plus tabs a Fonso opens in the **Agent** group. Other tabs are invisible to it. The extension connects to CortexKit through a channel only your account can open. Text reads mask some field values as a help, not a promise: a picture can still show them.
+- **Only the Chrome tabs you hand over**, plus tabs a Fonso opens in the **Fonso** group. Other tabs are invisible to it. The extension connects to CortexKit through a channel only your account can open. Text reads mask some field values as a help, not a promise: a picture can still show them.
 - **Site and app permissions** for each Fonso, separate from ordinary public browsing in its own browser. Captured sign-ins go straight to the Credential Vault. Saved logins can be filled only in the Fonso's own browser.
 
 On Linux X11, desktop connections use only the filesystem socket `/tmp/.X11-unix/X<N>`, including the X RECORD connection used to check mouse delivery. Each new connection checks that the socket and server are the ones bound to the active logind session. An X server restart requires a fresh session check. A root-owned X server is refused, including when a setuid `Xorg.wrap` starts Xorg as root.

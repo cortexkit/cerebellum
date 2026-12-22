@@ -1,9 +1,11 @@
 //! The outer ability tool owns admission, grant lookup, and the reply.
 
 pub(crate) mod host_command;
+mod release;
 #[cfg(test)]
 mod tests;
 mod values;
+pub(crate) use release::{send_replay, DeliveryGrant};
 
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -37,20 +39,30 @@ pub(super) fn is_request(frame: &Frame) -> bool {
 pub struct KeptGrant {
     ability: String,
     stamp: Stamp,
+    /// The call was a command to another app, such as sending an email. Its
+    /// reply holds only the command's status, never anything read from the app.
+    command: bool,
 }
 
 /// A finished call's reply can contain data read under the agent's grant.
-/// Never repeat it after that grant stops covering.
+/// Never deliver it after that grant stops covering: neither when it is first
+/// sent, because the read takes time, nor when it is repeated.
 ///
 /// `kept` decides which grant that is, not the reply: a failed call's reply
 /// names no ability, but its message can still repeat what the ability read.
 /// A reply without a kept grant is a refusal with a fixed text.
-pub(super) async fn check_replay(
+///
+/// A command's reply is delivered whether or not the grant still covers it.
+/// Hiding that an email went out could make the agent send it again.
+pub(super) async fn check_delivery(
     planes: &Planes,
     agent: &str,
     body: &Value,
     kept: Option<&KeptGrant>,
 ) -> Result<Option<Value>, subc_protocol::ErrorBody> {
+    if kept.is_some_and(|kept| kept.command) {
+        return Ok(None);
+    }
     let body = body.get("structuredContent").unwrap_or(body);
     let stamp = kept.map(|kept| kept.stamp);
     let Some(name) = kept
@@ -92,7 +104,7 @@ pub(super) async fn check_replay(
     match refusal {
         Failure::Reply(reply) => Ok(Some(reply)),
         Failure::CommitInProgress => Err(reconcile::retryable_error()),
-        Failure::Stopped => unreachable!("replay refusals carry a reply"),
+        Failure::Stopped => unreachable!("delivery refusals carry a reply"),
     }
 }
 
@@ -147,7 +159,15 @@ pub(super) async fn handle(
         )),
     };
     let mut audit = Audit::default();
-    let result = call.run(arguments, &mut audit).await;
+    let mut result = call.run(arguments, &mut audit).await;
+    // What a built-in ability read must not leave after its permission ended.
+    // Check before the audit row is written too, so the row names the refusal.
+    // An installed ability made the same check when its program finished.
+    let read = matches!(&result, Ok(reply)
+        if audit.command.is_none() && reply["ability"].as_str().is_some_and(reconcile::builtin));
+    if read {
+        result = Box::pin(call.recheck(result, audit.grant.as_ref())).await;
+    }
     #[cfg(all(test, ability_package_host_reviewed))]
     let _ = OBSERVED_PROGRESS.try_with(|progress| {
         progress.set(Some((audit.progress.host_calls, audit.progress.acted)));
@@ -182,6 +202,10 @@ pub(super) async fn handle(
     if suppress {
         return Ok(());
     }
+    // Writing the audit row takes time.
+    if read && recorded.is_ok() {
+        result = Box::pin(call.recheck(result, audit.grant.as_ref())).await;
+    }
     let mut reply = match result {
         Ok(reply) if recorded.is_ok() => reply,
         Ok(_) => json!({"outcome": "journal_unavailable"}),
@@ -210,12 +234,11 @@ pub(super) async fn handle(
     } else {
         crate::call_context::current_call_key()
     };
-    if let (Some(kept), Some(key)) = (kept, key) {
-        planes.calls.bind_ability_grant(
-            crate::journal::call_records::principal_label(facts.principal.as_ref()),
-            key,
-            kept,
-        );
+    let principal = crate::journal::call_records::principal_label(facts.principal.as_ref());
+    if let (Some(kept), Some(key)) = (&kept, &key) {
+        planes
+            .calls
+            .bind_ability_grant(principal.clone(), key.clone(), kept.clone());
     }
     if refused {
         audit.progress.annotate_failure(&mut reply);
@@ -226,6 +249,14 @@ pub(super) async fn handle(
         });
     }
     let h = &frame.header;
+    let address = (h.ver, h.channel, h.epoch, h.corr);
+    if let Some(kept) = kept.filter(|_| read && !refused) {
+        let record = key.map(|key| (principal, key));
+        return Box::pin(release::send(
+            planes, facts, writer, address, reply, kept, record,
+        ))
+        .await;
+    }
     crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
 }
 
@@ -427,6 +458,7 @@ impl Call<'_> {
         audit.grant = Some(KeptGrant {
             ability: version.ability.clone(),
             stamp,
+            command: command.is_some(),
         });
         let guard = InvocationGuard::bind(
             store,
@@ -455,6 +487,22 @@ impl Call<'_> {
         reply["version"] = manifest["version"].clone();
         reply["action"] = json!(action);
         Ok(reply)
+    }
+
+    /// Replace a finished read with a refusal if the grant it ran under ended
+    /// or was replaced in the meantime.
+    async fn recheck(
+        &self,
+        result: Result<Value, Failure>,
+        kept: Option<&KeptGrant>,
+    ) -> Result<Value, Failure> {
+        let reply = result?;
+        let agent = agent(self.facts).expect("a call that read a store has an agent");
+        match check_delivery(self.planes, agent, &reply, kept).await {
+            Ok(None) => Ok(reply),
+            Ok(Some(refusal)) => Err(Failure::Reply(refusal)),
+            Err(_) => Err(Failure::CommitInProgress),
+        }
     }
 
     fn unknown_ability(
