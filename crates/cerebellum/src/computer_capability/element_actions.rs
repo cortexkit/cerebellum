@@ -29,7 +29,8 @@ use cerebellum_computer::app_state::session::{Adoption, AppStateSessions, Sessio
 // state into text by the same key.
 use crate::browser::state_text::STATE_TEXT_FIELD;
 use cerebellum_computer::app_state::source::{
-    AppStateSource, ElementActionError, ElementFacts, ElementHandle, ReadBounds, TextAttribute,
+    AppStateReadError, AppStateSource, ElementActionError, ElementFacts, ElementHandle,
+    RawAppState, RawElement, ReadBounds, TextAttribute,
 };
 use cerebellum_computer::audit::{
     AccessibilityReadScope, ActuationElementIdentity, ActuationIntent, AuditToken,
@@ -1902,6 +1903,9 @@ pub(crate) struct SettledView {
 /// once two reads in a row show the same tree: a redraw elsewhere can come a
 /// frame before the press shows on the element.
 ///
+/// A pressed item inside a menu has rules of its own, in [`menu_settle`]:
+/// the menu that opens and closes with the press is not its effect.
+///
 /// With [`PersonWatch::Watched`], the settle returns without another read
 /// once the person has acted. There is no final diff after interruption: an
 /// AX read would delay the restore and could absorb the person's input into
@@ -1930,6 +1934,26 @@ pub(crate) fn settle_and_observe_view(
         PersonWatch::Watched(acted) => acted(),
         PersonWatch::StopWhen(stopped) => stopped(),
     };
+    if let Some((pressed, menu)) = pressed.and_then(|pressed| {
+        let menu = sessions.menu_press(conversation_key, grant, pressed.element_id)?;
+        Some((pressed, menu))
+    }) {
+        return menu_settle::settle(
+            menu_settle::MenuSettle {
+                source,
+                sessions,
+                conversation_key,
+                grant,
+                deadline,
+                expand_menus,
+                fronted: watched,
+                pressed,
+                menu,
+            },
+            &mut person_acted,
+            effects,
+        );
+    }
     let before = sessions.latest(conversation_key, grant);
     let had_baseline = before.is_some();
     // The pressed element's line in the read before the press. Without it
@@ -1945,23 +1969,12 @@ pub(crate) fn settle_and_observe_view(
             return None;
         }
         let pressed_changed = pressed_before.as_ref().is_some_and(|(pressed, line)| {
-            pressed_line_now(source, grant, pressed.handle, deadline)
-                .is_some_and(|now| now != *line)
+            pressed_element_now(source, grant, pressed.handle, deadline).is_some_and(|now| {
+                cerebellum_computer::app_state::render::describe(&now).signature() != *line
+            })
         });
         let seen = SeenMarks::read(source, grant);
-        let bounds = if watched {
-            ReadBounds {
-                timeout: deadline.saturating_duration_since(Instant::now()),
-                ..ReadBounds::default()
-            }
-        } else {
-            ReadBounds::default()
-        };
-        let raw = if expand_menus {
-            source.read_app_state_expanding_menus(grant, bounds)
-        } else {
-            source.read_app_state(grant, bounds)
-        };
+        let raw = settle_read(source, grant, expand_menus, watched.then_some(deadline));
         if let Some(effects) = effects.as_deref_mut() {
             effects.sample(source, grant);
         }
@@ -1987,29 +2000,7 @@ pub(crate) fn settle_and_observe_view(
                     };
                 if done {
                     let observed = sessions.observe(conversation_key, grant, &read);
-                    let mut seen = SeenMarks {
-                        after_agent_input: true,
-                        ..seen
-                    };
-                    // A missed reading says nothing about whether focus or the
-                    // window moved. Keep the last reading for that comparison,
-                    // and keep counting hardware input from when it was taken.
-                    let focus_unreadable = matches!(seen.focused, Reading::Unreadable);
-                    let window_unreadable = matches!(seen.window, Reading::Unreadable);
-                    if let Some(previous) = (focus_unreadable || window_unreadable)
-                        .then(|| sessions.last_seen(conversation_key, grant))
-                        .flatten()
-                    {
-                        if focus_unreadable && matches!(previous.focused, Reading::Read(_)) {
-                            seen.focused = previous.focused;
-                            seen.at = seen.at.min(previous.at);
-                        }
-                        if window_unreadable && matches!(previous.window, Reading::Read(_)) {
-                            seen.window = previous.window;
-                            seen.at = seen.at.min(previous.at);
-                        }
-                    }
-                    sessions.remember_seen(conversation_key, grant, seen);
+                    remember_settled(sessions, conversation_key, grant, seen);
                     let pressed_shown = pressed_before.as_ref().is_some_and(|(pressed, _)| {
                         let id = pressed.element_id;
                         observed.diff.changed.iter().any(|changed| changed == id)
@@ -2057,15 +2048,67 @@ fn line_signature(
     None
 }
 
-/// The pressed element's line as it reads now, from a read of that element
+/// One whole read of a settle, bounded by `fronted_until` while the
+/// application is in front and otherwise by the ordinary read budget.
+fn settle_read(
+    source: &dyn AppStateSource,
+    grant: &ProcessGrant,
+    expand_menus: bool,
+    fronted_until: Option<Instant>,
+) -> Result<RawAppState, AppStateReadError> {
+    let mut bounds = ReadBounds::default();
+    if let Some(deadline) = fronted_until {
+        bounds.timeout = deadline.saturating_duration_since(Instant::now());
+    }
+    if expand_menus {
+        source.read_app_state_expanding_menus(grant, bounds)
+    } else {
+        source.read_app_state(grant, bounds)
+    }
+}
+
+/// Remember the marks taken with a settle's last read as what the
+/// conversation was shown.
+fn remember_settled(
+    sessions: &AppStateSessions,
+    conversation_key: &str,
+    grant: &ProcessGrant,
+    seen: SeenMarks,
+) {
+    let mut seen = SeenMarks {
+        after_agent_input: true,
+        ..seen
+    };
+    // A missed reading says nothing about whether focus or the
+    // window moved. Keep the last reading for that comparison,
+    // and keep counting hardware input from when it was taken.
+    let focus_unreadable = matches!(seen.focused, Reading::Unreadable);
+    let window_unreadable = matches!(seen.window, Reading::Unreadable);
+    if let Some(previous) = (focus_unreadable || window_unreadable)
+        .then(|| sessions.last_seen(conversation_key, grant))
+        .flatten()
+    {
+        if focus_unreadable && matches!(previous.focused, Reading::Read(_)) {
+            seen.focused = previous.focused;
+            seen.at = seen.at.min(previous.at);
+        }
+        if window_unreadable && matches!(previous.window, Reading::Read(_)) {
+            seen.window = previous.window;
+            seen.at = seen.at.min(previous.at);
+        }
+    }
+    sessions.remember_seen(conversation_key, grant, seen);
+}
+
+/// The pressed element as it reads now, from a read of that element
 /// alone (no children), bounded by the time left in the settle. `None` when
 /// the time is up or the element cannot be read.
-fn pressed_line_now(
+fn pressed_element_now(
     source: &dyn AppStateSource,
     grant: &ProcessGrant,
     handle: &ElementHandle,
     deadline: Instant,
-) -> Option<String> {
+) -> Option<RawElement> {
     let timeout = deadline.saturating_duration_since(Instant::now());
     if timeout.is_zero() {
         return None;
@@ -2078,14 +2121,13 @@ fn pressed_line_now(
     let read = source
         .read_element_state(grant, handle, bounds, false)
         .ok()?;
-    let element = read.roots.first()?;
-    Some(cerebellum_computer::app_state::render::describe(element).signature())
+    read.roots.into_iter().next()
 }
 
 /// Every element of a read with its line, in reading order: two reads with
 /// the same lines show the same tree, so the application has stopped
 /// changing between them.
-fn tree_lines(read: &cerebellum_computer::app_state::source::RawAppState) -> Vec<(u64, String)> {
+fn tree_lines(read: &RawAppState) -> Vec<(u64, String)> {
     let mut lines = Vec::new();
     let mut stack: Vec<_> = read.roots.iter().rev().collect();
     while let Some(element) = stack.pop() {
@@ -2421,7 +2463,7 @@ where
         };
         let before = grant
             .as_ref()
-            .and_then(|grant| sessions.latest(conversation, grant));
+            .and_then(|grant| sessions.latest_before_batch(conversation, grant));
         let mut steps = Vec::new();
         #[cfg(windows)]
         let mut background_change = None;
@@ -2530,12 +2572,12 @@ where
         if acted {
             if unreadable {
                 add_diff_view(&mut reply, None, &parsed.view);
-            } else if let Some(after) = grant
+            } else if let Some((grant, after)) = grant
                 .as_ref()
-                .and_then(|grant| sessions.latest(conversation, grant))
+                .and_then(|grant| Some((grant, sessions.latest(conversation, grant)?)))
             {
                 let combined = if let Some(before) = before {
-                    after.compared_with(&before)
+                    sessions.changes_since(conversation, grant, &before, after)
                 } else {
                     after
                 };
@@ -3666,6 +3708,8 @@ where
         }
     }
 }
+
+mod menu_settle;
 
 #[path = "fronted_menu.rs"]
 mod fronted_menu;

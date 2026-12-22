@@ -20,7 +20,16 @@ fn menu_desk() -> support::Desk {
     let title = |token, title: &str| RawElement::fixture(token, "AXMenuBarItem").titled(title);
     let menu = |token, items| RawElement::fixture(token, "AXMenu").with_children(items);
     let roots = vec![
-        RawElement::fixture(1, "AXWindow").titled("Untitled"),
+        // Enough lines that one change is not most of the window.
+        RawElement::fixture(1, "AXWindow")
+            .titled("Untitled")
+            .with_children(
+                (0..4)
+                    .map(|row| {
+                        RawElement::fixture(10 + row, "AXStaticText").titled(&format!("Row {row}"))
+                    })
+                    .collect(),
+            ),
         RawElement::fixture(100, "AXMenuBar").with_children(vec![
             title(101, "Apfel")
                 .with_children(vec![menu(102, vec![item(LOCK, "Bildschirm sperren")])]),
@@ -118,6 +127,75 @@ async fn press(rig: &Rig, arguments: Value) -> Value {
     reply
 }
 
+/// Let `command` put a ruler into the window at whole read `effect_at` after its
+/// press, and leave its menu open until read `closed_at`.
+fn script_command(desk: &support::Desk, command: u64, effect_at: usize, closed_at: usize) {
+    fn arm(desk: &support::Desk, command: u64, effect_at: usize, closed_at: usize, read: usize) {
+        let next = desk.clone();
+        desk.state().on_app_read = Some(support::DeskHook(Arc::new(move || {
+            let pressed = next.state().presses.contains(&command);
+            if pressed {
+                let mut state = next.state();
+                if read == closed_at {
+                    state.menus.open.clear();
+                }
+                if read == effect_at {
+                    state.roots[0]
+                        .children
+                        .push(RawElement::fixture(20, "AXRuler"));
+                }
+            }
+            arm(
+                &next,
+                command,
+                effect_at,
+                closed_at,
+                read + usize::from(pressed),
+            );
+        })));
+    }
+    desk.state().menus.lingering = true;
+    arm(desk, command, effect_at, closed_at, 0);
+}
+
+/// The menu that the run opens is open, or closing, while the command takes
+/// effect. The reply is about the window, and so is the next one.
+#[tokio::test]
+async fn the_reply_reports_the_command_and_not_the_menu_the_run_opened() {
+    for (effect_at, closed_at) in [(0, 1), (1, 0), (3, 1), (1, usize::MAX)] {
+        let (rig, ids) = menu_rig(&["Select All", "Copy"]).await;
+        script_command(&rig.desk, SELECT_ALL, effect_at, closed_at);
+        let reply = press(&rig, json!({"element_id": ids[0]})).await;
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        assert_eq!(reply["state_report"], "diff", "{reply}");
+        let text = reply["state_text"].as_str().unwrap();
+        assert!(text.contains(" ruler\n"), "{reply}");
+        assert!(!text.contains("menu"), "{reply}");
+        assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
+        assert!(reply.get("fronting_bound_exceeded").is_none(), "{reply}");
+
+        // A command with no effect: nothing of the first menu is left over.
+        rig.desk.state().menus.lingering = false;
+        let reply = press(&rig, json!({"element_id": ids[1]})).await;
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        let text = reply["state_text"].as_str().unwrap();
+        assert!(text.contains("No change seen"), "{reply}");
+    }
+}
+
+/// A batch reports from its first press to its last, without the menus.
+#[tokio::test]
+async fn a_batch_of_menu_commands_reports_only_what_they_did() {
+    let (rig, ids) = menu_rig(&["Select All", "Find Next"]).await;
+    script_command(&rig.desk, SELECT_ALL, 1, usize::MAX);
+    let reply = press(&rig, json!({"element_ids": ids})).await;
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert_eq!(reply["state_report"], "diff", "{reply}");
+    let text = reply["state_text"].as_str().unwrap();
+    assert!(text.contains(" ruler\n"), "{reply}");
+    assert!(!text.contains("menu"), "{reply}");
+}
+
 #[tokio::test]
 async fn a_background_menu_command_opens_its_menu_is_pressed_and_restores() {
     let (rig, ids) = menu_rig(&["Select All"]).await;
@@ -149,6 +227,10 @@ async fn a_submenu_a_press_opened_is_closed_again() {
     assert_eq!(reply["outcome"], "completed", "{reply}");
     assert_eq!(rig.desk.state().presses, [EDIT, FIND]);
     assert_eq!(rig.desk.state().menus.cancels, [EDIT_MENU]);
+    let text = reply["state_text"].as_str().unwrap();
+    assert!(text.contains("Opened menu:\n"), "{reply}");
+    assert!(text.contains("Find Next"), "{reply}");
+    assert!(!text.contains("Select All"), "{reply}");
 }
 
 /// The command stays disabled, and the application answers the cancel only
