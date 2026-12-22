@@ -206,7 +206,7 @@ fn dispatch_synthetic_to_pid_paced(
         .map_err(|_| {
             DriverError::InvalidRequest("process generation evidence is not a kernel start time")
         })?;
-    let steps = match keys.chord_steps() {
+    let steps = match keys.chord_steps(None) {
         Some(steps) => steps.map_err(DriverError::SyntheticDispatchFailed)?,
         None => super::macos_synthetic::synthetic_event_steps(&request.action)?,
     };
@@ -688,7 +688,16 @@ impl crate::dispatch::FrontingBracketHost for MacBracketHost {
         let Some(pointer) = self.pointer.as_mut() else {
             // A shortcut's events are built here, in front of the person's
             // application: the layout can change with the front.
-            let steps = match self.keys.as_mut().and_then(Keys::chord_steps) {
+            let left = Duration::from_millis(
+                observation
+                    .deadline_ms
+                    .saturating_sub(elapsed_millis(self.started)),
+            );
+            let chord = self
+                .keys
+                .as_mut()
+                .and_then(|keys| keys.chord_steps(Some(left)));
+            let steps = match chord {
                 Some(steps) => steps?,
                 None => self
                     .units

@@ -55,7 +55,7 @@ fn a_shortcut_carries_the_key_code_of_its_letter_and_so_does_a_later_release() {
         COMMAND,
         Some(reader(&[(0x0d, 'z'), (0x06, 'w')])),
     );
-    let steps = keys.chord_steps().unwrap().unwrap();
+    let steps = keys.chord_steps(None).unwrap().unwrap();
     assert_eq!(key_codes(&steps), [0x0d, 0x0d]);
 
     let held = held_chord_steps(SyntheticKey::Z, COMMAND).unwrap();
@@ -77,7 +77,7 @@ fn a_refused_shortcut_builds_no_event_and_brings_nothing_to_the_front() {
             reason: reason.into(),
         };
         assert_eq!(keys.before_front(1, &mut Menu(false)), Err(refusal.clone()));
-        let failure = keys.chord_steps().unwrap().unwrap_err();
+        let failure = keys.chord_steps(None).unwrap().unwrap_err();
         assert_eq!(failure, nothing_posted(refusal));
     }
 }

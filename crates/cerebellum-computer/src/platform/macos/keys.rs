@@ -56,8 +56,9 @@ pub(super) struct Chord {
 impl Chord {
     /// The key code for the layout in use now. The layout is read again
     /// unless it is still the one of this action's earlier read: macOS can
-    /// switch it when an application comes to the front.
-    fn key_code(&mut self) -> Result<u16, ProcessEventRefusal> {
+    /// switch it when an application comes to the front. A read takes `limit`
+    /// at most.
+    fn key_code(&mut self, limit: Duration) -> Result<u16, ProcessEventRefusal> {
         if key_character(self.key).is_some() {
             let identifier = cerebellum_macos::keyboard_layout_identifier();
             let current = identifier.is_some()
@@ -66,9 +67,10 @@ impl Chord {
                     .as_ref()
                     .is_some_and(|reading| reading.identifier == identifier);
             if !current {
-                let layout = self.reader.as_ref().and_then(|reader| {
-                    (reader.0)(identifier.as_deref(), Instant::now() + LAYOUT_READ_TIMEOUT)
-                });
+                let layout = self
+                    .reader
+                    .as_ref()
+                    .and_then(|reader| (reader.0)(identifier.as_deref(), Instant::now() + limit));
                 self.reading = Some(LayoutReading { identifier, layout });
             }
         }
@@ -85,8 +87,9 @@ impl Chord {
 
     fn steps(
         &mut self,
+        limit: Duration,
     ) -> Result<Vec<SyntheticStep<cerebellum_macos::OwnedCgEvent>>, ProcessEventRefusal> {
-        let key_code = self.key_code()?;
+        let key_code = self.key_code(limit)?;
         let steps = chord_event_steps(key_code, self.modifiers).map_err(|error| {
             ProcessEventRefusal::WindowServerUnreadable {
                 reason: error.to_string(),
@@ -139,19 +142,22 @@ impl Keys {
             return Err(menu_open_refusal());
         }
         match &mut self.chord {
-            Some(chord) => chord.key_code().map(|_| ()),
+            Some(chord) => chord.key_code(LAYOUT_READ_TIMEOUT).map(|_| ()),
             None => Ok(()),
         }
     }
 
-    /// The shortcut's events, or `None` for an action that isn't one.
+    /// The shortcut's events, or `None` for an action that isn't one. `limit`
+    /// is what a temporary front has left, when there is one.
     pub(super) fn chord_steps(
         &mut self,
+        limit: Option<Duration>,
     ) -> Option<Result<Vec<SyntheticStep<cerebellum_macos::OwnedCgEvent>>, SequencePostFailure>>
     {
+        let limit = limit.map_or(LAYOUT_READ_TIMEOUT, |left| left.min(LAYOUT_READ_TIMEOUT));
         self.chord
             .as_mut()
-            .map(|chord| chord.steps().map_err(nothing_posted))
+            .map(|chord| chord.steps(limit).map_err(nothing_posted))
     }
 }
 
