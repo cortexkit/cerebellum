@@ -1925,9 +1925,8 @@ async fn handle_session_turn_ended(
 /// Only `reserved:broca` reaches it: [`refuses_image_resolve`] turns every other
 /// caller away before any preflight or request validation runs.
 ///
-/// A handle that is unknown, expired, outside the union of scope refs the
-/// caller may read, or whose
-/// stamped epoch is not confirmed live gets the same refusal body.
+/// A handle that is unknown, expired, outside the caller's verified scopes,
+/// or blocked by a disclosure check gets the same refusal body.
 async fn handle_image_resolve(
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
@@ -1963,7 +1962,7 @@ async fn handle_image_resolve(
     // Error frame would violate that contract.
     debug_assert!(resolved
         .as_ref()
-        .is_none_or(|(resolved, _)| resolved.body.len() <= image_handles::MAX_RESOLVE_BODY_BYTES));
+        .is_none_or(|image| image.resolved.body.len() <= image_handles::MAX_RESOLVE_BODY_BYTES));
     let unavailable = || {
         json!({
             "outcome": image_handles::UNAVAILABLE,
@@ -1972,7 +1971,12 @@ async fn handle_image_resolve(
             "detail": {"field": "handle"},
         })
     };
-    let Some((resolved, website)) = resolved else {
+    let Some(image_handles::LiveImage {
+        resolved,
+        website,
+        agent_id,
+    }) = resolved
+    else {
         return send_tool_response(writer, ver, channel, epoch, corr, unavailable()).await;
     };
     let flags = Flags::new(resolved.binary, subc_protocol::Priority::Interactive, false);
@@ -1986,9 +1990,9 @@ async fn handle_image_resolve(
         resolved.body,
     )
     .map_err(|e| ModuleError::Message(e.to_string()))?;
-    if let Some(proof) = website {
+    if website.is_some() || agent_id.is_some() {
         let fallback = tool_response_frame(ver, channel, epoch, corr, unavailable())?;
-        return crate::egress::StoredReply::single(frame, (*proof).clone(), fallback)
+        return crate::egress::StoredReply::image(frame, website, agent_id, fallback)
             .send(writer, planes)
             .await;
     }

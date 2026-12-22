@@ -142,11 +142,42 @@ impl Document {
         self.activated.clone().unwrap_or_default()
     }
 
+    fn image_imports(&self) -> BTreeSet<String> {
+        self.cuts
+            .values()
+            // Legacy imports already applied their labels; they do not hold
+            // any labels back from the receiving computer.
+            .filter(|cut| matches!(cut.stage, Some(Stage::Proof(_))))
+            .flat_map(|cut| cut.payloads.keys().cloned())
+            .collect()
+    }
+
     /// Begin a version 3 candidate after converting any parked legacy cuts.
     /// The caller still has to admit and commit this candidate.
     pub(super) fn upgrade_to_v3(&mut self) {
         self.format_version = VERSION_3;
         self.activated.get_or_insert_with(BTreeMap::new);
+    }
+}
+
+/// Staged import owners from the last trusted checkpoint, plus any import
+/// about to be written. `None` means the checkpoint could not be read or its
+/// write outcome could not be confirmed. External edits are not seen until
+/// the next checkpoint read because egress consults only this view.
+#[derive(Default)]
+pub(super) struct ImageImports(Mutex<Option<BTreeSet<String>>>);
+
+impl ImageImports {
+    pub(super) fn readable_empty() -> Self {
+        Self(Mutex::new(Some(BTreeSet::new())))
+    }
+
+    fn replace(&self, view: Option<BTreeSet<String>>) -> Option<BTreeSet<String>> {
+        std::mem::replace(&mut *self.0.lock().unwrap(), view)
+    }
+
+    fn publish(&self, document: Option<&Document>) {
+        self.replace(document.map(Document::image_imports));
     }
 }
 
@@ -219,19 +250,32 @@ pub(super) async fn admit_source(
 }
 
 impl Participant {
-    /// Read the checkpoint at startup and give `marks` its activated labels
-    /// before the first query is answered. If the checkpoint can't be read,
-    /// queries report content as private until a later read succeeds.
+    pub(crate) fn image_disclosure_allowed(&self, agent: &str) -> bool {
+        self.image_imports
+            .0
+            .lock()
+            .ok()
+            .is_some_and(|view| view.as_ref().is_some_and(|owners| !owners.contains(agent)))
+    }
+
+    fn publish_read_views(&self, marks: &PrivateContent, document: Option<&Document>) {
+        marks.publish_activated(document.map(Document::activated_view));
+        self.image_imports.publish(document);
+    }
+
+    /// Load activated labels and staged import owners before serving requests.
+    /// If the checkpoint can't be read, queries report content as private and
+    /// agent-owned screenshots stay unavailable until a later read succeeds.
     pub(crate) fn publish_view_at_start(&self, marks: &PrivateContent) {
         match self.state.try_lock() {
             Ok(guard) => {
-                let view = self.read_now(&guard.document).ok().map(|doc| {
-                    self.released.project(&doc);
-                    doc.activated_view()
-                });
-                marks.publish_activated(view);
+                let document = self.read_now(&guard.document).ok();
+                if let Some(doc) = &document {
+                    self.released.project(doc);
+                }
+                self.publish_read_views(marks, document.as_ref());
             }
-            Err(_) => marks.publish_activated(None),
+            Err(_) => self.publish_read_views(marks, None),
         }
     }
 
@@ -248,7 +292,7 @@ impl Participant {
         }
         let Some(path) = self.path.clone() else {
             if !self.requires_persistence {
-                marks.publish_activated(Some(guard.document.activated_view()));
+                self.publish_read_views(marks, Some(&guard.document));
             }
             return;
         };
@@ -292,7 +336,7 @@ impl Participant {
             if let Ok(document) = loaded {
                 if let Ok(guard) = participant.state.try_lock() {
                     if guard.generation == generation {
-                        marks.publish_activated(Some(document.activated_view()));
+                        participant.publish_read_views(&marks, Some(&document));
                         participant.released.project(&document);
                     }
                 }

@@ -67,6 +67,7 @@ pub(crate) struct Participant {
     /// left at startup. Until then no request trusts the surviving entry.
     directory_synced: Arc<std::sync::atomic::AtomicBool>,
     view_retry: Mutex<checkpoint::ViewRetry>,
+    image_imports: Arc<checkpoint::ImageImports>,
     /// Agents released from this computer, whose tool calls are refused.
     released: Arc<released::Released>,
     #[cfg(test)]
@@ -141,6 +142,7 @@ impl Participant {
             waiting: Mutex::new(waiting::Source::Isolated),
             directory_synced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             view_retry: Mutex::default(),
+            image_imports: Arc::new(checkpoint::ImageImports::readable_empty()),
             released: Arc::default(),
             #[cfg(test)]
             before_retry_read: Mutex::new(None),
@@ -172,6 +174,7 @@ impl Participant {
             path,
             data_home: home.map(Path::to_owned),
             requires_persistence: true,
+            image_imports: Arc::default(),
             // Startup sets the route; until then, queries answer private.
             waiting: Mutex::new(waiting::Source::Unwired),
             ..Self::in_memory()

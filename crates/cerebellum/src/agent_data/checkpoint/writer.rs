@@ -20,6 +20,21 @@ enum Saved {
 }
 
 impl Participant {
+    fn publish_loaded(
+        &self,
+        marks: &PrivateContent,
+        writes: &WriteContext,
+        document: Option<&Document>,
+    ) -> Outcome<()> {
+        // Build the projections before acquiring the terminal's publication lock.
+        let activated = document.map(Document::activated_view);
+        let imports = document.map(Document::image_imports);
+        writes.publish_read(|| {
+            marks.publish_activated(activated);
+            self.image_imports.replace(imports);
+        })
+    }
+
     async fn lock_checkpoint(&self, op: Op) -> Outcome<Guard> {
         let lock = self.state.clone().lock_owned();
         if matches!(op, Op::Describe | Op::Busy | Op::Diverged | Op::Status) {
@@ -56,8 +71,7 @@ impl Participant {
             let mut guard = self.lock_checkpoint(request.op()).await?;
             guard.generation += 1;
             let loaded = self.read_now(&guard.document);
-            let view = loaded.as_ref().ok().map(Document::activated_view);
-            writes.publish_read(|| marks.publish_activated(view))?;
+            self.publish_loaded(marks, writes, loaded.as_ref().ok())?;
             let document = loaded?;
             self.released.project(&document);
             return Ok((guard, document, false));
@@ -136,8 +150,7 @@ impl Participant {
                 }
             }
             guard.generation += 1;
-            let view = loaded.as_ref().ok().map(Document::activated_view);
-            writes.publish_read(|| marks.publish_activated(view))?;
+            self.publish_loaded(marks, writes, loaded.as_ref().ok())?;
             let document = match loaded {
                 Ok(document) => document,
                 Err(_) if replay => return Err(writes.unknown_outcome()),
@@ -212,7 +225,7 @@ impl Participant {
                 // retry can publish a durable view, whatever view was
                 // published before.
                 guard.generation += 1;
-                writes.publish_read(|| marks.publish_activated(None))?;
+                self.publish_loaded(marks, writes, None)?;
                 if replay {
                     Err(writes.unknown_outcome())
                 } else {
@@ -233,6 +246,7 @@ impl Participant {
         let path = self.path.clone();
         let home = self.data_home.clone();
         let worker_marks = Arc::clone(marks);
+        let image_imports = Arc::clone(&self.image_imports);
         let worker_writes = writes.clone();
         let released = Arc::clone(&self.released);
         let io = path.as_ref().map(|_| self.begin_destructive_io());
@@ -258,6 +272,7 @@ impl Participant {
                 ) {
                     marks.publish_activated(Some(document.activated_view()));
                 }
+                image_imports.publish(Some(&document));
                 guard.document = document.clone();
                 released.project(&document);
                 return Ok(Saved::Durable(guard, document));
@@ -284,8 +299,13 @@ impl Participant {
                     writes.authorize(kind)?;
                     // Remember the authorized write before entering the
                     // filesystem, including if the blocking worker unwinds.
+                    let importing = key.op == Op::Import;
                     guard.pending = Some(key);
-                    let _close_on_unwind = CloseOnUnwind(marks);
+                    let _close_on_unwind = CloseOnUnwind(marks, &image_imports);
+                    // The importing owners must be blocked before a staged
+                    // checkpoint can become visible, even before confirmation.
+                    let previous_imports =
+                        importing.then(|| image_imports.replace(Some(document.image_imports())));
                     let mut closed = previous_view.is_some();
                     if closed {
                         marks.publish_activated(None);
@@ -305,11 +325,15 @@ impl Participant {
                             if let Some(view) = previous_view {
                                 marks.publish_activated(Some(view));
                             }
+                            if let Some(view) = previous_imports {
+                                image_imports.replace(view);
+                            }
                             guard.pending = None;
                             writes.release_outcome();
                             return Err(unavailable(error.kind()).into());
                         }
                         Err(ReplaceError::AfterRename(_)) => {
+                            image_imports.publish(None);
                             if !closed {
                                 marks.publish_activated(None);
                                 closed = true;
@@ -324,7 +348,7 @@ impl Participant {
                             }
                         }
                     }
-                    publish_final(&path, &document, marks, closed);
+                    publish_final(&path, &document, marks, &image_imports, closed);
                     released.project(&document);
                     guard.pending = None;
                 }
@@ -370,7 +394,7 @@ impl Participant {
         match first {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
-                marks.publish_activated(None);
+                self.publish_read_views(marks, None);
                 closed = true;
                 let retry = tokio::task::spawn_blocking({
                     let path = path.clone();
@@ -390,7 +414,7 @@ impl Participant {
                 }
             }
             Err(error) => {
-                marks.publish_activated(None);
+                self.publish_read_views(marks, None);
                 return Err(error);
             }
         }
@@ -402,16 +426,17 @@ impl Participant {
         let (mut guard, document) = {
             let path = path.clone();
             let marks = Arc::clone(marks);
+            let image_imports = Arc::clone(&self.image_imports);
             tokio::task::spawn_blocking(move || {
-                let _close_on_unwind = CloseOnUnwind(&marks);
-                publish_final(&path, &document, &marks, closed);
+                let _close_on_unwind = CloseOnUnwind(&marks, &image_imports);
+                publish_final(&path, &document, &marks, &image_imports, closed);
                 (guard, document)
             })
             .await
             .map_err(|error| writes.worker_failed(error))?
         };
         #[cfg(not(test))]
-        publish_final(path, &document, marks, closed);
+        publish_final(path, &document, marks, &self.image_imports, closed);
         self.released.project(&document);
         guard.pending = None;
         guard.wrote_v3 |= document.is_version_3();
@@ -471,22 +496,30 @@ fn replace_intermediate(path: &Path, bytes: &[u8]) -> Result<(), ErrorBody> {
 }
 
 // An unwind after rename must leave queries closed until recovery syncs the survivor.
-struct CloseOnUnwind<'a>(&'a PrivateContent);
+struct CloseOnUnwind<'a>(&'a PrivateContent, &'a ImageImports);
 impl Drop for CloseOnUnwind<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.0.publish_activated(None);
+            self.1.publish(None);
         }
     }
 }
 
-fn publish_final(_path: &Path, document: &Document, marks: &PrivateContent, closed: bool) {
+fn publish_final(
+    _path: &Path,
+    document: &Document,
+    marks: &PrivateContent,
+    image_imports: &ImageImports,
+    closed: bool,
+) {
     #[cfg(test)]
     replacement::faults::run(_path, replacement::faults::Point::BeforePublication)
         .expect("publication observation cannot fail");
     if closed {
         marks.publish_activated(Some(document.activated_view()));
     }
+    image_imports.publish(Some(document));
     #[cfg(test)]
     replacement::faults::run(_path, replacement::faults::Point::AfterPublication)
         .expect("publication observation cannot fail");

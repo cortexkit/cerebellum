@@ -12,6 +12,7 @@ mod archive_recorder;
 mod carried_streams;
 mod fixture_replay;
 mod floor;
+mod image_handles;
 mod released;
 pub(crate) mod released_admission;
 mod released_withdrawal;

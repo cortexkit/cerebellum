@@ -57,6 +57,12 @@ pub struct Resolved {
     pub binary: bool,
 }
 
+pub(crate) struct LiveImage {
+    pub(crate) resolved: Resolved,
+    pub(crate) website: Option<Arc<PageProof>>,
+    pub(crate) agent_id: Option<String>,
+}
+
 /// The body of a successful resolve: `u32` head length, the head JSON, then
 /// the image's own encoded bytes.
 fn binary_body(content_type: &str, sha256: &str, bytes: &[u8]) -> Vec<u8> {
@@ -387,7 +393,7 @@ impl ImageHandles {
         request: &Requested,
         scopes: &ScopeRevocation,
         deadline: Option<tokio::time::Instant>,
-    ) -> Option<(Resolved, Option<Arc<PageProof>>)> {
+    ) -> Option<LiveImage> {
         let (source, head, website) =
             self.read_entry(handle, crate::wall_clock_ms(), |entry| {
                 let own = request.scope.is_exactly(&entry.scope);
@@ -444,7 +450,11 @@ impl ImageHandles {
                 .flatten()
             })
             .flatten()
-            .map(|resolved| (resolved, website))
+            .map(|resolved| LiveImage {
+                resolved,
+                website,
+                agent_id: verified.agent_id().map(str::to_owned),
+            })
     }
 
     /// Inspect retained fixture bytes without claiming live daemon authority.

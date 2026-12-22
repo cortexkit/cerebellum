@@ -1,9 +1,11 @@
-//! Final enqueue of retained Your Chrome data. The route's private proxy
-//! never carries the protected body: the winning terminal owns it until egress.
+//! Final enqueue of retained browser data and screenshot bytes. The private
+//! proxy carries a placeholder, not the protected bytes, while the route
+//! chooses which reply to deliver.
 
 use super::{ConnectionDeadlines, DeliveryId, FlushAck, TerminalDelivery};
 use crate::grant_enforcement::reply_release::PageProof;
 use crate::{ModuleError, Planes, TerminalArbiter};
+use std::sync::Arc;
 use subc_protocol::{Frame, FrameType};
 use tokio::{sync::mpsc, time::Instant};
 
@@ -17,6 +19,11 @@ pub(crate) enum Disclosure {
         proof: PageProof,
         fallback: Option<Frame>,
     },
+    Image {
+        website: Option<Arc<PageProof>>,
+        agent_id: Option<String>,
+        fallback: Option<Frame>,
+    },
     Late(LatePage),
 }
 
@@ -26,6 +33,22 @@ impl StoredReply {
             frame,
             check: Disclosure::Single {
                 proof,
+                fallback: Some(fallback),
+            },
+        }
+    }
+
+    pub(crate) fn image(
+        frame: Frame,
+        website: Option<Arc<PageProof>>,
+        agent_id: Option<String>,
+        fallback: Frame,
+    ) -> Self {
+        Self {
+            frame,
+            check: Disclosure::Image {
+                website,
+                agent_id,
                 fallback: Some(fallback),
             },
         }
@@ -49,7 +72,7 @@ impl StoredReply {
 
 impl Disclosure {
     pub(crate) fn finish_arbitrated(&mut self, planes: &Planes, request: &Frame) {
-        if let Self::Single { fallback, .. } = self {
+        if let Self::Single { fallback, .. } | Self::Image { fallback, .. } = self {
             *fallback = fallback.take().map(|frame| {
                 crate::tool_result::finish_arbitrated_response(planes, request, frame)
             });
@@ -177,13 +200,29 @@ impl ConnectionDeadlines {
                 {
                     return Err(closed());
                 }
-                PageProof::with_live_check(store, |live| {
+                let needs_website_check =
+                    !matches!(&reply.check, Disclosure::Image { website: None, .. });
+                let mut check = |live: &dyn Fn(&PageProof) -> bool| {
                     if end.is_some_and(|end| Instant::now() >= end) || writer.is_closed() {
                         return Some(Err(closed()));
                     }
                     match &mut reply.check {
                         Disclosure::Single { proof, fallback } if !live(proof) => {
                             Some(enqueue(fallback.take().unwrap()))
+                        }
+                        Disclosure::Image {
+                            website,
+                            agent_id,
+                            fallback,
+                        } => {
+                            // Read the import view only once a queue slot is ready.
+                            // A move may have parked the agent's labels while the reply waited.
+                            let allowed = website.as_deref().is_none_or(live)
+                                && agent_id.as_deref().is_none_or(|agent| {
+                                    planes.agent_data.image_disclosure_allowed(agent)
+                                });
+                            let send = if allowed { &mut frame } else { fallback };
+                            Some(enqueue(send.take().unwrap()))
                         }
                         Disclosure::Late(page) => {
                             if page.remove_ended(live) {
@@ -194,7 +233,12 @@ impl ConnectionDeadlines {
                         }
                         _ => Some(enqueue(frame.take().unwrap())),
                     }
-                })
+                };
+                if needs_website_check {
+                    PageProof::with_live_check(store, check)
+                } else {
+                    check(&|_| false)
+                }
             };
             if let Some(result) = sent {
                 return result;
