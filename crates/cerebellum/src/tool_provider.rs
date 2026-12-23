@@ -1246,7 +1246,8 @@ mod admission_tests {
         let mut edited = planes(false);
         edited.computer_admitted = Arc::new(BTreeSet::from(["computer.list_apps".to_owned()]));
         let catalog_pin = |planes: &Planes, action: &str| {
-            let tools = catalog_tools(planes);
+            let mut tools = catalog_tools(planes);
+            tools.retain(|tool| tool.name != crate::mail_address::tool::NAME);
             assert_eq!(tools.len(), 2);
             assert_eq!(tools[0].name, name);
             assert_eq!(tools[1].name, flat_tools::ABILITY_USE);

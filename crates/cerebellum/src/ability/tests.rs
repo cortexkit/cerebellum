@@ -430,6 +430,13 @@ fn declared_manifest_capabilities_pass_pinned_hello_and_placement_grammar() {
             "cap-contacts-read/v1",
         ]
     };
+    // A build that offers the ability for one mail address declares it, too.
+    let mail_address = crate::mail_address::tool::capability(platform());
+    let expected: Vec<_> = expected
+        .iter()
+        .copied()
+        .chain(mail_address.as_deref())
+        .collect();
     assert_eq!(declared, expected);
     for capability in declared {
         assert!(subc_protocol::manifest::is_valid_capability_identifier(

@@ -1102,6 +1102,7 @@ mod tests {
             tools
                 .iter()
                 .map(|tool| tool.name.as_str())
+                .filter(|name| *name != crate::mail_address::tool::NAME)
                 .collect::<Vec<_>>(),
             ["ability_use"]
         );
@@ -1511,6 +1512,16 @@ mod tests {
         }
     }
 
+    /// Without the tools that need no browser.
+    fn browser_tool_count(tools: &[Tool]) -> usize {
+        tools
+            .iter()
+            .filter(|tool| {
+                tool.name != "ability_use" && tool.name != crate::mail_address::tool::NAME
+            })
+            .count()
+    }
+
     #[test]
     fn browser_plane_routes_require_extraction_for_type() {
         let common_only = build_with_browser_plane_pins(
@@ -1527,7 +1538,7 @@ mod tests {
         // that structured-data projection: they capture pixels or move the
         // viewport without classifying or activating a form control.
         assert_eq!(
-            tools.iter().filter(|tool| tool.name != "ability_use").count(),
+            browser_tool_count(tools),
             8,
             "three controls, navigate, the extraction-free capture, the coordinate \
              click whose mapping is verified against a live browser, viewport scroll, and browser_use"
