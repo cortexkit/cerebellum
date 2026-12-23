@@ -16,6 +16,8 @@ use cerebellum_macos::apple_mail::inbox_probe::{
 };
 use cerebellum_macos::apple_mail::{open_events_for_attended_check, MailError, MailProcess};
 
+#[cfg(mail_address_reviewed)]
+use crate::answers::Answers;
 use crate::decode::{self, Reply, Value};
 use crate::guard::{held_back, only_the_made_up_account, ADDRESS};
 use crate::ids::{self, Ids};
@@ -65,6 +67,11 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   source STEP check [CURSOR]     look for new mail
   source STEP read-states ID...  Mail's own read state, by Message-ID
   source STEP closed ID          all three while Mail is closed
+  answers ready                  wait until Mail makes a message quickly
+  answers reply NAME...          let messages.reply answer the mails of these cases
+  answers open NAME              the same while another outgoing message is open
+  answers moved NAME             the same for a mail that leaves the inbox meanwhile
+  answers end                    what is left in Mail after all replies
   quit-mail                      ask Mail to quit";
 
 pub enum Stop {
@@ -165,6 +172,13 @@ fn checked_run() -> Outcome<()> {
             Some((source, calls)) => Step::Source(source, calls),
             None => return refuse(USAGE),
         },
+        #[cfg(mail_address_reviewed)]
+        ["answers", answers @ ..] => match Answers::read(answers) {
+            Some(answers) => Step::Answers(answers),
+            None => return refuse(USAGE),
+        },
+        #[cfg(not(mail_address_reviewed))]
+        ["answers", ..] => return refuse("this program was built without messages.reply"),
         ["quit-mail"] => Step::Quit,
         _ => return refuse(USAGE),
     };
@@ -210,6 +224,8 @@ fn checked_run() -> Outcome<()> {
         Step::Product(name) => probe.product_case(name),
         Step::TextFormatBack => probe.put_format_back(),
         Step::Source(source, calls) => probe.read_for_one_address(&source, &calls),
+        #[cfg(mail_address_reviewed)]
+        Step::Answers(answers) => probe.answers(&answers),
         Step::Quit => probe.quit_mail(),
     }
 }
@@ -237,6 +253,8 @@ enum Step<'a> {
     TextFormatBack,
     /// The reader for one address, and the file for its answers.
     Source(Source<'a>, PathBuf),
+    #[cfg(mail_address_reviewed)]
+    Answers(Answers<'a>),
     Quit,
 }
 
@@ -295,7 +313,7 @@ struct Listed {
 
 pub struct Probe {
     pub process: MailProcess,
-    report: File,
+    pub report: File,
 }
 
 const ALL_FIELDS: [(MailField, &str); 7] = [

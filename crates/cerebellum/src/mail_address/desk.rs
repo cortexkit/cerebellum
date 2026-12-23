@@ -5,16 +5,20 @@
 //! no journal and no daemon. So only a program that has made sure that all mail
 //! on the computer is made up may use this.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use cerebellum_ability::package::{parse_builtin, Package, HOST_BUILTINS, MAIL_ADDRESS};
 use serde_json::{json, Value};
 
 use super::{
     cursor::GrantDigest,
+    id::MailId,
     notice,
     reads::{Limits, Reader, Request},
-    MailWorker,
+    Lookup, MailWorker,
 };
 use crate::budgets::{BROWSER_ENVELOPE_MS, MAIL_ADDRESS_NEW_ENVELOPE_MS};
 
@@ -30,9 +34,17 @@ pub struct Answer {
     pub pauses: u64,
 }
 
+/// The number that Mail had for a mail when the reader made this id for it.
+pub fn number(id: &str) -> Option<u64> {
+    match MailId::parse(id)?.by_number() {
+        Lookup::Number { number, .. } => Some(number),
+        Lookup::MessageId { .. } => None,
+    }
+}
+
 /// The mail for one address.
 pub struct MailOfAddress {
-    worker: MailWorker,
+    worker: Arc<MailWorker>,
     runtime: tokio::runtime::Runtime,
     package: Package,
     address: String,
@@ -47,13 +59,13 @@ impl MailOfAddress {
         Self::new(worker, address)
     }
 
-    fn new(worker: MailWorker, address: &str) -> Result<Self, String> {
+    pub(crate) fn new(worker: MailWorker, address: &str) -> Result<Self, String> {
         let builtin = HOST_BUILTINS
             .iter()
             .find(|builtin| builtin.name == MAIL_ADDRESS)
             .ok_or("this build has no such ability")?;
         Ok(Self {
-            worker,
+            worker: Arc::new(worker),
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
@@ -64,6 +76,17 @@ impl MailOfAddress {
             // the cursor of an earlier one.
             grant: GrantDigest::new("desk-probe", address, 1),
         })
+    }
+
+    /// A module has only one worker for Mail, which reads and replies share.
+    #[cfg(mail_address_reviewed)]
+    pub(crate) fn worker(&self) -> Arc<MailWorker> {
+        Arc::clone(&self.worker)
+    }
+
+    #[cfg(mail_address_reviewed)]
+    pub(crate) fn address(&self) -> &str {
+        &self.address
     }
 
     fn reader(&self, envelope_ms: u64, limits: Limits) -> Reader<'_> {
@@ -157,6 +180,8 @@ mod tests {
         let page = first.read("messages.list", &next).unwrap().reply;
         assert_eq!(page["items"][0]["subject"], "Fictional subject 1");
         let id = &page["items"][0]["id"];
+        assert_eq!(number(id.as_str().unwrap()), Some(1));
+        assert_eq!(number("made-up"), None);
         let one = first.read("messages.get", &json!({"id": id})).unwrap();
         assert_eq!(one.reply["item"]["body"], "Fictional text.");
         let cursor = first.check(None).reply;

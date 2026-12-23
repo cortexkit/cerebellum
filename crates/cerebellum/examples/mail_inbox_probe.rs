@@ -2,7 +2,8 @@
 //! sends a reply, which ways of putting a text into a message work, and whether
 //! the commands `create_draft` and `send` get a text there unchanged. It also lets
 //! the reader for one mail address read, for `scripts/desk/mail-speed/mail_source.py`
-//! to compare with what the made-up server sent.
+//! to compare with what the made-up server sent, and `messages.reply` answer, for
+//! `mail_answers.py` next to it to compare with what that server got.
 //!
 //! It runs only on a test Mac that is a virtual machine, and only while the
 //! made-up account of `scripts/desk/mail-speed/mail_lab.py` is the only account
@@ -11,8 +12,8 @@
 //! account, its outgoing server, the sender and all recipients are made up.
 //!
 //! `scripts/desk-build-mail-speed.sh` builds and signs it, and
-//! `scripts/desk/mail-speed/run-mail-speed.sh`, and `run-mail-reply.sh` and
-//! `run-mail-source.sh` next to it, start it for each step.
+//! `scripts/desk/mail-speed/run-mail-speed.sh`, and `run-mail-reply.sh`,
+//! `run-mail-source.sh` and `run-mail-answers.sh` next to it, start it for each step.
 //! Workers build it but never run it.
 //!
 //! Requires CK_DESK_PROBE_APPROVED=1 and a private XDG_DATA_HOME under
@@ -20,6 +21,9 @@
 //! of the speed measurement hold times, sizes and counts, never text from a mail.
 //! Those of the others quote the made-up mails.
 
+#[cfg(all(target_os = "macos", mail_address_reviewed))]
+#[path = "mail_inbox_probe/answers.rs"]
+mod answers;
 #[cfg(any(target_os = "macos", test))]
 #[path = "mail_inbox_probe/cases.rs"]
 mod cases;

@@ -10,22 +10,45 @@ const READ_LIMIT: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub(crate) struct ComputerUnavailable;
 
-pub(crate) struct ComputerReader(ClaustrumVault);
+pub(crate) struct ComputerReader {
+    daemon: ClaustrumVault,
+    /// The attended programs run without a daemon that could name the computer.
+    #[cfg(all(feature = "desk-probe", target_os = "macos"))]
+    made_up: Option<ComputerId>,
+}
 
 impl ComputerReader {
     pub(crate) fn supervised(connection_file: PathBuf, module_id: String) -> Self {
-        Self(ClaustrumVault::management(
-            connection_file,
-            module_id,
-            "callosum",
-        ))
+        Self {
+            daemon: ClaustrumVault::management(connection_file, module_id, "callosum"),
+            #[cfg(all(feature = "desk-probe", target_os = "macos"))]
+            made_up: None,
+        }
+    }
+
+    /// Always names this computer, without asking a daemon.
+    #[cfg(all(
+        feature = "desk-probe",
+        target_os = "macos",
+        mail_address_reviewed,
+        not(test)
+    ))]
+    pub(crate) fn made_up(id: ComputerId) -> Self {
+        Self {
+            made_up: Some(id),
+            ..Self::supervised(PathBuf::new(), String::new())
+        }
     }
 
     async fn read(&self) -> Result<ComputerId, ComputerUnavailable> {
+        #[cfg(all(feature = "desk-probe", target_os = "macos"))]
+        if let Some(id) = &self.made_up {
+            return Ok(id.clone());
+        }
         // A refusal (including no recorded identity or no caller admission)
         // is not an identity. Never fall back to a fingerprint or peer id.
         tokio::time::timeout(READ_LIMIT, async {
-            let mut route = self.0.open().await.map_err(|_| ComputerUnavailable)?;
+            let mut route = self.daemon.open().await.map_err(|_| ComputerUnavailable)?;
             let reply = route.call(REQUEST).await.map_err(|_| ComputerUnavailable)?;
             decode(&reply)
         })

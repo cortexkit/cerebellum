@@ -14,8 +14,12 @@ use cerebellum_ability::app_command::address_parts;
 #[cfg(not(test))]
 use std::{env, io::Write};
 
+#[cfg(mail_address_reviewed)]
+mod answers;
 #[cfg(not(test))]
 mod message;
+#[cfg(all(mail_address_reviewed, not(test)))]
+pub use answers::{Answered, InMail, Replies};
 #[cfg(not(test))]
 pub use message::{temporary_signatures, CommandMessage, Email, SignatureNamed};
 
