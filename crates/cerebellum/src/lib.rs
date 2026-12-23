@@ -29,6 +29,8 @@ mod ability;
 pub use ability::desk as macos_abilities_desk;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub use ability_use::host_command::mail::desk as mail_desk;
+#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+pub use mail_address::desk as mail_address_desk;
 mod ability_catalog;
 pub mod ability_grants;
 pub mod ability_helper;

@@ -10,6 +10,7 @@ pub const RECIPIENT: &str = "ada@example.com";
 /// the received mail shows whether changing the sender had an effect.
 pub const OTHER_SENDER: &str = "Office Example <billing@example.com>";
 /// One character, so that it is the only one, the first and the last.
+#[cfg(target_os = "macos")]
 pub const PLACEHOLDER: &str = "x";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +393,7 @@ pub fn find(name: &str) -> Option<&'static TextCase> {
     CASES.iter().find(|case| case.name == name)
 }
 
+#[cfg(target_os = "macos")]
 pub fn subject(name: &str) -> String {
     format!("Invoice for {name}")
 }
