@@ -113,6 +113,11 @@ fn change_output_distinguishes_done_uncertain_and_refused() {
             ),
             (json!({"result": {"status": "uncertain"}}), false),
             (json!({"outcome": "item_changed"}), true),
+            (
+                json!({"outcome": "consent_unavailable", "retryable": true}),
+                true,
+            ),
+            (json!({"outcome": "item_changed", "recorded": false}), true),
             (json!({"outcome": "made_up"}), false),
             (
                 json!({"outcome": "item_changed", "result": {"status": "uncertain"}}),

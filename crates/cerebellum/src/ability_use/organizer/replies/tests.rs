@@ -1,0 +1,233 @@
+use cerebellum_ability::{
+    changes::reply::{reply_schema, REFUSALS},
+    helper_server::pim_changes::ChangeRefusal,
+};
+
+use super::*;
+
+const OPERATIONS: [Operation; 11] = [
+    Operation::RemindersComplete,
+    Operation::RemindersReopen,
+    Operation::RemindersCreate,
+    Operation::RemindersEdit,
+    Operation::RemindersDelete,
+    Operation::EventsCreate,
+    Operation::EventsEdit,
+    Operation::EventsDelete,
+    Operation::ContactsCreate,
+    Operation::ContactsEdit,
+    Operation::ContactsDelete,
+];
+
+/// The reply as the model reads it, with its error code.
+fn read(reply: &Value) -> (String, Value) {
+    let encoded = crate::tool_result::encode(reply.clone()).unwrap();
+    let encoded: Value = serde_json::from_slice(&encoded).unwrap();
+    let parts = encoded["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 1, "{encoded}");
+    let text = parts[0]["text"].as_str().unwrap().to_owned();
+    (text, encoded["errorCode"].clone())
+}
+
+/// A refusal's code, what its text must say, and what it must not.
+const TEXTS: [(&str, &[&str], &[&str]); 18] = [
+    (
+        "writes_not_allowed",
+        &["Don't try again", "your settings in Alfonso"],
+        &[],
+    ),
+    (
+        "changes_unavailable",
+        &["Don't try again", "your settings in Alfonso"],
+        &[],
+    ),
+    (
+        "call_key_required",
+        &["aren't possible this way", "don't try again"],
+        &[],
+    ),
+    ("read_required", &["Read it first"], &[]),
+    ("read_incomplete", &["`get`", "in the app"], &[]),
+    ("item_changed", &["Read the item again", "try again"], &[]),
+    ("item_not_found", &["List the items again"], &[]),
+    ("item_unverifiable", &["invited", "in the app"], &["again"]),
+    ("place_unavailable", &["Don't try again"], &[]),
+    ("item_recurring", &["repeats", "in the app"], &["again"]),
+    ("not_organizer", &["organizes", "in the app"], &["again"]),
+    (
+        "kind_mismatch",
+        &["birthday", "subscribed", "in the app"],
+        &["again"],
+    ),
+    (
+        "contact_out_of_scope",
+        &["group", "linked", "in the app"],
+        &["again"],
+    ),
+    (
+        "content_would_be_lost",
+        &["address", "name", "in the app"],
+        &["again"],
+    ),
+    ("preview_too_large", &["Make a smaller change"], &[]),
+    ("approval_changed", &["Call again"], &[]),
+    ("helper_unavailable", &["You can try again"], &["Don't"]),
+    ("not_saved", &["refused to save", "Don't try"], &[]),
+];
+
+#[test]
+fn every_refusal_says_that_nothing_was_changed_and_what_to_do() {
+    for (code, said, unsaid) in TEXTS {
+        let reply = Refusal::new(code).reply();
+        assert_eq!(reply["outcome"], code);
+        let text = reply["message"].as_str().unwrap();
+        assert!(text.starts_with("Nothing was changed. "), "{code}: {text}");
+        assert!(text.ends_with('.'), "{code}: {text}");
+        for phrase in said {
+            assert!(text.contains(phrase), "{code}: {text}");
+        }
+        for phrase in unsaid {
+            assert!(!text.contains(phrase), "{code}: {text}");
+        }
+        assert_eq!(read(&reply), (text.to_owned(), json!(code)));
+    }
+}
+
+#[test]
+fn the_refusals_shared_with_mail_look_as_they_do_there() {
+    let shared: Vec<_> = REFUSALS
+        .into_iter()
+        .filter(|code| TEXTS.iter().all(|(worded, ..)| worded != code))
+        .collect();
+    assert_eq!(
+        shared,
+        [
+            "declined",
+            "expired",
+            "withdrawn",
+            "cancelled",
+            "consent_unavailable"
+        ]
+    );
+    for code in shared {
+        let mut expected = json!({"outcome": code});
+        if code == "consent_unavailable" {
+            expected["retryable"] = json!(true);
+        }
+        assert_eq!(Refusal::new(code).reply(), expected);
+    }
+    // Not one of the change's own codes, so it stays as any call gets it.
+    assert_eq!(
+        Refusal::new("internal_error").reply(),
+        json!({"outcome": "internal_error"})
+    );
+}
+
+fn deletes(operation: Operation) -> bool {
+    use Operation::*;
+    matches!(operation, RemindersDelete | EventsDelete | ContactsDelete)
+}
+
+fn done(operation: Operation, added_alerts: bool) -> ApplyOutcome {
+    ApplyOutcome::Done {
+        id: "opaque".into(),
+        revision: (!deletes(operation)).then(|| "next".into()),
+        added_alerts,
+    }
+}
+
+fn reply(operation: Operation, outcome: ApplyOutcome) -> Value {
+    match applied(operation, outcome) {
+        Outcome::ChangeDone(done) => done.reply(),
+        Outcome::ChangeUncertain(operation) => uncertain(operation),
+        Outcome::ChangeRefused(refusal) => refusal.reply(),
+        _ => panic!("not the result of a change"),
+    }
+}
+
+#[test]
+fn every_reply_matches_the_schema_that_the_manifests_declare() {
+    for operation in OPERATIONS {
+        let schema = reply_schema(operation);
+        let mut replies = vec![
+            reply(operation, done(operation, false)),
+            reply(operation, ApplyOutcome::Uncertain),
+        ];
+        replies.extend(REFUSALS.map(|code| Refusal::new(code).reply()));
+        for mut reply in replies {
+            assert_eq!(schema.validate(&reply, None), Ok(()), "{reply}");
+            // The audit row couldn't be written.
+            reply["recorded"] = json!(false);
+            assert_eq!(schema.validate(&reply, None), Ok(()), "{reply}");
+        }
+    }
+}
+
+#[test]
+fn a_saved_change_names_the_item_and_does_not_promise_that_it_synced() {
+    let saved = reply(Operation::EventsEdit, done(Operation::EventsEdit, false));
+    assert_eq!(
+        saved["result"],
+        json!({"status": "done", "id": "opaque", "revision": "next"})
+    );
+    let deleted = reply(
+        Operation::EventsDelete,
+        done(Operation::EventsDelete, false),
+    );
+    assert_eq!(deleted["result"], json!({"status": "done", "id": "opaque"}));
+    let created = reply(Operation::EventsCreate, done(Operation::EventsCreate, true));
+    for reply in [&saved, &deleted, &created] {
+        let (text, error) = read(reply);
+        assert_eq!(reply["message"], text);
+        assert!(text.contains("saved on this computer"), "{text}");
+        assert!(text.contains("isn't confirmed"), "{text}");
+        assert_eq!(text.contains("added an alert"), reply == &created);
+        assert!(error.is_null());
+        assert!(reply.get("effect_status").is_none());
+    }
+}
+
+#[test]
+fn an_uncertain_change_says_how_to_find_out_before_another_try() {
+    for operation in OPERATIONS {
+        let reply = reply(operation, ApplyOutcome::Uncertain);
+        assert_eq!(reply["result"], json!({"status": "uncertain"}));
+        assert_eq!(reply["effect_status"], "effect_indeterminate");
+        let (text, error) = read(&reply);
+        assert_eq!(reply["message"], text);
+        assert!(error.is_null());
+        assert!(text.ends_with("before you try again."), "{text}");
+        let check = if operation.is_create() {
+            "Look for it in the list"
+        } else if deletes(operation) {
+            "Check whether it's still there"
+        } else {
+            "Read the item again"
+        };
+        assert!(text.contains(check), "{operation:?}: {text}");
+    }
+}
+
+#[test]
+fn a_refusal_by_the_helper_is_answered_as_a_refusal() {
+    for (code, outcome) in [
+        (ChangeRefusal::NotSaved, "not_saved"),
+        (ChangeRefusal::ItemChanged, "item_changed"),
+        (ChangeRefusal::InvalidRequest, "internal_error"),
+    ] {
+        let reply = reply(Operation::EventsEdit, ApplyOutcome::Refused(code));
+        assert_eq!(reply, Refusal::new(outcome).reply());
+    }
+}
+
+#[test]
+fn only_a_text_from_here_replaces_the_words_of_other_replies() {
+    for other in [
+        json!({"outcome": "item_changed", "message": "Another text."}),
+        json!({"outcome": "ability_source_failed", "message": SAVED}),
+        json!({"result": {"status": "sent"}, "message": "Another text."}),
+        json!({"outcome": "expired"}),
+    ] {
+        assert_eq!(own_text(other.as_object().unwrap()), None, "{other}");
+    }
+}

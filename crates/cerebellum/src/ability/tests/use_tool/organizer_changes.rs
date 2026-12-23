@@ -25,7 +25,7 @@ use crate::{
     },
     ability_use::{
         host_command::Outcome,
-        organizer::{reads::Reads, Admitted},
+        organizer::{reads::Reads, replies::applied, Admitted},
     },
     journal::call_records::{CallState, Lookup},
 };
@@ -419,14 +419,14 @@ async fn an_existing_item_needs_a_picked_place_and_an_uncut_read_of_its_revision
     let reply = rig.change(REMINDERS, COMPLETE, task("work", "1")).await;
     assert_eq!(reply["outcome"], "read_required", "{reply}");
     let reply = rig.change(REMINDERS, COMPLETE, task("secret", "1")).await;
-    assert_eq!(reply, json!({"outcome": "place_unavailable"}));
+    assert_eq!(reply["outcome"], "place_unavailable", "{reply}");
     assert_eq!(rig.inspections(), 0);
 
     let whole = json!({"item": reminder("1", &[])});
     rig.read(REMINDERS, "reminders.get", whole).await;
     // It has since moved to a list that wasn't picked, or was deleted.
     let reply = rig.complete("1").await;
-    assert_eq!(reply, json!({"outcome": "item_not_found"}));
+    assert_eq!(reply["outcome"], "item_not_found", "{reply}");
     assert_eq!(rig.inspections(), 1);
     let frames = rig.helper.frames.lock().unwrap();
     let inspect = frames.iter().find(|f| f["method"] == "inspect").unwrap();
@@ -512,20 +512,23 @@ async fn the_revision_of_a_finished_change_counts_as_read_but_a_resent_reply_doe
             added_alerts: false,
         };
         admitted.admission.reads.record_saved("home", &done);
-        Outcome::Created
+        applied(Operation::RemindersComplete, done)
     });
     rig.list(&[reminder("1", &[])]).await;
     rig.inspect_replies(inspected_task("1"));
     let first = |key| rig.call(CHANNEL, REMINDERS, COMPLETE, task("home", "1"), Some(key));
     let (_, done) = first("done").await;
-    assert_eq!(done["result"]["status"], "created", "{done}");
+    assert_eq!(
+        done["result"],
+        json!({"status": "done", "id": "task", "revision": "2"})
+    );
     assert_eq!(done["ability"], REMINDERS);
     assert_eq!(done["action"], COMPLETE);
 
     rig.inspect_replies(inspected_task("2"));
     *saved.lock().unwrap() = "3";
     let reopened = rig.change(REMINDERS, REOPEN, task("home", "2")).await;
-    assert_eq!(reopened["result"]["status"], "created", "{reopened}");
+    assert_eq!(reopened["result"]["revision"], "3", "{reopened}");
     assert_eq!(rig.inspections(), 2);
 
     // Forget what was read, but keep the opt-in the reply is bound to.
@@ -597,13 +600,17 @@ async fn a_matching_standing_rule_allows_the_change_until_it_is_removed() {
 
 #[tokio::test]
 async fn a_change_that_was_handed_over_is_answered_after_its_access_is_withdrawn() {
-    for (outcome, status) in [
-        (Some(Outcome::Created), "created"),
-        (Some(Outcome::Uncertain), "uncertain"),
+    let done = ApplyOutcome::Done {
+        id: "task".into(),
+        revision: Some("2".into()),
+        added_alerts: false,
+    };
+    for (outcome, status, says) in [
+        (done, "done", "saved on this computer"),
+        (ApplyOutcome::Uncertain, "uncertain", "Read the item again"),
     ] {
         let mut rig = rig();
         let management = rig.planes.management.clone();
-        let outcome = Mutex::new(outcome);
         // The fixture's own planes hold the hook, so it must not hold them.
         let (changes, grants) = (
             management.ability_changes.clone().unwrap(),
@@ -618,14 +625,43 @@ async fn a_change_that_was_handed_over_is_answered_after_its_access_is_withdrawn
             drop(locked);
             turn_off(&changes);
             grants.revoke(AGENT, REMINDERS).unwrap().unwrap();
-            outcome.lock().unwrap().take().unwrap()
+            applied(Operation::RemindersComplete, outcome.clone())
         });
         rig.list(&[reminder("1", &[])]).await;
         rig.inspect_replies(inspected_task("1"));
         let reply = rig.complete("1").await;
         assert_eq!(reply["result"]["status"], status, "{reply}");
+        assert!(reply["message"].as_str().unwrap().contains(says), "{reply}");
         assert_eq!(reply["action"], COMPLETE);
         rig.assert_refused("1", "writes_not_allowed").await;
+    }
+}
+
+/// The worker of a create fails before and after its commit was recorded.
+#[tokio::test]
+async fn a_create_whose_worker_fails_is_uncertain_only_after_its_commit() {
+    for committed in [false, true] {
+        let mut rig = rig();
+        rig.finish_with(move |admitted| {
+            if committed {
+                admitted.admission.terminal.witness.mark_committed();
+            }
+            panic!("the worker failed");
+        });
+        rig.inspect_replies(inspected(
+            json!({"kind": "create", "destination": "reminders"}),
+        ));
+        let input = json!({"list": "home", "fields": {"title": "private-new"}});
+        let reply = rig.change(REMINDERS, "reminders.create", input).await;
+        if !committed {
+            assert_eq!(reply, json!({"outcome": "internal_error"}));
+            continue;
+        }
+        assert_eq!(reply["result"], json!({"status": "uncertain"}), "{reply}");
+        assert_eq!(reply["effect_status"], "effect_indeterminate");
+        assert_eq!(reply["recorded"], false);
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.contains("Look for it in the list"), "{reply}");
     }
 }
 
@@ -643,7 +679,7 @@ async fn an_admitted_change_is_refused_for_now_and_audited_once_without_content(
             Some("admitted"),
         )
         .await;
-    assert_eq!(reply, json!({"outcome": "changes_unavailable"}));
+    assert_eq!(reply["outcome"], "changes_unavailable", "{reply}");
     // The item changed between the read and the inspection. Every refusal by
     // the approval policy has this code until each reason gets its own.
     rig.inspect_replies(inspected_task("2"));

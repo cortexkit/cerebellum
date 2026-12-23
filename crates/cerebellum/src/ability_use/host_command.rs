@@ -72,6 +72,11 @@ pub(crate) enum Outcome {
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     MailRefused(mail::Refusal),
     #[cfg(any(test, organizer_changes_reviewed))]
+    ChangeDone(super::organizer::replies::Done),
+    /// The change may have been saved.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    ChangeUncertain(cerebellum_ability::changes::Operation),
+    #[cfg(any(test, organizer_changes_reviewed))]
     ChangeRefused(super::organizer::replies::Refusal),
 }
 
@@ -86,6 +91,10 @@ impl Outcome {
             Self::DraftUncertain | Self::SendUncertain => "uncertain",
             #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
             Self::MailRefused(refusal) => refusal.code,
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeDone(_) => "done",
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeUncertain(_) => "uncertain",
             #[cfg(any(test, organizer_changes_reviewed))]
             Self::ChangeRefused(refusal) => refusal.code(),
         }
@@ -120,6 +129,12 @@ impl Outcome {
             ),
             #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
             Self::MailRefused(refusal) => (refusal.reply(), true),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeDone(done) => (done.reply(), false),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeUncertain(operation) => {
+                (super::organizer::replies::uncertain(operation), false)
+            }
             #[cfg(any(test, organizer_changes_reviewed))]
             Self::ChangeRefused(refusal) => (refusal.reply(), true),
         };
@@ -198,24 +213,33 @@ pub(super) async fn invoke(
         #[cfg(all(test, app_commands_reviewed))]
         test_checks: Default::default(),
     };
-    run_worker(call, guard, audit, review_id, async move {
-        #[cfg(any(test, app_commands_test_support))]
-        if let Some(adapter) = adapter {
-            return adapter(context, args).await;
-        }
-        run_adapter(context, args).await
-    })
+    run_worker(
+        call,
+        guard,
+        audit,
+        review_id,
+        Outcome::Uncertain,
+        async move {
+            #[cfg(any(test, app_commands_test_support))]
+            if let Some(adapter) = adapter {
+                return adapter(context, args).await;
+            }
+            run_adapter(context, args).await
+        },
+    )
     .await
 }
 
 /// Run `work` on a task of its own, which ends the guard and writes the audit
 /// row even if the call has already been answered. `review_id` is read once the
-/// work has ended.
+/// work has ended. `lost` is the answer if `work` fails after it recorded its
+/// commit.
 pub(super) async fn run_worker(
     call: &Call<'_>,
     guard: &Arc<InvocationGuard>,
     audit: &mut Audit,
     review_id: Option<Arc<OnceLock<String>>>,
+    lost: Outcome,
     work: impl Future<Output = Outcome> + Send + 'static,
 ) -> Result<Value, Failure> {
     let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -257,7 +281,7 @@ pub(super) async fn run_worker(
         Ok(reply) => reply,
         // A failed worker cannot say a write never happened after it marked
         // the witness. Report the unknown effect even without its audit row.
-        Err(_) if call.gate.witness.committed() => Outcome::Uncertain.reply(false),
+        Err(_) if call.gate.witness.committed() => lost.reply(false),
         Err(_) => Err(refusal("internal_error")),
     }
 }
