@@ -2150,6 +2150,12 @@ pub trait FrontingSession {
         watcher: &mut crate::dispatch::SeizeWatcher,
     ) -> crate::dispatch::HeartbeatObservation;
     fn hardware_input_snapshot(&mut self) -> Option<crate::dispatch::HardwareInputSnapshot>;
+    /// [`crate::dispatch::FrontingBracketHost::marker_tail_evidence`], from
+    /// the observer held inside. `None`, the default, on a platform whose
+    /// marker does not count as input.
+    fn marker_tail_evidence(&mut self) -> Option<crate::dispatch::MarkerTailEvidence> {
+        None
+    }
     /// A restore host on this session's clock.
     fn restore_host(&self) -> Box<dyn FrontingRestoreHost>;
     /// The idle estimator the platform's other observed sequences share, so
@@ -2206,6 +2212,9 @@ impl crate::dispatch::FrontingBracketHost for Box<dyn FrontingSession> {
     }
     fn hardware_input_snapshot(&mut self) -> Option<crate::dispatch::HardwareInputSnapshot> {
         (**self).hardware_input_snapshot()
+    }
+    fn marker_tail_evidence(&mut self, _tap: &()) -> Option<crate::dispatch::MarkerTailEvidence> {
+        (**self).marker_tail_evidence()
     }
 }
 
@@ -2614,6 +2623,12 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
     fn hardware_input_snapshot(&mut self) -> Option<crate::dispatch::HardwareInputSnapshot> {
         self.returned();
         self.inner.hardware_input_snapshot()
+    }
+    fn marker_tail_evidence(
+        &mut self,
+        tap: &Self::Tap,
+    ) -> Option<crate::dispatch::MarkerTailEvidence> {
+        self.inner.marker_tail_evidence(tap)
     }
     fn cutoff_gate(&mut self) -> Option<std::sync::Arc<crate::dispatch::CutoffGate>> {
         Some(std::sync::Arc::clone(&self.cutoff))

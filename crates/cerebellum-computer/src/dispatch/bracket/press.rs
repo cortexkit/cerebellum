@@ -52,15 +52,15 @@
 //! Everything platform-specific is behind [`FrontingPressHost`], so the order
 //! and the bound are driven by a fake clock in tests.
 
-use std::time::Instant;
-
+use super::marker_idle::{
+    begin_marker_sequence, finish_marker_sequence, MarkerSequence, MarkerSequenceEnd,
+};
 use super::reason::FrontingStop;
 use super::restore::{restore_after_front, wait_for_front, RESTORE_WAIT_MS};
 use super::{FrontingBracketHost, RestoreStatus, FRONTING_POLL_MS};
 use crate::dispatch::seize::{
-    begin_observed_sequence, heartbeat_liveness, observe_drained_events, AbortDecision,
-    AbortReason, ObservedPostRefusal, ObservedSequenceHooks, ObserverLiveness, SeizeWatcher,
-    UserIdleEstimator,
+    heartbeat_liveness, observe_drained_events, AbortDecision, AbortReason, ObservedPostRefusal,
+    ObserverLiveness, SeizeWatcher, UserIdleEstimator,
 };
 
 /// How long the front waits for the target to come forward, in milliseconds.
@@ -276,6 +276,7 @@ pub struct PressFrontingReport {
 struct Fronted<Tap> {
     tap: Tap,
     watcher: SeizeWatcher,
+    marker: MarkerSequence,
     previous: u32,
     /// When the front was requested; `None` when the target was already
     /// frontmost by the time the lock was held, so nothing was fronted.
@@ -469,10 +470,12 @@ pub fn run_fronting_press<H: FrontingPressHost>(
     host.close_menus();
 
     // 10. The restore decision, once, whatever the run ended with.
+    let mut restored_here = false;
     if obligation_registered {
         let session = fronted.as_ref();
         match host.claim_restore() {
             RestoreClaim::Run => {
+                restored_here = true;
                 let restore = match session {
                     Some(Fronted {
                         previous,
@@ -524,6 +527,20 @@ pub fn run_fronting_press<H: FrontingPressHost>(
     ) {
         estimator.clear_carry();
     }
+    // The run posted nothing into the session but the observer's marker.
+    // A run that stopped before its front was admitted has settled that
+    // already.
+    if let Some(session) = &fronted {
+        let ended = MarkerSequenceEnd::after_restore(
+            report.stop.is_some()
+                || report.person_input_during_fronting
+                || session.watcher.abort_decision().is_some()
+                || !restored_here,
+            report.restore,
+        );
+        let marked = finish_marker_sequence(host, &session.tap, session.marker, ended);
+        estimator.apply_marker(marked);
+    }
     report
 }
 
@@ -560,29 +577,15 @@ fn front_target<H: FrontingPressHost>(
     let Some(previous) = host.frontmost_pid() else {
         return Err(FrontingStop::PreviousUnknown);
     };
-    let our_pid = host.our_pid();
     let mut watcher = SeizeWatcher::new(plan.maximum_seize_detection_latency_ms);
     for _ in step..plan.steps {
         watcher.queue_post();
     }
-    let host_cell = std::cell::RefCell::new(&mut *host);
-    let begun = begin_observed_sequence(
-        estimator,
-        &mut watcher,
-        our_pid,
-        Instant::now(),
-        ObservedSequenceHooks {
-            create_tap: || host_cell.borrow_mut().create_tap(),
-            read_idle: || host_cell.borrow_mut().read_idle(),
-            drain: |tap: &Option<H::Tap>| match tap {
-                Some(tap) => host_cell.borrow_mut().drain(tap),
-                None => Vec::new(),
-            },
-            post_heartbeat: || host_cell.borrow_mut().post_heartbeat(),
-        },
-    );
-    let (tap, probe) = match begun {
-        Ok((Some(tap), _user_idle, probe)) => (tap, probe),
+    let begun = begin_marker_sequence(host, &mut watcher, |hid_idle, at| {
+        estimator.user_idle(hid_idle, at)
+    });
+    let (tap, probe, marker) = match begun {
+        Ok((Some(tap), probe, marker)) => (tap, probe, marker),
         Ok((None, _, _)) => return Err(FrontingStop::ObserverUnavailable),
         Err(refusal) => {
             if matches!(
@@ -605,22 +608,27 @@ fn front_target<H: FrontingPressHost>(
         *progress.abort = Some(abort);
         return Err(FrontingStop::from_abort(abort.reason));
     }
-    if heartbeat_liveness(probe, observation) == ObserverLiveness::Blind {
-        return Err(FrontingStop::ObserverBlind);
-    }
-
     // 5. Nothing is fronted for a call that is already ending.
-    if host.cancelled() {
-        return Err(FrontingStop::Cancelled);
+    let admitted = if heartbeat_liveness(probe, observation) == ObserverLiveness::Blind {
+        Err(FrontingStop::ObserverBlind)
+    } else if host.cancelled() {
+        Err(FrontingStop::Cancelled)
+    } else if !host.dispatch_gate_open() {
+        Err(FrontingStop::DispatchGateClosed)
+    } else {
+        host.register_restore_obligation(previous, plan.target_pid)
+    };
+    if let Err(stop) = admitted {
+        // The marker went out for a front that never happens.
+        let marked = finish_marker_sequence(host, &tap, marker, MarkerSequenceEnd::Stopped);
+        estimator.apply_marker(marked);
+        return Err(stop);
     }
-    if !host.dispatch_gate_open() {
-        return Err(FrontingStop::DispatchGateClosed);
-    }
-    host.register_restore_obligation(previous, plan.target_pid)?;
     *progress.obligation_registered = true;
     let session = progress.fronted.insert(Fronted {
         tap,
         watcher,
+        marker,
         previous,
         front_instant_ms: None,
     });
