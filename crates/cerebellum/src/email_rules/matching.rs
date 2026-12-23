@@ -427,6 +427,31 @@ impl CommitRules<'_> {
         })
     }
 
+    /// Whether what `evaluation` found still holds: the rule that covers the
+    /// email, or a review that nobody withdrew. Nothing is used up, so
+    /// [`Self::authorize`] has to follow before the email leaves.
+    pub(crate) fn still_holds(
+        &self,
+        scope: SendScope<'_>,
+        evaluation: &Evaluation,
+        current_self: Option<&ComputerId>,
+        drain: &FirstDrain,
+    ) -> Result<(), Refusal> {
+        let computer = &evaluation.computer;
+        let allows = self.live_allows(scope, computer, current_self)?;
+        let holds = match &evaluation.path {
+            Path::Blocked => return Err(Refusal::Blocked),
+            Path::Covered(before) => drain.ready() && allows.iter().any(|id| before.contains(id)),
+            Path::Review(review) => {
+                let pending = self.pending_review(scope, computer, review.id())?;
+                let state = *pending.state.borrow();
+                review.belongs_to(pending)
+                    && matches!(state, ReviewState::Open | ReviewState::Approved)
+            }
+        };
+        holds.then_some(()).ok_or(Refusal::Withdrawn)
+    }
+
     pub(crate) fn authorize_issue(
         &self,
         scope: SendScope<'_>,

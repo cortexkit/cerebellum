@@ -11,10 +11,13 @@ pub mod desk;
 mod kind;
 #[cfg(target_os = "macos")]
 mod native;
+#[cfg(target_os = "macos")]
+mod native_restart;
 #[cfg(all(mail_reviewed, any(test, target_os = "macos")))]
 mod removal;
 #[cfg(mail_address_reviewed)]
 mod reply;
+mod restart;
 mod send;
 #[cfg(any(app_commands_test_support, all(test, mail_reviewed)))]
 pub(crate) mod tests;
@@ -35,6 +38,7 @@ use tokio::time::Instant;
 use crate::{
     email_rules::{LiveAccount, ReviewedAccount},
     mail_handoffs::Token,
+    mail_restart::UnderWay,
     mail_rule_save,
     mail_threads::{Threads, BETWEEN_READINGS, RESTART_NEEDED},
 };
@@ -47,6 +51,7 @@ pub(crate) use authority::TestChecks;
 use kind::{Kind, NewEmail};
 #[cfg(mail_address_reviewed)]
 pub(crate) use reply::ReplyRequest;
+pub(super) use restart::{add_restarted_first, AUTOMATION_TIME};
 pub(super) use send::Services as SendServices;
 use text::hold;
 pub(super) use text::Temporary;
@@ -85,13 +90,13 @@ const NOT_CLEANED_UP: &str = "No draft was created and no email was sent in Appl
 /// `reply` belongs to a call that ended with `outcome`.
 pub(super) fn add_text_may_remain(reply: &mut Value, outcome: &str, signature: Option<&str>) {
     let done = match outcome {
-        "created" => "The draft was created. ".to_owned(),
-        "sent" => "The email was sent. ".to_owned(),
-        _ => reply["message"]
-            .as_str()
-            .map(|message| format!("{message} "))
-            .unwrap_or_default(),
+        "created" => "The draft was created. ",
+        "sent" => "The email was sent. ",
+        _ => "",
     };
+    let message = reply["message"].as_str();
+    let message = message.map(|message| format!("{message} "));
+    let done = format!("{done}{}", message.unwrap_or_default());
     let left = match signature {
         Some(name) => format!("Its text may still be in Mail's list of signatures as “{name}”."),
         None => format!("The text of an earlier email may still be in Mail's list of signatures, under a name that begins with “{}”.", text::PREFIX.trim_end()),
@@ -428,6 +433,10 @@ trait Adapter: Send + 'static {
     /// `None` when it can't be read. `deadline` is for finding the process and
     /// for asking again when the kernel refuses.
     fn worker_threads(&mut self, deadline: Instant) -> Option<Threads>;
+    /// Forget the Mail process that this adapter talks to and look for the one
+    /// that runs now. Only for a Mail that was restarted before anything was
+    /// made in it: every other change of the process has to stop the call.
+    fn rebind(&mut self);
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError>;
     /// Make the reply to the received mail that Mail gave this number. Mail sets
@@ -571,6 +580,12 @@ struct Work<A: Adapter, K = NewEmail> {
     make_issued: bool,
     message: Option<A::Message>,
     temporary: Arc<Temporary>,
+    /// How many runs of Mail had ended when this looked for Mail.
+    runs_seen: u64,
+    /// Mail was at its limit before the person was asked, and could be restarted.
+    restart_expected: bool,
+    /// While this exists Mail isn't restarted.
+    under_way: Option<UnderWay>,
 }
 
 impl<A: Adapter> Work<A> {
@@ -606,12 +621,20 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             make_issued: false,
             message: None,
             temporary,
+            runs_seen: 0,
+            restart_expected: false,
+            under_way: None,
         }
     }
 
     fn resolve_sender(&mut self, context: &Context) -> Result<Sender, Refusal> {
         context.check_pre_make()?;
-        self.check_can_make()?;
+        self.runs_seen = context.restarts.ended_runs();
+        if let Err(refusal) = self.check_can_make() {
+            if !self.may_restart(context, &refusal) {
+                return Err(refusal);
+            }
+        }
         let accounts = self
             .budget
             .event(|time| self.adapter.accounts(time))
@@ -662,9 +685,18 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             context.check_pre_make()?;
             context.check_before_write()
         };
-        self.make_and_set(sender, check_before_make, before_make, || {
+        let before_make = |work: &mut Self| {
+            work.under_way = Some(context.restarts.under_way());
+            work.follow_restart(context, sender)?;
+            before_make(work)
+        };
+        let made = self.make_and_set(sender, check_before_make, before_make, || {
             context.check_before_write()
-        })?;
+        });
+        if !self.make_issued {
+            self.under_way = None;
+        }
+        made?;
         context.check_running()?;
         self.read_back(sender)?;
         context.check_running()?;
@@ -831,11 +863,25 @@ impl<A: Adapter, K: Kind> Work<A, K> {
     }
 }
 
-async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter) -> Outcome {
+async fn create_draft<A: Adapter>(context: Context, draft: MailDraft, adapter: A) -> Outcome {
     let Some(deadline) = context.deadline else {
         return Outcome::Refused("internal_error");
     };
     let context = Arc::new(context);
+    let restarts = Arc::clone(&context.restarts);
+    let created = match restart::wait_for_running::<A, NewEmail>(&context, deadline).await {
+        Ok(()) => create_when_ready(context, deadline, draft, adapter).await,
+        Err(refusal) => Outcome::MailRefused(refusal),
+    };
+    restart::at_the_end(created, &restarts)
+}
+
+async fn create_when_ready(
+    context: Arc<Context>,
+    deadline: Instant,
+    draft: MailDraft,
+    adapter: impl Adapter,
+) -> Outcome {
     let prepare_context = Arc::clone(&context);
     let temporary = Arc::clone(&context.temporary);
     let work = Work::new(adapter, draft, Command::CreateDraft, deadline, temporary);
@@ -919,6 +965,19 @@ pub(crate) fn remove_leftovers_at_start(planes: &crate::Planes) {
         removal::remove_leftovers(&mut mail, leftovers, named_none)
     }));
     leftovers.try_now();
+}
+
+/// Let the Mail commands restart Mail from now on, and open it if an earlier run
+/// of the module closed it and stopped before it was open again.
+#[cfg(all(target_os = "macos", mail_reviewed, not(test)))]
+pub(crate) fn connect_restarts(planes: &crate::Planes) {
+    let restarts = &planes.management.email_rules.restarts;
+    let journal = crate::mail_restart::journal(
+        Arc::clone(&planes.browser),
+        tokio::runtime::Handle::current(),
+    );
+    restarts.connect(Arc::new(native_restart::NativeMail::default()), journal);
+    restarts.resume();
 }
 
 #[cfg(test)]

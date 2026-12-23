@@ -155,6 +155,9 @@ pub(crate) struct Fake {
     /// The text of each signature that Mail gave a new message by itself.
     chosen: Arc<Mutex<Vec<String>>>,
     text_lock: Arc<Mutex<()>>,
+    /// Which run of Mail this is. An adapter that found an earlier one can't
+    /// talk to it.
+    run: Arc<AtomicUsize>,
     /// What the next readings of Mail's worker threads say. The last one stays.
     /// Without one, the number can't be read.
     threads: Arc<Mutex<VecDeque<Threads>>>,
@@ -241,6 +244,36 @@ impl Fake {
     #[cfg(test)]
     pub(crate) fn readings_left(&self) -> usize {
         self.threads.lock().unwrap().len()
+    }
+
+    /// Mail ends, by itself or because the module or the person closes it.
+    #[cfg(test)]
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.run.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Mail is opened again. No program has made a message in it yet.
+    #[cfg(test)]
+    pub(crate) fn open_again(&self) {
+        self.blocks(&[0]);
+        self.closed.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run(&self) -> usize {
+        self.run.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.text_lock)
+    }
+
+    /// What the next reading of Mail's worker threads would say.
+    #[cfg(test)]
+    pub(crate) fn threads(&self) -> Option<Threads> {
+        self.threads.lock().unwrap().front().copied()
     }
 
     pub(crate) fn driver(&self) -> TestAdapter {
@@ -447,6 +480,8 @@ pub(crate) fn cancel_only_invocation_after_mark(fake: &Fake) -> TestAdapter {
 
 struct Driver {
     fake: Fake,
+    /// The run of Mail that it found with its first event.
+    run: std::sync::OnceLock<usize>,
     passes: usize,
     accounts: usize,
     lists: usize,
@@ -471,6 +506,7 @@ impl Driver {
     fn new(fake: &Fake) -> Self {
         Self {
             fake: fake.clone(),
+            run: Default::default(),
             passes: 0,
             accounts: 0,
             lists: 0,
@@ -490,6 +526,10 @@ impl Driver {
         if self.fake.closed.load(Ordering::SeqCst) {
             self.fake.looks.fetch_add(1, Ordering::SeqCst);
             return Err(MailError::NotRunning);
+        }
+        let run = self.fake.run.load(Ordering::SeqCst);
+        if *self.run.get_or_init(|| run) != run {
+            return Err(MailError::IdentityChanged);
         }
         self.fake.events.lock().unwrap().push((step, target));
         let change = self.fake.hook.as_ref().and_then(|hook| hook(step));
@@ -567,6 +607,10 @@ impl Adapter for Driver {
         } else {
             threads.front().copied()
         }
+    }
+
+    fn rebind(&mut self) {
+        self.run = Default::default();
     }
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {

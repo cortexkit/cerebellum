@@ -96,6 +96,10 @@ impl Adapter for Logged {
         self.native.worker_threads(deadline)
     }
 
+    fn rebind(&mut self) {
+        self.native.rebind();
+    }
+
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
         self.log("read the accounts", time, |mail, time| mail.accounts(time))
     }

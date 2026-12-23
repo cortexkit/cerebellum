@@ -61,6 +61,10 @@ const FORMATS: &[(&str, Then)] = &[
         Kept("it says which emails were answered, as hashes and not by whom, and another Fonso's card needs that"),
     ),
     (
+        "mail-restart",
+        Kept("it says that Apple Mail has to be opened again, not for whom"),
+    ),
+    (
         "mail-temporary-signature",
         Kept("it names a signature that Apple Mail may still have, not a Fonso"),
     ),

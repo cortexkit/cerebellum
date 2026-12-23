@@ -8,6 +8,7 @@ pub mod inbox_probe;
 mod native;
 #[cfg(feature = "desk-probe")]
 pub mod reply_probe;
+mod restart;
 mod wire;
 
 use std::collections::HashSet;
@@ -21,6 +22,7 @@ use objc2_foundation::{NSArray, NSString};
 pub use crate::worker_threads::{WorkerThreads, LONGEST_READING};
 pub use inbox::{ReceivedField, ReceivedValue};
 use native::{Code, Desc, Ticks, DIRECT};
+pub use restart::{open_in_background, MailContents, CONTENTS_TIMEOUT};
 
 const BUNDLE: &str = "com.apple.mail";
 const REQUIREMENT: &str = "identifier \"com.apple.mail\" and anchor apple";

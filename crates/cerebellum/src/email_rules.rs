@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 use crate::mail_handoffs::{Drain, Settlement};
 use crate::mail_leftovers::Leftovers;
 use crate::mail_replies::MailReplies;
+use crate::mail_restart::MailRestarts;
 
 mod computer;
 mod deleted;
@@ -257,6 +258,11 @@ pub(crate) struct Store {
         allow(dead_code, reason = "only a build with the review key can reply")
     )]
     pub(crate) replies: std::sync::Arc<MailReplies>,
+    #[cfg_attr(
+        not(any(mail_command_worker, all(test, mail_reviewed))),
+        allow(dead_code, reason = "only the Mail commands restart Mail")
+    )]
+    pub(crate) restarts: std::sync::Arc<MailRestarts>,
 }
 
 impl Default for Store {
@@ -267,13 +273,18 @@ impl Default for Store {
 
 impl Store {
     fn new(storage: Storage) -> Self {
-        let (leftovers, replies) = match &storage {
-            Storage::Memory => (Leftovers::default(), MailReplies::default()),
+        let (leftovers, replies, restarts) = match &storage {
+            Storage::Memory => Default::default(),
             Storage::Filesystem { path, floor, .. } => (
                 Leftovers::beside(path, floor.clone()),
                 MailReplies::beside(path, floor.clone()),
+                MailRestarts::beside(path, floor.clone()),
             ),
-            Storage::Unavailable => (Leftovers::unavailable(), MailReplies::unavailable()),
+            Storage::Unavailable => (
+                Leftovers::unavailable(),
+                MailReplies::unavailable(),
+                MailRestarts::unavailable(),
+            ),
         };
         Self {
             storage,
@@ -281,6 +292,7 @@ impl Store {
             handoffs: Default::default(),
             leftovers: std::sync::Arc::new(leftovers),
             replies: std::sync::Arc::new(replies),
+            restarts: std::sync::Arc::new(restarts),
         }
     }
 

@@ -1240,3 +1240,49 @@ fn only_work_that_nobody_waits_for_forbids_macos_to_ask_the_person() {
     };
     assert!(!mail.never_asking().may_ask);
 }
+
+/// The process that was checked gets the quit event, and the event says nothing
+/// about unsaved text, so Mail keeps it or asks the person.
+#[test]
+fn a_restart_asks_only_the_checked_process_and_never_says_how_to_save() {
+    let quit = restart::quit_event(PID).unwrap();
+    assert_event(&quit, b"aevt", b"quit");
+    assert!(matches!(quit.get(code(b"savo")), Err(native::NOT_FOUND)));
+    assert!(matches!(quit.get(code(b"----")), Err(native::NOT_FOUND)));
+    // kAEWaitReply, kAECanInteract, kAEDontReconnect, kAEDontRecord and
+    // kAEDoNotPromptForUserConsent. Without kAECanSwitchLayer (0x40).
+    assert_eq!(native::SendMode::QUIT.0, 0x2_10a3);
+
+    for class in [b"cwin", b"mvwr"] {
+        let ids = restart::every_id(PID, code(class)).unwrap();
+        assert_event(&ids, b"core", b"getd");
+        let every = assert_property(&direct_object(&ids), b"ID  ");
+        assert_eq!(assert_all(&every, class).kind(), code(b"null"));
+    }
+    let count = restart::outbox_count(PID).unwrap();
+    assert_event(&count, b"core", b"cnte");
+    let outbox = assert_property(&direct_object(&count), b"oumb");
+    assert_eq!(outbox.kind(), code(b"null"));
+    assert_eq!(
+        count.get(code(b"kocl")).unwrap().as_code(code(b"type")),
+        Some(code(b"mssg"))
+    );
+}
+
+#[test]
+fn a_process_that_is_not_the_checked_mail_is_never_asked_to_quit() {
+    // This process isn't Mail, so nothing is sent to it.
+    let other = MailProcess {
+        pid: std::process::id() as i32,
+        started: 0,
+        may_ask: true,
+    };
+    assert_eq!(
+        other.quit(Duration::from_secs(1)),
+        Err(MailError::IdentityChanged)
+    );
+    assert_eq!(other.app(), None);
+    // An app with another signature isn't opened.
+    let textedit = std::path::Path::new("/System/Applications/TextEdit.app");
+    assert!(!open_in_background(textedit, Duration::ZERO));
+}

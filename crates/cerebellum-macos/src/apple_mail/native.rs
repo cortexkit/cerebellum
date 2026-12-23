@@ -149,6 +149,26 @@ pub(super) const fn send_mode(may_ask: bool) -> i32 {
     }
 }
 
+/// See [`send_mode`]. A `bool` says whether macOS may ask the person.
+pub(super) struct SendMode(pub(super) i32);
+
+impl SendMode {
+    /// For the event that asks Mail to quit while nobody is there. macOS asks
+    /// nothing, but Mail may: with unsaved text it has to, instead of deciding
+    /// about the text by itself. It isn't allowed to come to the front for that.
+    pub(super) const QUIT: Self = {
+        const NEVER_INTERACT: i32 = 0x0000_0010;
+        const CAN_INTERACT: i32 = 0x0000_0020;
+        Self(send_mode(false) & !NEVER_INTERACT | CAN_INTERACT)
+    };
+}
+
+impl From<bool> for SendMode {
+    fn from(may_ask: bool) -> Self {
+        Self(send_mode(may_ask))
+    }
+}
+
 pub(super) struct Desc(RawDesc);
 
 impl Drop for Desc {
@@ -301,17 +321,18 @@ impl Desc {
     pub(super) fn send<T>(
         &self,
         timeout: Ticks,
-        may_ask: bool,
+        mode: impl Into<SendMode>,
         on_issue: impl FnOnce() -> Result<T, MailError>,
     ) -> Result<Self, MailError> {
         if !events_open() {
             return Err(MailError::EventsClosed);
         }
         let mut reply = Self::empty();
+        let SendMode(mode) = mode.into();
         let handoff = on_issue()?;
         // SAFETY: the event is already constructed and the reply is initialized. The mode
         // asks for a synchronous reply and timeout cannot be zero or an unbounded sentinel.
-        let result = unsafe { AESendMessage(&self.0, &mut reply.0, send_mode(may_ask), timeout.0) };
+        let result = unsafe { AESendMessage(&self.0, &mut reply.0, mode, timeout.0) };
         drop(handoff);
         status(result).map_err(|status| {
             if status == -1728 {

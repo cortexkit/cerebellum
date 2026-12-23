@@ -191,6 +191,10 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "measures Mail on a test computer",
     ),
     (
+        "scripts/desk/mail-speed/run-mail-restart.sh",
+        "checks the restart of Mail on a test computer",
+    ),
+    (
         "scripts/desk/mail-speed/run-mail-signatures.sh",
         "checks the signatures on a test computer",
     ),
@@ -213,6 +217,10 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
     (
         "scripts/desk/mail-speed/test_mail_limit.py",
         "tests the script for that limit",
+    ),
+    (
+        "scripts/desk/mail-speed/test_mail_restart.py",
+        "tests the script for the restart",
     ),
     (
         "scripts/desk/mail-speed/test_mail_signatures.py",
