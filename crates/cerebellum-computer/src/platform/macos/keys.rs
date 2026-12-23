@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::super::key_layout::{key_character, key_code_to_send, KeyboardLayout};
+use super::super::key_layout::{key_character, key_code_to_send, KeyboardLayouts};
 use super::super::macos_synthetic::{chord_event_steps, position_of};
 use super::super::open_menu::{menu_open_refusal, OpenMenus};
 use super::super::{
@@ -12,20 +12,21 @@ use super::super::{
     SequencePostFailure, SyntheticAction, SyntheticKey, SyntheticKeyModifiers, SyntheticStep,
 };
 
-/// How long one read of a layout may take. It usually takes about 50 ms, but
+/// How long one read of the layouts may take. It usually takes about 50 ms, but
 /// more than a second when the system reads its layouts from the disk for the
 /// first time. A slower one counts as unreadable.
 const LAYOUT_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
-type ReadLayout = dyn Fn(Option<&str>, Instant) -> Option<KeyboardLayout> + Send + Sync;
+type ReadLayouts = dyn Fn(Option<&str>, Instant) -> Option<KeyboardLayouts> + Send + Sync;
 
-/// Reads the layout with this identifier, or the current one, by a deadline.
+/// Reads the layouts of the input menu by a deadline, with the one that has this
+/// identifier as the current one, or else the one that is.
 ///
 /// The functions that read a layout may run only on a process's main thread,
 /// and this module's has no event loop to run them on, so whoever builds the
 /// driver supplies a way to ask another process.
 #[derive(Clone)]
-pub struct KeyboardLayoutReader(pub Arc<ReadLayout>);
+pub struct KeyboardLayoutReader(pub Arc<ReadLayouts>);
 
 impl std::fmt::Debug for KeyboardLayoutReader {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -42,7 +43,7 @@ fn sent_key_codes() -> MutexGuard<'static, HashMap<SyntheticKey, u16>> {
 
 struct LayoutReading {
     identifier: Option<String>,
-    layout: Option<KeyboardLayout>,
+    layouts: Option<KeyboardLayouts>,
 }
 
 /// One shortcut on its way to an application.
@@ -54,10 +55,10 @@ pub(super) struct Chord {
 }
 
 impl Chord {
-    /// The key code for the layout in use now. The layout is read again
-    /// unless it is still the one of this action's earlier read: macOS can
-    /// switch it when an application comes to the front. A read takes `limit`
-    /// at most.
+    /// The key code for the layout in use now. The layouts are read again
+    /// unless the current one is still that of this action's earlier read:
+    /// macOS can switch it when an application comes to the front. A read
+    /// takes `limit` at most.
     fn key_code(&mut self, limit: Duration) -> Result<u16, ProcessEventRefusal> {
         if key_character(self.key).is_some() {
             let identifier = cerebellum_macos::keyboard_layout_identifier();
@@ -67,18 +68,21 @@ impl Chord {
                     .as_ref()
                     .is_some_and(|reading| reading.identifier == identifier);
             if !current {
-                let layout = self
+                let layouts = self
                     .reader
                     .as_ref()
                     .and_then(|reader| (reader.0)(identifier.as_deref(), Instant::now() + limit));
-                self.reading = Some(LayoutReading { identifier, layout });
+                self.reading = Some(LayoutReading {
+                    identifier,
+                    layouts,
+                });
             }
         }
-        let layout = self
+        let layouts = self
             .reading
             .as_ref()
-            .and_then(|reading| reading.layout.as_ref());
-        key_code_to_send(layout, self.key, self.modifiers, position_of(self.key)).map_err(
+            .and_then(|reading| reading.layouts.as_ref());
+        key_code_to_send(layouts, self.key, self.modifiers, position_of(self.key)).map_err(
             |refusal| ProcessEventRefusal::WindowServerUnreadable {
                 reason: refusal.reason().to_owned(),
             },

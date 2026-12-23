@@ -137,6 +137,17 @@ fn layouts() -> [(&'static str, Option<KeyboardLayout>); 7] {
     ]
 }
 
+/// An input menu with only this layout.
+fn only(layout: KeyboardLayout) -> KeyboardLayouts {
+    KeyboardLayouts::new(layout, Vec::new(), None).unwrap()
+}
+
+/// An input menu with these layouts, the first of which is in use.
+fn menu(names: &[&str], follows_document: Option<bool>) -> KeyboardLayouts {
+    let all: Vec<_> = names.iter().map(|name| named(name).unwrap()).collect();
+    KeyboardLayouts::new(all[0].clone(), all, follows_document).unwrap()
+}
+
 fn named(name: &str) -> Option<KeyboardLayout> {
     let [found] = layouts()
         .into_iter()
@@ -172,8 +183,116 @@ fn held(names: &str) -> SyntheticKeyModifiers {
 }
 
 fn sent(layout: &str, modifiers: &str, key: SyntheticKey) -> Result<u16, &'static str> {
-    key_code_to_send(named(layout).as_ref(), key, held(modifiers), position(key))
-        .map_err(KeyRefusal::reason)
+    sent_with(named(layout).map(only).as_ref(), modifiers, key)
+}
+
+fn sent_with(
+    layouts: Option<&KeyboardLayouts>,
+    modifiers: &str,
+    key: SyntheticKey,
+) -> Result<u16, &'static str> {
+    key_code_to_send(layouts, key, held(modifiers), position(key)).map_err(KeyRefusal::reason)
+}
+
+/// Switching to a document's layout can come after the layout was read and
+/// before the application reads its key, so the key may be no forbidden
+/// shortcut in any layout of the menu, whatever is in use and whatever is set.
+#[test]
+fn a_key_that_is_a_forbidden_shortcut_in_another_layout_of_the_menu_is_refused() {
+    for follows in [Some(false), Some(true), None] {
+        let us_first = menu(&["US", "French", "Dvorak"], follows);
+        for (modifiers, key, reason) in [
+            // French has its Q where US has the A.
+            ("command shift", A, "logout"),
+            ("command option shift", A, "logout"),
+            ("command control", A, "lock"),
+            // And Dvorak where US has the X.
+            ("command shift", X, "logout"),
+            ("command control", X, "lock"),
+        ] {
+            assert_eq!(
+                sent_with(Some(&us_first), modifiers, key),
+                Err(reason),
+                "{modifiers} {key:?}"
+            );
+        }
+        // French types its A with the key that is Q in the US layout.
+        let french_first = menu(&["French", "US"], follows);
+        assert_eq!(
+            sent_with(Some(&french_first), "command shift", A),
+            Err("logout")
+        );
+        // The same key in every layout, with the same harmless meaning.
+        assert_eq!(sent_with(Some(&french_first), "command shift", S), Ok(0x01));
+    }
+}
+
+/// Command-A can quit the application when the layout changes under it.
+#[test]
+fn a_shortcut_whose_key_differs_is_refused_while_macos_switches_the_layout() {
+    for follows in [Some(true), None] {
+        let layouts = menu(&["US", "French"], follows);
+        for modifiers in [
+            "command",
+            "option",
+            "control",
+            "command option",
+            "command shift",
+        ] {
+            assert_eq!(
+                sent_with(Some(&layouts), modifiers, Z),
+                Err(LAYOUT_MAY_SWITCH),
+                "{modifiers}"
+            );
+            assert_eq!(sent_with(Some(&layouts), modifiers, S), Ok(0x01));
+        }
+        assert_eq!(
+            sent_with(Some(&layouts), "command", A),
+            Err(LAYOUT_MAY_SWITCH)
+        );
+        // Text is not a shortcut, and an arrow is one key everywhere.
+        for modifiers in ["", "shift"] {
+            assert_eq!(sent_with(Some(&layouts), modifiers, A), Ok(0x00));
+        }
+        assert_eq!(
+            key_code_to_send(Some(&layouts), LeftArrow, held("command"), 0x7b),
+            Ok(0x7b)
+        );
+        // With Command, both of these type the same Latin letters.
+        let agreeing = menu(&["US", "Dvorak - QWERTY ⌘", "Russian"], follows);
+        assert_eq!(sent_with(Some(&agreeing), "command", A), Ok(0x00));
+    }
+    let person_switches = menu(&["US", "French"], Some(false));
+    assert_eq!(sent_with(Some(&person_switches), "command", A), Ok(0x00));
+}
+
+/// A layout for another script that still gives Control its Latin letters.
+#[test]
+fn a_shortcut_with_control_is_compared_by_the_control_character() {
+    let mut greek = layout(&RUSSIAN, &US);
+    let us = layout(&US, &US);
+    let control = 8 * KEY_CODES..9 * KEY_CODES;
+    greek.characters[control.clone()].copy_from_slice(&us.characters[control]);
+    let layouts = KeyboardLayouts::new(us.clone(), vec![us, greek], Some(true)).unwrap();
+    assert_eq!(sent_with(Some(&layouts), "control", C), Ok(0x08));
+    assert_eq!(
+        sent_with(Some(&layouts), "option", C),
+        Err(LAYOUT_MAY_SWITCH)
+    );
+}
+
+#[test]
+fn a_layout_outside_the_menu_counts_and_more_than_sixteen_are_not_read() {
+    let numbered =
+        |first: u16| KeyboardLayout::from_characters(vec![first; STATES * KEY_CODES]).unwrap();
+    let us = named("US").unwrap();
+    let french = named("French").unwrap();
+    // An input method can use a layout that is not in the menu.
+    let hidden = KeyboardLayouts::new(us, vec![french], Some(false)).unwrap();
+    assert_eq!(sent_with(Some(&hidden), "command shift", A), Err("logout"));
+    let sixteen: Vec<_> = (1..=16).map(numbered).collect();
+    assert!(KeyboardLayouts::new(numbered(1), sixteen.clone(), None).is_some());
+    assert!(KeyboardLayouts::new(numbered(17), sixteen, None).is_none());
 }
 
 #[test]
@@ -248,7 +367,7 @@ fn every_listed_shortcut_is_refused_by_name_in_every_layout() {
         for (modifiers, key) in listed_chords() {
             assert!(
                 matches!(
-                    key_code_to_send(layout.as_ref(), key, modifiers, 0x7f),
+                    key_code_to_send(layout.clone().map(only).as_ref(), key, modifiers, 0x7f),
                     Err(KeyRefusal::Blocked(_))
                 ),
                 "{name}: {modifiers:?}+{key:?}"
@@ -264,12 +383,13 @@ fn no_character_key_is_sent_where_it_types_a_listed_letter() {
     let mut refused_by_position = Vec::new();
     for (name, layout) in layouts() {
         let Some(layout) = layout else { continue };
+        let layouts = only(layout.clone());
         for (modifiers, listed) in listed_chords() {
             let Some(letter) = key_character(listed) else {
                 continue;
             };
             for (key, _) in CHARACTER_KEYS {
-                match key_code_to_send(Some(&layout), *key, modifiers, position(*key)) {
+                match key_code_to_send(Some(&layouts), *key, modifiers, position(*key)) {
                     Err(_) if *key != listed => refused_by_position.push((name, *key)),
                     Err(_) => {}
                     Ok(key_code) => {
@@ -310,10 +430,8 @@ fn a_position_that_types_a_listed_letter_is_refused_and_otherwise_sent() {
             row => row,
         })
     });
-    let layout = layout(&without_a, &without_a);
-    let sent = |modifiers| {
-        key_code_to_send(Some(&layout), A, held(modifiers), position(A)).map_err(KeyRefusal::reason)
-    };
+    let layouts = only(layout(&without_a, &without_a));
+    let sent = |modifiers| sent_with(Some(&layouts), modifiers, A);
     assert_eq!(sent("command shift"), Err("logout"));
     assert_eq!(sent("command shift option"), Err("logout"));
     assert_eq!(sent("command control"), Err("lock"));
@@ -374,23 +492,41 @@ fn a_character_key_that_types_escape_or_delete_is_checked_as_that_key() {
         custom.characters[state * KEY_CODES + usize::from(position(Grave))] = 0x1b;
         custom.characters[state * KEY_CODES + usize::from(position(Section))] = 0x7f;
     }
-    let sent = |modifiers, key| {
-        key_code_to_send(Some(&custom), key, held(modifiers), position(key))
-            .map_err(KeyRefusal::reason)
-    };
+    let custom = only(custom);
+    let sent = |modifiers, key| sent_with(Some(&custom), modifiers, key);
     assert_eq!(sent("command option", Grave), Err("force_quit"));
     assert_eq!(sent("command shift", Section), Err("empty_trash"));
     assert_eq!(sent("command", Grave), Ok(position(Grave)));
 }
 
 #[test]
-fn a_layout_survives_its_wire_form_and_nothing_else_is_read_as_one() {
-    let french = named("French").unwrap();
-    let bytes = french.encode();
-    assert_eq!(bytes.len(), KeyboardLayout::ENCODED_LENGTH);
-    assert_eq!(KeyboardLayout::decode(&bytes), Some(french));
-    assert_eq!(KeyboardLayout::decode(&bytes[..bytes.len() - 2]), None);
-    assert_eq!(KeyboardLayout::decode(&bytes[..bytes.len() - 1]), None);
-    assert_eq!(KeyboardLayout::decode(&bytes[1..]), None);
-    assert_eq!(KeyboardLayout::decode(b""), None);
+fn the_layouts_survive_their_wire_form_and_nothing_else_is_read_as_them() {
+    for (names, follows, stored) in [
+        (&["French"][..], Some(false), 0),
+        (&["Dvorak", "US", "French"], Some(true), 1),
+        // A setting that can't be read counts as on.
+        (&["US", "French"], None, 1),
+    ] {
+        let layouts = menu(names, follows);
+        let bytes = layouts.encode();
+        let start = &bytes[..KeyboardLayouts::START_LENGTH];
+        assert_eq!(start[HEADER.len()..], [names.len() as u8, 0, stored]);
+        assert_eq!(KeyboardLayouts::encoded_length(start), Some(bytes.len()));
+        assert_eq!(KeyboardLayouts::decode(&bytes), Some(layouts));
+        for damaged in [
+            &bytes[..bytes.len() - 2],
+            &bytes[..bytes.len() - 1],
+            &bytes[1..],
+            &[bytes.clone(), vec![0]].concat(),
+            b"",
+        ] {
+            assert_eq!(KeyboardLayouts::decode(damaged), None);
+        }
+    }
+    let start = |rest: [u8; 3]| KeyboardLayouts::encoded_length(&[&HEADER[..], &rest].concat());
+    assert_eq!(start([16, 15, 1]), Some(7 + 16 * 4096));
+    // No layout, too many, a current one that isn't there, and no yes or no.
+    for wrong in [[0, 0, 0], [17, 0, 0], [2, 2, 0], [2, 1, 2]] {
+        assert_eq!(start(wrong), None, "{wrong:?}");
+    }
 }

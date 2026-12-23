@@ -803,9 +803,9 @@ pub(crate) fn dispatch_refusal_reply(
     reply
 }
 
-/// The reply for a key that was not sent because a menu is
-/// open, or because of what it types in the keyboard layout in use. `None` for
-/// every other refusal. The macOS driver names these causes in the reason of
+/// The reply for a key that was not sent because a menu is open, or because of
+/// what it types in one of the person's keyboard layouts. `None` for every
+/// other refusal. The macOS driver names these causes in the reason of
 /// `WindowServerUnreadable`, as the drivers of the other platforms do.
 pub(crate) fn key_refusal(
     refusal: &DispatchError,
@@ -813,7 +813,8 @@ pub(crate) fn key_refusal(
     chord: Option<&str>,
 ) -> Option<Value> {
     use cerebellum_computer::platform::blocked_chord::{BlockedChordPlatform, BLOCKED_CHORDS};
-    use cerebellum_computer::platform::{key_layout::LAYOUT_UNREADABLE, open_menu::MENU_OPEN};
+    use cerebellum_computer::platform::key_layout::{LAYOUT_MAY_SWITCH, LAYOUT_UNREADABLE};
+    use cerebellum_computer::platform::open_menu::MENU_OPEN;
     let DispatchError::SyntheticSequenceFailed {
         posts_returned,
         refusal: ProcessEventRefusal::WindowServerUnreadable { reason },
@@ -842,13 +843,16 @@ pub(crate) fn key_refusal(
     let remedy = if reason == LAYOUT_UNREADABLE {
         "the keyboard layout could not be read, so it is not known which shortcut this would be, \
          and nothing was sent. Press the equivalent menu item with press_element"
+    } else if reason == LAYOUT_MAY_SWITCH {
+        "the computer switches keyboard layouts by itself, so this shortcut could be read as \
+         another one, and nothing was sent. Press the menu command instead, with press_element"
     } else if BLOCKED_CHORDS
         .iter()
         .any(|blocked| blocked.platform == BlockedChordPlatform::MacOs && blocked.reason == reason)
     {
-        "in the keyboard layout in use, the key for this shortcut is also the key of one that \
-         ends the session, which no grant admits, so nothing was sent. Press the equivalent menu \
-         item with press_element"
+        "in one of this computer's keyboard layouts, the key for this shortcut is also the key of \
+         one that ends the session, which no grant admits, so nothing was sent. Press the \
+         equivalent menu item with press_element"
     } else {
         return None;
     };
@@ -1354,6 +1358,10 @@ mod tests {
         for (reason, said) in [
             ("logout", "also the key of one that ends the session"),
             ("keyboard_layout_unreadable", "layout could not be read"),
+            (
+                "keyboard_layout_may_switch",
+                "switches keyboard layouts by itself",
+            ),
         ] {
             let refusal = stopped_by(reason, 0);
             let reply = key_refusal(&refusal, None, Some("command+shift+a")).unwrap();

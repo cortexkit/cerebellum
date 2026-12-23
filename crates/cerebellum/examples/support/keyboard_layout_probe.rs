@@ -213,35 +213,36 @@ pub(super) async fn keyboard_layout<F: Future<Output = Value>>(
     );
 
     let mut checks = Checks { failed: false };
+    // The person's own layout stays in the input menu beside the French one,
+    // and is taken to be a QWERTY one, where Q has the key of the French A.
+    let switches = cerebellum_macos::input_source_follows_document() != Some(false);
     let all = call("computer.keys", keys(&["command", "a"])).await;
-    let selected = until(|| selection().is_ok_and(|now| now.length == whole)).await;
     let reply = evidence(&all);
-    checks.check("command+a selects everything", selected, &reply);
+    if switches {
+        tokio::time::sleep(SETTLE).await;
+        checks.check(
+            "command+a is refused while macOS switches the layout by itself",
+            refused(&all, "keyboard_layout_may_switch")
+                && selection().is_ok_and(|now| now.length == 0),
+            &reply,
+        );
+    } else {
+        let selected = until(|| selection().is_ok_and(|now| now.length == whole)).await;
+        checks.check("command+a selects everything", selected, &reply);
+    }
     checks.check("TextEdit is still running", still_owned(), &reply);
 
-    let log_out = call("computer.keys", keys(&["command", "shift", "q"])).await;
-    checks.check(
-        "command+shift+q is refused",
-        log_out["outcome"] == "chord_blocked" && refused(&log_out, "logout"),
-        &evidence(&log_out),
-    );
-
-    // Sent only once Command-A has shown which key this layout gets: on the
-    // wrong key it would be Log Out. TextEdit has no command for it.
-    if checks.failed {
-        eprintln!("FAIL command+shift+a was not sent, because an earlier check failed");
-    } else {
-        let harmless = call("computer.keys", keys(&["command", "shift", "a"])).await;
-        tokio::time::sleep(SETTLE).await;
-        let front = cerebellum_macos::frontmost_process_id();
+    for letter in ["q", "a"] {
+        let log_out = call("computer.keys", keys(&["command", "shift", letter])).await;
         checks.check(
-            "command+shift+a goes to TextEdit and logs nobody out",
-            harmless["outcome"] == "delivery_unconfirmed"
-                && still_owned()
-                && front.is_some_and(|front| u32::try_from(front) == Ok(pid))
-                && selection().is_ok_and(|now| now.text_length == whole),
-            &evidence(&harmless),
+            &format!("command+shift+{letter} is refused"),
+            log_out["outcome"] == "chord_blocked" && refused(&log_out, "logout"),
+            &evidence(&log_out),
         );
+        // Should this one get through, the next one isn't tried.
+        if checks.failed {
+            break;
+        }
     }
     drop(back);
     checks.check(

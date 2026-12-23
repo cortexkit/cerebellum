@@ -1,4 +1,5 @@
 use super::*;
+use crate::platform::key_layout::KeyboardLayout;
 use crate::platform::open_menu::MENU_OPEN;
 use crate::platform::{PostCallFailure, PostCallMade, ProcessGenerationReading};
 use objc2_core_graphics::{CGEvent, CGEventField};
@@ -12,7 +13,7 @@ const COMMAND_SHIFT: SyntheticKeyModifiers = SyntheticKeyModifiers {
     ..COMMAND
 };
 
-/// A reader of a layout that types these characters whatever is held.
+/// A reader of one layout that types these characters whatever is held.
 fn reader(keys: &'static [(u16, char)]) -> KeyboardLayoutReader {
     KeyboardLayoutReader(Arc::new(move |_, _| {
         let mut characters = vec![0; 16 * 128];
@@ -21,7 +22,11 @@ fn reader(keys: &'static [(u16, char)]) -> KeyboardLayoutReader {
                 characters[state * 128 + usize::from(*key_code)] = *typed as u16;
             }
         }
-        KeyboardLayout::from_characters(characters)
+        KeyboardLayouts::new(
+            KeyboardLayout::from_characters(characters)?,
+            Vec::new(),
+            None,
+        )
     }))
 }
 

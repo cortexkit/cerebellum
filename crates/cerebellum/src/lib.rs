@@ -168,7 +168,7 @@ mod permission_setup;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use computer_capability::keyboard_layout::{
-    keyboard_layout_entry, keyboard_layout_from_copy, keyboard_layout_reader,
+    keyboard_layout_entry, keyboard_layout_reader, keyboard_layouts_from_copy,
 };
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
