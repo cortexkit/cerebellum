@@ -57,6 +57,10 @@ const FORMATS: &[(&str, Then)] = &[
     ("launch-attestation", Kept(JOURNAL)),
     ("launch-recovery-clear", Kept(JOURNAL)),
     (
+        "mail-replies",
+        Kept("it says which emails were answered, as hashes and not by whom, and another Fonso's card needs that"),
+    ),
+    (
         "mail-temporary-signature",
         Kept("it names a signature that Apple Mail may still have, not a Fonso"),
     ),
