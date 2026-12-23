@@ -50,6 +50,10 @@ pub(crate) struct Filing {
 
 /// A choice that allows something, and that was on the card.
 pub(crate) struct Answer {
+    #[cfg_attr(
+        not(any(test, organizer_changes_reviewed)),
+        allow(dead_code, reason = "Apple Mail's card has only one such choice")
+    )]
     pub(crate) choice: String,
     /// Send this once the answer counts. Without it the card is withdrawn.
     pub(crate) accepted: oneshot::Sender<()>,

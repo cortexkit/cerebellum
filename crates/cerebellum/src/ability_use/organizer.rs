@@ -305,7 +305,8 @@ pub(crate) struct Admission {
     desk: Arc<ConsentDesk>,
     /// The proof that the call may show a card. Absent when it may not.
     live: Option<LiveCall>,
-    /// Set once a card is filed, for the audit row.
+    /// The random id of the card, set once it is filed. The journal entry
+    /// about this call names it.
     review_id: Arc<OnceLock<String>>,
 }
 

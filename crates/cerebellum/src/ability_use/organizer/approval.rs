@@ -306,7 +306,8 @@ impl Approved {
                 let moment = Moment {
                     attempt_started: true,
                     card_shown: choice.is_some(),
-                    // A cut read was refused before anybody was asked.
+                    // If the Fonso had read the item with part of it cut
+                    // off, the change was refused before anybody was asked.
                     read_cut: false,
                 };
                 return Err(refused_by_policy(reason, &moment));
