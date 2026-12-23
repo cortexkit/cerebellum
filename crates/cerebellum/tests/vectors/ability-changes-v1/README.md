@@ -1,0 +1,66 @@
+# Changes to Calendar, Contacts and Reminders
+
+Requests and replies of `ability_access.list`, `ability_access.grant`,
+`permissions.list` and `permissions.revoke` on a computer where a Fonso can be
+allowed to change items in Calendar, Contacts and Reminders. They are recorded
+from Cerebellum's real handlers against isolated test stores. No Calendar,
+Contacts or Reminders data is involved.
+
+Each file is an array of samples. `case` says what the sample shows; it is not
+sent. `request` and `reply` are the frame bodies. A `confirmation` is the text
+the person was asked to confirm before the reply. A save without it was refused
+before anyone was asked. All text for people is provisional.
+
+## `settings-list.json`
+
+`ability_access.list`, without the rows of other abilities.
+
+`changes` is absent when this computer can't change items of the ability, false
+when changes are off and true when they are on. Without a grant it is false.
+Don't take support from `operations`: the unsupported sample lists the change
+operations too, because its build has them but the computer can't keep the
+permission.
+
+## `settings-save.json`
+
+`ability_access.grant`. `changes` says whether the Fonso may also make changes.
+When it is absent, the save is for reading only.
+
+- A saved reply says in `changes` what holds now. In the last sample `true` was
+  asked for, but only the access could be saved, so the reply says `false`.
+- An older client doesn't send `changes`. While changes are on, its save is
+  refused with `ability_changed` and `detail.reason: "changes_required"`, and
+  nothing changes.
+- `save_unconfirmed` means that the result isn't known. Read the list again.
+
+## `permissions.json`
+
+A standing approval for one kind of change in one place is a row with
+`scope: "ability_change"`. Its id starts with `change-rule-`; the samples use a
+fixed one. `scope_label` names the action, the place and its account.
+
+- When the approvals can't be read, the list still has every other permission
+  and `incomplete: ["ability_changes"]`. None of the missing approvals is in
+  force. The member is absent in every other list.
+- A removal then turns off changes and standing approvals for every Fonso on
+  that computer. The reply says so with `all_changes_off: true`.
+- `save_unconfirmed` means that the approval is removed, but a change it allowed
+  is still running or ended with an unknown result. The row stays in the list
+  until that change has ended, though it allows nothing.
+- If nothing could be saved durably, the reply is the error
+  `permissions_unavailable`.
+
+## Recording
+
+Record in a macOS build with both `CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION`
+and `CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION` set, because only that
+build lists the change operations. Point `CEREBELLUM_ORGANIZER_RECORDING_OUTPUT`
+at an existing directory (absolute path) and run:
+
+```sh
+cargo test --locked -p cerebellum --lib match_the_recorded_samples
+```
+
+Copy the JSON files here and run `shasum -a 256 README.md *.json > SHA256SUMS`
+in this directory. Without the variable the tests compare the replies with these
+files. Other builds compare everything except `operations`.
