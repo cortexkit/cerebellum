@@ -458,6 +458,40 @@ fn windows_touch_right_before_the_front_keeps_the_target_back() {
 }
 
 #[test]
+fn windows_persons_keys_pass_after_a_stopped_picture_or_a_failed_return() {
+    for (stopped, deny_restore) in [(false, true), (true, false), (true, true)] {
+        crate::fronting_clock::FakeClock::frozen().run(|| {
+            let observer = observer_on_idle_desk();
+            let screen = Screen {
+                deny_restore,
+                ..Screen::default()
+            };
+            let (report, writes) = read_picture_from(screen, &observer, |observer| {
+                if stopped {
+                    assert!(
+                        observer.person_types_for_test(),
+                        "input is kept from the target while it is in front"
+                    );
+                }
+            });
+            assert_eq!(writes, [TARGET, ORIGINAL]);
+            assert_eq!(report.stop.is_some(), stopped, "{report:?}");
+            assert_eq!(
+                matches!(report.restore, RestoreStatus::Failed { .. }),
+                deny_restore,
+                "{report:?}"
+            );
+            // The observer can live on while the return is cleaned up.
+            assert!(
+                !observer.person_types_for_test(),
+                "the keyboard seems dead: {report:?}"
+            );
+            assert!(observer.person());
+        });
+    }
+}
+
+#[test]
 fn observer_absence_refuses_before_desktop_reads_or_writes() {
     let (report, desk) = picture(Screen::default(), None, |_| panic!("read without observer"));
     assert_eq!(report.stop, Some(BracketStop::ObserverUnavailable));

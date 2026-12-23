@@ -844,8 +844,14 @@ impl Observer for NativeObserver {
     }
 
     fn marker_tail_evidence(&self) -> Option<MarkerTailEvidence> {
-        // The person's application is back in front, or stays where it is.
-        // What they type while we only watch must reach it.
+        // The sequence is over. What the person types while we only watch
+        // passes, however the sequence ended. If their application is back in
+        // front, or never left, their keys belong to it. If the sequence was
+        // stopped or their application didn't come back, the target may still
+        // be in front and get a few of their letters. We accept that: the hooks
+        // can stay for seconds after a failed return, and a keyboard that seems
+        // dead for that long is worse. Letters that the hooks keep back are lost
+        // in any case.
         self.record.only_watching.store(true, Release);
         let alone = !self.lost() && !self.person() && !self.touched();
         let (last_input, now) = self.ticks();
