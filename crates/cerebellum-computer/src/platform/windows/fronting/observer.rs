@@ -806,10 +806,14 @@ impl NativeObserver {
     pub(super) fn fence(&self, before: (usize, usize), posted: usize, until_ms: u64) -> bool {
         // The callback for the tagged marker follows routing of the preceding
         // events. Counting payload callbacks alone cannot show that.
-        let observed = wait_until(until_ms.min(now_ms().saturating_add(ECHO_MS)), || {
+        let arrived = || {
             let (marker, payload) = self.counts();
             marker == before.0 + 1 && payload == before.1 + posted
-        });
+        };
+        // The bracket's time can be over once `SendInput` returns. The echoes
+        // that have come by then still show that nothing was missed.
+        let observed =
+            wait_until(until_ms.min(now_ms().saturating_add(ECHO_MS)), arrived) || arrived();
         if !observed || self.lost() {
             self.lost.store(true, Release);
             return false;

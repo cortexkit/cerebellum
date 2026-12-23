@@ -1576,6 +1576,10 @@ where
         }
         #[cfg(not(target_os = "linux"))]
         let _ = capability;
+        #[cfg(windows)]
+        if D::uses_windows_input_bracket() {
+            return crate::budgets::WINDOWS_INPUT_FRONTING_BRACKET_MS;
+        }
         crate::budgets::FRONTING_BRACKET_MS
     }
 

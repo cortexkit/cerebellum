@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// How long an app that has just come forward may take to say which control
 /// has the focus. It is a quarter of the time the app may stay in front.
-pub(super) const FOCUS_WAIT: Duration = Duration::from_millis(50);
+pub(super) const FOCUS_WAIT: Duration = Duration::from_millis(125);
 /// An app can first focus its window and then, a moment later, the control in
 /// it. The focus counts once this many looks in a row found the same one.
 const STEADY_LOOKS: usize = 3;
@@ -124,7 +124,7 @@ mod tests {
         }
 
         fn decide(&self, known: Option<&[ElementHandle]>) -> Result<ElementHandle, Refusal> {
-            known_field(self, known, self.start + Duration::from_millis(150))
+            known_field(self, known, self.start + Duration::from_millis(400))
                 .map(|(element, ())| element)
         }
 
@@ -199,6 +199,11 @@ mod tests {
         assert_eq!(app.reads(), 1);
         assert!(app.at.get() >= 40);
 
+        // A busy machine lets the app run only a while after it came forward.
+        let mut late = vec![None; 100];
+        late.push(Some(9));
+        assert!(App::new(late, Ok(1)).decide(Some(&[field(1)])).is_ok());
+
         // The window has the focus first, then its field.
         let app = App::new(vec![Some(5), Some(5), Some(9)], Ok(1));
         assert!(app.decide(Some(&[field(1)])).is_ok());
@@ -247,7 +252,7 @@ mod tests {
     fn windows_front_focus_tells_running_out_of_time_from_a_cancel() {
         // The read ends when the app has to go back.
         let mut app = App::new(vec![Some(9)], Ok(1));
-        app.read_takes = 150;
+        app.read_takes = 400;
         assert!(matches!(
             app.decide(Some(&[field(1)])),
             Err(Refusal::Failed("focus_unreadable"))
