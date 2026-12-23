@@ -4538,9 +4538,10 @@ async fn verify_input(
     snapshot: &Snapshot,
     frame: &FrameDocument,
     identity: &BackendNodeIdentity,
-    expected: &mut NonTypeClassificationRecord,
+    expected: (&mut NonTypeClassificationRecord, &input::Destinations),
     check: InputCheck,
 ) -> Result<(), Value> {
+    let (expected, destinations) = expected;
     let dispatched = !matches!(check, InputCheck::PreDispatch);
     let observed = input_document(context, tab, snapshot, dispatched).await?;
     if let Some(reason) = observed.unreadable_frames.get(&frame.frame_id) {
@@ -4601,6 +4602,15 @@ async fn verify_input(
         let mut reply = classification_changed(expected, &record, check);
         reply["input_dispatched"] = json!(dispatched);
         return Err(reply);
+    }
+    // Enter must still open the address that was read when the call began. For
+    // a click, `verify_click_position` checks that.
+    if context.key.is_some()
+        && input::destinations(context, dom, &record, &frame.url) != *destinations
+    {
+        let mut reply = refusal("classification_changed");
+        reply["remedy"] = json!("Enter would now open another address than before, so it wasn't pressed. Take a new snapshot before you choose what to open.");
+        return Err(prior_input(reply, dispatched));
     }
     if context.action == "type" {
         if let Some(reply) = type_field_refusal(&record) {

@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::browser::keys::Key;
-use crate::browser::navigation::{click_destination, new_tab_link_from_capture};
+use crate::browser::navigation::new_tab_link_from_capture;
 
 /// Elements that stand for one item of a list, so their own text says which.
 const ITEM_TAGS: [&str; 3] = ["tr", "li", "article"];
@@ -344,7 +344,7 @@ pub(super) struct Original {
     frame: FrameDocument,
     record: NonTypeClassificationRecord,
     role_name: Option<(String, String)>,
-    destination: Option<String>,
+    destinations: input::Destinations,
     place: Option<Place>,
 }
 
@@ -355,7 +355,7 @@ impl Original {
         frame: &FrameDocument,
         record: &NonTypeClassificationRecord,
         role_name: Option<(String, String)>,
-        destination: Option<&str>,
+        destinations: input::Destinations,
     ) -> Self {
         // Two items with the same labels can't be told apart later, even if
         // only one of them is left then.
@@ -368,7 +368,7 @@ impl Original {
             frame: frame.clone(),
             record: record.clone(),
             role_name,
-            destination: destination.map(str::to_owned),
+            destinations,
             place,
         }
     }
@@ -522,9 +522,8 @@ async fn search(
     let keyboard = context.action == "type" || context.key.is_some();
     let same_control = same_effect(&original.record, &record)
         && (context.key != Some(Key::Enter) || same_submit(&original.record, &record))
-        && (keyboard
-            || click_destination(dom, &record, &frame.url) == original.destination
-                && new_tab_link_from_capture(dom, &identity, &frame.url).is_none())
+        && input::destinations(context, dom, &record, &frame.url) == original.destinations
+        && (keyboard || new_tab_link_from_capture(dom, &identity, &frame.url).is_none())
         && (context.action != "type" || type_field_refusal(&record).is_none())
         && context
             .key
