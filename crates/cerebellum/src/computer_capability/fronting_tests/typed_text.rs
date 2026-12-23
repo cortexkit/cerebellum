@@ -338,17 +338,19 @@ async fn an_app_that_names_no_focus_is_looked_through_after_the_wait() {
 /// names first afterwards can still be the one that the Tab is about to leave.
 #[tokio::test]
 async fn a_field_that_is_named_first_after_the_tab_can_be_the_old_one() {
-    for (before_text, moves) in [
-        (DeskFocus::Nothing, true),
-        (DeskFocus::Element(FIELD), true),
-        (DeskFocus::Nothing, false),
+    for (role, before_text, first, moves) in [
+        ("AXTextField", DeskFocus::Nothing, NEXT_FIELD, true),
+        ("AXTextField", DeskFocus::Element(FIELD), NEXT_FIELD, true),
+        // Only a line break may go on at once in a field with several lines.
+        ("AXTextArea", DeskFocus::Nothing, FIELD, true),
+        ("AXTextField", DeskFocus::Nothing, NEXT_FIELD, false),
     ] {
-        let desk = form("AXTextField");
+        let desk = form(role);
         desk.state().focus = before_text;
         let typing = Typing::on(desk)
             .await
             .moves(1, 0, DeskFocus::Nothing)
-            .moves(3, 0, DeskFocus::Element(NEXT_FIELD));
+            .moves(3, 0, DeskFocus::Element(first));
         let (screen, desk) = (typing.rig.screen.clone(), typing.rig.desk.clone());
         let first_read = StdMutex::new(None);
         typing.rig.desk.state().on_focus_read = Some(support::DeskHook(Arc::new(move || {
@@ -363,7 +365,7 @@ async fn a_field_that_is_named_first_after_the_tab_can_be_the_old_one() {
         let text = "al\tSECRET";
         let reply = typing.text(text).await;
         if moves {
-            assert_eq!(typing.typed(), "al\t", "{before_text:?}: {reply}");
+            assert_eq!(typing.typed(), "al\t", "{role}, {before_text:?}: {reply}");
             assert_eq!(reply["reason"], "secure_field_focused", "{reply}");
         } else {
             assert_eq!(typing.typed(), text, "{reply}");
