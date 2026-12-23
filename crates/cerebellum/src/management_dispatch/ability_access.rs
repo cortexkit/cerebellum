@@ -1,5 +1,6 @@
 //! Settings operations for per-agent ability access.
 
+mod automations;
 mod grant;
 mod listing;
 mod mail_address;
@@ -38,9 +39,14 @@ pub(crate) const GET: &str = "ability_access.get";
 pub(crate) const LIST: &str = "ability_access.list";
 /// Guides for the abilities turned on for one agent, for prefrontal's knowhow.
 pub(crate) const GUIDES: &str = "ability_access.guides";
+/// The automations whose abilities are on, for every agent on this computer.
+pub(crate) const AUTOMATIONS: &str = "ability_access.automations";
 
 pub(crate) fn is_operation(method: &str) -> bool {
-    matches!(method, CHOICES | GRANT | REVOKE | GET | LIST | GUIDES)
+    matches!(
+        method,
+        CHOICES | GRANT | REVOKE | GET | LIST | GUIDES | AUTOMATIONS
+    )
 }
 
 /// Whether Callosum opened this route for a paired phone or app. Such a route
@@ -116,7 +122,8 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
             .then_some(Caller::AgentRun);
     }
     if desktop_operator(facts) {
-        return Some(Caller::Desktop);
+        // Agent Coordination alone reads which automations should run.
+        return (method != AUTOMATIONS).then_some(Caller::Desktop);
     }
     if !outside_agent_run(facts) {
         return None;
@@ -129,7 +136,7 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
         (method == LIST || (changes && matches!(method, CHOICES | GRANT | REVOKE)))
             .then_some(Caller::Device)
     } else if principal.is_some_and(cerebellum_core::principal::is_prefrontal)
-        && matches!(method, REVOKE | GET | LIST | GUIDES)
+        && matches!(method, REVOKE | GET | LIST | GUIDES | AUTOMATIONS)
     {
         Some(Caller::Prefrontal)
     } else {
@@ -529,6 +536,8 @@ pub(super) async fn handle(
         TerminalArbiter::current().unwrap_or_else(|| Arc::new(TerminalArbiter::new(frame.clone())));
     let reply = match admit(facts, method) {
         None => Some(refusal("operator_authority_required")),
+        // The one operation here that names no agent: it answers for all of them.
+        Some(_) if method == AUTOMATIONS => Some(automations::reply(planes, request)),
         Some(caller) => match Params::parse(method, request) {
             Err(error) => Some(error),
             Ok(params)

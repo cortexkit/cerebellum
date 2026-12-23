@@ -1000,6 +1000,11 @@ budget!(
     ability_access::GUIDES,
     [("store", STORE_MS, 1)]
 );
+budget!(
+    MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS,
+    ability_access::AUTOMATIONS,
+    [("store", STORE_MS, 1)]
+);
 
 budget!(
     MANAGEMENT_EMAIL_SENDERS_LIST,
@@ -1022,7 +1027,7 @@ budget!(
     [("detect", BROWSER_DETECT_MS, 1)]
 );
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 29] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
@@ -1030,6 +1035,7 @@ pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
     MANAGEMENT_ABILITY_ACCESS_GET,
     MANAGEMENT_ABILITY_ACCESS_LIST,
     MANAGEMENT_ABILITY_ACCESS_GUIDES,
+    MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS,
     MANAGEMENT_WOULD_ASK,
     MANAGEMENT_OPEN_TARGET,
     MANAGEMENT_LIST_APP_GRANTS,
@@ -1217,7 +1223,7 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 29] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -1229,6 +1235,7 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
     management_limits(MANAGEMENT_ABILITY_ACCESS_GET, 0, 0),
     management_limits(MANAGEMENT_ABILITY_ACCESS_LIST, 0, 0),
     management_limits(MANAGEMENT_ABILITY_ACCESS_GUIDES, 0, 0),
+    management_limits(MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS, 0, 0),
     management_limits(MANAGEMENT_WOULD_ASK, 0, 0),
     management_limits(MANAGEMENT_OPEN_TARGET, 0, CONSENT_PARK_LIMIT_MS),
     management_limits(MANAGEMENT_LIST_APP_GRANTS, 0, 0),
@@ -1632,6 +1639,7 @@ mod tests {
             (MANAGEMENT_ABILITY_ACCESS_GET, STORE_MS),
             (MANAGEMENT_ABILITY_ACCESS_LIST, STORE_MS),
             (MANAGEMENT_ABILITY_ACCESS_GUIDES, STORE_MS),
+            (MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS, STORE_MS),
             (MANAGEMENT_EMAIL_SENDERS_LIST, 3_000),
             (MANAGEMENT_EMAIL_RULES_ADD, 10_000 - CALL_RECORD_BEGIN_MS),
         ];
@@ -1859,6 +1867,7 @@ mod tests {
             (ability_access::GET, 0, 0),
             (ability_access::LIST, 0, 0),
             (ability_access::GUIDES, 0, 0),
+            (ability_access::AUTOMATIONS, 0, 0),
             (email::SENDERS_LIST, 0, 0),
             (email::RULES_ADD, 0, 290_000),
         ];

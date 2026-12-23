@@ -4307,9 +4307,9 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                                 | "ability_access.get"
                                 | "ability_access.list"
                                 | "ability_access.guides"
-                                // The pins also predate the Mail sending
-                                // rules, served only by a macOS build compiled
-                                // with CEREBELLUM_APP_COMMANDS_REVIEW_REVISION set.
+                                | "ability_access.automations"
+                                // The pins also predate the Mail sending rules of a macOS
+                                // build with CEREBELLUM_APP_COMMANDS_REVIEW_REVISION set.
                                 | "email_senders.list"
                                 | "email_rules.add"
                         )
@@ -4323,7 +4323,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         } else {
             0
         };
-        assert_eq!(removed, 6 + mail_rules);
+        assert_eq!(removed, 7 + mail_rules);
         assert_eq!(removed_tools, 1);
         assert_eq!(removed_detect, 1);
         #[cfg(target_os = "linux")]

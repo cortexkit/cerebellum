@@ -12,6 +12,9 @@ pub struct HostBuiltin {
     pub guide: &'static str,
     pub platform: &'static str,
     pub review_key: &'static str,
+    /// The automation that belongs to this ability: Agent Coordination gives a
+    /// Fonso its own copy while the person allows the ability.
+    pub automation: Option<&'static str>,
     pub(crate) reach: HostReach,
 }
 
@@ -24,6 +27,7 @@ pub(super) const MAIL_DRAFTS_BUILTIN: HostBuiltin = HostBuiltin {
     guide: include_str!("mail_drafts.md"),
     platform: "macos",
     review_key: "CEREBELLUM_APP_COMMANDS_REVIEW_REVISION",
+    automation: None,
     reach: HostReach::AppCommands,
 };
 
@@ -35,6 +39,7 @@ pub static HOST_BUILTINS: &[HostBuiltin] = &[
         guide: include_str!("mail_address.md"),
         platform: "macos",
         review_key: "CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION",
+        automation: Some("@cortexkit/flow-mail-address"),
         reach: HostReach::MailAddress,
     },
 ];
