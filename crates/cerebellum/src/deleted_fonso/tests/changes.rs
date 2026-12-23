@@ -1,4 +1,4 @@
-//! A Fonso that may change items of Calendar: its opt-in and its standing
+//! A Fonso that may change items: its opt-in and its standing
 //! approvals, which have a file of their own beside the ability grants. What
 //! becomes of its open cards and running changes is tested with the changes.
 
@@ -50,30 +50,37 @@ fn save_grant(home: &Home, agent: &str) {
 
 /// Turn changes on for the Fonso's calendar.
 fn turn_on(planes: &Planes, agent: &str) {
+    turn_on_for(planes, &ability_row(agent));
+}
+
+fn turn_on_for(planes: &Planes, grant: &GrantRow) {
     let mut changes = changes(planes).load(|| true).unwrap();
-    changes.enable_grants(&[&ability_row(agent)], 1).unwrap();
+    changes.enable_grants(&[grant], 1).unwrap();
 }
 
 /// Always allow it to edit events there.
 fn always_allow(planes: &Planes, agent: &str) {
-    let grant = ability_row(agent);
+    always_allow_for(planes, &ability_row(agent), Operation::EventsEdit);
+}
+
+fn always_allow_for(planes: &Planes, grant: &GrantRow, operation: Operation) {
     let mut changes = changes(planes).load(|| true).unwrap();
     let key = RuleKey::new(
         Caller {
             computer: MACHINE.into(),
-            fonso: agent.into(),
+            fonso: grant.agent_id.clone(),
         },
-        Operation::EventsEdit.ability(),
-        Operation::EventsEdit,
+        operation.ability(),
+        operation,
         "picked".into(),
-        changes.live_opt_in(&grant).unwrap().unwrap(),
+        changes.live_opt_in(grant).unwrap().unwrap(),
         [("picked".into(), Sharing::Unknown)].into(),
     );
     let labels = Labels {
-        place: "A calendar".into(),
+        place: "A place".into(),
         account: "An account".into(),
     };
-    let saved = changes.save_rule(&grant, MACHINE, &key, SaveExpectation::Absent, labels, 2);
+    let saved = changes.save_rule(grant, MACHINE, &key, SaveExpectation::Absent, labels, 2);
     assert!(saved.is_ok());
 }
 
@@ -103,6 +110,37 @@ async fn fonso_with_only_an_opt_in_is_found_and_loses_it() {
     assert_eq!(
         journal_rows(&planes).await,
         [gone_row(json!({"change_opt_ins": 1}))]
+    );
+}
+
+#[tokio::test]
+async fn opt_ins_and_approvals_of_every_kind_go_with_their_fonso() {
+    let home = Home::empty();
+    let planes = start(&home);
+    for agent in [GONE, OTHER] {
+        for (ability, operation) in [
+            ("@cortexkit/ability-calendar", Operation::EventsEdit),
+            ("@cortexkit/ability-contacts", Operation::ContactsEdit),
+            ("@cortexkit/ability-reminders", Operation::RemindersEdit),
+        ] {
+            let mut grant = ability_row(agent);
+            grant.ability = ability.into();
+            turn_on_for(&planes, &grant);
+            always_allow_for(&planes, &grant, operation);
+        }
+    }
+    let others = home.all_of(OTHER);
+    assert_eq!(others.len(), 6);
+
+    sweep(&planes, &Entorhinal::with_gone(false)).await;
+
+    assert_eq!(home.all_of(GONE), Vec::<String>::new());
+    assert_eq!(home.all_of(OTHER), others);
+    assert_eq!(
+        journal_rows(&planes).await,
+        [gone_row(
+            json!({"change_opt_ins": 3, "change_approvals": 3})
+        )]
     );
 }
 
@@ -183,6 +221,77 @@ async fn change_file_that_cannot_be_read_is_left_alone_and_still_names_its_fonso
         [gone_row(
             json!({"change_opt_ins": 1, "change_approvals": 1})
         )]
+    );
+}
+
+/// The browser goes last, and only after everything else is gone. So while it
+/// is there, the removal isn't finished.
+#[tokio::test]
+async fn damaged_change_file_leaves_the_removal_unfinished_until_it_is_repaired() {
+    let (home, planes) = with_approvals().await;
+    let others = home.all_of(OTHER);
+    let file = changes_file(&home);
+    let saved = fs::read(&file).unwrap();
+    fs::write(&file, "damaged").unwrap();
+    let entorhinal = Entorhinal::with_gone(false);
+
+    for attempt in 1..=2 {
+        sweep(&planes, &entorhinal).await;
+        assert_eq!(entorhinal.count("agent.resolve"), attempt);
+        assert_eq!(fs::read(&file).unwrap(), b"damaged");
+        assert!(home.files_naming(GONE).contains(&"Cookies".to_owned()));
+        assert_eq!(
+            journal_rows(&planes).await,
+            [gone_row(permissions_removed())]
+        );
+    }
+    // Permissions shows nothing of the Fonso, only that its list has a gap.
+    let listed = grants(&planes).standing_rules(None, || true).unwrap();
+    assert!(listed.rules.is_empty());
+    assert!(listed.incomplete);
+
+    fs::write(&file, saved).unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    assert_eq!(home.all_of(OTHER), others);
+    assert_eq!(
+        journal_rows(&planes).await[1],
+        gone_row(json!({"change_opt_ins": 1, "change_approvals": 1,
+            "browser_profiles": 1, "signed_in_profiles": 1}))
+    );
+}
+
+/// A panic while the store was locked closes it until the next start.
+#[tokio::test]
+async fn change_store_closed_by_a_panic_leaves_the_removal_for_the_next_start() {
+    let (home, planes) = with_approvals().await;
+    let others = home.all_of(OTHER);
+    let file = changes_file(&home);
+    let saved = fs::read(&file).unwrap();
+    let store = planes.management.ability_changes.clone().unwrap();
+    let panicked = std::thread::spawn(move || {
+        let _locked = store.load(|| true).unwrap();
+        panic!("the test closes the store");
+    });
+    assert!(panicked.join().is_err());
+    let entorhinal = Entorhinal::with_gone(false);
+
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(fs::read(&file).unwrap(), saved);
+    assert!(home.files_naming(GONE).contains(&"Cookies".to_owned()));
+    assert_eq!(
+        journal_rows(&planes).await,
+        [gone_row(permissions_removed())]
+    );
+
+    let planes = start(&home);
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    assert_eq!(home.all_of(OTHER), others);
+    assert_eq!(
+        journal_rows(&planes).await,
+        [gone_row(json!({"change_opt_ins": 1, "change_approvals": 1,
+            "browser_profiles": 1, "signed_in_profiles": 1}))]
     );
 }
 
