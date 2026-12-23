@@ -16,9 +16,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{canonical::canonical_json_bytes, schema::CheckedSchema};
 
-#[cfg(any(organizer_changes_reviewed, test))]
-pub use builtin::builtin_organizer_changes_manifest;
 pub use builtin::{builtin_guide, builtin_mail_drafts_manifest, builtin_manifest};
+#[cfg(any(organizer_changes_reviewed, test))]
+pub use builtin::{builtin_organizer_changes_guide, builtin_organizer_changes_manifest};
 pub use guide::{
     check_guide, codemode_operation_name, valid_namespace, GuideProblem, MAX_NAMESPACE_BYTES,
     RESERVED_NAMESPACES,

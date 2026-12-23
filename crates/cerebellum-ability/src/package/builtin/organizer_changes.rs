@@ -12,7 +12,7 @@ use crate::{
     Token,
 };
 
-use super::builtin_manifest;
+use super::{builtin_guide, builtin_manifest};
 
 const ORGANIZERS: [Token; 3] = [Token::Calendar, Token::Reminders, Token::Contacts];
 
@@ -24,6 +24,33 @@ pub fn builtin_organizer_changes_manifest(token: Token) -> Option<&'static [u8]>
         .position(|&organizer| organizer == token)?;
     static MANIFESTS: OnceLock<[Vec<u8>; 3]> = OnceLock::new();
     Some(&MANIFESTS.get_or_init(|| ORGANIZERS.map(manifest))[index])
+}
+
+/// The guide that goes with [`builtin_organizer_changes_manifest`]. It is the
+/// same for every Fonso, whether or not the person allows it to make changes.
+pub fn builtin_organizer_changes_guide(token: Token) -> Option<&'static str> {
+    let index = ORGANIZERS
+        .iter()
+        .position(|&organizer| organizer == token)?;
+    static GUIDES: OnceLock<[String; 3]> = OnceLock::new();
+    Some(&GUIDES.get_or_init(|| ORGANIZERS.map(guide))[index])
+}
+
+fn guide(token: Token) -> String {
+    let changes = match token {
+        Token::Calendar => include_str!("organizer_changes/calendar.md"),
+        Token::Reminders => include_str!("organizer_changes/reminders.md"),
+        Token::Contacts => include_str!("organizer_changes/contacts.md"),
+        Token::Messages | Token::Mail => unreachable!("not an organizer"),
+    };
+    let reader = builtin_guide(token);
+    let (before, after) = reader
+        .split_once("It can't change anything.")
+        .expect("a reader's guide says that it only reads");
+    let every_change = include_str!("organizer_changes/every_change.md");
+    format!(
+        "{before}It can also make\nchanges, if the person allows them (see Changes).{after}\n{changes}{every_change}"
+    )
 }
 
 pub(in crate::package) fn is_organizer_changes_manifest(bytes: &[u8]) -> bool {

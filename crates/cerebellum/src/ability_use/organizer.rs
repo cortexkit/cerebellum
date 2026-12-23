@@ -6,7 +6,8 @@
 //! the opt-in to changes. Like Mail, they run on a worker that outlives the
 //! call and write one audit row when they end. A change that is about to be
 //! sent gets a row of its own first (see [`handover`]), so a call without that
-//! row is known to have changed nothing.
+//! row is known to have changed nothing. Both rows name the same ids (see
+//! [`ChangeRow`]).
 //!
 //! A repeated call key is answered from its record before a call gets here.
 //! The order of the checks matters: whether the Fonso may make changes at all,
@@ -161,10 +162,6 @@ pub(super) async fn invoke(
     let gave_approval = Arc::new(AtomicBool::new(false));
     let mut row = audit.resolved.clone().unwrap_or_else(|| json!({}));
     row["operation"] = json!(action);
-    row["place"] = json!(change.place());
-    if let Some(existing) = change.existing() {
-        row["item"] = json!(existing.id);
-    }
     let admission = Admission {
         management: Arc::clone(&call.planes.management),
         terminal: Arc::clone(&call.gate),
@@ -192,6 +189,7 @@ pub(super) async fn invoke(
             browser: Arc::clone(&call.planes.browser),
             identity: super::audit_identity(call.facts),
             row,
+            change: Arc::clone(&audit.change_row),
         },
     };
     // The worker can outlive the call, which must still count as running when
@@ -352,8 +350,48 @@ struct Route {
 struct Journal {
     browser: Arc<BrowserPlane>,
     identity: JournalIdentity,
-    /// The operation and opaque ids, never a name or a text.
+    /// The ability and the operation.
     row: Value,
+    change: Arc<ChangeRow>,
+}
+
+/// What the journal says about a change besides its operation and outcome: the
+/// opaque ids of the place, the item and the standing rule that allowed it. The
+/// id of the card is noted separately, as for an Apple Mail command. A change
+/// with neither was refused before anything could allow it.
+///
+/// The ids in a request can be any text, even a name that the Fonso took for an
+/// id. So they are noted only once they are known to be ids: the place is one
+/// the person picked, and the item is one the Fonso has read.
+#[derive(Default)]
+pub(super) struct ChangeRow {
+    place: OnceLock<String>,
+    item: OnceLock<String>,
+    rule_id: OnceLock<String>,
+    /// The id after the save, if it isn't the one in the request: a new item,
+    /// or an event whose time was changed.
+    saved_item: OnceLock<String>,
+}
+
+impl ChangeRow {
+    fn saved(&self, id: &str) {
+        if self.item.get().is_none_or(|item| item != id) {
+            let _ = self.saved_item.set(id.into());
+        }
+    }
+
+    pub(super) fn add_to(&self, row: &mut Value) {
+        for (member, id) in [
+            ("place", &self.place),
+            ("item", &self.item),
+            ("rule_id", &self.rule_id),
+            ("saved_item", &self.saved_item),
+        ] {
+            if let Some(id) = id.get() {
+                row[member] = json!(id);
+            }
+        }
+    }
 }
 
 /// A change that needs only its answer, or that a standing rule allows. It is
@@ -393,6 +431,8 @@ impl Admission {
         if !picks.contains(change.place()) {
             return Err(Refusal::new("place_unavailable"));
         }
+        let row = &self.journal.change;
+        let _ = row.place.set(change.place().into());
         // A create has no item to have read. It is checked against its place.
         let read = change
             .existing()
@@ -409,6 +449,9 @@ impl Admission {
                 })
             })
             .transpose()?;
+        if let Some(read) = &read {
+            let _ = row.item.set(read.item.clone());
+        }
         let read_cut = read
             .as_ref()
             .is_some_and(|read| read.untruncated != KnownBool::Yes);
@@ -438,6 +481,7 @@ impl Admission {
                     .find(|rule| Some(rule.rule_version) == version)
                     .ok_or(Refusal::new("internal_error"))?;
                 changes.rely_on_rule(&self.attempt, rule);
+                let _ = row.rule_id.set(rule.id.clone());
             }
             Ok(decision)
         })?;

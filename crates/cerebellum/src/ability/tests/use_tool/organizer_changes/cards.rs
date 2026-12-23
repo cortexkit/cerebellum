@@ -14,6 +14,7 @@ use crate::{
     ability_use::organizer::replies::Refusal,
 };
 
+mod privacy;
 mod samples;
 mod sent;
 

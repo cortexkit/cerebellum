@@ -1,5 +1,8 @@
 use super::*;
-use crate::package::{load_bytes, parse_builtin, PackageReason};
+use crate::{
+    changes::reply::REFUSALS,
+    package::{check_guide, codemode_operation_name, load_bytes, parse_builtin, PackageReason},
+};
 
 #[test]
 fn keyed_manifests_add_only_eleven_changes_and_optional_read_revisions() {
@@ -67,6 +70,69 @@ fn keyed_manifests_add_only_eleven_changes_and_optional_read_revisions() {
     }
     for token in [Token::Messages, Token::Mail] {
         assert!(builtin_organizer_changes_manifest(token).is_none());
+    }
+}
+
+/// Refusals that this ability's changes can't get, so its guide leaves them out.
+fn never_refused_with(token: Token) -> &'static [&'static str] {
+    match token {
+        Token::Calendar => &["contact_out_of_scope", "content_would_be_lost"],
+        Token::Reminders => &[
+            "contact_out_of_scope",
+            "content_would_be_lost",
+            "not_organizer",
+        ],
+        _ => &["item_recurring", "kind_mismatch", "not_organizer"],
+    }
+}
+
+#[test]
+fn keyed_guides_explain_every_change_and_refusal_and_keep_the_readers_guide() {
+    const ONLY_READS: &str = "It can't change anything.";
+    for token in ORGANIZERS {
+        let package = parse_builtin(builtin_organizer_changes_manifest(token).unwrap()).unwrap();
+        let guide = builtin_organizer_changes_guide(token).unwrap();
+        let names = package.manifest()["operations"].as_array().unwrap().iter();
+        let names: Vec<_> = names.map(|op| op["name"].as_str().unwrap()).collect();
+        check_guide(guide.as_bytes(), package.namespace(), names.iter().copied()).unwrap();
+        for name in names {
+            let heading = format!(
+                "`tools.{}.{}` (action `{name}`)",
+                package.namespace().unwrap(),
+                codemode_operation_name(name)
+            );
+            assert!(guide.contains(&heading), "{heading}");
+        }
+        for code in REFUSALS {
+            let explained = guide.contains(&format!("`{code}`"));
+            let possible = !never_refused_with(token).contains(&code);
+            assert_eq!(explained, possible, "{token:?}: {code}");
+        }
+        let words = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+        for word in [
+            "your settings in Alfonso",
+            "without a `revision`",
+            "always asks",
+            "`status: \"uncertain\"`",
+            "`unrecorded`",
+            "`call_outcome_unknown`",
+            "at most 48 hours",
+        ] {
+            assert!(words.contains(word), "{token:?}: {word}");
+        }
+        assert!(guide.len() <= 8192, "{token:?}: {} bytes", guide.len());
+
+        // Apart from the one sentence, the keyed guide only adds to the other.
+        assert!(!guide.contains(ONLY_READS));
+        let reader = builtin_guide(token);
+        let (before, after) = reader.split_once(ONLY_READS).unwrap();
+        assert!(guide.starts_with(before) && guide.contains(after));
+        assert!(!reader.contains("revision"));
+    }
+    let calendar = builtin_organizer_changes_guide(Token::Calendar).unwrap();
+    assert!(calendar.contains("`id` can change when its time changes"));
+    for token in [Token::Messages, Token::Mail] {
+        assert!(builtin_organizer_changes_guide(token).is_none());
     }
 }
 
