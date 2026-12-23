@@ -1,9 +1,11 @@
 //! Admits one change to Calendar, Reminders or Contacts.
 //!
 //! These changes have no command in the grant's reach, so they don't take the
-//! path of an Apple Mail command. They need the build's reviews, a covering
-//! read grant and the opt-in to changes instead. They share the worker, the
-//! commit witness and the audit row with Mail.
+//! path of an Apple Mail command. What they need instead is a build whose
+//! readers and changes both passed a security review, a covering read grant and
+//! the opt-in to changes. Like Mail, they run on a worker that outlives the
+//! call, write one audit row, and record the moment just before anything is
+//! changed, so that a call without that record is known to have changed nothing.
 //!
 //! A repeated call key is answered from its record before a call gets here.
 //! The order of the checks matters: whether the Fonso may make changes at all,
