@@ -332,9 +332,15 @@ async fn the_ability_list_marks_an_unconfirmed_mail_withdrawal_until_the_call_re
     let params = json!({"agent_id":AGENT,"ability":crate::ability::MAIL_DRAFTS});
     assert_eq!(f.call(ability_access::REVOKE, params).await, unconfirmed());
     let params = json!({"agent_id":AGENT});
-    let during = f.call(ability_access::LIST, params.clone()).await;
+    let mut during = f.call(ability_access::LIST, params.clone()).await;
     drop(outstanding);
-    let after = f.call(ability_access::LIST, params.clone()).await;
+    let mut after = f.call(ability_access::LIST, params.clone()).await;
+    // The recording is about Mail. A build with the Photoshop key as well lists
+    // that ability too.
+    for reply in [&mut during, &mut after] {
+        let abilities = reply["result"]["abilities"].as_array_mut().unwrap();
+        abilities.retain(|row| row["ability"] != cerebellum_ability::package::PHOTOSHOP_EXPORT);
+    }
     mail_vectors::recording(
         "withdrawal-list.json",
         &json!([
