@@ -781,44 +781,15 @@ async fn principals_resembling_the_session_caller_are_refused() {
     }
 }
 
-/// The operator's own operations (listing and revoking app grants, clearing a
-/// kept launch record, rebinding the profile root) are served to a `direct`
-/// desk route, even though that route names a conversation. That they run
-/// outside the conversation is shown in `profile_root_rebind.rs`, where the
-/// rebind records which conversation it was made in.
+/// The operator's own operations (clearing a kept launch record, rebinding the
+/// profile root) are served to a `direct` desk route, even though that
+/// route names a conversation. That they run outside the conversation is shown
+/// in `profile_root_rebind.rs`, where the rebind records which conversation it
+/// was made in.
 #[tokio::test]
 async fn operator_operations_are_served_to_a_direct_route() {
     let planes = planes_with_a_grant().await;
     bind_acked(&planes, Some(Principal::Direct), management_route()).await;
-
-    let listed = frames_for(
-        &planes,
-        route_request(
-            1,
-            json!({"method": "computer.list_app_grants", "params": {}}),
-        ),
-    )
-    .await;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].header.ty, FrameType::Response);
-    let body: Value = serde_json::from_slice(&listed[0].body).unwrap();
-    assert_eq!(body["store"]["state"], "loaded", "{body}");
-
-    let revoked = frames_for(
-        &planes,
-        route_request(
-            2,
-            json!({
-                "method": "computer.revoke_app_grant",
-                "params": {"grantee": "pj-other", "bundle_identity": "com.example.Editor", "dry_run": true},
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(revoked.len(), 1);
-    assert_eq!(revoked[0].header.ty, FrameType::Response);
-    let body: Value = serde_json::from_slice(&revoked[0].body).unwrap();
-    assert_eq!(body["outcome"], "grant_not_found", "{body}");
 
     // Nothing is kept by startup recovery on these planes, so the clear
     // answers that there is nothing to clear rather than being refused.
@@ -856,6 +827,103 @@ async fn operator_operations_are_served_to_a_direct_route() {
         "{}",
         String::from_utf8_lossy(&rebind[0].body)
     );
+}
+
+/// What a local program without an agent session gets for every management
+/// operation, over the real dispatch. Its route names a conversation and an
+/// agent that holds a grant, which must not help it. Only two operations are
+/// served, and one more on a Mac that watches for permission windows; each of
+/// the others refuses the caller.
+///
+/// A new operation fails this test until its row is written here. Before
+/// writing `SERVED`, decide that any program of the same user may call it.
+#[tokio::test]
+async fn only_two_management_operations_are_served_outside_a_conversation() {
+    const SERVED: &str = "served";
+    const SESSION: &str = "session_caller_not_admitted";
+    const OPERATOR: &str = "operator_authority_required";
+    let decided = std::collections::BTreeMap::from([
+        ("browser.rebind_profile_root", SERVED),
+        ("browser.clear_launch_recovery", SERVED),
+        // A script on the same computer reads it. The reply holds only what the
+        // person sees on the screen anyway.
+        #[cfg(all(target_os = "macos", permission_notice_reviewed))]
+        ("macos.permission_windows", SERVED),
+        ("computer.open_target", SESSION),
+        ("browser.open_grant", SESSION),
+        ("browser.import_login", SESSION),
+        ("browser.present", SESSION),
+        ("browser.resume", SESSION),
+        ("browser.capture_login", SESSION),
+        ("browser.revoke_access", SESSION),
+        ("grants.would_ask", "principal_denied"),
+        ("private_content.query", "principal_denied"),
+        ("session.turn_ended", "principal_denied"),
+        ("permissions.list", "permissions_operator_required"),
+        ("permissions.revoke", "permissions_operator_required"),
+        (
+            cortexkit_role_tool_display::DISPLAY_READ,
+            cortexkit_role_tool_display::DISPLAY_READ_DENIED,
+        ),
+        ("ability_access.choices", OPERATOR),
+        ("ability_access.grant", OPERATOR),
+        ("ability_access.revoke", OPERATOR),
+        ("ability_access.get", OPERATOR),
+        ("ability_access.list", OPERATOR),
+        ("ability_access.guides", OPERATOR),
+        ("browser.detect", OPERATOR),
+        ("email_senders.list", OPERATOR),
+        ("email_rules.add", OPERATOR),
+    ]);
+
+    // The manifest leaves out operations this build can't serve, so take the
+    // names from both lists.
+    let manifest = cerebellum::manifest::build("cerebellum");
+    let mut operations: std::collections::BTreeSet<String> = cerebellum::management::OPERATIONS
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut advertised = 0;
+    for role in &manifest.provides {
+        if let subc_protocol::manifest::ProviderRole::ManagementSurface {
+            operations: declared,
+            ..
+        } = role
+        {
+            advertised += declared.len();
+            operations.extend(declared.iter().map(|operation| operation.name.clone()));
+        }
+    }
+    assert!(advertised > 0, "the manifest declares a management surface");
+
+    let planes = planes_with_a_grant().await;
+    bind_acked(&planes, Some(Principal::Direct), management_route()).await;
+    let mut observed = std::collections::BTreeMap::new();
+    for (corr, method) in (1..).zip(&operations) {
+        let frames = frames_for(
+            &planes,
+            route_request(corr, json!({"method": method, "params": {}})),
+        )
+        .await;
+        let [frame] = &frames[..] else {
+            panic!("{method}: expected one reply, got {}", frames.len())
+        };
+        let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+        let got = if frame.header.ty == FrameType::Error {
+            reply["code"].as_str().unwrap()
+        } else if reply["outcome"] == OPERATOR {
+            OPERATOR
+        } else {
+            SERVED
+        };
+        observed.insert(method.as_str(), got.to_owned());
+    }
+    let decided: std::collections::BTreeMap<_, _> = decided
+        .into_iter()
+        .map(|(method, reply)| (method, reply.to_owned()))
+        .collect();
+    assert_eq!(observed, decided);
+    assert_eq!(super::support::permissions::count(&planes), 1);
 }
 
 #[tokio::test]

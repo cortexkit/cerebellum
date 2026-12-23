@@ -30,7 +30,9 @@ if [[ $# == 3 && $1 == --check-format-floor ]]; then
   exit
 fi
 if [[ $# == 0 ]]; then exit; fi
-[[ $# == 2 && $1 == --output-dir && -d $2 ]]
+[[ $# == 2 || ($# == 4 && $3 == --review-copy-driver) ]]
+[[ $1 == --output-dir && -d $2 && -z ${CEREBELLUM_REVIEW_COPY_DRIVER+x} ]]
+printf 'review copy driver argument: %s\n' "${4-none}"
 for binary in ck-cerebellum ck-cerebellum-native-host; do
   printf '#!/bin/sh\n# fresh release output for %s\n' "$binary" > "$2/$binary"
   chmod +x "$2/$binary"
@@ -79,4 +81,13 @@ for binary in ck-cerebellum ck-cerebellum-native-host; do
   fi
 done
 echo 'Stage release handoff: both binaries copied from fresh release output'
+
+for driver in '' agent_5ca1ab1e; do
+  output=$(CEREBELLUM_REVIEW_COPY_DRIVER="$driver" stage 2>&1) || true
+  if [[ $'\n'$output$'\n' != *$'\n'"review copy driver argument: ${driver:-none}"$'\n'* ]]; then
+    printf 'stage did not pass on the review copy driver [%s]:\n%s\n' "$driver" "$output" >&2
+    exit 1
+  fi
+done
+echo 'Stage review copy driver: passed on when named, absent otherwise'
 finished=1

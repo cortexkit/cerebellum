@@ -62,65 +62,28 @@ fn ids(store: &AgentGrants) -> Vec<String> {
     ids.sort();
     ids
 }
-fn browser_row(suffix: &str, expires: Option<u64>) -> Value {
-    json!({"agent_id":"agent-alf","subject":{"domain":"example.com"},"max_level":3,"hazards":[],"expires_at_ms":expires,"granted_at_ms":1_000_000,"consent_ref":format!("profile-{suffix}"),"revoked_at_ms":null})
-}
 fn app_row(agent: &str) -> Value {
     json!({"grantee":agent,"bundle_identity":"editor","created_at_ms":1_000_000})
 }
 
+/// Removing one agent's permissions leaves its workers' and every other
+/// agent's rows alone.
 #[tokio::test]
-async fn retained_management_ops_assert_exact_head_and_two_worker_rows() {
+async fn removing_one_agents_rows_leaves_every_other_row_alone() {
     let (planes, store, _, backend) = fixture(retained_rows());
-    let app_inventory = json!({"grants":[app_row("agent-alf"),app_row("other")],"other_machine_grants":[],"unbound_grants":[],"store":{"state":"loaded"}});
+    let apps = planes.management.computer_grants();
     assert_eq!(
-        call(
-            &planes,
-            facts(Principal::Direct),
-            management::LIST_APP_GRANTS,
-            json!({})
-        )
-        .await
-        .1,
-        app_inventory
-    );
-    assert_eq!(
-        call(
-            &planes,
-            facts(Principal::Direct),
-            management::LIST_GRANTS,
-            json!({"agent_id":"agent-alf"})
-        )
-        .await
-        .1,
-        json!({
-            "agent_id":"agent-alf",
-            "browser":{"grants":[browser_row("head", None),browser_row("one", Some(END)),browser_row("two", Some(END))],"store":{"state":"loaded"}},
-            "apps":{"grants":[app_row("agent-alf")],"store":{"state":"loaded"}}
-        })
+        apps.list(),
+        json!({"grants":[app_row("agent-alf"),app_row("other")],"other_machine_grants":[],"unbound_grants":[],"store":{"state":"loaded"}})
     );
     let before = backend.load().unwrap();
     assert_eq!(
-        call(
-            &planes,
-            facts(Principal::Direct),
-            management::REVOKE_APP_GRANT,
-            json!({"grantee":"agent-alf","bundle_identity":"editor","dry_run":true})
-        )
-        .await
-        .1,
+        apps.revoke("agent-alf", "editor", true),
         json!({"outcome":"would_revoke","records":1})
     );
     assert_eq!(backend.load().unwrap(), before);
     assert_eq!(
-        call(
-            &planes,
-            facts(Principal::Direct),
-            management::REVOKE_APP_GRANT,
-            json!({"grantee":"agent-alf","bundle_identity":"editor"})
-        )
-        .await
-        .1,
+        apps.revoke("agent-alf", "editor", false),
         json!({"outcome":"revoked","records":1})
     );
     assert_eq!(
@@ -140,27 +103,18 @@ async fn retained_management_ops_assert_exact_head_and_two_worker_rows() {
         ]
     );
     assert_eq!(
-        call(
-            &planes,
-            facts(Principal::Direct),
-            management::REVOKE_APP_GRANT,
-            json!({"grantee":"agent-alf","bundle_identity":"temporary","dry_run":true})
-        )
-        .await
-        .1,
+        apps.revoke("agent-alf", "temporary", true),
         json!({"outcome":"grant_not_found"})
     );
-    assert_eq!(
-        call(
-            &planes,
-            facts(Principal::Direct),
-            management::REVOKE_GRANT,
-            json!({"agent_id":"agent-alf","domain":"example.com"})
-        )
-        .await
-        .1,
-        json!({"outcome":"revoked","revoked":3})
-    );
+    for id in ["profile-head", "profile-one", "profile-two"] {
+        assert_eq!(
+            call(&planes, aggregator(), REVOKE, json!({"id":id}))
+                .await
+                .1,
+            json!({"outcome":"revoked"}),
+            "{id}"
+        );
+    }
     assert_eq!(
         ids(&store),
         [
@@ -174,17 +128,43 @@ async fn retained_management_ops_assert_exact_head_and_two_worker_rows() {
             "whole"
         ]
     );
-    assert_eq!(
-        call(
-            &planes,
-            facts(Principal::Direct),
-            management::LIST_GRANTS,
-            json!({"agent_id":"agent-alf"})
-        )
-        .await
-        .1,
-        json!({"agent_id":"agent-alf","browser":{"grants":[],"store":{"state":"loaded"}},"apps":{"grants":[],"store":{"state":"loaded"}}})
-    );
+}
+
+/// Four operations that listed and revoked an agent's permissions for any
+/// program of the same user no longer exist. Nobody reaches them, the
+/// recognised desktop app and Approvals included: each caller gets the refusal
+/// it gets for a name that was never served.
+#[tokio::test]
+async fn the_removed_grant_operations_are_unknown_to_every_caller() {
+    let (planes, _, _, backend) = fixture(retained_rows());
+    let before = backend.load().unwrap();
+    let mut desktop = facts(Principal::Direct);
+    desktop.operator_app = Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42));
+    for (caller, facts, code) in [
+        ("direct", facts(Principal::Direct), "unknown_method"),
+        ("desktop app", desktop, "unknown_method"),
+        ("Approvals", aggregator(), "principal_denied"),
+    ] {
+        let invented = "grants.never_served";
+        let (_, expected) = call(&planes, facts.clone(), invented, json!({})).await;
+        assert_eq!(expected["code"], code, "{caller}: {expected}");
+        for (method, params) in [
+            ("computer.list_app_grants", json!({})),
+            (
+                "computer.revoke_app_grant",
+                json!({"grantee":"agent-alf","bundle_identity":"editor"}),
+            ),
+            ("browser.revoke_grant", json!({"agent_id":"agent-alf"})),
+            ("grants.list", json!({"agent_id":"agent-alf"})),
+        ] {
+            assert!(!management::OPERATIONS.contains(&method), "{method}");
+            let (ty, reply) = call(&planes, facts.clone(), method, params).await;
+            assert_eq!(ty, FrameType::Error, "{caller} {method}: {reply}");
+            let renamed = expected.to_string().replace(invented, method);
+            assert_eq!(reply.to_string(), renamed, "{caller} {method}");
+            assert_eq!(backend.load().unwrap(), before, "{caller} {method}");
+        }
+    }
 }
 
 fn worker_facts() -> AcceptedBindFacts {
@@ -226,4 +206,91 @@ async fn retained_self_revoke_only_removes_callers_rows_on_the_called_target() {
             "whole"
         ]
     );
+}
+
+/// Session routes that name `agent-alf` without its authority: one whose agent
+/// the daemon never attested, and one that names the agent but may not act for
+/// it.
+fn routes_without_the_named_agents_authority() -> [(&'static str, AcceptedBindFacts); 2] {
+    let route = AcceptedBindFacts::from_bind(
+        &subc_protocol::BindIdentity::new("test", "session"),
+        crate::session_caller_principal_for_test(),
+        Some(&json!({"agentProjectId":"agent-alf","sessionKind":"primary"})),
+        None,
+        &RouteTarget::ManagementSurface {
+            module_id: "cerebellum".into(),
+        },
+    );
+    assert_eq!(route.identity.agent_project_id, "agent-alf");
+    assert!(route.agent_project_id_attested && route.acts_as_agent);
+    let mut unattested = route.clone();
+    unattested.agent_project_id_attested = false;
+    let mut no_delegation = route;
+    no_delegation.acts_as_agent = false;
+    [
+        ("unattested", unattested),
+        ("without delegation", no_delegation),
+    ]
+}
+
+async fn assert_revoke_needs_the_agents_authority(planes: &Planes, rows: impl Fn() -> usize) {
+    let before = rows();
+    assert!(before > 0, "the named agent holds access to lose");
+    for (name, route) in routes_without_the_named_agents_authority() {
+        for params in [json!({}), json!({"domain":"example.com"})] {
+            let (ty, reply) = call(
+                planes,
+                route.clone(),
+                management::REVOKE_ACCESS,
+                params.clone(),
+            )
+            .await;
+            assert_eq!(ty, FrameType::Response, "{name} {params}: {reply}");
+            assert_eq!(
+                reply["outcome"], "agent_not_attested",
+                "{name} {params}: {reply}"
+            );
+            assert_eq!(reply["revoked"], 0, "{name} {params}: {reply}");
+            assert_eq!(rows(), before, "{name} {params}: rows were removed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn self_revoke_without_the_agents_authority_is_refused_and_keeps_its_rows() {
+    let (planes, store, _, _) = fixture(retained_rows());
+    assert!(planes.management.unified_agent_grants().is_some());
+    assert_revoke_needs_the_agents_authority(&planes, || ids(&store).len()).await;
+}
+
+/// A running module always has the unified store. A management plane built
+/// without one keeps browser access in `StandingBrowserGrants`, whose rows are
+/// found by the agent's name alone, so there the check is all that protects them.
+#[tokio::test]
+async fn self_revoke_without_the_unified_store_needs_the_agents_authority_too() {
+    use crate::browser_standing_grants::{
+        InMemoryStandingGrantStorage, StandingBrowserGrants, StandingSubject,
+    };
+    let standing = Arc::new(StandingBrowserGrants::open(
+        Arc::new(InMemoryStandingGrantStorage::new()),
+        Some(MACHINE.into()),
+    ));
+    standing
+        .record(
+            "agent-alf",
+            StandingSubject::Domain("example.com".into()),
+            3,
+            vec![],
+            None,
+            "card",
+        )
+        .unwrap();
+    let (mut planes, _, _, _) = fixture(vec![]);
+    planes.management = Arc::new(
+        management::ManagementPlane::new(Arc::new(Apps))
+            .with_standing_browser_grants(standing.clone()),
+    );
+    assert!(planes.management.unified_agent_grants().is_none());
+    assert_revoke_needs_the_agents_authority(&planes, || standing.live_rows("agent-alf").len())
+        .await;
 }

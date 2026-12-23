@@ -51,6 +51,11 @@ readonly ATTESTATIONS=(
   CEREBELLUM_GLOBAL_DISPATCH_REVIEW_REVISION
   CEREBELLUM_ATTENDANCE_CONTRACT_OWNER
   CEREBELLUM_ATTENDANCE_CONTRACT_REVISION
+  # Not an attestation: the one agent that may drive the desktop app's review
+  # copy (crates/cerebellum/review_copy_driver.rs). It is in this list so that
+  # release_build drops it from every caller's environment, which leaves a public
+  # release without one. Only stage.sh passes an id on, as an argument.
+  CEREBELLUM_REVIEW_COPY_DRIVER
 )
 
 # release-build.sh prints this line last on standard output on every run that
@@ -64,6 +69,8 @@ readonly RELEASE_UNFINISHED_ERROR='error: release-build.sh exited 0 without its 
 
 # These identifiers enter shipping builds only through their source exports in
 # release-build.sh. An unbound one must stay unbound regardless of the caller.
+# The agent that may drive the review copy has no source export: it enters only
+# through release-build.sh's --review-copy-driver argument.
 # Only the two keys for the person's own Chrome (*_USER_BROWSER_*) come from the
 # caller, because the release workflow binds each of them for one platform. A new identifier is owned by the source
 # as soon as it is in the list above.

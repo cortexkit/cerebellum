@@ -4156,6 +4156,22 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         ("ability.setup", "Settle system access for one personal-data ability. Prefrontal core's own calls only; may ask the person."),
         ("ability.call", "Read personal data within an installed flow's bound ability scope. Admitted flow routes only."),
     ];
+    let removed_grant_operations = [
+        (
+            "computer.open_target",
+            [
+                ("computer.list_app_grants", "query", "List the durable always-allow app grants, and any record naming another machine, which grants nothing here. Operator-only."),
+                ("computer.revoke_app_grant", "mutate", "Remove a durable always-allow app grant for one agent and application; dry_run reports what would be removed. Operator-only."),
+            ],
+        ),
+        (
+            "browser.revoke_access",
+            [
+                ("browser.revoke_grant", "mutate", "Remove a named agent's standing browser access: all of it, one origin's, or the all-sites grants. Operator-only."),
+                ("grants.list", "query", "List a named agent's live standing browser grants and always-allow app grants. Operator-only."),
+            ],
+        ),
+    ];
     let historical = |mut manifest: Value| {
         // The pinned digests predate retiring the health and browser
         // time-limit settings, which reworded two self-signal cadence sources
@@ -4277,6 +4293,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         let mut removed = 0;
         let mut removed_tools = 0;
         let mut removed_detect = 0;
+        let mut restored_grant_operations = 0;
         for role in manifest["provides"].as_array_mut().unwrap() {
             if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
                 let before = tools.len();
@@ -4308,6 +4325,19 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                         }),
                     );
                 }
+                // The pins also predate the removal of four operations that
+                // listed and revoked grants. Put back exactly those four.
+                for (after, removed) in &removed_grant_operations {
+                    if let Some(index) = operations.iter().position(|op| op["name"] == *after) {
+                        operations.splice(
+                            index + 1..index + 1,
+                            removed.iter().map(|(name, kind, description)| {
+                                json!({"name": name, "kind": kind, "description": description})
+                            }),
+                        );
+                        restored_grant_operations += removed.len();
+                    }
+                }
                 let before = operations.len();
                 operations.retain(|op| {
                     !matches!(
@@ -4338,6 +4368,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         assert_eq!(removed, 6 + mail_rules);
         assert_eq!(removed_tools, 1);
         assert_eq!(removed_detect, 1);
+        assert_eq!(restored_grant_operations, 4);
         #[cfg(target_os = "linux")]
         let manifest = {
             let mut manifest = manifest;
