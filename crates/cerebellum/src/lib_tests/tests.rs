@@ -4210,6 +4210,12 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
         let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
+        // Only a macOS build with CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION set has
+        // the tool for new mail and its capability. Both came after the pins.
+        let mail_tool = usize::from(crate::mail_address::tool::served(crate::ability::platform()));
+        let before = provides.len();
+        provides.retain(|capability| capability != "cap-mail-address/v1");
+        assert_eq!(before - provides.len(), mail_tool);
         // The macOS permission guide came last, after every historical pin.
         #[cfg(target_os = "macos")]
         {
@@ -4268,7 +4274,9 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         for role in manifest["provides"].as_array_mut().unwrap() {
             if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
                 let before = tools.len();
-                tools.retain(|tool| tool["name"] != "ability_use");
+                tools.retain(|tool| {
+                    tool["name"] != "ability_use" && tool["name"] != crate::mail_address::tool::NAME
+                });
                 removed_tools += before - tools.len();
             }
             if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
@@ -4324,7 +4332,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             0
         };
         assert_eq!(removed, 7 + mail_rules);
-        assert_eq!(removed_tools, 1);
+        assert_eq!(removed_tools, 1 + mail_tool);
         assert_eq!(removed_detect, 1);
         #[cfg(target_os = "linux")]
         let manifest = {
