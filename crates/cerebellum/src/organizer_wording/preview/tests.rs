@@ -89,6 +89,7 @@ impl Case {
             zone: self
                 .zone
                 .map(|zone| SourceTimeZone::from_iana_name(Some(zone)).unwrap()),
+            shows_a_time: Cell::new(false),
         }
         .text()
     }
@@ -202,16 +203,11 @@ fn completing_a_reminder_shows_its_place_and_only_what_changes() {
         "Mark a reminder as done
 
 Computer: “Studio”
-List: “Groceries” (“iCloud”)
+List: “Groceries” (“iCloud”), may be shared with others
 Reminder: “Buy milk”
-Due: Tue 3 Nov 2026, 19:00 (UTC+01:00)
+Due: Tue 3 Nov 2026, 19:00
 
-Done
-Before: no
-After: yes, since the moment this is saved
-
-This affects:
-- The list “Groceries” (“iCloud”), which may be shared with others"
+Time zone: Europe/Berlin"
     );
     let text = reminder("reminders.reopen", milk()).text();
     assert!(text.starts_with("Mark a reminder as not done\n"), "{text}");
@@ -228,23 +224,21 @@ fn deleting_a_reminder_shows_all_of_it() {
         "Delete a reminder
 
 Computer: “Studio”
-List: “Groceries” (“iCloud”)
+List: “Groceries” (“iCloud”), may be shared with others
 
 Title: “Buy milk”
 Notes: “Oat
     or soy”
-Due: Tue 3 Nov 2026, 19:00 (UTC+01:00)
+Due: Tue 3 Nov 2026, 19:00
 Alerts:
-- Tue 3 Nov 2026, 19:00 (UTC+01:00)
-- Tue 3 Nov 2026, 19:00 (UTC+01:00)
+- Tue 3 Nov 2026, 19:00
+- Tue 3 Nov 2026, 19:00
 - on arriving at “Shop”
 - 1 hour 30 minutes before
-Done: no
 
 The reminder may have details that aren't shown here. Alfonso can't bring it back.
 
-This affects:
-- The list “Groceries” (“iCloud”), which may be shared with others"
+Time zone: Europe/Berlin"
     );
 }
 
@@ -258,22 +252,24 @@ Before: “Buy milk”
 After: “Buy oat milk”
 
 Due
-Before: Tue 3 Nov 2026, 19:00 (UTC+01:00)
-After: Tue 3 Nov 2026, 19:00:30 (UTC+01:00)
+Before: Tue 3 Nov 2026, 19:00
+After: Tue 3 Nov 2026, 19:00:30
 
 Alerts at the old due time
 Before:
-- Tue 3 Nov 2026, 19:00 (UTC+01:00)
+- Tue 3 Nov 2026, 19:00
 After:
-- Tue 3 Nov 2026, 19:00:30 (UTC+01:00)
+- Tue 3 Nov 2026, 19:00:30
 
 Other alerts, which stay:
-- Tue 3 Nov 2026, 19:00 (UTC+01:00)
+- Tue 3 Nov 2026, 19:00
 - on arriving at “Shop”
 - 1 hour 30 minutes before
 
-This affects:";
+Time zone:";
     assert!(text.contains(changes), "{text}");
+    // The change says both times, so the old one isn't there a third time.
+    assert_eq!(text.matches("\nDue: ").count(), 0, "{text}");
 
     case.fields = Some(json!({"due_ms": null}));
     let text = case.text();
@@ -281,7 +277,7 @@ This affects:";
 
 Alerts at the old due time
 Before:
-- Tue 3 Nov 2026, 19:00 (UTC+01:00)
+- Tue 3 Nov 2026, 19:00
 After: none
 
 Other alerts, which stay:
@@ -293,8 +289,7 @@ Other alerts, which stay:
     alone["alerts_at_due"] = json!(0);
     case.before = Some(json!({"store": "reminder", "values": alone}));
     let text = case.text();
-    assert!(text.contains("Other alerts, which stay: none"), "{text}");
-    assert!(!text.contains("at the old due time"), "{text}");
+    assert!(!text.contains("lerts"), "{text}");
 }
 
 #[test]
@@ -309,26 +304,25 @@ fn a_new_reminder_is_shown_in_full_and_says_that_no_alert_is_added() {
         "Create a reminder
 
 Computer: “Studio”
-List: “Groceries” (“iCloud”)
+List: “Groceries” (“iCloud”), shared with others
 
 Title: “Buy milk”
-Notes: none
-Due: Tue 3 Nov 2026, 19:00 (UTC+01:00)
-Alerts: none
-Done: no
+Due: Tue 3 Nov 2026, 19:00
 
 No alert is added for the due time.
 
-This affects:
-- The list “Groceries” (“iCloud”), which is shared with others"
+Time zone: Europe/Berlin"
     );
     case.fields = Some(json!({"title": "Buy milk"}));
     case.places[0].2 = shared("verified_private");
-    let text = case.text();
-    assert!(!text.contains("No alert"), "{text}");
-    assert!(
-        text.ends_with("- The list “Groceries” (“iCloud”)"),
-        "{text}"
+    assert_eq!(
+        case.text(),
+        "Create a reminder
+
+Computer: “Studio”
+List: “Groceries” (“iCloud”)
+
+Title: “Buy milk”"
     );
 }
 
@@ -341,13 +335,12 @@ fn an_event_edit_names_the_invitees_and_the_map_place_it_removes() {
         "Edit an event
 
 Computer: “Studio”
-Calendar: “Private” (“iCloud”)
+Calendar: “Private” (“iCloud”), may be shared with others
 Event: “Dinner”
-Time: Tue 3 Nov 2026, 19:00 to 21:00 (UTC+01:00)
 
 Time
-Before: Tue 3 Nov 2026, 19:00 to 21:00 (UTC+01:00)
-After: Tue 3 Nov 2026, 19:00 (UTC+01:00) to Wed 4 Nov 2026, 03:00 (UTC+01:00)
+Before: Tue 3 Nov 2026, 19:00 to 21:00
+After: Tue 3 Nov 2026, 19:00 to Wed 4 Nov 2026, 03:00
 
 Location
 Before: “Old town”
@@ -361,8 +354,7 @@ Invitees:
 
 The invitees may be notified.
 
-This affects:
-- The calendar “Private” (“iCloud”), which may be shared with others"
+Time zone: Europe/Berlin"
     );
     // The same text still removes the place on the map.
     case.fields = Some(json!({"location": "Old town"}));
@@ -372,6 +364,8 @@ This affects:
     case.fields = Some(json!({"title": "Lunch"}));
     let text = case.text();
     assert!(!text.contains("removes that place"), "{text}");
+    let time = "Event: “Dinner”\nTime: Tue 3 Nov 2026, 19:00 to 21:00\n\nTitle\n";
+    assert!(text.contains(time), "{text}");
 }
 
 #[test]
@@ -381,12 +375,11 @@ fn deleting_an_event_shows_all_of_it() {
         "Delete an event
 
 Computer: “Studio”
-Calendar: “Private” (“iCloud”)
+Calendar: “Private” (“iCloud”), may be shared with others
 
 Title: “Dinner”
-Time: Tue 3 Nov 2026, 19:00 to 21:00 (UTC+01:00)
+Time: Tue 3 Nov 2026, 19:00 to 21:00
 Location: “Old town”
-Notes: none
 Invitees:
 - “Lin” (“lin@example.com”)
 - “sam@example.com”
@@ -397,8 +390,7 @@ The invitees may be notified.
 
 The event may have details that aren't shown here. Alfonso can't bring it back.
 
-This affects:
-- The calendar “Private” (“iCloud”), which may be shared with others"
+Time zone: Europe/Berlin"
     );
 }
 
@@ -408,16 +400,17 @@ fn an_all_day_event_is_shown_with_its_last_day() {
     case.before = None;
     case.details = json!({"events": {"recurring": "no", "role": "organizer", "invitees": "no"}});
     for (end, time) in [
-        ("2026-11-04", "Time: Tue 3 Nov 2026, all day\n"),
+        ("2026-11-04", "Time: Tue 3 Nov 2026, all day"),
         (
             "2026-11-06",
-            "Time: Tue 3 Nov 2026 until the end of Thu 5 Nov 2026, all day\n",
+            "Time: Tue 3 Nov 2026 until the end of Thu 5 Nov 2026, all day",
         ),
     ] {
         case.fields = Some(json!({"title": "Trip", "start_date": "2026-11-03", "end_date": end}));
         let text = case.text();
-        assert!(text.contains(time), "{text}");
+        assert!(text.ends_with(time), "{text}");
         assert!(!text.contains("notified"), "{text}");
+        assert!(!text.contains("Time zone"), "{text}");
     }
 }
 
@@ -433,7 +426,6 @@ Group: “Family” (“iCloud”)
 First name: “Ada”
 Last name: “Lovelace”
 Previous last name: “Byron”
-Organization: none
 Phones:
 - Mobile: “+41 1”
 - “Boat”: “+41 2”
@@ -448,8 +440,8 @@ The contact may have details that aren't shown here. Alfonso can't bring it back
 
 This affects:
 - The account “iCloud”
-- The group “Family”, which may be shared with others
-- The group “Team”, which is shared with others"
+- The group “Family”, may be shared with others
+- The group “Team”, shared with others"
     );
 }
 
@@ -491,16 +483,11 @@ fn a_new_contact_affects_its_group_and_account() {
         "memberships": [{"id": "family", "kind": "contact_group"}]}}});
     case.fields = Some(json!({"organization": "Engines"}));
     let text = case.text();
-    let item = "First name: none
-Last name: none
-Organization: “Engines”
-Phones: none
-Emails: none
-Postal addresses: none
+    let item = "Organization: “Engines”
 
 This affects:
 - The account “iCloud”
-- The group “Family”, which may be shared with others";
+- The group “Family”, may be shared with others";
     assert!(text.ends_with(item), "{text}");
 }
 
@@ -514,8 +501,8 @@ fn a_contact_picked_through_its_account_names_the_account_and_the_groups() {
     assert!(text.contains("\nAccount: “iCloud”\n"), "{text}");
     let places = "This affects:
 - The account “iCloud”
-- The group “Untitled”, which may be shared with others
-- The group “Team”, which is shared with others";
+- The group “Untitled”, may be shared with others
+- The group “Team”, shared with others";
     assert!(text.ends_with(places), "{text}");
 }
 
@@ -552,6 +539,22 @@ fn a_time_that_cannot_be_told_is_not_shown_in_another_zone() {
     let text = reminder("reminders.delete", twice).text();
     let alerts = "- Sun 25 Oct 2026, 02:30 (UTC+02:00)\n- Sun 25 Oct 2026, 02:30 (UTC+01:00)\n";
     assert!(text.contains(alerts), "{text}");
+}
+
+#[test]
+fn an_item_without_any_details_is_called_empty() {
+    let mut item = milk();
+    for (name, empty) in [
+        ("title", json!("")),
+        ("notes", json!("")),
+        ("due", json!({"kind": "none"})),
+        ("alerts", json!([])),
+        ("alerts_at_due", json!(0)),
+    ] {
+        item[name] = empty;
+    }
+    let text = reminder("reminders.delete", item).text();
+    assert!(text.contains("\n\nThe reminder is empty.\n\n"), "{text}");
 }
 
 #[test]

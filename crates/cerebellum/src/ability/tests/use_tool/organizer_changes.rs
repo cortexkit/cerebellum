@@ -743,13 +743,15 @@ async fn a_change_that_asks_has_a_complete_text_and_one_under_a_rule_has_none() 
     let [Some(asked), None] = shown.as_slice() else {
         panic!("one text for two changes");
     };
-    for line in [
-        "Mark a reminder as done\n\nComputer: ",
-        "\nList: “private-list” (“private-account”)\nReminder: “private-title”\n",
-        "\nDone\nBefore: no\nAfter: yes",
-    ] {
-        assert!(asked.contains(line), "{asked}");
-    }
+    assert!(
+        asked.starts_with("Mark a reminder as done\n\nComputer: "),
+        "{asked}"
+    );
+    let place = "\nList: “private-list” (“private-account”), may be shared with others";
+    assert!(
+        asked.ends_with(&format!("{place}\nReminder: “private-title”")),
+        "{asked}"
+    );
 }
 
 #[tokio::test]

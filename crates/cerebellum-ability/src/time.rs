@@ -36,6 +36,17 @@ impl SourceTimeZone {
             .map_err(|_| ValidationError::new("time_zone", "unknown IANA zone name"))
     }
 
+    /// The name in the time zone database, such as `Europe/Madrid`.
+    pub fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    /// Whether a clock change makes this wall-clock time happen twice.
+    pub fn happens_twice(&self, local: NaiveDateTime) -> bool {
+        let offsets = self.0.offset_from_local_datetime(&local);
+        offsets.earliest() != offsets.latest()
+    }
+
     /// Resolve a repeated time to its earlier instant and a removed time to
     /// the first instant after the gap, not the requested minutes after it.
     pub fn local_datetime_ms(&self, local: NaiveDateTime) -> Result<i64, ValidationError> {

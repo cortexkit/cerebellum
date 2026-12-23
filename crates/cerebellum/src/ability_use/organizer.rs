@@ -586,6 +586,7 @@ fn preview(
         sharing: pending.target().sharing(),
         computer: computer.as_deref(),
         zone: SourceTimeZone::from_iana_name(zone.as_deref()).ok(),
+        shows_a_time: Default::default(),
     };
     preview.text().map_err(|error| {
         Refusal::new(match error {
