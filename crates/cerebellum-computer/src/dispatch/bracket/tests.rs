@@ -10,6 +10,7 @@ mod calibration;
 mod cutoff;
 mod key_checks;
 mod listing;
+mod marker_idle;
 mod persisted_hints;
 mod restore_fallback;
 mod restore_reserve;

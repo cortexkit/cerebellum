@@ -505,6 +505,23 @@ fn read_hid_idle() -> IdleReading {
     ))
 }
 
+/// What this Mac can say about input since a sequence's idle reading, for a
+/// sequence whose only session event was its marker. The marker is a pointer
+/// move, so it is not in the table's time since the last key, button or
+/// scroll.
+fn marker_tail_evidence(
+    tap: Option<&cerebellum_macos::SessionEventTap>,
+) -> crate::dispatch::MarkerTailEvidence {
+    crate::dispatch::MarkerTailEvidence {
+        observer_live: tap.is_some_and(cerebellum_macos::SessionEventTap::is_enabled),
+        deliberate_idle: IdleReading::from_seconds(
+            cerebellum_macos::seconds_since_last_deliberate_input(
+                cerebellum_macos::EventSourceStateTable::HidSystem,
+            ),
+        ),
+    }
+}
+
 /// The fronting bracket's view of this Mac: the frontmost application through
 /// the window list, fronting through accessibility, and posting to the
 /// target's exact process generation. Session observation is the same as the
@@ -643,6 +660,17 @@ impl crate::dispatch::FrontingBracketHost for MacBracketHost {
             coverage_start,
             last_input,
         ))
+    }
+
+    fn marker_tail_evidence(
+        &mut self,
+        tap: &Self::Tap,
+    ) -> Option<crate::dispatch::MarkerTailEvidence> {
+        // A pointer gesture records its own last post in `finish_observation`.
+        // A picture or keystroke unit posts nothing into the session.
+        self.pointer
+            .is_none()
+            .then(|| marker_tail_evidence(Some(tap)))
     }
 
     fn cap_target_waits_until(&mut self, until: Instant) -> Option<crate::dispatch::TargetWaitCap> {
@@ -1063,6 +1091,11 @@ impl FrontingSession for MacFrontingSession {
 
     fn hardware_input_snapshot(&mut self) -> Option<crate::dispatch::HardwareInputSnapshot> {
         MacRestoreHost::new(self.started).hardware_input_snapshot()
+    }
+
+    fn marker_tail_evidence(&mut self) -> Option<crate::dispatch::MarkerTailEvidence> {
+        let tap = self.observation.as_ref().map(|(tap, _)| tap);
+        Some(marker_tail_evidence(tap))
     }
 
     fn restore_host(&self) -> Box<dyn FrontingRestoreHost> {
@@ -2670,6 +2703,47 @@ mod tests {
             true
         }));
         assert!(!requested, "a front was requested for a replaced process");
+    }
+
+    /// A picture or keystroke bracket answers for its marker, from its own tap.
+    /// A pointer gesture records its own posts, so it leaves the marker alone.
+    #[test]
+    fn only_a_bracket_without_a_pointer_gesture_answers_for_its_marker() {
+        use crate::dispatch::FrontingBracketHost;
+        let started = Instant::now();
+        let mut host = MacBracketHost {
+            pointer_primitives: None,
+            started,
+            tap: None,
+            heartbeat: HeartbeatPoster {
+                marker: HeartbeatMarker::new(1),
+                event: None,
+                started,
+                our_pid: 99,
+            },
+            target: ProcessEventTarget {
+                pid: 42,
+                start_time_micros: 1,
+            },
+            units: Vec::new(),
+            transport: MacOsPerProcessEventTransport::for_keyboard(WINDOW_LIST_READ_TIMEOUT),
+            visibility: VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
+            pointer: None,
+            keys: None,
+        };
+        let (_events, received) = std::sync::mpsc::channel();
+        let tap = cerebellum_macos::SessionEventTap::from_test_channel(received);
+        assert!(host
+            .marker_tail_evidence(&tap)
+            .is_some_and(|evidence| evidence.observer_live));
+        host.pointer = Some(MacPointerUnit {
+            guard: super::super::GlobalPointerGuard(Arc::new(|_| Ok(()))),
+            interval_ms: 50,
+            last_post_at: None,
+            error: None,
+            observed_abort: None,
+        });
+        assert_eq!(host.marker_tail_evidence(&tap), None);
     }
 
     #[test]

@@ -113,6 +113,7 @@
 
 mod cutoff;
 mod latency;
+mod marker_idle;
 mod press;
 mod reason;
 mod restore;
@@ -125,6 +126,7 @@ pub use latency::UNIT_POST_COST_MAX_AGE;
 pub(crate) use latency::UnitPostCosts;
 #[cfg(target_os = "macos")]
 pub(crate) use latency::{measured_unit_post_cost_ms, record_unit_post_cost_ms};
+pub use marker_idle::*;
 pub use press::*;
 pub use reason::*;
 pub use restore::*;
@@ -140,8 +142,8 @@ use serde::{Deserialize, Serialize};
 use super::seize::SourcedInputKind;
 use super::seize::{
     dispatch_observed_post_in_order, observe_drained_events, AbortDecision, AbortReason,
-    HeartbeatObservation, HeartbeatProbe, ObservedPostRefusal, ObservedSequenceHooks, SeizeWatcher,
-    SourcedInputEvent, UserIdleEstimator,
+    HeartbeatObservation, HeartbeatProbe, ObservedPostRefusal, SeizeWatcher, SourcedInputEvent,
+    UserIdleEstimator,
 };
 use crate::platform::{HeldStateDisposition, IdleReading, SequencePostFailure};
 
@@ -314,6 +316,14 @@ pub trait FrontingBracketHost {
         _user_idle: IdleReading,
         _idle_read_at: Instant,
     ) {
+    }
+    /// What this host can say now about input its marker may hide, for a
+    /// sequence that posted nothing else into the session; see
+    /// [`finish_marker_sequence`]. `None`, the default, when the marker does
+    /// not count as input here or the sequence records its own posts through
+    /// [`Self::finish_observation`]: the idle history is then left alone.
+    fn marker_tail_evidence(&mut self, _tap: &Self::Tap) -> Option<MarkerTailEvidence> {
+        None
     }
     /// The process-wide session observer's hardware input timestamps, on
     /// this host's clock, for the restore decision. `None` when unavailable,
@@ -631,23 +641,11 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
     for _ in 0..plan.units {
         watcher.queue_post();
     }
-    let idle_read_at = Instant::now();
-    let begun = super::seize::begin_observed_sequence_using(
-        |hid_idle| estimator.with(|estimator| estimator.user_idle(hid_idle, idle_read_at)),
-        &mut watcher,
-        our_pid,
-        ObservedSequenceHooks {
-            create_tap: || host.borrow_mut().create_tap(),
-            read_idle: || host.borrow_mut().read_idle(),
-            drain: |tap: &Option<H::Tap>| match tap {
-                Some(tap) => host.borrow_mut().drain(tap),
-                None => Vec::new(),
-            },
-            post_heartbeat: || host.borrow_mut().post_heartbeat(),
-        },
-    );
-    let (tap, user_idle, probe) = match begun {
-        Ok((Some(tap), user_idle, probe)) => (tap, user_idle, probe),
+    let begun = begin_marker_sequence(&mut **host.borrow_mut(), &mut watcher, |hid_idle, at| {
+        estimator.with(|estimator| estimator.user_idle(hid_idle, at))
+    });
+    let (tap, probe, marker) = match begun {
+        Ok((Some(tap), probe, marker)) => (tap, probe, marker),
         Ok((None, _, _)) => {
             report.stop = Some(BracketStop::ObserverUnavailable);
             return unfronted(report);
@@ -1025,9 +1023,27 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
         _ => {}
     }
     estimator.with(|estimator| {
-        host.borrow_mut()
-            .finish_observation(&tap, estimator, user_idle, idle_read_at);
+        host.borrow_mut().finish_observation(
+            &tap,
+            estimator,
+            marker.user_idle,
+            marker.idle_read_at,
+        );
     });
+    // Nothing new starts from here, and the wait below is not the front's.
+    if let Some(gate) = cutoff.as_deref() {
+        gate.end_front();
+    }
+    let ended = MarkerSequenceEnd::after_restore(
+        report.stop.is_some()
+            || person_input
+            || deferred_restore.is_some()
+            || watcher.abort_decision().is_some(),
+        report.restore,
+    );
+    // The wait for the marker's tail happens without the idle history's lock.
+    let marked = finish_marker_sequence(&mut **host.borrow_mut(), &tap, marker, ended);
+    estimator.with(|estimator| estimator.apply_marker(marked));
     BracketOutcome {
         report,
         person_input_during_fronting: person_input,
@@ -1234,6 +1250,9 @@ pub(crate) fn run_fronting_read_with_predictor<'a, H: FrontingBracketHost>(
         // which would restore over a person's own switch.
         fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
             self.host.hardware_input_snapshot()
+        }
+        fn marker_tail_evidence(&mut self, tap: &Self::Tap) -> Option<MarkerTailEvidence> {
+            self.host.marker_tail_evidence(tap)
         }
     }
     plan.units = 1;

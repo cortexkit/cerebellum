@@ -4609,6 +4609,9 @@ mod pointer_tests;
 #[path = "fronting_cutoff_tests.rs"]
 mod cutoff;
 
+#[path = "one_way_marker_tests.rs"]
+mod one_way_marker;
+
 #[tokio::test]
 async fn a_pending_chord_landing_after_its_reply_only_restores_and_never_posts() {
     for evidence in ["quiet", "input", "unreadable"] {

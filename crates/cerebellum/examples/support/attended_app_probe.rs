@@ -223,6 +223,9 @@ pub(super) async fn first_picture<F: Future<Output = Value>>(
         });
         if !refusals.contains(&refusal) {
             println!("Picture refused after {:?}: {refusal}", started.elapsed());
+            for timing in cerebellum::desk_probe::take_fronting_timings() {
+                println!("{}", json!(timing.record_lines(refusals.len())));
+            }
             refusals.push(refusal);
         }
         tokio::time::sleep_until(asked + PICTURE_INTERVAL).await;
