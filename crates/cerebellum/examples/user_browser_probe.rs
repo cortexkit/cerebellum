@@ -2561,7 +2561,7 @@ async fn self_test() -> Result<(), String> {
         "extension_key_and_id_are_pinned",
         extension_is_pinned(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extension"))
             .and_then(|_| {
-                if EXTENSION_ID == "bfmlflnlaflnibiellpjjifdbcifciei" {
+                if EXTENSION_ID == "ffbopfgglnaaeofdlccenjbaclhhfemi" {
                     Ok(())
                 } else {
                     Err("wrong extension id".into())
