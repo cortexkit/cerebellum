@@ -1,16 +1,18 @@
 //! Measures how fast Apple Mail answers questions about a large inbox, how it
 //! sends a reply, which ways of putting a text into a message work, and whether
-//! the commands `create_draft` and `send` get a text there unchanged.
+//! the commands `create_draft` and `send` get a text there unchanged. It also lets
+//! the reader for one mail address read, for `scripts/desk/mail-speed/mail_source.py`
+//! to compare with what the made-up server sent.
 //!
 //! It runs only on a test Mac that is a virtual machine, and only while the
 //! made-up account of `scripts/desk/mail-speed/mail_lab.py` is the only account
-//! in Mail. The speed measurement reads and never changes a mail. The others
-//! write and send, and directly before each sending they check again that the
+//! in Mail. The speed measurement and the reader for one address read and never
+//! change a mail. The others write and send, and directly before each sending they check again that the
 //! account, its outgoing server, the sender and all recipients are made up.
 //!
 //! `scripts/desk-build-mail-speed.sh` builds and signs it, and
-//! `scripts/desk/mail-speed/run-mail-speed.sh` and `run-mail-reply.sh` next to it
-//! start it for each step.
+//! `scripts/desk/mail-speed/run-mail-speed.sh`, and `run-mail-reply.sh` and
+//! `run-mail-source.sh` next to it, start it for each step.
 //! Workers build it but never run it.
 //!
 //! Requires CK_DESK_PROBE_APPROVED=1 and a private XDG_DATA_HOME under
@@ -51,6 +53,12 @@ mod reply;
 #[cfg(target_os = "macos")]
 #[path = "mail_inbox_probe/run.rs"]
 mod run;
+#[cfg(target_os = "macos")]
+#[path = "mail_inbox_probe/source.rs"]
+mod source;
+#[cfg(any(target_os = "macos", test))]
+#[path = "mail_inbox_probe/source_calls.rs"]
+mod source_calls;
 #[cfg(any(target_os = "macos", test))]
 #[path = "mail_inbox_probe/stats.rs"]
 mod stats;

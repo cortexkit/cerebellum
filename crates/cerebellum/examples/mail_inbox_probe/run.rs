@@ -20,6 +20,8 @@ use crate::decode::{self, Reply, Value};
 use crate::guard::{held_back, only_the_made_up_account, ADDRESS};
 use crate::ids::{self, Ids};
 use crate::order::{direction, newest_end, End, Tag};
+use crate::source;
+use crate::source_calls::{calls_path, simple_name, Source};
 use crate::stats;
 
 const REPORTS: &str = "/tmp/cereb-desk";
@@ -43,6 +45,7 @@ const PERMISSION_ASKED: u8 = 3;
 const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.log COMMAND
   accounts                       check that only the made-up account exists
   wait-synced COUNT SECONDS      wait until Mail shows the whole inbox
+  wait-exactly COUNT SECONDS     the same, but not one mail may be missing
   measure                        all speed measurements
   parallel                       one mail for each event, several events at a time
   filters                        what Mail's own filters over the inbox cost
@@ -56,6 +59,11 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   text CASE                      get a text into a message in one way
   product NAME                   send or save a text with the commands' own code
   text-format-back               undo a change of Mail's format for messages
+  source STEP list               all pages of the reader for one address
+  source STEP get ID...          mails by their ids
+  source STEP check [CURSOR]     look for new mail
+  source STEP read-states ID...  Mail's own read state, by Message-ID
+  source STEP closed ID          all three while Mail is closed
   quit-mail                      ask Mail to quit";
 
 pub enum Stop {
@@ -119,10 +127,16 @@ fn checked_run() -> Outcome<()> {
     };
     let command = match command {
         ["accounts"] => Step::Accounts,
-        ["wait-synced", count, seconds] => match (count.parse(), seconds.parse()) {
-            (Ok(count), Ok(seconds)) => Step::WaitSynced(count, Duration::from_secs(seconds)),
-            _ => return refuse(USAGE),
-        },
+        [wait @ ("wait-synced" | "wait-exactly"), count, seconds] => {
+            match (count.parse(), seconds.parse()) {
+                (Ok(count), Ok(seconds)) => Step::WaitSynced {
+                    count,
+                    limit: Duration::from_secs(seconds),
+                    exactly: *wait == "wait-exactly",
+                },
+                _ => return refuse(USAGE),
+            }
+        }
         ["measure"] => Step::Measure,
         ["parallel"] => Step::Parallel,
         ["filters"] => Step::Filters,
@@ -142,6 +156,10 @@ fn checked_run() -> Outcome<()> {
         ["text", name] => Step::Text(name),
         ["product", name] if simple_name(name) => Step::Product(name),
         ["text-format-back"] => Step::TextFormatBack,
+        ["source", source @ ..] => match Source::read(source).zip(calls_path(report)) {
+            Some((source, calls)) => Step::Source(source, calls),
+            None => return refuse(USAGE),
+        },
         ["quit-mail"] => Step::Quit,
         _ => return refuse(USAGE),
     };
@@ -154,7 +172,12 @@ fn checked_run() -> Outcome<()> {
     open_events_for_attended_check();
     let process = match MailProcess::running(Instant::now() + PATIENT) {
         Ok(process) => process,
-        Err(MailError::NotRunning) => return failed("Mail is not running"),
+        Err(MailError::NotRunning) => match &command {
+            Step::Source(source, calls) if source.needs_mail_closed() => {
+                return source::with_mail_closed(source, calls)
+            }
+            _ => return failed("Mail is not running"),
+        },
         Err(error) => return failed(format!("Mail could not be identified: {error:?}")),
     };
     let mut probe = Probe { process, report };
@@ -162,7 +185,11 @@ fn checked_run() -> Outcome<()> {
     probe.only_the_made_up_account()?;
     match command {
         Step::Accounts => Ok(()),
-        Step::WaitSynced(count, limit) => probe.wait_synced(count, limit),
+        Step::WaitSynced {
+            count,
+            limit,
+            exactly,
+        } => probe.wait_synced(count, limit, exactly),
         Step::Measure => probe.measure_all(),
         Step::Parallel => probe.measure_parallel(),
         Step::Filters => probe.measure_filters(),
@@ -176,13 +203,18 @@ fn checked_run() -> Outcome<()> {
         Step::Text(name) => probe.text_case(name),
         Step::Product(name) => probe.product_case(name),
         Step::TextFormatBack => probe.put_format_back(),
+        Step::Source(source, calls) => probe.read_for_one_address(&source, &calls),
         Step::Quit => probe.quit_mail(),
     }
 }
 
 enum Step<'a> {
     Accounts,
-    WaitSynced(usize, Duration),
+    WaitSynced {
+        count: usize,
+        limit: Duration,
+        exactly: bool,
+    },
     Measure,
     Parallel,
     Filters,
@@ -196,14 +228,9 @@ enum Step<'a> {
     Text(&'a str),
     Product(&'a str),
     TextFormatBack,
+    /// The reader for one address, and the file for its answers.
+    Source(Source<'a>, PathBuf),
     Quit,
-}
-
-fn simple_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 fn report_path(path: &str) -> Option<&Path> {
@@ -898,8 +925,9 @@ impl Probe {
     // -- steps between measurements
 
     /// Mail can show slightly fewer mails than the server has, for example
-    /// after its junk filter moved some. A count that stays put is then enough.
-    fn wait_synced(&mut self, expected: usize, limit: Duration) -> Outcome<()> {
+    /// after its junk filter moved some. A count that stays put is then enough,
+    /// unless `exactly` says that the next step needs every one of them.
+    fn wait_synced(&mut self, expected: usize, limit: Duration, exactly: bool) -> Outcome<()> {
         let started = Instant::now();
         let (mut last, mut since) = (usize::MAX, Instant::now());
         while started.elapsed() < limit {
@@ -909,7 +937,7 @@ impl Probe {
                 (last, since) = (count, Instant::now());
             }
             let quiet = since.elapsed();
-            let close = count <= expected && count * 100 >= expected * 95;
+            let close = !exactly && count <= expected && count * 100 >= expected * 95;
             if (count == expected && quiet >= Duration::from_secs(6))
                 || (close && quiet >= Duration::from_secs(60))
             {
