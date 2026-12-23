@@ -1138,6 +1138,8 @@ pub(crate) const BROWSER_METADATA_FIELDS: &[&str] = &[
     "tabs.[].tab",
     "tabs.[].claim",
     "tabs.[].interaction_epoch",
+    // A host and its port, never a path, a query or the page's title.
+    "tabs.[].site",
     "snapshot_id",
     // Closed enum describing the report's shape, not its page text.
     "state_report",
@@ -1178,6 +1180,8 @@ pub(crate) const BROWSER_METADATA_FIELDS: &[&str] = &[
     // Names from a closed enum of classification record fields, never values.
     "detail.changed_fields.[]",
     "detail.cause",
+    // A word from a closed list in `tool_result::refusal_text`.
+    "detail.cancel_cause",
     "detail.history_entry_changed",
     "detail.history_index_changed",
     "detail.history_length_changed",
@@ -1218,7 +1222,9 @@ fn carries_content(reply: &Value) -> bool {
 /// - `invalid_request` {field, reason}: `computer_capability/mod.rs`
 ///   `invalid_read_state_request`, `element_actions.rs` and `takeover.rs`
 ///   `invalid`; `field` is the caller's argument name, `reason` a fixed code.
-/// - `screen_locked`: `mod.rs` `screen_locked_reply`, fixed text.
+/// - `screen_locked`: `mod.rs` `screen_locked_reply` and, for a call the lock
+///   stopped part-way, `screen_lock.rs`; fixed text, at most with the names of
+///   the keys the caller asked for.
 /// - `audit_unavailable` {remedy}: `mod.rs` `read_audit_unavailable_reply` and
 ///   the list_apps refusal, `open_app.rs` after a launch; fixed text.
 /// - `permission_missing`: `permissions.rs` `refusal`; the permission and its

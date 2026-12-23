@@ -7,8 +7,9 @@ cover_ready_limit=8
 
 arm_limit() {
     case $1 in
-        --takeover-timing|--cancel-drag) echo 120 ;;
-        --typing-timing|--cancel-type|--fronted-press|--first-chord-cold|--first-chord-restart) echo 90 ;;
+        # These two may wait 150 s for their first picture.
+        --takeover-timing|--cancel-drag) echo 240 ;;
+        --typing-timing|--cancel-type|--fronted-press|--first-chord-cold|--first-chord-restart|--keyboard-layout|--menu-keys) echo 90 ;;
         --covered-picture) echo 180 ;;
         *) return 1 ;;
     esac
@@ -18,6 +19,42 @@ refuse() { printf 'REFUSED: %s\n' "$*" >&2; return 2; }
 private_dir() { [[ -d $1 && ! -L $1 && $(stat -f '%Lp:%u' "$1") == "700:$UID" ]]; }
 running() { [[ -n $1 ]] && kill -0 "$1" 2>/dev/null; }
 pause() { sleep 0.2; }
+
+# macOS brings an application to the front when `open` launches it or opens it
+# again. A program started from a remote shell can't do that for itself.
+start_cover() {
+    : > "$cover_log" && open -n --env CK_DESK_PROBE_APPROVED=1 --stdout "$cover_log" \
+        --stderr "$cover_log.err" "$cover_app" --args "$run"
+}
+activate_cover() { open "$cover_app"; }
+
+archive_logs() {
+    local log archive
+    local -a existing=()
+    for log in "$@"; do
+        if [[ -L $log || ( -e $log && ! -f $log ) ]]; then
+            refuse "not a regular log file: $log"
+            return 2
+        fi
+        if [[ -f $log ]]; then existing+=("$log"); fi
+    done
+    if (( ${#existing[@]} == 0 )); then return 0; fi
+    archive=$(mktemp -d "$desk_root/previous-logs.XXXXXXXX") || return 2
+    mv "${existing[@]}" "$archive/" || return 2
+    printf 'Previous logs: %s\n' "$archive"
+}
+
+find_cover_pid() {
+    local end=$((SECONDS + cover_ready_limit))
+    while (( SECONDS < end )); do
+        cover_pid=$(awk '/^COVER PID: [0-9]+$/ { print $3; exit }' "$cover_log" 2>/dev/null)
+        [[ -z $cover_pid ]] || return 0
+        pause
+    done
+    # It may still start; then it reads this first.
+    send_cover quit
+    refuse "cover window did not start; see $cover_log and $cover_log.err"
+}
 
 send_cover() {
     ((cover_seq += 1))
@@ -32,7 +69,7 @@ await_cover() {
         (( SECONDS < end && ! interrupted )) || break
         pause
     done
-    refuse "cover window not ready; see $cover_log"
+    refuse "cover window not ready; see $cover_log and $cover_log.err"
 }
 
 stop_reported() {
@@ -64,9 +101,10 @@ cleanup() {
 
 run_arm() {
     local arm=$1 log=$2 launch_log=$3 limit=$4
-    local end=$((SECONDS + limit)) grace_end=0 overdue=0 stage=0 failed_cover=0 probe_pid
+    local end=$((SECONDS + limit)) grace_end=0 overdue=0 stage=0 failed_cover=0
+    local probe_pid scratch_front='' reactivated=0
     arm_status=2
-    nohup "$launcher" "$probe" --approve-desk-probe "$arm" </dev/null > "$launch_log" 2>&1 &
+    CK_DESK_COVER_PID=$cover_pid nohup "$launcher" "$probe" --approve-desk-probe "$arm" </dev/null > "$launch_log" 2>&1 &
     arm_pid=$!
     while running "$arm_pid"; do
         if (( ! overdue && SECONDS >= end )); then
@@ -88,6 +126,17 @@ run_arm() {
         fi
         if (( ! overdue && ! interrupted && ! failed_cover )) && [[ -f $log && ! -L $log ]] && ! stop_reported "$log"; then
             # Only the probe's requests change the cover once the arm starts.
+            if (( stage == 0 )); then
+                # The probe asks again when the scratch app keeps the front.
+                read -r asked scratch_front < <(awk '/^WAITING for the desk cover to return from scratch TextEdit PID [0-9]+$/ { n++; pid = $NF } END { print n + 0, pid }' "$log")
+                if (( asked > reactivated )); then
+                    reactivated=$asked
+                    # Do not take the front away from an unrelated application.
+                    if "$cover" --check-front "$scratch_front" </dev/null; then
+                        send_cover "reclaim $scratch_front" || failed_cover=1
+                    fi
+                fi
+            fi
             if (( stage < 2 )) && grep -Eq '^WAITING up to [0-9]+ s for .* to cover the scratch TextEdit' "$log"; then
                 stage=2
                 send_cover cover || failed_cover=1
@@ -144,11 +193,12 @@ main() {
     shopt -s dotglob nullglob
     contents=("$run"/*)
     if (( ${#contents[@]} )); then refuse 'run folder is not empty'; return 2; fi
-    local bundle cover arm prior log launch_log limit i code=0 cold_seen=0
+    local bundle cover cover_app arm prior log launch_log limit i code=0 cold_seen=0
     bundle=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 2
     launcher=$bundle/examples/disclaim_launch
     probe=$bundle/examples/app_use_desk_probe
-    cover=$bundle/examples/desk_cover_window
+    cover_app=$bundle/examples/DeskCover.app
+    cover=$cover_app/Contents/MacOS/desk_cover_window
     if [[ ! -x $launcher || ! -x $probe || ! -x $cover ]]; then
         refuse 'launcher, probe or cover is missing from this bundle'; return 2
     fi
@@ -176,26 +226,23 @@ main() {
     trap cleanup EXIT
     trap 'interrupted=1' HUP INT TERM
     cover_log=$desk_root/run-unattended-cover-$run_name.log
+    local -a logs=("$cover_log" "$cover_log.err")
     for arm in "${arms[@]}"; do
         log=$desk_root/run-${arm#--}.log
         launch_log=$desk_root/run-unattended-$run_name-${arm#--}.log
-        if [[ -e $log || -L $log || -e $launch_log || -L $launch_log ]]; then
-            refuse "archive the existing logs before starting: $log or $launch_log"; return 2
-        fi
+        logs+=("$log" "$launch_log")
     done
-    if [[ -e $cover_log || -L $cover_log ]]; then refuse "cover log already exists: $cover_log"; return 2; fi
     export XDG_DATA_HOME=$run
     "$cover" --check-session </dev/null || return 2
-    nohup "$cover" "$run" </dev/null > "$cover_log" 2>&1 &
-    cover_pid=$!
-    if ! await_cover start; then print_table; return 2; fi
+    archive_logs "${logs[@]}" || return 2
+    if ! start_cover || ! find_cover_pid || ! await_cover start; then print_table; return 2; fi
 
     for ((i=0; i<${#arms[@]}; i++)); do
         arm=${arms[i]}
         log=$desk_root/run-${arm#--}.log
         launch_log=$desk_root/run-unattended-$run_name-${arm#--}.log
         if (( interrupted )) || ! "$cover" --check-session </dev/null ||
-            ! send_cover activate || ! await_cover "$cover_seq"; then
+            ! send_cover activate || ! activate_cover || ! await_cover "$cover_seq"; then
             code=1
             break
         fi

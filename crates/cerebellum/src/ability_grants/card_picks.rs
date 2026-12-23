@@ -516,7 +516,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
                 // so the address may be in it: then nothing is said.
                 let detail = choice
                     .detail
-                    .or_else(|| unmatched.then(|| card_text::NOT_IN_CONTACTS.to_owned()))
+                    .or_else(|| unmatched.then(|| card_text::NO_MATCHING_CONTACT.to_owned()))
                     .filter(|detail| !detail.is_empty());
                 (
                     PickOption {

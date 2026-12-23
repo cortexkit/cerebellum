@@ -152,11 +152,15 @@ pub(crate) async fn handle(
     };
     // Kept with a refusal too: once the permission changes, a resend of any
     // reply that was given under it answers that the address is off.
-    if let (Some(permission), Some(key)) = (&permission, crate::call_context::current_call_key()) {
+    let kept = permission
+        .as_ref()
+        .map(|permission| KeptGrant::new(MAIL_ADDRESS, permission.stamp()));
+    let key = crate::call_context::current_call_key();
+    if let (Some(kept), Some(key)) = (&kept, &key) {
         planes.calls.bind_ability_grant(
             crate::journal::call_records::principal_label(facts.principal.as_ref()),
-            key,
-            KeptGrant::new(MAIL_ADDRESS, permission.stamp()),
+            key.clone(),
+            kept.clone(),
         );
     }
     let reply = match result {
@@ -173,7 +177,33 @@ pub(crate) async fn handle(
             .await;
         }
     };
-    crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
+    let address = (h.ver, h.channel, h.epoch, h.corr);
+    send(planes, facts, writer, address, reply, kept, key).await
+}
+
+/// Send the reply, or that the address is off if the permission it was found
+/// under has ended by the time the reply enters the connection's queue.
+/// Refusals are fixed texts and need no such check.
+pub(crate) async fn send(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    writer: &mpsc::Sender<Frame>,
+    address: (u8, u16, u32, u64),
+    reply: Value,
+    kept: Option<KeptGrant>,
+    key: Option<String>,
+) -> Result<(), ModuleError> {
+    let Some(kept) = kept.filter(|_| reply.get("outcome").is_none()) else {
+        let (ver, channel, epoch, corr) = address;
+        return crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await;
+    };
+    let Failure::Reply(refusal) = off() else {
+        unreachable!("an address that is off is a reply")
+    };
+    let principal = crate::journal::call_records::principal_label(facts.principal.as_ref());
+    let record = key.map(|key| (principal, key));
+    ability_use::release::send_or(planes, facts, writer, address, reply, refusal, kept, record)
+        .await
 }
 
 /// What a resend with the call key of a finished check gets from its held

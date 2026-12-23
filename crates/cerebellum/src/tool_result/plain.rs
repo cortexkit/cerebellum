@@ -10,6 +10,7 @@
 //! its next call (an id to pass back, why a call was refused, what to do
 //! next) is written out here.
 
+use super::refusal_text;
 use serde_json::{Map, Value};
 
 /// Above this many bytes, the names of installed applications that are not
@@ -85,6 +86,49 @@ fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
     });
     Some(match code {
         "ok" | "completed" | "ready" => return None,
+        "ability_failed" => {
+            let detail = object.get("detail");
+            let field = |key| {
+                detail.and_then(|detail| text_of(detail, key))
+                    .map(crate::ability_runtime::guest_text)
+                    .filter(|value| !value.is_empty())
+            };
+            let message = field("message");
+            let code = field("code");
+            match (message, code) {
+                (Some(message), Some(code)) => format!("The ability reported: {message:?} ({code:?})."),
+                (Some(message), None) => format!("The ability reported: {message:?}."),
+                (None, Some(code)) => format!("The ability reported error code {code:?}."),
+                (None, None) => "Ability failed.".into(),
+            }
+        }
+        "ability_deadline" => {
+            crate::ability_catalog::wording::refusal_text(code)?.message.into()
+        }
+        "ability_out_of_reach" if object.get("detail").and_then(|d| text_of(d, "kind")) == Some("site") => {
+            "The ability is not allowed to use that site.".into()
+        }
+        "action_deadline_exceeded" => "The browser action ran out of time.".into(),
+        _ if object.get("detail").and_then(|d| text_of(d, "kind")) == Some("browser_launch") => {
+            let stage = object.get("detail").and_then(|d| {
+                if text_of(d, "reason_code") == Some("deadline_expired") {
+                    return Some("deadline_expired");
+                }
+                text_of(d, "launch_stage").or_else(|| text_of(d, "cause")).or_else(|| text_of(d, "reason_code")).or_else(|| text_of(d, "stage"))
+            });
+            match stage {
+                Some("handshake_deadline" | "deadline_expired") => "The ability's browser did not start in time.".into(),
+                Some("handshake_pipe_closed" | "pipe_closed") => "The browser connection closed before the ability's browser was ready.".into(),
+                Some("handshake_child_exit" | "child_exit") => "The ability's browser exited before it was ready.".into(),
+                Some("spawn") => "Browser and Computer Use could not start the browser process for this ability.".into(),
+                Some("verify_image" | "verify_install") => "Browser and Computer Use could not verify the browser for this ability.".into(),
+                Some(stage) => format!("The ability's browser did not start: {} ({}).", words(code), words(stage)),
+                None => format!("The ability's browser did not start: {}.", words(code)),
+            }
+        }
+        "identity_unverifiable" if text(object, "reason_code") == Some("deadline_expired") => {
+            "The browser did not start in time.".into()
+        }
         "identity_unverifiable" | "executable_identity_mismatch" => UNVERIFIED_MESSAGE.into(),
         "executable_missing" => match text(object, "reason") {
             Some(reason @ (OFF_MESSAGE | STABLE_ABSENT_MESSAGE | UNVERIFIED_MESSAGE)) => reason.into(),
@@ -322,8 +366,8 @@ fn cause_meaning(code: &str) -> Option<String> {
         ["navigation", kind] => {
             format!("a navigation of {} the Fonso did not start", frame(kind)?)
         }
-        ["unrecognized"] => "the extension sent a code outside the known vocabulary".into(),
-        ["unknown"] => "the extension did not say what moved the interaction epoch".into(),
+        ["unrecognized"] => "the Alfonso extension sent a code outside the known vocabulary".into(),
+        ["unknown"] => "the Alfonso extension did not say what moved the interaction epoch".into(),
         _ => return None,
     })
 }
@@ -373,6 +417,10 @@ fn signal_line(detail: &Map<String, Value>) -> Option<String> {
 fn detail_lines(detail: &Map<String, Value>, remedy: Option<&str>, lines: &mut Vec<String>) {
     if let Some(reason) = text(detail, "reason") {
         lines.push(format!("Reason: {}.", words(reason)));
+    }
+    if let (Some(method), Some(message)) = (text(detail, "method"), text(detail, "message")) {
+        let message = message.trim_end_matches('.');
+        lines.push(format!("Chrome rejected {method}: {message}."));
     }
     if let Some(signal) = signal_line(detail) {
         lines.push(signal);
@@ -582,9 +630,10 @@ pub(super) fn facts(
     let mut lines = Vec::new();
     let outcome = text(object, "outcome");
     let failed = !keys_sent_unconfirmed && outcome.is_some_and(|code| !super::is_success(code));
+    let login_notice_absent = login_notice.is_none();
     if keys_sent_unconfirmed {
         lines.push("Keys were sent to the app, but their effect couldn't be confirmed.".into());
-        lines.push("Read the app again before retrying.".into());
+        lines.push("Call read_state to see the result before you send them again.".into());
     } else if let Some(notice) = login_notice {
         lines.push(notice);
     } else if let Some(line) = outcome.and_then(|code| outcome_line(code, object)) {
@@ -592,6 +641,7 @@ pub(super) fn facts(
     }
     let remedy = text(object, "remedy")
         .filter(|remedy| !remedy.trim().is_empty())
+        .filter(|remedy| *remedy != crate::terminal_arbiter::STOPPED_DISPATCH_REMEDY)
         .filter(|remedy| !lines.iter().any(|line| line == *remedy));
     if let Some(remedy) = remedy {
         // Some remedies are only the next call's name, `close`.
@@ -600,6 +650,15 @@ pub(super) fn facts(
         } else {
             lines.push(format!("Next: {}.", remedy.trim()));
         }
+        // The remedy says what to do. Say what happened too, unless the remedy
+        // already does.
+        if let Some(cause) =
+            refusal_text::cause_line(object).filter(|cause| failed && !remedy.contains(cause))
+        {
+            lines.push(cause.into());
+        }
+    } else if failed && login_notice_absent {
+        lines.extend(refusal_text::text(object));
     }
     if let Some(name) = text(object, "matched_app") {
         lines.push(format!("Using the running app {name}."));
@@ -627,9 +686,9 @@ pub(super) fn facts(
         // The tab handle identifies a tab the agent can use.
         if let Some(connected) = object.get("connected").and_then(Value::as_bool) {
             lines.push(if connected {
-                "The Chrome extension is connected.".into()
+                "The Alfonso extension in Chrome is connected.".into()
             } else {
-                "The Chrome extension is not connected.".into()
+                "The Alfonso extension in Chrome is not connected.".into()
             });
             let tabs = object.get("tabs").and_then(Value::as_array);
             if let Some(tabs) = tabs.filter(|tabs| !tabs.is_empty()) {
@@ -638,11 +697,26 @@ pub(super) fn facts(
                         continue;
                     };
                     let claimed = text_of(tab, "claim") == Some("claimed_by_this_route");
-                    let claim = if claimed { "claimed" } else { "not claimed" };
-                    lines.push(format!("Available tab {handle} is {claim}."));
+                    // A null site is a page without one. No `site` at all means
+                    // the extension named none that could be shown.
+                    let place = match tab.get("site") {
+                        Some(Value::String(site)) => Some(format!("is on {site}")),
+                        Some(Value::Null) => Some("shows a page without a site".into()),
+                        _ => None,
+                    };
+                    lines.push(match (place, claimed) {
+                        (Some(place), true) => {
+                            format!("Available tab {handle} {place}. You claimed it.")
+                        }
+                        (Some(place), false) => format!(
+                            "Available tab {handle} {place}. The person handed it over and no Fonso uses it."
+                        ),
+                        (None, true) => format!("Available tab {handle} is claimed."),
+                        (None, false) => format!("Available tab {handle} is not claimed."),
+                    });
                 }
             } else {
-                lines.push("No tabs are available. Ask the person to move a tab into the Agent group or hand one over with the toolbar button.".into());
+                lines.push("No tabs are available. Ask the person to move a tab into the Fonso group or hand one over with the toolbar button.".into());
             }
         }
     }
@@ -789,6 +863,8 @@ pub(super) fn facts(
         lines.push(format!("The page read was not taken: {}.", words(why)));
         if let Some(remedy) = text(read, "remedy").filter(|remedy| !remedy.trim().is_empty()) {
             lines.push(sentence(remedy));
+        } else {
+            lines.extend(refusal_text::text(read));
         }
         if let Some(signal) = read
             .get("detail")

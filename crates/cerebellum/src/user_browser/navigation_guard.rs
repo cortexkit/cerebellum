@@ -3,8 +3,8 @@ use crate::agent_grants::{BrowserTarget, GrantDemand, GrantSubject};
 use crate::browser_standing_grants::{StandingSubject, NON_PUBLIC_DNS_SUFFIXES};
 
 const PRIVATE_BLOCK_REMEDY: &str =
-    "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.";
-const GRANTED_BLOCK_REMEDY: &str = "The navigation guard blocked this approved site, because Chrome can't match its approval exactly. Ask the person to open the page in Chrome and hand the tab over, then read the tab again.";
+    "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.";
+const GRANTED_BLOCK_REMEDY: &str = "Chrome blocked this site although it's approved, because Chrome can't match its approval exactly. Ask the person to open the page in Chrome and hand the tab over, then take a snapshot.";
 
 /// Where the extension lets a plan's document requests go. It picks a level by
 /// each request's method, redirect hops included.
@@ -224,6 +224,12 @@ impl Context<'_> {
 }
 
 impl Policy {
+    /// Wait at most `ms` for the page to get quiet after this plan.
+    pub(super) fn settle_within(mut self, ms: u64) -> Self {
+        self.settle.ms = self.settle.ms.min(ms);
+        self
+    }
+
     /// Name what `site` lacked for a request this policy stopped.
     /// `blocked_reply` left the extension's level in the detail.
     pub(super) fn explain_block(&self, mut reply: Value) -> Value {

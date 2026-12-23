@@ -18,12 +18,17 @@ pub const MAX_MAIL_ADDRESS_BYTES: usize = 100;
 /// [`MAX_MAIL_ADDRESS_BYTES`] of printable ASCII with exactly one `@`,
 /// something on both sides of it, and none of the characters that quote,
 /// separate or wrap addresses. An apostrophe is an ordinary character of an
-/// address.
+/// address: people have it in their name.
+///
+/// `*`, `%` and `?` are refused because a search or a script can read them as
+/// a pattern that matches other addresses. `:`, `[` and `]` are refused
+/// because they make a link (`mailto:`), a group or an address literal.
 pub fn valid_mail_address(text: &str) -> bool {
     text.len() <= MAX_MAIL_ADDRESS_BYTES
         && text.bytes().all(|byte| {
             byte.is_ascii_graphic()
                 && !matches!(byte, b'"' | b',' | b';' | b'<' | b'>' | b'(' | b')' | b'\\')
+                && !matches!(byte, b'*' | b'%' | b'?' | b':' | b'[' | b']')
         })
         && text.split_once('@').is_some_and(|(local, domain)| {
             !local.is_empty() && !domain.is_empty() && !domain.contains('@')
@@ -49,9 +54,10 @@ mod tests {
         for valid in [
             "a@b",
             "Ada.Lovelace+notes@Example.com",
-            "x_y-z=!#$%&*/?^`{|}~@example.com",
+            "x_y-z=!#$&/^`{|}~@example.com",
             // People have addresses with an apostrophe in their name.
             "grace.o'neil@example.com",
+            "o'brien@example.com",
             &longest,
         ] {
             assert!(valid_mail_address(valid), "{valid}");
@@ -78,10 +84,22 @@ mod tests {
             "ad\u{e4}@example.com",
             "ada@ex\u{e4}mple.com",
             "ada\u{a0}@example.com",
+            // Patterns that could match other addresses.
+            "*@example.com",
+            "%@example.com",
+            "?@example.com",
+            "ada@*",
+            // A link, a group, a relayed address and an address literal.
+            "mailto:ada@example.com",
+            "team:ada@example.com",
+            "ada%evil.example@example.com",
+            "ada@[192.0.2.1]",
         ] {
             assert!(!valid_mail_address(refused), "{refused:?}");
         }
-        for character in ['"', ',', ';', '<', '>', '(', ')', '\\'] {
+        for character in [
+            '"', ',', ';', '<', '>', '(', ')', '\\', '*', '%', '?', ':', '[', ']',
+        ] {
             for refused in [
                 format!("a{character}b@example.com"),
                 format!("ab@example{character}.com"),

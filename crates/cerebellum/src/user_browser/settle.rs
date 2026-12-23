@@ -47,12 +47,14 @@ pub(super) enum Read {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn readback(
     context: &Context<'_>,
     tab: &str,
     before: &Document,
     once: &InvocationGrant,
     destinations: &BTreeMap<String, InvocationGrant>,
+    acted: Option<&str>,
     settled: bool,
     reply: &mut Value,
 ) -> bool {
@@ -60,7 +62,7 @@ pub(super) async fn readback(
     let purpose = Purpose::Report {
         result_line: input_sent,
     };
-    match read(context, tab, before, once, destinations, purpose).await {
+    match read(context, tab, before, once, destinations, acted, purpose).await {
         Read::NotReady => {
             add_to_reply(reply, None, false, input_sent);
             false
@@ -87,6 +89,7 @@ pub(super) async fn read(
     before: &Document,
     once: &InvocationGrant,
     destinations: &BTreeMap<String, InvocationGrant>,
+    acted: Option<&str>,
     purpose: Purpose,
 ) -> Read {
     let outline = {
@@ -147,6 +150,7 @@ pub(super) async fn read(
         before: outline.filter(|_| comparable),
         navigated: before.committed.loader_id != landed.committed.loader_id,
         input_sent: result_line,
+        acted: acted.map(str::to_owned),
     };
     let read_args = json!({"max_bytes":cerebellum_computer::app_state::render::MAX_DIFF_BYTES});
     READBACK

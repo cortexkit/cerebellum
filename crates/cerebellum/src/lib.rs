@@ -163,8 +163,17 @@ pub mod network;
 mod open_app_history;
 pub mod outlook_guard;
 mod permission_cards;
+mod permission_files;
 mod permission_scope;
 mod permission_setup;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use computer_capability::keyboard_layout::{
+    keyboard_layout_entry, keyboard_layout_from_copy, keyboard_layout_reader,
+};
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use permission_setup::restart::preflight_entry;
 mod permissions;
 mod private_content;
 #[cfg(test)]
@@ -1501,11 +1510,12 @@ async fn watch_scope(planes: Planes, writer: mpsc::Sender<Frame>, key: scope_wat
                 .is_some_and(|answer| answer.status == subc_protocol::scope::ScopeStatus::Live);
             // A higher live epoch may already own the shared bridge alias.
             if !newer_live_epoch && !planes.scopes.is_superseded(&stamp) {
+                use user_browser_bridge::ClaimRelease::SessionEnded;
                 if let Some(route) = planes.user_browser.target().end_session(&key) {
-                    planes.user_browser.goodbye(route);
+                    planes.user_browser.goodbye(route, SessionEnded);
                 }
                 for route in planes.routes.user_browser_head_routes_under_scope(&key) {
-                    planes.user_browser.goodbye(route);
+                    planes.user_browser.goodbye(route, SessionEnded);
                 }
             }
             let mut conversations = planes.scopes.finish(&key);
@@ -1978,7 +1988,9 @@ pub async fn run_entry() -> Result<(), ModuleError> {
         ModuleError::Message("an absolute module data home is required for startup".into())
     })?;
     module_liveness::hold_until_exit(&data_home)?;
-    #[cfg(target_os = "macos")]
+    // Without the review key nothing here sends Mail an event, so keep the
+    // events closed as well.
+    #[cfg(all(target_os = "macos", app_commands_reviewed))]
     cerebellum_macos::apple_mail::open_events_for_module();
     record_private_state_tightening();
     record_engram_catalog_write();
@@ -2077,6 +2089,7 @@ struct ShutdownTeardown(Arc<ShutdownTeardownState>);
 struct ShutdownTeardownState {
     browser_resumes: Arc<browser_held::Tasks>,
     cursor: Option<computer_capability::cursor::Coordinator>,
+    booked_keys: Option<computer_capability::BookedKeys>,
     user_browser: user_browser_bridge::UserBrowserBridge,
     sessions: browser_session::BrowserSessions,
     browser: Option<BrowserConfig>,
@@ -2109,6 +2122,7 @@ impl ShutdownTeardown {
         Self(Arc::new(ShutdownTeardownState {
             browser_resumes: Arc::clone(&planes.browser_resumes),
             cursor,
+            booked_keys: planes_booked_keys(planes),
             user_browser: planes.user_browser.clone(),
             sessions: planes.sessions.clone(),
             browser,
@@ -2156,7 +2170,15 @@ impl ShutdownTeardown {
                     }
                 });
                 let resumes = finished.0.browser_resumes.stop_and_join(resume_deadline);
-                let _ = tokio::join!(browser, resumes);
+                // The last chance to release a key an action left down. It gets
+                // the time that browser operations get to finish.
+                let keys = async {
+                    if let Some(keys) = &finished.0.booked_keys {
+                        keys.release_within(browser_session::SHUTDOWN_IN_FLIGHT_WAIT_MAX)
+                            .await;
+                    }
+                };
+                let _ = tokio::join!(browser, resumes, keys);
                 let grants = Arc::clone(&finished.0.agent_grants);
                 let _ =
                     tokio::task::spawn_blocking(move || grants.retry_cleanup_on_shutdown()).await;
@@ -2479,6 +2501,22 @@ fn planes_cursor(planes: &Planes) -> Option<computer_capability::cursor::Coordin
         planes.computer.as_ref().ok().map(|plane| plane.cursor())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = planes;
+        None
+    }
+}
+
+/// Only on Windows can the module release a key later, when the person may be
+/// using the keyboard, without taking it from under their hand.
+fn planes_booked_keys(planes: &Planes) -> Option<computer_capability::BookedKeys> {
+    #[cfg(windows)]
+    return planes
+        .computer
+        .as_ref()
+        .ok()
+        .map(|plane| plane.booked_keys());
+    #[cfg(not(windows))]
     {
         let _ = planes;
         None
@@ -3447,7 +3485,8 @@ async fn handle_frame(
                 epoch: frame.header.epoch,
             };
             if !planes.user_browser.target().retains_route(closing_route) {
-                planes.user_browser.goodbye(closing_route);
+                let why = user_browser_bridge::ClaimRelease::RouteClosed;
+                planes.user_browser.goodbye(closing_route, why);
             }
             // The route's agent is done with the computer: its badge goes now
             // rather than resting on screen until it idles out.
@@ -4252,6 +4291,8 @@ fn tool_response_frame(
 ) -> Result<Frame, ModuleError> {
     let held = codemode::held(&body);
     let mut body = if held.is_some() {
+        let mut body = body;
+        codemode::word_held_consent(&mut body);
         body
     } else {
         codemode::unsupported(body)
@@ -4476,7 +4517,7 @@ static PRIVATE_STATE_TIGHTEN_FAILURES: std::sync::atomic::AtomicU64 =
 fn record_private_state_tightening() {
     if let Some(home) = cerebellum_core::platform_dirs::data_home() {
         let root = home.join("cortexkit").join("cerebellum");
-        let failures = cerebellum_core::private_fs::tighten_data_tree(&root);
+        let failures = permission_files::start(root);
         PRIVATE_STATE_TIGHTEN_FAILURES
             .fetch_add(failures as u64, std::sync::atomic::Ordering::Relaxed);
     }

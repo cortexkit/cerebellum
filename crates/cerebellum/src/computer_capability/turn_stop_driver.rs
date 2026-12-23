@@ -84,26 +84,27 @@ impl PlatformDriver for Driver {
     ) -> Result<DispatchResult, DriverError> {
         let sequence = &self.sequence;
         use process_event::{post_guarded_event_sequence, SyntheticStep, SyntheticStepRole};
-        assert!(matches!(
-            request.action,
-            SyntheticAction::KeyCombination { .. }
-        ));
-        let steps = [
-            SyntheticStepRole::Press,
-            SyntheticStepRole::Press,
-            SyntheticStepRole::Release,
-            SyntheticStepRole::Release,
-            SyntheticStepRole::SelfContained,
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(event, role)| SyntheticStep { event, role })
-        .collect();
+        let roles = match &request.action {
+            SyntheticAction::KeyCombination { .. } => vec![
+                SyntheticStepRole::Press,
+                SyntheticStepRole::Press,
+                SyntheticStepRole::Release,
+                SyntheticStepRole::Release,
+                SyntheticStepRole::SelfContained,
+            ],
+            typed @ SyntheticAction::TypeText { .. } => typed.step_roles(),
+            other => panic!("unexpected action in scripted driver: {other:?}"),
+        };
+        let steps = roles
+            .into_iter()
+            .enumerate()
+            .map(|(event, role)| SyntheticStep { event, role })
+            .collect();
         let failure = post_guarded_event_sequence(steps, cancelled, |index, event, recovery| {
             if let Some(event) = event {
                 sequence.events.lock().unwrap().push((event, recovery));
             }
-            // Pause between posts, with two keys held. Cancellation must still
+            // Pause after two posts: two keys held, or one character typed. Cancellation must still
             // run the paired recovery releases, but never the remaining step.
             if index == 2 && event.is_none() && !recovery {
                 sequence.posted.notify_one();

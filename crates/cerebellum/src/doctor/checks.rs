@@ -16,6 +16,8 @@ const STORE_UNREADABLE: &str = "store.unreadable";
 const CALENDAR_HELPER_MISSING: &str = "readers.calendar_helper_missing";
 const MAIL_HELPER_MISSING: &str = "readers.mail_helper_missing";
 const PERMISSIONS_OPEN: &str = "data.permissions_open";
+const PERMISSIONS_UNTRUSTED: &str = "data.saved_permissions_untrusted";
+const PERMISSIONS_WERE_OPEN: &str = "data.saved_permissions_were_open";
 const REGISTRY_RELATIVE: &str = "browser/.ck-browser-profile-registry-v1.json";
 const SMALL_STORE_LIMIT: u64 = 8 * 1024 * 1024;
 const FLOOR_LIMIT: u64 = 1024 * 1024;
@@ -63,6 +65,16 @@ const WORDING: &[Wording] = &[
         id: PERMISSIONS_OPEN,
         summary: "Browser and Computer Use's data folder can be read by other accounts on this computer.",
         step: Some("Make the data folder readable only by you."),
+    },
+    Wording {
+        id: PERMISSIONS_UNTRUSTED,
+        summary: "Saved permissions are unavailable. Make sure only your account can change this folder and its files, then restart Browser and Computer Use.",
+        step: None,
+    },
+    Wording {
+        id: PERMISSIONS_WERE_OPEN,
+        summary: "Other accounts on this computer could change saved permissions here. That is closed now. Look through the permissions in Alfonso Desktop, because another account may have changed them.",
+        step: None,
     },
 ];
 
@@ -171,6 +183,22 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
         }
     }
     output.extend(store_finding(doctor, &unreadable));
+
+    if let Some(folder) = crate::permission_files::first_untrusted_folder(&doctor.module_root()) {
+        output.push(diagnosed(
+            PERMISSIONS_UNTRUSTED,
+            Severity::Warning,
+            vec![data_path(folder)],
+        ));
+    }
+
+    if let Some(entry) = crate::permission_files::recently_open(&doctor.module_root()) {
+        output.push(diagnosed(
+            PERMISSIONS_WERE_OPEN,
+            Severity::Warning,
+            vec![data_path(entry)],
+        ));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if cerebellum_core::private_fs::data_tree_permissions_open(&doctor.module_root()) {

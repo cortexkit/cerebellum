@@ -15,6 +15,8 @@ use tokio::{sync::mpsc, time::Instant};
 use crate::{AcceptedBindFacts, RouteSurface};
 
 mod daemon;
+#[cfg(target_os = "macos")]
+pub(crate) mod restart;
 
 /// Switches both the advertisement and the requests to the daemon.
 pub(crate) const SETUP_BACKEND_AVAILABLE: bool = true;
@@ -184,6 +186,10 @@ pub(crate) trait Backend: Send + Sync {
 }
 
 const MAX_LIFETIME_MS: u64 = 5 * 60 * 1000;
+/// How long a feature's guide stays away after one ended without success. An
+/// agent can repeat a refused action as often as it likes, and the person must
+/// not be asked again each time.
+const REST: Duration = Duration::from_secs(60 * 60);
 const PENDING_PER_FEATURE: usize = 4;
 
 struct Live {
@@ -196,11 +202,49 @@ struct Live {
     expires: Instant,
 }
 
+/// A guide that ended while a permission it listed was still missing. The
+/// person let it expire or closed it. The daemon doesn't report closing, and
+/// keeps the request until it expires, so the rest starts at the expiry.
+struct Ended {
+    missing: Vec<Permission>,
+    rest_until: Instant,
+}
+
+/// What a feature's guide did last. Kept in memory only: a restart forgets it.
+#[derive(Default)]
+struct Guide {
+    live: Option<Live>,
+    ended: Option<Ended>,
+}
+
+impl Guide {
+    /// Bring the state up to `now`.
+    fn advance(&mut self, now: Instant) {
+        if let Some(live) = self.live.take_if(|live| live.expires <= now) {
+            // Nothing is missing when the guide succeeded but its withdrawal
+            // did not reach the daemon.
+            self.ended = (!live.missing.is_empty()).then(|| Ended {
+                missing: live.missing,
+                rest_until: live.expires + REST,
+            });
+        }
+        self.ended.take_if(|ended| ended.rest_until <= now);
+    }
+
+    /// These permissions work, so the person did what an ended guide asked.
+    fn end_rest(&mut self, working: &[Permission]) {
+        self.ended.take_if(|ended| {
+            ended.missing.retain(|p| !working.contains(p));
+            ended.missing.is_empty()
+        });
+    }
+}
+
 #[derive(Default)]
 struct Slot {
     running: bool,
     pending: VecDeque<Observation>,
-    live: Option<Live>,
+    guide: Guide,
 }
 
 #[derive(Default)]
@@ -279,54 +323,50 @@ impl Signals {
         // Serialize one feature's show/withdraw calls so a success that arrives
         // while a show is in flight can use the id the daemon returns.
         let slot = &self.slots[feature as usize];
-        let mut live = slot.lock().unwrap().live.take();
+        let mut guide = std::mem::take(&mut slot.lock().unwrap().guide);
         loop {
             let event = {
                 let mut state = slot.lock().unwrap();
                 match state.pending.pop_front() {
                     Some(event) => event,
                     None => {
-                        state.live = live;
+                        state.guide = guide;
                         state.running = false;
                         return;
                     }
                 }
             };
-            if live
-                .as_ref()
-                .is_some_and(|request| request.expires <= Instant::now())
-            {
-                live = None;
-            }
+            guide.advance(Instant::now());
             match event {
                 Observation::Missing(permission) => {
                     let mut missing = Vec::new();
                     let mut already = &[][..];
-                    if let Some(request) = &mut live {
-                        if request.shown.contains(&permission)
-                            && !request.missing.contains(&permission)
-                        {
-                            request.missing.push(permission);
+                    if guide.ended.is_some() {
+                        continue;
+                    }
+                    if let Some(request) = &mut guide.live {
+                        if request.shown.contains(&permission) {
+                            // The open guide already lists it. Asking again
+                            // would reopen a guide that expired while the
+                            // computer slept, which only the daemon notices.
+                            if !request.missing.contains(&permission) {
+                                request.missing.push(permission);
+                            }
+                            continue;
                         }
                         missing.clone_from(&request.missing);
                         already = &request.shown;
                     }
-                    if !missing.contains(&permission) {
-                        missing.push(permission);
-                    }
+                    missing.push(permission);
                     let shown: Vec<_> = feature
                         .permissions()
                         .iter()
                         .copied()
                         .filter(|p| *p == permission || already.contains(p))
                         .collect();
-                    // Ask again even when the guide should still be open: for
-                    // the same permissions the daemon returns the open guide,
-                    // and only it knows whether that expired while the
-                    // computer slept.
                     if let Ok((id, remaining_ms)) = backend.setup_show(feature, shown.clone()).await
                     {
-                        live = Some(Live {
+                        guide.live = Some(Live {
                             id,
                             shown,
                             missing,
@@ -336,12 +376,13 @@ impl Signals {
                     }
                 }
                 Observation::Succeeded(permissions) => {
-                    if let Some(request) = &mut live {
+                    guide.end_rest(&permissions);
+                    if let Some(request) = &mut guide.live {
                         request.missing.retain(|p| !permissions.contains(p));
                         if request.missing.is_empty()
                             && backend.setup_withdraw(request.id.clone()).await.is_ok()
                         {
-                            live = None;
+                            guide.live = None;
                         }
                     }
                 }

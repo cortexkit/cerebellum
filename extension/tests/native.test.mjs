@@ -88,7 +88,7 @@ test("native refused replies hide a popup destination if it leaves custody durin
   const refusal = await waitBody(f.port, "refused", 1);
   assert.equal(refusal.input_dispatched, true);
   assert.deepEqual(JSON.parse(refusal.reason), {
-    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.",
+    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.",
     navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
   });
 });
@@ -105,7 +105,7 @@ test("native refused replies hide a popup destination after it leaves and rejoin
   const send = f.chrome.debugger.sendCommand;
   f.chrome.debugger.sendCommand = async (target, method, params) => {
     if (method === "DOM.focus") {
-      const browserGroup = f.tabs.group.id;
+      const browserGroup = f.tabs.groups.latest().id;
       exposed.groupId = -1;
       f.chrome.tabs.onUpdated.emit(7, { groupId: -1 }, { ...exposed });
       const returned = await f.tabs.join(7, "handed");
@@ -121,7 +121,7 @@ test("native refused replies hide a popup destination after it leaves and rejoin
   const refusal = await waitBody(f.port, "refused", 1);
   assert.equal(refusal.input_dispatched, true);
   assert.deepEqual(JSON.parse(refusal.reason), {
-    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.",
+    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.",
     navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
   });
 });
@@ -138,7 +138,7 @@ test("native refused replies hide a popup destination after a withdrawal seen on
   f.chrome.debugger.sendCommand = (target, method, params) => {
     if (method === "DOM.focus") {
       f.chrome.webNavigation.onErrorOccurred.emit({ tabId: 7, url: "https://private.example/path", error: "net::ERR_BLOCKED_BY_CLIENT" });
-      exposed.groupId = f.tabs.group.id;
+      exposed.groupId = f.tabs.groups.latest().id;
     }
     return send(target, method, params);
   };
@@ -151,7 +151,7 @@ test("native refused replies hide a popup destination after a withdrawal seen on
   const refusal = await waitBody(f.port, "refused", 1);
   assert.equal(refusal.input_dispatched, true);
   assert.deepEqual(JSON.parse(refusal.reason), {
-    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.",
+    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.",
     navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
   });
 });
@@ -197,14 +197,14 @@ for (const rejected of [false, true]) test(`native settle gives no popup details
   assert.equal(refusal.input_dispatched, true);
   if (rejected) {
     assert.deepEqual(JSON.parse(refusal.reason), {
-      reason: "tab_not_in_agent_group", remedy: "hand the tab over using the extension",
+      reason: "tab_not_in_agent_group",
       input_dispatched: true, extension_revision: EXTENSION_REVISION,
     });
     assert.ok(f.tabs.custodyGeneration > custodyBefore, "the rejected poll invalidated custody");
     return;
   }
   assert.deepEqual(JSON.parse(refusal.reason), {
-    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.",
+    reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.",
     navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
   });
 });
@@ -220,7 +220,7 @@ for (const breakInCustody of ["reuse inventory", "group update hint"]) {
     const { interaction_epoch } = await f.fresh();
     const command = { ...f.cdp([{ method: "DOM.focus", params: { backendNodeId: 7 } }]), interaction_epoch, navigation_guard: guardPolicy({ origins: ["https://example.com", "https://private.example"] }) };
     let inventories = 0;
-    const groupId = f.tabs.group.id;
+    const groupId = f.tabs.groups.latest().id;
     if (breakInCustody === "reuse inventory") {
       await f.invoke(1, command);
       const previous = f.agent.popupNavigationRules.active;
@@ -256,7 +256,7 @@ for (const breakInCustody of ["reuse inventory", "group update hint"]) {
     if (breakInCustody === "reuse inventory") assert.equal(inventories, 2, "the reuse probe was followed by a fresh arm");
     assert.equal(refusal.input_dispatched, true);
     assert.deepEqual(JSON.parse(refusal.reason), {
-      reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent.",
+      reason: "navigation_blocked", remedy: "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.",
       navigation_dispatched: false, input_dispatched: true, extension_revision: EXTENSION_REVISION,
     });
   });
@@ -404,7 +404,7 @@ test("Goodbye releases handed claims and keeps the tab grouped", async t => {
   await turn();
   assert.equal(f.chrome.tabData.has(1), true);
   assert.equal(f.chrome.tabData.has(2), true);
-  assert.equal(f.chrome.tabData.get(2).groupId, f.tabs.group.id);
+  assert.equal(f.chrome.tabData.get(2).groupId, f.tabs.groups.latest().id);
   assert.equal(f.tabs.tabs.get(2)?.handle, handle);
   assert.equal(f.agent.claims.size, 0);
 });

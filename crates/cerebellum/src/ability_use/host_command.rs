@@ -86,7 +86,7 @@ impl Outcome {
     fn residual_message(&self) -> bool {
         #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
         if let Self::MailRefused(refusal) = self {
-            return refusal.residual_message;
+            return refusal.residual_message();
         }
         false
     }

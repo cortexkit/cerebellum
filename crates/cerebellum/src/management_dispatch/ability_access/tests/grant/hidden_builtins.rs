@@ -116,6 +116,15 @@ async fn mail_address_review_key_controls_listing_and_lookup_without_touching_ro
     }
 }
 
+/// Were a hidden name open to the catalog, its package could be installed, and
+/// removing that package would delete the saved permissions.
+#[test]
+fn the_names_of_hidden_abilities_never_go_to_the_catalog() {
+    for name in [MAIL_ADDRESS, MAIL_DRAFTS] {
+        assert!(crate::ability_catalog::reconcile::builtin(name), "{name}");
+    }
+}
+
 /// Withdraw `ability` from one of two agents that have it.
 async fn assert_revoke_removes_only_the_named_row(f: &Fixture, ability: &str, kept: GrantRow) {
     let params = json!({"agent_id": AGENT, "ability": ability});

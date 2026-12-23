@@ -16,6 +16,7 @@
 //! would have to ask the person stops the run there instead of waiting with
 //! the application in front.
 
+use super::fronted_menu::{NextMenu, RunMenus};
 use super::*;
 use crate::computer_capability::fronting::{
     absorb_own_front, decide_with_restore_budget, held_input_confirmed, not_fronted_reply,
@@ -25,8 +26,8 @@ use crate::computer_capability::fronting::{
 use crate::terminal_arbiter::{FrontingPurpose, RestoreCell, RestoreDecided};
 use cerebellum_computer::dispatch::{
     not_fronted_reason, run_fronting_press, FrontingBracketHost, FrontingPressHost, FrontingStop,
-    HeartbeatObservation, HeartbeatProbe, PressPlan, PressPreRead, PressRunStop, RestoreClaim,
-    RestoreStatus, SeizeWatcher, SettleEnd, SourcedInputEvent, UnitPosted,
+    HeartbeatObservation, HeartbeatProbe, MenuOpening, PressPlan, PressPreRead, PressRunStop,
+    RestoreClaim, RestoreStatus, SeizeWatcher, SettleEnd, SourcedInputEvent, UnitPosted,
 };
 use cerebellum_computer::platform::{FrontingSession, IdleReading, SequencePostFailure};
 use cerebellum_core::config::AppUse;
@@ -167,9 +168,16 @@ where
     /// One journal per step, each finished only after the restore decision
     /// so its row records how the front ended.
     journals: Vec<ElementJournal<'a, R, T, S>>,
+    /// Starts one more journal, for a press that opens a menu.
+    new_journal: &'a dyn Fn() -> ElementJournal<'a, R, T, S>,
+    /// The journals of the presses that opened a menu, finished with the
+    /// steps' own.
+    menu_journals: Vec<ElementJournal<'a, R, T, S>>,
+    menus: RunMenus,
     held: &'a super::super::held_input::HeldInput,
     cancel: &'a CancelHandle,
     gate: &'a BadgeGate,
+    work: &'a super::super::quarantine::CallWork,
     expand_menus: bool,
     later: Option<LaterSteps>,
     parts: Option<ObligationParts>,
@@ -400,8 +408,71 @@ where
     fn element_enabled(&mut self, step: usize) -> Option<bool> {
         self.source.element_enabled(&self.steps[step].handle)
     }
+    fn open_menu(&mut self, step: usize, level: usize, bound_ms: u64) -> MenuOpening {
+        #[cfg(target_os = "macos")]
+        let _ax = cerebellum_macos::ax_budget::bound_messages_until(
+            Instant::now() + Duration::from_millis(bound_ms),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let _ = bound_ms;
+        let element = &self.steps[step];
+        let (opener, role) = match self.menus.next(step, level, &element.handle) {
+            NextMenu::Press(opener, role) => (opener, role),
+            NextMenu::Stop(opening) => return opening,
+            NextMenu::Stale => {
+                self.press_replies[step] = Some(stale_element_reply());
+                return MenuOpening::Refused;
+            }
+            NextMenu::Blocked(facts) => {
+                let refused =
+                    self.journals[step].refused(journal_role(Some(&facts)), "blocked_menu_item");
+                self.press_replies[step] = Some(match refused {
+                    Ok(()) => blocked_menu_item_reply(facts.title.as_deref()),
+                    Err(()) => audit_unavailable_reply(false),
+                });
+                return MenuOpening::Refused;
+            }
+        };
+        // Opening a menu acts on the application, so like the press it is
+        // journaled before it is sent.
+        let mut journal = (self.new_journal)();
+        let token = match journal.intent(self.grant, &element.element_id, "open_menu", role) {
+            Ok(token) => token,
+            Err(refused) => {
+                self.press_replies[step] = Some(if self.gate.refused_for_end() {
+                    cancelled_before_dispatch_reply()
+                } else {
+                    refused.reply()
+                });
+                self.menu_journals.push(journal);
+                return MenuOpening::Refused;
+            }
+        };
+        let (opening, outcome) = match self.menus.open(&opener) {
+            Ok(()) => (MenuOpening::Asked, "completed"),
+            // An application that is busy showing the menu may answer late.
+            Err(ElementActionError::Indeterminate) => {
+                (MenuOpening::Asked, "dispatch_outcome_unknown")
+            }
+            Err(_) => (MenuOpening::NothingToOpen, "no_press_action"),
+        };
+        let recorded = journal.outcome(token, outcome);
+        self.menu_journals.push(journal);
+        if recorded.is_err() {
+            self.press_replies[step] = Some(audit_unavailable_reply(false));
+            return MenuOpening::Refused;
+        }
+        opening
+    }
+    fn close_menus(&mut self) {
+        self.menus.close(self.person_input_in_settle);
+    }
     fn press(&mut self, step: usize) -> bool {
         let pressed = &self.steps[step];
+        if !self.menus.still_names(step, &pressed.handle) {
+            self.press_replies[step] = Some(stale_element_reply());
+            return false;
+        }
         let baseline = || {
             self.sessions
                 .latest(self.conversation_key, self.grant)
@@ -420,6 +491,9 @@ where
             reply = cancelled_before_dispatch_reply();
         }
         let done = reply["outcome"] == "completed";
+        if done {
+            self.menus.command_ran();
+        }
         self.press_replies[step] = Some(reply);
         done
     }
@@ -440,6 +514,10 @@ where
         // host mutably while the pressed step is held.
         let steps = self.steps;
         let pressed = &steps[step];
+        // A lock ends the settle too: what the hidden interface shows is not
+        // the press's effect. It is not the person's input, though, so only
+        // `acted` says how the settle ended.
+        let work = self.work;
         let mut acted = false;
         let mut effects = std::mem::take(&mut self.journals[step].effects);
         let bound = Duration::from_millis(bound_ms);
@@ -447,7 +525,7 @@ where
         if let Some(mut toggle) = self.journals[step].toggle.take() {
             toggle.confirm(source, grant, &pressed.handle, bound, || {
                 acted = acted || person_acted(self);
-                acted
+                acted || work.screen_locked()
             });
             self.journals[step].toggle = Some(toggle);
         }
@@ -460,7 +538,7 @@ where
             expand_menus,
             PersonWatch::Watched(&mut || {
                 acted = acted || person_acted(self);
-                acted
+                acted || work.screen_locked()
             }),
             Some(PressedElement {
                 element_id: &pressed.element_id,
@@ -485,6 +563,9 @@ where
         // made; either way this run reports it.
         let decided = decide_with_restore_budget(&cell);
         self.decided = Some(decided);
+        // Closing a menu can move the application's focus, which must be over
+        // before the marks below are taken.
+        self.menus.finish_closing();
         // After a settle the person's input ended, the marks read now would
         // include what they did in the application, so they are not taken
         // as what the conversation was shown.
@@ -526,6 +607,19 @@ where
         element_id,
         true,
     )
+}
+
+/// Whether a press that didn't complete may still have reached the
+/// application, by its reply. Saying "not sent" of such a press makes an agent
+/// repeat it, which can send an email twice.
+fn press_may_have_landed(reply: &Value) -> bool {
+    match reply["outcome"].as_str() {
+        Some("dispatch_outcome_unknown") => true,
+        Some("audit_unavailable") => reply["reason"] == "outcome_not_recorded",
+        // The application was asked and answered with an error.
+        Some("no_press_action") => reply["reason"] == "press_refused",
+        _ => false,
+    }
 }
 
 /// The refusal of a batch step that would have had to ask the person while
@@ -645,19 +739,26 @@ where
             if let Some(later) = later.as_mut() {
                 steps.append(&mut later.steps);
             }
-            let mut journals: Vec<_> = steps
-                .iter()
-                .map(|_| {
-                    let mut journal = ElementJournal::new(
-                        audit_thread::token(audit.clone(), gate.clone(), work.dispatch_deadline()),
-                        identity.clone(),
-                        capability,
-                        &grant,
-                    );
-                    journal.hold_refusals();
-                    journal
-                })
-                .collect();
+            // A command that is never pressed ends the run before it: the batch
+            // refuses it at its own step, with the previous application back.
+            if let Some(blocked) = steps.iter().skip(1).position(|step| {
+                source
+                    .element_facts(&step.handle)
+                    .is_ok_and(|facts| is_blocked_menu_item(source.as_ref(), &facts, &step.handle))
+            }) {
+                steps.truncate(blocked + 1);
+            }
+            let new_journal = || {
+                let mut journal = ElementJournal::new(
+                    audit_thread::token(audit.clone(), gate.clone(), work.dispatch_deadline()),
+                    identity.clone(),
+                    capability,
+                    &grant,
+                );
+                journal.hold_refusals();
+                journal
+            };
+            let mut journals: Vec<_> = steps.iter().map(|_| new_journal()).collect();
             let session = parts
                 .as_ref()
                 .and_then(|_| make_driver().fronting_session().ok());
@@ -690,9 +791,13 @@ where
                 steps: &steps,
                 imaged_window,
                 journals,
+                new_journal: &new_journal,
+                menu_journals: Vec::new(),
+                menus: RunMenus::new(source.clone()),
                 held: &held,
                 cancel: &cancel,
                 gate: &gate,
+                work: &work,
                 expand_menus,
                 later,
                 parts: Some(parts),
@@ -720,6 +825,7 @@ where
             let mut report = match run {
                 Ok(report) => report,
                 Err(panic) => {
+                    let _ = catch_unwind(AssertUnwindSafe(|| host.close_menus()));
                     // This accessibility action doesn't post a key or
                     // button down. The owner can still decide the restore.
                     if let Some(cell) = &host.cell {
@@ -734,6 +840,7 @@ where
             };
             let FrontedPressHost {
                 mut journals,
+                mut menu_journals,
                 decided,
                 cell,
                 change,
@@ -837,13 +944,17 @@ where
             // The rows are written now that the restore decision is made, so
             // each records how the front ended.
             let mut journaled = true;
-            for journal in &mut journals {
+            for journal in menu_journals.iter_mut().chain(&mut journals) {
                 journal.set_fronting(fronting.record());
                 journaled &= journal.finish().is_ok();
             }
             if !journaled {
                 if let Some(last) = replies.last_mut() {
-                    *last = audit_unavailable_reply(report.steps_pressed > 0);
+                    // The count holds only presses that completed, so it misses
+                    // one that closed its own window before the application
+                    // answered.
+                    let sent = report.steps_pressed > 0 || press_may_have_landed(last);
+                    *last = audit_unavailable_reply(sent);
                 }
                 if attempted == 1 {
                     line = None;

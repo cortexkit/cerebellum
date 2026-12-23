@@ -1,11 +1,17 @@
 use super::*;
 
+mod replaced_page;
+
 type OnDouble = Box<dyn FnOnce(&mut DoubleState) + Send>;
 type OnRead = Box<dyn FnOnce() + Send>;
 
-/// What the scripted extension does once a click has been released.
+/// What the scripted extension does once a click has been released, or once
+/// the plan with [`AfterClick::step`] has run.
 #[derive(Default)]
 pub(super) struct AfterClick {
+    /// The method or key event of the plan meant here, instead of the plan
+    /// that releases the mouse.
+    step: Option<&'static str>,
     /// Replace the child frame's document. The extension then reports a new
     /// observer baseline in the click's own reply.
     pub(super) child_replaced: bool,
@@ -40,6 +46,24 @@ impl AfterClick {
         }
     }
 
+    fn follows(&self, commands: &[Value]) -> bool {
+        self.step.map_or_else(
+            || releases_mouse(commands),
+            |wanted| {
+                commands
+                    .iter()
+                    .any(|step| step["method"] == wanted || step["params"]["type"] == wanted)
+            },
+        )
+    }
+
+    pub(super) fn refuses(&self, plan: &Value) -> bool {
+        self.refusal.is_some()
+            && plan["commands"]
+                .as_array()
+                .is_some_and(|commands| self.follows(commands))
+    }
+
     pub(super) fn refuse(&self, state: &DoubleState) -> MessageBody {
         MessageBody::Refused {
             reason: stamp_revision(state, json!({"reason":self.refusal})).to_string(),
@@ -52,7 +76,7 @@ impl AfterClick {
         let Some(commands) = plan["commands"].as_array() else {
             return;
         };
-        if releases_mouse(commands) {
+        if state.after_click.follows(commands) {
             if let Some(then) = state.after_click.then.take() {
                 then(state);
             }
@@ -84,7 +108,7 @@ fn without_page() -> Value {
         "browser":"user", "outcome":"outcome_unknown", "reason":"observer_unavailable",
         "input_dispatched":true,
         "remedy":format!(
-            "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next. {}",
+            "The action reached the page and may have worked. Don't repeat it. Take a snapshot to see what happened before you go on. {}",
             observer::unavailable(Some(serde_json::from_value(json!("baseline_changed")).unwrap()))["remedy"].as_str().unwrap()
         ),
         "state_text":"Sent, but not confirmed. Don't repeat the action; read the page again.\n",
@@ -229,20 +253,28 @@ async fn a_click_plan_that_fails_after_sending_reports_what_changed_under_the_sa
     assert_eq!(clicked["outcome"], "ok", "{clicked}");
 }
 
+/// The page went away while text was typed into it. Nothing says how much of
+/// the text it took, so the page that followed is shown, not reported as the
+/// result.
 #[tokio::test]
 async fn a_replaced_top_page_is_read_once() {
     let fixture = Fixture::new();
-    let (tab, _, request) = ready(&fixture).await;
+    let (tab, page, _) = ready(&fixture).await;
     {
+        let tab = tab.clone();
         let mut state = fixture.state.lock().unwrap();
-        state.landing_before_read = Some((1, "https://example.com/next".into()));
-        state.observer_missing_after_click = 1;
+        state.after_click.step = Some("char");
+        state.after_click.refusal = Some("observer_unavailable");
+        state.after_click.then = Some(Box::new(move |state| {
+            state.tabs.get_mut(&tab).unwrap().loader += 1;
+            state.observer_unavailable_reads = 1;
+        }));
     }
-    let (reply, _) = fixture.call(1, request, "deny").await;
+    let typing = json!({"browser":"user","action":"type","tab":tab,"ref":reference(&page,"Message"),"text":"hello"});
+    let (reply, _) = fixture.call(1, typing, "allow_30m").await;
     assert_page(&reply);
     assert_eq!(reply["state_report"], "replacement", "{reply}");
     assert_eq!(main_captures(&fixture), 1);
-    assert_only_reads_followed_the_click(&fixture);
     let (clicked, _) = fixture
         .call(1, click(&tab, &reply, &reference(&reply, "Go")), "deny")
         .await;
@@ -397,24 +429,7 @@ async fn an_unconfirmed_click_near_the_end_of_its_call_is_not_followed_by_a_read
 }
 
 #[tokio::test]
-async fn an_uncovered_landing_adds_none_of_its_content() {
-    // The top page moved to a site this call has no approval for.
-    let fixture = Fixture::new();
-    let (_, _, request) = ready(&fixture).await;
-    {
-        let mut state = fixture.state.lock().unwrap();
-        state.landing_before_read = Some((1, frame_privacy::CHILD_URL.into()));
-        state.observer_missing_after_click = 1;
-    }
-    let (reply, cards) = fixture.call(1, request, "allow_30m").await;
-    assert!(cards.is_empty(), "{cards:?}");
-    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
-    assert!(reply.get("snapshot_id").is_none(), "{reply}");
-    assert!(!reply.to_string().contains("ungranted.example"), "{reply}");
-    assert!(!reply.to_string().contains("button Go"), "{reply}");
-    assert_eq!(main_captures(&fixture), 0);
-    assert_only_reads_followed_the_click(&fixture);
-
+async fn an_uncovered_child_adds_none_of_its_content() {
     // Only the new child document is on such a site: it is masked.
     let fixture = Fixture::new();
     let (_, _, request) = ready(&fixture).await;

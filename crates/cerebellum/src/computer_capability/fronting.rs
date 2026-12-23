@@ -1250,7 +1250,9 @@ impl FrontedDispatchHooks for CellHooks {
     }
 
     fn finished(&mut self, outcome: &BracketOutcome) {
-        #[cfg(windows)]
+        // A bracket that stopped before it asked for a front, because the
+        // person was typing for example, registered no restore. Its reason is
+        // only in the report, and the caller has to be told it.
         {
             let mut state = self.state();
             if state.refusal.is_none() && state.cell.is_none() {
@@ -1449,6 +1451,10 @@ where
                 return reply;
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Some(reply) = super::keystrokes::key_refusal(refusal, bracket, _chord) {
+            return reply;
+        }
         super::keystrokes::dispatch_refusal_reply(refusal, bracket)
     }
 
@@ -1559,7 +1565,7 @@ where
                         if cancel.is_cancelled() {
                             return Err(FrontingStop::Cancelled.into());
                         }
-                        if work.stopped() || !work.process_live(&grant) {
+                        if work.must_end() || !work.process_live(&grant) {
                             return Err(FrontingStop::DispatchGateClosed.into());
                         }
                         if !held_input_confirmed(&held_input) {
@@ -1583,7 +1589,7 @@ where
                     let front = front_one_way(&mut session, &mut estimator, &grant, &mut || {
                         if cancel.is_cancelled() {
                             Some(FrontingStop::Cancelled)
-                        } else if work.stopped() || !work.process_live(&grant) {
+                        } else if work.must_end() || !work.process_live(&grant) {
                             Some(FrontingStop::DispatchGateClosed)
                         } else if launch
                             .as_ref()
@@ -1883,7 +1889,7 @@ where
                 }
             }
         }
-        if work.stopped() {
+        if work.must_end() {
             return Err(FrontingStop::DispatchGateClosed.into());
         }
         let parts = ObligationParts {

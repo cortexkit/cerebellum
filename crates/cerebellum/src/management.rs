@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cerebellum_ability::label::{clean_app_description, clean_app_name};
+use cerebellum_ability::label::{clean_app_name, UNNAMED_APP};
 use cerebellum_computer::app_state::session::AppStateSessions;
 use cerebellum_computer::platform::{ProcessGrant, TargetCandidate, TargetResolution};
 use serde_json::{json, Value};
@@ -187,6 +187,21 @@ pub trait TargetResolver: Send + Sync {
         None
     }
 
+    /// [`Self::display_name`] ready to show: cleaned, and cut if it is long. It
+    /// is the name alone. Facts such as the publisher have lines of their own
+    /// on the card, see [`AppCode::provenance`].
+    fn shown_name(&self, grant: &ProcessGrant) -> Option<String> {
+        self.display_name(grant)
+            .and_then(|name| clean_app_name(&name))
+    }
+
+    /// The names of these applications, by identity, from one reading of what
+    /// runs now. Only an application of which exactly one instance runs has a
+    /// name here. `None` where this platform has no such reading.
+    fn running_names(&self, _identities: &BTreeSet<String>) -> Option<BTreeMap<String, String>> {
+        None
+    }
+
     /// The name the window server lists for the resolved process, where that
     /// is a separate source from [`Self::display_name`]. Read again on every
     /// call. `Ok(None)` where there is no such source, or it lists no window
@@ -297,6 +312,27 @@ impl AppCode for RunningCode {
         self.same_process()?;
         Ok(check == cerebellum_macos::RequirementCheck::Satisfied)
     }
+
+    fn provenance(&self) -> crate::computer_grants::AppProvenance {
+        use cerebellum_computer::platform::apple_signer;
+        let read = || {
+            let pid = self.grant.pid;
+            let satisfies = |requirement: &str| {
+                cerebellum_macos::code_satisfies_requirement(pid, requirement, CODE_SIGNING_BOUND)
+                    .is_ok_and(|check| check == cerebellum_macos::RequirementCheck::Satisfied)
+            };
+            let signature =
+                cerebellum_macos::code_signing_identity(pid, CODE_SIGNING_BOUND).ok()?;
+            let publisher =
+                apple_signer::publisher(signature.leaf_common_name.as_deref(), satisfies)?;
+            // Read last, so that all of the above was about this process.
+            self.same_process().ok().map(|()| publisher)
+        };
+        crate::computer_grants::AppProvenance {
+            publisher: read(),
+            identifier: None,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -334,6 +370,12 @@ impl AppCode for LinuxAppCode {
 
     fn satisfies(&self, designated_requirement: &str) -> Result<bool, AppIdentityUnreadable> {
         Ok(self.prove()?.subject == designated_requirement)
+    }
+
+    fn provenance(&self) -> crate::computer_grants::AppProvenance {
+        self.prove()
+            .map(|app| crate::computer_capability::linux::provenance(&app.subject, Some(&app.path)))
+            .unwrap_or_default()
     }
 }
 
@@ -431,6 +473,13 @@ impl TargetResolver for PlatformResolver {
     }
 
     #[cfg(target_os = "macos")]
+    fn running_names(&self, identities: &BTreeSet<String>) -> Option<BTreeMap<String, String>> {
+        Some(cerebellum_computer::platform::native::running_names(
+            identities,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
     fn listed_name(&self, grant: &ProcessGrant) -> Result<Option<String>, ListedNameUnreadable> {
         cerebellum_computer::platform::native::listed_application_name(grant.pid, self.timeout)
             .map_err(|_| ListedNameUnreadable)
@@ -487,6 +536,19 @@ impl TargetResolver for PlatformResolver {
 
     #[cfg(windows)]
     fn display_name(&self, grant: &ProcessGrant) -> Option<String> {
+        Self::HAS_APP_IDENTITY_READER
+            .then(|| crate::computer_capability::windows_identity::name_to_check(grant))
+            .flatten()
+    }
+
+    #[cfg(windows)]
+    fn running_names(&self, identities: &BTreeSet<String>) -> Option<BTreeMap<String, String>> {
+        Self::HAS_APP_IDENTITY_READER
+            .then(|| crate::computer_capability::windows_identity::running_names(identities))
+    }
+
+    #[cfg(windows)]
+    fn shown_name(&self, grant: &ProcessGrant) -> Option<String> {
         Self::HAS_APP_IDENTITY_READER
             .then(|| crate::computer_capability::windows_identity::consent_name(grant))
             .flatten()
@@ -1121,30 +1183,44 @@ impl ManagementPlane {
 
     /// What the person sees an application called, on approval cards and in
     /// replies: its running name, the name the window server lists when the
-    /// running name shows nothing, or its bundle identity when neither does.
+    /// running name shows nothing, its bundle identity when neither does, or
+    /// [`UNNAMED_APP`] when that shows nothing as well.
     ///
     /// The application chooses its names, so the result is always cleaned to
     /// one visible line. A check that must recognise a name uses
     /// [`Self::names_to_check`] instead.
     pub fn application_name(&self, grant: &ProcessGrant) -> String {
-        let clean = |name: &str| {
-            if cfg!(windows) {
-                // The Windows resolver answers the name together with the
-                // publisher the approval covers, which must not be cut off.
-                clean_app_description(name)
-            } else {
-                clean_app_name(name)
-            }
-        };
         self.resolver
-            .display_name(grant)
-            .and_then(|name| clean(&name))
+            .shown_name(grant)
             .or_else(|| {
                 self.listed_name_to_check(grant)
-                    .and_then(|name| clean(&name))
+                    .and_then(|name| clean_app_name(&name))
             })
-            .or_else(|| clean(&grant.bundle_identity))
-            .unwrap_or_else(|| grant.bundle_identity.clone())
+            .or_else(|| clean_app_name(&grant.bundle_identity))
+            .unwrap_or_else(|| UNNAMED_APP.to_owned())
+    }
+
+    /// The names of these applications for a list that shows many of them, by
+    /// identity. One that doesn't run, or runs several times, has none. This
+    /// may read every running program, so it doesn't belong on a thread that
+    /// answers other calls.
+    pub(crate) fn names_of_running(
+        &self,
+        identities: &BTreeSet<String>,
+    ) -> BTreeMap<String, String> {
+        if let Some(names) = self.resolver.running_names(identities) {
+            return names
+                .into_iter()
+                .filter_map(|(identity, name)| Some((identity, clean_app_name(&name)?)))
+                .collect();
+        }
+        identities
+            .iter()
+            .filter_map(|identity| {
+                let process = self.resolve_process(identity).ok()?;
+                Some((identity.clone(), self.application_name(&process)))
+            })
+            .collect()
     }
 
     /// Every name this process goes by now, exactly as its sources give them,

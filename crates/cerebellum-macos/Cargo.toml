@@ -12,6 +12,7 @@ default = ["computer-use"]
 computer-use = ["dep:block2", "objc2/exception", "dep:objc2-app-kit", "dep:objc2-core-graphics", "objc2-foundation/default", "dep:objc2-screen-capture-kit", "objc2-core-foundation/default"]
 ability-pim = ["dep:block2", "dep:objc2", "dep:objc2-contacts", "dep:objc2-event-kit", "dep:objc2-foundation"]
 ability-fda = ["dep:rusqlite"]
+file-acl = []
 # Exposes permission-skip helpers only when a dependent test target opts in.
 test-support = []
 # Manually started desk probes only; forbidden with a signing-topology revision.

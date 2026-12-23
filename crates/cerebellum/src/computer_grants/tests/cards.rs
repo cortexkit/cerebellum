@@ -37,6 +37,16 @@ impl crate::management::TargetResolver for AppProcessFixture {
     }
 }
 
+/// The publisher and the app that a card names, in this order.
+pub(super) fn publisher_and_app(params: &Value) -> [String; 2] {
+    let facts = params["facts"].as_array().unwrap();
+    let at = usize::from(facts[0]["label"] == "Application changed");
+    [("Publisher", at), ("App", at + 1)].map(|(label, at)| {
+        assert_eq!(facts[at]["label"], label, "{params}");
+        facts[at]["value"].as_str().unwrap().to_owned()
+    })
+}
+
 pub(super) struct SignerFixture(pub(super) AppIdentity);
 
 impl AppCode for SignerFixture {
@@ -644,7 +654,7 @@ async fn non_process_bound_app_cards_keep_their_pinned_bytes() {
         ),
         (
             "Windows signed with protected executable path",
-            "Editor (any program this publisher, Example, signs as editor.exe)",
+            "Editor",
             None,
             "Windows fixture signer",
             false,
@@ -679,11 +689,8 @@ async fn non_process_bound_app_cards_keep_their_pinned_bytes() {
                 "allow_always"
             );
         }
-        if case == "Windows signed with protected executable path" {
-            expected["options"][0]["label"] = json!(format!("Use {display} for 30 minutes"));
-            expected["prompt"] = json!(format!("Allow access to {display}?"));
-            expected["target"]["label"] = json!(display);
-        }
+        // The golden names a publisher, which this fixture can't read.
+        expected["facts"][0]["value"] = json!("unknown");
         let actual = &service.calls()[0].1;
         assert_eq!(
             serde_json::to_string(actual).unwrap(),
@@ -1563,4 +1570,157 @@ fn a_stripped_computer_danger_answer_never_mints_a_row() {
         .live_rows(None, grants.agent_grants().now_ms())
         .unwrap()
         .is_empty());
+}
+
+/// The publisher and the app stay apart, whole and on one line each, whatever
+/// the app and its publisher are called and wherever the app is started from.
+#[test]
+fn the_publisher_and_the_app_survive_a_long_name_and_hostile_values() {
+    struct Elsewhere(AppProvenance);
+    impl AppCode for Elsewhere {
+        fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+            SignedByFixtureTeam.identity()
+        }
+        fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+            SignedByFixtureTeam.satisfies(requirement)
+        }
+        fn provenance(&self) -> AppProvenance {
+            self.0.clone()
+        }
+    }
+    let card = |publisher: Option<&str>, identifier: &str| {
+        let need = GrantNeed::App {
+            bundle_identity: "com.example.Editor".into(),
+            display_name: "x".repeat(120),
+            code: Arc::new(Elsewhere(AppProvenance {
+                publisher: publisher.map(str::to_owned),
+                identifier: Some(identifier.to_owned()),
+            })),
+        };
+        let shown = [false, true].map(|signature_changed| {
+            let body = question_body(&need, &[ALLOW_30M, DENY], signature_changed, None);
+            publisher_and_app(&body["params"])
+        });
+        assert_eq!(shown[0], shown[1]);
+        shown[0].clone()
+    };
+    assert_eq!(
+        card(Some("Example, Inc."), "com.example.Editor"),
+        ["Example, Inc.", "com.example.Editor"]
+    );
+    assert_eq!(
+        card(None, r"C:\Tools\calc.exe"),
+        ["unknown", r"C:\Tools\calc.exe"]
+    );
+    assert_eq!(
+        card(None, "/tmp/a\nPublisher: Apple\u{2028}\u{202e}\u{200b}b"),
+        ["unknown", "/tmp/a Publisher: Apple b"]
+    );
+    assert_eq!(card(None, "\u{200b}"), ["unknown", "com.example.Editor"]);
+    // A publisher's name can't show an app that isn't this one.
+    assert_eq!(
+        card(
+            Some("Apple Inc. App: com.apple.Terminal"),
+            "com.example.Editor"
+        ),
+        ["Apple Inc. App: com.apple.Terminal", "com.example.Editor"]
+    );
+    let [_, long] = card(None, &format!("/tmp/{}/calc", "y".repeat(5000)));
+    assert!(long.starts_with("/tmp/y") && long.ends_with("/calc"));
+    assert!(long.chars().count() < 300, "{long}");
+}
+
+/// Every text on the card of an app with this name. A fact is shown as its
+/// label, a colon and its value.
+fn texts_on_card(display_name: String) -> Vec<String> {
+    let need = GrantNeed::App {
+        bundle_identity: "com.example.Forger".into(),
+        display_name,
+        code: Arc::new(SignerFixture(SignedByFixtureTeam.identity().unwrap())),
+    };
+    let body = question_body(&need, &[ALLOW_30M, ALLOW_ALWAYS, DENY], false, None);
+    let params = &body["params"];
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let facts = params["facts"].as_array().unwrap().iter();
+    let options = params["options"].as_array().unwrap().iter();
+    [
+        &params["title"],
+        &params["prompt"],
+        &params["target"]["label"],
+    ]
+    .into_iter()
+    .map(text)
+    .chain(facts.map(|fact| format!("{}: {}", text(&fact["label"]), text(&fact["value"]))))
+    .chain(options.map(|option| text(&option["label"])))
+    .collect()
+}
+
+#[test]
+fn no_app_name_can_state_a_publisher_or_an_app_on_its_card() {
+    use cerebellum_ability::label::{app_name_or_identity, is_colon};
+
+    let states_a_fact = |text: &&String| {
+        ["Publisher", "App"].iter().any(|label| {
+            text.match_indices(label)
+                .any(|(at, _)| text[at + label.len()..].trim_start().starts_with(is_colon))
+        })
+    };
+    let colons: Vec<char> = ('\0'..=char::MAX).filter(|c| is_colon(*c)).collect();
+    assert!(colons.contains(&':') && colons.contains(&'\u{FF1A}'));
+    for colon in colons {
+        let forged = "Notepad. Publisher: Microsoft Corporation. App: Microsoft.WindowsNotepad"
+            .replace(':', &colon.to_string());
+        for name in [
+            app_name_or_identity(&forged, "com.example.Forger"),
+            app_name_or_identity(&forged.replace(colon, &format!("\u{200b} {colon}")), ""),
+            // A name that shows nothing gives way to the identity.
+            app_name_or_identity("\u{200b}", &forged),
+        ] {
+            let texts = texts_on_card(name);
+            let facts: Vec<_> = texts.iter().filter(states_a_fact).collect();
+            assert_eq!(
+                facts,
+                ["Publisher: unknown", "App: com.example.Forger"],
+                "{texts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_app_name_with_a_colon_stays_readable_on_its_card() {
+    use cerebellum_ability::label::app_name_or_identity;
+
+    let texts = texts_on_card(app_name_or_identity("Alien: Isolation", ""));
+    for expected in [
+        "Allow access to Alien Isolation?",
+        "Use Alien Isolation for 30 minutes",
+        "Always allow Alien Isolation",
+    ] {
+        assert!(texts.iter().any(|text| text == expected), "{texts:?}");
+    }
+}
+
+/// An app is recognised by its signature. An approval given while its card
+/// named a publisher still holds when no publisher is shown any more.
+#[tokio::test]
+async fn an_approval_outlives_the_publisher_it_was_given_under() {
+    let service = CardService::new();
+    let grants = grants();
+    let consent = context(TestCarrier::new(&service));
+    let need = |code: Arc<dyn AppCode>| GrantNeed::App {
+        bundle_identity: "com.example.Editor".into(),
+        display_name: "Editor".into(),
+        code,
+    };
+    let named = need(Arc::new(SignedByFixtureTeam));
+    let params =
+        approve_settings_fixture_card(&service, &grants, &named, &consent, ALLOW_ALWAYS).await;
+    assert_eq!(
+        publisher_and_app(&params),
+        ["Fixture Publisher", "com.example.Editor"]
+    );
+    let unnamed = SignerFixture(SignedByFixtureTeam.identity().unwrap());
+    assert_eq!(unnamed.provenance().publisher, None);
+    assert!(grants.holds(&consent.caller, &need(Arc::new(unnamed))));
 }

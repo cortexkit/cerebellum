@@ -3,7 +3,7 @@
 //! Mail events are closed in every process until its program opens them, and a
 //! build that contains tests can't open them for the module. These scans keep
 //! it that way: one place sends events, it checks first, and only the module's
-//! production entry and the attended desk check open them. Every other known way
+//! production entry and the two attended desk programs open them. Every other known way
 //! to script an application is refused by name, outside an exact list. They read
 //! source, so they run on every host.
 
@@ -25,6 +25,7 @@ const SEAM: &str = "crates/cerebellum-macos/src/apple_mail/mod.rs";
 const ENTRY: &str = "crates/cerebellum/src/lib.rs";
 const BINARY: &str = "crates/cerebellum/src/main.rs";
 const DESK_CHECK: &str = "crates/cerebellum/src/ability_use/host_command/mail/desk.rs";
+const INBOX_PROBE: &str = "crates/cerebellum/examples/mail_inbox_probe/run.rs";
 
 /// These tests call the module's opener to show that it does nothing.
 const OPENER_TESTS: &[&str] = &[
@@ -239,7 +240,7 @@ fn nothing_else_uses_another_way_to_script_an_application() {
 }
 
 #[test]
-fn only_the_production_entry_and_the_attended_check_open_mail_events() {
+fn only_the_production_entry_and_the_attended_programs_open_mail_events() {
     assert_eq!(users("open_events"), [SEAM, SENDER]);
 
     let mut module = users("open_events_for_module");
@@ -249,13 +250,33 @@ fn only_the_production_entry_and_the_attended_check_open_mail_events() {
     // Without this call Mail would not work in a release.
     let production = function_body(&entry, "pub async fn run_entry()");
     assert!(production.contains("open_events_for_module();"));
+    // A build without the review key must not even compile the call.
+    let source = std::fs::read_to_string(workspace().join(ENTRY)).expect("read source");
+    assert!(source.contains(
+        "#[cfg(all(target_os = \"macos\", app_commands_reviewed))]\n    \
+         cerebellum_macos::apple_mail::open_events_for_module();"
+    ));
     assert_eq!(
         entry.matches("open_events_for_module").count(),
         1,
         "the entry tests use must leave Mail events closed"
     );
 
-    assert_eq!(users("open_events_for_attended_check"), [SEAM, DESK_CHECK]);
+    assert_eq!(
+        users("open_events_for_attended_check"),
+        [SEAM, INBOX_PROBE, DESK_CHECK]
+    );
+    // The speed probe reads whatever account Mail has, so it must refuse the
+    // operator's own computer before it can send anything.
+    let probe = code(INBOX_PROBE);
+    let machine = probe.find("if !virtual_machine()").expect("the VM check");
+    let approved = probe
+        .find("if !mail_desk::attended_run_ready()")
+        .expect("the approval check");
+    let opened = probe
+        .find("open_events_for_attended_check()")
+        .expect("the opener");
+    assert!(machine < opened && approved < opened);
 }
 
 /// The compiler does the check. Linux never compiles it, so this only makes

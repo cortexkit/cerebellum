@@ -36,6 +36,10 @@ pub(crate) fn refusal_text(code: &str) -> Option<RefusalText> {
             "Browser and Computer Use couldn't load this ability's module.",
             "Install a fixed version from the Catalog page, or use another ability.",
         ),
+        "ability_deadline" => (
+            "The ability ran out of time.",
+            "Try again with less work in one call or a longer call timeout.",
+        ),
         _ => return None,
     };
     Some(RefusalText { message, remedy })

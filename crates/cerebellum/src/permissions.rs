@@ -1,6 +1,9 @@
 //! Operator inventory is a projection of enforcement's rows, never a second
 //! grant store. Revoking a row wakes the work bound to that exact id.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use serde_json::{json, Value};
 
 use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
@@ -8,7 +11,7 @@ use crate::authorization::{HazardClass, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIB
 use crate::email_rules;
 use crate::management::website_offer::{access_name, exact_site_label};
 use crate::website_access::WebsiteAccessOffer;
-use crate::{management, AcceptedBindFacts, Frame, ModuleError, Planes};
+use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
 pub(crate) const CAPABILITY: &str = "permissions/v1";
 pub(crate) const LIST: &str = "permissions.list";
@@ -248,15 +251,33 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
         .list_for_permissions(agent)
         .await
         .map_err(|_| StoreError::EmailRules)?;
-    let mut grants: Vec<_> = rows
-        .iter()
-        .map(|row| describe(row, &planes.management))
-        .collect();
+    let names = app_names(planes, &rows).await;
+    let mut grants: Vec<_> = rows.iter().map(|row| describe(row, &names)).collect();
     grants.extend(rules.iter().map(describe_email_rule));
     #[cfg(takeover_timed_approval_reviewed)]
     grants.extend(timed_takeover_rows(planes, agent));
     grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     Ok(json!({"grants": grants}))
+}
+
+/// The names of the applications that these rows name, by identity. The apps
+/// read this list again and again while their Permissions page is open, so it
+/// looks once for all rows, and away from the threads that answer calls.
+async fn app_names(planes: &Planes, rows: &[AgentGrant]) -> BTreeMap<String, String> {
+    let identities: BTreeSet<_> = rows
+        .iter()
+        .filter_map(|row| match &row.subject {
+            GrantSubject::App(identity) => Some(identity.clone()),
+            _ => None,
+        })
+        .collect();
+    if identities.is_empty() {
+        return BTreeMap::new();
+    }
+    let management = Arc::clone(&planes.management);
+    tokio::task::spawn_blocking(move || management.names_of_running(&identities))
+        .await
+        .unwrap_or_default()
 }
 
 /// The subject and scope labels of an email rule row.
@@ -394,7 +415,7 @@ fn timed_takeover_rows(planes: &Planes, agent: Option<&str>) -> Vec<Value> {
 
 #[cfg(takeover_timed_approval_reviewed)]
 fn timed_target_ended(
-    management: &management::ManagementPlane,
+    management: &crate::management::ManagementPlane,
     target: &cerebellum_computer::platform::ProcessGrant,
 ) -> bool {
     if let Some(current) = management.process_for_pid(target.pid) {
@@ -464,7 +485,7 @@ fn describe_holder(holder: &GrantHolder) -> Value {
     }
 }
 
-fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value {
+fn describe(row: &AgentGrant, app_names: &BTreeMap<String, String>) -> Value {
     let holder = describe_holder(&row.holder);
     let browser = if row.browser_target == Some(BrowserTarget::UserBrowser) {
         "the person's Chrome"
@@ -476,10 +497,7 @@ fn describe(row: &AgentGrant, management: &management::ManagementPlane) -> Value
             // Grants store the app's public identity, not a display name. Use
             // its running name when available; otherwise keep that identity so
             // stopped or unreadable apps remain recognisable and revocable.
-            let name = management
-                .resolve_process(bundle)
-                .map(|process| management.application_name(&process))
-                .unwrap_or_else(|_| bundle.clone());
+            let name = app_names.get(bundle).unwrap_or(bundle).clone();
             ("app", name.clone(), format!("the app {name}"))
         }
         GrantSubject::WholeComputer => (

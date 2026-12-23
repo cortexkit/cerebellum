@@ -57,10 +57,16 @@ struct Attempt {
     clear_attempted: bool,
     /// The approvals this call acts under, once it holds all of them.
     access: Option<Access>,
+    /// The ref of the element that gets the input, where it has one. The page
+    /// report lists the changes around it first.
+    acted: Option<String>,
     /// The page went quiet after the last input plan.
     settled: bool,
-    /// The input replaced the top page with one that has no observer yet.
+    /// The input replaced the top page, whose observer did not come in time.
     page_replaced: bool,
+    /// When the look for a replaced page began. An unconfirmed reply reads the
+    /// page in what is left of that time, so that it doesn't come later.
+    looked_since: Option<tokio::time::Instant>,
 }
 
 struct Access {
@@ -91,6 +97,7 @@ pub(super) async fn input(
 ) -> Result<Value, Value> {
     let mut attempt = Attempt::default();
     let result = input_inner(context, tab, action, args, current, &mut attempt).await;
+    focus_hold::release(context, tab).await;
     let reply = match result {
         Ok(reply) => return Ok(reply),
         Err(reply) => reply,
@@ -116,6 +123,8 @@ pub(super) async fn input(
                 current,
                 &access.once,
                 &access.destinations,
+                attempt.acted.as_deref(),
+                attempt.looked_since,
             ))
             .await
         }
@@ -210,6 +219,42 @@ fn word_failure(action: &str, mut reply: Value, attempt: &Attempt) -> Unconfirme
     }
 }
 
+/// How long the page may take to get quiet after it gets focus. It is short
+/// because it delays every click; a page that is still changing then gets the
+/// one second try.
+const FOCUS_SETTLE_MS: u64 = 2_000;
+
+/// Give a background page focus before anything on it is located, and let it
+/// react. Its reaction can replace the element that the action is for. With
+/// `keep`, the page keeps the focus for the following plans of this call.
+pub(super) async fn give_focus(
+    context: &Context<'_>,
+    tab: &str,
+    snapshot: &Snapshot,
+    frame: &FrameDocument,
+    policy: navigation_guard::Policy,
+    keep: bool,
+) -> Result<(), Value> {
+    input_document(context, tab, snapshot, false).await?;
+    let policy = if keep {
+        focus_hold::begin();
+        policy.settle_within(FOCUS_SETTLE_MS)
+    } else {
+        policy
+    };
+    // The extension also waits for this document's first paint on a
+    // focus-only plan.
+    context
+        .cdp_with_navigation_policy(
+            tab,
+            Some(snapshot.interaction),
+            scope_commands(frame, vec![focus_emulation()]),
+            Some(&policy),
+        )
+        .await?;
+    Ok(())
+}
+
 async fn input_inner(
     context: &Context<'_>,
     tab: &str,
@@ -228,8 +273,10 @@ async fn input_inner(
     if snapshot.document != current.committed || snapshot.interaction != current.interaction {
         return Err(read_again(false));
     }
+    let mut verified_extension = None;
     let (mut identity, frame, position) = if action == "click_point" {
-        revision::require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
+        verified_extension =
+            Some(revision::require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?);
         let image = snapshot
             .image
             .as_ref()
@@ -377,19 +424,25 @@ async fn input_inner(
         snapshot.interaction,
         "input.classify_flattened_document",
     )?;
-    let sign_in_control = match action {
-        "click" => snapshot
-            .refs
-            .get(args["ref"].as_str().unwrap())
-            .and_then(|shown| shown.role_name.as_ref())
-            .is_some_and(prompts::sign_in_control),
-        "click_point" => observed.results[1]["nodes"]
+    let role_name = if action == "click_point" {
+        observed.results[1]["nodes"]
             .as_array()
             .and_then(|nodes| typing::role_name(nodes, classification.activation_backend_node_id))
-            .as_ref()
-            .is_some_and(prompts::sign_in_control),
-        _ => false,
+    } else {
+        args["ref"]
+            .as_str()
+            .and_then(|reference| snapshot.refs.get(reference))
+            .and_then(|shown| shown.role_name.clone())
     };
+    attempt.acted = args["ref"].as_str().map(str::to_owned).or_else(|| {
+        // A point can hit the text inside a control, so name the control.
+        context
+            .target()
+            .prior_refs(&snapshot)
+            .name(&frame, classification.activation_backend_node_id)
+            .cloned()
+    });
+    let sign_in_control = !keyboard && role_name.as_ref().is_some_and(prompts::sign_in_control);
     let click_destination = (!keyboard)
         .then(|| {
             crate::browser::navigation::click_destination(dom_object, &classification, &frame.url)
@@ -658,107 +711,162 @@ async fn input_inner(
                 classification.effective_input_type.as_deref(),
                 Some("number" | "email")
             ));
-    if keyboard {
+    let extension = if keyboard {
         let required = if action == "type" && args["clear_first"] == true {
             revision::TYPE_CLEAR_MIN_REVISION
         } else {
             revision::PAINT_INPUT_MIN_REVISION
         };
-        revision::require_revision(context, required).await?;
-    } else if action == "click" && physical_input {
-        revision::require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?;
-    }
-    if physical_input {
-        input_document(context, tab, &snapshot, false).await?;
-        // The extension waits for this document's first paint on a focus-only
-        // plan. Measure and verify the target after the wait, not before it.
-        context
-            .cdp_with_navigation_policy(
-                tab,
-                Some(snapshot.interaction),
-                scope_commands(&frame, vec![focus_emulation()]),
-                Some(&policy()),
-            )
-            .await?;
-    }
-    let position = if keyboard || native_option {
-        None
-    } else if position.is_some() {
-        position
+        revision::require_revision(context, required).await?
+    } else if native_option {
+        0
+    } else if let Some(found) = verified_extension {
+        found
     } else {
+        revision::require_revision(context, revision::VERIFIED_CLICK_MIN_REVISION).await?
+    };
+    // Native selection sends the page no focus, so it needs none of this. An
+    // extension without holds gives focus with every plan anyway, so there it
+    // only comes first where the paint wait needs it.
+    let holds = !native_option && extension >= revision::FOCUS_HOLD_MIN_REVISION;
+    let anchor = if action == "click_point" {
+        classification.activation_backend_node_id
+    } else {
+        identity.backend_node_id
+    };
+    let mut second_try = replacement::SecondTry {
+        context,
+        tab,
+        snapshot: &snapshot,
+        original: replacement::Original::new(
+            dom_object,
+            anchor,
+            &frame,
+            &classification,
+            role_name,
+            click_destination.as_deref(),
+        ),
+        allowed: !native_option,
+        used: false,
+    };
+    if physical_input || holds {
+        give_focus(context, tab, &snapshot, &frame, policy(), holds).await?;
+    }
+    // The focus to give again before the second try, if the page has lost it.
+    let focus_again = || (holds && !focus_hold::held()).then(|| (&frame, policy()));
+    let by_ref = !keyboard && !native_option && position.is_none();
+    let mut position = position;
+    let mut label = None;
+    if by_ref {
         let checkable = matches!(
             classification.effective_input_type.as_deref(),
             Some("checkbox" | "radio")
         );
-        let backend = identity.backend_node_id;
-        let label = checkable
-            .then(|| crate::browser::navigation::checkable_label_from_capture(dom_object, backend))
+        label = checkable
+            .then(|| {
+                crate::browser::navigation::checkable_label_from_capture(
+                    dom_object,
+                    identity.backend_node_id,
+                )
+            })
             .flatten();
-        let measure =
-            |backend| ref_click_position(context, tab, &snapshot, &frame, backend, policy());
-        if let Some(label) = label {
-            // Measure the label, but keep the input's identity and authorization.
-            // The final hit must still classify to that same control.
-            match measure(label).await {
-                Ok(position) => Some(position),
-                Err(reply)
-                    if reply["reason"] == "no_geometry"
-                        || reply["detail"]["message"] == "Could not compute content quads." =>
-                {
-                    Some(measure(backend).await?)
+        let measure = |backend, label| {
+            click_position(context, tab, &snapshot, &frame, backend, label, &policy)
+        };
+        position = Some(match measure(identity.backend_node_id, label).await {
+            Ok(position) => position,
+            Err(reply) => {
+                if let Some(found) = second_try.after(reply, focus_again()).await? {
+                    identity = found.identity;
+                    classification = found.classification;
+                    label = found.label;
                 }
-                Err(reply) => return Err(reply),
+                measure(identity.backend_node_id, label)
+                    .await
+                    .map_err(|reply| second_try.explain_if_missing(reply))?
             }
-        } else {
-            Some(measure(backend).await?)
-        }
-    };
-    let mut steps = Vec::new();
-    if native_option {
-        steps.push(command(
-            NATIVE_SELECT_METHOD,
-            json!({"backendNodeId":identity.backend_node_id}),
-        ));
-    } else if keyboard {
-        steps.push(command(
-            "DOM.focus",
-            json!({"backendNodeId":identity.backend_node_id}),
-        ));
-        if let Some(key) = key {
-            for down in [true, false] {
-                steps.push(command("Input.dispatchKeyEvent", key.event(down)));
-            }
-        } else {
-            if args["clear_first"] == true {
-                steps.push(command(typing::TYPE_CLEAR_STATE_METHOD, json!({})));
+        });
+    }
+    let build_steps = |identity: &BackendNodeIdentity, position: Option<(f64, f64)>| {
+        let mut steps = Vec::new();
+        if native_option {
+            steps.push(command(
+                NATIVE_SELECT_METHOD,
+                json!({"backendNodeId":identity.backend_node_id}),
+            ));
+        } else if keyboard {
+            steps.push(command(
+                "DOM.focus",
+                json!({"backendNodeId":identity.backend_node_id}),
+            ));
+            if let Some(key) = key {
+                for down in [true, false] {
+                    steps.push(command("Input.dispatchKeyEvent", key.event(down)));
+                }
             } else {
+                if args["clear_first"] == true {
+                    steps.push(command(typing::TYPE_CLEAR_STATE_METHOD, json!({})));
+                } else {
+                    steps.push(command(
+                        "Runtime.callFunctionOn",
+                        json!({"functionDeclaration":functions::APPEND_CARET,"returnByValue":true}),
+                    ));
+                }
+                append_typing_steps(
+                    &mut steps,
+                    args["text"].as_str().expect("validated type text"),
+                );
+            }
+        } else {
+            let (x, y) = position.expect("a click has a position");
+            for event in ["mousePressed", "mouseReleased"] {
                 steps.push(command(
-                    "Runtime.callFunctionOn",
-                    json!({"functionDeclaration":functions::APPEND_CARET,"returnByValue":true}),
+                    "Input.dispatchMouseEvent",
+                    json!({"type":event,"x":x,"y":y,"button":"left","clickCount":1}),
                 ));
             }
-            append_typing_steps(
-                &mut steps,
-                args["text"].as_str().expect("validated type text"),
-            );
         }
-    } else {
-        let (x, y) = position.unwrap();
-        for event in ["mousePressed", "mouseReleased"] {
-            steps.push(command(
-                "Input.dispatchMouseEvent",
-                json!({"type":event,"x":x,"y":y,"button":"left","clickCount":1}),
-            ));
-        }
-    }
+        steps.into_iter().peekable()
+    };
     let mut dispatched = false;
     let mut popup = false;
     let mut download = None;
     let mut after_focus = false;
     let mut selected = None;
     let mut clear_kind = None;
-    let mut steps = steps.into_iter().peekable();
-    while let Some(mut step) = steps.next() {
+    let mut replaced_during_plan = None;
+    let mut steps = build_steps(&identity, position);
+    let mut failed: Option<Value> = None;
+    loop {
+        if let Some(reply) = failed.take() {
+            // Nothing was sent yet. If the page replaced the element, go
+            // through every check again with the new one.
+            let found = second_try.after(reply, focus_again()).await?;
+            if let Some(found) = found {
+                identity = found.identity;
+                classification = found.classification;
+                label = found.label;
+            }
+            if by_ref {
+                position = Some(
+                    click_position(
+                        context,
+                        tab,
+                        &snapshot,
+                        &frame,
+                        identity.backend_node_id,
+                        label,
+                        &policy,
+                    )
+                    .await
+                    .map_err(|reply| second_try.explain_if_missing(reply))?,
+                );
+            }
+            steps = build_steps(&identity, position);
+        }
+        let Some(mut step) = steps.next() else {
+            break;
+        };
         let just_focused = std::mem::take(&mut after_focus);
         if !context.granted_with_peer(&input_origin, severity, &hazards, Some(once), peer)
             || destinations.iter().flatten().any(|destination| {
@@ -791,6 +899,10 @@ async fn input_inner(
         )
         .await;
         if let Err(reply) = verification {
+            if !dispatched {
+                failed = Some(reply);
+                continue;
+            }
             if !just_focused || key.is_some() {
                 return Err(prior_input(reply, dispatched));
             }
@@ -817,7 +929,7 @@ async fn input_inner(
             .map_err(|reply| prior_input(reply, dispatched))?;
         }
         if let Some((x, y)) = position {
-            step["params"]["clickTarget"] = verify_click_position(
+            let hit = verify_click_position(
                 context,
                 tab,
                 &snapshot,
@@ -826,8 +938,15 @@ async fn input_inner(
                 (&classification, click_destination.as_deref()),
                 (x, y),
             )
-            .await
-            .map_err(|reply| prior_input(reply, dispatched))?;
+            .await;
+            match hit {
+                Ok(target) => step["params"]["clickTarget"] = target,
+                Err(reply) if !dispatched => {
+                    failed = Some(reply);
+                    continue;
+                }
+                Err(reply) => return Err(prior_input(reply, dispatched)),
+            }
         }
         let clears = step["method"] == typing::TYPE_CLEAR_STATE_METHOD;
         let mut commands = if native_option {
@@ -933,6 +1052,19 @@ async fn input_inner(
         let inserts_text = commands
             .iter()
             .any(|command| typing_command_width(command) > 0);
+        // A click or key press goes out in one plan, which has no result to
+        // lose. A refused plan of typing or of a selection leaves open how
+        // much text went in or which option was taken.
+        let sends_click_or_key = action != "type"
+            && commands.iter().any(|command| {
+                matches!(
+                    command["params"]["type"].as_str(),
+                    Some("mousePressed" | "keyDown")
+                )
+            });
+        if steps.peek().is_none() {
+            focus_hold::end_after_next_plan();
+        }
         let outcome = context
             .cdp_with_navigation_policy(
                 tab,
@@ -981,7 +1113,7 @@ async fn input_inner(
                                 "browser":"user",
                                 "outcome":"outcome_unknown",
                                 "input_dispatched":true,
-                                "remedy":"Selection was attempted but could not be confirmed. Don't repeat it; read the page again."
+                                "remedy":"The option was chosen, but it couldn't be confirmed. Don't repeat it. Take a snapshot to see what is selected."
                             }));
                         }
                         None => return Err(prior_input(refusal("runtime_exception"), true)),
@@ -992,6 +1124,35 @@ async fn input_inner(
                 after_focus = is_focus;
                 popup |= result.popup;
                 download = result.download.or(download);
+            }
+            // Only the extension's last check or a missing node stopped it.
+            Err(reply) if !dispatched && reply["input_dispatched"] == false => {
+                failed = Some(reply);
+            }
+            // The extension ends a plan by checking the observer that saw its
+            // start. A page that was replaced no longer has that observer, so
+            // a click or key that loads another page before the plan ends is
+            // refused here although it was sent.
+            Err(reply)
+                if sends_click_or_key
+                    && reply["reason"] == "observer_unavailable"
+                    && reply["input_dispatched"] == true =>
+            {
+                attempt.looked_since = Some(tokio::time::Instant::now());
+                let landed = Box::pin(landing::replaced(
+                    context,
+                    tab,
+                    current,
+                    &frame.frame_id,
+                    landing::Seen::Nothing,
+                ))
+                .await;
+                if landed.is_none() {
+                    return Err(prior_input(reply, dispatched));
+                }
+                replaced_during_plan = landed;
+                dispatched = true;
+                break;
             }
             Err(mut reply) => {
                 if clears
@@ -1020,17 +1181,43 @@ async fn input_inner(
             }
         }
     }
-    let landed = context.document(tab).await.map_err(|mut reply| {
-        if dispatched {
-            reply["input_dispatched"] = json!(true);
+    let landed = match replaced_during_plan {
+        Some(landed) => landed,
+        None => {
+            let landed = context.document(tab).await.map_err(|mut reply| {
+                if dispatched {
+                    reply["input_dispatched"] = json!(true);
+                }
+                reply
+            })?;
+            match landed.check_observer(None) {
+                Ok(()) => landed,
+                Err(refusal) => {
+                    let replaced =
+                        dispatched && landed.committed.loader_id != current.committed.loader_id;
+                    // An error page never gets an observer.
+                    let observed = if replaced && landed.error_page.is_none() {
+                        attempt.looked_since = Some(tokio::time::Instant::now());
+                        Box::pin(landing::replaced(
+                            context,
+                            tab,
+                            current,
+                            &frame.frame_id,
+                            landing::Seen::Unobserved,
+                        ))
+                        .await
+                    } else {
+                        None
+                    };
+                    let Some(observed) = observed else {
+                        attempt.page_replaced = replaced;
+                        return Err(prior_input(refusal, dispatched));
+                    };
+                    observed
+                }
+            }
         }
-        reply
-    })?;
-    if let Err(refusal) = landed.check_observer(None) {
-        attempt.page_replaced =
-            dispatched && landed.committed.loader_id != current.committed.loader_id;
-        return Err(prior_input(refusal, dispatched));
-    }
+    };
     let landing_allowed = |origin: &str, peer| {
         context.granted_with_peer(
             origin,
@@ -1120,6 +1307,7 @@ async fn input_inner(
             current,
             once,
             destination_grants,
+            attempt.acted.as_deref(),
             attempt.settled,
             &mut reply,
         ))
@@ -1146,6 +1334,33 @@ pub(super) fn focus_emulation() -> Value {
         "Emulation.setFocusEmulationEnabled",
         json!({"enabled":true}),
     )
+}
+
+/// Where to click `backend`, or its `label` if the control itself is hidden.
+async fn click_position(
+    context: &Context<'_>,
+    tab: &str,
+    snapshot: &Snapshot,
+    frame: &FrameDocument,
+    backend: u64,
+    label: Option<u64>,
+    policy: &impl Fn() -> navigation_guard::Policy,
+) -> Result<(f64, f64), Value> {
+    let measure = |backend| ref_click_position(context, tab, snapshot, frame, backend, policy());
+    let Some(label) = label else {
+        return measure(backend).await;
+    };
+    // Measure the label, but keep the input's identity and authorization.
+    // The final hit must still classify to that same control.
+    match measure(label).await {
+        Err(reply)
+            if reply["reason"] == "no_geometry"
+                || reply["detail"]["message"] == "Could not compute content quads." =>
+        {
+            measure(backend).await
+        }
+        measured => measured,
+    }
 }
 
 async fn ref_click_position(

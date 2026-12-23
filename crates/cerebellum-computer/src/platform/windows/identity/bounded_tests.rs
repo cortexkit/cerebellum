@@ -165,7 +165,7 @@ fn refused_in_time_and_usable_again(
 
 #[test]
 fn a_package_service_that_never_answers_refuses_the_action_in_time() {
-    static WORKER: Worker = Worker::new();
+    static WORKER: Worker = Worker::refusing_behind_abandoned();
     static STUCK: Stuck = Stuck::new();
     let records = RecordReads {
         registration: |full_name| {
@@ -179,7 +179,7 @@ fn a_package_service_that_never_answers_refuses_the_action_in_time() {
 
 #[test]
 fn a_file_open_that_never_returns_refuses_the_action_in_time() {
-    static WORKER: Worker = Worker::new();
+    static WORKER: Worker = Worker::refusing_behind_abandoned();
     static STUCK: Stuck = Stuck::new();
     let records = RecordReads {
         compare_program: |folder, start, compare| {
@@ -242,7 +242,7 @@ fn frame_check(
 
 #[test]
 fn a_frame_host_check_that_never_returns_leaves_the_frame_unproven_in_time() {
-    static WORKER: Worker = Worker::new();
+    static WORKER: Worker = Worker::refusing_behind_abandoned();
     static STUCK: Stuck = Stuck::new();
     let host = format!(r"{NATIVE_SYSTEM32}\{FRAME_HOST_IMAGE}");
     let hanging = RecordReads {
@@ -284,4 +284,97 @@ fn only_the_system_frame_host_read_before_the_deadline_is_proven() {
     assert!(!frame_check(&host, unread, &WORKER, Duration::ZERO).0);
     let shared = format!(r"\Device\Mup\server\share\{FRAME_HOST_IMAGE}");
     assert!(!frame_check(&shared, unread, &WORKER, HANG).0);
+}
+
+/// How many callers wait for the worker's thread.
+fn waiting(worker: &Worker) -> usize {
+    worker.lock().waiting.len()
+}
+
+/// A caller on its own thread, whose reading is `read`.
+fn caller<T: Send + 'static>(
+    worker: &'static Worker,
+    limit: Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<(Result<T, WorkerError>, Duration)> {
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        (worker.run(start + limit, read, drop), start.elapsed())
+    })
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + HANG;
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn two_callers_at_once_both_get_their_answer() {
+    for worker in [
+        &*Box::leak(Box::new(Worker::new())),
+        &*Box::leak(Box::new(Worker::refusing_behind_abandoned())),
+    ] {
+        let stuck: &'static Stuck = Box::leak(Box::new(Stuck::new()));
+        let first = caller(worker, HANG, || {
+            stuck.wait();
+            1
+        });
+        until("the first reading never started", || {
+            worker.lock().running.is_some()
+        });
+        let second = caller(worker, HANG, || 2);
+        until("the second caller didn't wait", || waiting(worker) == 1);
+        stuck.release();
+        assert_eq!(first.join().unwrap().0, Ok(1));
+        assert_eq!(second.join().unwrap().0, Ok(2));
+    }
+}
+
+#[test]
+fn a_caller_behind_a_hanging_reading_ends_at_its_own_deadline_and_starts_nothing() {
+    static WORKER: Worker = Worker::new();
+    static STUCK: Stuck = Stuck::new();
+    let (hanging, _) = caller(&WORKER, LIMIT, || STUCK.wait()).join().unwrap();
+    assert_eq!(hanging, Err(WorkerError::Deadline));
+    let mut threads = 0;
+    let start = Instant::now();
+    let behind: Result<(), _> = WORKER.run(
+        start + LIMIT,
+        || panic!("a second reading started behind a hanging one"),
+        |_| threads += 1,
+    );
+    let waited = start.elapsed();
+    assert_eq!(behind, Err(WorkerError::Deadline));
+    assert!(waited >= LIMIT && waited < HANG, "{waited:?}");
+    assert_eq!(threads, 0, "a waiting caller started a thread");
+    assert_eq!(waiting(&WORKER), 0, "a caller that gave up is still queued");
+    STUCK.release();
+    assert_eq!(caller(&WORKER, HANG, || 3).join().unwrap().0, Ok(3));
+}
+
+#[test]
+fn waiting_callers_are_served_in_the_order_they_came() {
+    static WORKER: Worker = Worker::new();
+    static STUCK: Stuck = Stuck::new();
+    static SERVED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let first = caller(&WORKER, HANG, || STUCK.wait());
+    until("the first reading never started", || {
+        WORKER.lock().running.is_some()
+    });
+    let later: Vec<_> = (0..6)
+        .map(|number| {
+            let later = caller(&WORKER, HANG, move || SERVED.lock().unwrap().push(number));
+            until("a caller didn't wait", || waiting(&WORKER) == number + 1);
+            later
+        })
+        .collect();
+    STUCK.release();
+    first.join().unwrap().0.unwrap();
+    for caller in later {
+        caller.join().unwrap().0.unwrap();
+    }
+    assert_eq!(*SERVED.lock().unwrap(), [0, 1, 2, 3, 4, 5]);
 }

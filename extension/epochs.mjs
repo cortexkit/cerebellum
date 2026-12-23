@@ -2,19 +2,8 @@ import { bounded, Refusal } from "./errors.mjs";
 import { isErrorDocument } from "./error-page.mjs";
 import { diagnosticErrorMessage, diagnosticReason, probeDiagnosticsEnabled, probeReadDiagnostic } from "./read-diagnostics.mjs";
 
-const observerProblems = new Map(Object.entries({
-  baseline_changed: "The observer no longer matches the saved read.",
-  document_changed: "The tab's frame documents changed during observation.",
-  frame_list_unavailable: "Chrome did not supply a usable frame list.",
-  history_gap: "The observer could not account for all recorded input.",
-  host_access_unavailable: "The extension could not access a live frame.",
-  no_receiver: "Chrome found no interaction observer in a live frame.",
-  observer_replaced: "The observer instance changed instead of continuing the saved observation.",
-  port_closed: "The observer's message port closed before it answered.",
-  sample_failed: "Chrome could not sample a live frame's interaction observer.",
-  sample_timeout: "A live frame's interaction observer did not answer before the deadline.",
-}));
-export const observerUnavailable = (problem = "baseline_changed") => new Refusal("observer_unavailable", `${observerProblems.get(problem)} Take a fresh read before sending input. If the observer still cannot answer, check the extension's site access or reload the page.`, { observer_problem: problem });
+// cerebellum words each problem (user_browser/observer.rs).
+export const observerUnavailable = (problem = "baseline_changed") => new Refusal("observer_unavailable", undefined, { observer_problem: problem });
 const markUnavailable = (record, problem = "sample_failed") => {
   if (!record.coverageLost) record.continuity += 1;
   record.coverageLost = true;
@@ -36,9 +25,10 @@ export const OBSERVED_INPUT_EVENTS = ["pointerdown", "pointerup", "mousedown", "
 // as untouched by the person. It covers a page that redirects as soon as it
 // loads, before the observer could be installed.
 const UNWATCHED_LIMIT_MS = 500;
-const startedByPerson = ({ transitionType, transitionQualifiers = [] }) =>
-  transitionQualifiers.some(qualifier => ["from_address_bar", "forward_back"].includes(qualifier))
-  || transitionType !== undefined && !["link", "form_submit"].includes(transitionType);
+const fromBrowserControls = ({ transitionQualifiers = [] }) =>
+  transitionQualifiers.some(qualifier => ["from_address_bar", "forward_back"].includes(qualifier));
+const startedByPerson = info => fromBrowserControls(info)
+  || info.transitionType !== undefined && !["link", "form_submit"].includes(info.transitionType);
 
 const frameKind = frameId => frameId === 0 ? "main" : "subframe";
 // Why the interaction epoch last moved, as a short closed code returned with
@@ -121,8 +111,31 @@ export class InteractionEpochs {
     this.countNavigation(record);
   }
 
+  // The address changed without a new document, so neither bump nor
+  // navigationCommitted sees it. A site that swaps views this way does so for
+  // the Back button and the address bar too, and those give the page no input
+  // to observe. Only Chrome's qualifier tells them from the page's own
+  // pushState or link, which must not count.
+  addressChangedInPage(info) {
+    if (info.frameId === 0 && fromBrowserControls(info)) this.countNavigation(this.record(info.tabId));
+  }
+
   forget(tabId) {
     this.records.delete(tabId);
+  }
+
+  // Chrome replaced the tab's page together with its id. The new page is
+  // observed from scratch, but its counters go on from the old ones: input
+  // saved with a read of the old page must never match the new one.
+  replace(addedId, removedId) {
+    const previous = this.records.get(removedId);
+    this.records.delete(removedId);
+    this.records.delete(addedId);
+    if (!previous) return;
+    const record = this.record(addedId);
+    record.epoch = previous.epoch;
+    record.continuity = previous.continuity + 1;
+    this.countNavigation(record);
   }
 
   beginAction(tabId) {

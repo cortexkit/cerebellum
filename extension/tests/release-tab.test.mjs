@@ -122,7 +122,7 @@ for (const timing of ["before acknowledgement", "after acknowledgement"]) {
   test(`return one tab with withdrawal ${timing}`, checks, async t => {
     const f = await fixture(t);
     const { chrome, agent, tabs, epochs } = f;
-    const group = tabs.group;
+    const group = tabs.groups.latest();
     const sibling = (await tabs.join(1, "handed")).handle;
     await f.claim(sibling);
     const otherId = 8;
@@ -155,7 +155,7 @@ for (const timing of ["before acknowledgement", "after acknowledgement"]) {
     assert.equal(chrome.tabData.get(target).groupId, -1);
     for (const map of [tabs.tabs, agent.claims, agent.baselines, agent.blankNavigations, epochs.records]) assert.equal(map.has(target), false);
     assert.equal(chrome.sentinels.get(`${target}:0`).send("sample"), undefined);
-    assert.deepEqual((await chrome.storage.local.get("agentGroupRecord")).agentGroupRecord.members, [1, otherId]);
+    assert.deepEqual((await chrome.storage.local.get("agentGroupRecord")).agentGroupRecord.groups[0].members, [1, otherId]);
     assert.equal((await f.status()).some(tab => tab.tab === f.release.tab), false);
     refusal(await f.invoke(f.release), "unknown_tab");
     assert.equal(agent.baselines.get(1), siblingBaseline);
@@ -170,7 +170,7 @@ for (const timing of ["during ungroup", "during postcondition lookup"]) {
   test(`return the last tab when the group disappears ${timing}`, checks, async t => {
     const f = await fixture(t);
     const { chrome, tabs } = f;
-    const group = tabs.group;
+    const group = tabs.groups.latest();
     const removeGroup = () => {
       chrome.groups.delete(group.id);
       chrome.tabGroups.onRemoved.emit(group);
@@ -187,7 +187,7 @@ for (const timing of ["during ungroup", "during postcondition lookup"]) {
     };
     assert.deepEqual(await f.result(f.release), { tab: f.release.tab, connection_epoch: connectionEpoch, extension_revision: EXTENSION_REVISION });
     assert.deepEqual(ungroupCalls(chrome), [["ungroup", target]]);
-    assert.equal(tabs.group, null);
+    assert.equal(tabs.groups.latest(), null);
     assert.equal((await chrome.storage.session.get("agentGroup")).agentGroup, null);
     assert.deepEqual(await f.status(), []);
   });
@@ -287,8 +287,12 @@ test("cancel deadline drops the connection and stale completion cannot touch a n
 });
 
 async function rehand(f) {
+  const group = f.tabs.groups.latest();
   f.observeGroup(-1);
-  f.observeGroup(f.tabs.group.id);
+  // Only a lookup that finds the tab in no group withdraws it. Let that one
+  // finish before the person hands the tab over again.
+  await f.tabs.rechecking.get(target);
+  f.observeGroup(group.id);
   await f.tabs.adoptMember(target);
   const replacement = f.tabs.tabs.get(target);
   assert.notEqual(replacement.handle, f.release.tab);

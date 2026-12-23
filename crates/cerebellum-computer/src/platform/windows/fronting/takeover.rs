@@ -9,7 +9,7 @@ use crate::platform::process_event::{
 };
 use cerebellum_windows::{
     cursor_position, gui_thread_capture, gui_thread_windows, mouse_wheel_routing,
-    root_window_number, virtual_screen, window_at_point, window_owner, RawInputPost,
+    root_window_number, virtual_screen, window_at_point, RawInputPost,
 };
 
 const MOVE: u32 = 0x0200; // WM_MOUSEMOVE
@@ -455,6 +455,34 @@ impl Transport for Native<'_> {
     }
 }
 
+/// Start the observer and refuse at once if the person is using the keyboard or
+/// mouse. Reading the pointer's target can take a while, and nothing about it
+/// matters while the person holds a button.
+fn start_observer(
+    watcher: &mut SeizeWatcher,
+    start: impl FnOnce() -> Option<Arc<NativeObserver>>,
+) -> Result<Arc<NativeObserver>, DriverError> {
+    let observer = start();
+    match &observer {
+        None => watcher.abort(AbortReason::ObserverUnavailable, 0, None),
+        Some(observer) => refuse_person_in_control(observer, watcher),
+    }
+    match (observer, watcher.abort_decision()) {
+        (Some(observer), None) => Ok(observer),
+        (_, abort) => Err(DriverError::ObservedDispatchAborted(
+            abort.expect("a missing observer aborts"),
+        )),
+    }
+}
+
+fn refuse_person_in_control(observer: &NativeObserver, watcher: &mut SeizeWatcher) {
+    if let Err(refusal) = idle_gate(observer.idle()) {
+        watcher.abort(AbortReason::IdleGateRefused(refusal), 0, None);
+    } else if observer.held() {
+        watcher.abort(AbortReason::UserSeizedControl, 0, None);
+    }
+}
+
 fn observed_start(
     observer: &NativeObserver,
     watcher: &mut SeizeWatcher,
@@ -463,11 +491,8 @@ fn observed_start(
     for _ in 0..steps {
         watcher.queue_post();
     }
-    if let Err(refusal) = idle_gate(observer.idle()) {
-        watcher.abort(AbortReason::IdleGateRefused(refusal), 0, None);
-    } else if observer.held() {
-        watcher.abort(AbortReason::UserSeizedControl, 0, None);
-    } else {
+    refuse_person_in_control(observer, watcher);
+    if watcher.can_post() {
         let probe = observer.probe();
         let echo = observer.echo(probe, watcher);
         if !matches!(echo, HeartbeatObservation::Seen { .. }) {
@@ -555,12 +580,7 @@ pub(in crate::platform::windows) fn dispatch_takeover(
         ));
     }
     let mut watcher = SeizeWatcher::new(request.maximum_seize_detection_latency_ms);
-    let Some(observer) = NativeObserver::start(target.pid, floor) else {
-        watcher.abort(AbortReason::ObserverUnavailable, 0, None);
-        return Err(DriverError::ObservedDispatchAborted(
-            watcher.abort_decision().expect("observer refusal"),
-        ));
-    };
+    let observer = start_observer(&mut watcher, || NativeObserver::start(target.pid, floor))?;
     observer.track_route(foreground.number);
     let mut native = Native {
         target,

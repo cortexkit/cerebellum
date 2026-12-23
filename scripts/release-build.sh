@@ -368,6 +368,19 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 #   export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=macos-picture-text-review/v1@<sha>
 # macOS picture-text review binding (leave unbound until reviewed).
 
+# The Apple Mail commands: making a draft and sending an email in Mail. The
+# key is deliberately UNSET until its review is issued. It covers the same
+# paths as the readers key above, and build.rs refuses to build when any of
+# them changed after the reviewed commit. Only a build with this key signs the
+# module with the Apple Events entitlement (see --app-commands-bound below).
+#
+# Bind it with exactly one line of this form, unquoted, with nothing after the
+# value, placed directly below the anchor line that closes this block:
+#   export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=macos-app-commands-review/v1@<sha>
+# build.rs sets that one line aside, for this key and for the two above
+# (crates/cerebellum/app_commands_review.rs).
+# The app commands binding line goes directly below this line.
+
 # Mail to one address is compiled out unless its review key is set. Only an
 # export in this script can bind it for release; preflight checks the ancestor.
 # Mail address review binding (leave unbound until reviewed).
@@ -381,7 +394,8 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 #
 # ---------------------------------------------------------------------------
 
-# Keep the release workflow's installed version in sync with this pin.
+# scripts/release/check-workflow-pins.py checks that the release workflows install
+# this version.
 readonly REVIEWED_RUST_VERSION=1.100.0
 readonly REVIEWED_RUSTC_COMMIT=0ef1bc386059596dada8fb65b50425aab2ea637a
 readonly REVIEWED_CARGO_COMMIT=3acc79c0c841844675bc53a605922dbfc441e750

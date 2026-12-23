@@ -46,6 +46,8 @@ const _: () = assert!(
 pub mod ability_store;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub mod apple_mail;
+#[cfg(all(target_os = "macos", feature = "file-acl"))]
+pub mod file_acl;
 // Pure Rust, so its tests run on every host.
 pub mod ax_budget;
 // The accessibility traversal is compiled for unit tests on every host, so its
@@ -76,6 +78,8 @@ mod event_tap;
 pub mod inherited_socket;
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod input;
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+mod keyboard_layout;
 #[cfg(target_os = "macos")]
 mod kqueue;
 #[cfg(target_os = "macos")]
@@ -265,13 +269,14 @@ pub use accessibility::{
 pub use ax_actions::enable_manual_accessibility;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use ax_actions::{
-    application_is_hidden, cursor_caret_frame, cursor_element_frame, cursor_element_label,
-    cursor_element_window, cursor_focused_window, element_at_position, element_enabled,
-    element_facts, element_parent, element_selected_range, element_text_value,
-    element_window_number, focused_element, focused_window, prepare_frontmost, press_element,
-    request_frontmost, request_frontmost_while, select_element_range, show_element_menu,
-    window_minimized, window_root_number_until, write_element_text, AxElementActionError,
-    AxElementFacts, AxHitScope, AxTextAttribute, PreparedFrontmost,
+    application_is_hidden, cancel_element, cursor_caret_frame, cursor_element_frame,
+    cursor_element_label, cursor_element_window, cursor_focused_window, element_at_position,
+    element_enabled, element_facts, element_first_child, element_parent, element_selected,
+    element_selected_range, element_text_value, element_window_number, focused_element,
+    focused_window, menu_item_shortcut, prepare_frontmost, press_element, request_frontmost,
+    request_frontmost_while, select_element_range, show_element_menu, window_minimized,
+    window_root_number_until, write_element_text, AxElementActionError, AxElementFacts, AxHitScope,
+    AxMenuShortcut, AxTextAttribute, PreparedFrontmost,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use manual_accessibility::prepare_manual_accessibility;
@@ -282,6 +287,8 @@ pub use ax_state::{
     read_app_state, read_app_state_with_menus, read_element_state, AxAppState, AxAppStateBounds,
     AxAppStateError, AxRetainedElement, AxStateElement, AxStateValue,
 };
+#[cfg(target_os = "macos")]
+pub use code_signing::installed_image_identity;
 #[cfg(target_os = "macos")]
 pub use code_signing::{
     audit_token_satisfies_requirement, bundle_code_requirement_all_architectures,
@@ -300,21 +307,29 @@ pub use event_tap::{SessionEvent, SessionEventTapError};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use input::{
     event_post_access, heartbeat_marker_event, horizontal_scroll_wheel_event,
-    input_monitoring_access, key_combination_events, mouse_click_events, mouse_drag_events,
-    mouse_move_event, mouse_move_event_from_private_source, scroll_wheel_event,
-    seconds_since_last_deliberate_input, seconds_since_last_input, text_input_events,
+    input_monitoring_access, key_code_events, key_combination_events, listen_event_is_permitted,
+    mouse_click_events, mouse_drag_events, mouse_move_event, mouse_move_event_from_private_source,
+    scroll_wheel_event, seconds_since_last_deliberate_input, seconds_since_last_input,
+    text_input_events,
 };
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 pub use input::{
     EventPoint, EventSourceStateTable, InputEventConstructionError, InputMonitoringAccess,
     KeyModifiers, ScrollUnit, VirtualKey,
 };
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+pub use keyboard_layout::{
+    keyboard_layout_characters, keyboard_layout_identifier, on_screen_window_layers,
+    LAYOUT_KEY_CODES, LAYOUT_STATES,
+};
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
+pub use keyboard_layout::{keyboard_layout_is_enabled_for_probe, select_keyboard_layout_for_probe};
 #[cfg(target_os = "macos")]
 pub use launch::{
     executed_image_identity, process_descriptors, spawn_barred, spawn_barred_cursor,
-    spawn_barred_socket, spawn_barred_stdin, spawn_barred_until, terminate_exact_generation,
-    BarredChild, ExecutedImageIdentity, ImageIdentityError, ProcessControlError, ProcessGeneration,
-    ReleasedChild, SpawnError, TerminationOutcome,
+    spawn_barred_socket, spawn_barred_stdin, spawn_barred_stdout_until, spawn_barred_until,
+    terminate_exact_generation, BarredChild, ExecutedImageIdentity, ImageIdentityError,
+    ProcessControlError, ProcessGeneration, ReleasedChild, SpawnError, TerminationOutcome,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use macos::fronted_visibility::unobscured_window_visibility;

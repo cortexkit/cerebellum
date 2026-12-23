@@ -7,6 +7,7 @@
 //! interaction epoch; the extension rechecks it and group membership atomically
 //! before dispatch. No path in this adapter closes a tab or terminates Chrome.
 
+use crate::tool_result::refusal_text;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -34,7 +35,7 @@ use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::snapshot_store::{BackendNodeIdentity, CommittedDocument, FrameDocument};
 use crate::tool_provider::argument_check::matches_schema;
 use crate::user_browser_bridge::{
-    ActionOutcome, DispatchFence, Route, Terminal, UserBrowserBridge,
+    ActionOutcome, ClaimRelease, DispatchFence, Route, Terminal, UserBrowserBridge,
 };
 use crate::{AcceptedBindFacts, CancelHandle, Planes};
 
@@ -73,7 +74,16 @@ static TERMINAL_READ_ONLY_METHODS: std::sync::LazyLock<Vec<String>> =
 
 pub(super) fn mutating_plan(command: &Value) -> bool {
     match command["action"].as_str() {
-        Some("status") => false,
+        // Ending the emulated focus of a finished call sends nothing to the page.
+        Some("status" | "release_focus") => false,
+        // Giving a page focus before its element is looked up is not the
+        // action. A call stopped after it can say that nothing was sent.
+        Some("cdp") if command["focus_hold"] == "begin" => {
+            command["commands"].as_array().is_none_or(|commands| {
+                let method = input::focus_emulation()["method"].clone();
+                commands.iter().any(|command| command["method"] != method)
+            })
+        }
         Some("cdp") => command["commands"]
             .as_array()
             .is_none_or(|commands| mutating_commands(commands)),
@@ -114,6 +124,7 @@ struct ExecutionState {
     quarantined: bool,
     held: bool,
     observer_continuity: Option<u64>,
+    focus_hold: focus_hold::FocusHold,
 }
 
 // Permission waits pause work only for time actually spent waiting. An unused
@@ -163,6 +174,8 @@ impl UserExecution {
     }
 
     fn park(self: &Arc<Self>) -> ConsentPark {
+        // The page must not keep a made-up focus while a person decides.
+        debug_assert!(!self.state.lock().unwrap().focus_hold.is_open());
         self.clock.lock().unwrap().parking = Some(tokio::time::Instant::now());
         self.clock_changed.notify_one();
         ConsentPark(Arc::clone(self))
@@ -253,6 +266,8 @@ struct TabIdentity {
     claimed: bool,
     handed: bool,
     interaction_epoch: u64,
+    #[serde(default)]
+    site: tab_site::TabSite,
 }
 
 #[derive(Deserialize)]
@@ -406,7 +421,65 @@ struct Snapshot {
     image: Option<Image>,
 }
 
-type StableOutlineRefs = HashMap<(String, u64), (String, FrameDocument)>;
+/// The number in each captured element's ref (`e12` is 12) and the backend
+/// node it names, grouped by the document that holds the element. Many
+/// snapshots each keep one for a whole page, so it repeats neither the
+/// document nor the ref's text per element.
+type StableOutlineRefs = Vec<(FrameDocument, Vec<(u64, u64)>)>;
+
+fn outline_refs(refs: &BTreeMap<String, ShownRef>) -> StableOutlineRefs {
+    let mut documents = StableOutlineRefs::new();
+    for (name, shown) in refs {
+        let Some(number) = name
+            .strip_prefix('e')
+            .and_then(|number| number.parse().ok())
+        else {
+            continue;
+        };
+        let element = (shown.identity.backend_node_id, number);
+        match documents
+            .iter_mut()
+            .find(|(document, _)| document.same_document(&shown.frame))
+        {
+            Some((_, elements)) => elements.push(element),
+            None => documents.push((shown.frame.clone(), vec![element])),
+        }
+    }
+    for (_, elements) in &mut documents {
+        elements.shrink_to_fit();
+    }
+    documents
+}
+
+/// The refs earlier reads of one page gave its elements.
+#[derive(Default)]
+struct PriorRefs {
+    names: Vec<(FrameDocument, HashMap<u64, String>)>,
+    /// The refs those reads printed. Only these are known to the agent.
+    printed: BTreeSet<String>,
+}
+
+impl PriorRefs {
+    fn name(&self, frame: &FrameDocument, backend: u64) -> Option<&String> {
+        self.names
+            .iter()
+            .find(|(document, _)| document.same_document(frame))?
+            .1
+            .get(&backend)
+    }
+
+    fn document(&mut self, frame: &FrameDocument) -> &mut HashMap<u64, String> {
+        let index = self
+            .names
+            .iter()
+            .position(|(document, _)| document.same_document(frame))
+            .unwrap_or_else(|| {
+                self.names.push((frame.clone(), HashMap::new()));
+                self.names.len() - 1
+            });
+        &mut self.names[index].1
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -464,9 +537,12 @@ impl UserBrowser {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn release(&self, route: Route) {
+    /// Whether `route` held any claim.
+    pub(crate) fn release(&self, route: Route) -> bool {
         let mut state = self.state();
+        let before = state.claims.len();
         state.claims.retain(|_, owner| **owner != route);
+        let released = state.claims.len() < before;
         let claimed: BTreeSet<_> = state.claims.keys().cloned().collect();
         state.prompts.retain(|tab, _| claimed.contains(tab));
         state.unobserved_blank.retain(|tab| claimed.contains(tab));
@@ -476,11 +552,12 @@ impl UserBrowser {
             .retain(|_, snapshot| snapshot.route != route);
         let retained: BTreeSet<_> = state.snapshots.keys().cloned().collect();
         state.snapshot_order.retain(|id| retained.contains(id));
+        released
     }
 
-    pub(crate) fn end_route(&self, route: Route) {
+    pub(crate) fn end_route(&self, route: Route) -> bool {
         self.mark_ended(route);
-        self.release(route);
+        self.release(route)
     }
 
     pub(crate) fn disconnect(&self) {
@@ -687,9 +764,9 @@ impl UserBrowser {
         }
     }
 
-    fn prior_refs(&self, snapshot: &Snapshot) -> StableOutlineRefs {
+    fn prior_refs(&self, snapshot: &Snapshot) -> PriorRefs {
         let state = self.state();
-        let mut refs = HashMap::new();
+        let mut refs = PriorRefs::default();
         for previous in state
             .snapshot_order
             .iter()
@@ -704,14 +781,18 @@ impl UserBrowser {
                 continue;
             }
             for (name, shown) in &previous.refs {
-                refs.entry((
-                    shown.identity.frame_id.clone(),
-                    shown.identity.backend_node_id,
-                ))
-                .or_insert_with(|| (name.clone(), shown.frame.clone()));
+                refs.document(&shown.frame)
+                    .entry(shown.identity.backend_node_id)
+                    .or_insert_with(|| name.clone());
+                refs.printed.insert(name.clone());
             }
-            for (key, value) in previous.outline_refs.iter() {
-                refs.entry(key.clone()).or_insert_with(|| value.clone());
+            for (frame, elements) in previous.outline_refs.iter() {
+                let names = refs.document(frame);
+                for (backend, number) in elements {
+                    names
+                        .entry(*backend)
+                        .or_insert_with(|| format!("e{number}"));
+                }
             }
         }
         refs
@@ -756,6 +837,11 @@ fn refusal(reason: &str) -> Value {
     reply
 }
 
+/// The extension knows no tab under this handle, which says nothing about the
+/// tab itself: a tab gets a new handle, or none, when its claim ends. `status`
+/// lists only handed-over tabs, so a tab the agent opened needs another way back.
+pub(crate) const UNKNOWN_TAB_REMEDY: &str = "This handle is no longer valid, but the tab may still be open. Call status: use claim_tab with the handle of a listed tab. A tab you opened with open_tab isn't listed once your claim on it has ended. Open its page again with open_tab, or ask the person to hand the tab over to you.";
+
 fn type_field_refusal(record: &NonTypeClassificationRecord) -> Option<Value> {
     let reason_code = crate::classification::type_field_reason(record)?;
     let input_type = record.effective_input_type.as_deref().unwrap_or("none");
@@ -789,14 +875,15 @@ fn classification_failure(
         format!("frame_url_scheme={scheme}; node_resolved_in_capture={resolved}; cause={cause}");
     let mut reply = refusal("classification_unavailable");
     reply["detail"] = json!({"step":step,"problem":problem});
-    let advice = if step == CLICK_HIT_CLASSIFICATION_STEP && node_resolved == Some(false) {
-        "The node at the click position was not in the live DOM capture. Take a fresh snapshot and choose a ref with a visible surface, such as the label of a styled checkbox."
+    // The step and cause above are for us; the agent gets what they mean.
+    let advice = if node_resolved != Some(false) {
+        "It couldn't be checked what this element does, so no further input was sent. Take a new snapshot once the page has loaded, and use a ref from it. If it's refused again, ask the person to do this step."
+    } else if step == CLICK_HIT_CLASSIFICATION_STEP {
+        "What lies at the click position isn't part of the page as Chrome lists it, so no further input was sent. Take a new snapshot and choose a ref with a visible surface, such as the label of a styled checkbox."
     } else {
-        "Take a fresh frame-aware snapshot after the frame finishes loading and retry; if it persists, report this step and cause."
+        "The page changed, and this element isn't on it any more. No further input was sent. Take a new snapshot and use a ref from it. The old ref won't work again."
     };
-    reply["remedy"] = json!(format!(
-        "Classification failed at {step}: {problem}. No further input was sent. {advice}"
-    ));
+    reply["remedy"] = json!(advice);
     reply
 }
 
@@ -954,7 +1041,10 @@ fn decode<T: serde::de::DeserializeOwned>(step: &str, raw: Value) -> Result<T, V
 }
 
 fn read_again(input_dispatched: bool) -> Value {
-    json!({"browser":"user", "outcome":"refused", "reason":"state_changed_by_person", "remedy":"read again", "input_dispatched":input_dispatched})
+    let mut reply = refusal("state_changed_by_person");
+    reply["remedy"] = json!("The page changed, or the person used it, after your last read. Take a new snapshot and act on what it shows now.");
+    reply["input_dispatched"] = json!(input_dispatched);
+    reply
 }
 
 /// The trusted page events the extension's observer (`extension/sentinel.js`)
@@ -1349,7 +1439,12 @@ async fn invoke(
             .is_some_and(|commands| commands.iter().any(|command| command["method"] == method))
     };
     // An outdated refusal names the revision this operation needs.
-    let (minimum_revision, required_revision) = if command.get("navigation_guard").is_some() {
+    let (minimum_revision, required_revision) = if focus_hold::needed(&command) {
+        (
+            revision::FOCUS_HOLD_MIN_REVISION,
+            revision::FOCUS_HOLD_MIN_REVISION,
+        )
+    } else if command.get("navigation_guard").is_some() {
         (
             revision::NAVIGATION_GUARD_MIN_REVISION,
             revision::NAVIGATION_GUARD_MIN_REVISION,
@@ -1443,13 +1538,33 @@ fn decode_invocation(
         match serde_json::from_str::<Value>(&reason) {
             Ok(detail) if detail["reason"].as_str().is_some() => {
                 reply["reason"] = detail["reason"].clone();
-                if let Some(remedy) = detail["remedy"].as_str() {
+                // What stopped the call, as one word. Only words from our own
+                // closed list pass, so no page text can.
+                if let Some(word) = detail["cancel_cause"]
+                    .as_str()
+                    .filter(|word| refusal_text::cancel_causes().contains(word))
+                {
+                    reply["detail"] = json!({ "cancel_cause": word });
+                }
+                // Older copies of the extension sent "read again" for
+                // every refusal without a remedy, which tells an agent nothing.
+                let remedy = detail["remedy"]
+                    .as_str()
+                    .filter(|remedy| *remedy != "read again")
+                    .map(str::to_owned)
+                    .or_else(|| refusal_text::text(reply.as_object()?));
+                if let Some(remedy) = remedy {
                     reply["remedy"] = json!(remedy);
                 }
                 if reply["reason"] == "observer_unavailable" {
                     if let Ok(problem) = serde_json::from_value(detail["observer_problem"].clone())
                     {
                         reply["remedy"] = observer::unavailable(Some(problem))["remedy"].clone();
+                    }
+                }
+                if reply["reason"] == "cdp_error" || reply["reason"] == "extension_error" {
+                    if let Some(detail) = command_error(&detail["command_error"]) {
+                        reply["detail"] = detail;
                     }
                 }
                 if navigation_guard::is_blocked(&reply) {
@@ -1469,8 +1584,8 @@ fn decode_invocation(
         reply["remedy"] =
             json!(why.map_or_else(|| remedy.to_string(), |why| format!("{remedy} {why}")));
     }
-    if reply["reason"] == "state_changed_by_person" {
-        reply["remedy"] = json!("read again");
+    if reply["reason"] == "unknown_tab" {
+        reply["remedy"] = json!(UNKNOWN_TAB_REMEDY);
     }
     Err(reply)
 }
@@ -1546,11 +1661,15 @@ async fn plan(
     if let Some(epoch) = interaction {
         command["interaction_epoch"] = json!(epoch);
     }
+    focus_hold::mark(&mut command);
     let (raw, input_acknowledged) = invoke(bridge, route, cancel, "cdp", command, Some(connection))
         .await
-        .map_err(|reply| match navigation_policy {
-            Some(policy) => policy.explain_block(reply),
-            None => reply,
+        .map_err(|reply| {
+            focus_hold::forget();
+            match navigation_policy {
+                Some(policy) => policy.explain_block(reply),
+                None => reply,
+            }
         })?;
     // The extension prepares and sends native selection in one step. If the
     // step fails, only its final reply can confirm that no input was sent.
@@ -1580,6 +1699,7 @@ async fn plan(
                 let mut refusal = refusal("cdp_error");
                 refusal["detail"] = cdp_error_detail(&methods[index], failure.error);
                 refusal["input_dispatched"] = json!(dispatched);
+                refusal["remedy"] = json!(CDP_ERROR_REMEDY);
                 return Err(refusal);
             }
         }
@@ -1641,6 +1761,64 @@ fn scope_commands(frame: &FrameDocument, mut commands: Vec<Value>) -> Vec<Value>
 /// Longest Chrome error message relayed in a `cdp_error` refusal.
 const MAX_CDP_ERROR_MESSAGE_CHARS: usize = 200;
 
+pub(crate) const CDP_ERROR_REMEDY: &str = "Take a fresh snapshot, then try again. If Chrome rejects it again, don't keep repeating it: try another way, or tell the person.";
+
+/// The detail for a command the extension sent on its own, such as one that
+/// sets up the navigation guard, from what the refusal says about it.
+fn command_error(error: &Value) -> Option<Value> {
+    let method = error["method"].as_str().filter(|method| {
+        method.len() <= 64
+            && method
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
+    })?;
+    Some(cdp_error_detail(
+        method,
+        CdpError {
+            code: error["code"].as_i64()?,
+            message: error["message"].as_str()?.to_owned(),
+        },
+    ))
+}
+
+/// Take addresses and quoted text out of a Chrome message. Chrome quotes its
+/// own command and parameter names too, and those stay.
+fn withhold_page_text(message: &str) -> String {
+    let mut clean = String::new();
+    let mut rest = message;
+    while let Some(start) = rest.find(['"', '\'']) {
+        let quote = &rest[start..=start];
+        let (before, quoted) = (&rest[..start], &rest[start + 1..]);
+        clean.push_str(before);
+        clean.push_str(quote);
+        rest = quoted;
+        // An apostrophe inside a word, as in "wasn't", quotes nothing.
+        if quote == "'" && before.ends_with(char::is_alphanumeric) {
+            continue;
+        }
+        if let Some(end) = quoted.find(quote) {
+            let own = quoted[..end]
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '.');
+            clean.push_str(if own { &quoted[..end] } else { "…" });
+            clean.push_str(quote);
+            rest = &quoted[end + 1..];
+        }
+    }
+    clean.push_str(rest);
+    clean
+        .split(' ')
+        .map(|word| {
+            if word.contains("://") || word.starts_with("www.") {
+                "[address]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Which plan command Chrome rejected, with Chrome's own error code and
 /// message, so a refused plan says what failed. CDP error messages are fixed
 /// protocol strings such as "DOM agent hasn't been enabled" and carry no page
@@ -1652,7 +1830,7 @@ fn cdp_error_detail(method: &str, error: CdpError) -> Value {
     let message = if error.message.chars().count() <= MAX_CDP_ERROR_MESSAGE_CHARS
         && !error.message.chars().any(char::is_control)
     {
-        error.message
+        withhold_page_text(&error.message)
     } else {
         "Chrome debugger command failed".into()
     };
@@ -1970,10 +2148,15 @@ async fn serve_scoped(
         .is_err()
     {
         let mut failure = refusal("journal_unavailable");
-        failure["input_dispatched"] = reply
-            .get("input_dispatched")
-            .cloned()
-            .unwrap_or(Value::Null);
+        // Only a reply made without running a plan leaves this out, so the
+        // refusal's `false` is right for it.
+        if let Some(input) = reply.get("input_dispatched") {
+            failure["input_dispatched"] = input.clone();
+        }
+        failure = dispatched_outcome(failure);
+        if failure["outcome"] != "refused" && reply["outcome"] != "ok" {
+            failure["outcome"] = reply["outcome"].clone();
+        }
         if action == "release_tab"
             && (reply["outcome"] == "ok" || reply["effect_status"] == "effect_indeterminate")
         {
@@ -1983,7 +2166,7 @@ async fn serve_scoped(
         if POPUP_SEEN.with(Cell::get) {
             failure["popup_activated_briefly"] = json!(true);
         }
-        return static_refusal(dispatched_outcome(failure));
+        return static_refusal(failure);
     }
     reply
 }
@@ -2082,11 +2265,15 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
         return Ok(());
     }
     for (field, value) in object {
-        let schema = fields
-            .get(field)
-            .ok_or_else(|| invalid(field, "unknown_field"))?;
+        let schema = fields.get(field).ok_or_else(|| {
+            let mut reply = invalid(field, "unknown_field");
+            reply["remedy"] = json!(argument_text::unknown(action, field, fields.keys()));
+            reply
+        })?;
         if !matches_schema(value, schema) {
-            return Err(invalid(field, "wrong_type_or_range"));
+            let mut reply = invalid(field, "wrong_type_or_range");
+            reply["remedy"] = json!(argument_text::wrong(action, field, schema));
+            return Err(reply);
         }
     }
     let mut required: Vec<&str> = crate::flat_tools::browser_required_fields(action).to_vec();
@@ -2416,7 +2603,10 @@ impl Context<'_> {
             .consent
             .take_lost_answer(live.session(), &subject)
         {
-            return Err(self.grant_answer_refusal("answer_lost", "The answer was lost; ask again."));
+            return Err(self.grant_answer_refusal(
+                "answer_lost",
+                "The person's answer was lost, so nothing was done. Call again to ask once more.",
+            ));
         }
         // Register the exact offer and its hold before this session can drain
         // an answer. A program that does not wait leaves its offer to the drain.
@@ -2426,6 +2616,7 @@ impl Context<'_> {
         if session.delivered_grant_ids(&card) != grant_ids {
             return Err(consent_unavailable(&Ending::DeliveryFailed));
         }
+        let mut joined_program = false;
         let expected = match self
             .planes
             .consent
@@ -2444,6 +2635,7 @@ impl Context<'_> {
                 if codemode {
                     existing
                 } else {
+                    joined_program = existing.lifecycle.program_waits;
                     self.planes
                         .consent
                         .reclaim_website_hold(&existing)
@@ -2470,7 +2662,7 @@ impl Context<'_> {
                 let expected = raising
                     .register(&raised, store)
                     .map_err(|_| refusal("grant_storage_unavailable"))?;
-                if codemode {
+                if crate::codemode::ends_on_card() {
                     match session
                         .detach_or_withdraw(&ask_id)
                         .await
@@ -2495,7 +2687,8 @@ impl Context<'_> {
             // The retained grant above is what the session drain mints when
             // the person approves, so the run's retry finds it and asks again
             // for nothing.
-            crate::codemode::prepare_consent(ask_id, CardKind::UserBrowserSite)
+            session
+                .hold_for_program(ask_id, CardKind::UserBrowserSite)
                 .await
                 .map_err(|ending| consent_unavailable(&ending))?;
             crate::codemode::origin(origin);
@@ -2528,8 +2721,33 @@ impl Context<'_> {
         if !matches!(&ended, InCall::Settled(Ending::Granted { .. })) {
             drop(upgrade.take());
         }
+        // A program's call may still be suspended on the card. Then this call
+        // leaves the card and its grant intent alone. The intent goes back on
+        // disk only with the last waiting call: no other can cancel it then.
+        // Run this only under the settlement lock. A joining call takes that
+        // lock too, so it can't join between the check and the save.
+        let leave_to_program = || {
+            let held = crate::codemode::program_holds(ask_id);
+            if held && holding.is_last() {
+                self.planes.consent.set_program_waits(ask_id, true);
+            }
+            held
+        };
+        if matches!(&ended, InCall::Cancelled | InCall::RouteClosed) {
+            let _settlement = serialization.lock().await;
+            if !leave_to_program() {
+                self.planes.consent.void_grant_intent(ask_id);
+            }
+        }
         let ending = match ended {
             InCall::Settled(ending) => ending,
+            InCall::LeftToProgram(ending) => {
+                let _settlement = serialization.lock().await;
+                if !leave_to_program() && joined_program && holding.is_last() {
+                    self.planes.consent.set_program_waits(ask_id, true);
+                }
+                return Err(consent_unavailable(&ending));
+            }
             InCall::Cancelled if *self.planes.drain_signal.borrow() => {
                 return Err(refusal("module_draining"))
             }
@@ -2541,9 +2759,10 @@ impl Context<'_> {
             InCall::RouteClosed => return Err(refusal("route_closed")),
             InCall::Pending { ask_id } => {
                 let _settlement = serialization.lock().await;
-                if !session.is_held()
-                    || self.cancel.is_cancelled()
-                    || *self.planes.drain_signal.borrow()
+                if !crate::codemode::program_holds(&ask_id)
+                    && (!session.is_held()
+                        || self.cancel.is_cancelled()
+                        || *self.planes.drain_signal.borrow())
                 {
                     self.planes.consent.void_grant_intent(&ask_id);
                 } else if let Some(reply) = record.as_ref().filter(|_| holding.is_last()) {
@@ -2560,7 +2779,9 @@ impl Context<'_> {
         };
         let _settlement = serialization.lock().await;
         if !session.is_held() || self.cancel.is_cancelled() {
-            self.planes.consent.void_grant_intent(ask_id);
+            if !leave_to_program() {
+                self.planes.consent.void_grant_intent(ask_id);
+            }
             return Err(refusal("consent_unavailable"));
         }
         let decided = match &ending {
@@ -2588,11 +2809,18 @@ impl Context<'_> {
             // as consent: nothing can be concluded from it.
             Ending::Granted { .. } | Ending::Declined { .. } => Err(self.grant_answer_refusal(
                 "unrecognized_answer",
-                "The answer could not be read; retry this call to ask again.",
+                "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
             )),
             // No readable answer grants access. A still-pending card returned
             // above remains detached rather than being withdrawn here.
-            ending => return Err(consent_unavailable(ending)),
+            ending => {
+                if joined_program && holding.is_last() {
+                    // This call lost the consent service, not the card. The
+                    // program it joined ended meanwhile, so a detach is owed.
+                    self.planes.consent.set_program_waits(ask_id, true);
+                }
+                return Err(consent_unavailable(ending));
+            }
         };
         if let Some(record) = &record {
             self.planes.consent.note_website_answer(&expected, record);
@@ -2619,7 +2847,10 @@ impl Context<'_> {
         policy: Option<&navigation_guard::Policy>,
     ) -> Result<Plan, Value> {
         let browser = &self.planes.browser;
-        if mutating_commands(&commands) {
+        // The audit row for a dispatch also makes a stopped call report that
+        // its action may have run. Giving the page focus is not that yet.
+        let only_focus = focus_hold::begins();
+        if !only_focus && mutating_commands(&commands) {
             browser
                 .journal_user_browser_dispatch(&self.facts.identity, self.action, self.key, || {
                     prompts::guard_dispatch(self, tab)
@@ -2641,6 +2872,9 @@ impl Context<'_> {
                 )
                 .await
                 .map_err(|_| refusal("journal_unavailable"))?;
+            if only_focus {
+                prompts::guard_dispatch(self, tab)?;
+            }
         }
         plan(
             self.bridge(),
@@ -2727,7 +2961,7 @@ async fn serve_inner(
     let target = bridge.target();
     if matches!(action, "launch" | "import_login" | "capture_login") {
         let mut reply = refusal("unsupported_action");
-        reply["remedy"] = json!("Load the extension, then use open_tab or claim_tab; login and launch tools apply only to browser:own.");
+        reply["remedy"] = json!("This action works only in the Fonso browser (browser own), not in the person's Chrome. Here, use open_tab for a new tab or claim_tab for one the person handed over.");
         return Err(static_refusal(reply));
     }
     if action == "revoke_access" {
@@ -2779,7 +3013,7 @@ async fn serve_inner(
             ));
         }
         let mut reply = refusal("not_connected");
-        reply["remedy"] = json!("Load the Chrome extension and connect its native host, then use open_tab or claim_tab.");
+        reply["remedy"] = json!(crate::user_browser_bridge::NOT_CONNECTED_REMEDY);
         return Err(static_refusal(reply));
     };
     target.synchronize(connection);
@@ -2834,9 +3068,9 @@ async fn serve_inner(
                     .claims
                     .entry(tab.tab.clone())
                     .or_insert_with(|| Arc::new(route));
-                visible.push(json!({"tab":tab.tab,"claim":"claimed_by_this_route","interaction_epoch":tab.interaction_epoch}));
+                visible.push(tab.site.name_in(json!({"tab":tab.tab,"claim":"claimed_by_this_route","interaction_epoch":tab.interaction_epoch})));
             } else if tab.handed {
-                visible.push(json!({"tab":tab.tab,"claim":"unclaimed_handed","interaction_epoch":tab.interaction_epoch}));
+                visible.push(tab.site.name_in(json!({"tab":tab.tab,"claim":"unclaimed_handed","interaction_epoch":tab.interaction_epoch})));
             }
         }
         return Ok(provider_metadata(
@@ -2867,7 +3101,7 @@ async fn serve_inner(
         if action == "claim_tab" {
             let tab = args["tab"].as_str().expect("validated tab");
             if let Some(stale) = target.stale_claim(tab, route, &planes.routes) {
-                bridge.goodbye(stale);
+                bridge.goodbye(stale, ClaimRelease::IdleTakeover);
             }
             if target
                 .state()
@@ -3353,7 +3587,8 @@ async fn capture(
         let result = capture_attempt(context, tab, args, current, grants, zoom, attempt != 0)
             .await
             .map_err(|mut reply| {
-                if args.get("zoom").is_some() && reply["reason"] == "cdp_error" {
+                // The extension can also refuse with no plan command to name.
+                if args.get("zoom").is_some() && reply["detail"]["method"].is_string() {
                     reply["detail"]["step"] = reply["detail"]["method"].clone();
                 }
                 reply
@@ -3427,7 +3662,7 @@ async fn capture_attempt(
 ) -> Result<Value, Value> {
     let id = opaque("us");
     let mut snapshot = baseline(context, tab, document);
-    let prior_refs = context.target().prior_refs(&snapshot);
+    let mut prior_refs = context.target().prior_refs(&snapshot);
     let mut records = Vec::new();
     let mut record_frames = Vec::new();
     let mut frame_owners = BTreeMap::new();
@@ -3648,7 +3883,7 @@ async fn capture_attempt(
         )
         .map_err(|_| {
             let mut reply = refusal("snapshot_not_ready");
-            reply["remedy"] = json!("read again");
+            reply["remedy"] = json!("Chrome didn't give a complete picture of the page, for example because it's still loading. Take the snapshot again after a moment. If it fails again, tell the person.");
             reply
         });
         let mut observation = match observation {
@@ -3723,11 +3958,12 @@ async fn capture_attempt(
                 continue;
             }
             identity.target_id = tab.into();
+            // Repeated accessibility nodes for one DOM node share a ref in the
+            // first read too, so the next read finds each of them unchanged.
             let fresh = prior_refs
-                .get(&(identity.frame_id.clone(), identity.backend_node_id))
-                .filter(|(_, previous)| previous.same_document(frame))
-                .map(|(name, _)| name.clone())
-                .unwrap_or_else(|| {
+                .document(frame)
+                .entry(identity.backend_node_id)
+                .or_insert_with(|| {
                     // Never recycle numbers after releasing a route or reconnecting:
                     // a ref from another tab must not accidentally name a local node.
                     format!(
@@ -3737,7 +3973,8 @@ async fn capture_attempt(
                             .next_ref
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     )
-                });
+                })
+                .clone();
             if expected_zoom.is_some_and(|expected| expected.identity == identity) {
                 zoom_target = Some(fresh.clone());
             }
@@ -3955,7 +4192,7 @@ async fn capture_attempt(
                 record
                     .reference
                     .as_ref()
-                    .is_some_and(|name| prior_refs.values().any(|(prior, _)| prior == name))
+                    .is_some_and(|name| prior_refs.printed.contains(name))
             }),
         );
         return Ok(
@@ -4118,21 +4355,7 @@ async fn capture_attempt(
         omitted_frames > 0 || zoom_ref.is_some(),
     );
     if zoom_ref.is_none() {
-        snapshot.outline_refs = Arc::new(
-            outline
-                .refs()
-                .filter_map(|reference| {
-                    let shown = snapshot.refs.get(reference)?;
-                    Some((
-                        (
-                            shown.identity.frame_id.clone(),
-                            shown.identity.backend_node_id,
-                        ),
-                        (reference.to_owned(), shown.frame.clone()),
-                    ))
-                })
-                .collect(),
-        );
+        snapshot.outline_refs = Arc::new(outline_refs(&snapshot.refs));
         snapshot.outline = Some(outline);
     }
     let filter_matched = rendered.filter_matched;
@@ -4495,15 +4718,19 @@ fn declared_severity(args: &Value) -> Result<Severity, Value> {
 }
 
 mod agent_enforcement;
+mod argument_text;
 mod document_peers;
 use document_peers::PeerScope;
 mod error_page;
+mod focus_hold;
+pub(crate) use focus_hold::needed as needs_focus_hold;
 pub(crate) mod functions;
 use revision::{
     extension_revision_mismatch, MINIMUM_EXTENSION_REVISION, NATIVE_SELECT_MIN_REVISION,
 };
 pub(crate) use revision::{
-    EXTENSION_REVISION, NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
+    EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION,
+    RELEASE_TAB_MIN_REVISION,
 };
 mod release_tab;
 pub(crate) use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;
@@ -4513,13 +4740,16 @@ mod session_claims;
 use session_claims::SessionClaims;
 mod frame_privacy;
 mod input;
+mod landing;
 mod navigation_guard;
 mod observer;
 mod prompts;
+mod replacement;
 mod screenshot;
 mod scroll;
 use scroll::{device_pixels_per_css_pixel, scroll};
 mod settle;
+mod tab_site;
 mod typing;
 mod unconfirmed_read;
 mod website_offer;
@@ -4638,7 +4868,7 @@ async fn verify_click_position(
     let hit = &result.results[1];
     if hit["frameId"] != frame.frame_id {
         let mut reply = refusal("element_intercepted");
-        reply["remedy"] = json!("A different frame is at the click position. Take a frame-aware snapshot before choosing a ref.");
+        reply["remedy"] = json!("An embedded frame lies over the element you chose. Take a new snapshot to see what it holds. Close it, or use scroll to move the element clear of it, then use the element's ref from a new snapshot.");
         return Err(reply);
     }
     let backend = hit["backendNodeId"]
@@ -4671,7 +4901,7 @@ async fn verify_click_position(
             != destination
         {
             let mut reply = refusal("classification_changed");
-            reply["remedy"] = json!("The destination at the click position changed. Take a fresh snapshot before choosing what to click.");
+            reply["remedy"] = json!("The link at this position now leads somewhere else, so it wasn't clicked. Take a new snapshot before you choose what to click.");
             return Err(reply);
         }
         return Ok(json!({"backendNodeId":backend,"rowAncestors":[]}));
@@ -4689,7 +4919,7 @@ async fn verify_click_position(
     } else {
         let mut reply = refusal("element_intercepted");
         if let Some(hit) = hit {
-            reply["remedy"] = json!(format!("{} is at the click position. Take a fresh snapshot and choose a ref with a clear click position.", hit.description));
+            reply["remedy"] = json!(format!("{} is at the click position, over the element you chose. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot.", hit.description));
         }
         Err(reply)
     }
@@ -4705,17 +4935,24 @@ fn prior_input(mut reply: Value, dispatched: bool) -> Value {
 
 /// For a call that ended before the reply about its sent action arrived.
 pub(crate) const UNKNOWN_DISPATCH_REMEDY: &str =
-    "The action may already have taken effect, so don't repeat it. Read the page again.";
+    "The action may already have taken effect, so don't repeat it. Take a snapshot to see what happened.";
 
 fn dispatched_outcome(mut reply: Value) -> Value {
-    if reply["outcome"] == "refused" && reply["input_dispatched"] == true {
-        // A refusal promises that nothing ran. Once input was sent, failed
-        // observation cannot make that promise or safely invite a retry.
+    let dispatched = reply.get("input_dispatched");
+    // Null means the action was sent but its confirmation was lost.
+    let unknown = dispatched == Some(&Value::Null);
+    if reply["outcome"] == "refused" && (unknown || dispatched == Some(&json!(true))) {
+        // A refusal promises that nothing ran. Once input was or may have been
+        // sent, a later failure cannot make that promise or safely invite a retry.
         reply["outcome"] = json!("outcome_unknown");
         if reply["reason"] == "navigation_blocked" {
             return reply;
         }
-        let warning = "Input was dispatched and may have taken effect. Do not repeat this action; take a fresh read before deciding what to do next.";
+        let warning = if unknown {
+            UNKNOWN_DISPATCH_REMEDY
+        } else {
+            "The action reached the page and may have worked. Don't repeat it. Take a snapshot to see what happened before you go on."
+        };
         let remedy = if reply["reason"] == "observer_unavailable" {
             format!("{warning} {}", reply["remedy"].as_str().unwrap_or_default())
         } else {

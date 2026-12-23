@@ -186,7 +186,7 @@ async fn every_browser_action_reads_as_plain_words() {
         .expect("the snapshot call produced a tool result");
     assert_eq!(
         snapshot,
-        "No session.\nLaunch the browser, then retry the browser action.\nReason: no browser session is open."
+        "No session.\nNo Fonso browser is open. Call navigate with the page's address: it starts the browser.\nReason: no browser session is open."
     );
     assert!(
         views.results.len() >= browser_calls().len() - 2,
@@ -354,6 +354,7 @@ mod computer {
                 team_id: Some("fixture-team".into()),
                 designated_requirement: Some("fixture-requirement".into()),
                 apple_anchored: false,
+                publisher: None,
             })
         }
 
