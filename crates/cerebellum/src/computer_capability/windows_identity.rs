@@ -6,6 +6,7 @@ use super::{
     },
 };
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable, AppProvenance};
+use crate::management::RunningName;
 use cerebellum_computer::platform::{
     windows::{
         identity::{
@@ -20,7 +21,7 @@ use cerebellum_computer::platform::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 fn shell_target(target: &str) -> bool {
     shell_image(target.rsplit(['/', '\\']).next().unwrap_or(target))
@@ -262,9 +263,10 @@ pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
     Some(card_name(&read(grant).ok()?))
 }
 
-/// The names of these applications as cards show them, from one inventory. An
-/// application that this module can't use now has none.
-pub(crate) fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, String> {
+/// The names of these applications as cards show them, from one inventory, which
+/// has also read who signed each. An application that this module can't use now
+/// has none.
+pub(crate) fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, RunningName> {
     let Ok(inventory) = identity_inventory(Instant::now() + IDENTITY_BOUND) else {
         return BTreeMap::new();
     };
@@ -277,7 +279,9 @@ pub(crate) fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, S
             };
             let mut apps = inventory.apps.iter().map(|app| &app.identity);
             let app = apps.find(|app| app.matches_grant(&grant))?;
-            Some((identity.clone(), card_name(app)))
+            let code = Arc::new(InventoriedCode(app.clone()));
+            let name = card_name(app);
+            Some((identity.clone(), RunningName { name, code }))
         })
         .collect()
 }
@@ -336,6 +340,26 @@ pub(crate) fn provenance(identity: &LiveIdentity) -> AppProvenance {
     )
 }
 
+/// Whether a program with this identity satisfies a stored requirement. One that
+/// other programs of the person can change satisfies none.
+fn meets(identity: &LiveIdentity, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+    Ok(!identity.session_writable && app_identity(identity)?.designated_requirement == requirement)
+}
+
+/// The code of a process as an inventory has just read it, so that naming many
+/// applications verifies no signature twice.
+struct InventoriedCode(LiveIdentity);
+
+impl AppCode for InventoriedCode {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        app_identity(&self.0)
+    }
+
+    fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+        meets(&self.0, requirement)
+    }
+}
+
 pub(crate) struct RunningCode(pub(crate) ProcessGrant);
 
 impl AppCode for RunningCode {
@@ -344,8 +368,7 @@ impl AppCode for RunningCode {
     }
 
     fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
-        let live = read(&self.0)?;
-        Ok(!live.session_writable && app_identity(&live)?.designated_requirement == requirement)
+        meets(&read(&self.0)?, requirement)
     }
 
     fn provenance(&self) -> AppProvenance {

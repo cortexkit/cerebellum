@@ -7,19 +7,28 @@
 //! means the key that types this character in the layout in use.
 //!
 //! The refusal of a session-ending shortcut looks at the key that is really
-//! sent, not only at its name, for the same reason.
+//! sent, not only at its name, for the same reason. And it looks at that key in
+//! every layout of the person's input menu: macOS can switch the layout when an
+//! application comes to the front, after the current one was read and before the
+//! application reads its key.
 
-use super::blocked_chord::{
-    blocked_chord, BlockedChord, BlockedChordPlatform, BLOCKED_CHORDS, MENU_FOCUS,
-};
+use super::blocked_chord::{blocked_chord, BlockedChord, BlockedChordPlatform};
 use super::synthetic::{SyntheticKey, SyntheticKeyModifiers};
 
 /// The reason word of a shortcut refused because no layout could be read.
 pub const LAYOUT_UNREADABLE: &str = "keyboard_layout_unreadable";
 
+/// The reason word of a shortcut refused because macOS may switch to a layout
+/// in which its key is another shortcut.
+pub const LAYOUT_MAY_SWITCH: &str = "keyboard_layout_may_switch";
+
+/// The reason word of a shortcut refused because the person gave it to a command
+/// of the Apple menu.
+pub const APPLE_MENU_COMMAND: &str = "apple_menu_command";
+
 const STATES: usize = 16;
 const KEY_CODES: usize = 128;
-const HEADER: &[u8; 4] = b"CL1\n";
+const HEADER: &[u8; 4] = b"CL2\n";
 
 /// The keys whose name is a character. Every other key keeps its position in
 /// each layout, the keypad included.
@@ -115,24 +124,6 @@ impl KeyboardLayout {
         (characters.len() == STATES * KEY_CODES).then_some(Self { characters })
     }
 
-    /// The bytes in which one copy of this program hands a layout to another.
-    pub fn encode(&self) -> Vec<u8> {
-        HEADER
-            .iter()
-            .copied()
-            .chain(self.characters.iter().flat_map(|unit| unit.to_le_bytes()))
-            .collect()
-    }
-
-    pub const ENCODED_LENGTH: usize = HEADER.len() + STATES * KEY_CODES * 2;
-
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let (units, []) = bytes.strip_prefix(HEADER)?.as_chunks::<2>() else {
-            return None;
-        };
-        Self::from_characters(units.iter().map(|unit| u16::from_le_bytes(*unit)).collect())
-    }
-
     /// The character this key types with exactly these modifiers.
     fn typed(&self, key_code: u16, modifiers: SyntheticKeyModifiers) -> Option<char> {
         let index = state_index(modifiers) * KEY_CODES + usize::from(key_code);
@@ -164,15 +155,120 @@ impl KeyboardLayout {
     }
 }
 
+/// The layouts of the person's input menu, and the one in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardLayouts {
+    layouts: Vec<KeyboardLayout>,
+    current: usize,
+    follows_document: bool,
+}
+
+impl KeyboardLayouts {
+    /// Far more than a person has in the input menu. It bounds what one copy of
+    /// this program reads from another.
+    pub const MAXIMUM: usize = 16;
+    /// The bytes before the first layout. They give the length of the rest.
+    pub const START_LENGTH: usize = HEADER.len() + 3;
+
+    /// `follows_document` says whether macOS switches by itself to the layout a
+    /// document was last used with; `None`, when that can't be read, counts as
+    /// yes. An input method can use a layout that is not in the menu, so
+    /// `current` need not be one of `enabled`. `None` for more than
+    /// [`Self::MAXIMUM`] layouts.
+    pub fn new(
+        current: KeyboardLayout,
+        enabled: Vec<KeyboardLayout>,
+        follows_document: Option<bool>,
+    ) -> Option<Self> {
+        let mut layouts = enabled;
+        let position = layouts.iter().position(|layout| *layout == current);
+        let current = position.unwrap_or_else(|| {
+            layouts.push(current);
+            layouts.len() - 1
+        });
+        (layouts.len() <= Self::MAXIMUM).then_some(Self {
+            layouts,
+            current,
+            follows_document: follows_document.unwrap_or(true),
+        })
+    }
+
+    /// The layout in use.
+    pub fn current(&self) -> &KeyboardLayout {
+        &self.layouts[self.current]
+    }
+
+    /// The bytes in which one copy of this program hands the layouts to
+    /// another.
+    pub fn encode(&self) -> Vec<u8> {
+        let start = [
+            self.layouts.len() as u8,
+            self.current as u8,
+            u8::from(self.follows_document),
+        ];
+        let units = self.layouts.iter().flat_map(|layout| &layout.characters);
+        HEADER
+            .iter()
+            .copied()
+            .chain(start)
+            .chain(units.flat_map(|unit| unit.to_le_bytes()))
+            .collect()
+    }
+
+    /// The length of the whole answer that begins with these
+    /// [`Self::START_LENGTH`] bytes, or `None` for the beginning of anything
+    /// else.
+    pub fn encoded_length(start: &[u8]) -> Option<usize> {
+        let [layouts @ 1..=16, current, 0 | 1] = *start.strip_prefix(HEADER)? else {
+            return None;
+        };
+        (current < layouts)
+            .then(|| Self::START_LENGTH + usize::from(layouts) * STATES * KEY_CODES * 2)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (start, tables) = bytes.split_at_checked(Self::START_LENGTH)?;
+        if Self::encoded_length(start)? != bytes.len() {
+            return None;
+        }
+        let (units, []) = tables.as_chunks::<2>() else {
+            return None;
+        };
+        let units: Vec<_> = units.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+        Some(Self {
+            layouts: units
+                .as_chunks::<{ STATES * KEY_CODES }>()
+                .0
+                .iter()
+                .map(|table| KeyboardLayout::from_characters(table.to_vec()))
+                .collect::<Option<_>>()?,
+            current: usize::from(start[HEADER.len() + 1]),
+            follows_document: start[HEADER.len() + 2] == 1,
+        })
+    }
+
+    /// Whether this key is the same shortcut in every layout.
+    fn agree_on(&self, key_code: u16, modifiers: SyntheticKeyModifiers) -> bool {
+        let mut named = self
+            .layouts
+            .iter()
+            .map(|layout| named_character(layout, key_code, modifiers));
+        let first = named.next().flatten();
+        self.layouts.len() == 1 || first.is_some() && named.all(|character| character == first)
+    }
+}
+
 /// Why a shortcut is not sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyRefusal {
     /// It is on the list of refused shortcuts, by its name or by what the key
     /// types.
     Blocked(&'static BlockedChord),
-    /// The layout can't be read, and with these modifiers some character is on
-    /// the list.
+    /// The layout can't be read, so it isn't known which shortcut would be sent.
     LayoutUnreadable,
+    /// macOS switches the layout by itself, and the key is another shortcut in
+    /// one of the layouts.
+    LayoutMaySwitch,
 }
 
 impl KeyRefusal {
@@ -180,8 +276,15 @@ impl KeyRefusal {
         match self {
             Self::Blocked(blocked) => blocked.reason,
             Self::LayoutUnreadable => LAYOUT_UNREADABLE,
+            Self::LayoutMaySwitch => LAYOUT_MAY_SWITCH,
         }
     }
+}
+
+/// Whether a character key held with these modifiers is a command rather than
+/// text.
+pub(crate) fn is_shortcut(modifiers: SyntheticKeyModifiers) -> bool {
+    modifiers.command || modifiers.control || modifiers.option
 }
 
 /// The modifiers that choose between the characters printed on a key. With
@@ -196,14 +299,37 @@ fn choosing_modifiers(modifiers: SyntheticKeyModifiers) -> SyntheticKeyModifiers
     }
 }
 
+/// The letter a control character stands for: Control-A arrives as the first
+/// one.
+fn control_letter(typed: char) -> Option<char> {
+    matches!(typed, '\u{1}'..='\u{1a}').then(|| char::from(b'a' - 1 + typed as u8))
+}
+
+/// The character that an application takes a shortcut with this key for. A
+/// layout for another script types its own letters without Command, but may
+/// still give Control its Latin ones.
+fn named_character(
+    layout: &KeyboardLayout,
+    key_code: u16,
+    modifiers: SyntheticKeyModifiers,
+) -> Option<char> {
+    let controlled = (modifiers.control && !modifiers.option)
+        .then(|| layout.typed(key_code, modifiers).and_then(control_letter))
+        .flatten();
+    controlled.or_else(|| {
+        layout
+            .typed(key_code, choosing_modifiers(modifiers))
+            .map(|typed| typed.to_ascii_lowercase())
+    })
+}
+
 /// The keys that a typed character can mean in a shortcut. With Control a
 /// letter arrives as a control character, two of which are also Backspace and
 /// Escape.
 fn keys_meant(typed: char, control: bool) -> impl Iterator<Item = SyntheticKey> {
-    let letter = match typed {
-        '\u{1}'..='\u{1a}' if control => char::from(b'a' - 1 + typed as u8),
-        _ => typed.to_ascii_lowercase(),
-    };
+    let letter = control_letter(typed)
+        .filter(|_| control)
+        .unwrap_or_else(|| typed.to_ascii_lowercase());
     let editing = match typed {
         '\u{8}' | '\u{7f}' => Some(SyntheticKey::Backspace),
         '\u{1b}' => Some(SyntheticKey::Escape),
@@ -217,6 +343,47 @@ fn keys_meant(typed: char, control: bool) -> impl Iterator<Item = SyntheticKey> 
         .chain(editing.filter(|_| !control))
 }
 
+/// The listed shortcut that this key is in `layout` with these modifiers.
+fn blocked_in(
+    layout: &KeyboardLayout,
+    key_code: u16,
+    modifiers: SyntheticKeyModifiers,
+) -> Option<&'static BlockedChord> {
+    [
+        SyntheticKeyModifiers::NONE,
+        choosing_modifiers(modifiers),
+        modifiers,
+    ]
+    .into_iter()
+    .filter_map(|state| Some((layout.typed(key_code, state)?, state.control)))
+    .flat_map(|(typed, control)| keys_meant(typed, control))
+    .find_map(|meant| blocked_chord(modifiers, meant, BlockedChordPlatform::MacOs))
+}
+
+/// Every character that a menu can name this shortcut by: the one it was asked
+/// for with, and what its key types in each layout.
+pub(crate) fn characters_sent(
+    layouts: Option<&KeyboardLayouts>,
+    key: SyntheticKey,
+    modifiers: SyntheticKeyModifiers,
+    key_code: u16,
+) -> Vec<char> {
+    let Some(asked) = key_character(key) else {
+        return Vec::new();
+    };
+    let layouts = layouts.map_or(&[][..], |layouts| &layouts.layouts);
+    let typed = layouts.iter().flat_map(|layout| {
+        [
+            layout.typed(key_code, SyntheticKeyModifiers::NONE),
+            layout.typed(key_code, choosing_modifiers(modifiers)),
+            named_character(layout, key_code, modifiers),
+        ]
+    });
+    std::iter::once(asked)
+        .chain(typed.flatten().flat_map(char::to_lowercase))
+        .collect()
+}
+
 /// The key code to send for `key` with `modifiers`, or why nothing is sent.
 ///
 /// `position` is the key's code on a US keyboard. It is sent when no key types
@@ -224,7 +391,7 @@ fn keys_meant(typed: char, control: bool) -> impl Iterator<Item = SyntheticKey> 
 /// keyboard is still the key that has it printed, and adding Shift would make
 /// another shortcut. The refusal check then looks at what that key types.
 pub fn key_code_to_send(
-    layout: Option<&KeyboardLayout>,
+    layouts: Option<&KeyboardLayouts>,
     key: SyntheticKey,
     modifiers: SyntheticKeyModifiers,
     position: u16,
@@ -235,31 +402,34 @@ pub fn key_code_to_send(
     let Some(character) = key_character(key) else {
         return Ok(position);
     };
-    let Some(layout) = layout else {
-        // Any character key could be the listed one, also in a layout somebody
-        // made that has Escape or Delete on such a key.
-        let listed = BLOCKED_CHORDS.iter().any(|blocked| {
-            blocked.platform == BlockedChordPlatform::MacOs
-                && blocked.reason != MENU_FOCUS
-                && blocked.modifiers == modifiers
-        });
-        return if listed {
+    let Some(layouts) = layouts else {
+        // The US position can be the key of any other shortcut: on a French
+        // keyboard Command-A would quit the application and Command-Z close
+        // its window.
+        return if is_shortcut(modifiers) {
             Err(KeyRefusal::LayoutUnreadable)
         } else {
             Ok(position)
         };
     };
-    let choosing = choosing_modifiers(modifiers);
-    let key_code = [modifiers, choosing]
+    let key_code = [modifiers, choosing_modifiers(modifiers)]
         .into_iter()
-        .find_map(|state| layout.key_typing(character, state, position))
+        .find_map(|state| layouts.current().key_typing(character, state, position))
         .unwrap_or(position);
-    [SyntheticKeyModifiers::NONE, choosing, modifiers]
-        .into_iter()
-        .filter_map(|state| Some((layout.typed(key_code, state)?, state.control)))
-        .flat_map(|(typed, control)| keys_meant(typed, control))
-        .find_map(|meant| blocked_chord(modifiers, meant, BlockedChordPlatform::MacOs))
-        .map_or(Ok(key_code), |blocked| Err(KeyRefusal::Blocked(blocked)))
+    // The key is chosen for the current layout and has to be harmless in every
+    // other one, which the application may already be switching to.
+    if let Some(blocked) = layouts
+        .layouts
+        .iter()
+        .find_map(|layout| blocked_in(layout, key_code, modifiers))
+    {
+        return Err(KeyRefusal::Blocked(blocked));
+    }
+    if is_shortcut(modifiers) && layouts.follows_document && !layouts.agree_on(key_code, modifiers)
+    {
+        return Err(KeyRefusal::LayoutMaySwitch);
+    }
+    Ok(key_code)
 }
 
 #[cfg(test)]

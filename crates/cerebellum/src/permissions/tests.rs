@@ -4,6 +4,7 @@ use crate::agent_grants::{
     InMemoryAgentGrantStorage, LegacyGrantSource,
 };
 use crate::browser_standing_grants::WallClock;
+use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
 use crate::email_rules::DenialCheck;
 use crate::management;
 use crate::test_support::HANG_GUARD;
@@ -40,6 +41,16 @@ impl LegacyGrantSource for Empty {
         Ok(AgentGrantStoreState::default())
     }
 }
+/// The code of an application with the signature that the rows store.
+struct FixtureCode;
+impl AppCode for FixtureCode {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        Err(AppIdentityUnreadable::Unsigned)
+    }
+    fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+        Ok(requirement == "fixture signer")
+    }
+}
 struct Apps;
 impl management::TargetResolver for Apps {
     fn resolve(&self, bundle: &str) -> TargetResolution {
@@ -58,6 +69,10 @@ impl management::TargetResolver for Apps {
             }
             .into(),
         )
+    }
+
+    fn app_code(&self, _: &ProcessGrant) -> Arc<dyn AppCode> {
+        Arc::new(FixtureCode)
     }
 
     #[cfg(takeover_timed_approval_reviewed)]
@@ -292,12 +307,18 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
         // Keep their shape, lifetimes and provenance pinned, but compare the
         // display text against a literal served-reply golden instead.
         //
-        // The frozen examples also use the former scope labels in the two
-        // site rows. Only those two scope labels are swapped, and only
+        // The frozen examples also use the former scope labels in the site and
+        // app rows. Only those scope labels are swapped, and only
         // after checking the frozen row holds exactly the former text and the
         // served golden exactly the current text; every other byte still
         // comes from the frozen example.
-        const RENAMED_SITE_SCOPES: [(&str, &str, &str); 2] = [
+        const RENAMED_SCOPES: [(&str, &str, &str); 4] = [
+            (
+                "grt_01",
+                "the app TextEdit",
+                "the app com.apple.TextEdit",
+            ),
+            ("grt_05", "the app Preview", "the app com.apple.Preview"),
             (
                 "grt_03",
                 "the site github.com in the agent browser",
@@ -320,7 +341,7 @@ fn assert_vector(name: &str, mut expected: Value, ty: FrameType, actual: Value) 
                 .unwrap();
             row["subject_label"] = rendered["subject_label"].clone();
             if let Some((_, frozen, current)) =
-                RENAMED_SITE_SCOPES.iter().find(|(id, ..)| row["id"] == *id)
+                RENAMED_SCOPES.iter().find(|(id, ..)| row["id"] == *id)
             {
                 assert_eq!(row["scope_label"], *frozen, "{name}: frozen scope label");
                 assert_eq!(
