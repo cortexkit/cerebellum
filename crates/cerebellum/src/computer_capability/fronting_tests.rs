@@ -455,6 +455,8 @@ use cerebellum_computer::platform::{
 use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 
 mod background_pictures;
+#[cfg(target_os = "macos")]
+mod dock_samples;
 mod menu_commands;
 mod screen_lock;
 mod unrecorded_press;
