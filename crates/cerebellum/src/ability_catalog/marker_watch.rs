@@ -4,6 +4,7 @@
 pub(super) mod test_bus;
 
 use std::{
+    collections::VecDeque,
     future::{pending, Future},
     pin::Pin,
     sync::{
@@ -101,6 +102,9 @@ pub(crate) struct Triggers {
     retry_connection: Notify,
     flushed_prefetches: Semaphore,
     fallback: watch::Sender<Fallback>,
+    /// The Fonso registry may have changed. Only counts as a signal: the work
+    /// it starts runs elsewhere, so it can't hold up the installs.
+    registry: watch::Sender<()>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +123,7 @@ impl Default for Triggers {
             retry_connection: Notify::new(),
             flushed_prefetches: Semaphore::new(0),
             fallback: watch::Sender::new(Fallback::Off),
+            registry: watch::Sender::new(()),
         }
     }
 }
@@ -131,6 +136,14 @@ impl Triggers {
     pub(crate) fn prefetch_sent(&self) {
         self.flushed_prefetches.add_permits(1);
         self.wake_connection();
+    }
+
+    pub(super) fn registry_changes(&self) -> watch::Receiver<()> {
+        self.registry.subscribe()
+    }
+
+    fn registry_changed(&self) {
+        self.registry.send_replace(());
     }
 
     fn set_fallback(&self, next: Fallback) {
@@ -208,6 +221,8 @@ impl Markers for BucketWatch {
 
 enum WatchEvent {
     Marker(Marker),
+    /// The `registry` key: a Fonso was created, changed or deleted.
+    Registry,
     Missing,
     Reset,
     Ignored,
@@ -215,6 +230,7 @@ enum WatchEvent {
 
 fn watch_event(item: Result<BucketItem, BusError>) -> Result<WatchEvent, WatchRefusal> {
     match item {
+        Ok(BucketItem::Put { key, .. }) if key == "registry" => Ok(WatchEvent::Registry),
         Ok(BucketItem::Put { key, value, .. }) => {
             Ok(Marker::new(&key, &value).map_or(WatchEvent::Ignored, WatchEvent::Marker))
         }
@@ -371,6 +387,8 @@ async fn watch_connection(
             .then(|| consumer.installations().map(reporting::Connection::new))
             .flatten();
         let mut watch = if connected {
+            // The bus was away, so a change may have been missed.
+            consumer.triggers.registry_changed();
             let _ = refresh(consumer).await;
             // Reopen the watch to replay the latest marker even if the SDK
             // already delivered its revision before a failed reconcile.
@@ -379,6 +397,7 @@ async fn watch_connection(
             None
         };
         let mut retry_at = (connected && watch.is_none()).then(|| Instant::now() + RETRY_DELAY);
+        let mut waiting = VecDeque::new();
         loop {
             let delivery = tokio::select! {
                 biased;
@@ -401,20 +420,22 @@ async fn watch_connection(
                     retry_at = watch.is_none().then(|| Instant::now() + RETRY_DELAY);
                     continue;
                 }
-                delivery = next_event(&mut watch) => delivery,
+                delivery = next_delivery(&mut waiting, &mut watch) => delivery,
             };
             match delivery {
                 Ok(WatchEvent::Marker(Marker { slot, value }))
                     if processed[slot].as_ref() != Some(&value) =>
                 {
-                    if consumer
-                        .reconcile_installations(Some(&value), Instant::now() + CHECK_READ_BUDGET)
+                    let reconciled = consumer
+                        .reconcile_installations(Some(&value), Instant::now() + CHECK_READ_BUDGET);
+                    if signalling_registry(consumer, &mut waiting, &mut watch, reconciled)
                         .await
                         .is_ok()
                     {
                         processed[slot] = Some(value);
                     }
                 }
+                Ok(WatchEvent::Registry) => consumer.triggers.registry_changed(),
                 Ok(WatchEvent::Missing) => {
                     *processed = [None, None];
                     watch = None;
@@ -422,6 +443,7 @@ async fn watch_connection(
                     retry_at = Some(Instant::now() + RETRY_DELAY);
                 }
                 Ok(WatchEvent::Reset) => {
+                    consumer.triggers.registry_changed();
                     *processed = [None, None];
                     refresh_after_watch_change(consumer).await;
                 }
@@ -434,6 +456,41 @@ async fn watch_connection(
                 }
             }
         }
+    }
+}
+
+type Delivery = Result<WatchEvent, WatchRefusal>;
+
+/// Do an install's `work`, which can take many seconds, and signal a change of
+/// the Fonso registry meanwhile. Everything else that arrives waits its turn.
+async fn signalling_registry<T>(
+    consumer: &Consumer,
+    waiting: &mut VecDeque<Delivery>,
+    watch: &mut Option<Box<dyn Markers>>,
+    work: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    loop {
+        // After either of these the watch is opened again, so read no further.
+        let ended = matches!(waiting.back(), Some(Ok(WatchEvent::Missing) | Err(_)));
+        tokio::select! {
+            biased;
+            result = &mut work => return result,
+            delivery = next_event(watch), if !ended => match delivery {
+                Ok(WatchEvent::Registry) => consumer.triggers.registry_changed(),
+                other => waiting.push_back(other),
+            },
+        }
+    }
+}
+
+async fn next_delivery(
+    waiting: &mut VecDeque<Delivery>,
+    watch: &mut Option<Box<dyn Markers>>,
+) -> Delivery {
+    match waiting.pop_front() {
+        Some(delivery) => delivery,
+        None => next_event(watch).await,
     }
 }
 
@@ -482,7 +539,7 @@ fn record_watch_refusal(
     }
 }
 
-async fn next_event(watch: &mut Option<Box<dyn Markers>>) -> Result<WatchEvent, WatchRefusal> {
+async fn next_event(watch: &mut Option<Box<dyn Markers>>) -> Delivery {
     match watch {
         Some(watch) => watch.next_event().await,
         None => pending().await,

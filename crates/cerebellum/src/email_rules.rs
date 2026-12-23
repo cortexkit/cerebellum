@@ -11,6 +11,7 @@ use crate::mail_handoffs::{Drain, Settlement};
 use crate::mail_leftovers::Leftovers;
 
 mod computer;
+mod deleted;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 pub(crate) mod matching;
 mod scope;
@@ -204,6 +205,8 @@ struct State {
     /// Ids of the rules removed while a Send they allowed was outstanding. Rule
     /// ids are never reused, so an id stays true for as long as this process.
     removed_during_send: HashSet<String>,
+    /// Agents that no longer exist. No rule is saved for them.
+    ended: HashSet<String>,
 }
 
 pub(crate) struct Store {
@@ -319,6 +322,9 @@ impl Store {
     ) -> Result<Vec<Rule>, AddError> {
         let mut state = self.state.lock().await;
         let (mut rows, present) = self.storage.load(&mut state, request_live)?;
+        if state.ended.contains(add.agent_id) {
+            return Err(Error::Unavailable.into());
+        }
         // The caller read the replaced rule's effect before this lock (to
         // decide which confirmation to ask for). Checking here only that the
         // id is still present is enough, because a rule id's effect never

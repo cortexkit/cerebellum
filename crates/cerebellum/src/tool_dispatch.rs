@@ -2867,6 +2867,14 @@ pub(super) async fn handle_browser_control(
             let _slot = planes
                 .sessions
                 .guard_launch_attempt(&accepted.identity.conversation_key, &browser_session_id);
+            // Asked only once the session holds its slot: a deletion of this
+            // Fonso then either refuses the launch here or finds it and waits.
+            if !planes
+                .deleted_fonsos
+                .admit_launch(&planes.sessions, &accepted.identity)
+            {
+                return json!({"outcome": "no_profile", "profile_disposition": "none"});
+            }
             if let Some(refusal) =
                 browser_launch_prerequisite(&planes.browser_choice, planes.runtime_browser.as_ref())
             {

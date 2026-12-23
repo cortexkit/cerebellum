@@ -1,0 +1,174 @@
+//! End what a Fonso has running, then delete its own browser.
+
+use std::{collections::BTreeSet, path::Path, sync::Arc};
+
+use super::Counts;
+use crate::{
+    profile::{deleted::DurableDeletion, ProfileRegistry, RegistryError},
+    profile_custody::{ProfileCustodyAcquisition, ProfileCustodyKey, ProfileCustodyLocks},
+    scope_watch::ScopeKey,
+    user_browser_bridge::{ClaimRelease, Route},
+    Planes,
+};
+
+/// The routes on which this Fonso itself acts.
+fn routes_of(planes: &Planes, agent: &str) -> Vec<((u16, u32), crate::AcceptedBindFacts)> {
+    planes
+        .routes
+        .inner
+        .read()
+        .expect("route bindings lock poisoned")
+        .iter()
+        .filter(|(_, facts)| {
+            facts.admits_session_calls()
+                && facts.agent_project_id_attested
+                && facts.identity.agent_project_id == agent
+        })
+        .map(|(route, facts)| (*route, facts.clone()))
+        .collect()
+}
+
+/// Whether another Fonso acts in the conversation. The key is only a label, and
+/// what is ended by it must not be another Fonso's.
+fn has_other_agent(planes: &Planes, agent: &str, conversation: &str) -> bool {
+    planes
+        .routes
+        .inner
+        .read()
+        .expect("route bindings lock poisoned")
+        .values()
+        .any(|facts| {
+            facts.admits_session_calls()
+                && facts.identity.conversation_key == conversation
+                && facts.identity.agent_project_id != agent
+        })
+}
+
+/// Withdraw its cards, give back its tabs in the person's Chrome and close its
+/// browsers, each as at the end of a session.
+pub(super) async fn end_live_work(
+    planes: &Planes,
+    agent: &str,
+    launched: BTreeSet<String>,
+    counts: &mut Counts,
+) {
+    if let Ok(cards) = planes.consent.forget_agent(agent) {
+        counts.add("open_cards", cards);
+    }
+    let mut conversations = launched;
+    for ((channel, epoch), facts) in routes_of(planes, agent) {
+        if let Some(stamp) = &facts.scope {
+            let key = ScopeKey::from_stamp(stamp);
+            if let Some(route) = planes.user_browser.target().end_session(&key) {
+                planes
+                    .user_browser
+                    .goodbye(route, ClaimRelease::SessionEnded);
+            }
+        }
+        planes
+            .user_browser
+            .goodbye(Route { channel, epoch }, ClaimRelease::SessionEnded);
+        conversations.insert(facts.identity.conversation_key);
+    }
+    conversations.retain(|conversation| !has_other_agent(planes, agent, conversation));
+    for conversation in &conversations {
+        planes.image_handles.end_conversation(conversation);
+    }
+    crate::revoke_scope(planes, &conversations).await;
+}
+
+pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
+    on_profiles(planes, |registry| registry.durable_projects())
+        .await
+        .unwrap_or_default()
+}
+
+/// Delete the folders of a deletion that was interrupted after its Fonso was
+/// proven gone.
+pub(super) async fn finish_deletions(planes: &Planes) {
+    on_profiles(planes, |registry| registry.finish_deletions()).await;
+}
+
+/// Whether the Fonso has no browser profile here any more.
+pub(super) async fn delete_profile(planes: &Planes, agent: &str, counts: &mut Counts) -> bool {
+    let owned = agent.to_owned();
+    let executable = planes
+        .browser_config
+        .as_ref()
+        .and_then(|config| config.executable_path.clone());
+    let deleted = on_profiles_or(planes, DurableDeletion::NoProfile, move |registry| {
+        delete(registry, &owned, executable.as_deref())
+    })
+    .await;
+    match deleted {
+        Some(DurableDeletion::Deleted) => counts.add("browser_profiles", 1),
+        Some(DurableDeletion::FolderLeft) => counts.add("browser_profiles_unfinished", 1),
+        Some(DurableDeletion::NoProfile) => {}
+        None => return false,
+    }
+    true
+}
+
+/// An error when anything about the profile is in doubt. It is then unchanged,
+/// or at a step from which the next attempt goes on.
+fn delete(
+    registry: &ProfileRegistry,
+    agent: &str,
+    executable: Option<&Path>,
+) -> Result<DurableDeletion, RegistryError> {
+    if !registry.durable_projects()?.contains(agent) {
+        return Ok(DurableDeletion::NoProfile);
+    }
+    let taken = |_| RegistryError::Conflict;
+    // A launch takes the same custody first. While a browser of this profile
+    // runs, or couldn't be proven to have ended, it is taken.
+    let mut locks =
+        ProfileCustodyLocks::open_filesystem(registry.root().canonical_path()).map_err(taken)?;
+    let holder = locks.mint_holder().map_err(taken)?;
+    let ProfileCustodyAcquisition::Acquired(claim) = locks
+        .acquire(ProfileCustodyKey::durable(agent), holder)
+        .map_err(taken)?
+    else {
+        return Err(RegistryError::Conflict);
+    };
+    let deleted =
+        registry.delete_durable_for_good(agent, |folder| is_unused(folder, executable), |_| Ok(()));
+    let _ = locks.release_exact(&claim);
+    deleted
+}
+
+#[cfg(unix)]
+fn is_unused(folder: &Path, executable: Option<&Path>) -> bool {
+    use crate::launch_recovery::{read_profile_evidence, SystemProcessTable};
+    read_profile_evidence(folder, executable, &SystemProcessTable)
+        .permits_clear()
+        .is_ok()
+}
+
+/// A browser keeps files in its profile open, and Windows moves no folder while
+/// anything in it is open. So the move itself is the proof.
+#[cfg(windows)]
+fn is_unused(_folder: &Path, _executable: Option<&Path>) -> bool {
+    true
+}
+
+async fn on_profiles<T: Default + Send + 'static>(
+    planes: &Planes,
+    work: impl FnOnce(&ProfileRegistry) -> Result<T, RegistryError> + Send + 'static,
+) -> Option<T> {
+    on_profiles_or(planes, T::default(), work).await
+}
+
+/// `without` when there are no profiles here, `None` when the work failed.
+async fn on_profiles_or<T: Send + 'static>(
+    planes: &Planes,
+    without: T,
+    work: impl FnOnce(&ProfileRegistry) -> Result<T, RegistryError> + Send + 'static,
+) -> Option<T> {
+    let management = Arc::clone(&planes.management);
+    tokio::task::spawn_blocking(move || management.with_existing_profiles(work))
+        .await
+        .ok()?
+        .ok()
+        .map(|done| done.unwrap_or(without))
+}

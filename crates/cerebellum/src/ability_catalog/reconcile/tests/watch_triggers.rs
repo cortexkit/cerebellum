@@ -1265,6 +1265,52 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
     }).await;
 }
 
+/// The same watch serves the installs and the Fonsos, but neither starts or
+/// repeats the other's work.
+#[tokio::test(start_paused = true)]
+async fn registry_marker_signals_a_change_and_leaves_the_installs_alone() {
+    let rig = Rig::new();
+    rig.ready();
+    let mut changes = rig.consumer.registry_changes();
+    let (bus, mut driver) = FakeBus::new(false);
+    let consumer = rig.consumer.clone();
+    // Longer than the hanging read below may take.
+    let guard = Duration::from_secs(60);
+    isolate_watch_refusal(watching_for(guard, consumer, bus, async {
+        let markers = driver.opened.recv().await.unwrap().unwrap();
+        changes.changed().await.unwrap();
+        rig.saw_read().await;
+        let reads = rig.methods(INSTALL);
+
+        markers.put("registry", "7");
+        changes.changed().await.unwrap();
+        assert_eq!(rig.methods(INSTALL), reads);
+
+        // The installs read again for their own marker, and only they do.
+        markers.put(INSTALL_KEY, "8");
+        rig.saw_read().await;
+        assert!(!changes.has_changed().unwrap());
+
+        // A read that hangs doesn't hold back the next change.
+        rig.read(Read::Stall);
+        markers.put(INSTALL_KEY, "9");
+        rig.saw_read().await;
+        markers.put("registry", "8");
+        changes.changed().await.unwrap();
+
+        // The bus was away and comes back.
+        rig.ready();
+        driver
+            .state
+            .send_replace(cortexkit_bus_client::ConnectionState::Reconnecting { since_unix_ms: 1 });
+        driver
+            .state
+            .send_replace(cortexkit_bus_client::ConnectionState::Connected);
+        changes.changed().await.unwrap();
+    }))
+    .await;
+}
+
 #[test]
 fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
     // Blocking verification, compilation and writes are awaited by the caller. They

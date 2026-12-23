@@ -497,6 +497,32 @@ impl HeldProfile {
         })
     }
 
+    /// Move the directory to a free `name` in `root`, through the handle whose
+    /// identity the caller was given. Windows refuses while anything inside the
+    /// directory is open.
+    pub fn rename_into_root(
+        self,
+        root: &HeldRoot,
+        name: &OsStr,
+        on_reopened_identity: impl FnOnce(DirectoryIdentity) -> Result<(), OpenError>,
+    ) -> Result<(), OpenError> {
+        // This handle doesn't share deletion, which a rename needs.
+        drop(self.file);
+        let target = open_relative(
+            self.parents.last().unwrap_or_else(|| root.file()),
+            &self.name,
+            REMOVE_ACCESS,
+            SHARE_HELD,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+            None,
+        )?;
+        ordinary_directory(&target)?;
+        on_reopened_identity(directory_identity(&target)?)?;
+        entries::rename_into(&target, root.file(), name, false)?;
+        Ok(())
+    }
+
     /// Pass the reopened directory's identity to the caller while keeping its handle pinned.
     pub fn remove_tree(
         self,

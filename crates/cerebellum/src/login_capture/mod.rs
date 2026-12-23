@@ -46,6 +46,8 @@ mod cleanup;
 mod host_fs;
 mod navigate;
 mod scratch;
+#[cfg(unix)]
+pub(crate) use host_fs::remove_everything_in;
 pub use navigate::CaptureNavigateError;
 use scratch::{capture_cleanup_remedy, ResidueCause, RETAINED_SCRATCH_REMEDY};
 

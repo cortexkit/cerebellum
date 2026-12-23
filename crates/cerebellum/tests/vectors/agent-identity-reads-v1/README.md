@@ -17,3 +17,5 @@ at commit `b9696127a4095e76b5ace3503aab877d449702f0`. Its checksum is also pinne
 It covers the full registry-name list, token-based unchanged replies, and a
 malformed request. The names are display text; the attested agent id selects
 the row and is never used as a display-name fallback.
+
+`agent-list-include-gone.json`, `agent-resolve.json` and `agent-resolve-merged.json` are copied byte for byte from `test-vectors/agent-identity-reads-v1/` in `cortexkit/entorhinal` at tag `agent-identity-reads-v1.4`.

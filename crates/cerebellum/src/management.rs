@@ -4393,6 +4393,7 @@ mod tests {
 
 mod agent_enforcement;
 pub(crate) use agent_enforcement::WebsiteAnswer;
+mod existing_profiles;
 pub(crate) mod retained_browser_ops;
 #[cfg(test)]
 mod retained_browser_ops_tests;
