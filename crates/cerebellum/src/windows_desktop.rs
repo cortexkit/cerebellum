@@ -29,7 +29,7 @@ pub(crate) fn is_row(name: &str) -> bool {
 }
 
 /// The rows that send real keyboard or mouse input.
-fn is_input_row(name: &str) -> bool {
+pub(crate) fn is_input_row(name: &str) -> bool {
     KEYBOARD_ROWS.contains(&name) || is_takeover_row(name)
 }
 

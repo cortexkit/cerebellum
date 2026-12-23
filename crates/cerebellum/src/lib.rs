@@ -647,8 +647,11 @@ fn declaration_gate_passes(
         return false;
     }
     let id = declaration.capability_id.as_str();
+    // `windows_desktop::declare` holds each Windows row to its Windows reviews.
+    // The rows that send real input also stay behind the reviews below, which
+    // cover that surface on every system but Linux.
     #[cfg(windows)]
-    if windows_desktop::is_row(id) {
+    if windows_desktop::is_row(id) && !windows_desktop::is_input_row(id) {
         return gate_passes(outcomes, "release_signing_topology_revision");
     }
     #[cfg(target_os = "linux")]
