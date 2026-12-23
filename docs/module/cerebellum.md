@@ -103,13 +103,16 @@ A Fonso can also fill a sign-in form in its own browser from a login you saved i
 
 This works on macOS. Each of the five is an ability that you turn on for one Fonso at a time.
 
-1. Open the Fonso's settings, choose **Abilities** and turn on the one you want. You can also just ask your Fonso; it then sends you an approval card.
-2. Choose what it may read: single calendars, reminder lists, contact groups or mailboxes. For Messages, choose all chats or the phone numbers and addresses you list.
-3. macOS asks for its own permission the first time. Calendar, Reminders and Contacts each ask once. Messages and Mail need **Full Disk Access** for the small helper program `ck-cerebellum-fda`; the app shows you where to turn it on.
+1. In the CortexKit desktop app, right-click the Fonso in the list on the left and choose **Details…**. In the row **Made of**, press **Change…** and open the tab **Abilities**.
+2. Tick the box beside the ability, for example Calendar, and choose below it what the Fonso may read: single calendars, reminder lists, contact groups or mailboxes. For Messages, choose all chats or the phone numbers and addresses you list.
+3. Press **Save** and confirm that it's you.
+4. macOS asks for its own permission the first time. Calendar, Reminders and Contacts each ask once. Messages and Mail need **Full Disk Access** for the small helper program `ck-cerebellum-fda`; the app shows you where to turn it on.
+
+You can also just ask your Fonso for something in your calendar. It then sends you an approval card for the ability.
 
 A Fonso sees only what you chose. If you listed single people in Messages, it sees a group chat only when you listed everyone in it. It can read, but not send, change or delete. What it reads goes to the AI model it works with, like everything else it reads.
 
-To stop it, turn the ability off in the same place.
+To stop it, untick the ability on the same page and save, or press **Revoke** beside it in the list **Permissions** on the page **Computers**.
 
 ### Choose background or foreground app use
 
