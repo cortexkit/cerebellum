@@ -2170,6 +2170,8 @@ where
                 grant: grant.clone(),
                 field: focus.as_ref().map(|focus| focus.handle.clone()),
                 total: text.chars().count(),
+                work: work.clone(),
+                posting_end: None,
                 stop: Default::default(),
             });
         let focus_stop = typed_focus.as_ref().map(|focus| focus.stop.clone());

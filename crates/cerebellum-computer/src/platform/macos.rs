@@ -4071,16 +4071,17 @@ mod cached_element_tests {
         #[test]
         fn the_guard_is_asked_between_the_characters_and_can_stop_the_text() {
             #[derive(Default)]
-            struct StopsAfterTab(Vec<(char, usize)>);
+            struct StopsAfterTab(Vec<(Option<char>, char, usize)>);
             impl TypedTextGuard for StopsAfterTab {
                 fn before_next(
                     &mut self,
-                    previous: char,
+                    previous: Option<char>,
+                    next: char,
                     typed: usize,
                     _: &dyn Fn() -> bool,
                 ) -> Result<(), &'static str> {
-                    self.0.push((previous, typed));
-                    if previous == '\t' {
+                    self.0.push((previous, next, typed));
+                    if previous == Some('\t') {
                         return Err("secure_field_focused");
                     }
                     Ok(())
@@ -4108,7 +4109,10 @@ mod cached_element_tests {
                     held_state: HeldStateDisposition::NoneHeld,
                 }))
             );
-            assert_eq!(guard.0, [('🦀', 1), ('\t', 2)]);
+            assert_eq!(
+                guard.0,
+                [(None, '🦀', 0), (Some('🦀'), '\t', 1), (Some('\t'), 'S', 2)]
+            );
             assert_eq!(transport.posted.len(), 4);
 
             let mut driver = MacOs26PlatformDriver::default();

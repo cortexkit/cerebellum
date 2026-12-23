@@ -435,13 +435,14 @@ pub fn post_action_sequence<'a, T: PerProcessEventTransport>(
 
 /// Says whether typed text may go on after a character that can move the focus.
 pub trait TypedTextGuard: Send {
-    /// `previous` was the last of the `typed` characters posted so far, and
-    /// another one follows. Nothing is held down now, so this may wait. It
+    /// `typed` characters were posted so far, the last of them `previous`, and
+    /// `next` follows. Nothing is held down now, so this may wait. It
     /// returns early, with any answer, once `cancelled` says so. The error is
     /// the reason why the rest of the text is not posted.
     fn before_next(
         &mut self,
-        previous: char,
+        previous: Option<char>,
+        next: char,
         typed: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), &'static str>;
@@ -491,17 +492,18 @@ fn post_paced_with_visibility<T: PerProcessEventTransport>(
                 routed.map(|(_, checks)| checks)
             }
             None => {
-                if index == 0 || recovery || roles[index] != SyntheticStepRole::Press {
+                if recovery || roles[index] != SyntheticStepRole::Press {
                     return Ok(0);
                 }
-                if !pacing.interval.is_zero() {
+                if index > 0 && !pacing.interval.is_zero() {
                     transport.wait_between_characters(pacing.interval);
                 }
                 if let Some((characters, guard)) = &mut pacing.guard {
                     // Each character is a press and a release.
                     let typed = index / 2;
+                    let previous = typed.checked_sub(1).map(|last| characters[last]);
                     guard
-                        .before_next(characters[typed - 1], typed, cancelled)
+                        .before_next(previous, characters[typed], typed, cancelled)
                         .map_err(|reason| ProcessEventRefusal::WindowServerUnreadable {
                             reason: reason.into(),
                         })?;
