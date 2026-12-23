@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use cerebellum_macos::apple_mail::inbox_probe::{MailField, Mails, Question};
 use cerebellum_macos::apple_mail::reply_probe::{Change, OutgoingField, Reading, Setting};
+use cerebellum_macos::apple_mail::MailError;
 use serde_json::{json, Value};
 
 use crate::decode;
 use crate::guard::{self, ADDRESS};
-use crate::reply::{arrived, private_folder, Outgoing};
-use crate::run::{failed, Outcome, Probe, Stop};
+use crate::reply::{arrived, left, private_folder, Outgoing};
+use crate::run::{failed, reply as copy, Outcome, Probe, Stop};
 use crate::source_calls::simple_name;
 use crate::text::ARRIVAL;
 use crate::text_cases::{subject, RECIPIENT};
@@ -82,8 +83,16 @@ impl Probe {
     }
 
     fn signature_names(&self, end: Instant) -> Outcome<Vec<String>> {
-        let names = match self.known(Reading::EverySignature, end) {
-            Some(decode::Value::List(names)) => names.iter().map(decode::text).collect(),
+        let Some(time) = left(end) else {
+            return failed("no time was left for reading Mail's signatures");
+        };
+        let names = match self.process.read(Reading::EverySignature, time).result {
+            // Mail says that it can't find them when there is none.
+            Err(failure) if failure.error == MailError::ObjectGone => Some(Vec::new()),
+            Ok(Some(raw)) => match copy(raw).value() {
+                decode::Value::List(names) => names.iter().map(decode::text).collect(),
+                _ => None,
+            },
             _ => None,
         };
         names.map_or_else(|| failed("Mail's signatures could not be read"), Ok)
