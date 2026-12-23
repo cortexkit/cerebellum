@@ -286,6 +286,18 @@ fn windows_person_is_named_although_their_input_also_made_the_observer_miss_an_e
 }
 
 #[test]
+fn windows_reply_tells_of_the_persons_input_also_when_the_watch_was_lost() {
+    crate::fronting_clock::FakeClock::frozen().run(|| {
+        let observer = NativeObserver::keyboard_only_probe_for_test(Arc::default());
+        observer.probe();
+        assert!(observer.lost());
+        assert!(!input_progress(None, &observer).person_input_swallowed);
+        assert!(observer.person_types_for_test(), "kept from the app");
+        assert!(input_progress(None, &observer).person_input_swallowed);
+    });
+}
+
+#[test]
 fn windows_each_piece_fronts_only_after_the_previous_piece_restored() {
     let (report, writes) = scripted_pieces(false, false);
     assert_eq!(

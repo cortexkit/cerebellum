@@ -524,6 +524,25 @@ impl Input {
         }
     }
 
+    /// Look at the focus of an app that has just come forward, before anything
+    /// is sent to it. The first piece finds the field that all of them go to. A
+    /// later one only waits: Windows cleared the focus when the app went back,
+    /// and the field is compared once more right before the sending.
+    fn find_focus<A>(&mut self, app: &A, end: Instant) -> Result<(), SequencePostFailure>
+    where
+        A: FrontedApp<Reading = InputFocus>,
+    {
+        if let Some(plan) = self.waiting.take() {
+            let (element, focus) = known_field(app, self.known.as_deref(), end)
+                .map_err(|refusal| self.refused(refusal))?;
+            self.found = Some(element);
+            self.sequence = Some(plan.aimed_at(focus).map_err(failure)?);
+        } else if self.comes_forward {
+            wait_for_focus(app, end).map_err(|refusal| self.refused(refusal))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn post(
         &mut self,
         index: usize,
@@ -534,36 +553,19 @@ impl Input {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<UnitPosted, SequencePostFailure> {
         let bound = PostBound::new(deadline_ms, cutoff, cancelled);
-        if let Some(plan) = self.waiting.take() {
-            let app = InFront {
-                target,
-                observer,
-                bound: &bound,
-                text: plan.text,
-                #[cfg(all(feature = "desk-probe", debug_assertions))]
-                desk: DeskLooks::default(),
-            };
-            let found = known_field(&app, self.known.as_deref(), bound.end);
+        let app = InFront {
+            target,
+            observer,
+            bound: &bound,
+            text: self.waiting.as_ref().is_some_and(|plan| plan.text),
             #[cfg(all(feature = "desk-probe", debug_assertions))]
-            app.desk
-                .note(self.known.as_ref().map(Vec::len), found.as_ref().err());
-            let (element, focus) = found.map_err(|refusal| self.refused(refusal))?;
-            self.found = Some(element);
-            self.sequence = Some(plan.aimed_at(focus).map_err(failure)?);
-        } else if self.comes_forward {
-            let app = InFront {
-                target,
-                observer,
-                bound: &bound,
-                text: false,
-                #[cfg(all(feature = "desk-probe", debug_assertions))]
-                desk: DeskLooks::default(),
-            };
-            let steady = wait_for_focus(&app, bound.end);
-            #[cfg(all(feature = "desk-probe", debug_assertions))]
-            app.desk.note(None, steady.as_ref().err());
-            steady.map_err(|refusal| self.refused(refusal))?;
-        }
+            desk: DeskLooks::default(),
+        };
+        let found = self.find_focus(&app, bound.end);
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        app.desk
+            .note(self.known.as_ref().map(Vec::len), found.as_ref().err());
+        found?;
         self.sequence
             .as_mut()
             .ok_or_else(|| failure("focus_unreadable"))?
@@ -619,12 +621,12 @@ impl DeskLooks {
         }
     }
 
-    fn note(&self, known: Option<usize>, refused: Option<&front_focus::Refusal>) {
-        let refused = refused.map(|refused| match refused {
-            front_focus::Refusal::Failed(reason) => *reason,
-            front_focus::Refusal::Cancelled => "cancelled",
-            front_focus::Refusal::NotKnown(_) => "focus_not_known",
-        });
+    fn note(&self, known: Option<usize>, refused: Option<&SequencePostFailure>) {
+        // An app that stays in front isn't asked again.
+        if self.looks.get() == 0 && refused.is_none() {
+            return;
+        }
+        let refused = refused.map(|failure| &failure.refusal);
         cerebellum_windows::desk_note!(
             "input_focus.in_front",
             "took={:?} looks={} without_focus={} changes={} last_change_at={:?} known_fields={known:?} refused={refused:?}",
@@ -1021,6 +1023,81 @@ mod tests {
             assert_eq!(matches_advance(15 - width, 10, text, Some(width)), None);
             assert_eq!(matches_advance(12, 10, text, None), None);
         }
+    }
+
+    /// An app that shows its focus only on the third look after it came forward.
+    struct SlowApp {
+        start: Instant,
+        at: std::cell::Cell<u64>,
+        shows_focus: bool,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl SlowApp {
+        fn come_forward(shows_focus: bool) -> Self {
+            Self {
+                start: Instant::now(),
+                at: Default::default(),
+                shows_focus,
+                reads: Default::default(),
+            }
+        }
+
+        /// How a piece finds the focus, and how long it waited for that.
+        fn asked_by(&self, input: &mut Input) -> (Result<(), ProcessEventRefusal>, u64) {
+            let found = input.find_focus(self, self.start + Duration::from_millis(400));
+            (found.map_err(|failure| failure.refusal), self.at.get())
+        }
+    }
+
+    impl FrontedApp for SlowApp {
+        type Reading = InputFocus;
+
+        fn now(&self) -> Instant {
+            self.start + Duration::from_millis(self.at.get())
+        }
+        fn pause(&self) {
+            self.at.set(self.at.get() + 1);
+        }
+        fn undisturbed(&self) -> Result<(), front_focus::Refusal> {
+            Ok(())
+        }
+        fn focus_window(&self) -> Option<u32> {
+            (self.shows_focus && self.at.get() >= 2).then_some(9)
+        }
+        fn read(&self) -> Result<(ElementHandle, InputFocus), &'static str> {
+            self.reads.set(self.reads.get() + 1);
+            let element = crate::app_state::source::RawElement::fixture(1, "AXTextField").handle;
+            let caret = Some((0, 0));
+            Ok((element.clone(), InputFocus { element, caret }))
+        }
+    }
+
+    #[test]
+    fn windows_later_piece_waits_for_the_focus_of_an_app_that_comes_forward_again() {
+        let plan = |text: &str| Plan {
+            pieces: split_text(text).unwrap(),
+            text: true,
+        };
+        let text = "a".repeat(40);
+        let mut input = Input::behind(plan(&text), None);
+        let app = SlowApp::come_forward(true);
+        assert_eq!(app.asked_by(&mut input), (Ok(()), 4));
+        assert_eq!((app.reads.get(), input.sent().is_some()), (1, true));
+
+        // The second piece: the app went back and comes forward once more.
+        let app = SlowApp::come_forward(true);
+        assert_eq!(app.asked_by(&mut input), (Ok(()), 4));
+        assert_eq!(app.reads.get(), 0, "the field is chosen only once");
+        let (found, _) = SlowApp::come_forward(false).asked_by(&mut input);
+        assert_eq!(found, Err(failure("focus_unreadable").refusal));
+
+        // An app that was in front stays there, so nothing cleared its focus.
+        input.comes_forward = false;
+        assert_eq!(
+            SlowApp::come_forward(false).asked_by(&mut input),
+            (Ok(()), 0)
+        );
     }
 
     #[test]

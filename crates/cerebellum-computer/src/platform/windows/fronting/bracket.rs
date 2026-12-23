@@ -745,16 +745,23 @@ pub(in crate::platform::windows) fn run_native(
     }
     // Publish sequence-wide counts without replacing the most recent
     // piece's release or restore decision.
-    let sent = input.sent();
-    hooks.windows_input_progress(WindowsInputProgress {
+    hooks.windows_input_progress(input_progress(input.sent(), &observer));
+    Ok(report)
+}
+
+/// What the reply tells about the pieces and about the person.
+fn input_progress(
+    sent: Option<&super::pieces::Sequence>,
+    observer: &NativeObserver,
+) -> WindowsInputProgress {
+    WindowsInputProgress {
         confirmed: sent.map_or(0, |sequence| sequence.confirmed),
         unverified: sent.map_or(0, |sequence| sequence.unverified),
         uncertain: sent.and_then(|sequence| sequence.uncertain),
         // What the hooks saw of the person they kept from the app, also when
         // they may have missed something else.
         person_input_swallowed: observer.person(),
-    });
-    Ok(report)
+    }
 }
 
 /// Why no further piece may bring the target forward.
