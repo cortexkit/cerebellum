@@ -9,6 +9,7 @@ use cerebellum_ability::changes::{
     target::{Caller, Sharing},
     Ability, Operation,
 };
+use cerebellum_ability::helper_server::pim_changes::ExpectedResult;
 use cortexkit_test_support::ScratchDir;
 use tokio::io::DuplexStream;
 
@@ -705,6 +706,125 @@ async fn an_admitted_change_is_refused_for_now_and_audited_once_without_content(
         assert_eq!(row["outcome"], outcome);
         assert_eq!(row["ability"], REMINDERS);
     }
+}
+
+#[tokio::test]
+async fn a_change_that_asks_has_a_complete_text_and_one_under_a_rule_has_none() {
+    let mut rig = rig();
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let seen = shown.clone();
+    rig.finish_with(move |admitted| {
+        assert!(matches!(admitted.expected, ExpectedResult::Present { .. }));
+        seen.lock().unwrap().push(admitted.preview);
+        Outcome::Created
+    });
+    rig.list(&[reminder("1", &[])]).await;
+    rig.inspect_replies(inspected_task("1"));
+    rig.complete("1").await;
+    rig.save_complete_rule();
+    rig.complete("1").await;
+    let shown = shown.lock().unwrap();
+    let [Some(asked), None] = shown.as_slice() else {
+        panic!("one text for two changes");
+    };
+    for line in [
+        "Mark a reminder as done\n\nComputer: ",
+        "\nList: “private-list” (“private-account”)\nReminder: “private-title”\n",
+        "\nDone\nBefore: no\nAfter: yes",
+    ] {
+        assert!(asked.contains(line), "{asked}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_too_large_to_show_in_full_is_refused_before_anybody_is_asked() {
+    let mut rig = rig();
+    rig.finish_with(|_| panic!("the person would be asked"));
+    rig.list(&[reminder("1", &[])]).await;
+    let mut inspected = inspected_task("1");
+    let before = &mut inspected["inspection"]["subject"]["before"]["values"];
+    before["notes"] = json!("private-notes ".repeat(6_000));
+    rig.inspect_replies(inspected);
+    let delete = || rig.change(REMINDERS, "reminders.delete", task("home", "1"));
+    assert_eq!(delete().await["outcome"], "preview_too_large");
+    let export = rig.planes.browser.journal_export_for_test().await;
+    assert!(!export.contains("private-"), "{export}");
+}
+
+#[tokio::test]
+async fn a_contact_is_changed_only_when_the_card_can_name_all_its_groups() {
+    let mut rig = rig();
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let count = admitted.clone();
+    rig.finish_with(move |admitted| {
+        let text = admitted.preview.unwrap();
+        assert!(text.contains("- The group “private-team”"), "{text}");
+        count.fetch_add(1, Ordering::SeqCst);
+        Outcome::Created
+    });
+    let person = json!({"id": "person", "groups": ["family", "team"], "given_name": "Ada",
+        "family_name": null, "organization": null, "emails": [], "phones": [],
+        "truncated": [], "revision": "1"});
+    rig.read(CONTACTS, "contacts.list", json!({"items": [person]}))
+        .await;
+    for (others, outcome) in [
+        // A helper that says nothing about the second group.
+        (json!([]), Some("item_unverifiable")),
+        (
+            json!([{"id": "secret", "name": "private-secret"}]),
+            Some("contact_out_of_scope"),
+        ),
+        (json!([{"id": "team", "name": "private-team"}]), None),
+    ] {
+        rig.inspect_replies(inspected_person(others));
+        let input = json!({"group": "family", "id": "person", "revision": "1"});
+        let reply = rig.change(CONTACTS, "contacts.delete", input).await;
+        assert_eq!(reply["outcome"].as_str(), outcome, "{reply}");
+    }
+    assert_eq!(admitted.load(Ordering::SeqCst), 1);
+}
+
+/// A contact in the picked groups "family" and "team".
+fn inspected_person(other_groups: Value) -> Value {
+    let place = |id: &str, kind: &str| {
+        json!({"id": id, "resolution": {"unique": {
+            "source": "account", "kind": kind, "access": "write", "sharing": "unknown"}}})
+    };
+    let mut values = json!({"given_name": "Ada", "phones": [], "emails": [], "addresses": [],
+        "account_id": "account", "group_ids": ["family", "team"]});
+    for empty in [
+        "name_prefix",
+        "middle_name",
+        "family_name",
+        "previous_family_name",
+        "name_suffix",
+        "nickname",
+        "phonetic_given_name",
+        "phonetic_middle_name",
+        "phonetic_family_name",
+        "organization",
+        "phonetic_organization",
+    ] {
+        values[empty] = json!("");
+    }
+    json!({"status": "inspected", "inspection": {
+        "store": {"readable": [place("account", "contact_account"),
+            place("family", "contact_group"), place("team", "contact_group")]},
+        "place": {"name": "private-family", "account": "private-account", "name_unique": "yes"},
+        "other_groups": other_groups,
+        "subject": {"kind": "existing", "fresh": {
+            "place": "family", "item": "person", "revision": "1", "complete": "yes",
+            "details": {"contacts": {
+                "location": {"owning_account": "account", "memberships": [
+                    {"id": "family", "kind": "contact_group"},
+                    {"id": "team", "kind": "contact_group"}]},
+                "names": {"given_name": "Ada", "family_name": null, "organization": null},
+                "linked": "all_in_scope",
+                "postal": {"revision_covers_addresses": "yes",
+                    "current_addresses_displayable": "yes",
+                    "replacement_preserves_other_content": "yes"}}}
+        }, "before": {"store": "contact", "values": values}},
+    }})
 }
 
 #[tokio::test]

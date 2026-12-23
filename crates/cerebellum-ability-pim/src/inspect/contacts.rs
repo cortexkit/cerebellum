@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cerebellum_ability::helper_server::pim_changes::{
-    postal_addresses_fit_request, Address, ContactValues, LabeledValue,
+    postal_addresses_fit_request, Address, ContactValues, GroupDisplay, LabeledValue,
 };
 use cerebellum_macos::ability_store::{
     ContactDetails, ContactItem, MembershipPlace, PostalAddressReading,
@@ -183,19 +183,33 @@ pub(super) fn resolve_source<T>(
     let facts = affected
         .iter()
         .map(|id| {
-            // Only identifiers and resolution facts leave this path for affected
-            // places; the display above belongs only to the picked destination.
+            // Only identifiers and resolution facts leave this path for
+            // affected places. Names leave it for picked places alone.
             all.iter()
                 .find(|row| row.id == *id)
                 .map(Place::fact)
                 .ok_or(ChangeRefusal::ContactOutOfScope)
         })
         .collect::<InspectResult<Vec<_>>>()?;
+    let other_groups = all
+        .iter()
+        .filter(|row| {
+            row.id != place.id
+                && row.kind == ResolvedPlaceKind::ContactGroup
+                && affected.contains(&row.id)
+                && scope.contains(&row.id)
+        })
+        .map(|row| GroupDisplay {
+            id: row.id.clone(),
+            name: Text::new(Some(row.name.trim())),
+        })
+        .collect();
     Ok(Resolved {
         inspection: Inspection {
             store: TargetStore::Readable(facts),
             subject,
             place: display,
+            other_groups,
         },
         before,
         target,

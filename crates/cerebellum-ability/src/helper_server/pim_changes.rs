@@ -105,6 +105,20 @@ pub struct Inspection {
     pub store: target::TargetStore,
     pub subject: InspectedSubject,
     pub place: PlaceDisplay,
+    /// The other picked groups that contain the contact, for the card that
+    /// names every group the change affects. The helper names only groups in
+    /// the scope of the request, so there are at most as many as a scope has
+    /// ids. A group that wasn't picked is never here; it appears only as an id
+    /// and facts. Always empty for events and reminders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_groups: Vec<GroupDisplay>,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupDisplay {
+    pub id: String,
+    pub name: Text,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -122,7 +136,8 @@ pub enum InspectedSubject {
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaceDisplay {
-    /// Only the requested, picked place and its owning account may carry labels.
+    /// Besides the groups in [`Inspection::other_groups`], only the requested,
+    /// picked place and its owning account may carry labels.
     pub name: Text,
     pub account: Text,
     pub name_unique: target::KnownBool,

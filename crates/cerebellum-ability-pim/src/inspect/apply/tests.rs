@@ -124,6 +124,7 @@ fn inspected(place: &Place, subject: InspectedSubject) -> Inspection {
         store: TargetStore::Readable(vec![place.fact()]),
         subject,
         place: place.display(&[]),
+        other_groups: Vec::new(),
     }
 }
 
@@ -818,6 +819,7 @@ fn resolved_contact(linked: LinkedContacts, extra_group: bool) -> InspectResult<
             store: TargetStore::Readable(vec![group.fact(), owner.fact()]),
             subject,
             place: group.display(&[]),
+            other_groups: Vec::new(),
         },
         before: Some(NativeItem::Contact {
             details: Box::new(contact()),

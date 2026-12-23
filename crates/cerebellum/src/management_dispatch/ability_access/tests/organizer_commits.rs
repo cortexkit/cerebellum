@@ -22,7 +22,7 @@ pub(super) const CALENDAR_ON: &str = "Turn on Calendar (read and change) for thi
 pub(super) const CALENDAR_OFF: &str = "Turn on Calendar (read only) for this Fonso";
 const BOTH_ON: &str =
     "Turn on Calendar (read and change) and Reminders (read and change) for this Fonso";
-const NOTICE: &str = crate::ability_grants::card_text::ALL_CHANGES_OFF;
+const NOTICE: &str = crate::organizer_wording::ALL_CHANGES_OFF;
 
 impl Rig {
     /// Save a standing rule for editing events in the calendar "live".
@@ -123,7 +123,7 @@ fn assert_unknown(reply: &Value) {
         reply,
         &json!({
             "outcome": "save_unconfirmed",
-            "message": crate::ability_grants::card_text::SAVE_UNCONFIRMED,
+            "message": crate::organizer_wording::SAVE_UNCONFIRMED,
         })
     );
 }

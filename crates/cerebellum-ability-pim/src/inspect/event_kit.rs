@@ -76,6 +76,7 @@ fn calendar_inspection<T>(
             store: TargetStore::Readable(vec![place.fact()]),
             subject,
             place: place.display(&all),
+            other_groups: Vec::new(),
         },
         before,
         target,

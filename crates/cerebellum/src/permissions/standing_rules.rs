@@ -8,9 +8,9 @@ use crate::ability_changes::{
     image::Rule,
     store::withdrawals::{unconfirmed_withdrawal, Settlement},
 };
-use crate::ability_grants::{
-    card_text::{standing_rule_labels, ALL_CHANGES_NOW_OFF, ALL_CHANGES_NOW_OFF_BUT_ONE},
-    standing_rules::{ListedRules, Removal},
+use crate::ability_grants::standing_rules::{ListedRules, Removal};
+use crate::organizer_wording::{
+    standing_rule_labels, ALL_CHANGES_NOW_OFF, ALL_CHANGES_NOW_OFF_BUT_ONE,
 };
 use crate::{Planes, TerminalArbiter};
 
