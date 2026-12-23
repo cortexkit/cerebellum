@@ -61,6 +61,11 @@ The defaults matter: GIF, eight-bit PNG and no colour profile. So `web format`,
 (`PsCS` / `save`) and every command that changes a document or a setting. That
 includes `display dialogs` (`AUiL`) and `ruler units` (`Pr25`).
 
+The attended check is the only exception. `desk.rs` sends the first two, and only
+a build with the feature `desk-probe` has that file. Its scripts are the files in
+the folder `desk`. They take their arguments from `JArg`, a list of text. An
+Action's name is the direct parameter, and its set is the parameter `from`.
+
 ## Not known yet
 
 Each of these is an assumption until the attended run has confirmed it. The

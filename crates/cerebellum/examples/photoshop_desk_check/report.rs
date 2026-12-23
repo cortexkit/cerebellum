@@ -1,15 +1,18 @@
-//! The log of one step. It holds outcomes, numbers, times and the names of the
-//! check's own test documents, and never text from Photoshop.
+//! The log and the table of one run. They hold outcomes, numbers, times, bundle
+//! identifiers and the names of the check's own test documents, and never text
+//! from Photoshop.
 
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use cerebellum_macos::photoshop::RecordedEnd;
+
+use crate::table::{Table, Verdict};
 
 const LOGS: &str = "/tmp/cereb-desk";
 
@@ -34,27 +37,45 @@ pub fn describe(ends: &Ends) -> String {
     }
     let ends: Vec<_> = ends
         .iter()
-        .map(|(request, end)| {
-            let end = match end {
-                RecordedEnd::Closed => "events are closed".to_owned(),
-                RecordedEnd::TimedOut => "no reply in time".to_owned(),
-                RecordedEnd::SendError(number) => format!("sending failed with {number}"),
-                RecordedEnd::ReplyError(number) => format!("error {number} in the reply"),
-                RecordedEnd::Result(shape) => format!("result {shape}"),
-            };
-            format!("{request}: {end}")
-        })
+        .map(|(request, end)| format!("{request}: {}", describe_end(end)))
         .collect();
     ends.join("; ")
 }
 
+pub fn describe_end(end: &RecordedEnd) -> String {
+    match end {
+        RecordedEnd::Closed => "events are closed".to_owned(),
+        RecordedEnd::TimedOut => "no reply in time".to_owned(),
+        RecordedEnd::SendError(number) => format!("sending failed with {number}"),
+        RecordedEnd::ReplyError(number) => format!("error {number} in the reply"),
+        RecordedEnd::Result(shape) => format!("result {shape}"),
+    }
+}
+
 pub struct Report {
     log: File,
-    failures: usize,
+    log_file: PathBuf,
+    table: Table,
+    table_file: PathBuf,
+    /// What the next rows are about.
+    case: &'static str,
+    /// Checks of this case that passed. They share one row.
+    passed: usize,
+    looks: Vec<String>,
+}
+
+fn new_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
 }
 
 impl Report {
-    pub fn new(step: &str) -> io::Result<Self> {
+    /// The log is kept with those of other runs. The table goes to `folder`,
+    /// where the script that started the check looks for it.
+    pub fn new(step: &str, folder: &Path) -> io::Result<Self> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
@@ -63,47 +84,84 @@ impl Report {
             now.as_secs(),
             std::process::id()
         );
-        let log = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(Path::new(LOGS).join(name))?;
-        Ok(Self { log, failures: 0 })
+        let log_file = Path::new(LOGS).join(name);
+        Ok(Self {
+            log: new_file(&log_file)?,
+            log_file,
+            table: Table::default(),
+            table_file: folder.join("table.txt"),
+            case: "start",
+            passed: 0,
+            looks: Vec::new(),
+        })
     }
 
     pub fn note(&mut self, text: &str) -> io::Result<()> {
         writeln!(self.log, "{text}")
     }
 
+    /// The following rows are about another case.
+    pub fn begin(&mut self, case: &'static str) -> io::Result<()> {
+        self.end_case()?;
+        self.case = case;
+        self.note(&format!("== {case}"))
+    }
+
+    fn end_case(&mut self) -> io::Result<()> {
+        match std::mem::take(&mut self.passed) {
+            0 => Ok(()),
+            passed => self.add(
+                "all other checks",
+                &format!("{passed} passed"),
+                Verdict::Confirmed,
+            ),
+        }
+    }
+
+    fn add(&mut self, expected: &str, answer: &str, verdict: Verdict) -> io::Result<()> {
+        self.table.add(self.case, expected, answer, verdict);
+        self.note(&format!("ROW {expected}: {}; {answer}", verdict.text()))
+    }
+
+    /// A small check. It gets a row of its own only if it fails.
     pub fn check(&mut self, passed: bool, text: &str) -> io::Result<()> {
-        self.failures += usize::from(!passed);
-        self.note(&format!("{} {text}", if passed { "PASS" } else { "FAIL" }))
+        if passed {
+            self.passed += 1;
+            return self.note(&format!("PASS {text}"));
+        }
+        self.add(text, "no", Verdict::NotConfirmed)
     }
 
-    /// One assumption about Photoshop's or macOS's answers. If it isn't
-    /// confirmed, the reply table needs a correction.
-    pub fn row(&mut self, confirmed: bool, assumption: &str, seen: &str) -> io::Result<()> {
-        self.failures += usize::from(!confirmed);
+    /// One expectation of Photoshop's or macOS's answers.
+    pub fn row(&mut self, confirmed: bool, expected: &str, seen: &str) -> io::Result<()> {
         let verdict = if confirmed {
-            "confirmed"
+            Verdict::Confirmed
         } else {
-            "NOT CONFIRMED"
+            Verdict::NotConfirmed
         };
-        self.note(&format!("ROW {assumption}: {verdict}; {seen}"))
+        self.add(expected, seen, verdict)
     }
 
-    /// What only the person can see.
-    pub fn look(&mut self, question: &str) -> io::Result<()> {
-        self.note(&format!("LOOK {question}"))
+    pub fn not_measured(&mut self, expected: &str, why: &str) -> io::Result<()> {
+        self.add(expected, why, Verdict::NotMeasured)
     }
 
-    /// Write the last line, and say whether everything passed.
+    /// What only a person can see.
+    pub fn look(&mut self, question: String) {
+        self.looks.push(question);
+    }
+
+    /// Write the table, and say whether everything that was measured is as
+    /// expected.
     pub fn end(mut self) -> io::Result<bool> {
-        let failures = self.failures;
-        self.note(&match failures {
-            0 => "RESULT passed, apart from the LOOK lines".to_owned(),
-            _ => format!("RESULT {failures} failed or not confirmed"),
-        })?;
-        Ok(failures == 0)
+        self.end_case()?;
+        let mut text = self.table.text();
+        for question in &self.looks {
+            text.push_str(&format!("\nOnly you can see this: {question}\n"));
+        }
+        text.push_str(&format!("\nLog: {}\n", self.log_file.display()));
+        self.note(&text)?;
+        new_file(&self.table_file)?.write_all(text.as_bytes())?;
+        Ok(self.table.passed())
     }
 }

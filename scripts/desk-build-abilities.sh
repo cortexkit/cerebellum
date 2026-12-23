@@ -2,8 +2,8 @@
 # Prepare the signed abilities rehearsal for the Mac's owner, who controls its privacy grants.
 #
 # With --photoshop, build instead the attended check of the two Photoshop
-# commands (crates/cerebellum/examples/photoshop_desk_check.rs) and print its
-# steps. It is signed like the release module, with the same Apple Events
+# commands (crates/cerebellum/examples/photoshop_desk_check.rs), put its launcher
+# and its one command beside it, and print how to start it. It is signed like the release module, with the same Apple Events
 # entitlement, but under its own identifier, so the permission that the person
 # gives belongs to the check and never to the installed module. Workers build
 # it but never run it.
@@ -137,64 +137,52 @@ photoshop_desk_build() (
   local repo="$1" head built target_dir="$1/target/desk-photoshop" example=photoshop_desk_check
   desk_refuse_unless_ready "$repo" || return 1
   head="$(git -C "$repo" rev-parse --verify HEAD)" || return 1
-  local desk_dir scratch="/tmp/cereb-desk/photoshop-${head:0:8}"
+  local desk_dir
   desk_dir="$(cd -P -- "$HOME" >/dev/null && pwd -P)/ck-desk/photoshop-${head:0:8}"
   mkdir -p -- "$target_dir"
   built="$target_dir/$example.signed"
   desk_build_example "$repo" "$target_dir" "$example" "$built" \
     CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION || return 1
   desk_sign_and_check "$repo" "$built" ckdev-cerebellum-photoshop-desk || return 1
+  (
+    cd -- "$repo" &&
+      cargo build --locked --target-dir "$target_dir" -p cerebellum-macos \
+        --features desk-probe --example disclaim_launch
+  ) || return 1
   desk_new_dir "$desk_dir" || return 1
   mv -- "$built" "$desk_dir/$example"
+  cp -- "$target_dir/debug/examples/disclaim_launch" \
+    "$repo/scripts/desk/run-photoshop-check.sh" "$desk_dir/"
+  chmod 700 "$desk_dir/disclaim_launch" "$desk_dir/run-photoshop-check.sh"
 
   printf '\nSigned desk check: %s\n' "$desk_dir/$example"
   desk_signature_lines "$desk_dir/$example"
-  desk_note_launcher
-  print_photoshop_steps "$desk_dir" "$scratch" "$example"
+  print_photoshop_steps "$desk_dir" "$example"
 )
 
 print_photoshop_steps() {
-  local desk_dir="$1" scratch="$2" example="$3" run
-  printf -v run 'CK_DESK_PROBE_APPROVED=1 XDG_DATA_HOME=%q %q %q' \
-    "$scratch" "$DESK_DISCLAIM_LAUNCH" "$desk_dir/$example"
-  printf '\nOnly with the person present and asked beforehand. Each step prints nothing,\n'
-  printf 'writes a log under /tmp/cereb-desk, and exits with 0 if it passed. Read the log\n'
-  printf 'before the next step: its LOOK lines are questions for the person. During a step\n'
-  printf 'Photoshop must stay behind the terminal.\n'
-  printf '\n1. Make the private folder, and start Photoshop without a document:\n'
-  printf '  mkdir -p /tmp/cereb-desk && chmod 700 /tmp/cereb-desk && mkdir -m 700 %q\n' "$scratch"
-  printf '\n2. macOS asks whether the check may control Photoshop. Nobody answers it until\n'
-  printf '   this step has ended, after about 15 seconds:\n  %s question\n' "$run"
-  printf '\n3. Click "Don'"'"'t Allow". If the question is gone, start the step first: it asks\n'
-  printf '   again and waits two minutes for the click:\n  %s refused\n' "$run"
-  printf '\n4. In System Settings > Privacy & Security > Automation, turn on Photoshop under\n'
-  printf '   %s. Still without a document:\n  %s none-open\n' "$example" "$run"
-  printf '\n5. Write the test documents and open them behind the other windows:\n  %s make\n' "$run"
-  printf '  open -g -b com.adobe.Photoshop %q/documents/*/*.psd\n' "$scratch"
-  printf '   If Photoshop asks about colour profiles, leave the documents as they are.\n'
-  printf '   Then make three more in Photoshop with File > New, and don'"'"'t save them:\n'
-  printf '     desk-unsaved: paint something\n'
-  printf '     desk-artboards: with Artboards on, then add a second artboard\n'
-  printf '     desk-slices: paint something and draw one slice in the middle\n'
-  printf '  %s exports\n' "$run"
-  printf '\n6. Bring one window of desk-same.psd to the front in Photoshop and run this, then\n'
-  printf '   do the same with the other window:\n  %s front\n' "$run"
-  printf '\n7. With desk-transparent.psd in front, open Image > Image Size and leave it open.\n'
-  printf '   Run this, then cancel the dialog. Do the same once more with an unfinished\n'
-  printf '   Edit > Free Transform. A step can take over a minute:\n  %s busy\n' "$run"
-  printf '\n8. A read-only folder and a full disk, which is a disk image of 2 MB:\n'
-  printf '  mkdir -m 700 %q/full && hdiutil create -size 2m -fs HFS+ -volname desk-full %q/full.dmg\n' \
-    "$scratch" "$scratch"
-  printf '  hdiutil attach -nobrowse -mountpoint %q/full %q/full.dmg\n' "$scratch" "$scratch"
-  printf '  %s folders\n' "$run"
-  printf '\nEvery ROW line must say "confirmed". Otherwise correct the reply table in\n'
+  local desk_dir="$1" example="$2" run
+  printf -v run 'CK_DESK_PROBE_APPROVED=1 %q' "$desk_dir/run-photoshop-check.sh"
+  printf '\nOnly with the person asked beforehand. Photoshop must be running, behind the\n'
+  printf 'other windows. Their documents can stay open. One command does everything:\n'
+  printf '  %s\n' "$run"
+  printf 'If macOS asks whether %s may control Photoshop, the person clicks\n' "$example"
+  printf '"Allow" within two minutes. It ends with a table, and exits with 0 only if\n'
+  printf 'everything that it could measure was as expected.\n'
+  printf '\nWhile a dialog is open: this waits until somebody opens one, and says when.\n'
+  printf '  %s busy\n' "$run"
+  printf '\nNot needed for the result, and only before anybody has answered macOS about this\n'
+  printf 'copy. For the first one nobody answers, for the second click "Don'"'"'t Allow":\n'
+  printf '  %s question\n  %s refused\n' "$run" "$run"
+  printf 'Afterwards turn on Photoshop under %s in System Settings >\n' "$example"
+  printf 'Privacy & Security > Automation.\n'
+  printf '\nEvery row about exports must say "confirmed". Otherwise correct the reply table in\n'
   printf 'crates/cerebellum-macos/src/photoshop/replies.rs before the release key is bound.\n'
   printf 'Record the answers in dictionary.md beside it.\n'
-  printf '\nAfterwards, close the test documents without saving. Turn Photoshop off again\n'
-  printf 'under %s in the Automation settings. Then delete the check and its files,\n' "$example"
-  printf 'also the folders of exports that Photoshop never answered:\n'
-  printf '  hdiutil detach %q/full\n' "$scratch"
-  printf '  rm -rf -- %q %q\n' "$desk_dir" "$scratch"
+  printf '\nAt the very end, turn Photoshop off again under %s in the\n' "$example"
+  printf 'Automation settings. Then delete the check, also the folders of exports that\n'
+  printf 'Photoshop never answered:\n'
+  printf '  rm -rf -- %q\n' "$desk_dir"
   printf '  find "$TMPDIR" -maxdepth 1 -name '"'"'alfonso-photoshop-export-*'"'"' -exec rm -rf -- {} +\n'
 }
 
@@ -204,8 +192,8 @@ check_photoshop_build() (
   export HOME="$1/photoshop-home" CALLS="$1/photoshop-calls"
   export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=left-over
   export CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION=left-over
-  DESK_DISCLAIM_LAUNCH="$HOME/disclaim_launch"
-  mkdir -p "$root/scripts" "$HOME" "$1/photoshop-bin"
+  mkdir -p "$root/scripts/desk" "$HOME" "$1/photoshop-bin"
+  cp "$repo_root/scripts/desk/run-photoshop-check.sh" "$root/scripts/desk/"
   uname() { echo Darwin; }
   git() { case "$*" in *rev-parse*) echo 12345678abcdef ;; esac; }
   codesign() { printf 'sign %s\n' "$*" >>"$CALLS"; }
@@ -216,7 +204,9 @@ check_photoshop_build() (
 printf 'mail=%s photoshop=%s\n' "$CEREBELLUM_APP_COMMANDS_REVIEW_REVISION" \
   "$CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION" >>"$CALLS"
 while [ "$1" != --target-dir ]; do shift; done
-mkdir -p "$2/debug/examples" && : >"$2/debug/examples/photoshop_desk_check"
+examples="$2/debug/examples"
+while [ "$1" != --example ]; do shift; done
+mkdir -p "$examples" && : >"$examples/$2"
 SH
   chmod +x "$root/scripts/check-placed-hardening.sh" "$1/photoshop-bin/cargo"
   export PATH="$1/photoshop-bin:$PATH"
@@ -228,14 +218,20 @@ SH
     cat "$CALLS" >&2
     return 1
   fi
-  # Every step of the program is printed, and in the order it needs.
-  local step rest="$output"
-  for step in question refused none-open make exports front busy folders; do
-    if [[ "$rest" != *"photoshop_desk_check $step"$'\n'* ]]; then
-      printf 'not ok - the step %s is missing or in the wrong place\n' "$step" >&2
+  # The folder has all it needs, and what is printed starts it from there.
+  local file step desk_dir
+  desk_dir="$(cd -P -- "$HOME/ck-desk/photoshop-12345678" && pwd -P)"
+  for file in disclaim_launch run-photoshop-check.sh; do
+    if [ ! -x "$desk_dir/$file" ]; then
+      printf 'not ok - %s is missing in the folder of the Photoshop check\n' "$file" >&2
       return 1
     fi
-    rest="${rest#*"photoshop_desk_check $step"$'\n'}"
+  done
+  for step in '' ' busy' ' question' ' refused'; do
+    if [[ "$output" != *"  CK_DESK_PROBE_APPROVED=1 $(printf %q "$desk_dir/run-photoshop-check.sh")$step"$'\n'* ]]; then
+      printf 'not ok - the command%s is not printed\n' "$step" >&2
+      return 1
+    fi
   done
   # A second build of the same commit must not mix with the first.
   if photoshop_desk_build "$root" >/dev/null 2>&1; then
@@ -315,6 +311,7 @@ desk_build_self_test() (
   trap 'fail_closed_exit rm -rf -- "$scratch"' EXIT
   check_signing_order "$scratch"
   check_photoshop_build "$scratch"
+  "$repo_root/scripts/desk/test-photoshop-check.sh"
   test_repo="$scratch/checkout"
   installed="$scratch/installed module"
   reached="$scratch/build-called"

@@ -253,6 +253,88 @@ fn a_recorded_end_has_numbers_and_types_but_never_text() {
     }
 }
 
+#[cfg(feature = "desk-probe")]
+fn plain_text(value: &Desc) -> String {
+    assert_eq!(value.kind(), code(b"utxt"));
+    value.as_text().unwrap()
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn a_desk_script_is_sent_unchanged_with_its_three_texts_beside_it() {
+    use super::desk::script_event;
+    let scripts = [
+        DeskScript::Make,
+        DeskScript::Open,
+        DeskScript::State,
+        DeskScript::Front,
+        DeskScript::Busy,
+        DeskScript::Close,
+        DeskScript::CountActions,
+        DeskScript::FindActions,
+    ];
+    for script in scripts {
+        let input = DeskInput {
+            folder: Path::new("/private/tmp/cereb-desk/run/documents"),
+            made: &[12, 15],
+            about: "one/desk-a.psd",
+        };
+        let event = script_event(PID, script, input).unwrap();
+        assert_event(&event, b"misc", b"DjxM", 2);
+        let sent = plain_text(&event.get(code(b"----")).unwrap());
+        assert_eq!(sent, script.text(), "{script:?}");
+        let beside = event.get(code(b"JArg")).unwrap();
+        let beside: Vec<_> = beside
+            .items()
+            .unwrap()
+            .map(|text| plain_text(&text.unwrap()))
+            .collect();
+        let expected = [input.folder.to_str().unwrap(), "12,15", input.about];
+        assert_eq!(beside, expected);
+        // The program's own text is all there is to it.
+        assert!(!sent.contains("12,15") && !sent.contains("cereb-desk/run"));
+    }
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn a_desk_action_is_sent_with_its_exact_name_and_set() {
+    use super::desk::action_event;
+    for action in [
+        DeskAction::WithoutInput,
+        DeskAction::WithDialog,
+        DeskAction::MissingSet,
+        DeskAction::MissingAction,
+        DeskAction::WrongCase,
+    ] {
+        let event = action_event(PID, action).unwrap();
+        assert_event(&event, b"misc", b"DoAc", 2);
+        let sent = [b"from", b"----"].map(|key| plain_text(&event.get(code(key)).unwrap()));
+        let (set, name) = action.names();
+        assert_eq!(sent, [set, name]);
+    }
+    let (right, wrong) = (DeskAction::WithoutInput, DeskAction::WrongCase);
+    assert_eq!(right.names().0, wrong.names().0);
+    assert_ne!(right.names().1, wrong.names().1);
+    assert!(right.names().1.eq_ignore_ascii_case(wrong.names().1));
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
+fn a_test_build_sends_no_desk_request() {
+    let own = std::process::id() as i32;
+    let gone = PhotoshopProcess(RunningProcess::fixture("test.photoshop", own, 0));
+    let input = DeskInput {
+        folder: Path::new("/tmp/cereb-desk/run/documents"),
+        made: &[],
+        about: "0",
+    };
+    let script = gone.run_desk_script(DeskScript::Close, input, MINUTE);
+    assert_eq!(script, Err(Reason::Restarted));
+    let action = gone.run_desk_action(DeskAction::WithoutInput, MINUTE);
+    assert_eq!(action, Err(Reason::Restarted));
+}
+
 #[test]
 fn no_open_document_is_an_empty_result_but_other_errors_stay() {
     let answer = |number| replies::answer(&reply(Some(number), None), replies::numbers);

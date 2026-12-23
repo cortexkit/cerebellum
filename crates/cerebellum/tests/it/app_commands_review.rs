@@ -210,6 +210,18 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "tests the made-up mail server",
     ),
     (
+        "scripts/desk/run-photoshop-check.sh",
+        "starts the attended check of Photoshop",
+    ),
+    (
+        "scripts/desk/test-photoshop-check.sh",
+        "tests that script with pretend programs",
+    ),
+    (
+        "scripts/desk/test-photoshop-scripts.mjs",
+        "runs the scripts of that check in a pretend Photoshop",
+    ),
+    (
         "scripts/lib/fast-gate-plan.sh",
         "chooses the tests to run before a merge",
     ),
