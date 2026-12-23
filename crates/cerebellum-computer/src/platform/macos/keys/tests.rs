@@ -119,6 +119,68 @@ fn the_windows_modifier_is_refused_before_any_event_is_built() {
     ));
 }
 
+/// The menu is read once, before the application comes to the front. The read
+/// can take a while, and in front the person waits for it.
+#[test]
+fn a_shortcut_of_the_apple_menu_is_refused_and_its_menu_read_only_before_the_front() {
+    let _source = cerebellum_macos::detached_event_source_for_test();
+    let sleep = MenuShortcut {
+        character: Some("K".into()),
+        modifiers: Some(0),
+        ..MenuShortcut::default()
+    };
+    let refused = ProcessEventRefusal::WindowServerUnreadable {
+        reason: APPLE_MENU_COMMAND.into(),
+    };
+    let layout = || Some(reader(&[(0x28, 'k'), (0x01, 's')]));
+    let mut apple = AppleMenu {
+        items: vec![sleep],
+        reads: 0,
+    };
+    let mut keys = chord(SyntheticKey::K, COMMAND, layout());
+    assert_eq!(keys.before_front(1, &mut apple), Err(refused.clone()));
+    assert_eq!(
+        keys.chord_steps(None).unwrap().unwrap_err(),
+        nothing_posted(refused)
+    );
+    assert_eq!(apple.reads, 1);
+
+    let mut keys = chord(SyntheticKey::S, COMMAND, layout());
+    assert_eq!(keys.before_front(1, &mut apple), Ok(()));
+    assert_eq!(key_codes(&keys.chord_steps(None).unwrap().unwrap()), [1, 1]);
+    assert_eq!(apple.reads, 2);
+
+    // A plain key is not read for, but a function key can be a shortcut alone.
+    for (key, reads) in [(SyntheticKey::Return, 2), (SyntheticKey::F5, 3)] {
+        let mut keys = chord(key, SyntheticKeyModifiers::NONE, None);
+        assert_eq!(keys.before_front(1, &mut apple), Ok(()));
+        assert_eq!(apple.reads, reads, "{key:?}");
+    }
+}
+
+/// An application with these shortcuts in its Apple menu, and no open menu.
+struct AppleMenu {
+    items: Vec<MenuShortcut>,
+    reads: usize,
+}
+
+impl PerProcessEventTransport for AppleMenu {
+    type Event = ();
+    fn process_generation(&mut self, _pid: u32) -> ProcessGenerationReading {
+        unreachable!("only the menus are asked about")
+    }
+    fn window_server_visibility(&mut self, _pid: u32) -> crate::platform::WindowServerVisibility {
+        unreachable!("only the menus are asked about")
+    }
+    fn apple_menu_shortcuts(&mut self, _pid: u32) -> Vec<MenuShortcut> {
+        self.reads += 1;
+        self.items.clone()
+    }
+    fn post_to_pid(&mut self, _pid: u32, _event: ()) -> Result<PostCallMade, PostCallFailure> {
+        unreachable!("nothing is posted")
+    }
+}
+
 /// Answers only whether a menu is open.
 struct Menu(bool);
 

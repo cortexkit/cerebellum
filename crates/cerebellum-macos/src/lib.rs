@@ -269,14 +269,14 @@ pub use accessibility::{
 pub use ax_actions::enable_manual_accessibility;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use ax_actions::{
-    application_is_hidden, cancel_element, cursor_caret_frame, cursor_element_frame,
-    cursor_element_label, cursor_element_window, cursor_focused_window, element_at_position,
-    element_enabled, element_facts, element_first_child, element_parent, element_selected,
-    element_selected_range, element_text_value, element_window_number, focused_element,
-    focused_window, menu_item_shortcut, prepare_frontmost, press_element, request_frontmost,
-    request_frontmost_while, select_element_range, show_element_menu, window_minimized,
-    window_root_number_until, write_element_text, AxElementActionError, AxElementFacts, AxHitScope,
-    AxMenuShortcut, AxTextAttribute, PreparedFrontmost,
+    apple_menu_shortcuts, application_is_hidden, cancel_element, cursor_caret_frame,
+    cursor_element_frame, cursor_element_label, cursor_element_window, cursor_focused_window,
+    element_at_position, element_enabled, element_facts, element_first_child, element_parent,
+    element_selected, element_selected_range, element_text_value, element_window_number,
+    focused_element, focused_window, menu_item_shortcut, prepare_frontmost, press_element,
+    request_frontmost, request_frontmost_while, select_element_range, show_element_menu,
+    window_minimized, window_root_number_until, write_element_text, AxElementActionError,
+    AxElementFacts, AxHitScope, AxMenuShortcut, AxTextAttribute, PreparedFrontmost,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use manual_accessibility::prepare_manual_accessibility;

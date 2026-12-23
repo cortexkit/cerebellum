@@ -813,7 +813,9 @@ pub(crate) fn key_refusal(
     chord: Option<&str>,
 ) -> Option<Value> {
     use cerebellum_computer::platform::blocked_chord::{BlockedChordPlatform, BLOCKED_CHORDS};
-    use cerebellum_computer::platform::key_layout::{LAYOUT_MAY_SWITCH, LAYOUT_UNREADABLE};
+    use cerebellum_computer::platform::key_layout::{
+        APPLE_MENU_COMMAND, LAYOUT_MAY_SWITCH, LAYOUT_UNREADABLE,
+    };
     use cerebellum_computer::platform::open_menu::MENU_OPEN;
     let DispatchError::SyntheticSequenceFailed {
         posts_returned,
@@ -846,6 +848,10 @@ pub(crate) fn key_refusal(
     } else if reason == LAYOUT_MAY_SWITCH {
         "the computer switches keyboard layouts by itself, so this shortcut could be read as \
          another one, and nothing was sent. Press the menu command instead, with press_element"
+    } else if reason == APPLE_MENU_COMMAND {
+        "on this computer the shortcut belongs to a command of the Apple menu, such as Lock Screen \
+         or Log Out, which no grant admits, so nothing was sent. Press the application's own menu \
+         command with press_element, or ask the person to do it"
     } else if BLOCKED_CHORDS
         .iter()
         .any(|blocked| blocked.platform == BlockedChordPlatform::MacOs && blocked.reason == reason)
@@ -1358,6 +1364,10 @@ mod tests {
         for (reason, said) in [
             ("logout", "also the key of one that ends the session"),
             ("keyboard_layout_unreadable", "layout could not be read"),
+            (
+                "apple_menu_command",
+                "belongs to a command of the Apple menu",
+            ),
             (
                 "keyboard_layout_may_switch",
                 "switches keyboard layouts by itself",

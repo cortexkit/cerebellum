@@ -4,13 +4,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::super::key_layout::{key_character, key_code_to_send, KeyboardLayouts};
+use super::super::key_layout::{
+    is_shortcut, key_character, key_code_to_send, KeyboardLayouts, APPLE_MENU_COMMAND,
+};
 use super::super::macos_synthetic::{chord_event_steps, position_of};
 use super::super::open_menu::{menu_open_refusal, OpenMenus};
 use super::super::{
     DriverError, HeldStateDisposition, PerProcessEventTransport, ProcessEventRefusal,
     SequencePostFailure, SyntheticAction, SyntheticKey, SyntheticKeyModifiers, SyntheticStep,
 };
+use crate::app_state::menu::MenuShortcut;
 
 /// How long one read of the layouts may take. It usually takes about 50 ms, but
 /// more than a second when the system reads its layouts from the disk for the
@@ -52,6 +55,8 @@ pub(super) struct Chord {
     modifiers: SyntheticKeyModifiers,
     reader: Option<KeyboardLayoutReader>,
     reading: Option<LayoutReading>,
+    /// The shortcuts of the application's Apple menu, once they were read.
+    apple_menu: Option<Vec<MenuShortcut>>,
 }
 
 impl Chord {
@@ -82,11 +87,21 @@ impl Chord {
             .reading
             .as_ref()
             .and_then(|reading| reading.layouts.as_ref());
-        key_code_to_send(layouts, self.key, self.modifiers, position_of(self.key)).map_err(
-            |refusal| ProcessEventRefusal::WindowServerUnreadable {
-                reason: refusal.reason().to_owned(),
-            },
-        )
+        let refused = |reason: &str| ProcessEventRefusal::WindowServerUnreadable {
+            reason: reason.to_owned(),
+        };
+        let key_code = key_code_to_send(layouts, self.key, self.modifiers, position_of(self.key))
+            .map_err(|refusal| refused(refusal.reason()))?;
+        // A person can give Lock Screen or Log Out any shortcut they like.
+        let in_apple_menu = self
+            .apple_menu
+            .iter()
+            .flatten()
+            .any(|item| item.is_sent_by(self.key, self.modifiers, key_code, layouts));
+        if in_apple_menu {
+            return Err(refused(APPLE_MENU_COMMAND));
+        }
+        Ok(key_code)
     }
 
     fn steps(
@@ -102,6 +117,33 @@ impl Chord {
         sent_key_codes().insert(self.key, key_code);
         Ok(steps)
     }
+}
+
+/// The keys that a menu command can have as its shortcut without a modifier.
+fn is_function_key(key: SyntheticKey) -> bool {
+    use SyntheticKey::*;
+    matches!(
+        key,
+        F1 | F2
+            | F3
+            | F4
+            | F5
+            | F6
+            | F7
+            | F8
+            | F9
+            | F10
+            | F11
+            | F12
+            | F13
+            | F14
+            | F15
+            | F16
+            | F17
+            | F18
+            | F19
+            | F20
+    )
 }
 
 /// What a keyboard action needs checked before its keys are posted.
@@ -126,6 +168,7 @@ impl Keys {
                 modifiers: *modifiers,
                 reader: reader.cloned(),
                 reading: None,
+                apple_menu: None,
             }),
             _ => None,
         };
@@ -133,6 +176,23 @@ impl Keys {
             menus: OpenMenus::for_action(action),
             chord,
         })
+    }
+
+    /// Read the shortcuts of the application's Apple menu, unless this action
+    /// has read them already. Call it before the application is brought to the
+    /// front, because the read would keep it there longer.
+    pub(super) fn read_apple_menu(
+        &mut self,
+        pid: u32,
+        transport: &mut impl PerProcessEventTransport,
+    ) {
+        if let Some(chord) = &mut self.chord {
+            if is_shortcut(chord.modifiers) || is_function_key(chord.key) {
+                chord
+                    .apple_menu
+                    .get_or_insert_with(|| transport.apple_menu_shortcuts(pid));
+            }
+        }
     }
 
     /// Refuse what would be refused at the post before the application is
@@ -145,6 +205,7 @@ impl Keys {
         if self.menus == OpenMenus::Refuse && transport.menu_is_open(pid) {
             return Err(menu_open_refusal());
         }
+        self.read_apple_menu(pid, transport);
         match &mut self.chord {
             Some(chord) => chord.key_code(LAYOUT_READ_TIMEOUT).map(|_| ()),
             None => Ok(()),

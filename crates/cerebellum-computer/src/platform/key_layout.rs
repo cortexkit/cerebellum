@@ -22,6 +22,10 @@ pub const LAYOUT_UNREADABLE: &str = "keyboard_layout_unreadable";
 /// in which its key is another shortcut.
 pub const LAYOUT_MAY_SWITCH: &str = "keyboard_layout_may_switch";
 
+/// The reason word of a shortcut refused because the person gave it to a command
+/// of the Apple menu.
+pub const APPLE_MENU_COMMAND: &str = "apple_menu_command";
+
 const STATES: usize = 16;
 const KEY_CODES: usize = 128;
 const HEADER: &[u8; 4] = b"CL2\n";
@@ -279,7 +283,7 @@ impl KeyRefusal {
 
 /// Whether a character key held with these modifiers is a command rather than
 /// text.
-fn is_shortcut(modifiers: SyntheticKeyModifiers) -> bool {
+pub(crate) fn is_shortcut(modifiers: SyntheticKeyModifiers) -> bool {
     modifiers.command || modifiers.control || modifiers.option
 }
 
@@ -354,6 +358,30 @@ fn blocked_in(
     .filter_map(|state| Some((layout.typed(key_code, state)?, state.control)))
     .flat_map(|(typed, control)| keys_meant(typed, control))
     .find_map(|meant| blocked_chord(modifiers, meant, BlockedChordPlatform::MacOs))
+}
+
+/// Every character that a menu can name this shortcut by: the one it was asked
+/// for with, and what its key types in each layout.
+pub(crate) fn characters_sent(
+    layouts: Option<&KeyboardLayouts>,
+    key: SyntheticKey,
+    modifiers: SyntheticKeyModifiers,
+    key_code: u16,
+) -> Vec<char> {
+    let Some(asked) = key_character(key) else {
+        return Vec::new();
+    };
+    let layouts = layouts.map_or(&[][..], |layouts| &layouts.layouts);
+    let typed = layouts.iter().flat_map(|layout| {
+        [
+            layout.typed(key_code, SyntheticKeyModifiers::NONE),
+            layout.typed(key_code, choosing_modifiers(modifiers)),
+            named_character(layout, key_code, modifiers),
+        ]
+    });
+    std::iter::once(asked)
+        .chain(typed.flatten().flat_map(char::to_lowercase))
+        .collect()
 }
 
 /// The key code to send for `key` with `modifiers`, or why nothing is sent.

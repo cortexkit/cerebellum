@@ -206,6 +206,7 @@ fn dispatch_synthetic_to_pid_paced(
         .map_err(|_| {
             DriverError::InvalidRequest("process generation evidence is not a kernel start time")
         })?;
+    keys.read_apple_menu(request.target.pid, transport);
     let steps = match keys.chord_steps(None) {
         Some(steps) => steps.map_err(DriverError::SyntheticDispatchFailed)?,
         None => super::macos_synthetic::synthetic_event_steps(&request.action)?,
