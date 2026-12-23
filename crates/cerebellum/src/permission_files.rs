@@ -35,6 +35,10 @@ const JOURNAL_FILES: &[&str] = &[
 #[cfg(unix)]
 const WERE_OPEN_FILE: &str = "saved-permissions-were-open";
 
+/// Holds the [`WERE_OPEN_FILE`] of an earlier start while this one closes.
+#[cfg(unix)]
+const EARLIER_WERE_OPEN_FILE: &str = ".saved-permissions-were-open.earlier";
+
 /// How long the person is told. The module often restarts by itself, for
 /// example after an update, so ending this with the next start would hide it.
 #[cfg(unix)]
@@ -88,30 +92,91 @@ fn were_open_message(entry: &Path) -> String {
 /// trace: the file still belongs to the person. So look before closing.
 #[cfg(unix)]
 fn close(root: &Path, now: SystemTime) -> (usize, Option<PathBuf>) {
+    close_with(root, now, cerebellum_core::private_fs::tighten_data_tree)
+}
+
+#[cfg(unix)]
+fn close_with(
+    root: &Path,
+    now: SystemTime,
+    tighten: impl FnOnce(&Path) -> usize,
+) -> (usize, Option<PathBuf>) {
+    // Left by a start that stopped halfway. What that start wrote stays.
+    let _ = std::fs::remove_file(root.join(EARLIER_WERE_OPEN_FILE));
     let before = if any_saved(root) {
         untrusted_entries(root)
     } else {
         Vec::new()
     };
-    let failures = cerebellum_core::private_fs::tighten_data_tree(root);
+    // Closing removes the only trace. If the computer stops right after it,
+    // the next start still finds this record.
+    let recorded = named_entry(root, &before).is_some_and(|entry| record_before(root, entry));
+    let failures = tighten(root);
     let after = untrusted_entries(root);
     // An entry that is still not safe is reported by itself.
-    let mut closed = before.iter().filter(|entry| !after.contains(entry));
-    let Some(first) = closed.next() else {
+    let closed: Vec<_> = before
+        .iter()
+        .filter(|entry| !after.contains(entry))
+        .cloned()
+        .collect();
+    let Some(entry) = named_entry(root, &closed) else {
+        if recorded {
+            restore_earlier(root);
+        }
         if before.is_empty() && was_open_too_long_ago(root, now) {
             let _ = std::fs::remove_file(root.join(WERE_OPEN_FILE));
         }
         return (failures, recently_open(root));
     };
-    let entry = match closed.next() {
-        // Several files: name the folder they are in.
-        Some(_) => first.parent().unwrap_or(root),
-        None => first,
-    };
-    // Written only now: before, another account could have removed or replaced
-    // it. Without it this run's health still tells the person.
+    // Written again, because until now another account could have removed or
+    // replaced it, and because it may name more than was closed. Without it
+    // this run's health still tells the person.
     let _ = remember_open(root, entry);
+    let _ = std::fs::remove_file(root.join(EARLIER_WERE_OPEN_FILE));
     (failures, Some(entry.to_owned()))
+}
+
+/// The one place to name for these entries: the entry itself, or the folder
+/// that several files are in.
+#[cfg(unix)]
+fn named_entry<'a>(root: &'a Path, entries: &'a [PathBuf]) -> Option<&'a Path> {
+    match entries {
+        [] => None,
+        [entry] => Some(entry),
+        [first, ..] => Some(first.parent().unwrap_or(root)),
+    }
+}
+
+/// Write the record before anything is closed, and keep an earlier one aside
+/// for [`restore_earlier`]. `false` when nothing was written; an earlier record
+/// that can't be kept is left as it is.
+#[cfg(unix)]
+fn record_before(root: &Path, entry: &Path) -> bool {
+    let earlier = root.join(EARLIER_WERE_OPEN_FILE);
+    // A second name for the same file keeps its text and its date, and the
+    // record is never missing in between.
+    match std::fs::hard_link(root.join(WERE_OPEN_FILE), &earlier) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let written = remember_open(root, entry).is_ok();
+    if !written {
+        let _ = std::fs::remove_file(earlier);
+    }
+    written
+}
+
+/// Nothing was closed, so put back what [`record_before`] replaced: the earlier
+/// record, or none.
+#[cfg(unix)]
+fn restore_earlier(root: &Path) {
+    let marker = root.join(WERE_OPEN_FILE);
+    if let Err(error) = std::fs::rename(root.join(EARLIER_WERE_OPEN_FILE), &marker) {
+        if error.kind() == io::ErrorKind::NotFound {
+            let _ = std::fs::remove_file(marker);
+        }
+    }
 }
 
 #[cfg(unix)]

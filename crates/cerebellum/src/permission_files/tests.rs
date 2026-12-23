@@ -156,6 +156,62 @@ fn a_record_that_cannot_be_written_does_not_stop_the_start() {
     assert_eq!(told, Some(data.root.join("journal")));
 }
 
+/// Closing leaves no other trace, so a start that stops right after it must
+/// already have written down what was open.
+#[test]
+fn a_start_that_stops_after_closing_is_told_by_the_next_one() {
+    for earlier in [None, Some("journal/email-rules.json")] {
+        let data = Data::new();
+        if let Some(earlier) = earlier {
+            remember_open(&data.root, &data.root.join(earlier)).unwrap();
+        }
+        data.set_mode(GRANTS, 0o666);
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            close_with(&data.root, SystemTime::now(), |root| {
+                cerebellum_core::private_fs::tighten_data_tree(root);
+                panic!("the computer stops here");
+            })
+        }));
+        assert!(stopped.is_err());
+        assert_eq!(data.start().as_deref(), Some(GRANTS), "{earlier:?}");
+        assert!(!data.root.join(EARLIER_WERE_OPEN_FILE).exists());
+    }
+}
+
+#[test]
+fn a_start_that_closes_nothing_leaves_the_record_as_it_was() {
+    let data = Data::new();
+    data.set_mode(GRANTS, 0o666);
+    let close_nothing = || {
+        let (_, told) = close_with(&data.root, SystemTime::now(), |root| {
+            // The record is there while the closing is tried.
+            assert_eq!(recently_open(root), Some(root.join(GRANTS)));
+            1
+        });
+        assert!(!data.root.join(EARLIER_WERE_OPEN_FILE).exists());
+        told
+    };
+    assert_eq!(close_nothing(), None);
+    assert!(!data.marker().exists());
+
+    let earlier = data.root.join("journal/email-rules.json");
+    remember_open(&data.root, &earlier).unwrap();
+    let written = SystemTime::UNIX_EPOCH + DAY;
+    fs::File::options()
+        .write(true)
+        .open(data.marker())
+        .unwrap()
+        .set_modified(written)
+        .unwrap();
+    assert_eq!(close_nothing(), Some(earlier));
+    assert_eq!(
+        fs::read(data.marker()).unwrap(),
+        b"journal/email-rules.json"
+    );
+    let kept = fs::metadata(data.marker()).unwrap().modified().unwrap();
+    assert_eq!(kept, written, "the person is not told for longer");
+}
+
 #[test]
 fn health_names_the_place_and_what_to_do() {
     let message = were_open_message(Path::new("/data/journal"));
