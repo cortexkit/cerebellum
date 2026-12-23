@@ -131,10 +131,17 @@ fn delete(
     let mut locks =
         ProfileCustodyLocks::open_filesystem(registry.root().canonical_path()).map_err(taken)?;
     let holder = locks.mint_holder().map_err(taken)?;
-    let ProfileCustodyAcquisition::Acquired(claim) = locks
-        .acquire(ProfileCustodyKey::durable(agent), holder)
-        .map_err(taken)?
-    else {
+    let key = ProfileCustodyKey::durable(agent);
+    // A holder that died gives way. macOS and Linux then look at every process
+    // before anything is moved. On Windows only the registry can say that no
+    // browser is left, and a deleted Fonso never starts another one that would
+    // clear the lock.
+    #[cfg(not(windows))]
+    let acquired = locks.acquire(key, holder);
+    #[cfg(windows)]
+    let acquired =
+        locks.acquire_windows_at_rest(key, holder, || registry.durable_is_at_rest(agent));
+    let ProfileCustodyAcquisition::Acquired(claim) = acquired.map_err(taken)? else {
         return Err(RegistryError::Conflict);
     };
     let deleted =
