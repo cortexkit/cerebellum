@@ -1116,7 +1116,8 @@ fn browser_build_admits() -> bool {
 const WINDOWS_AGENT_BROWSER_REVIEW: Option<&str> =
     option_env!("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION");
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod windows_desktop;
 #[cfg(windows)]
 mod windows_withheld;
