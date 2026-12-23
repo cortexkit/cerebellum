@@ -22,6 +22,7 @@ static KEEPS_FRAMEWORKS: Frameworks = Frameworks(
     (&raw const NSFoundationVersionNumber).cast(),
 );
 
+#[expect(dead_code, reason = "only the linker looks at the two addresses")]
 struct Frameworks(*const c_void, *const c_void);
 
 // SAFETY: nothing reads through these addresses.
