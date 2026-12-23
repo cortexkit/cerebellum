@@ -1,0 +1,123 @@
+[
+  {
+    "case": "done",
+    "reply": {
+      "ability": "@cortexkit/ability-reminders",
+      "action": "reminders.complete",
+      "message": "The change was saved on this computer. It isn't confirmed that it has reached the person's other devices.",
+      "result": {
+        "id": "reminder-1",
+        "revision": "revision-2",
+        "status": "done"
+      },
+      "version": "1.0.0"
+    },
+    "request": {
+      "ability": "@cortexkit/ability-reminders",
+      "action": "reminders.complete",
+      "input": {
+        "id": "reminder-1",
+        "list": "home",
+        "revision": "revision-1"
+      }
+    }
+  },
+  {
+    "case": "done, but the standing approval wasn't saved",
+    "reply": {
+      "ability": "@cortexkit/ability-reminders",
+      "action": "reminders.complete",
+      "message": "The change was saved on this computer. It isn't confirmed that it has reached the person's other devices. The person also gave a standing approval for changes like this one. It wasn't saved.",
+      "result": {
+        "id": "reminder-1",
+        "revision": "revision-2",
+        "status": "done"
+      },
+      "version": "1.0.0"
+    },
+    "request": {
+      "ability": "@cortexkit/ability-reminders",
+      "action": "reminders.complete",
+      "input": {
+        "id": "reminder-1",
+        "list": "home",
+        "revision": "revision-1"
+      }
+    }
+  },
+  {
+    "case": "done, but the standing approval isn't confirmed",
+    "reply": {
+      "ability": "@cortexkit/ability-reminders",
+      "action": "reminders.complete",
+      "message": "The change was saved on this computer. It isn't confirmed that it has reached the person's other devices. The person also gave a standing approval for changes like this one. It isn't confirmed that it was saved. Tell the person, who can check it under Permissions in Alfonso.",
+      "result": {
+        "id": "reminder-1",
+        "revision": "revision-2",
+        "status": "done"
+      },
+      "version": "1.0.0"
+    },
+    "request": {
+      "ability": "@cortexkit/ability-reminders",
+      "action": "reminders.complete",
+      "input": {
+        "id": "reminder-1",
+        "list": "home",
+        "revision": "revision-1"
+      }
+    }
+  },
+  {
+    "case": "declined",
+    "reply": {
+      "outcome": "declined"
+    },
+    "request": {
+      "ability": "@cortexkit/ability-reminders",
+      "action": "reminders.complete",
+      "input": {
+        "id": "reminder-1",
+        "list": "home",
+        "revision": "revision-1"
+      }
+    }
+  },
+  {
+    "case": "expired",
+    "reply": {
+      "outcome": "expired"
+    },
+    "request": {
+      "ability": "@cortexkit/ability-reminders",
+      "action": "reminders.complete",
+      "input": {
+        "id": "reminder-1",
+        "list": "home",
+        "revision": "revision-1"
+      }
+    }
+  },
+  {
+    "case": "uncertain",
+    "reply": {
+      "ability": "@cortexkit/ability-reminders",
+      "action": "reminders.complete",
+      "effect_status": "effect_indeterminate",
+      "message": "It isn't known whether the change was saved. Read the item again before you try again.",
+      "result": {
+        "status": "uncertain"
+      },
+      "version": "1.0.0"
+    },
+    "request": {
+      "ability": "@cortexkit/ability-reminders",
+      "action": "reminders.complete",
+      "input": {
+        "id": "reminder-1",
+        "list": "home",
+        "revision": "revision-1"
+      }
+    }
+  }
+]

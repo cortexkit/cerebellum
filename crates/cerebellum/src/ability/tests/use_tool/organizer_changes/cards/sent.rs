@@ -352,16 +352,21 @@ async fn a_change_still_waiting_at_the_last_moment_to_start_expires() {
 
 #[tokio::test]
 async fn a_change_that_is_too_late_after_its_commit_was_never_sent() {
-    let end = Instant::now() + SOURCE + Duration::from_secs(4);
+    let call_ends = Arc::new(std::sync::OnceLock::<Instant>::new());
+    let known = call_ends.clone();
     let rig = ready_with(|rig| {
         rig.management().ability_access_fixture.after_change_commit = Some(Arc::new(move || {
-            let left = (end - SOURCE).saturating_duration_since(Instant::now());
+            let last_start = *known.get().unwrap() - SOURCE;
+            let left = last_start.saturating_duration_since(Instant::now());
             assert!(!left.is_zero(), "the change got to its commit in time");
             std::thread::sleep(left);
         }));
     })
     .await;
     rig.save_complete_rule();
+    // Only the call itself has to get to its commit in time, not the setup.
+    let end = Instant::now() + SOURCE + Duration::from_secs(4);
+    call_ends.set(end).unwrap();
     let reply = rig.complete_by(end).await;
     assert_eq!(reply["outcome"], "expired", "{reply}");
     rig.assert_not_sent().await;
