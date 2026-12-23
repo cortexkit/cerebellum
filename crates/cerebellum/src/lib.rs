@@ -151,6 +151,8 @@ pub mod login_capture;
 mod login_fill_consent;
 pub mod login_import;
 mod mail_handoffs;
+#[allow(dead_code, reason = "the Mail commands run on macOS and in tests")]
+mod mail_leftovers;
 pub mod management;
 mod management_bounds;
 pub mod manifest;

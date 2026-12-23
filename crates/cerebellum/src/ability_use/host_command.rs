@@ -37,6 +37,8 @@ pub(crate) struct Context {
     handoffs: Arc<crate::mail_handoffs::Registry>,
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     send: Option<mail::SendServices>,
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    temporary: Arc<mail::Temporary>,
     /// Releasing the agent to another computer waits for this. The native Mail
     /// work owns the context, so it is held after an early uncertain reply.
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
@@ -67,6 +69,13 @@ pub(crate) enum Outcome {
     SendUncertain,
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     MailRefused(mail::Refusal),
+    /// The call ended with `outcome`, and the text of its email may still be in
+    /// Mail's list of signatures under the name `signature`.
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    TextMayRemain {
+        outcome: Box<Outcome>,
+        signature: String,
+    },
 }
 
 impl Outcome {
@@ -80,20 +89,25 @@ impl Outcome {
             Self::DraftUncertain | Self::SendUncertain => "uncertain",
             #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
             Self::MailRefused(refusal) => refusal.code,
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            Self::TextMayRemain { outcome, .. } => outcome.code(),
         }
     }
 
     fn residual_message(&self) -> bool {
         #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
-        if let Self::MailRefused(refusal) = self {
-            return refusal.residual_message();
+        match self {
+            Self::MailRefused(refusal) => return refusal.residual_message(),
+            Self::TextMayRemain { outcome, .. } => return outcome.residual_message(),
+            _ => {}
         }
         false
     }
 
-    fn reply(self, recorded: bool) -> Result<Value, Failure> {
+    /// The reply, and whether it is a refusal.
+    fn body(self) -> (Value, bool) {
         let code = self.code();
-        let (mut reply, refused) = match self {
+        match self {
             Self::Refused(_) => (json!({"outcome": code}), true),
             Self::Uncertain => (
                 json!({"result": {"status": code}, "effect_status": "effect_indeterminate"}),
@@ -112,7 +126,17 @@ impl Outcome {
             ),
             #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
             Self::MailRefused(refusal) => (refusal.reply(), true),
-        };
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            Self::TextMayRemain { outcome, signature } => {
+                let (mut reply, refused) = outcome.body();
+                mail::add_text_may_remain(&mut reply, code, &signature);
+                (reply, refused)
+            }
+        }
+    }
+
+    fn reply(self, recorded: bool) -> Result<Value, Failure> {
+        let (mut reply, refused) = self.body();
         if !recorded {
             reply["recorded"] = json!(false);
         }
@@ -167,6 +191,10 @@ pub(super) async fn invoke(
     let send = matches!(&args, CommandArgs::MailSend(_)).then(|| mail::SendServices::new(call));
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     let review_id = send.as_ref().map(|send| Arc::clone(&send.review_id));
+    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    let temporary = Arc::new(mail::Temporary::new(Arc::clone(
+        &call.planes.management.email_rules.leftovers,
+    )));
     let context = Context {
         key: call.ingress.key.map(str::to_owned),
         deadline: call.deadline,
@@ -185,6 +213,8 @@ pub(super) async fn invoke(
         handoffs: Arc::clone(&call.planes.management.email_rules.handoffs),
         #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
         send,
+        #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+        temporary: Arc::clone(&temporary),
         #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
         _running: call.planes.agent_data.extend_call(call.facts),
         #[cfg(all(test, app_commands_reviewed))]
@@ -212,6 +242,8 @@ pub(super) async fn invoke(
             };
             #[cfg(not(any(test, app_commands_test_support)))]
             let outcome = run_adapter(context, args).await;
+            #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+            let outcome = temporary.end(outcome);
             guard.end(outcome.code());
             let worker_audit = Audit {
                 residual_message: outcome.residual_message(),

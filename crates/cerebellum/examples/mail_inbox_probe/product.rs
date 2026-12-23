@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use cerebellum::mail_desk::{CommandMessage, Email};
+use cerebellum::mail_desk::{temporary_signatures, CommandMessage, Email, SignatureNamed};
 
 use crate::guard::{self, ADDRESS};
 use crate::reply::{mails_in, private_folder, Outgoing};
@@ -64,18 +64,34 @@ impl Probe {
     /// One text of `mail_lab.py product-texts`, sent, or saved when the name
     /// ends in `-draft`.
     pub fn product_case(&mut self, name: &str) -> Outcome<()> {
-        let result = self.whole_product_case(name);
+        let mut named = SignatureNamed::NotRead;
+        let result = self.whole_product_case(name, &mut named);
+        let signature = match named {
+            SignatureNamed::NotRead => "not read".to_owned(),
+            SignatureNamed::None => "none".to_owned(),
+            SignatureNamed::Temporary => "temporary".to_owned(),
+            SignatureNamed::Other(name) => format!("OTHER: {name}"),
+        };
+        let left = temporary_signatures();
+        self.line(format!(
+            "  the message's signature after the deletion: {signature}; temporary ones left: {left:?}"
+        ))?;
         let why = match &result {
             Ok(()) => "",
             Err(Stop::Failed(why) | Stop::Refused(why)) => why,
             Err(Stop::PermissionAsked) => "macOS asks for permission",
         };
         let path = private_folder()?.join(format!("seen-{name}.json"));
-        std::fs::write(path, serde_json::json!({ "why": why }).to_string())?;
+        let seen = serde_json::json!({
+            "why": why,
+            "signature": signature,
+            "left": left.ok(),
+        });
+        std::fs::write(path, seen.to_string())?;
         result
     }
 
-    fn whole_product_case(&mut self, name: &str) -> Outcome<()> {
+    fn whole_product_case(&mut self, name: &str, named: &mut SignatureNamed) -> Outcome<()> {
         self.line(format!("\nCase {name}"))?;
         let text = std::fs::read_to_string(private_folder()?.join(format!("text-{name}.txt")))?;
         let end = Instant::now() + CASE;
@@ -83,6 +99,9 @@ impl Probe {
         // The mails of the earlier cases stay there until all are judged.
         let before = mails_in(if send { "sent" } else { "drafts" })?;
         let (message, ready) = self.command_message(&subject(name), &text, send);
+        if let Some(Outgoing::Product { message, .. }) = &message {
+            *named = message.signature_after_deletion();
+        }
         ready?;
         let Some(mut message) = message else {
             return failed("the command has no message");

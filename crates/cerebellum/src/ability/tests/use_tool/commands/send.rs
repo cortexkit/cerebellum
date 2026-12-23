@@ -8,6 +8,7 @@ use crate::{
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+mod leftovers;
 mod races;
 mod review;
 mod text;
@@ -29,6 +30,8 @@ fn rig_for(fake: &Fake, preview_once: bool) -> Fixture {
         ..Default::default()
     }));
     with_adapter(&mut f, fake.driver());
+    let leftovers = &f.planes.management.email_rules.leftovers;
+    leftovers.connect(fake.remover());
     seed(&f);
     f
 }
@@ -141,7 +144,7 @@ async fn covered_send_never_files_and_replays_while_block_stops_before_make() {
     assert_eq!(sent, send(&f, SEND).await);
     assert_eq!(snapshot(&f, "send-key").state, CallState::Replied);
     let mut steps = built();
-    steps.extend([SaveBeforeSend, FinalReadBack, Send]);
+    steps.extend([SaveBeforeSend, FinalReadBack, FinalSignature, Send]);
     assert_eq!(fake.steps(), steps);
     assert_eq!(fake.texts(), ["private-body-marker\n日本語\n"]);
     evidence(&fake, true, true);
@@ -301,10 +304,11 @@ async fn join_errors_after_make_disclose_a_possible_residual_message() {
         assert_eq!(reply["residual_message"], true, "{stage:?}: {reply}");
         assert_eq!(send(&f, SEND).await, reply);
         assert_eq!(snapshot(&f, "send-key").state, state);
-        assert_eq!(reply["message"], NOT_SENT);
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.starts_with(NOT_SENT), "{message}");
+        // A panic is the one way out that doesn't even try to delete it.
+        assert_eq!(message == NOT_SENT, fake.signatures().is_empty());
         evidence(&fake, stage == FinalReadBack, false);
-        // A panic is the one way out that leaves the signature. The next call
-        // deletes it.
         fake.clear_signatures();
         writes(&fake, 0);
         assert_audit(&f, "mail_failed", None).await;

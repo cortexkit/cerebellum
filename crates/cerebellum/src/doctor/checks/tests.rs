@@ -172,7 +172,7 @@ fn evidence<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
 
 #[test]
 fn wording_is_bounded_for_the_wire_and_mainstream_display() {
-    assert_eq!(WORDING.len(), 9);
+    assert_eq!(WORDING.len(), 10);
     for wording in WORDING {
         assert!(
             (1..=200).contains(&wording.summary.chars().count()),
@@ -229,6 +229,26 @@ fn doctor_names_a_permission_file_that_was_open_until_the_last_start() {
         evidence(&fixture.only(PERMISSIONS_WERE_OPEN, Mode::Quick), "path"),
         data_path(fixture.module()).value()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_says_that_an_emails_text_may_be_in_mails_signatures_while_the_note_exists() {
+    let fixture = Fixture::new();
+    let note = "journal/mail-temporary-signature.json";
+    fixture.absent(MAIL_TEXT_LEFT, Mode::Quick);
+    for unreadable_too in [&b"{\"version\":1}"[..], b"{\"version\":2}", b"", b"\xff"] {
+        fixture.write(note, unreadable_too);
+        let found = fixture.only(MAIL_TEXT_LEFT, Mode::Quick);
+        assert_eq!(found.severity(), Severity::Warning);
+        assert_eq!(found.fix().class(), FixClass::None);
+        assert_eq!(
+            evidence(&found, "path"),
+            data_path(fixture.path(note)).value()
+        );
+    }
+    fixture.remove(note);
+    fixture.absent(MAIL_TEXT_LEFT, Mode::Quick);
 }
 
 #[test]
