@@ -25,13 +25,25 @@ const WAIT: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub(super) struct Script {
     /// After this many characters the focus moves, once the time has passed.
-    moves: Option<(usize, Duration, DeskFocus)>,
+    /// After none, it has moved since the check before the text.
+    moves: Vec<(usize, Duration, DeskFocus)>,
     due: Option<(Instant, DeskFocus)>,
+    /// What each key costs beyond the pace.
+    slow: Duration,
     /// Real time passes, so that another task can end the call meanwhile.
     real_time: bool,
     /// What was typed, and how long that took.
     pub(super) typed: String,
     took: Duration,
+}
+
+impl Script {
+    fn moved_after(&self, typed: usize) -> Option<(Duration, DeskFocus)> {
+        self.moves
+            .iter()
+            .find(|(after, ..)| *after == typed)
+            .map(|(_, delay, focus)| (*delay, *focus))
+    }
 }
 
 struct Application<'a>(&'a Screen);
@@ -56,13 +68,13 @@ impl PerProcessEventTransport for Application<'_> {
         event: Option<char>,
     ) -> Result<PostCallMade, PostCallFailure> {
         if let Some(character) = event {
+            fronting_clock::advance(self.0.state().typing.slow);
             let mut state = self.0.state();
             let script = &mut state.typing;
             script.typed.push(character);
-            if let Some((after, delay, focus)) = script.moves {
-                if script.typed.chars().count() == after {
-                    script.due = Some((fronting_clock::now() + delay, focus));
-                }
+            let typed = script.typed.chars().count();
+            if let Some((delay, focus)) = script.moved_after(typed) {
+                script.due = Some((fronting_clock::now() + delay, focus));
             }
         }
         move_due_focus(self.0);
@@ -118,6 +130,9 @@ pub(super) fn post(
         screen.state().typing.took = fronting_clock::now() - started;
         posted
     };
+    if let Some(focus) = screen.state().typing.moved_after(0).map(|(_, focus)| focus) {
+        screen.desk.state().focus = focus;
+    }
     let real_time = screen.state().typing.real_time;
     let report = if real_time {
         type_it()
@@ -185,8 +200,12 @@ impl Typing {
     }
 
     fn moves(self, after: usize, delay_ms: u64, focus: DeskFocus) -> Self {
-        self.rig.screen.state().typing.moves =
-            Some((after, Duration::from_millis(delay_ms), focus));
+        self.rig
+            .screen
+            .state()
+            .typing
+            .moves
+            .push((after, Duration::from_millis(delay_ms), focus));
         self
     }
 
@@ -315,6 +334,118 @@ async fn an_app_that_names_no_focus_is_looked_through_after_the_wait() {
     }
 }
 
+/// The application names no focused element right before the Tab. The one that it
+/// names first afterwards can still be the one that the Tab is about to leave.
+#[tokio::test]
+async fn a_field_that_is_named_first_after_the_tab_can_be_the_old_one() {
+    for (before_text, moves) in [
+        (DeskFocus::Nothing, true),
+        (DeskFocus::Element(FIELD), true),
+        (DeskFocus::Nothing, false),
+    ] {
+        let desk = form("AXTextField");
+        desk.state().focus = before_text;
+        let typing = Typing::on(desk)
+            .await
+            .moves(1, 0, DeskFocus::Nothing)
+            .moves(3, 0, DeskFocus::Element(NEXT_FIELD));
+        let (screen, desk) = (typing.rig.screen.clone(), typing.rig.desk.clone());
+        let first_read = StdMutex::new(None);
+        typing.rig.desk.state().on_focus_read = Some(support::DeskHook(Arc::new(move || {
+            if moves && screen.state().typing.typed.ends_with('\t') {
+                let now = fronting_clock::now();
+                let first_read = *first_read.lock().unwrap().get_or_insert(now);
+                if now - first_read >= Duration::from_millis(30) {
+                    desk.state().focus = DeskFocus::Element(PASSWORD);
+                }
+            }
+        })));
+        let text = "al\tSECRET";
+        let reply = typing.text(text).await;
+        if moves {
+            assert_eq!(typing.typed(), "al\t", "{before_text:?}: {reply}");
+            assert_eq!(reply["reason"], "secure_field_focused", "{reply}");
+        } else {
+            assert_eq!(typing.typed(), text, "{reply}");
+            assert_eq!(typing.waited(text), WAIT);
+        }
+    }
+}
+
+/// A card number that is complete passes the focus on to the next field by
+/// itself, so the field before the text is not the one that the Tab leaves.
+#[tokio::test]
+async fn a_tab_after_a_field_that_passed_the_focus_on_is_still_waited_for() {
+    let typing = Typing::into("AXTextField")
+        .await
+        .moves(2, 0, DeskFocus::Element(NEXT_FIELD))
+        .moves(4, 30, DeskFocus::Element(PASSWORD));
+    let reply = typing.text("421\tSECRET").await;
+    assert_eq!(typing.typed(), "421\t", "{reply}");
+    assert_eq!(reply["reason"], "secure_field_focused", "{reply}");
+}
+
+/// Time passes between the check before the text and its first character.
+#[tokio::test]
+async fn a_tab_as_the_first_character_leaves_the_field_that_has_the_focus_then() {
+    let typing = Typing::into("AXTextField")
+        .await
+        .moves(0, 0, DeskFocus::Element(NEXT_FIELD))
+        .moves(1, 30, DeskFocus::Element(PASSWORD));
+    let reply = typing.text("\tSECRET").await;
+    assert_eq!(typing.typed(), "\t", "{reply}");
+    assert_eq!(reply["reason"], "secure_field_focused", "{reply}");
+}
+
+/// The second Tab leaves the field that the first one moved to.
+#[tokio::test]
+async fn a_second_tab_is_compared_with_the_field_that_the_first_one_reached() {
+    let typing = Typing::into("AXTextField")
+        .await
+        .moves(3, 0, DeskFocus::Element(NEXT_FIELD))
+        .moves(6, 30, DeskFocus::Element(PASSWORD));
+    let reply = typing.text("al\tbo\tSECRET").await;
+    assert_eq!(typing.typed(), "al\tbo\t", "{reply}");
+    assert_eq!(reply["reason"], "secure_field_focused", "{reply}");
+}
+
+/// The application names the element, but not what it is.
+#[tokio::test]
+async fn a_new_field_that_says_nothing_about_itself_gets_no_text() {
+    const UNKNOWN: u64 = 99;
+    let typing = Typing::into("AXTextField")
+        .await
+        .moves(3, 0, DeskFocus::Element(UNKNOWN));
+    let reply = typing.text("al\tSECRET").await;
+    assert_eq!(typing.typed(), "al\t");
+    assert_stopped(
+        &reply,
+        "focus_unreadable",
+        3,
+        "the application's focused element could not be read after 3 of 9 characters, so a \
+         secure field could not be ruled out, and the rest was not typed. Read the state before \
+         going on",
+    );
+}
+
+/// The rest of the text went into a password field that nobody was asked about.
+/// The Tab is not posted, so the person finds the focus where that happened.
+#[tokio::test]
+async fn a_text_that_is_found_in_a_password_field_stops_before_the_tab() {
+    let typing = Typing::into("AXTextField")
+        .await
+        .moves(1, 0, DeskFocus::Element(PASSWORD));
+    let reply = typing.text("ab\tSECRET").await;
+    assert_eq!(typing.typed(), "ab");
+    assert_stopped(
+        &reply,
+        "secure_field_focused",
+        2,
+        "the focus moved to a secure text field after 2 of 9 characters, and the rest was not \
+         typed. Ask the person to type it themselves",
+    );
+}
+
 fn mark_focused(desk: &support::Desk, token: Option<u64>) {
     let mut state = desk.state();
     for (child, name) in state.roots[0]
@@ -435,8 +566,50 @@ async fn a_text_that_runs_out_of_time_during_the_wait_reports_what_was_sent() {
     }
 }
 
-/// A text with many Tabs runs out of the call's time while it waits for the
-/// focus. The reply says how much was sent, or the agent types it all again.
+/// Every Tab that stays in the text costs the whole wait. The waits count
+/// towards the time for posting, and the call ends when that is over.
+#[tokio::test]
+async fn a_text_with_many_tabs_ends_with_the_time_for_posting() {
+    let typing = Typing::into("AXTextArea").await;
+    let text = "a\t".repeat(200);
+    let terminal = terminal_for(json!({"name": "computer_use", "arguments": {
+        "action": "type", "target": support::TARGET_BUNDLE_ID, "text": text,
+    }}));
+    crate::CALL_TERMINAL
+        .scope(Arc::clone(&terminal), typing.text(&text))
+        .await;
+    let took = typing.rig.screen.state().typing.took;
+    let phase = Duration::from_millis(crate::budgets::TYPE_POST_PHASE_MS);
+    assert!(
+        (phase - PACE..=phase + PACE).contains(&took),
+        "{took:?} for {} characters",
+        typing.typed().len()
+    );
+    let remedy = terminal
+        .stopped_typing_remedy(crate::terminal_arbiter::HeldState::NoneHeld)
+        .unwrap();
+    let sent = format!("after {} key events were sent", 2 * typing.typed().len());
+    assert!(remedy.contains(&sent), "{remedy}");
+}
+
+/// Line breaks in a text area wait for nothing, so a long text of lines isn't
+/// cut off, even when each key takes longer than planned.
+#[tokio::test]
+async fn a_long_text_of_lines_is_not_cut_off() {
+    let typing = Typing::into("AXTextArea").await;
+    typing.rig.screen.state().typing.slow = Duration::from_millis(5);
+    let text = "a\n".repeat(crate::budgets::TYPE_MAX_CHARACTERS / 2);
+    let terminal = terminal_for(json!({"name": "computer_use", "arguments": {
+        "action": "type", "target": support::TARGET_BUNDLE_ID, "text": text,
+    }}));
+    crate::CALL_TERMINAL
+        .scope(terminal, typing.text(&text))
+        .await;
+    assert_eq!(typing.typed(), text);
+}
+
+/// The call's own deadline ends while the text waits for the focus. The reply
+/// says how much was sent, or the agent types it all again.
 #[cfg(target_os = "macos")]
 #[tokio::test(start_paused = true)]
 async fn a_call_whose_time_ends_during_the_wait_says_how_much_was_typed() {
@@ -500,7 +673,9 @@ async fn a_call_whose_time_ends_during_the_wait_says_how_much_was_typed() {
             String::from_utf8_lossy(&early.unwrap().body)
         ),
     }
-    tokio::time::advance(Duration::from_millis(crate::budgets::MAX_ACTION_WORK_MS)).await;
+    // The call's timer counts from its arrival and includes the longest wait in
+    // the queue and for the person, not only the work.
+    tokio::time::advance(Duration::from_millis(crate::budgets::COMPUTER_ENVELOPE_MS)).await;
     let reply = rx.recv().await.unwrap();
     let body = String::from_utf8_lossy(&reply.body).into_owned();
     assert!(
