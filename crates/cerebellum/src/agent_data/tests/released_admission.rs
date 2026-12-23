@@ -517,16 +517,21 @@ async fn check_management_approval(stamp: ScopeStamp, released: bool) {
             },
         )
     };
-    // No browser launch service runs here, so this operator operation answers
-    // at once, asks nobody and changes nothing.
+    // This operator operation is refused at once here, asks nobody and changes
+    // nothing. Why it is refused depends on the platform and on the build's keys.
     let clear = json!({"method":crate::management::CLEAR_LAUNCH_RECOVERY,
         "params":{"agent_project_id":"pj-other"}});
-    let refused = (FrameType::Response, json!("not_ready"));
 
     planes
         .routes
         .insert(CHANNEL, EPOCH, management(Principal::Direct));
-    assert_eq!(reason(invoke(&planes, 1, clear.clone()).await), refused);
+    let refused = reason(invoke(&planes, 1, clear.clone()).await);
+    assert!(
+        ["not_ready", "process_table_unreadable"]
+            .map(|code| (FrameType::Response, json!(code)))
+            .contains(&refused),
+        "{refused:?}"
+    );
     assert_eq!(service.opens(), 0, "agentless operator reached Approvals");
 
     let session = management(stamp.owner.clone()).with_scope(Some(stamp.clone()));
