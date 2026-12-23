@@ -17,11 +17,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use cerebellum_computer::app_state::source::{AppStateSource, ElementHandle, ReadBounds};
-use cerebellum_computer::fronting_clock;
 use cerebellum_computer::platform::{ProcessGrant, TypedTextGuard};
 
 use super::keystrokes::{ordinary_focus, FocusRefusal, TypedPart};
 use super::quarantine::CallWork;
+use crate::terminal_arbiter::fronting_now;
 
 /// How long an application may take to move its focus after a Tab. Measured on
 /// macOS 27: native fields named the new focus after 5 to 19 ms, and Safari in
@@ -83,7 +83,7 @@ impl TypedFocus {
     /// field here got part of the text already, and a Tab would leave it as if
     /// nothing had happened.
     fn before_move(&mut self) -> Result<(), FocusRefusal> {
-        match self.named(fronting_clock::now() + FOCUS_MOVE_WAIT) {
+        match self.named(fronting_now() + FOCUS_MOVE_WAIT) {
             Some(element) if self.is_field(&element) => {}
             Some(element) => {
                 self.enter(&element)?;
@@ -100,7 +100,7 @@ impl TypedFocus {
         posting_end: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), FocusRefusal> {
-        let start = fronting_clock::now();
+        let start = fronting_now();
         let end = start + FOCUS_MOVE_WAIT;
         let mut now = start;
         while !cancelled() {
@@ -140,7 +140,7 @@ impl TypedFocus {
                 }
             }
             pause(FOCUS_MOVE_POLL);
-            now = fronting_clock::now();
+            now = fronting_now();
         }
         Ok(())
     }
@@ -156,7 +156,7 @@ impl TypedTextGuard for TypedFocus {
     ) -> Result<(), &'static str> {
         let posting_end = *self.posting_end.get_or_insert_with(|| {
             let phase = Duration::from_millis(crate::budgets::TYPE_POST_PHASE_MS);
-            (fronting_clock::now() + phase).min(self.work.dispatch_deadline())
+            (fronting_now() + phase).min(self.work.dispatch_deadline())
         });
         let total = self.total;
         let settled = match previous.filter(|previous| previous.is_control()) {
@@ -183,7 +183,7 @@ impl TypedTextGuard for TypedFocus {
 
 fn pause(time: Duration) {
     #[cfg(test)]
-    if fronting_clock::advance(time) {
+    if cerebellum_computer::fronting_clock::advance(time) {
         return;
     }
     std::thread::sleep(time);

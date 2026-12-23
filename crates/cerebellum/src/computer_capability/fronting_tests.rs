@@ -1130,7 +1130,7 @@ impl PlatformDriver for FakeDriver {
         if let Some(guard) = self.typed_text_guard.take() {
             #[cfg(windows)]
             {
-                drop(guard);
+                let _ = (guard, request, cancelled);
                 panic!("Windows needs no guard, because its driver reads the focus itself");
             }
             #[cfg(not(windows))]
