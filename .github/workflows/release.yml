@@ -708,6 +708,9 @@ jobs:
           name: ${{ github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}' && matrix.platform || format('platform-{0}-{1}', github.run_attempt, matrix.platform) }}
           path: assets/
           if-no-files-found: error
+          # Anyone signed in to GitHub can download them, and a rehearsal's programs
+          # belong to no release.
+          retention-days: ${{ github.event_name == 'push' && 90 || 1 }}
 
   build-signed:
     name: Build and sign ${{ matrix.platform }}
@@ -796,6 +799,9 @@ jobs:
           name: release-candidate-${{ github.run_attempt }}
           path: candidate/
           if-no-files-found: error
+          # Anyone signed in to GitHub can download them, and a rehearsal's programs
+          # belong to no release.
+          retention-days: ${{ github.event_name == 'push' && 90 || 1 }}
 
   publish:
     name: Verify draft and publish release
