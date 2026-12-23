@@ -10,6 +10,8 @@ mod authority;
 pub mod desk;
 #[cfg(target_os = "macos")]
 mod native;
+#[cfg(all(app_commands_reviewed, any(test, target_os = "macos")))]
+mod removal;
 mod send;
 #[cfg(any(app_commands_test_support, all(test, app_commands_reviewed)))]
 pub(crate) mod tests;
@@ -24,7 +26,7 @@ use cerebellum_ability::app_command::{address_eq, address_parts, MailDraft};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-use crate::mail_handoffs::Token;
+use crate::{mail_handoffs::Token, mail_leftovers::Expected};
 
 use super::{Context, Outcome};
 pub(super) use authority::Bind;
@@ -32,6 +34,7 @@ pub(super) use authority::Commit;
 #[cfg(all(test, app_commands_reviewed))]
 pub(crate) use authority::TestChecks;
 pub(super) use send::Services as SendServices;
+pub(super) use text::Temporary;
 
 const ADAPTER_BUDGET: Duration = Duration::from_secs(30);
 /// Event time for the sender, the subject and all recipients together, so that
@@ -59,12 +62,32 @@ impl Command {
     }
 }
 
+// The person hasn't approved the wording from here to `add_text_may_remain` yet.
+const NOTE_NOT_WRITTEN: &str = "No draft was created and no email was sent in Apple Mail, because Alfonso couldn't save a file that it needs first. Try again. If that fails too, tell the person that the disk may be full.";
+
+/// Say that the text of the email may still be in the person's signatures.
+/// `reply` belongs to a call that ended with `outcome`.
+pub(super) fn add_text_may_remain(reply: &mut Value, outcome: &str, signature: &str) {
+    let done = match outcome {
+        "created" => "The draft was created. ".to_owned(),
+        "sent" => "The email was sent. ".to_owned(),
+        _ => reply["message"]
+            .as_str()
+            .map(|message| format!("{message} "))
+            .unwrap_or_default(),
+    };
+    reply["message"] = json!(format!("{done}Its text may still be in Mail's list of signatures as “{signature}”. Alfonso removes it as soon as it can. Tell the person, who can also delete it in Mail's settings under Signatures."));
+}
+
 pub(crate) struct Refusal {
     pub(super) code: &'static str,
     /// The command whose outgoing message Mail may keep as a draft.
     residual: Option<Command>,
     cause: Option<&'static str>,
     from: Option<String>,
+    /// The note about the temporary signature couldn't be written, so the
+    /// command made nothing in Mail.
+    note_not_written: bool,
 }
 
 impl Refusal {
@@ -74,6 +97,7 @@ impl Refusal {
             residual: None,
             cause: None,
             from: None,
+            note_not_written: false,
         }
     }
 
@@ -111,6 +135,8 @@ impl Refusal {
         if let Some(command) = self.residual {
             reply["residual_message"] = json!(true);
             reply["message"] = json!(command.left_behind());
+        } else if self.note_not_written {
+            reply["message"] = json!(NOTE_NOT_WRITTEN);
         } else if self.code == "mail_failed" {
             reply["message"] = json!("No draft was created and no email was sent in Apple Mail.");
         } else if self.code == "automation_permission_required" {
@@ -302,7 +328,8 @@ trait Adapter: Send + 'static {
     const COMMIT_TIMEOUT: Duration;
 
     /// Held from the clean-up of old temporary signatures until this call's own
-    /// is deleted. All calls that use the same Mail share it.
+    /// is deleted, and while they are removed outside a call. Everything that
+    /// uses the same Mail shares it.
     fn text_lock(&self) -> Arc<Mutex<()>>;
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError>;
@@ -327,11 +354,12 @@ trait Adapter: Send + 'static {
         target: &mut Self::Message,
         name: &str,
     ) -> Result<(), MailError>;
+    /// The name of the message's signature, or `None` when it has none.
     fn message_signature(
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,
-    ) -> Result<String, MailError>;
+    ) -> Result<Option<String>, MailError>;
     fn read_back(
         &mut self,
         time: &mut Window,
@@ -427,10 +455,19 @@ struct Work<A: Adapter> {
     /// Whether Mail may have got the event that makes the message.
     make_issued: bool,
     message: Option<A::Message>,
+    temporary: Arc<Temporary>,
+    /// Set from before Make until the temporary signature was deleted.
+    expected: Option<Expected>,
 }
 
 impl<A: Adapter> Work<A> {
-    fn new(adapter: A, draft: MailDraft, command: Command, deadline: Instant) -> Self {
+    fn new(
+        adapter: A,
+        draft: MailDraft,
+        command: Command,
+        deadline: Instant,
+        temporary: Arc<Temporary>,
+    ) -> Self {
         Self {
             adapter,
             budget: Budget {
@@ -441,6 +478,8 @@ impl<A: Adapter> Work<A> {
             command,
             make_issued: false,
             message: None,
+            temporary,
+            expected: None,
         }
     }
 
@@ -467,6 +506,14 @@ impl<A: Adapter> Work<A> {
         sender: &Sender,
         check_before_write: impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
+        check_before_write()?;
+        // Before the message is made, because Mail can't be made to forget it.
+        let expected = self.temporary.leftovers.expect().map_err(|_| Refusal {
+            note_not_written: true,
+            ..Refusal::new("mail_failed")
+        })?;
+        self.expected = Some(expected);
+        // The disk may have been slow.
         check_before_write()?;
         // A Make that is stopped early would leave a draft for nothing.
         if self.budget.available(Self::COMMIT_RESERVE) <= A::MAKE_TIMEOUT {
@@ -518,6 +565,13 @@ impl<A: Adapter> Work<A> {
             .compare(sender, &self.draft)
     }
 
+    /// The last look at the message before the committed Save or Send. The
+    /// signature comes last, because Mail may change it by itself.
+    fn check_before_commit(&mut self, sender: &Sender) -> Result<(), Refusal> {
+        self.read_back(sender)?;
+        self.check_signature()
+    }
+
     /// End the command without its effect. After Make, Mail keeps the message
     /// as a draft, so the refusal says so.
     fn give_up(&self, refusal: Refusal) -> Outcome {
@@ -528,7 +582,7 @@ impl<A: Adapter> Work<A> {
     }
 
     fn save(mut self, sender: &Sender, mark: authority::AuthorizedCommit) -> Outcome {
-        if let Err(refusal) = self.read_back(sender) {
+        if let Err(refusal) = self.check_before_commit(sender) {
             return self.give_up(refusal);
         }
         let issue = match tokio::runtime::Handle::current()
@@ -585,7 +639,8 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
     };
     let context = Arc::new(context);
     let prepare_context = Arc::clone(&context);
-    let work = Work::new(adapter, draft, Command::CreateDraft, deadline);
+    let temporary = Arc::clone(&context.temporary);
+    let work = Work::new(adapter, draft, Command::CreateDraft, deadline, temporary);
     let (work, sender_and_accounts) = match tokio::task::spawn_blocking(move || {
         let mut work = work;
         let prepared = work.resolve_sender(&prepare_context).and_then(|sender| {
@@ -647,6 +702,17 @@ pub(super) async fn native_draft(context: Context, draft: MailDraft) -> Outcome 
 #[cfg(target_os = "macos")]
 pub(super) async fn native_send(context: Context, draft: MailDraft) -> Outcome {
     send::run(context, draft, native::Native::default()).await
+}
+
+/// Remove what an earlier run of the module left in Mail's list of signatures,
+/// and have it done after calls and withdrawals from now on.
+#[cfg(all(target_os = "macos", app_commands_reviewed, not(test)))]
+pub(crate) fn remove_leftovers_at_start(planes: &crate::Planes) {
+    let leftovers = &planes.management.email_rules.leftovers;
+    leftovers.connect(Arc::new(|leftovers| {
+        removal::remove_leftovers(&mut native::Native::default(), leftovers)
+    }));
+    leftovers.try_now();
 }
 
 #[cfg(test)]

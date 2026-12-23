@@ -18,6 +18,14 @@ const MAIL_HELPER_MISSING: &str = "readers.mail_helper_missing";
 const PERMISSIONS_OPEN: &str = "data.permissions_open";
 const PERMISSIONS_UNTRUSTED: &str = "data.saved_permissions_untrusted";
 const PERMISSIONS_WERE_OPEN: &str = "data.saved_permissions_were_open";
+#[cfg_attr(
+    not(any(target_os = "macos", all(test, unix))),
+    allow(
+        dead_code,
+        reason = "Only the Mail commands on macOS leave a signature"
+    )
+)]
+const MAIL_TEXT_LEFT: &str = "mail.text_in_signatures";
 const REGISTRY_RELATIVE: &str = "browser/.ck-browser-profile-registry-v1.json";
 const SMALL_STORE_LIMIT: u64 = 8 * 1024 * 1024;
 const FLOOR_LIMIT: u64 = 1024 * 1024;
@@ -74,6 +82,12 @@ const WORDING: &[Wording] = &[
     Wording {
         id: PERMISSIONS_WERE_OPEN,
         summary: "Other accounts on this computer could change saved permissions here. That is closed now. Look through the permissions in Alfonso Desktop, because another account may have changed them.",
+        step: None,
+    },
+    // The person hasn't approved this wording yet.
+    Wording {
+        id: MAIL_TEXT_LEFT,
+        summary: "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Open Mail and run `ck module restart cerebellum`, or delete it in Mail's settings under Signatures.",
         step: None,
     },
 ];
@@ -202,6 +216,9 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
         ));
     }
 
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    output.extend(mail_text_finding(doctor));
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if cerebellum_core::private_fs::data_tree_permissions_open(&doctor.module_root()) {
         output.push(diagnosed(
@@ -286,6 +303,21 @@ fn interrupted_grant_finding(doctor: &Doctor) -> Option<Finding> {
         )),
         Err(_) => None,
     }
+}
+
+/// The Mail commands remove this note once Mail no longer names a temporary
+/// signature. What it says doesn't matter, so an unreadable one counts too.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn mail_text_finding(doctor: &Doctor) -> Option<Finding> {
+    let relative = Path::new("journal").join(crate::mail_leftovers::FILE);
+    let read = read_module_file(doctor, &relative, SMALL_STORE_LIMIT);
+    (!not_found(&read)).then(|| {
+        diagnosed(
+            MAIL_TEXT_LEFT,
+            Severity::Warning,
+            vec![data_path(doctor.module_root().join(relative))],
+        )
+    })
 }
 
 fn profile_finding(doctor: &Doctor, report: &crate::profile::ActiveRebindReport) -> Finding {

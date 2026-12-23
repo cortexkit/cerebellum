@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::mail_handoffs::{Drain, Settlement};
+use crate::mail_leftovers::Leftovers;
 
 mod computer;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
@@ -209,6 +210,7 @@ pub(crate) struct Store {
     storage: Storage,
     state: Mutex<State>,
     pub(crate) handoffs: std::sync::Arc<crate::mail_handoffs::Registry>,
+    pub(crate) leftovers: std::sync::Arc<Leftovers>,
 }
 
 impl Default for Store {
@@ -219,10 +221,16 @@ impl Default for Store {
 
 impl Store {
     fn new(storage: Storage) -> Self {
+        let leftovers = match &storage {
+            Storage::Memory => Leftovers::default(),
+            Storage::Filesystem { path, floor, .. } => Leftovers::beside(path, floor.clone()),
+            Storage::Unavailable => Leftovers::unavailable(),
+        };
         Self {
             storage,
             state: Mutex::default(),
             handoffs: Default::default(),
+            leftovers: std::sync::Arc::new(leftovers),
         }
     }
 
@@ -443,6 +451,9 @@ impl Store {
         {
             state.withdraw_reviews(&removed);
             self.keep_listed(&mut state, &removed);
+            if removed.effect == Effect::Allow {
+                self.leftovers.try_now();
+            }
         }
         saved.map_err(AddError::ordinary)?;
         let drain = (removed.effect == Effect::Allow).then(|| self.handoffs.for_allow(id));

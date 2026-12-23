@@ -337,6 +337,8 @@ On Windows builds that record a completed security review for the Fonso browser,
 
 On macOS and Linux, `ck doctor` and `ck health cerebellum` tell you for seven days when Browser and Computer Use started and found that other accounts on this computer could change your saved permissions, for example after a backup was restored. It closes the folder or file at that start and keeps your permissions. Look through them, because another account may have changed them.
 
+On macOS, `ck doctor` tells you when the text of an email that a Fonso wrote may be left in Mail's list of signatures. The Mail commands put the text there for a moment. If Mail quits just then, it can stay. The next Mail command removes it, and so does a restart of Browser and Computer Use with `ck module restart cerebellum` while Mail is open. You can also delete it in Mail's settings under Signatures: its name begins with "Alfonso temporary text". The message goes away once Browser and Computer Use has asked Mail and found none.
+
 `ck doctor` also checks that its program is installed and that it runs healthy.
 
 ### `ck health cerebellum`
