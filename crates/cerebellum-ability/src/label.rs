@@ -127,12 +127,14 @@ fn is_bracket(c: char) -> bool {
 /// draw is here if its name says that it is a colon, a visarga or two dots. No
 /// such list is ever complete. The Thai and the Lao vowel sign A are in neither
 /// source: `confusables.txt` doesn't name them, but Unicode's own charts draw
-/// each as two small marks on top of each other.
+/// each as two small marks on top of each other. Nor are the five Syriac colons
+/// that lean or lie, and the small raised triangular colon: their names say that
+/// they are colons.
 pub fn is_colon(c: char) -> bool {
     is_word_sign(c)
         || is_braille_column(c)
         || matches!(c,
-            ':' | '\u{2D0}' | '\u{2F8}' | '\u{589}' | '\u{5C3}' | '\u{703}'..='\u{704}'
+            ':' | '\u{2D0}' | '\u{2F8}' | '\u{589}' | '\u{5C3}' | '\u{703}'..='\u{709}'
             | '\u{831}' | '\u{F02}'..='\u{F03}' | '\u{F14}' | '\u{FD2}' | '\u{1392}'..='\u{1393}'
             | '\u{16EC}'
             | '\u{1803}'..='\u{1804}' | '\u{1809}' | '\u{205A}' | '\u{205D}'..='\u{205E}'
@@ -140,7 +142,7 @@ pub fn is_colon(c: char) -> bool {
             | '\u{2999}' | '\u{29F4}' | '\u{2A74}' | '\u{2AF6}' | '\u{2E2C}' | '\u{2E3D}'
             | '\u{302F}' | '\u{A4FD}' | '\u{A6F4}' | '\u{A789}' | '\u{A829}' | '\u{A881}' | '\u{FE13}'
             | '\u{FE19}' | '\u{FE30}' | '\u{FE55}' | '\u{FF1A}' | '\u{1011B}' | '\u{1015B}'
-            | '\u{10AF5}' | '\u{10F88}' | '\u{11002}' | '\u{1104A}' | '\u{11082}' | '\u{11182}'
+            | '\u{10781}' | '\u{10AF5}' | '\u{10F88}' | '\u{11002}' | '\u{1104A}' | '\u{11082}' | '\u{11182}'
             | '\u{1123A}' | '\u{11303}' | '\u{113CD}' | '\u{11445}' | '\u{114C1}' | '\u{115BE}'
             | '\u{1163E}' | '\u{116AC}' | '\u{11838}' | '\u{119DF}' | '\u{11A39}' | '\u{11A97}'
             | '\u{11AF0}' | '\u{11C3E}' | '\u{11D96}' | '\u{11DD9}' | '\u{11F03}' | '\u{11F4A}'
@@ -464,8 +466,8 @@ fn one_line(text: &str) -> String {
 /// "App: …", and a name such as "Notepad. Publisher: Microsoft Corporation"
 /// would put a text of the same form into the question and the buttons. A sign
 /// that looks like a colon but belongs to a word stays in it (see
-/// [`replace_word_signs`]). A combining mark goes when it stands on a space or
-/// on punctuation, because a full stop with a dot above it looks like a colon.
+/// [`replace_word_signs`]). A combining mark goes when it stands on anything but
+/// a letter or a digit, because a dot with a dot above it looks like a colon.
 ///
 /// This is for showing only. A check that must recognise a name reads the
 /// name as the application gave it.
@@ -744,6 +746,9 @@ mod tests {
             '\u{28B8}',
             '\u{E30}',
             '\u{EB0}',
+            '\u{705}',
+            '\u{709}',
+            '\u{10781}',
         ] {
             assert!(colons.contains(&listed), "{listed:?}");
         }
@@ -846,6 +851,43 @@ mod tests {
             (
                 "Publisher\u{A4F8}\u{307} Microsoft",
                 "Publisher\u{A4F8} Microsoft",
+            ),
+            // Symbols that are drawn as a dot or a small ring or square.
+            (
+                "Publisher\u{2981}\u{307} Microsoft",
+                "Publisher\u{2981} Microsoft",
+            ),
+            (
+                "Publisher\u{25AA}\u{307} Microsoft",
+                "Publisher\u{25AA} Microsoft",
+            ),
+            (
+                "Publisher\u{2B1D}\u{307} Microsoft",
+                "Publisher\u{2B1D} Microsoft",
+            ),
+            (
+                "Publisher\u{1F784}\u{307} Microsoft",
+                "Publisher\u{1F784} Microsoft",
+            ),
+            (
+                "Publisher\u{25CF}\u{307} Microsoft",
+                "Publisher\u{25CF} Microsoft",
+            ),
+            (
+                "Publisher\u{25E6}\u{307} Microsoft",
+                "Publisher\u{25E6} Microsoft",
+            ),
+            (
+                "Publisher\u{2218}\u{307} Microsoft",
+                "Publisher\u{2218} Microsoft",
+            ),
+            (
+                "Publisher\u{B0}\u{307} Microsoft",
+                "Publisher\u{B0} Microsoft",
+            ),
+            (
+                "Publisher\u{2D9}\u{323} Microsoft",
+                "Publisher\u{2D9} Microsoft",
             ),
             // At the start, the mark would stand on the card's own words.
             ("\u{307}Notepad", "Notepad"),

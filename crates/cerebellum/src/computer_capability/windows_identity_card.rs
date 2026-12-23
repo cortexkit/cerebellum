@@ -29,7 +29,7 @@ const ANY_SIGNED_PROGRAM: &str = "any program this publisher signs as ";
 /// `None` when it shows nothing. It loses every colon but a drive letter's, so
 /// that it can't read like a further fact, and every "…". A sign that looks like
 /// a colon stays where it only spells a word, and a combining mark only on a
-/// letter, a digit or a symbol. A fact that lost anything carries a digest of
+/// letter or a digit. A fact that lost anything carries a digest of
 /// `text` instead (see [`marked_if_changed`]).
 fn fact(text: &str, max: usize) -> Option<String> {
     let mut rest = text.chars().peekable();
