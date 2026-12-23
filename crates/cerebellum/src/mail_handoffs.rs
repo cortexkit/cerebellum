@@ -194,7 +194,7 @@ impl Registry {
         self.register_for(crate::ability::MAIL_DRAFTS, agent, signal, send)
     }
 
-    #[cfg(all(test, any(mail_command_worker, app_commands_reviewed)))]
+    /// Everything that the end of the agent itself waits for.
     pub(crate) fn for_agent(&self, agent: &str) -> Drain {
         self.snapshot(Some(agent), |_| true)
     }

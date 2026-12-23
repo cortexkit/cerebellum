@@ -320,6 +320,44 @@ async fn a_reply_reads_asks_reads_again_and_is_built_checked_and_sent_once() {
     assert_eq!(entry.get("card_notes"), None);
 }
 
+/// A rule for the recipient wouldn't cover the next reply, so the card doesn't
+/// offer one, also when everything else that an email's card needs for it is
+/// there.
+#[tokio::test]
+async fn the_card_of_a_reply_never_offers_to_save_a_rule() {
+    let rig = Replies::with(Fake::sole_owner());
+    rig.f.service.report_features(Some(CingulateFeatures {
+        transient_preview_once: true,
+        option_presence: true,
+        ..Default::default()
+    }));
+    let mut shown = rig.shown().await;
+    assert_eq!(
+        shown.card["options"],
+        json!([
+            {"id": "approve", "label": "Reply", "effect": "grant", "once": true},
+            {"id": "deny", "label": "Don't reply", "effect": "decline"},
+        ])
+    );
+    let answered = json!({
+        "elicitation_id": "el_1", "state": "answered", "answered_choice_id": "always_exact",
+        "presence": "verified", "requester_ref": shown.card["requester_ref"],
+    });
+    let withdrawn = json!({"elicitation_id": "el_1", "state": "answered"});
+    rig.f
+        .service
+        .then(wire::CONSENT_WITHDRAW, Reply::Result(withdrawn));
+    shown.answer.send(answered).unwrap();
+    let reply = receive(&mut shown.outgoing).await;
+    assert_eq!(
+        reply,
+        json!({"outcome": "consent_unavailable", "retryable": true})
+    );
+    rig.assert_nothing_made();
+    let rules = &rig.f.planes.management.email_rules;
+    assert!(rules.list(None).await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn the_card_says_what_the_person_should_know_about_the_email() {
     let forwarded = HEADERS.replace("dmarc=pass", "dmarc=fail");

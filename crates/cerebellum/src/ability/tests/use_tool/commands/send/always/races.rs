@@ -73,6 +73,96 @@ async fn a_withdrawal_between_the_answer_and_the_save_prevents_both() {
     }
 }
 
+/// Answer the card while another call uses Mail's signatures, and return once
+/// this call waits for its turn.
+async fn answer_and_wait_for_mail(
+    f: &Fixture,
+    fake: &Fake,
+    asked: Asked,
+) -> (mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
+    let record = always(&asked.card, "phone.json");
+    let before = fake.lock_users();
+    let (writer, outgoing) = asked.answer(record);
+    tokio::time::timeout(HANG_GUARD, async {
+        while fake.lock_users() == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rules(f).await.is_empty());
+    assert_eq!(fake.steps(), [Accounts]);
+    (writer, outgoing)
+}
+
+#[tokio::test]
+async fn a_withdrawal_while_the_call_waits_for_its_turn_in_mail_prevents_both() {
+    for what in WITHDRAWALS.into_iter().chain(["other computer"]) {
+        let fake = Fake::sole_owner();
+        let f = rig_with(&fake);
+        let asked = ask(&f, TO_ZOE).await;
+        f.service.then(
+            WITHDRAW,
+            Reply::Result(json!({"elicitation_id": "el_1", "state": "answered"})),
+        );
+        let other_call = fake.other_call();
+        let (writer, mut outgoing) = answer_and_wait_for_mail(&f, &fake, asked).await;
+        withdraw(&f, &writer, what).await;
+        drop(other_call);
+        let reply = receive(&mut outgoing).await.1;
+        assert_eq!(reply, json!({"outcome": outcome(what)}), "{what}");
+        let row = audited(&f).await;
+        assert_eq!(row["outcome"], outcome(what));
+        assert!(row.get("rule_id").is_none(), "{what}");
+        assert_eq!(allows(&f).await, 0, "{what}");
+        let made = |step: &Step| !matches!(step, Accounts | ReReadAccounts);
+        assert!(!fake.steps().iter().any(made), "{what}: {:?}", fake.steps());
+        assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn the_rule_is_saved_once_the_call_has_its_turn_in_mail() {
+    let fake = Fake::sole_owner();
+    let f = rig_with(&fake);
+    let asked = ask(&f, TO_ZOE).await;
+    let other_call = fake.other_call();
+    let (_writer, mut outgoing) = answer_and_wait_for_mail(&f, &fake, asked).await;
+    drop(other_call);
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(reply["result"]["status"], "sent", "{reply}");
+    assert_eq!(reply["rule_saved"], true);
+    assert_eq!(allows(&f).await, 1);
+    assert_eq!(
+        fake.steps()[..4],
+        [Accounts, ReReadAccounts, ListSignatures, Make]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_in_mail_that_comes_too_late_saves_and_sends_nothing() {
+    let fake = Fake::sole_owner();
+    let mut f = rig_with(&fake);
+    let driver = fake.driver_with(|context| {
+        context.deadline = Some(Instant::now() + Duration::from_secs(60));
+    });
+    with_adapter(&mut f, driver);
+    let asked = ask(&f, TO_ZOE).await;
+    f.service.then(
+        WITHDRAW,
+        Reply::Result(json!({"elicitation_id": "el_1", "state": "answered"})),
+    );
+    let other_call = fake.other_call();
+    let (_writer, mut outgoing) = answer_and_wait_for_mail(&f, &fake, asked).await;
+    // Making and sending the message need a little more than the last second.
+    tokio::time::advance(Duration::from_secs(59)).await;
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(reply, json!({"outcome": "expired"}));
+    drop(other_call);
+    assert!(rules(&f).await.is_empty());
+    assert_eq!(fake.steps(), [Accounts]);
+}
+
 /// The store's lock is held and the ability was just checked.
 #[tokio::test]
 async fn a_withdrawal_while_the_save_holds_the_rules_still_prevents_it() {

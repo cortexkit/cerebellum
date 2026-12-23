@@ -17,6 +17,9 @@ pub(crate) const UNCONFIRMED: &str =
 /// The start of the refusal that says a draft may be left. The rule's own
 /// sentence replaces it.
 pub(crate) const NO_EMAIL: &str = "No email was sent. ";
+/// What the Mail worker says about a send that may have happened. The rule's own
+/// sentence replaces it.
+pub(crate) const MAY_HAVE_GONE: &str = "The email may have gone out from Apple Mail.";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum State {
@@ -54,11 +57,15 @@ impl RuleSave {
         match state {
             State::None => {}
             // Nothing is sent before the save has reported its end.
-            State::Unconfirmed => reply["message"] = json!(UNCONFIRMED),
+            State::Unconfirmed => {
+                let rest = rest_after(UNCONFIRMED, reply);
+                reply["message"] = json!(format!("{UNCONFIRMED}{rest}"));
+            }
             State::Saved => {
                 reply["rule_saved"] = json!(true);
                 if reply["effect_status"] == "effect_indeterminate" {
-                    reply["message"] = json!(SAVED_UNCERTAIN);
+                    let rest = rest_after(MAY_HAVE_GONE, reply);
+                    reply["message"] = json!(format!("{SAVED_UNCERTAIN}{rest}"));
                 } else if reply.get("result").is_none() {
                     let rest = reply["message"].as_str().unwrap_or_default();
                     let rest = rest.strip_prefix(NO_EMAIL).unwrap_or(rest);
@@ -68,4 +75,15 @@ impl RuleSave {
             }
         }
     }
+}
+
+/// What the worker's message says after `sentence`, for example that the email's
+/// text may still be among Mail's signatures. Empty for any other message, such as
+/// the one of a cancel or a deadline that answered in place of the worker.
+fn rest_after(sentence: &str, reply: &Value) -> String {
+    let message = reply["message"].as_str().unwrap_or_default();
+    message
+        .strip_prefix(sentence)
+        .unwrap_or_default()
+        .to_owned()
 }

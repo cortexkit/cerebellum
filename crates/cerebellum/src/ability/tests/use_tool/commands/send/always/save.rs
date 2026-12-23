@@ -446,3 +446,25 @@ async fn a_send_that_fails_after_the_save_says_that_the_rule_stays() {
         writes(&fake, usize::from(outcome == "uncertain"));
     }
 }
+
+/// The rule's sentence replaces only what Mail's worker said about the email.
+#[tokio::test]
+async fn a_reply_after_the_save_still_says_that_the_text_may_be_left_in_mail() {
+    let refused = format!("{SAVED_NOT_SENT} {DRAFT_LEFT}");
+    for (step, change, before) in [
+        // A send never asks for the id, so nothing else goes wrong here.
+        (Id, Change::LostReply, "The email was sent."),
+        (ReadBack, Change::Content, &refused),
+        (Send, Change::LostReply, SAVED_UNCERTAIN),
+    ] {
+        let mut fake = Fake::sole_owner();
+        fake.hook = Some(Arc::new(move |actual| match actual {
+            DeleteSignature => Some(Change::LostReply),
+            _ => (actual == step).then_some(change),
+        }));
+        let f = rig_with(&fake);
+        let reply = reply_to_always(&f, TO_ZOE).await;
+        assert_eq!(reply["rule_saved"], true, "{reply}");
+        assert_eq!(reply["message"], format!("{before} {}", text_left(&fake)));
+    }
+}

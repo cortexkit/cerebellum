@@ -137,7 +137,7 @@ impl Outcome {
             ),
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             Self::SendUncertain => (
-                json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": "The email may have gone out from Apple Mail."}),
+                json!({"result": {"status": code}, "effect_status": "effect_indeterminate", "message": crate::mail_rule_save::MAY_HAVE_GONE}),
                 false,
             ),
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
