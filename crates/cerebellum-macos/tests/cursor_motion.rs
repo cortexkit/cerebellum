@@ -94,6 +94,13 @@ fn main() {
             break;
         }
     }
+    if virtual_machine() && !failures.late.is_empty() {
+        println!(
+            "late frames don't count on a virtual machine: {}",
+            failures.late.join("; ")
+        );
+        failures.late.clear();
+    }
     let failures = [failures.wrong, failures.late].concat();
     if std::env::var_os("CURSOR_MOTION_PROBE_WITHOUT_ACTIVITY").is_some() {
         // A second NSApplication run in one process is fine for AppKit; the
@@ -115,6 +122,16 @@ fn main() {
         println!("test {TEST_NAME} ... FAILED\n\n{}\n", failures.join("\n"));
         std::process::exit(101);
     }
+}
+
+/// A virtual machine draws without the graphics hardware, so it can be late for
+/// every frame although nothing throttles the helper.
+#[cfg(target_os = "macos")]
+fn virtual_machine() -> bool {
+    std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.hv_vmm_present"])
+        .output()
+        .is_ok_and(|output| output.stdout.trim_ascii() == b"1")
 }
 
 #[cfg(target_os = "macos")]

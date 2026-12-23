@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::open_menu::{menu_open_refusal, OpenMenus};
+use crate::app_state::menu::MenuShortcut;
 
 #[cfg(all(target_os = "macos", feature = "desk-probe"))]
 use cerebellum_macos::keyboard_probe_timing::{self, Phase};
@@ -130,6 +131,9 @@ pub enum ProcessEventRefusal {
     PostCallFailed(PostCallFailure),
 }
 
+/// How long reading an application's Apple menu may hold a shortcut up.
+pub const APPLE_MENU_READ_TIMEOUT: Duration = Duration::from_millis(150);
+
 /// Raw readings and the single effectful call needed by the routing decision.
 ///
 /// `event` is consumed by `post_to_pid`, including on failure. An uncertain
@@ -149,6 +153,12 @@ pub trait PerProcessEventTransport {
     /// session-ending commands in an application's menus.
     fn menu_is_open(&mut self, _pid: u32) -> bool {
         false
+    }
+    /// The keyboard shortcuts of the items in the application's Apple menu, as
+    /// far as they can be read in [`APPLE_MENU_READ_TIMEOUT`]. The default is
+    /// for transports whose platform has no such menu.
+    fn apple_menu_shortcuts(&mut self, _pid: u32) -> Vec<MenuShortcut> {
+        Vec::new()
     }
     fn post_to_pid(
         &mut self,
@@ -906,6 +916,14 @@ impl PerProcessEventTransport for MacOsPerProcessEventTransport {
 
     fn menu_is_open(&mut self, pid: u32) -> bool {
         super::open_menu::shows_menu(cerebellum_macos::on_screen_window_layers(pid).as_deref())
+    }
+
+    fn apple_menu_shortcuts(&mut self, pid: u32) -> Vec<MenuShortcut> {
+        let deadline = std::time::Instant::now() + APPLE_MENU_READ_TIMEOUT;
+        cerebellum_macos::apple_menu_shortcuts(pid, deadline)
+            .into_iter()
+            .map(MenuShortcut::from)
+            .collect()
     }
 
     fn post_to_pid(

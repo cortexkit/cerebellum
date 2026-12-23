@@ -338,7 +338,9 @@ fn read_picture(
 ) -> BracketReport {
     let desk = Arc::new(Desk {
         screen: Mutex::new(Screen::default()),
-        start: crate::fronting_clock::now(),
+        // The production observer's clock, as on a real desk. Otherwise its
+        // coverage would seem to begin after the sequence did.
+        start: crate::fronting_clock::now() - Duration::from_millis(super::super::now_ms()),
     });
     let observer = NativeObserver::on_desk_for_test(last_input, idle);
     let mut during = Some(during);

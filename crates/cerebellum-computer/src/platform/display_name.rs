@@ -26,26 +26,33 @@ pub(crate) fn display_name(
         .or_else(|| listed_name().filter(named))
 }
 
-/// The name of each application in `identities` that has exactly one entry in
-/// `running`, which gives an identity and a name for every running instance.
-/// With several instances, none of them is the one that is meant.
+/// The one running instance of an application, and the name it goes by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedInstance {
+    pub pid: u32,
+    pub name: String,
+}
+
+/// The running instance of each application in `identities` that has exactly one
+/// entry in `running`, which gives the claimed identity of every instance. With
+/// several instances, none of them is the one that is meant.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(crate) fn names_of_single_instances(
+pub(crate) fn single_instances(
     identities: &BTreeSet<String>,
-    running: impl IntoIterator<Item = (String, String)>,
-) -> BTreeMap<String, String> {
-    let mut names = BTreeMap::<String, Option<String>>::new();
-    for (identity, name) in running {
+    running: impl IntoIterator<Item = (String, NamedInstance)>,
+) -> BTreeMap<String, NamedInstance> {
+    let mut instances = BTreeMap::<String, Option<NamedInstance>>::new();
+    for (identity, instance) in running {
         if identities.contains(&identity) {
-            names
+            instances
                 .entry(identity)
-                .and_modify(|name| *name = None)
-                .or_insert(Some(name).filter(|name| !name.trim().is_empty()));
+                .and_modify(|instance| *instance = None)
+                .or_insert(Some(instance).filter(|instance| !instance.name.trim().is_empty()));
         }
     }
-    names
+    instances
         .into_iter()
-        .filter_map(|(identity, name)| Some((identity, name?)))
+        .filter_map(|(identity, instance)| Some((identity, instance?)))
         .collect()
 }
 
@@ -62,13 +69,24 @@ mod tests {
             ("com.example.unnamed", " "),
             ("com.example.other", "Other"),
         ]
-        .map(|(identity, name)| (identity.to_owned(), name.to_owned()));
+        .into_iter()
+        .zip(1..)
+        .map(|((identity, name), pid)| {
+            let name = name.to_owned();
+            (identity.to_owned(), NamedInstance { pid, name })
+        });
         let asked = ["one", "two", "unnamed", "absent"]
             .map(|name| format!("com.example.{name}"))
             .into();
         assert_eq!(
-            names_of_single_instances(&asked, running),
-            BTreeMap::from([("com.example.one".to_owned(), "One".to_owned())])
+            single_instances(&asked, running),
+            BTreeMap::from([(
+                "com.example.one".to_owned(),
+                NamedInstance {
+                    pid: 1,
+                    name: "One".to_owned()
+                }
+            )])
         );
     }
     use std::cell::Cell;

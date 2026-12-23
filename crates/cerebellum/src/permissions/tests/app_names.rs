@@ -1,37 +1,173 @@
-//! The list reads what runs once, not once for each application it shows.
+//! Which name a row of the list shows for its application: one reading of what
+//! runs serves every row, and a name counts only from a program that has the
+//! signature stored with the row.
 
 use super::*;
+use crate::management::RunningName;
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 
-struct OneReading(AtomicU64);
-impl management::TargetResolver for OneReading {
-    fn resolve(&self, bundle: &str) -> TargetResolution {
-        panic!("the list looked up {bundle} alone")
+const TEXT_EDIT: &str = "com.apple.TextEdit";
+const PREVIEW: &str = "com.apple.Preview";
+
+/// The running programs: the identity each claims, its name and its signer.
+/// Each counts how often its signature is checked.
+struct Running {
+    readings: AtomicU64,
+    programs: Vec<(&'static str, &'static str, Arc<Program>)>,
+}
+
+struct Program {
+    signer: &'static str,
+    checks: AtomicU64,
+    /// A check waits until the other end is dropped.
+    stalled: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+fn program(signer: &'static str) -> Arc<Program> {
+    Arc::new(Program {
+        signer,
+        checks: AtomicU64::new(0),
+        stalled: None,
+    })
+}
+
+struct Code(Arc<Program>);
+impl AppCode for Code {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        Err(AppIdentityUnreadable::Unsigned)
     }
-    fn running_names(&self, identities: &BTreeSet<String>) -> Option<BTreeMap<String, String>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(
-            identities.iter().collect::<Vec<_>>(),
-            ["com.apple.Preview", "com.apple.TextEdit"]
-        );
-        Some([("com.apple.TextEdit".into(), "Text\u{202e}Edit".into())].into())
+    fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+        self.0.checks.fetch_add(1, Ordering::SeqCst);
+        if let Some(stalled) = &self.0.stalled {
+            let _ = stalled.lock().unwrap().recv();
+        }
+        Ok(requirement == self.0.signer)
     }
 }
 
-#[tokio::test]
-async fn one_reading_of_what_runs_names_every_application_in_the_list() {
-    let (mut planes, store, _, _) = fixture(corpus_rows());
-    let running = Arc::new(OneReading(AtomicU64::new(0)));
+impl management::TargetResolver for Running {
+    fn resolve(&self, bundle: &str) -> TargetResolution {
+        panic!("the list looked up {bundle} alone")
+    }
+    fn running_names(
+        &self,
+        identities: &BTreeSet<String>,
+    ) -> Option<BTreeMap<String, RunningName>> {
+        self.readings.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(identities.iter().collect::<Vec<_>>(), [PREVIEW, TEXT_EDIT]);
+        let named = self.programs.iter().map(|(identity, name, program)| {
+            let name = RunningName {
+                name: (*name).into(),
+                code: Arc::new(Code(program.clone())),
+            };
+            ((*identity).into(), name)
+        });
+        Some(named.collect())
+    }
+}
+
+/// The subject and scope labels of each listed row while these programs run.
+async fn labels(
+    rows: Vec<AgentGrant>,
+    programs: Vec<(&'static str, &'static str, Arc<Program>)>,
+) -> BTreeMap<String, (String, String)> {
+    let (mut planes, store, _, _) = fixture(rows);
+    let running = Arc::new(Running {
+        readings: AtomicU64::new(0),
+        programs,
+    });
     planes.management = Arc::new(
         management::ManagementPlane::new(running.clone()).with_agent_grants(store.clone()),
     );
-    let (_, listed) = call(&planes, aggregator(), LIST, json!({})).await;
-    let subject = |id: &str| {
-        let rows = listed["grants"].as_array().unwrap();
-        let row = rows.iter().find(|row| row["id"] == id).unwrap();
-        row["subject_label"].as_str().unwrap().to_owned()
-    };
-    assert_eq!(subject("grt_01"), "TextEdit");
+    let (kind, listed) = call(&planes, aggregator(), LIST, json!({})).await;
+    assert_eq!(kind, FrameType::Response);
+    assert_eq!(running.readings.load(Ordering::SeqCst), 1);
+    let text = |row: &Value, field: &str| row[field].as_str().unwrap().to_owned();
+    listed["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let labels = (text(row, "subject_label"), text(row, "scope_label"));
+            (text(row, "id"), labels)
+        })
+        .collect()
+}
+
+fn shown(subject: &str, identity: &str) -> (String, String) {
+    (subject.into(), format!("the app {identity}"))
+}
+
+#[tokio::test]
+async fn one_reading_and_one_check_name_every_row_of_an_application() {
+    let mut rows = corpus_rows();
+    rows.push(row(
+        "grt_06",
+        head("agent-other"),
+        GrantSubject::App(TEXT_EDIT.into()),
+        None,
+        "el_6",
+    ));
+    let text_edit = program("fixture signer");
+    let labels = labels(
+        rows,
+        vec![(TEXT_EDIT, "Text\u{202e}Edit", text_edit.clone())],
+    )
+    .await;
+    assert_eq!(labels["grt_01"], shown("TextEdit", TEXT_EDIT));
+    assert_eq!(labels["grt_06"], shown("TextEdit", TEXT_EDIT));
     // It doesn't run, so its identity stays.
-    assert_eq!(subject("grt_05"), "com.apple.Preview");
-    assert_eq!(running.0.load(Ordering::SeqCst), 1);
+    assert_eq!(labels["grt_05"], shown(PREVIEW, PREVIEW));
+    assert_eq!(text_edit.checks.load(Ordering::SeqCst), 1);
+}
+
+/// Any program can claim another application's identity and call itself what it
+/// likes. Its name on that row could make the person keep a permission that they
+/// were looking for to withdraw.
+#[tokio::test]
+async fn a_program_with_another_signature_does_not_name_the_row_it_claims() {
+    let mut rows = corpus_rows();
+    // The same identity, stored with the signature of the program that runs.
+    let mut other = row(
+        "grt_06",
+        head("agent-other"),
+        GrantSubject::App(PREVIEW.into()),
+        None,
+        "el_6",
+    );
+    other.designated_requirement = Some("another signer".into());
+    rows.push(other);
+    let labels = labels(
+        rows,
+        vec![
+            (TEXT_EDIT, "Calculator", program("another signer")),
+            (PREVIEW, "Whole computer", program("another signer")),
+        ],
+    )
+    .await;
+    assert_eq!(labels["grt_01"], shown(TEXT_EDIT, TEXT_EDIT));
+    assert_eq!(labels["grt_05"], shown(PREVIEW, PREVIEW));
+    // Even a proven name leaves the scope with the identity.
+    assert_eq!(labels["grt_06"], shown("Whole computer", PREVIEW));
+}
+
+#[tokio::test]
+async fn a_signature_check_that_does_not_finish_costs_a_name_and_not_the_list() {
+    let (release, stalled) = std::sync::mpsc::channel();
+    let stalled = Arc::new(Program {
+        signer: "fixture signer",
+        checks: AtomicU64::new(0),
+        stalled: Some(Mutex::new(stalled)),
+    });
+    let programs = vec![
+        (PREVIEW, "Preview", program("fixture signer")),
+        (TEXT_EDIT, "TextEdit", stalled),
+    ];
+    let labels = tokio::time::timeout(HANG_GUARD, labels(corpus_rows(), programs))
+        .await
+        .expect("the list does not wait for the check");
+    assert_eq!(labels["grt_05"], shown("Preview", PREVIEW));
+    assert_eq!(labels["grt_01"], shown(TEXT_EDIT, TEXT_EDIT));
+    drop(release);
 }
