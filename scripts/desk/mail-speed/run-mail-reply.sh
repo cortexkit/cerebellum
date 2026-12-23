@@ -88,6 +88,8 @@ restart_mail() {
   wait_for_mail "$count" 2
 }
 
+after_restart() { wait_for_mail "$count" 2; }
+
 # No outgoing message open and nothing in the outbox. Mail may keep a message in
 # its list after sending it, and then only a new start removes it.
 clean_state() {
@@ -132,6 +134,7 @@ run_replies() {
   restart_mail
   probe reply-check || stop "replies can't be sent safely here"
   for name in $names; do
+    make_room 1
     if [ "$SECONDS" -ge $((minutes * 60)) ]; then
       note "Case $name: not run, because $minutes minutes were over"
     elif ! clean_state; then
@@ -214,6 +217,7 @@ run_texts() {
   put_format_back
   probe reply-check || stop "messages can't be sent safely here"
   for name in $names; do
+    make_room 1
     if [ "$SECONDS" -ge "$end" ]; then
       note "Case $name: not run, because $text_minutes minutes were over"
     elif ! clean_text_state; then
@@ -251,6 +255,8 @@ run_product() {
   count=0
   texts_started=yes
   probe reply-check || stop "messages can't be sent safely here"
+  # For all emails and drafts at once, because of the drafts that Mail leaves.
+  make_room 25
   clean_state || stop "Mail could not be brought to a clean state"
   lab clear-sent >/dev/null || stop "the made-up server does not answer"
   run_product_cases "$emails" "$end"

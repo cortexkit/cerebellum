@@ -68,6 +68,8 @@ struct Mail {
     accounts: Vec<&'static str>,
     letters: Vec<Letter>,
     events: Vec<Event>,
+    /// By the run of Mail. The number of another run can't be read.
+    threads: Vec<(u32, Threads)>,
     /// Sees each event before it is answered, can change the mail and can let
     /// the event fail.
     hook: Option<Hook>,
@@ -94,6 +96,7 @@ fn rig(letters: Vec<Letter>) -> Rig {
             accounts: accounts.into_iter().collect(),
             letters,
             events: vec![],
+            threads: vec![],
             hook: None,
         }),
         running: AtomicUsize::new(0),
@@ -161,6 +164,11 @@ impl RawMail for Fake {
             0 => Err(EventError::NotRunning),
             process => Ok(process),
         }
+    }
+
+    fn worker_threads(&self, mail: u32, _: Instant) -> Option<Threads> {
+        let threads = &self.mail.lock().unwrap().threads;
+        threads.iter().find(|it| it.0 == mail).map(|it| it.1)
     }
 
     fn inboxes(&self, mail: u32, limit: Duration) -> Result<Vec<Inbox>, EventError> {
@@ -681,6 +689,75 @@ fn one_unanswered_event_leaves_mail_alone_for_every_question() {
     rig.source.pause.end_now();
     assert_eq!(rig.newest(9).unwrap().looked_at(), 9);
     assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
+}
+
+/// Mail lets every event wait, and this many of its threads are blocked.
+fn silent(rig: &Rig, blocked: u32, state: u32) {
+    rig.change(|mail| mail.threads = vec![(mail.process, Threads { blocked, state })]);
+    rig.hook(|event, mail| {
+        (mail.process == 1 && *event == Event::Inboxes).then_some(EventError::TimedOut)
+    });
+}
+
+#[test]
+fn a_mail_that_is_silent_at_its_limit_has_to_be_restarted_and_is_asked_again_after_that() {
+    for (blocked, state) in [(60, 0), (12, 0x1), (64, 0x11)] {
+        for time in [HANG_GUARD, Duration::from_millis(1_500)] {
+            let mut rig = rig(vec![letter("a", 1, 10)]);
+            silent(&rig, blocked, state);
+            let all = query(Direction::NewestFirst, 9);
+            let page = rig.source.page(all, Instant::now() + time);
+            assert_eq!(page.err(), Some(SourceError::RestartNeeded));
+            assert_eq!(rig.events(), [Event::Inboxes]);
+            // It stays silent, so it isn't asked again.
+            assert_eq!(rig.newest(9).err(), Some(SourceError::RestartNeeded));
+            assert_eq!(rig.events(), []);
+            assert_eq!(rig.pauses.load(Ordering::Relaxed), 0);
+
+            // The new run has no number of its own here.
+            rig.change(|mail| mail.process = 2);
+            assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
+        }
+    }
+}
+
+#[test]
+fn a_silent_mail_far_from_its_limit_or_without_a_number_is_left_alone_as_before() {
+    for blocked in [Some(5), Some(59), None] {
+        let mut rig = rig(vec![letter("a", 1, 10)]);
+        silent(&rig, blocked.unwrap_or(64), 0);
+        if blocked.is_none() {
+            rig.change(|mail| mail.threads.clear());
+        }
+        assert_eq!(rig.newest(9).err(), Some(TIMED_OUT), "{blocked:?}");
+        assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
+        assert_eq!(rig.newest(9).err(), Some(SourceError::Deadline));
+    }
+}
+
+#[test]
+fn a_mail_that_answers_is_read_however_many_threads_it_blocks() {
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    silent(&rig, 64, 0x11);
+    rig.change(|mail| mail.hook = None);
+    assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
+    // Another error than silence keeps its meaning.
+    rig.hook(|event, _| (*event == Event::Inboxes).then_some(EventError::Unreadable));
+    assert_eq!(rig.newest(9).err(), Some(SourceError::Internal));
+}
+
+/// The limit can be reached while Mail is left alone.
+#[test]
+fn a_pause_neither_hides_the_limit_nor_outlasts_the_restart() {
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    silent(&rig, 40, 0);
+    assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
+    rig.events();
+    silent(&rig, 64, 0x11);
+    assert_eq!(rig.newest(9).err(), Some(SourceError::RestartNeeded));
+    assert_eq!(rig.events(), []);
+    rig.change(|mail| mail.process = 2);
+    assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
 }
 
 #[test]

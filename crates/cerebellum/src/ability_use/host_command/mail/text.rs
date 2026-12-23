@@ -149,10 +149,10 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             });
         if made.is_err_and(|error| !error.may_have_issued()) {
             self.temporary.leftovers.never_made(&name);
-            return made.map_err(MailError::refusal);
+            return made.map_err(|error| self.adapter.refusal(self.budget.deadline, error));
         }
         let set = made
-            .map_err(MailError::refusal)
+            .map_err(|error| self.adapter.refusal(self.budget.deadline, error))
             .and_then(|()| self.use_signature(&name, &mut left, check_before_write));
         // On every way out, also after a withdrawal: the text must not stay in
         // the person's list. What Mail names afterwards decides, because a
@@ -210,7 +210,10 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             MailError::NotRunning | MailError::IdentityChanged | MailError::AutomationDenied => {
                 error.refusal()
             }
-            _ => not_cleaned_up(),
+            _ => self
+                .adapter
+                .restart_needed(self.budget.deadline, error)
+                .unwrap_or_else(not_cleaned_up),
         })?;
         self.temporary.leftovers.named_in_call(&names);
         Ok(names)
@@ -232,7 +235,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             .event_in(left, reserve, |time| {
                 self.adapter.signature_text(time, name)
             })
-            .map_err(MailError::refusal)?;
+            .map_err(|error| self.adapter.refusal(self.budget.deadline, error))?;
         let text = self.draft.body();
         // Mail adds one space unless the text ends with a line break.
         if read != text && read.strip_suffix(' ') != Some(text) {
@@ -248,7 +251,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             .event_in(left, reserve, |time| {
                 self.adapter.message_signature(time, target)
             })
-            .map_err(MailError::refusal)?;
+            .map_err(|error| self.adapter.refusal(self.budget.deadline, error))?;
         if before.is_some_and(|before| before.starts_with(PREFIX) && before != name) {
             return Err(Refusal::mismatch("content"));
         }
@@ -257,14 +260,14 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             .event_in(left, reserve, |time| {
                 self.adapter.set_message_signature(time, target, name)
             })
-            .map_err(MailError::refusal)?;
+            .map_err(|error| self.adapter.refusal(self.budget.deadline, error))?;
         check_before_write()?;
         let has = self
             .budget
             .event_in(left, reserve, |time| {
                 self.adapter.message_signature(time, target)
             })
-            .map_err(MailError::refusal)?;
+            .map_err(|error| self.adapter.refusal(self.budget.deadline, error))?;
         if has.as_deref() != Some(name) {
             return Err(Refusal::mismatch("content"));
         }
@@ -278,7 +281,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         let has = self
             .budget
             .event(|time| self.adapter.message_signature(time, target))
-            .map_err(MailError::refusal)?;
+            .map_err(|error| self.adapter.refusal(self.budget.deadline, error))?;
         // Mail may go on naming the deleted one.
         if has.is_some() && has.as_ref() != self.temporary.name.get() {
             return Err(Refusal::mismatch("content"));

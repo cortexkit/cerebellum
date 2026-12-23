@@ -3,7 +3,6 @@
 What the settings pages, Automations and Agent Coordination get for the ability
 `@cortexkit/ability-mail-address`, recorded from Cerebellum's real handlers with
 isolated stores and a stand-in for Mail. All addresses and Fonsos (the person's named agents) are made up.
-The wording is provisional until Ufuk approves it.
 
 Each `.request.json`, `.confirm.json` and `.reply.json` holds one frame body
 without the frame header. The final newline isn't sent. `SHA256SUMS` hashes the
@@ -48,10 +47,14 @@ follow each other: each request has the cursor of the reply before it, except
 | `check.mail-address-off` | The person turned the ability off. |
 
 The automation's route doesn't declare that it reads `tool-result/v1`, so each
-reply is the result alone. `mail_unavailable` and `mail_address_off` are expected
-answers, not failures: decide by `outcome`. A route that declares `tool-result/v1`
-gets the same object in `structuredContent`, with `isError` and `errorCode` for
-these two outcomes.
+reply is the result alone. `mail_unavailable`, `mail_restart_needed` and
+`mail_address_off` are expected answers, not failures: decide by `outcome`. A route
+that declares `tool-result/v1` gets the same object in `structuredContent`, with `isError` and `errorCode` for
+these outcomes.
+
+`mail_restart_needed`, with a `message` and no `reason`, says that Mail answers no
+program any more until the person quits it and opens it again. Trying again
+doesn't help before that. There is no recorded file with this outcome.
 
 A check answers within 10 seconds, waiting for Mail and for other Mail actions
 included. If that isn't enough, it answers `mail_unavailable` with the reason
@@ -76,7 +79,8 @@ answer and never sends a second email.
 
 A reply can also get the refusals of `send` in Mail Drafts (`declined`,
 `expired`, `withdrawn`, `cancelled`, `blocked_by_rule`, `consent_unavailable`,
-`mail_failed`, `content_mismatch`, `automation_permission_required`) and those of
+`mail_failed`, `content_mismatch`, `automation_permission_required`,
+`mail_restart_needed`) and those of
 `messages.get` (`mail_not_found`, `mail_unavailable`), in the same form as those
 operations give them.
 

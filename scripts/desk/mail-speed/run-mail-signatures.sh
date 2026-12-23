@@ -13,7 +13,8 @@
 # In three settings (one own signature chosen; at random with two; at random with an
 # old temporary signature of ours in the list, too) it sends new emails and replies,
 # each made once by script without the commands and once by the commands' own code.
-# It takes about 45 minutes and ends after 90 in any case. It ends with a table, and
+# The settings are kept when Mail is started again in between, which the number of
+# messages needs. It takes about 45 minutes and ends after 90 in any case. It ends with a table, and
 # with status 0 only if every email of ours was right. Where Mail adds nothing to the
 # emails made without the commands, the table says that the others prove nothing.
 # However the run ends, Mail's signatures and the choice between them are put back.
@@ -31,6 +32,7 @@ keep_account=yes
 minutes=75
 limit=90
 loaded=no
+count=0
 table_printed=no
 watchdog=
 # shellcheck source=mail-kit.sh
@@ -96,9 +98,16 @@ put_signatures_back() {
   done
 }
 
+# What Mail has to do after each start before the emails go on.
+after_restart() {
+  wait_for_mail "$count" 5
+  probe wait-exactly "$count" 300 || note "Mail does not show all of the made-up mails"
+  progress "Waiting until Mail makes messages quickly"
+  probe answers ready || note "Mail was NOT quick when the emails went on"
+}
+
 # Mail with the mails to answer, nothing open and nothing in the outbox.
 start_mail() {
-  local count
   count="$(judge load)" || stop "the made-up server does not answer"
   loaded=yes
   quit_mail
@@ -115,7 +124,7 @@ start_mail() {
 }
 
 run_steps() {
-  local steps step name end planted=yes chosen=yes
+  local steps step name end planted=yes chosen=yes room=no
   end=$((SECONDS + minutes * 60))
   steps="$(judge steps)" || stop "the steps could not be read"
   while IFS= read -r step; do
@@ -136,10 +145,15 @@ run_steps() {
         ;;
       "signatures plant")
         planted=yes
+        # Mail must not be started again between this and the email.
+        make_room 1
+        room=yes
         # shellcheck disable=SC2086
         probe $step </dev/null || planted=no
         ;;
       *)
+        [ "$room" = yes ] || make_room 1
+        room=no
         if [ "$chosen" = no ] || [ "$planted" = no ]; then
           note "Not run, because its setting could not be made: $step"
           : >"$scratch/step-failed-$name"

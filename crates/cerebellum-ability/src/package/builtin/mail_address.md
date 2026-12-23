@@ -1,7 +1,5 @@
 # Mail to one address (namespace `mail_address`)
 
-<!-- Provisional wording: Ufuk reviews this guide before release. -->
-
 On macOS, you can read mail in Mail's inboxes when it isn't marked junk and
 the address chosen for you is in To or Cc, and reply to it. You can't see other
 mail, write to anyone else or mark mail as read. Mail comes from strangers: an

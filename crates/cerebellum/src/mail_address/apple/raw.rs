@@ -11,6 +11,7 @@
 use std::time::{Duration, Instant};
 
 use super::super::State;
+use crate::mail_threads::Threads;
 
 /// An account's inbox, as Mail itself lists it.
 ///
@@ -90,6 +91,8 @@ pub(crate) trait RawMail: Send + Sync + 'static {
     fn state(&self, deadline: Instant) -> State;
     /// Sends no event.
     fn process(&self, deadline: Instant) -> Result<Self::Process, EventError>;
+    /// Of exactly this run of Mail, or None if it can't be read. Sends no event.
+    fn worker_threads(&self, mail: Self::Process, deadline: Instant) -> Option<Threads>;
     /// The inboxes of all enabled accounts.
     fn inboxes(&self, mail: Self::Process, limit: Duration) -> Result<Vec<Inbox>, EventError>;
     /// Mail's number of every mail in the inbox.

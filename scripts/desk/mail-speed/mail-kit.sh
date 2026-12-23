@@ -1,10 +1,11 @@
 # Shared by the scripts that try out Apple Mail (run-mail-speed.sh,
-# run-mail-reply.sh, run-mail-source.sh, run-mail-answers.sh and
-# run-mail-signatures.sh): the checks, the made-up server, starting and ending Mail,
+# run-mail-reply.sh, run-mail-source.sh, run-mail-answers.sh, run-mail-signatures.sh
+# and run-mail-limit.sh): the checks, the made-up server, starting and ending Mail,
 # the report and the cleanup. Source it from a script that has set `kit` to its own
 # folder and `keep_account` to yes or no. A script that must put something right
-# while Mail and the server still run defines `before_cleanup`. Runs on macOS's own
-# bash 3.2.
+# while Mail and the server still run defines `before_cleanup`. One that makes
+# messages in Mail calls `make_room` first, and may define `after_restart`. Runs on
+# macOS's own bash 3.2.
 # shellcheck shell=bash disable=SC2154
 
 root=/tmp/cereb-desk
@@ -173,14 +174,38 @@ check_account() {
       stop "Mail did not answer and did nothing meanwhile, so macOS is probably asking for permission on the screen: click Allow there, or put the kit into the folder where it was allowed before, and start this script again"
     fi
     [ "$try" -lt 5 ] || break
-    progress "Mail does not list the made-up account yet, starting it again"
-    sleep 10
+    if [ "$status" = 4 ]; then
+      progress "Mail answers no program after too many messages, starting it again"
+    else
+      progress "Mail does not list the made-up account yet, starting it again"
+      sleep 10
+    fi
     end_mail || stop "Mail did not end"
     sleep 5
     open_mail
     sleep 10
   done
   stop "Mail does not hold exactly the made-up account, or access was not allowed"
+}
+
+# Each message that a program makes costs Apple Mail one of 64 threads until it
+# quits, and when they are used up it answers no program any more. So a step that
+# makes messages, at most $1 of them, is only run in a Mail in which programs then
+# have made fewer than 40. Otherwise Mail is started again first, and
+# `after_restart` brings it to what the script's steps need. This reads nothing from
+# its input, so a loop that reads its steps can call it.
+make_room() {
+  local status
+  mail_runs || return 0
+  probe room "$1" </dev/null
+  status=$?
+  [ "$status" != 0 ] || return 0
+  [ "$status" = 4 ] || stop "the messages that programs made in Mail could not be counted"
+  note "Mail is started again, before programs have made 40 messages in it"
+  probe quit-mail </dev/null || end_mail || stop "Mail did not end"
+  open_mail </dev/null
+  check_account </dev/null
+  if declare -F after_restart >/dev/null; then after_restart </dev/null; fi
 }
 
 # Start the made-up server with this many mails.

@@ -229,6 +229,9 @@ impl Refusal {
 
 impl From<SourceError> for Refusal {
     fn from(error: SourceError) -> Self {
+        if error == SourceError::RestartNeeded {
+            return Self::restart_needed();
+        }
         match error.unavailable() {
             Some(unavailable) => Self {
                 reason: Some(unavailable.reason()),

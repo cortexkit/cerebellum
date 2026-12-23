@@ -1,6 +1,9 @@
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Mutex,
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use cerebellum_ability::app_command::CommandArgs;
@@ -152,6 +155,9 @@ pub(crate) struct Fake {
     /// The text of each signature that Mail gave a new message by itself.
     chosen: Arc<Mutex<Vec<String>>>,
     text_lock: Arc<Mutex<()>>,
+    /// What the next readings of Mail's worker threads say. The last one stays.
+    /// Without one, the number can't be read.
+    threads: Arc<Mutex<VecDeque<Threads>>>,
     contexts: Arc<Mutex<Vec<Arc<crate::TerminalArbiter>>>>,
     ids: Arc<AtomicUsize>,
     single_address: bool,
@@ -220,6 +226,21 @@ impl Fake {
     #[cfg(test)]
     pub(crate) fn sender(&self) -> Option<String> {
         self.sender.lock().unwrap().clone()
+    }
+
+    /// How many of Mail's worker threads are blocked at each reading from now on.
+    #[cfg(test)]
+    pub(crate) fn blocks(&self, readings: &[u32]) {
+        let threads = readings
+            .iter()
+            .map(|&blocked| Threads { blocked, state: 0 });
+        *self.threads.lock().unwrap() = threads.collect();
+    }
+
+    /// The readings that nobody has made yet. The last one always stays.
+    #[cfg(test)]
+    pub(crate) fn readings_left(&self) -> usize {
+        self.threads.lock().unwrap().len()
     }
 
     pub(crate) fn driver(&self) -> TestAdapter {
@@ -337,8 +358,8 @@ impl Fake {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_checks_before_the_commit_leave_its_event_the_whole_time() {
+#[cfg(test)]
+fn draft_work(fake: &Fake, deadline: Instant) -> Work<Driver> {
     let CommandArgs::MailCreateDraft(draft) = cerebellum_ability::app_command::decode(
         cerebellum_ability::app_command::AppCommand::MailCreateDraft,
         br#"{"to":["test@example.com"],"subject":"Draft","body":"Body"}"#,
@@ -346,15 +367,45 @@ async fn the_checks_before_the_commit_leave_its_event_the_whole_time() {
     .unwrap() else {
         panic!("expected a draft");
     };
+    let temporary = Arc::new(Temporary::new(Arc::default()));
+    let driver = Driver::new(fake);
+    Work::new(driver, draft, Command::CreateDraft, deadline, temporary)
+}
+
+#[test]
+fn a_second_look_at_mails_threads_is_paid_from_the_budget() {
+    let deadline = || Instant::now() + Duration::from_secs(60);
+    for (readings, waits, refused) in [
+        (&[47][..], 0, None),
+        (&[48, 47], 1, None),
+        (&[48, 48], 1, Some(RESTART_NEEDED)),
+    ] {
+        let fake = Fake::default();
+        fake.blocks(readings);
+        let mut work = draft_work(&fake, deadline());
+        let started = std::time::Instant::now();
+        let refusal = work.check_can_make().err().map(|refusal| refusal.code);
+        assert_eq!(refusal, refused, "{readings:?}");
+        let waited = BETWEEN_READINGS * waits;
+        assert_eq!(work.budget.remaining, ADAPTER_BUDGET - waited);
+        assert!(started.elapsed() >= waited);
+    }
+
+    // A call without time for the wait doesn't begin it.
+    let fake = Fake::default();
+    fake.blocks(&[48, 48]);
+    let mut work = draft_work(&fake, deadline());
+    work.budget.remaining = BETWEEN_READINGS;
+    let refusal = work.check_can_make().err().map(|refusal| refusal.code);
+    assert_eq!(refusal, Some("expired"));
+    assert_eq!(fake.readings_left(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_checks_before_the_commit_leave_its_event_the_whole_time() {
     let now = Instant::now();
     let deadline = now + Duration::from_secs(2);
-    let mut work = Work::new(
-        Driver::new(&Fake::default()),
-        draft,
-        Command::CreateDraft,
-        deadline,
-        Arc::new(Temporary::new(Arc::default())),
-    );
+    let mut work = draft_work(&Fake::default(), deadline);
     let reserve = Driver::COMMIT_TIMEOUT + Duration::from_millis(400);
     assert_eq!(work.commit_cutoff(), deadline - reserve);
 
@@ -473,7 +524,8 @@ impl Driver {
 
 fn failure(change: Option<Change>) -> Result<(), MailError> {
     match change {
-        Some(Change::LostReply | Change::TimedOut) => Err(MailError::Failed),
+        Some(Change::LostReply) => Err(MailError::Failed),
+        Some(Change::TimedOut) => Err(MailError::NotAnswered),
         Some(Change::ObjectGone) => Err(MailError::ObjectGone),
         Some(Change::Identity) => Err(MailError::IdentityChanged),
         Some(Change::Permission) => Err(MailError::AutomationDenied),
@@ -506,6 +558,15 @@ impl Adapter for Driver {
 
     fn text_lock(&self) -> Arc<Mutex<()>> {
         Arc::clone(&self.fake.text_lock)
+    }
+
+    fn worker_threads(&mut self, _: Instant) -> Option<Threads> {
+        let mut threads = self.fake.threads.lock().unwrap();
+        if threads.len() > 1 {
+            threads.pop_front()
+        } else {
+            threads.front().copied()
+        }
     }
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {

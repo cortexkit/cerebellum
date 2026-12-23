@@ -347,8 +347,9 @@ pub(crate) fn text(object: &Map<String, Value>) -> Option<String> {
         return None;
     }
     // Mail to one address has a sentence for each reason in the reply itself.
-    // Its reasons, such as `timeout`, are too general for the table.
-    if outcome == Some("mail_unavailable") {
+    // Its reasons, such as `timeout`, are too general for the table. A Mail that
+    // has to be restarted has one for a read and one for an email.
+    if matches!(outcome, Some("mail_unavailable" | "mail_restart_needed")) {
         return of(object, "message").map(str::to_owned);
     }
     let reasons = [

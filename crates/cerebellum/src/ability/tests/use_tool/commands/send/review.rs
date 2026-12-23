@@ -220,7 +220,7 @@ async fn the_filing_reserve_counts_each_recipient_event() {
     // Both calls have plenty of wall time. Spending this much in a read leaves
     // budget for a two-recipient send, but not for 50 recipient writes. Those
     // share a limit, so the two reserves are only one second apart.
-    let read = Change::Spend(Duration::from_millis(7_400));
+    let read = Change::Spend(Duration::from_millis(8_100));
     let fake = fake_at(Accounts, read);
     let f = rig_for(&fake, true);
     let (waiting, approval) = scripted_file(&f);

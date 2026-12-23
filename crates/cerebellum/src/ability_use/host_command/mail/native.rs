@@ -7,7 +7,9 @@ use cerebellum_macos::apple_mail::{
     self, EventWindow, MailError as NativeError, MailProcess, OutgoingMessage,
 };
 
-use super::{Account, Adapter, MailError, ReadBack, Set, Window};
+use tokio::time::Instant;
+
+use super::{Account, Adapter, MailError, ReadBack, Set, Threads, Window};
 
 #[derive(Default)]
 pub(super) struct Native {
@@ -27,11 +29,15 @@ impl Native {
     }
 
     fn process(&mut self, time: &Window) -> Result<MailProcess, MailError> {
+        self.process_by(time.deadline)
+    }
+
+    /// The Mail that all events of this adapter go to, found the first time.
+    fn process_by(&mut self, deadline: Instant) -> Result<MailProcess, MailError> {
         if let Some(process) = self.process {
             return Ok(process);
         }
-        let mut process =
-            MailProcess::running(time.deadline.into_std()).map_err(MailError::from)?;
+        let mut process = MailProcess::running(deadline.into_std()).map_err(MailError::from)?;
         if self.never_asks {
             process = process.never_asking();
         }
@@ -39,6 +45,10 @@ impl Native {
         Ok(process)
     }
 }
+
+/// errAETimeout: no reply arrived in time. Mail keeps the event. The same number
+/// inside Mail's reply is an answer.
+const TIMED_OUT: NativeError = NativeError::Transport(-1712);
 
 impl From<NativeError> for MailError {
     fn from(error: NativeError) -> Self {
@@ -56,6 +66,7 @@ impl From<NativeError> for MailError {
                 Self::AutomationDenied
             }
             NativeError::ObjectGone => Self::ObjectGone,
+            TIMED_OUT => Self::NotAnswered,
             NativeError::Transport(_)
             | NativeError::Reply(_)
             | NativeError::BadReply
@@ -93,6 +104,12 @@ impl Adapter for Native {
         // There is one Mail and one list of signatures for the whole process.
         static TEXT: LazyLock<Arc<Mutex<()>>> = LazyLock::new(Arc::default);
         Arc::clone(&TEXT)
+    }
+
+    fn worker_threads(&mut self, deadline: Instant) -> Option<Threads> {
+        let process = self.process_by(deadline).ok()?;
+        let read = process.worker_threads(deadline.into_std());
+        read.map(Threads::from)
     }
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
@@ -261,8 +278,6 @@ impl Adapter for Native {
 fn end_with_result<T>(
     call: impl FnOnce(&mut Option<super::Token>) -> Result<T, NativeError>,
 ) -> Result<T, NativeError> {
-    // errAETimeout: no reply arrived in time. Mail keeps the event.
-    const TIMED_OUT: NativeError = NativeError::Transport(-1712);
     let mut handoff = None;
     let result = call(&mut handoff);
     if let (Some(handoff), Err(TIMED_OUT)) = (handoff, &result) {
@@ -312,6 +327,18 @@ mod tests {
         ));
         assert!(matches!(adapter.make(&mut window), Err(MailError::Failed)));
         assert_eq!(window.spent, Duration::ZERO);
+        assert_eq!(adapter.worker_threads(deadline), None);
+    }
+
+    #[test]
+    fn only_a_missing_reply_counts_as_silence() {
+        for (error, expected) in [
+            (NativeError::Transport(-1712), MailError::NotAnswered),
+            (NativeError::Reply(-1712), MailError::Failed),
+            (NativeError::BadReply, MailError::Failed),
+        ] {
+            assert!(MailError::from(error) == expected, "{error:?}");
+        }
     }
 
     #[tokio::test]

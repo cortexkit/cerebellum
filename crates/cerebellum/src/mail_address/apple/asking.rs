@@ -1,6 +1,7 @@
 //! Sends the events of one question to Mail within the question's time.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     time::{Duration, Instant},
 };
@@ -29,6 +30,8 @@ pub(super) struct Asking<'a, R: RawMail> {
     pub raw: &'a R,
     pub mail: R::Process,
     pub deadline: Instant,
+    /// Whether an event got no answer, however little time it had.
+    pub unanswered: Cell<bool>,
 }
 
 /// The facts to read of one mail.
@@ -87,22 +90,31 @@ impl<R: RawMail> Asking<'_, R> {
         Ok(left.min(LIMIT))
     }
 
+    /// What the error of an event that had this much time means for the whole
+    /// question.
+    fn whole(&self, error: EventError, limit: Duration) -> SourceError {
+        if error == EventError::TimedOut {
+            self.unanswered.set(true);
+        }
+        whole(error, limit)
+    }
+
     pub(super) fn inboxes(&self) -> Result<Vec<Inbox>, SourceError> {
         let limit = self.time(MAIL_LEAST)?;
         let inboxes = self.raw.inboxes(self.mail, limit);
-        inboxes.map_err(|error| whole(error, limit))
+        inboxes.map_err(|error| self.whole(error, limit))
     }
 
     pub(super) fn numbers(&self, inbox: &Inbox) -> Result<Vec<u64>, SourceError> {
         let limit = self.time(INBOX_LEAST)?;
         let numbers = self.raw.numbers(self.mail, inbox, limit);
-        numbers.map_err(|error| whole(error, limit))
+        numbers.map_err(|error| self.whole(error, limit))
     }
 
     pub(super) fn dates(&self, inbox: &Inbox) -> Result<Vec<Option<i64>>, SourceError> {
         let limit = self.time(INBOX_LEAST)?;
         let dates = self.raw.dates(self.mail, inbox, limit);
-        dates.map_err(|error| whole(error, limit))
+        dates.map_err(|error| self.whole(error, limit))
     }
 
     /// None if Mail doesn't say.
@@ -110,7 +122,7 @@ impl<R: RawMail> Asking<'_, R> {
         let limit = self.time(MAIL_LEAST)?;
         match self.raw.server(self.mail, account, limit) {
             Err(EventError::Gone | EventError::Unreadable) => Ok(None),
-            server => server.map_err(|error| whole(error, limit)),
+            server => server.map_err(|error| self.whole(error, limit)),
         }
     }
 
@@ -120,7 +132,7 @@ impl<R: RawMail> Asking<'_, R> {
         let limit = self.time(MAIL_LEAST)?;
         match self.raw.quotes_original(self.mail, limit) {
             Err(EventError::Gone | EventError::Unreadable) => Ok(true),
-            quotes => quotes.map_err(|error| whole(error, limit)),
+            quotes => quotes.map_err(|error| self.whole(error, limit)),
         }
     }
 
@@ -148,7 +160,7 @@ impl<R: RawMail> Asking<'_, R> {
                         read.push(None);
                         continue 'mails;
                     }
-                    Err(error) => match whole(error, limit) {
+                    Err(error) => match self.whole(error, limit) {
                         SourceError::Deadline => return Ok(read),
                         error => return Err(error),
                     },
@@ -175,8 +187,6 @@ impl<R: RawMail> Asking<'_, R> {
     }
 }
 
-/// What the error of an event that had this much time means for the whole
-/// question.
 fn whole(error: EventError, limit: Duration) -> SourceError {
     match error {
         EventError::NotRunning => SourceError::NotRunning,

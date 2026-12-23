@@ -37,7 +37,7 @@ const QUESTION: Duration = Duration::from_secs(15);
 const ONLY_INBOX: i32 = 1;
 /// Subjects of the messages that this program makes besides the replies.
 /// `mail_answers.py` tells them from the replies by these.
-const THROWN_AWAY: &str = "Kit message to throw away";
+pub const THROWN_AWAY: &str = "Kit message to throw away";
 const OPEN: &str = "Kit message that stays open";
 
 /// One step of `run-mail-answers.sh`.
@@ -78,14 +78,14 @@ impl<'a> Answers<'a> {
 }
 
 /// A made-up mail and the answer to it, as `mail_answers.py load` wrote them.
-struct Case {
+pub struct Case {
     from: String,
-    text: String,
+    pub text: String,
     message_id: Option<String>,
 }
 
 impl Case {
-    fn read(name: &str) -> Outcome<Self> {
+    pub fn read(name: &str) -> Outcome<Self> {
         let path = private_folder()?.join(format!("answer-{name}.json"));
         let case: Value = serde_json::from_slice(&std::fs::read(path)?)
             .map_err(|error| Stop::Failed(format!("the case {name}: {error}")))?;
@@ -100,7 +100,7 @@ impl Case {
     }
 
     /// The mail's id and its number in Mail. Each case has a sender of its own.
-    fn find(&self, listed: &Value) -> Option<(String, i32)> {
+    pub fn find(&self, listed: &Value) -> Option<(String, i32)> {
         let mut found = listed["items"]
             .as_array()?
             .iter()
@@ -133,7 +133,7 @@ fn keep(name: &str, seen: &Value) -> Outcome<()> {
 
 fn why(stop: &Stop) -> &str {
     match stop {
-        Stop::Failed(why) | Stop::Refused(why) => why,
+        Stop::Failed(why) | Stop::Refused(why) | Stop::UsedUp(why) => why,
         Stop::PermissionAsked => "macOS asks for permission",
     }
 }
