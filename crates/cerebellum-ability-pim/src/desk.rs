@@ -161,7 +161,7 @@ impl<S: Store> Confined<S> {
             .find(|place| {
                 place.token == scope.token()
                     && place.confirmed
-                    && scope.ids() == [place.id.as_str()]
+                    && scope.ids().iter().eq([&place.id])
             })
             .ok_or(ChangeRefusal::PlaceUnavailable)?;
         let item = change.existing().map(|item| item.id.clone());
