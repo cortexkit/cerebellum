@@ -186,10 +186,6 @@ pub(crate) fn own_text(reply: &Map<String, Value>) -> Option<&str> {
 
 /// How far a change had come when the approval policy refused it. The same
 /// reason can mean different things to the Fonso.
-#[allow(
-    dead_code,
-    reason = "Read once every policy reason has its own refusal code"
-)]
 pub(super) struct Moment {
     /// The change had been started under a live opt-in.
     pub(super) attempt_started: bool,
@@ -199,9 +195,33 @@ pub(super) struct Moment {
     pub(super) read_cut: bool,
 }
 
-/// Every refusal by the approval policy goes through here. The reasons don't
-/// have their own codes yet, so all of them get the one code that asks for
-/// nothing and says not to retry.
-pub(super) fn refused_by_policy(_reason: Refuse, _moment: &Moment) -> Refusal {
-    Refusal::new("changes_unavailable")
+/// Every refusal by the approval policy goes through here. The match has no
+/// catch-all, so a new reason can't get a code without somebody choosing it.
+pub(super) fn refused_by_policy(reason: Refuse, moment: &Moment) -> Refusal {
+    Refusal::new(match reason {
+        Refuse::Grant if moment.attempt_started => "withdrawn",
+        Refuse::Grant => "writes_not_allowed",
+        Refuse::Place | Refuse::Projection => "place_unavailable",
+        Refuse::StaleRead | Refuse::Diverged => "item_changed",
+        Refuse::IncompleteTarget if moment.read_cut => "read_incomplete",
+        Refuse::IncompleteTarget | Refuse::Sharing => "item_unverifiable",
+        Refuse::Recurring => "item_recurring",
+        Refuse::Role => "not_organizer",
+        Refuse::SpanKind | Refuse::DueKind => "kind_mismatch",
+        Refuse::Membership | Refuse::LinkedContact => "contact_out_of_scope",
+        Refuse::Preservation | Refuse::PostalFacts => "content_would_be_lost",
+        // The standing rules differ from those the decision was based on. If
+        // the person was asked, the answer no longer counts. Otherwise the
+        // rule that allowed the change is gone.
+        Refuse::LookupChanged if moment.card_shown => "approval_changed",
+        Refuse::LookupChanged => "withdrawn",
+        Refuse::Ambiguous => "changes_unavailable",
+        Refuse::Expired => "expired",
+        Refuse::NotLive => "cancelled",
+        Refuse::Declined => "declined",
+        Refuse::AlwaysNotOfferable => "consent_unavailable",
+        // The first two are mistakes of the host. The third is only about
+        // Notes, which this path doesn't serve.
+        Refuse::ModeMismatch | Refuse::ContextMismatch | Refuse::Locked => "internal_error",
+    })
 }
