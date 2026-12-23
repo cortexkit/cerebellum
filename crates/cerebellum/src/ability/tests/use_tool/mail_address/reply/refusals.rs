@@ -56,11 +56,8 @@ async fn an_address_that_no_rule_can_match_is_refused_by_itself() {
             mail.headers = Some(headers);
             mail.full.details.from.as_mut().unwrap().address = address.into();
         });
-        let reply = rig.refused().await;
-        assert_eq!(reply["outcome"], "reply_recipient_unclear", "{address}");
-        if address.starts_with("o'") {
-            assert_eq!(reply["message"], UNSUPPORTED);
-        }
+        let refusal = outcome("reply_recipient_unclear", UNSUPPORTED);
+        assert_eq!(rig.refused().await, refusal, "{address}");
         // The rules weren't even asked: that needs the accounts.
         assert_eq!(rig.fake.steps(), [], "{address}");
     }

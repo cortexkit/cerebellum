@@ -11,7 +11,7 @@ mod tests;
 
 const MAX_RAW_BYTES: usize = 512 * 1024;
 const MAX_RECIPIENTS: usize = 50;
-const MAX_SUBJECT_SCALARS: usize = 200;
+pub(crate) const MAX_SUBJECT_SCALARS: usize = 200;
 const MAX_BODY_BYTES: usize = 65_536;
 const REQUIRED_MEMBERS: [&str; 3] = ["to", "subject", "body"];
 
@@ -175,11 +175,11 @@ fn check_text(text: &str, field: TextField) -> Result<(), DraftReason> {
     }
     let body = matches!(field, TextField::Body);
     if text.chars().any(|c| {
-        if is_joiner(c) || (body && matches!(c, '\n' | '\t')) {
-            return false;
+        if body {
+            !matches!(c, '\n' | '\t') && control(c)
+        } else {
+            refused_in_subject(c)
         }
-        (!body && matches!(c, '\u{2028}' | '\u{2029}'))
-            || contains_control(c.encode_utf8(&mut [0; 4]))
     }) {
         return Err(TextControl);
     }
@@ -187,6 +187,15 @@ fn check_text(text: &str, field: TextField) -> Result<(), DraftReason> {
         return Err(Blank);
     }
     Ok(())
+}
+
+/// Whether a subject with this character is refused.
+pub(crate) fn refused_in_subject(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}') || control(c)
+}
+
+fn control(c: char) -> bool {
+    !is_joiner(c) && contains_control(c.encode_utf8(&mut [0; 4]))
 }
 
 fn is_joiner(c: char) -> bool {

@@ -9,7 +9,8 @@ use std::{sync::Arc, time::Duration};
 
 use cerebellum_ability::{
     app_command::address_parts,
-    mail_reply::{self, Sign},
+    mail_reply::{self, Sign, Unclear},
+    mime,
     package::mail_address_texts as texts,
 };
 use tokio::time::Instant;
@@ -73,14 +74,7 @@ impl Request for ReplyRequest {
             limits: Limits::default(),
         };
         let original = while_permitted(&guard, reader.original(&self.id)).await?;
-        let recipient = recipient(&original, &self.address)
-            .ok_or_else(|| Refusal::told("reply_recipient_unclear", texts::RECIPIENT_UNCLEAR))?;
-        // The rules and the last look at the message compare addresses by this
-        // grammar. Outside it a "Don't allow" would match nobody.
-        if address_parts(&recipient).is_none() {
-            let told = texts::RECIPIENT_UNSUPPORTED;
-            return Err(Refusal::told("reply_recipient_unclear", told));
-        }
+        let recipient = recipient(&original, &self.address)?;
         if address_parts(&self.address).is_none() {
             return Err(sender_unavailable());
         }
@@ -183,7 +177,7 @@ impl Kind for Reply {
             now => now?,
         };
         let same = now.mail.key.message_id == self.original.mail.key.message_id
-            && recipient(&now, address).as_ref() == Some(&self.recipient);
+            && recipient(&now, address).ok().as_ref() == Some(&self.recipient);
         if !same {
             return Err(changed());
         }
@@ -258,11 +252,35 @@ fn not_noted() -> Refusal {
     Refusal::told("mail_failed", texts::REPLY_NOT_NOTED)
 }
 
-/// The one address that a reply to this email goes to, or None if the email
-/// doesn't say it clearly.
-fn recipient(original: &Original, own: &str) -> Option<String> {
-    let shown = original.sender.as_deref()?;
-    mail_reply::recipient(original.headers.as_deref()?, shown, own).ok()
+/// The one address that a reply to this email goes to.
+fn recipient(original: &Original, own: &str) -> Result<String, Refusal> {
+    let refused = |told| Refusal::told("reply_recipient_unclear", told);
+    let (Some(headers), Some(shown)) = (&original.headers, &original.sender) else {
+        return Err(refused(texts::RECIPIENT_UNCLEAR));
+    };
+    mail_reply::recipient(headers, shown, own).map_err(|why| {
+        // The rules and the last look at the message compare addresses by the
+        // same grammar. Outside it a "Don't allow" would match nobody.
+        let unsupported = why == Unclear::Unreadable
+            && sole_sender(headers).is_some_and(|sender| address_parts(&sender).is_none());
+        refused(if unsupported {
+            texts::RECIPIENT_UNSUPPORTED
+        } else {
+            texts::RECIPIENT_UNCLEAR
+        })
+    })
+}
+
+/// The one sender that the headers name, also when no email can be sent there.
+fn sole_sender(headers: &str) -> Option<String> {
+    let headers = mime::raw_headers(headers).ok()?;
+    let mut from = headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("From"));
+    let (Some(from), None) = (from.next(), from.next()) else {
+        return None;
+    };
+    mime::sole_address(&from.value).ok()?
 }
 
 fn named(original: &Original) -> Answered<'_> {

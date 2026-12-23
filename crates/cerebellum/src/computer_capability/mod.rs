@@ -119,6 +119,8 @@ pub(crate) mod fronting;
 mod fronting_tests;
 pub mod image_freshness;
 pub(crate) mod image_withholding;
+#[cfg(target_os = "macos")]
+pub mod mac_driver;
 #[cfg(test)]
 mod menu_settle_tests;
 pub(crate) mod operator_confirm;
@@ -2051,6 +2053,17 @@ where
         // the token, so no audit lock is held across platform work.
         // Also refuses once the badge was ended after it was scheduled.
         let badge_gate = element_actions::BadgeGate::new(work.gate_for(&grant), watch);
+        if let Some(hooks) = &chord_hooks {
+            let gate = badge_gate.clone();
+            let admission = admission.clone();
+            hooks.allow_second_front(fronting::SecondFront::retaking(
+                self.fronting_lock.clone(),
+                move || {
+                    cerebellum_computer::dispatch::MutationGate::begin_mutation(gate.as_ref())
+                        && admission.commit()
+                },
+            ));
+        }
         if let Some(replacement) = replacement.as_ref() {
             let source = self.app_state_source.clone();
             let selection = replacement.clone();

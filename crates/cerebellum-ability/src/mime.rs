@@ -328,6 +328,162 @@ pub fn parse_uncut(input: &[u8]) -> Result<Message, ParseError> {
     Ok(result)
 }
 
+/// The headers of an email in the order they stand, the topmost first. A header
+/// that is repeated is listed each time.
+///
+/// Folded lines are joined, but encoded words and comments stay as they are,
+/// so that decoded text can't be mistaken for the structure of a header.
+///
+/// `block` may stop after the headers or go on with the body. A line that is no
+/// header, a line break that only some programs take for one, and a NUL refuse
+/// the whole block, because two programs could then read different headers.
+pub fn raw_headers(block: &str) -> Result<Vec<Header>, ParseError> {
+    if block.len() > MAX_MESSAGE_BYTES {
+        return Err(ParseError::InputTooLarge);
+    }
+    let mut rest = block.as_bytes();
+    let mut headers = Vec::new();
+    while !rest.is_empty() && !rest.starts_with(b"\n") && !rest.starts_with(b"\r\n") {
+        let (header, length) = mailparse::parse_header(rest).map_err(|_| ParseError::Malformed)?;
+        let name = header.get_key_raw();
+        // The parser also returns a line without a colon, as a name.
+        let has_colon = rest.get(name.len()) == Some(&b':');
+        // Old mail may have spaces between the name and the colon.
+        let name = name.trim_ascii_end();
+        if !has_colon || name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
+            return Err(ParseError::Malformed);
+        }
+        let value = std::str::from_utf8(header.get_value_raw())
+            .map_err(|_| ParseError::Malformed)?
+            .replace("\r\n", "\n")
+            .replace('\n', "");
+        if value.contains(['\r', '\0']) {
+            return Err(ParseError::Malformed);
+        }
+        headers.push(Header {
+            name: String::from_utf8_lossy(name).into_owned(),
+            value,
+        });
+        rest = &rest[length..];
+    }
+    if headers.is_empty() {
+        return Err(ParseError::Malformed);
+    }
+    Ok(headers)
+}
+
+/// The address in the value of a header from [`raw_headers`], if it names
+/// exactly one. None for no address, several, or a group, even a group of one.
+///
+/// The address is what the header holds there and may still be invalid.
+pub fn sole_address(value: &str) -> Result<Option<String>, ParseError> {
+    if value.len() > caps::FREE_TEXT_BYTES {
+        return Err(ParseError::InputTooLarge);
+    }
+    if value.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(ParseError::Malformed);
+    }
+    // The address parser takes some comments for a part of the name, and the
+    // text before a comma for a name when an encoded word or a quoted name
+    // stands in front. So comments are taken out and separators found here.
+    let mut bare = String::from("From: ");
+    let mut separated = false;
+    let mut brackets = 0;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '(' => {
+                if !skip_comment(&mut chars) {
+                    return Err(ParseError::Malformed);
+                }
+                bare.push(' ');
+                continue;
+            }
+            '"' => {
+                let quoted = skip_quoted(&mut chars).ok_or(ParseError::Malformed)?;
+                bare.push(c);
+                bare.push_str(quoted);
+                continue;
+            }
+            // Some programs write a name with a comma as an encoded word.
+            '=' => {
+                let word = encoded_word(chars.as_str());
+                bare.push(c);
+                bare.push_str(word);
+                chars = chars.as_str()[word.len()..].chars();
+                continue;
+            }
+            ',' | ';' | ':' => separated = true,
+            '<' => brackets += 1,
+            _ => {}
+        }
+        bare.push(c);
+    }
+    if separated || brackets > 1 {
+        return Ok(None);
+    }
+    let (header, _) =
+        mailparse::parse_header(bare.as_bytes()).map_err(|_| ParseError::Malformed)?;
+    let addresses = mailparse::addrparse_header(&header).map_err(|_| ParseError::Malformed)?;
+    Ok(addresses
+        .extract_single_info()
+        .map(|single| single.addr.trim().to_owned()))
+}
+
+/// Goes behind a comment whose `(` was just read. False if it doesn't end.
+///
+/// A quotation mark opened in the comment has to be closed in it. Providers
+/// repeat the sender's own address in their comments, and a quoted address can
+/// hold a `)` that would end the comment early and turn the rest of the address
+/// into structure.
+pub(crate) fn skip_comment(chars: &mut std::str::Chars<'_>) -> bool {
+    let mut depth = 1;
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return !quoted;
+        }
+    }
+    false
+}
+
+/// Goes behind a quoted string whose first `"` was just read. Returns the rest
+/// of it as written, with the closing `"`, or None if it doesn't end.
+pub(crate) fn skip_quoted<'a>(chars: &mut std::str::Chars<'a>) -> Option<&'a str> {
+    let text = chars.as_str();
+    loop {
+        match chars.next()? {
+            '\\' => {
+                chars.next();
+            }
+            '"' => return Some(&text[..text.len() - chars.as_str().len()]),
+            _ => {}
+        }
+    }
+}
+
+/// The rest of an encoded word (`=?utf-8?Q?Ada?=`) whose first `=` was just
+/// read, or an empty text if this is none.
+fn encoded_word(text: &str) -> &str {
+    let word = text.split([' ', '\t']).next().unwrap_or_default();
+    let mut marks = word.match_indices('?').map(|(at, _)| at);
+    let (Some(0), Some(_), Some(content)) = (marks.next(), marks.next(), marks.next()) else {
+        return "";
+    };
+    word[content + 1..]
+        .find("?=")
+        .map_or("", |length| &word[..content + 1 + length + 2])
+}
+
 fn addresses(headers: &[mailparse::MailHeader<'_>], field: &str) -> Vec<Address> {
     let mut result = Vec::new();
     for header in headers.get_all_headers(field) {
@@ -828,6 +984,103 @@ mod tests {
                 .unwrap()
                 .name,
             None
+        );
+    }
+
+    #[test]
+    fn raw_headers_keep_order_repeats_and_undecoded_text() {
+        let headers = raw_headers(concat!(
+            "Received: one\r\n",
+            "FROM : =?utf-8?Q?Ada?= (x)\r\n",
+            "\t<ada@example.com>\r\n",
+            "Received:two\r\n",
+            "Empty:\r\n",
+            "\r\n",
+            "From: body\r\n",
+        ))
+        .unwrap();
+        let headers: Vec<_> = headers
+            .iter()
+            .map(|header| (header.name.as_str(), header.value.as_str()))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                ("Received", "one"),
+                ("FROM", "=?utf-8?Q?Ada?= (x)\t<ada@example.com>"),
+                ("Received", "two"),
+                ("Empty", ""),
+            ]
+        );
+        assert_eq!(raw_headers("A: b\nC: d").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_header_block_that_two_programs_could_read_differently_is_refused() {
+        for block in [
+            "",
+            "\r\nFrom: ada@example.com\r\n",
+            " From: ada@example.com\r\n",
+            "Subject: a\r\nno header\r\nFrom: ada@example.com\r\n",
+            "Subject: a\r\nFro",
+            ": empty name\r\n",
+            "Two words: a\r\n",
+            "Subject: a\rFrom: ada@example.com\r\n",
+            "Subject: a\0b\r\n",
+        ] {
+            assert_eq!(raw_headers(block), Err(ParseError::Malformed), "{block:?}");
+        }
+        assert_eq!(
+            raw_headers(&"x".repeat(MAX_MESSAGE_BYTES + 1)),
+            Err(ParseError::InputTooLarge)
+        );
+    }
+
+    #[test]
+    fn sole_address_finds_exactly_one_address_outside_names_and_comments() {
+        let ada = Ok(Some("ada@example.com".to_owned()));
+        for value in [
+            "ada@example.com",
+            "<ada@example.com>",
+            "< ada@example.com >",
+            "Ada Lovelace <ada@example.com>",
+            "\"Lovelace, Ada <x@example.org>\" <ada@example.com>",
+            "\"A \\\" <x@example.org>\" <ada@example.com>",
+            "=?utf-8?Q?Lovelace,_Ada?= <ada@example.com>",
+            "=?utf-8?Q?=C3=84da?= =?utf-8?B?TA==?= <ada@example.com>",
+            "ada@example.com (Ada, <x@example.org>)",
+            "\"Ada\" (a (b) <x@example.org>, (c)) <ada@example.com>",
+            "(\\) <x@example.org>) ada@example.com",
+        ] {
+            assert_eq!(sole_address(value), ada, "{value}");
+        }
+        for value in [
+            "",
+            "ada@example.com, bob@example.org",
+            "ada@example.com,",
+            "=?utf-8?Q?Ada?= ada@example.com, Bob <bob@example.org>",
+            "\"Ada\" ada@example.com, \"Bob\" <bob@example.org>",
+            "Ada <ada@example.com> <bob@example.org>",
+            "=?utf-8?q?a <ada@example.com> ?= <bob@example.org>",
+            "Team: ada@example.com;",
+            "Team:;",
+        ] {
+            assert_eq!(sole_address(value), Ok(None), "{value}");
+        }
+        for value in [
+            "Ada",
+            "Ada <ada@example.com",
+            "\"Ada <ada@example.com>",
+            "Ada (x <ada@example.com>",
+            "ada@example.com (5\")",
+            "=?utf-8?Q?ada@example.com?=",
+            "Ada\u{1} <ada@example.com>",
+        ] {
+            assert_eq!(sole_address(value), Err(ParseError::Malformed), "{value}");
+        }
+        assert_eq!(
+            sole_address(&format!("{} <ada@example.com>", "a".repeat(16 * 1024))),
+            Err(ParseError::InputTooLarge)
         );
     }
 

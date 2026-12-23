@@ -693,6 +693,7 @@ fn violations(path: &str, source: &str) -> Vec<String> {
                         | "kill"
                         | "/usr/bin/sqlite3"
                         | "/usr/sbin/ioreg"
+                        | "/usr/sbin/sysctl"
                 )
         });
         let self_reexec = at(4) == Some("std")
