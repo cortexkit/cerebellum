@@ -4,15 +4,16 @@
 use crate::*;
 use cortexkit_role_tool_provider::call::{SchemaPin, VersionedSchemaPin};
 use cortexkit_role_tool_provider::catalog::{
-    check_capability_guides, composition_digest, schema_digest, select_direct, select_tools,
-    session_capabilities, CatalogAnswer, CatalogRequest, CatalogTool, Reply, ToolVersion,
+    check_capability_guides, composition_digest, schema_digest, select_direct,
+    select_tools_omitting, session_capabilities, CatalogAnswer, CatalogRequest, CatalogTool, Reply,
+    ToolVersion,
 };
 use cortexkit_role_tool_provider::describe::{Major, RoleDescribe};
 use cortexkit_role_tool_provider::late_results::{AckRequest, LateEntry, LateResultsRequest};
 use cortexkit_role_tool_provider::ops;
 use cortexkit_role_tool_provider::result::ResultFormat;
 use cortexkit_role_tool_provider::{
-    check_capability_tag, errors, CATALOG_DIRECT, CATALOG_TOOLS, PROVIDES,
+    check_capability_tag, errors, CATALOG_DIRECT, CATALOG_TOOLS, CATALOG_TOOLS_OMIT, PROVIDES,
 };
 use serde_json::Map;
 use std::sync::LazyLock;
@@ -290,21 +291,23 @@ fn catalog(
     if request
         .params
         .keys()
-        .any(|key| !matches!(key.as_str(), "tools" | "direct"))
+        .any(|key| !matches!(key.as_str(), "tools" | "tools_missing" | "direct"))
     {
         return Err(errors::invalid_request(
             "params",
-            "only tools and direct are supported catalog params",
+            "only tools, tools_missing and direct are supported catalog params",
         ));
     }
     let tools = admitted_tools();
+    let mut omitted = None;
     let tools = if request.params.is_empty() {
         tools
     } else {
         // Check shape and admission together so the first unserved name is
         // refused even if a later entry is malformed.
-        let selected = select_tools(&request.params, &tools)?;
-        select_direct(&request.params, &selected)?
+        let selected = select_tools_omitting(&request.params, &tools)?;
+        omitted = selected.omitted;
+        select_direct(&request.params, &selected.tools)?
             .into_iter()
             .cloned()
             .collect()
@@ -337,11 +340,16 @@ fn catalog(
     ));
     answer.generation = digest.clone();
     answer.catalog_digest = digest;
-    if request.digest_only == Some(true) {
-        Ok(json!({"generation":answer.generation,"catalog_digest":answer.catalog_digest}))
+    let mut reply = if request.digest_only == Some(true) {
+        json!({"generation":answer.generation,"catalog_digest":answer.catalog_digest})
     } else {
-        Ok(serde_json::to_value(answer).expect("catalog serializes"))
+        serde_json::to_value(answer).expect("catalog serializes")
+    };
+    // Added after the digest, which covers only the served tools.
+    if let Some(omitted) = omitted {
+        reply["omitted"] = json!(omitted);
     }
+    Ok(reply)
 }
 
 #[cfg(all(test, windows, not(windows_agent_browser_reviewed)))]
@@ -644,6 +652,10 @@ pub(crate) async fn serve(
                     .with_capabilities(vec![
                         cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY.into(),
                         CATALOG_TOOLS.into(),
+                        // A computer without a browser, and every system whose
+                        // computer_use isn't released yet, lacks a tool that
+                        // Prefrontal asks for in the same request as the others.
+                        CATALOG_TOOLS_OMIT.into(),
                         CATALOG_DIRECT.into(),
                     ]),
                 )
@@ -938,7 +950,12 @@ mod tests {
                 })
                 .collect();
 
-            for case in vectors["accept"].as_array().unwrap() {
+            for case in vectors["accept"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(vectors["omit"]["accept"].as_array().into_iter().flatten())
+            {
                 let arguments = json!({"params":case["params"]});
                 let answer = catalog(arguments.as_object().unwrap(), || tools.clone())
                     .unwrap_or_else(|error| panic!("{}: {error:?}", case["name"]));
@@ -954,12 +971,19 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(answer["tools"], json!(expected), "{}", case["name"]);
+                assert_eq!(
+                    answer.get("omitted"),
+                    case.get("omitted"),
+                    "{}",
+                    case["name"]
+                );
             }
             for case in vectors["refuse"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .chain(vectors.get("unserved"))
+                .chain(vectors["omit"]["refuse"].as_array().into_iter().flatten())
             {
                 let arguments = json!({"params":case["params"]});
                 let error = catalog(arguments.as_object().unwrap(), || tools.clone()).unwrap_err();
@@ -971,6 +995,25 @@ mod tests {
                     case["name"]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn an_omitted_tool_changes_neither_digest_nor_generation() {
+        let served = || definitions(&[crate::browser::NAVIGATE.to_owned()], &[]);
+        let answer = |params: Value, digest_only: bool| {
+            let arguments = json!({"params":params,"digest_only":digest_only});
+            catalog(arguments.as_object().unwrap(), served).unwrap()
+        };
+        let plain = json!({"tools":["browser_use","ability_use"]});
+        let omitting = json!({
+            "tools":["browser_use","computer_use","ability_use"],"tools_missing":"omit"
+        });
+        for digest_only in [false, true] {
+            let mut with_omitted = answer(omitting.clone(), digest_only);
+            let omitted = with_omitted.as_object_mut().unwrap().remove("omitted");
+            assert_eq!(omitted, Some(json!(["computer_use"])));
+            assert_eq!(with_omitted, answer(plain.clone(), digest_only));
         }
     }
 
