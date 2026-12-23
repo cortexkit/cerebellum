@@ -455,6 +455,8 @@ use cerebellum_computer::platform::{
 use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 
 mod background_pictures;
+#[cfg(target_os = "macos")]
+mod dock_samples;
 mod menu_commands;
 mod screen_lock;
 mod unrecorded_press;
@@ -4608,6 +4610,9 @@ mod pointer_tests;
 
 #[path = "fronting_cutoff_tests.rs"]
 mod cutoff;
+
+#[path = "one_way_marker_tests.rs"]
+mod one_way_marker;
 
 #[tokio::test]
 async fn a_pending_chord_landing_after_its_reply_only_restores_and_never_posts() {

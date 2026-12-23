@@ -18,6 +18,8 @@ const CALL: Duration = Duration::from_secs(5 * 60);
 struct Logged {
     native: Native,
     events: Vec<String>,
+    /// What the message named as its signature after ours was deleted.
+    signature: Option<Option<String>>,
 }
 
 impl Logged {
@@ -99,6 +101,7 @@ impl Adapter for Logged {
     }
 
     fn delete_signature(&mut self, time: &mut Window, name: &str) -> Result<(), MailError> {
+        self.signature = None;
         self.log("delete the signature", time, |mail, time| {
             mail.delete_signature(time, name)
         })
@@ -119,10 +122,12 @@ impl Adapter for Logged {
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,
-    ) -> Result<String, MailError> {
-        self.log("read the message's signature", time, |mail, time| {
+    ) -> Result<Option<String>, MailError> {
+        let name = self.log("read the message's signature", time, |mail, time| {
             mail.message_signature(time, target)
-        })
+        });
+        self.signature = name.as_ref().ok().cloned();
+        name
     }
 
     fn read_back(
@@ -178,6 +183,30 @@ pub struct Email<'a> {
     pub send: bool,
 }
 
+/// What a message says about its signature.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SignatureNamed {
+    /// The question wasn't asked or not answered.
+    NotRead,
+    None,
+    /// The temporary one, although it was deleted.
+    Temporary,
+    Other(String),
+}
+
+/// How many temporary signatures Mail has now.
+pub fn temporary_signatures() -> Result<usize, String> {
+    let mut mail = Native::default();
+    let mut budget = Budget {
+        deadline: Instant::now() + Native::EVENT_TIMEOUT * 5,
+        remaining: Native::EVENT_TIMEOUT,
+    };
+    let names = budget
+        .event(|time| mail.signature_names(time))
+        .map_err(|error| why(error.refusal()))?;
+    Ok(names.iter().filter(|name| text::is_leftover(name)).count())
+}
+
 /// Call `build` and `complete`, then `send` or `save`.
 pub struct CommandMessage {
     work: Work<Logged>,
@@ -207,8 +236,10 @@ impl CommandMessage {
             Command::CreateDraft
         };
         let deadline = Instant::now() + CALL;
+        // No note on disk: the program looks itself what is left.
+        let temporary = Arc::new(Temporary::new(Arc::default()));
         Ok(Self {
-            work: Work::new(Logged::default(), draft, command, deadline),
+            work: Work::new(Logged::default(), draft, command, deadline, temporary),
             sender: None,
         })
     }
@@ -225,8 +256,8 @@ impl CommandMessage {
     }
 
     /// Everything else before the last event: the second reading of the
-    /// accounts, the Save of a message that is to be sent, and the second
-    /// read-back.
+    /// accounts, the Save of a message that is to be sent, and the last look at
+    /// the message.
     pub fn complete(&mut self) -> Result<(), String> {
         let Some(sender) = &self.sender else {
             return Err("the message isn't built".into());
@@ -238,8 +269,18 @@ impl CommandMessage {
                 Command::Send => work.issue_save_before_send(),
                 Command::CreateDraft => Ok(()),
             })
-            .and_then(|()| work.read_back(sender))
+            .and_then(|()| work.check_before_commit(sender))
             .map_err(why)
+    }
+
+    /// Which signature the message named after ours was deleted.
+    pub fn signature_after_deletion(&self) -> SignatureNamed {
+        match &self.work.adapter.signature {
+            None => SignatureNamed::NotRead,
+            Some(None) => SignatureNamed::None,
+            Some(Some(name)) if text::is_leftover(name) => SignatureNamed::Temporary,
+            Some(Some(name)) => SignatureNamed::Other(name.clone()),
+        }
     }
 
     /// `Ok(true)` when Mail accepted the message for sending. Otherwise it may

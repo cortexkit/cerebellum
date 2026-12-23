@@ -345,9 +345,9 @@ field is dropped. A message over 200 characters or containing control
 characters, and any rejection that is not a CDP error object, becomes "Chrome
 debugger command failed"; one that says the debugger is gone becomes "The debugger
 was detached from the tab". Cerebellum reports the failing method, code and
-message as the `detail` of its `cdp_error` refusal, without addresses and quoted
-text other than Chrome's own names. If a command that the extension sent on its
-own fails while it sets up the navigation guard, the `cdp_error` refusal carries
+message as the `detail` of its `cdp_error` refusal. It repeats only messages from
+its own list of known ones; for any other it gives the method and the code. If a
+command that the extension sent on its own fails while it sets up the navigation guard, the `cdp_error` refusal carries
 `command_error:{method,code,message}`. Group/claim,
 stale interaction, method allowlist and debugger-busy failures are **plan-level
 refusals**, never a successful result containing an error entry.

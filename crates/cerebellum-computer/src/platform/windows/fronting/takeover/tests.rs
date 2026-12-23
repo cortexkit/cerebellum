@@ -170,6 +170,63 @@ fn a_cover_stops_the_drag_and_only_the_paired_release_is_considered() {
     }
 }
 
+/// A drag during which someone touches the screen after `before_touch` posts.
+struct Touched {
+    before_touch: usize,
+    posted: Vec<Step>,
+    alone: Arc<NativeObserver>,
+    touched: Arc<NativeObserver>,
+}
+
+impl Transport for Touched {
+    fn pause(&self, _: Duration, _: bool) {}
+    fn stopped(&self) -> Result<(), Stop> {
+        left_alone(if self.posted.len() < self.before_touch {
+            &self.alone
+        } else {
+            &self.touched
+        })
+    }
+    fn post(&mut self, step: Step, _: bool, _: bool) -> Post {
+        self.posted.push(step);
+        Post {
+            submitted: true,
+            passed_hook: true,
+            result: Ok(()),
+        }
+    }
+}
+
+#[test]
+fn windows_touch_stops_a_drag_at_its_next_step_and_lets_the_button_go() {
+    let steps = plan(
+        &SyntheticAction::drag_pointer(point(START), point(END)),
+        true,
+    )
+    .unwrap();
+    for (before_touch, posted, held) in [
+        (0, vec![], HeldStateDisposition::NoneHeld),
+        (1, steps[..1].to_vec(), HeldStateDisposition::NoneHeld),
+        (
+            2,
+            vec![steps[0], steps[1], Step::Up],
+            HeldStateDisposition::Released { posts_returned: 1 },
+        ),
+    ] {
+        let mut drag = Touched {
+            before_touch,
+            posted: Vec::new(),
+            alone: NativeObserver::keyboard_only_probe_for_test(Arc::default()),
+            touched: NativeObserver::touched_for_test(),
+        };
+        let stopped = run_steps(&mut drag, &steps, Duration::ZERO).unwrap_err();
+        assert_eq!(drag.posted, posted);
+        assert_eq!(stopped.posts_returned, before_touch as u64);
+        assert_eq!(stopped.refusal, Stop::Person.refusal());
+        assert_eq!(stopped.held_state, held);
+    }
+}
+
 #[test]
 fn takeover_refuses_the_keyboard_only_probe_before_any_payload() {
     let posted = Arc::new(AtomicUsize::new(0));

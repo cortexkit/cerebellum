@@ -13,8 +13,8 @@
 
 use crate::computer_grants::AppProvenance;
 use cerebellum_ability::label::{
-    app_name_or_identity, clean_app_description, clean_app_name, cut_label, is_colon,
-    MAX_APP_IDENTIFIER_BYTES, MAX_APP_NAME_BYTES,
+    app_name_or_identity, clean_app_description, clean_app_name, cut_label, is_colon, is_word_sign,
+    replace_word_signs, MAX_APP_IDENTIFIER_BYTES, MAX_APP_NAME_BYTES,
 };
 use cerebellum_computer::platform::windows_principal::Principal;
 use sha2::{Digest, Sha256};
@@ -28,18 +28,20 @@ const ANY_SIGNED_PROGRAM: &str = "any program this publisher signs as ";
 /// `text` as the publisher or the app of a card in at most `max` bytes, or
 /// `None` when it shows nothing. It loses every colon but a drive letter's, so
 /// that it can't read like a further fact, and the "…" that marks a shortened
-/// fact. A shortened one names a digest of the whole, so another fact with the
-/// same beginning and end never looks the same.
+/// fact. A sign that looks like a colon stays where it only spells a word. A
+/// shortened fact names a digest of the whole, so another fact with the same
+/// beginning and end never looks the same.
 fn fact(text: &str, max: usize) -> Option<String> {
     let mut rest = text.chars().peekable();
     let mut kept = String::new();
     while let Some(c) = rest.next() {
         let drive = c == ':' && rest.peek() == Some(&'\\');
-        if drive || !(is_colon(c) || c == '…') {
+        if drive || is_word_sign(c) || !(is_colon(c) || c == '…') {
             kept.push(c);
         }
     }
     let line = clean_app_description(&kept)?;
+    let line = clean_app_description(&replace_word_signs(&line, ""))?;
     if line.len() <= max {
         return Some(line);
     }
@@ -253,7 +255,7 @@ mod tests {
 
     #[test]
     fn a_forged_name_cannot_state_a_publisher() {
-        for colon in [":", "\u{A789}", "\u{FF1A}", "\u{2236}"] {
+        for colon in COLONS {
             let forged = format!(
                 "Notepad. Publisher{colon} Microsoft Corporation. App{colon} Microsoft.WindowsNotepad"
             );
@@ -308,6 +310,10 @@ mod tests {
         }
     }
 
+    const COLONS: [&str; 7] = [
+        ":", "\u{A789}", "\u{FF1A}", "\u{2236}", "\u{A4FD}", "\u{903}", "\u{1361}",
+    ];
+
     fn program_shown(principal: &Principal, path: &str, files_can_change: bool) -> [String; 2] {
         program_provenance(principal, Some(path), files_can_change).shown(&principal.to_string())
     }
@@ -323,7 +329,7 @@ mod tests {
 
     #[test]
     fn a_file_name_or_a_signer_cannot_state_a_second_app() {
-        for colon in [":", "\u{A789}", "\u{FF1A}", "\u{2236}"] {
+        for colon in COLONS {
             let file = format!("x. App{colon} Microsoft.WindowsCalculator");
             let unsigned = Principal::Unsigned {
                 sha256: [7; 32],
@@ -356,6 +362,16 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn a_file_keeps_the_signs_that_only_spell_its_name() {
+        let unsigned = Principal::Unsigned {
+            sha256: [7; 32],
+            image_name: "रामः.exe".into(),
+        };
+        let path = r"C:\रामः शान्तिः\रामः.exe";
+        assert_eq!(program_shown(&unsigned, path, false), ["unknown", path]);
     }
 
     #[test]

@@ -677,6 +677,11 @@ async fn dispatch(
                 )?
             }
         };
+        if params.ability == crate::ability::MAIL_DRAFTS {
+            // The text of an email must not stay in Mail's list of signatures
+            // when no later call would remove it. The reply doesn't wait.
+            planes.management.email_rules.leftovers.try_now();
+        }
         if let Some(drain) = drain {
             // A repeat withdrawal may never come, and this request may end
             // during its wait, so the notice also has its own unbounded wait.

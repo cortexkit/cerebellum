@@ -64,7 +64,7 @@ pub struct DockOverlayWitness {
     pub dock_pid: u32,
     pub window_id: u32,
     pub window_rect: [f64; 4],
-    dock_generation: u64,
+    pub(super) dock_generation: u64,
 }
 
 struct SampleRequest {
@@ -121,8 +121,8 @@ impl DockOverlayWitness {
         let (send, requests) = mpsc::channel::<SampleRequest>();
         let (ready, setup) = mpsc::channel();
         // Keep the Objective-C capture objects on one worker, prepared here, so
-        // the sample taken while the target app is held in front doesn't have
-        // to list windows or build a capture filter.
+        // that both samples of a picture use the same window filter and neither
+        // has to list windows or build a filter first.
         std::thread::Builder::new()
             .name("ck-dock-overlay-witness".into())
             .spawn(move || {

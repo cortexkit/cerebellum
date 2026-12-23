@@ -31,10 +31,11 @@ use cerebellum_computer::audit::{
     FrontingRecordRestore,
 };
 use cerebellum_computer::dispatch::{
-    begin_observed_sequence, heartbeat_liveness, not_fronted_reason, AbortReason, BracketOutcome,
-    BracketReport, DeferredRestore, DispatchError, FrontingBracketHost, FrontingStop,
-    FrozenDispatchRow, NotFrontedReason, ObservedPostRefusal, ObservedSequenceHooks,
-    ObserverLiveness, RestoreStatus, SeizeWatcher, UserIdleEstimator, FRONTING_POLL_MS,
+    begin_marker_sequence, finish_marker_sequence, heartbeat_liveness, not_fronted_reason,
+    AbortReason, BracketOutcome, BracketReport, DeferredRestore, DispatchError,
+    FrontingBracketHost, FrontingStop, FrozenDispatchRow, MarkerSequence, MarkerSequenceEnd,
+    NotFrontedReason, ObservedPostRefusal, ObserverLiveness, RestoreStatus, SeizeWatcher,
+    UserIdleEstimator, FRONTING_POLL_MS,
 };
 use cerebellum_computer::platform::{
     FrontedDispatchHooks, FrontingRestoreHost, FrontingSession, HookedRestore, ProcessGrant,
@@ -613,7 +614,28 @@ pub(crate) fn front_one_way(
             fronted: false,
         });
     }
-    observe_before_front(host, estimator)?;
+    let (tap, marker) = observe_before_front(host, estimator)?;
+    let fronted = request_one_way(host, previous, grant, admit);
+    // The target stays in front, so nothing waits here: a front that ended
+    // before the marker's tail did leaves no carry.
+    let ended = match &fronted {
+        Ok(_) => MarkerSequenceEnd::TargetInFront,
+        Err(_) => MarkerSequenceEnd::Stopped,
+    };
+    let marked = finish_marker_sequence(host, &tap, marker, ended);
+    estimator.apply_marker(marked);
+    fronted
+}
+
+/// The part of [`front_one_way`] after its observation: `admit`, the request
+/// and the wait.
+fn request_one_way(
+    host: &mut Box<dyn FrontingSession>,
+    previous: u32,
+    grant: &ProcessGrant,
+    admit: &mut dyn FnMut() -> Option<FrontingStop>,
+) -> Result<OneWayFront, FrontingStop> {
+    let target = grant.pid;
     let requested_at = host.now_ms();
     #[cfg(target_os = "linux")]
     let _front =
@@ -639,31 +661,18 @@ pub(crate) fn front_one_way(
 }
 
 /// Guard (2): the idle gate, then the observer heartbeat, as the bracket and
-/// the needs-front press run them before anything is fronted.
+/// the needs-front press run them before anything is fronted. Returns the
+/// observer and the marker it posted, whose idle history the caller finishes.
 fn observe_before_front<H: FrontingBracketHost>(
     host: &mut H,
     estimator: &mut UserIdleEstimator,
-) -> Result<(), FrontingStop> {
-    let our_pid = host.our_pid();
+) -> Result<(H::Tap, MarkerSequence), FrontingStop> {
     let mut watcher = SeizeWatcher::new(FRONT_SEIZE_LATENCY_MS);
-    let host_cell = std::cell::RefCell::new(&mut *host);
-    let begun = begin_observed_sequence(
-        estimator,
-        &mut watcher,
-        our_pid,
-        Instant::now(),
-        ObservedSequenceHooks {
-            create_tap: || host_cell.borrow_mut().create_tap(),
-            read_idle: || host_cell.borrow_mut().read_idle(),
-            drain: |tap: &Option<H::Tap>| match tap {
-                Some(tap) => host_cell.borrow_mut().drain(tap),
-                None => Vec::new(),
-            },
-            post_heartbeat: || host_cell.borrow_mut().post_heartbeat(),
-        },
-    );
-    let (tap, probe) = match begun {
-        Ok((Some(tap), _user_idle, probe)) => (tap, probe),
+    let begun = begin_marker_sequence(host, &mut watcher, |hid_idle, at| {
+        estimator.user_idle(hid_idle, at)
+    });
+    let (tap, probe, marker) = match begun {
+        Ok((Some(tap), probe, marker)) => (tap, probe, marker),
         Ok((None, _, _)) => return Err(FrontingStop::ObserverUnavailable),
         Err(refusal) => {
             if matches!(
@@ -685,9 +694,11 @@ fn observe_before_front<H: FrontingBracketHost>(
         return Err(FrontingStop::from_abort(abort.reason));
     }
     if heartbeat_liveness(probe, observation) == ObserverLiveness::Blind {
+        let marked = finish_marker_sequence(host, &tap, marker, MarkerSequenceEnd::Stopped);
+        estimator.apply_marker(marked);
         return Err(FrontingStop::ObserverBlind);
     }
-    Ok(())
+    Ok((tap, marker))
 }
 
 /// Write the target's focus and window, as they are now, into what the

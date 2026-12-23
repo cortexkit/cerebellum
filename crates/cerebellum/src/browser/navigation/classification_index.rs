@@ -78,9 +78,13 @@ impl DomClassificationBatch {
                 document.indexes.form_owners[target]
                     .and_then(|owner| document.nodes[owner].attributes.get("action"))
             }),
+            // Enter in a form without a submit button submits the form itself.
+            "form" => node.attributes.get("action"),
             _ => None,
         }?;
-        if declared.trim().is_empty() && matches!(node.local_name.as_str(), "button" | "input") {
+        if declared.trim().is_empty()
+            && matches!(node.local_name.as_str(), "button" | "input" | "form")
+        {
             return Some(url.to_owned());
         }
         let base = document

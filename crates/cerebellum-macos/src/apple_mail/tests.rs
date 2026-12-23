@@ -938,6 +938,29 @@ fn a_question_about_every_signature_is_answered_with_none_when_there_is_none() {
 }
 
 #[test]
+fn a_message_without_a_signature_has_nothing_and_not_an_error() {
+    let nothing = [
+        Desc::tagged(code(b"type"), code(b"msng")).unwrap(),
+        Desc::data(code(b"null"), &[]).unwrap(),
+    ];
+    for value in nothing {
+        // The value comes back from Mail inside a reply.
+        let mut reply = Desc::event(PID, code(b"aevt"), code(b"ansr")).unwrap();
+        reply.put(code(b"----"), &value).unwrap();
+        let read = direct(&reply).unwrap();
+        assert_eq!(wire::text_or_nothing(&read), Some(None));
+    }
+    let named = Desc::text("Work").unwrap();
+    assert_eq!(wire::text_or_nothing(&named), Some(Some("Work".into())));
+    for other in [
+        Desc::tagged(code(b"type"), code(b"situ")).unwrap(),
+        Desc::boolean(false).unwrap(),
+    ] {
+        assert_eq!(wire::text_or_nothing(&other), None);
+    }
+}
+
+#[test]
 fn timeouts_round_down_to_whole_ticks() {
     assert!(Ticks::within(Duration::ZERO).is_none());
     assert!(Ticks::within(Duration::from_millis(16)).is_none());

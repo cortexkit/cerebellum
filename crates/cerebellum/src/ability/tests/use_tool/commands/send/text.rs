@@ -62,7 +62,7 @@ async fn another_text_or_another_signature_stops_the_call_and_is_not_left_in_the
             let reply = call(&f, action, &input).await;
             assert_given_up(&reply, action, "content_mismatch", &format!("{stage:?}"));
             assert_eq!(reply["cause"], "content");
-            assert!(fake.steps().ends_with(&[stage, DeleteSignature]));
+            assert!(fake.steps().ends_with(&[stage, DeleteSignature, ListAgain]));
             assert_eq!(fake.signatures(), Vec::<String>::new());
         }
     }
@@ -149,10 +149,12 @@ async fn a_timeout_at_each_event_says_what_is_true() {
             SetSignature,
             NameSignature,
             DeleteSignature,
+            ListAgain,
             ReadBack,
             ReReadAccounts,
             SaveBeforeSend,
             FinalReadBack,
+            FinalSignature,
             Save,
             Send,
             Id,
@@ -176,8 +178,11 @@ async fn a_timeout_at_each_event_says_what_is_true() {
                         "message": "No draft was created and no email was sent in Apple Mail.",
                     })
                 ),
-                ListSignatures | DeleteSignature => {
+                ListSignatures | DeleteSignature | ListAgain => {
                     assert_eq!(reply["result"]["status"], finished(action), "{stage:?}");
+                    // Only the last two leave open whether the text is gone.
+                    let said = reply["message"].is_string();
+                    assert_eq!(said, stage != ListSignatures, "{stage:?}");
                 }
                 Save | Send | Id => {
                     assert_eq!(reply["result"]["status"], "uncertain", "{stage:?}");
@@ -186,7 +191,10 @@ async fn a_timeout_at_each_event_says_what_is_true() {
             }
             let left = usize::from(stage == DeleteSignature);
             assert_eq!(fake.signatures().len(), left, "{action}, {stage:?}");
-            let committed = matches!(stage, ListSignatures | DeleteSignature | Save | Send | Id);
+            let committed = matches!(
+                stage,
+                ListSignatures | DeleteSignature | ListAgain | Save | Send | Id
+            );
             assert_eq!(
                 fake.terminal().witness_committed.load(Ordering::SeqCst),
                 committed,
@@ -251,7 +259,7 @@ async fn a_withdrawal_reaches_a_call_that_waits_for_another_calls_text() {
     release.send(()).unwrap();
     let reply = receive(&mut first).await.1;
     assert_given_up(&reply, "send", "withdrawn", "making the signature");
-    let expected = [ListSignatures, MakeSignature, DeleteSignature];
+    let expected = [ListSignatures, MakeSignature, DeleteSignature, ListAgain];
     assert_eq!(text_steps(&fake), expected);
     assert_eq!(fake.signatures(), Vec::<String>::new());
 }

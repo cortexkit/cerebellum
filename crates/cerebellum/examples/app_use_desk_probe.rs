@@ -3030,7 +3030,10 @@ mod desk {
                     "fronting_steps": timing.map(|timing| timing.record_lines(attempt)),
                 })
             );
-            if reply.get("image_fronting").is_none()
+            // The Dock check before the front request ends such a read without
+            // bringing the app forward, so there is nothing to clean up.
+            let never_fronted = reply["image_unavailable"]["detail"]["stage"] == "dock_witness";
+            if (reply.get("image_fronting").is_none() && !never_fronted)
                 || cerebellum_macos::frontmost_process_id() != Some(person)
             {
                 // No second attempt while a preceding call may still be

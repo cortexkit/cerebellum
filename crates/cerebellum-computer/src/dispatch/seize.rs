@@ -399,6 +399,8 @@ fn idle_gate_with_hid(
 ///
 /// The HID idle table counts our session-tap posts as input, so a raw reading
 /// taken after we have posted is the age of our own event, not the user's.
+/// The observer's marker is such a post, so a sequence that posted nothing else
+/// leaves a carry too, with the marker as its last post.
 /// This estimator carries the user idle established at the previous sequence
 /// (idle at that start plus that sequence's duration) across sequences, and
 /// only believes the raw table when it is strictly younger than our last post
@@ -474,6 +476,11 @@ impl UserIdleEstimator {
     pub fn clear_carry(&mut self) {
         self.last_post_at = None;
         self.idle_carried = None;
+    }
+
+    /// Whether the carry already covers a post made after `at`.
+    pub(crate) fn posted_after(&self, at: Instant) -> bool {
+        self.last_post_at.is_some_and(|last| last > at)
     }
 }
 

@@ -1,6 +1,13 @@
 //! Certify one prepared window before and after a fronted picture.
+//!
+//! The macOS 27 Dock keeps a clear window over the whole display, so a target
+//! under it counts as uncovered only while that window is transparent over the
+//! target. Its transparency doesn't depend on which app is in front, and
+//! sampling it takes most of the time a target may stay there. So it is
+//! sampled before the target comes forward and again after the person's app is
+//! back; in front, only cheap window lists are compared with the first sample.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::dock_overlay::{DockOverlayWitness, WitnessFence};
 use crate::window_image::VisibilityScope;
@@ -17,6 +24,17 @@ const VISIBLE: VisibilityDecision = (
     WindowVisibility::FullyVisible,
     VisibilityRule::NoLayerZeroOverlap,
 );
+const COVERED: VisibilityDecision = (
+    WindowVisibility::Covered,
+    VisibilityRule::HigherLayerUnionCoverage,
+);
+
+/// How long one sample of the Dock window outside the front may take.
+const DOCK_SAMPLE_LIMIT: Duration = Duration::from_millis(400);
+/// How far apart the samples before and after the picture may return. Over a
+/// longer time they say too little about the Dock window while the pixels were
+/// taken.
+const DOCK_SAMPLES_APART: Duration = Duration::from_millis(1_500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DockExemption {
@@ -24,20 +42,44 @@ pub struct DockExemption {
     pub sample_count: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct DockWindow {
     pid: u32,
+    generation: u64,
     id: u32,
     bounds: Rect,
 }
 
+/// The Dock window's target pixels: how many there are and how many of them
+/// are not fully transparent.
+type DockPixels = (usize, usize);
+
+#[derive(Clone, Copy)]
+struct DockSample {
+    pixels: DockPixels,
+    returned_at: Instant,
+}
+
+/// A sample that showed the target through this exact Dock window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DockEvidence {
+    window: DockWindow,
+    exemption: DockExemption,
+    returned_at: Instant,
+}
+
 impl DockWindow {
     fn current(witness: &DockOverlayWitness) -> Option<Self> {
-        witness.same_generation().then(|| Self {
+        witness.same_generation().then(|| Self::prepared(witness))
+    }
+
+    fn prepared(witness: &DockOverlayWitness) -> Self {
+        Self {
             pid: witness.dock_pid,
+            generation: witness.dock_generation,
             id: witness.window_id,
             bounds: Rect::from_frame(witness.window_rect),
-        })
+        }
     }
 
     fn is_sole_cover(self, windows: &[Window], displays: &[Rect], cover: &[usize]) -> bool {
@@ -52,13 +94,58 @@ impl DockWindow {
             && displays.contains(&self.bounds)
     }
 
-    fn exemption(self, sample: Option<(usize, usize)>) -> Option<DockExemption> {
+    fn exemption(self, sample: Option<DockPixels>) -> Option<DockExemption> {
         // A fully opaque raster is a real cover, not the Dock's transparent overlay.
         let (total, _) = sample.filter(|(total, nonzero)| nonzero < total)?;
         Some(DockExemption {
             window_id: self.id,
             sample_count: total,
         })
+    }
+
+    /// Sample this window once. `None` when the call has ended, the Dock
+    /// restarted before or during the sample, the sample failed, or no target
+    /// pixel is fully transparent.
+    fn sample_once(
+        self,
+        fence: &WitnessFence,
+        mut current_dock: impl FnMut() -> Option<DockWindow>,
+        sample: impl FnOnce() -> Option<DockSample>,
+    ) -> Option<DockEvidence> {
+        if !fence() || current_dock() != Some(self) {
+            return None;
+        }
+        let sample = sample()?;
+        if current_dock() != Some(self) {
+            return None;
+        }
+        Some(DockEvidence {
+            window: self,
+            exemption: self.exemption(Some(sample.pixels))?,
+            returned_at: sample.returned_at,
+        })
+    }
+}
+
+impl DockEvidence {
+    /// Sample the same Dock window again after the person's app is back. The
+    /// picture stands only if this sample shows the target too and returned
+    /// soon enough after the first.
+    fn renewed(
+        self,
+        fence: &WitnessFence,
+        current_dock: impl FnMut() -> Option<DockWindow>,
+        sample: impl FnOnce() -> Option<DockSample>,
+    ) -> VisibilityDecision {
+        self.window
+            .sample_once(fence, current_dock, sample)
+            .filter(|second| {
+                second
+                    .returned_at
+                    .saturating_duration_since(self.returned_at)
+                    <= DOCK_SAMPLES_APART
+            })
+            .map_or(COVERED, |_| VISIBLE)
     }
 }
 
@@ -88,56 +175,57 @@ impl FrontedWindowProof {
 }
 
 impl FrontedWindow {
+    /// Check the target in front before its pixels are requested. Quartz only
+    /// has to list the windows down to the target.
     fn observe_before(
         &self,
-        mut snapshot: impl FnMut(VisibilityScope) -> Option<Snapshot>,
-        mut current_dock: impl FnMut() -> Option<DockWindow>,
-        sample: impl FnOnce() -> Option<(usize, usize)>,
-    ) -> (VisibilityDecision, Option<DockExemption>, bool) {
-        let Some((windows, displays)) = snapshot(VisibilityScope::ThroughTarget) else {
-            return (UNKNOWN, None, false);
-        };
-        let mut attempted_witness = false;
-        let (verdict, exemption) =
-            self.sample_if_covered(&windows, &displays, current_dock(), || {
-                attempted_witness = true;
-                sample()
-            });
-        if exemption.is_none() {
-            return (verdict, None, attempted_witness);
-        }
-        // Focus or cover can change while ScreenCaptureKit samples the Dock
-        // window's alpha. Recheck before acquiring the target's pixels.
-        let verdict =
-            snapshot(VisibilityScope::ThroughTarget).map_or(UNKNOWN, |(windows, displays)| {
-                self.recheck_with_witness(&windows, &displays, current_dock(), exemption)
-            });
-        (verdict, exemption, false)
+        snapshot: impl FnOnce(VisibilityScope) -> Option<Snapshot>,
+        current_dock: impl FnOnce() -> Option<DockWindow>,
+        evidence: Option<DockEvidence>,
+    ) -> (VisibilityDecision, Option<DockExemption>) {
+        self.observe(
+            snapshot(VisibilityScope::ThroughTarget),
+            current_dock,
+            evidence,
+        )
     }
 
+    /// Check the target again after its pixels arrived. `evidence` is the
+    /// sample the check before the pixels relied on, or `None` if it needed
+    /// none: a Dock window that appeared since then is a real cover.
     fn observe_after(
         &self,
-        mut snapshot: impl FnMut(VisibilityScope) -> Option<Snapshot>,
-        mut current_dock: impl FnMut() -> Option<DockWindow>,
-        exemption: Option<DockExemption>,
-        sample: impl FnOnce() -> Option<(usize, usize)>,
+        snapshot: impl FnOnce(VisibilityScope) -> Option<Snapshot>,
+        current_dock: impl FnOnce() -> Option<DockWindow>,
+        evidence: Option<DockEvidence>,
     ) -> VisibilityDecision {
-        let Some((windows, displays)) = snapshot(VisibilityScope::AllOnScreen) else {
-            return UNKNOWN;
+        self.observe(
+            snapshot(VisibilityScope::AllOnScreen),
+            current_dock,
+            evidence,
+        )
+        .0
+    }
+
+    /// Compare one window list with the Dock sample taken before the target
+    /// came forward. Nothing is sampled here: the target is in front.
+    fn observe(
+        &self,
+        snapshot: Option<Snapshot>,
+        current_dock: impl FnOnce() -> Option<DockWindow>,
+        evidence: Option<DockEvidence>,
+    ) -> (VisibilityDecision, Option<DockExemption>) {
+        let Some((windows, displays)) = snapshot else {
+            return (UNKNOWN, None);
         };
-        // The same Dock surface can change alpha without changing the window
-        // list. Renew the witness only if that surface still covers the target.
-        let dock = current_dock()
-            .filter(|dock| exemption.is_some_and(|evidence| dock.id == evidence.window_id));
-        let (verdict, renewed) = self.sample_if_covered(&windows, &displays, dock, sample);
-        if renewed.is_none() {
-            return verdict;
+        let dock = current_dock();
+        let (verdict, sole_dock) = self.inspect(&windows, &displays, dock);
+        // Like other higher-layer covers, the Dock only blocks the picture if
+        // it covers the whole target, and the sample showed that it doesn't.
+        match evidence.filter(|evidence| sole_dock && dock == Some(evidence.window)) {
+            Some(evidence) => (VISIBLE, Some(evidence.exemption)),
+            None => (verdict, None),
         }
-        // Sampling waits on ScreenCaptureKit. Check focus and cover again before
-        // certifying the target pixels, just as after the pre-capture sample.
-        snapshot(VisibilityScope::ThroughTarget).map_or(UNKNOWN, |(windows, displays)| {
-            self.recheck_with_witness(&windows, &displays, current_dock(), renewed)
-        })
     }
 
     fn inspect(
@@ -155,43 +243,6 @@ impl FrontedWindow {
         let verdict = visibility_with_cover(self.pid, self.id, windows, displays, &mut cover);
         let sole_dock = dock.is_some_and(|dock| dock.is_sole_cover(windows, displays, &cover));
         (verdict, sole_dock)
-    }
-
-    fn sample_if_covered(
-        &self,
-        windows: &[Window],
-        displays: &[Rect],
-        dock: Option<DockWindow>,
-        sample: impl FnOnce() -> Option<(usize, usize)>,
-    ) -> (VisibilityDecision, Option<DockExemption>) {
-        let (verdict, sole_dock) = self.inspect(windows, displays, dock);
-        if let Some(dock) = dock.filter(|_| sole_dock) {
-            // Like other higher-layer covers, the Dock only blocks the picture
-            // if it covers the whole target. Require at least one zero-alpha pixel.
-            if let Some(exemption) = dock.exemption(sample()) {
-                return (VISIBLE, Some(exemption));
-            }
-        }
-        (verdict, None)
-    }
-
-    fn recheck_with_witness(
-        &self,
-        windows: &[Window],
-        displays: &[Rect],
-        dock: Option<DockWindow>,
-        evidence: Option<DockExemption>,
-    ) -> VisibilityDecision {
-        let (verdict, sole_dock) = self.inspect(windows, displays, dock);
-        if sole_dock
-            && dock
-                .zip(evidence)
-                .is_some_and(|(dock, exemption)| dock.id == exemption.window_id)
-        {
-            VISIBLE
-        } else {
-            verdict
-        }
     }
 }
 
@@ -257,12 +308,63 @@ impl From<DockPrepareFailure> for String {
     }
 }
 
+/// Where the checks read the window server and the Dock. Tests supply a script
+/// instead, so the rules run without a real Dock.
+trait Readings {
+    fn snapshot(&self, scope: VisibilityScope) -> Option<Snapshot>;
+    /// The prepared Dock window, while its Dock process is still running.
+    fn current_dock(&self) -> Option<DockWindow>;
+    fn sample_dock(&self, until: Instant, fence: &WitnessFence) -> Option<DockSample>;
+}
+
+struct LiveReadings {
+    pid: u32,
+    generation: u64,
+    window_id: u32,
+    dock: Option<DockOverlayWitness>,
+}
+
+impl Readings for LiveReadings {
+    fn snapshot(&self, scope: VisibilityScope) -> Option<Snapshot> {
+        #[cfg(feature = "desk-probe")]
+        let _step = crate::picture_probe_timing::Step::new(
+            crate::picture_probe_timing::token(self.window_id),
+            "visibility_snapshot_started",
+            "visibility_snapshot_returned",
+        );
+        if crate::process_start_time_micros(self.pid) != Some(self.generation) {
+            return None;
+        }
+        crate::window_image::fronted_visibility_snapshot(self.pid, self.window_id, scope)
+    }
+
+    fn current_dock(&self) -> Option<DockWindow> {
+        DockWindow::current(self.dock.as_ref()?)
+    }
+
+    fn sample_dock(&self, until: Instant, fence: &WitnessFence) -> Option<DockSample> {
+        let sample = self.dock.as_ref()?.sample(until, fence.clone()).ok()?;
+        Some(DockSample {
+            pixels: (sample.total, sample.nonzero),
+            returned_at: Instant::now(),
+        })
+    }
+}
+
 /// The exact target and optional single-window Dock witness prepared before any
 /// front request. Only the Dock witness reads alpha during visibility checks.
+///
+/// Used in this order: `sample_before_front`, then in front `check_before`,
+/// the pixels and `check_after`, and `sample_after_restore` once the person's
+/// app is back.
 pub struct PreparedFrontedVisibility {
     target: FrontedWindow,
     generation: u64,
-    dock: Option<DockOverlayWitness>,
+    /// The Dock window found over the target while preparing.
+    dock: Option<DockWindow>,
+    readings: Box<dyn Readings>,
+    evidence: Option<DockEvidence>,
+    /// Set once the check before the pixels relied on `evidence`.
     exemption: Option<DockExemption>,
 }
 
@@ -282,41 +384,29 @@ impl PreparedFrontedVisibility {
                 bounds: Rect::from_frame(frame),
             },
             generation,
-            dock,
+            dock: dock.as_ref().map(DockWindow::prepared),
+            readings: Box::new(LiveReadings {
+                pid,
+                generation,
+                window_id,
+                dock,
+            }),
+            evidence: None,
             exemption: None,
         })
     }
 
-    fn snapshot(&self, scope: VisibilityScope) -> Option<Snapshot> {
-        #[cfg(feature = "desk-probe")]
-        let _step = crate::picture_probe_timing::Step::new(
-            crate::picture_probe_timing::token(self.target.id),
-            "visibility_snapshot_started",
-            "visibility_snapshot_returned",
-        );
-        if crate::process_start_time_micros(self.target.pid) != Some(self.generation) {
-            return None;
-        }
-        crate::window_image::fronted_visibility_snapshot(self.target.pid, self.target.id, scope)
-    }
-
-    fn current_dock(&self) -> Option<DockWindow> {
-        DockWindow::current(self.dock.as_ref()?)
-    }
-
-    fn sample_dock(&self, until: Option<Instant>, fence: &WitnessFence) -> Option<(usize, usize)> {
-        let sample = self.dock.as_ref()?.sample(until?, fence.clone()).ok()?;
-        Some((sample.total, sample.nonzero))
-    }
-
-    pub fn check_before(
-        &mut self,
-        until: Option<Instant>,
-        fence: &WitnessFence,
-    ) -> (VisibilityDecision, Option<FrontedWindowProof>, bool) {
-        let (verdict, exemption, dock_witness_failed) = self.target.observe_before(
-            |scope| self.snapshot(scope),
-            || self.current_dock(),
+    /// The last step before the target is brought forward: sample the Dock
+    /// window over it. A target the Dock doesn't cover takes no sample. An
+    /// error means the target must not come forward for a picture, because the
+    /// picture could not be returned. `fence` closes when the call ends.
+    pub fn sample_before_front(&mut self, fence: &WitnessFence) -> Result<(), VisibilityDecision> {
+        let Some(dock) = self.dock else {
+            return Ok(());
+        };
+        self.evidence = dock.sample_once(
+            fence,
+            || self.readings.current_dock(),
             || {
                 #[cfg(feature = "desk-probe")]
                 let _step = crate::picture_probe_timing::Step::new(
@@ -324,8 +414,18 @@ impl PreparedFrontedVisibility {
                     "dock_witness_started",
                     "dock_witness_returned",
                 );
-                self.sample_dock(until, fence)
+                self.readings
+                    .sample_dock(Instant::now() + DOCK_SAMPLE_LIMIT, fence)
             },
+        );
+        self.evidence.map(drop).ok_or(COVERED)
+    }
+
+    pub fn check_before(&mut self) -> (VisibilityDecision, Option<FrontedWindowProof>) {
+        let (verdict, exemption) = self.target.observe_before(
+            |scope| self.readings.snapshot(scope),
+            || self.readings.current_dock(),
+            self.evidence,
         );
         self.exemption = exemption;
         let proof = (verdict.0 == WindowVisibility::FullyVisible).then_some(FrontedWindowProof {
@@ -334,10 +434,10 @@ impl PreparedFrontedVisibility {
             id: self.target.id,
             bounds: self.target.bounds,
         });
-        (verdict, proof, dock_witness_failed)
+        (verdict, proof)
     }
 
-    pub fn check_after(&self, until: Option<Instant>, fence: &WitnessFence) -> VisibilityDecision {
+    pub fn check_after(&self, fence: &WitnessFence) -> VisibilityDecision {
         #[cfg(feature = "desk-probe")]
         let _step = crate::picture_probe_timing::Step::new(
             crate::picture_probe_timing::token(self.target.id),
@@ -345,9 +445,23 @@ impl PreparedFrontedVisibility {
             "visibility_recheck_returned",
         );
         self.target.observe_after(
-            |scope| if fence() { self.snapshot(scope) } else { None },
-            || self.current_dock(),
-            self.exemption,
+            |scope| fence().then(|| self.readings.snapshot(scope)).flatten(),
+            || self.readings.current_dock(),
+            self.relied_on(),
+        )
+    }
+
+    /// Sample the same Dock window again once the person's app is back in
+    /// front. The pixels may only be returned if this answers `FullyVisible`.
+    /// No sample is taken if the check before the pixels didn't need the first
+    /// one. `fence` closes when the call ends or the screen locks.
+    pub fn sample_after_restore(&self, fence: &WitnessFence) -> VisibilityDecision {
+        let Some(first) = self.relied_on() else {
+            return VISIBLE;
+        };
+        first.renewed(
+            fence,
+            || self.readings.current_dock(),
             || {
                 #[cfg(feature = "desk-probe")]
                 let _step = crate::picture_probe_timing::Step::new(
@@ -355,13 +469,93 @@ impl PreparedFrontedVisibility {
                     "dock_post_witness_started",
                     "dock_post_witness_returned",
                 );
-                self.sample_dock(until, fence)
+                self.readings
+                    .sample_dock(Instant::now() + DOCK_SAMPLE_LIMIT, fence)
             },
         )
     }
 
+    /// The first sample, if the check before the pixels relied on it.
+    fn relied_on(&self) -> Option<DockEvidence> {
+        self.evidence.filter(|_| self.exemption.is_some())
+    }
+
     pub fn exemption(&self) -> Option<DockExemption> {
         self.exemption
+    }
+}
+
+/// Readings a test supplies in place of the window server and the Dock. The
+/// target is always the frontmost window.
+#[cfg(any(test, feature = "test-support"))]
+pub struct ScriptedVisibility {
+    pub pid: u32,
+    pub window_id: u32,
+    /// The Dock window found over the target while preparing.
+    pub dock: Option<u32>,
+    /// Called for each window list: the Dock window over the target then.
+    pub dock_in_list: Box<dyn Fn() -> Option<u32>>,
+    /// Called for each Dock sample: its pixels, how many are not fully
+    /// transparent, and when it returned.
+    pub sample: Box<dyn Fn() -> Option<(usize, usize, Instant)>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ScriptedVisibility {
+    const DOCK_PID: u32 = 1133;
+    const DISPLAY: [f64; 4] = [0.0, 0.0, 2560.0, 1440.0];
+    const TARGET: [f64; 4] = [309.0, 103.0, 656.0, 422.0];
+
+    pub fn prepared(self) -> PreparedFrontedVisibility {
+        PreparedFrontedVisibility {
+            target: FrontedWindow {
+                pid: self.pid,
+                id: self.window_id,
+                bounds: Rect::from_frame(Self::TARGET),
+            },
+            generation: 0,
+            dock: self.current_dock(),
+            readings: Box::new(self),
+            evidence: None,
+            exemption: None,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Readings for ScriptedVisibility {
+    fn snapshot(&self, _: VisibilityScope) -> Option<Snapshot> {
+        let window = |pid, id, layer, frame| Window {
+            cursor_picture: false,
+            id: Some(id),
+            pid: Some(pid),
+            bounds: Some(Rect::from_frame(frame)),
+            alpha: Some(1.0),
+            layer: Some(layer),
+        };
+        let dock = (self.dock_in_list)().map(|id| window(Self::DOCK_PID, id, 20, Self::DISPLAY));
+        let target = window(self.pid, self.window_id, 0, Self::TARGET);
+        Some((
+            dock.into_iter().chain([target]).collect(),
+            vec![Rect::from_frame(Self::DISPLAY)],
+        ))
+    }
+
+    fn current_dock(&self) -> Option<DockWindow> {
+        self.dock.map(|id| DockWindow {
+            pid: Self::DOCK_PID,
+            generation: 1,
+            id,
+            bounds: Rect::from_frame(Self::DISPLAY),
+        })
+    }
+
+    fn sample_dock(&self, _: Instant, _: &WitnessFence) -> Option<DockSample> {
+        let (total, nonzero, returned_at) = (self.sample)()?;
+        Some(DockSample {
+            pixels: (total, nonzero),
+            returned_at,
+        })
     }
 }
 
@@ -460,10 +654,11 @@ mod tests {
     const TARGET_WINDOW: u32 = 7207;
     const DOCK_WINDOW: u32 = 37;
     const PIXELS: usize = 276_832;
-    const COVERED: VisibilityDecision = (
-        WindowVisibility::Covered,
-        VisibilityRule::HigherLayerUnionCoverage,
-    );
+
+    const EXEMPTION: Option<DockExemption> = Some(DockExemption {
+        window_id: DOCK_WINDOW,
+        sample_count: PIXELS,
+    });
 
     struct RecordedWindowList {
         target: FrontedWindow,
@@ -499,28 +694,43 @@ mod tests {
         fn prepared_dock(&self) -> Option<DockWindow> {
             is_dock_bundle(self.dock_bundle).then_some(DockWindow {
                 pid: DOCK,
+                generation: 1,
                 id: DOCK_WINDOW,
                 bounds: self.display,
             })
         }
 
-        fn before(&self) -> (VisibilityDecision, Option<DockExemption>) {
-            self.target.sample_if_covered(
-                &self.windows,
-                &[self.display],
-                self.prepared_dock(),
+        /// The sample taken before the target comes forward.
+        fn first_sample(&self) -> Option<DockEvidence> {
+            self.prepared_dock()?.sample_once(
+                &open(),
+                || self.prepared_dock(),
                 || {
                     self.sample_calls.set(self.sample_calls.get() + 1);
-                    Some((PIXELS, self.nonzero_samples))
+                    sample_of(PIXELS, self.nonzero_samples)
                 },
             )
         }
 
-        fn recheck_with_witness(&self, evidence: Option<DockExemption>) -> VisibilityDecision {
-            self.target.recheck_with_witness(
-                &self.windows,
-                &[self.display],
-                self.prepared_dock(),
+        fn before(&self) -> (VisibilityDecision, Option<DockExemption>) {
+            self.before_with(self.first_sample())
+        }
+
+        fn before_with(
+            &self,
+            evidence: Option<DockEvidence>,
+        ) -> (VisibilityDecision, Option<DockExemption>) {
+            self.target.observe_before(
+                |scope| Some(self.snapshot(scope)),
+                || self.prepared_dock(),
+                evidence,
+            )
+        }
+
+        fn after(&self, evidence: Option<DockEvidence>) -> VisibilityDecision {
+            self.target.observe_after(
+                |scope| Some(self.snapshot(scope)),
+                || self.prepared_dock(),
                 evidence,
             )
         }
@@ -538,17 +748,39 @@ mod tests {
             );
         }
 
-        fn snapshot(mut self, scope: VisibilityScope) -> Snapshot {
+        fn snapshot(&self, scope: VisibilityScope) -> Snapshot {
+            let mut windows: Vec<_> = self.windows.iter().map(copy).collect();
             if scope == VisibilityScope::ThroughTarget {
-                let target = self
-                    .windows
+                let target = windows
                     .iter()
                     .position(|window| window.id == Some(TARGET_WINDOW))
                     .unwrap();
-                self.windows.truncate(target + 1);
+                windows.truncate(target + 1);
             }
-            (self.windows, vec![self.display])
+            (windows, vec![self.display])
         }
+    }
+
+    fn copy(window: &Window) -> Window {
+        Window {
+            cursor_picture: window.cursor_picture,
+            id: window.id,
+            pid: window.pid,
+            bounds: window.bounds,
+            alpha: window.alpha,
+            layer: window.layer,
+        }
+    }
+
+    fn open() -> WitnessFence {
+        std::sync::Arc::new(|| true)
+    }
+
+    fn sample_of(total: usize, nonzero: usize) -> Option<DockSample> {
+        Some(DockSample {
+            pixels: (total, nonzero),
+            returned_at: Instant::now(),
+        })
     }
 
     fn entry(pid: u32, id: u32, layer: i64, bounds: Rect) -> Window {
@@ -564,13 +796,11 @@ mod tests {
 
     fn exact_match_control() {
         let windows = RecordedWindowList::textedit_with_dock_overlay();
-        let evidence = Some(DockExemption {
-            window_id: DOCK_WINDOW,
-            sample_count: PIXELS,
-        });
-        assert_eq!(windows.before(), (VISIBLE, evidence));
+        let evidence = windows.first_sample();
         assert_eq!(windows.sample_calls.get(), 1);
-        assert_eq!(windows.recheck_with_witness(evidence), VISIBLE);
+        assert_eq!(windows.before_with(evidence), (VISIBLE, EXEMPTION));
+        assert_eq!(windows.after(evidence), VISIBLE);
+        assert_eq!(windows.sample_calls.get(), 1, "neither check samples");
     }
 
     #[test]
@@ -592,7 +822,6 @@ mod tests {
         let mut windows = RecordedWindowList::textedit_with_dock_overlay();
         windows.windows[0].layer = Some(21);
         assert_eq!(windows.before(), (COVERED, None));
-        assert_eq!(windows.sample_calls.get(), 0);
         exact_match_control();
     }
 
@@ -601,7 +830,6 @@ mod tests {
         let mut windows = RecordedWindowList::textedit_with_dock_overlay();
         windows.windows[0].bounds.as_mut().unwrap().width += 1.0;
         assert_eq!(windows.before(), (COVERED, None));
-        assert_eq!(windows.sample_calls.get(), 0);
         exact_match_control();
     }
 
@@ -613,7 +841,6 @@ mod tests {
             entry(69_489, 10, 1, Rect::from_frame([350.0, 150.0, 100.0, 50.0])),
         );
         assert_eq!(windows.before(), (COVERED, None));
-        assert_eq!(windows.sample_calls.get(), 0);
         exact_match_control();
     }
 
@@ -621,13 +848,9 @@ mod tests {
     fn dock_exemption_accepts_a_partly_opaque_sample() {
         let mut windows = RecordedWindowList::textedit_with_dock_overlay();
         windows.nonzero_samples = 656 * 5; // A five-pixel Dock strip across the target.
-        let evidence = Some(DockExemption {
-            window_id: DOCK_WINDOW,
-            sample_count: PIXELS,
-        });
-        assert_eq!(windows.before(), (VISIBLE, evidence));
+        assert_eq!(windows.before(), (VISIBLE, EXEMPTION));
         assert_eq!(windows.sample_calls.get(), 1);
-        assert_eq!(windows.recheck_with_witness(evidence), VISIBLE);
+        assert_eq!(windows.after(windows.first_sample()), VISIBLE);
     }
 
     #[test]
@@ -641,15 +864,12 @@ mod tests {
     #[test]
     fn dock_exemption_refuses_an_empty_sample() {
         let windows = RecordedWindowList::textedit_with_dock_overlay();
-        assert_eq!(
-            windows.target.sample_if_covered(
-                &windows.windows,
-                &[windows.display],
-                windows.prepared_dock(),
-                || Some((0, 0)),
-            ),
-            (COVERED, None)
-        );
+        let dock = windows.prepared_dock();
+        let empty = dock
+            .unwrap()
+            .sample_once(&open(), || dock, || sample_of(0, 0));
+        assert_eq!(empty, None);
+        assert_eq!(windows.before_with(empty), (COVERED, None));
     }
 
     #[test]
@@ -657,18 +877,16 @@ mod tests {
         let mut windows = RecordedWindowList::textedit_with_dock_overlay();
         windows.lose_front();
         assert_eq!(windows.before(), (UNKNOWN, None));
-        assert_eq!(windows.sample_calls.get(), 0);
         exact_match_control();
     }
 
     #[test]
     fn dock_exemption_refuses_when_the_target_loses_front_after_capture() {
         let mut windows = RecordedWindowList::textedit_with_dock_overlay();
-        let (state, evidence) = windows.before();
-        assert_eq!(state, VISIBLE);
-        assert!(evidence.is_some());
+        let evidence = windows.first_sample();
+        assert_eq!(windows.before_with(evidence), (VISIBLE, EXEMPTION));
         windows.lose_front();
-        assert_eq!(windows.recheck_with_witness(evidence), UNKNOWN);
+        assert_eq!(windows.after(evidence), UNKNOWN);
     }
 
     #[test]
@@ -706,165 +924,236 @@ mod tests {
         }
     }
 
+    /// The Dock window in front must be the one the first sample was about.
     #[test]
-    fn failed_dock_witness_keeps_the_same_covered_verdict() {
-        let scene = RecordedWindowList::textedit_with_dock_overlay();
-        let snapshot =
-            |scope| Some(RecordedWindowList::textedit_with_dock_overlay().snapshot(scope));
-        for failed_sample in [None, Some((0, 0)), Some((PIXELS, PIXELS))] {
+    fn dock_exemption_refuses_a_dock_window_other_than_the_sampled_one() {
+        let sampled = RecordedWindowList::textedit_with_dock_overlay();
+        let evidence = sampled.first_sample();
+        let dock = sampled.prepared_dock().unwrap();
+        let replaced = DockWindow { id: 38, ..dock };
+        let resized = DockWindow {
+            bounds: Rect::from_frame([0.0, 0.0, 1920.0, 1080.0]),
+            ..dock
+        };
+        let restarted = DockWindow {
+            generation: dock.generation + 1,
+            ..dock
+        };
+        // The Dock window in the list, and the current Dock as read then.
+        for (difference, listed, current) in [
+            ("id", replaced, Some(dock)),
+            ("id", replaced, Some(replaced)),
+            ("bounds", resized, Some(dock)),
+            ("bounds", resized, Some(resized)),
+            ("generation", dock, Some(restarted)),
+            ("no Dock process", dock, None),
+        ] {
+            let mut live = RecordedWindowList::textedit_with_dock_overlay();
+            live.windows[0] = entry(listed.pid, listed.id, 20, listed.bounds);
+            live.display = listed.bounds;
+            let snapshot = |scope| Some(live.snapshot(scope));
             assert_eq!(
-                scene
-                    .target
-                    .observe_before(snapshot, || scene.prepared_dock(), || failed_sample),
-                (COVERED, None, true)
+                live.target.observe_before(snapshot, || current, evidence),
+                (COVERED, None),
+                "{difference}"
+            );
+            assert_eq!(
+                live.target.observe_after(snapshot, || current, evidence),
+                COVERED,
+                "{difference}"
             );
         }
+        exact_match_control();
+    }
+
+    #[test]
+    fn a_dock_cover_that_was_not_there_before_the_front_is_a_real_cover() {
+        let scene = RecordedWindowList::textedit_with_dock_overlay();
+        assert_eq!(scene.before_with(None), (COVERED, None));
+
+        // It wasn't over the target when the pixels were requested either, so
+        // that check didn't rely on the first sample.
+        let dock_in_list = std::rc::Rc::new(Cell::new(None));
+        let mut picture = scripted(Some(DOCK_WINDOW), dock_in_list.clone(), vec![(1, 0, 0)]);
+        assert_eq!(picture.sample_before_front(&open()), Ok(()));
+        assert_eq!(picture.check_before().0, VISIBLE);
+        dock_in_list.set(Some(DOCK_WINDOW));
+        assert_eq!(picture.check_after(&open()), COVERED);
+    }
+
+    type DockInList = std::rc::Rc<Cell<Option<u32>>>;
+
+    /// Each sample is its pixels, how many are not fully transparent, and the
+    /// milliseconds after the first at which it returned. A sample beyond the
+    /// list fails the test.
+    fn scripted(
+        dock: Option<u32>,
+        dock_in_list: DockInList,
+        samples: Vec<(usize, usize, u64)>,
+    ) -> PreparedFrontedVisibility {
+        let started = Instant::now();
+        let samples = std::cell::RefCell::new(samples.into_iter());
+        ScriptedVisibility {
+            pid: TARGET,
+            window_id: TARGET_WINDOW,
+            dock,
+            dock_in_list: Box::new(move || dock_in_list.get()),
+            sample: Box::new(move || {
+                let (total, nonzero, after_ms) =
+                    samples.borrow_mut().next().expect("no sample is due");
+                // An empty sample stands for one that failed.
+                (total != 0).then(|| (total, nonzero, started + Duration::from_millis(after_ms)))
+            }),
+        }
+        .prepared()
+    }
+
+    fn covered_by_dock(samples: Vec<(usize, usize, u64)>) -> PreparedFrontedVisibility {
+        scripted(
+            Some(DOCK_WINDOW),
+            std::rc::Rc::new(Cell::new(Some(DOCK_WINDOW))),
+            samples,
+        )
+    }
+
+    #[test]
+    fn a_first_sample_that_shows_nothing_keeps_the_target_back() {
+        for failed in [(0, 0, 0), (PIXELS, PIXELS, 0)] {
+            let mut picture = covered_by_dock(vec![failed]);
+            assert_eq!(picture.sample_before_front(&open()), Err(COVERED));
+            // Even if the caller went on, no proof allows a pixel request.
+            let (verdict, proof) = picture.check_before();
+            assert_eq!(verdict, COVERED);
+            assert!(proof.is_none());
+        }
+        let ended: WitnessFence = std::sync::Arc::new(|| false);
         assert_eq!(
-            scene
-                .target
-                .observe_before(snapshot, || None, || panic!("no matching Dock")),
-            (COVERED, None, false)
+            covered_by_dock(Vec::new()).sample_before_front(&ended),
+            Err(COVERED),
+            "an ended call takes no sample"
         );
     }
 
     #[test]
-    fn dock_picture_is_withheld_if_the_same_overlay_becomes_opaque() {
-        assert_eq!(
-            picture_after_dock_samples(Some((PIXELS, PIXELS))),
-            (COVERED, 1)
+    fn a_dock_that_restarts_during_a_sample_gives_no_evidence() {
+        let dock = RecordedWindowList::textedit_with_dock_overlay()
+            .prepared_dock()
+            .unwrap();
+        let restarted = Cell::new(false);
+        let evidence = dock.sample_once(
+            &open(),
+            || (!restarted.get()).then_some(dock),
+            || {
+                restarted.set(true);
+                sample_of(PIXELS, 0)
+            },
         );
+        assert_eq!(evidence, None);
+    }
+
+    /// The verdict after the restore, with both checks in front passed.
+    fn after_restore(second: (usize, usize, u64)) -> VisibilityDecision {
+        let mut picture = covered_by_dock(vec![(PIXELS, 0, 0), second]);
+        assert_eq!(picture.sample_before_front(&open()), Ok(()));
+        let (verdict, proof) = picture.check_before();
+        assert_eq!(verdict, VISIBLE);
+        assert!(proof.is_some());
+        assert_eq!(picture.exemption(), EXEMPTION);
+        assert_eq!(picture.check_after(&open()), VISIBLE);
+        picture.sample_after_restore(&open())
     }
 
     #[test]
     fn dock_picture_is_allowed_if_both_witnesses_show_exposure() {
-        assert_eq!(picture_after_dock_samples(Some((PIXELS, 0))), (VISIBLE, 1));
+        assert_eq!(after_restore((PIXELS, 0, 300)), VISIBLE);
+    }
+
+    #[test]
+    fn dock_picture_is_withheld_if_the_same_overlay_becomes_opaque() {
+        assert_eq!(after_restore((PIXELS, PIXELS, 300)), COVERED);
     }
 
     #[test]
     fn dock_picture_is_withheld_without_a_usable_second_witness() {
-        for sample in [None, Some((0, 0))] {
-            assert_eq!(picture_after_dock_samples(sample), (COVERED, 1));
+        assert_eq!(after_restore((0, 0, 300)), COVERED);
+    }
+
+    #[test]
+    fn dock_picture_is_withheld_if_the_witnesses_are_too_far_apart() {
+        assert_eq!(after_restore((PIXELS, 0, 1_500)), VISIBLE);
+        assert_eq!(after_restore((PIXELS, 0, 1_501)), COVERED);
+    }
+
+    #[test]
+    fn an_ended_call_takes_no_second_sample_and_gets_no_picture() {
+        let mut picture = covered_by_dock(vec![(PIXELS, 0, 0)]);
+        assert_eq!(picture.sample_before_front(&open()), Ok(()));
+        assert_eq!(picture.check_before().0, VISIBLE);
+        assert_eq!(picture.check_after(&open()), VISIBLE);
+        let ended: WitnessFence = std::sync::Arc::new(|| false);
+        assert_eq!(picture.sample_after_restore(&ended), COVERED);
+    }
+
+    /// The first check relied on the first sample, so the second is due even
+    /// if the Dock window has left the list by the time the pixels arrived.
+    #[test]
+    fn dock_picture_still_needs_the_second_witness_when_the_overlay_leaves() {
+        for (nonzero, expected) in [(0, VISIBLE), (PIXELS, COVERED)] {
+            let dock_in_list = std::rc::Rc::new(Cell::new(Some(DOCK_WINDOW)));
+            let mut picture = scripted(
+                Some(DOCK_WINDOW),
+                dock_in_list.clone(),
+                vec![(PIXELS, 0, 0), (PIXELS, nonzero, 300)],
+            );
+            assert_eq!(picture.sample_before_front(&open()), Ok(()));
+            assert_eq!(picture.check_before().0, VISIBLE);
+            dock_in_list.set(None);
+            assert_eq!(picture.check_after(&open()), VISIBLE);
+            assert_eq!(picture.sample_after_restore(&open()), expected);
         }
     }
 
-    fn picture_after_dock_samples(
-        after_sample: Option<(usize, usize)>,
-    ) -> (VisibilityDecision, usize) {
-        let scene = RecordedWindowList::textedit_with_dock_overlay();
-        // Every list contains the same Dock and target; only pixel alpha changes.
-        let snapshot =
-            |scope| Some(RecordedWindowList::textedit_with_dock_overlay().snapshot(scope));
-        let (before, evidence, failed) =
-            scene
-                .target
-                .observe_before(snapshot, || scene.prepared_dock(), || Some((PIXELS, 0)));
-        assert_eq!(before, VISIBLE);
-        assert!(evidence.is_some());
-        assert!(!failed);
-
-        let after_calls = Cell::new(0);
-        let after = scene.target.observe_after(
-            snapshot,
-            || scene.prepared_dock(),
-            evidence,
-            || {
-                after_calls.set(after_calls.get() + 1);
-                after_sample
-            },
-        );
-        (after, after_calls.get())
-    }
-
     #[test]
-    fn dock_picture_does_not_resample_when_the_overlay_no_longer_covers() {
-        let scene = RecordedWindowList::textedit_with_dock_overlay();
-        let (before, evidence) = scene.before();
-        assert_eq!(before, VISIBLE);
-        assert!(evidence.is_some());
-
-        assert_eq!(
-            scene.target.observe_after(
-                |scope| {
-                    let mut live = RecordedWindowList::textedit_with_dock_overlay();
-                    live.windows.remove(0);
-                    Some(live.snapshot(scope))
-                },
-                || scene.prepared_dock(),
-                evidence,
-                || panic!("the target is already visible without the Dock exemption"),
-            ),
-            VISIBLE,
-        );
-    }
-
-    #[test]
-    fn dock_picture_is_withheld_if_focus_leaves_during_the_second_witness() {
-        let scene = RecordedWindowList::textedit_with_dock_overlay();
-        let (before, evidence) = scene.before();
-        assert_eq!(before, VISIBLE);
-        assert!(evidence.is_some());
-
-        let lost_front = Cell::new(false);
-        assert_eq!(
-            scene.target.observe_after(
-                |scope| {
-                    let mut live = RecordedWindowList::textedit_with_dock_overlay();
-                    if lost_front.get() {
-                        live.lose_front();
-                    }
-                    Some(live.snapshot(scope))
-                },
-                || scene.prepared_dock(),
-                evidence,
-                || {
-                    lost_front.set(true);
-                    Some((PIXELS, 0))
-                },
-            ),
-            UNKNOWN,
-        );
+    fn a_target_without_a_dock_cover_is_never_sampled() {
+        let mut picture = scripted(None, DockInList::default(), Vec::new());
+        assert_eq!(picture.sample_before_front(&open()), Ok(()));
+        let (verdict, proof) = picture.check_before();
+        assert_eq!(verdict, VISIBLE);
+        assert!(proof.is_some());
+        assert_eq!(picture.exemption(), None);
+        assert_eq!(picture.check_after(&open()), VISIBLE);
+        assert_eq!(picture.sample_after_restore(&open()), VISIBLE);
     }
 
     #[test]
     fn picture_only_reads_the_full_list_after_capture() {
         use VisibilityScope::{AllOnScreen, ThroughTarget};
 
-        let scene = RecordedWindowList::textedit_with_dock_overlay();
-        let pixels_arrived = Cell::new(false);
+        let mut scene = RecordedWindowList::textedit_with_dock_overlay();
+        let evidence = scene.first_sample();
         let reads = std::cell::RefCell::new(Vec::new());
-        let snapshot = |scope| {
-            reads.borrow_mut().push((pixels_arrived.get(), scope));
-            let mut live = RecordedWindowList::textedit_with_dock_overlay();
-            if pixels_arrived.get() {
-                live.lose_front();
-            }
-            Some(live.snapshot(scope))
-        };
-        let (before, evidence, dock_witness_failed) =
-            scene
-                .target
-                .observe_before(snapshot, || scene.prepared_dock(), || Some((PIXELS, 0)));
-        assert_eq!(before, VISIBLE);
-        assert!(evidence.is_some());
-        assert!(!dock_witness_failed);
-        pixels_arrived.set(true);
+        let before = scene.target.observe_before(
+            |scope| {
+                reads.borrow_mut().push(scope);
+                Some(scene.snapshot(scope))
+            },
+            || scene.prepared_dock(),
+            evidence,
+        );
+        assert_eq!(before, (VISIBLE, EXEMPTION));
+        scene.lose_front();
         assert_eq!(
             scene.target.observe_after(
-                snapshot,
+                |scope| {
+                    reads.borrow_mut().push(scope);
+                    Some(scene.snapshot(scope))
+                },
                 || scene.prepared_dock(),
                 evidence,
-                || { panic!("a Dock sample cannot certify a target that lost focus") }
             ),
             UNKNOWN,
             "focus lost after pixels arrived must withhold the image",
         );
-        assert_eq!(
-            reads.into_inner(),
-            [
-                (false, ThroughTarget),
-                (false, ThroughTarget),
-                (true, AllOnScreen)
-            ],
-        );
+        assert_eq!(reads.into_inner(), [ThroughTarget, AllOnScreen]);
     }
 }

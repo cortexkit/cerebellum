@@ -7810,7 +7810,7 @@ mod tests {
         assert_eq!(
             result,
             Err(ClickDriveError::Intercepted(
-                json!({"hit_backend_node_id":99,"hit_role":"banner","hit_name":"Sticky header","hit_inside_target":false})
+                json!({"hit_backend_node_id":99,"hit_role":"banner","hit_name":null,"hit_inside_target":false})
             ))
         );
         assert!(input_events.is_empty());

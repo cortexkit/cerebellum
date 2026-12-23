@@ -603,9 +603,18 @@ async fn a_grant_withdrawn_while_the_message_is_built_stops_the_next_write() {
             (SetSubject, vec![Accounts, Make, SetSender, SetSubject]),
             // Once the signature is in the person's list, it is also deleted.
             (ListSignatures, built()[..7].to_vec()),
-            (MakeSignature, [&built()[..8], &[DeleteSignature]].concat()),
-            (ReadSignature, [&built()[..9], &[DeleteSignature]].concat()),
-            (SetSignature, [&built()[..10], &[DeleteSignature]].concat()),
+            (
+                MakeSignature,
+                [&built()[..8], &[DeleteSignature, ListAgain]].concat(),
+            ),
+            (
+                ReadSignature,
+                [&built()[..9], &[DeleteSignature, ListAgain]].concat(),
+            ),
+            (
+                SetSignature,
+                [&built()[..10], &[DeleteSignature, ListAgain]].concat(),
+            ),
         ] {
             let mut fake = Fake::default();
             let mut f = rig_for(&fake, false);
@@ -699,7 +708,7 @@ async fn confirmed_allow_withdrawal_prevents_issue_but_never_recalls_an_issued_s
             "sent"
         } else {
             assert_eq!(reply, left(json!({"outcome":"withdrawn"})));
-            assert_eq!(fake.events().last(), Some(&(FinalReadBack, Some(0))));
+            assert_eq!(fake.events().last(), Some(&(FinalSignature, Some(0))));
             "withdrawn"
         };
         writes(&fake, usize::from(after_issue));
@@ -736,7 +745,7 @@ async fn revoke_mail_ability(f: &Fixture, agent: &str, channel: u16) {
     );
 }
 
-async fn withdraw_mail_ability(f: &Fixture, agent: &str, channel: u16) -> Value {
+pub(super) async fn withdraw_mail_ability(f: &Fixture, agent: &str, channel: u16) -> Value {
     let params = json!({"agent_id": agent, "ability": MAIL_DRAFTS});
     let reply = settings_call(f, channel, "ability_access.revoke", params).await;
     assert!(f
@@ -925,7 +934,7 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
                 assert_eq!(reply["outcome"], "withdrawn");
                 assert_eq!(reply["residual_message"], true);
                 assert_eq!(snapshot(&f, "mail-issue").state, CallState::Unknown);
-                assert_eq!(fake.events().last(), Some(&(FinalReadBack, Some(0))));
+                assert_eq!(fake.events().last(), Some(&(FinalSignature, Some(0))));
                 assert!(!steps.contains(&Id));
                 "withdrawn"
             };

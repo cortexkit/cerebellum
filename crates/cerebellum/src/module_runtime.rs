@@ -178,6 +178,10 @@ pub(super) async fn run(
         let planes = prepared.planes.clone();
         planes.permission_setup.connect(&writer, &ack);
         *ready_slot = Some(prepared);
+        #[cfg(all(target_os = "macos", app_commands_reviewed, not(test)))]
+        if real_module {
+            crate::ability_use::host_command::mail::remove_leftovers_at_start(&planes);
+        }
         #[cfg(not(test))]
         let bus = real_module.then(|| Arc::new(shared_bus::SharedBus::new(&config)));
         #[cfg(not(test))]

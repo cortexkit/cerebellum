@@ -6,6 +6,8 @@ use crate::browser::keys::Key;
 pub(super) const NATIVE_SELECT_METHOD: &str = "Extension.chooseNativeOption";
 const TYPING_BATCH_LIMIT: usize = 255; // One slot in the 256-command plan is for focus emulation.
 
+pub(super) type Destinations = [Option<String>; 2];
+
 fn typing_command_width(command: &Value) -> usize {
     if command["method"] != "Input.dispatchKeyEvent" {
         return 0;
@@ -443,11 +445,8 @@ async fn input_inner(
             .cloned()
     });
     let sign_in_control = !keyboard && role_name.as_ref().is_some_and(prompts::sign_in_control);
-    let click_destination = (!keyboard)
-        .then(|| {
-            crate::browser::navigation::click_destination(dom_object, &classification, &frame.url)
-        })
-        .flatten();
+    let destinations_before = destinations(context, dom_object, &classification, &frame.url);
+    let click_destination = destinations_before[0].clone().filter(|_| !keyboard);
     let native_option = action == "click"
         && crate::browser::navigation::native_select::target_from_capture(
             dom_object,
@@ -643,7 +642,7 @@ async fn input_inner(
                 &snapshot,
                 &frame,
                 &identity,
-                &mut classification,
+                (&mut classification, &destinations_before),
                 InputCheck::PreDispatch,
             )
             .await?;
@@ -744,7 +743,7 @@ async fn input_inner(
             &frame,
             &classification,
             role_name,
-            click_destination.as_deref(),
+            destinations_before.clone(),
         ),
         allowed: !native_option,
         used: false,
@@ -888,7 +887,7 @@ async fn input_inner(
             &snapshot,
             &frame,
             &identity,
-            &mut classification,
+            (&mut classification, &destinations_before),
             if just_focused {
                 InputCheck::PostFocus
             } else if dispatched {
@@ -922,7 +921,7 @@ async fn input_inner(
                 &snapshot,
                 &frame,
                 &identity,
-                &mut classification,
+                (&mut classification, &destinations_before),
                 InputCheck::PostFocus,
             )
             .await
@@ -996,7 +995,7 @@ async fn input_inner(
                     &snapshot,
                     &frame,
                     &identity,
-                    &mut classification,
+                    (&mut classification, &destinations_before),
                     InputCheck::PreInsertion,
                 )
                 .await
@@ -1319,6 +1318,32 @@ async fn input_inner(
         }
     }
     Ok(reply)
+}
+
+/// The full addresses this action can open: of the link or form it is for, and
+/// for Enter in a field also of the form that Enter submits.
+pub(super) fn destinations(
+    context: &Context<'_>,
+    dom: &serde_json::Map<String, Value>,
+    record: &NonTypeClassificationRecord,
+    url: &str,
+) -> Destinations {
+    let address = |record| crate::browser::navigation::click_destination(dom, record, url);
+    match context.key {
+        None if context.action == "type" => [None, None],
+        None => [address(record), None],
+        Some(Key::Enter) => {
+            let submit = record
+                .implicit_submit
+                .as_ref()
+                .and_then(|submit| submit.as_ref().ok());
+            [
+                address(record),
+                submit.and_then(|submit| address(&submit.activation)),
+            ]
+        }
+        Some(_) => [None, None],
+    }
 }
 
 fn download_url_matches(declared: &str, observed: &str) -> bool {
