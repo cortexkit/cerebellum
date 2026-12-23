@@ -16,7 +16,7 @@ pub(super) const STAGE: &str = "navigate";
 
 /// How long a browser whose page load ran out of time gets to answer one small
 /// question. A healthy browser answers it at once, whatever the page does.
-const ANSWER_CHECK_MS: u64 = 5_000;
+pub(super) const ANSWER_CHECK_MS: u64 = 5_000;
 
 /// One of Chrome's own network error names, such as
 /// `net::ERR_NAME_NOT_RESOLVED`. Holding only that shape keeps any other text
@@ -27,7 +27,7 @@ pub struct NetError(String);
 impl NetError {
     const PREFIX: &'static str = "net::";
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(super) fn parse(text: &str) -> Option<Self> {
         let name = text.strip_prefix(Self::PREFIX)?;
         let known_shape = name.starts_with("ERR_")
             && name.len() <= 64
@@ -40,6 +40,12 @@ impl NetError {
     /// The name without the `net::` prefix.
     fn name(&self) -> &str {
         &self.0
+    }
+}
+
+impl std::fmt::Display for NetError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}{}", Self::PREFIX, self.0)
     }
 }
 
@@ -115,18 +121,19 @@ pub(super) fn open_sign_in_page(
 const CHECK_ADDRESS: &str = "Check login_url before you capture again, because each try asks the person. If it's right, the site may be down: tell the person.";
 const TRY_LATER: &str = "Try again later, because each try asks the person and the site or the network may be slow now. If it fails again, check login_url and tell the person.";
 const OFFLINE: &str = "This computer has no network connection. Tell the person, and capture again only once it's back.";
-const BROWSER_FAILED: &str = "Capture once more. If that fails too, stop and tell the person.";
+/// The remedy for a failure another try may not meet, and nothing else is
+/// known to help.
+pub(super) const ONCE_MORE: &str =
+    "Capture once more. If that fails too, stop and tell the person.";
 
 impl CaptureNavigateError {
     /// The refusal's `stage`, `message` and `remedy`. `host` is the sign-in
     /// page's host alone, never its address.
     pub(super) fn refusal(&self, host: &str) -> Value {
         let message = match self {
-            Self::PageFailed(Some(error)) => format!(
-                "The sign-in page on {host} didn't load: {}{}.",
-                NetError::PREFIX,
-                error.name()
-            ),
+            Self::PageFailed(Some(error)) => {
+                format!("The sign-in page on {host} didn't load: {error}.")
+            }
             Self::PageFailed(None) => format!("The sign-in page on {host} didn't load."),
             Self::NoAnswer => {
                 format!("The sign-in page on {host} didn't load: it didn't answer in time.")
@@ -165,7 +172,7 @@ impl CaptureNavigateError {
             Self::PageFailed(None) => CHECK_ADDRESS,
             Self::NoAnswer => TRY_LATER,
             Self::BrowserNotReady | Self::BrowserEnded | Self::BrowserHung | Self::StepFailed => {
-                BROWSER_FAILED
+                ONCE_MORE
             }
         }
     }

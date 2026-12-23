@@ -1,6 +1,6 @@
 use super::*;
 use crate::user_browser_bridge::admission::{PeerEvidence, WINDOWS_HELLO_LIMIT};
-use crate::user_browser_bridge::session::{read_frame, write_frame};
+use crate::user_browser_bridge::session::{read_contract, read_frame, write_frame};
 use crate::user_browser_bridge::withdrawal::Withdrawal;
 use cerebellum_bridge_protocol::{
     AttestationV1, Frame, PlatformParentAttestation, WindowsProcess, EXTENSION_ORIGIN,
@@ -346,6 +346,7 @@ async fn named_pipe_uses_common_frame_admission_and_session_shutdown() {
         panic!("valid fixture hello did not start a session");
     };
     assert_eq!(bridge.connected_epoch(), Some(epoch));
+    read_contract(&mut client, epoch).await;
     assert!(timeout(Duration::from_millis(30), client.read_u8())
         .await
         .is_err());

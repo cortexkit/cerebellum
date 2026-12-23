@@ -33,7 +33,7 @@ fn macos_legacy_hello_matches_pre_change_framed_bytes() {
         }
         .into(),
     );
-    let wire = b"\x00\x00\x00\xc2{\"type\":\"host_hello\",\"protocol\":1,\"extension_origin\":\"chrome-extension://bfmlflnlaflnibiellpjjifdbcifciei/\",\"parent\":{\"team_id\":\"EQHXZ8M8AV\",\"probe_cdhash\":null,\"pid\":12,\"start_time_micros\":34}}";
+    let wire = b"\x00\x00\x00\xc2{\"type\":\"host_hello\",\"protocol\":1,\"extension_origin\":\"chrome-extension://ffbopfgglnaaeofdlccenjbaclhhfemi/\",\"parent\":{\"team_id\":\"EQHXZ8M8AV\",\"probe_cdhash\":null,\"pid\":12,\"start_time_micros\":34}}";
     assert_eq!(encode(&frame).unwrap(), wire);
     assert_eq!(read_frame(&mut wire.as_slice()).unwrap(), frame);
 }

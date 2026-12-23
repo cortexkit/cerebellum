@@ -7,6 +7,12 @@ use super::{AddError, Effect, Error, Store};
 use crate::mail_handoffs::Drain;
 
 impl Store {
+    /// Save nothing for the agents in this set, which the caller can add to.
+    pub(crate) fn with_ended_agents(mut self, ended: crate::deleted_fonso::EndedAgents) -> Self {
+        self.state.get_mut().ended = ended;
+        self
+    }
+
     /// Every agent that the rule file names.
     pub(crate) async fn agents_with_rules(&self) -> Result<BTreeSet<String>, Error> {
         Ok(self
@@ -22,7 +28,7 @@ impl Store {
     pub(crate) async fn remove_agent(&self, agent: &str) -> Result<(usize, Drain), Error> {
         let mut state = self.state.lock().await;
         // A rule that is waiting for this lock must not be saved afterwards.
-        state.ended.insert(agent.to_owned());
+        state.ended.insert(agent);
         let (rows, present) = self.storage.load(&mut state, || true)?;
         let (removed, kept): (Vec<_>, Vec<_>) =
             rows.iter().cloned().partition(|row| row.agent_id == agent);

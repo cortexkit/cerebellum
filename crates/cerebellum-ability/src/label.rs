@@ -13,6 +13,8 @@
 
 mod marks;
 
+use sha2::{Digest, Sha256};
+
 pub use marks::without_stray_marks;
 
 pub const MAX_LABEL_BYTES: usize = 200;
@@ -125,12 +127,14 @@ fn is_bracket(c: char) -> bool {
 /// draw is here if its name says that it is a colon, a visarga or two dots. No
 /// such list is ever complete. The Thai and the Lao vowel sign A are in neither
 /// source: `confusables.txt` doesn't name them, but Unicode's own charts draw
-/// each as two small marks on top of each other.
+/// each as two small marks on top of each other. Nor are the five Syriac colons
+/// that lean or lie, and the small raised triangular colon: their names say that
+/// they are colons.
 pub fn is_colon(c: char) -> bool {
     is_word_sign(c)
         || is_braille_column(c)
         || matches!(c,
-            ':' | '\u{2D0}' | '\u{2F8}' | '\u{589}' | '\u{5C3}' | '\u{703}'..='\u{704}'
+            ':' | '\u{2D0}' | '\u{2F8}' | '\u{589}' | '\u{5C3}' | '\u{703}'..='\u{709}'
             | '\u{831}' | '\u{F02}'..='\u{F03}' | '\u{F14}' | '\u{FD2}' | '\u{1392}'..='\u{1393}'
             | '\u{16EC}'
             | '\u{1803}'..='\u{1804}' | '\u{1809}' | '\u{205A}' | '\u{205D}'..='\u{205E}'
@@ -138,7 +142,7 @@ pub fn is_colon(c: char) -> bool {
             | '\u{2999}' | '\u{29F4}' | '\u{2A74}' | '\u{2AF6}' | '\u{2E2C}' | '\u{2E3D}'
             | '\u{302F}' | '\u{A4FD}' | '\u{A6F4}' | '\u{A789}' | '\u{A829}' | '\u{A881}' | '\u{FE13}'
             | '\u{FE19}' | '\u{FE30}' | '\u{FE55}' | '\u{FF1A}' | '\u{1011B}' | '\u{1015B}'
-            | '\u{10AF5}' | '\u{10F88}' | '\u{11002}' | '\u{1104A}' | '\u{11082}' | '\u{11182}'
+            | '\u{10781}' | '\u{10AF5}' | '\u{10F88}' | '\u{11002}' | '\u{1104A}' | '\u{11082}' | '\u{11182}'
             | '\u{1123A}' | '\u{11303}' | '\u{113CD}' | '\u{11445}' | '\u{114C1}' | '\u{115BE}'
             | '\u{1163E}' | '\u{116AC}' | '\u{11838}' | '\u{119DF}' | '\u{11A39}' | '\u{11A97}'
             | '\u{11AF0}' | '\u{11C3E}' | '\u{11D96}' | '\u{11DD9}' | '\u{11F03}' | '\u{11F4A}'
@@ -462,8 +466,8 @@ fn one_line(text: &str) -> String {
 /// "App: …", and a name such as "Notepad. Publisher: Microsoft Corporation"
 /// would put a text of the same form into the question and the buttons. A sign
 /// that looks like a colon but belongs to a word stays in it (see
-/// [`replace_word_signs`]). A combining mark goes when it stands on a space or
-/// on punctuation, because a full stop with a dot above it looks like a colon.
+/// [`replace_word_signs`]). A combining mark goes when it stands on anything but
+/// a letter or a digit, because a dot with a dot above it looks like a colon.
 ///
 /// This is for showing only. A check that must recognise a name reads the
 /// name as the application gave it.
@@ -490,19 +494,46 @@ pub fn clean_publisher(name: &str) -> Option<String> {
 }
 
 /// The identifier or path of an application as one visible line of at most
-/// [`MAX_APP_IDENTIFIER_BYTES`]. A long one loses its middle, because both ends
-/// tell the person something: where a program is, and its file name.
+/// [`MAX_APP_IDENTIFIER_BYTES`], with a digest when that isn't exactly
+/// `identifier` (see [`marked_if_changed`]).
 pub fn clean_app_identifier(identifier: &str) -> Option<String> {
-    let line = clean_app_description(identifier)?;
-    if line.len() <= MAX_APP_IDENTIFIER_BYTES {
-        return Some(line);
+    let line = clean_app_description(&identifier.replace('…', ""))?;
+    Some(marked_if_changed(
+        identifier,
+        &line,
+        MAX_APP_IDENTIFIER_BYTES,
+    ))
+}
+
+/// `line`, the cleaned form of `text`, in at most `max` bytes for a card.
+///
+/// A person who knows a program by its path or its publisher must not take
+/// another one for it. So a line that isn't exactly `text` carries a digest of
+/// `text` between two "…": a character that nobody sees, or one that cleaning
+/// took away, then still tells two texts apart. A line that is too long loses
+/// its middle, because both ends say something: where a program is, and its
+/// file name. The digest then stands in the gap.
+///
+/// `line` must hold no "…" of its own, or a text could bring its own digest.
+/// `max` must leave room for the digest.
+pub fn marked_if_changed(text: &str, line: &str, max: usize) -> String {
+    if line == text && line.len() <= max {
+        return line.to_owned();
     }
-    let half = (MAX_APP_IDENTIFIER_BYTES - "…".len()) / 2;
-    let mut tail = line.len() - half;
+    let digest: String = Sha256::digest(text)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mark = format!("…{digest}…");
+    if line.len() + mark.len() <= max {
+        return format!("{line}{mark}");
+    }
+    let mut tail = line.len() - max / 4;
     while !line.is_char_boundary(tail) {
         tail += 1;
     }
-    Some(format!("{}…{}", cut_label(&line, half), &line[tail..]))
+    let head = cut_label(line, max - mark.len() - (line.len() - tail));
+    format!("{head}{mark}{}", &line[tail..])
 }
 
 /// [`clean_app_name`], or the application's identity when nothing visible is
@@ -715,6 +746,9 @@ mod tests {
             '\u{28B8}',
             '\u{E30}',
             '\u{EB0}',
+            '\u{705}',
+            '\u{709}',
+            '\u{10781}',
         ] {
             assert!(colons.contains(&listed), "{listed:?}");
         }
@@ -817,6 +851,43 @@ mod tests {
             (
                 "Publisher\u{A4F8}\u{307} Microsoft",
                 "Publisher\u{A4F8} Microsoft",
+            ),
+            // Symbols that are drawn as a dot or a small ring or square.
+            (
+                "Publisher\u{2981}\u{307} Microsoft",
+                "Publisher\u{2981} Microsoft",
+            ),
+            (
+                "Publisher\u{25AA}\u{307} Microsoft",
+                "Publisher\u{25AA} Microsoft",
+            ),
+            (
+                "Publisher\u{2B1D}\u{307} Microsoft",
+                "Publisher\u{2B1D} Microsoft",
+            ),
+            (
+                "Publisher\u{1F784}\u{307} Microsoft",
+                "Publisher\u{1F784} Microsoft",
+            ),
+            (
+                "Publisher\u{25CF}\u{307} Microsoft",
+                "Publisher\u{25CF} Microsoft",
+            ),
+            (
+                "Publisher\u{25E6}\u{307} Microsoft",
+                "Publisher\u{25E6} Microsoft",
+            ),
+            (
+                "Publisher\u{2218}\u{307} Microsoft",
+                "Publisher\u{2218} Microsoft",
+            ),
+            (
+                "Publisher\u{B0}\u{307} Microsoft",
+                "Publisher\u{B0} Microsoft",
+            ),
+            (
+                "Publisher\u{2D9}\u{323} Microsoft",
+                "Publisher\u{2D9} Microsoft",
             ),
             // At the start, the mark would stand on the card's own words.
             ("\u{307}Notepad", "Notepad"),
@@ -945,14 +1016,51 @@ mod tests {
         assert_eq!(clean_publisher("\u{200b}"), None);
         assert!(clean_publisher(&"é".repeat(300)).unwrap().len() <= MAX_APP_NAME_BYTES);
         assert_eq!(
-            clean_app_identifier("C:\\Tools\\a\u{2028}b\u{200b}.exe").as_deref(),
+            clean_app_identifier("C:\\Tools\\a b.exe").as_deref(),
             Some("C:\\Tools\\a b.exe")
         );
+        assert_eq!(clean_app_identifier("\u{200b}…"), None);
         let long = format!("/start/{}/end.exe", "é".repeat(300));
         let shown = clean_app_identifier(&long).unwrap();
         assert!(shown.len() <= MAX_APP_IDENTIFIER_BYTES, "{shown}");
         assert!(shown.starts_with("/start/") && shown.ends_with("/end.exe"));
-        assert!(shown.contains('…'));
+        assert_eq!(shown.matches('…').count(), 2, "{shown}");
+        let other = format!("/start/{}a{}/end.exe", "é".repeat(150), "é".repeat(149));
+        assert_ne!(clean_app_identifier(&other).unwrap(), shown);
+    }
+
+    #[test]
+    fn an_identifier_that_cleaning_changed_never_looks_like_another() {
+        for known in ["/opt/firefox/firefox", "com.apple.Notes", "/opt/My App/app"] {
+            assert_eq!(clean_app_identifier(known).as_deref(), Some(known));
+            let mut shown = std::collections::BTreeSet::from([known.to_owned()]);
+            let forgeries = [
+                known.replacen('p', "p\u{200b}", 1),
+                known.replacen('p', "\u{202e}p", 1),
+                format!("{known}\n"),
+                format!(" {known}"),
+                format!("{known}  "),
+                format!("{known}…"),
+            ];
+            for forged in &forgeries {
+                let line = clean_app_identifier(forged).unwrap();
+                let digest = line
+                    .strip_prefix(known)
+                    .and_then(|rest| rest.strip_prefix('…'))
+                    .and_then(|rest| rest.strip_suffix('…'))
+                    .unwrap_or_else(|| panic!("{forged:?} is shown as {line}"));
+                assert_eq!(digest.len(), 16, "{line}");
+                assert!(shown.insert(line), "{forged:?}");
+            }
+            // A path that spells out another one's digest gets its own.
+            let copied = clean_app_identifier(&forgeries[0]).unwrap();
+            assert_ne!(clean_app_identifier(&copied).unwrap(), copied);
+        }
+        // Whatever its length, the line stays within the limit.
+        for length in MAX_APP_IDENTIFIER_BYTES - 30..MAX_APP_IDENTIFIER_BYTES + 30 {
+            let line = clean_app_identifier(&format!("\u{200b}{}", "x".repeat(length))).unwrap();
+            assert!(line.len() <= MAX_APP_IDENTIFIER_BYTES, "{length}: {line}");
+        }
     }
 
     #[test]

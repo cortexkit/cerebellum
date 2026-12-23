@@ -27,7 +27,7 @@ pub(super) use bracket::{query_focus, run_native, FrontedHookSlot, NativeWork};
 pub(super) use observer::trial_install;
 pub use observer::untagged_mouse_echo_count;
 use observer::NativeObserver;
-pub use pieces::chord_supported;
+pub use pieces::{chord_supported, FocusCheckedInFront};
 pub(super) use pieces::{release_booked, release_held};
 pub use takeover::WINDOWS_DOWN_GESTURE_RECOVERY_MEASURED;
 pub(super) use takeover::{dispatch_takeover, physical_pointer_pixel};
@@ -37,6 +37,9 @@ pub(super) use takeover::{dispatch_takeover, physical_pointer_pixel};
 pub use bracket::desk_lose_coverage_on_next_read;
 #[cfg(all(feature = "desk-probe", debug_assertions))]
 pub(super) use bracket::{native_preflight, PreflightRefusal};
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use pieces::desk_leave_down;
 
 pub fn background_restore_admitted(
     inputs: &ImmutableReleaseInputs,

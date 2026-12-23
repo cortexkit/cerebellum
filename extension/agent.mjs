@@ -1,4 +1,5 @@
 import { commandRefusal, debuggerError } from "./command-errors.mjs";
+import { ServiceContract } from "./contract.mjs";
 import { observerUnavailable } from "./epochs.mjs";
 import { bounded, DEADLINES, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
@@ -13,6 +14,7 @@ import { isErrorPage } from "./error-page.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy, webOrigin } from "./navigation-guard.mjs";
 import { navigationGuardBusy, PopupNavigationRules } from "./popup-navigation-rules.mjs";
+import { EXTENSION_REVISION } from "./revision.mjs";
 import { notInGroup } from "./tabs.mjs";
 
 // How long a read waits for a discarded tab's page. It is part of the time
@@ -139,6 +141,7 @@ export class Agent {
     this.blankNavigations = new Map();
     this.active = new Set();
     this.connectionEpoch = null;
+    this.contract = null;
     this.navigation = new Map();
     // Each route's most recently used tab, so a tab it opens lands beside it.
     this.lastUsed = new Map();
@@ -151,8 +154,9 @@ export class Agent {
     this.focusHolds = new Map();
   }
 
-  connect(epoch) {
+  connect(epoch, contract = new ServiceContract()) {
     this.connectionEpoch = epoch;
+    this.contract = contract;
     for (const state of this.active) state.cancelWait?.();
     this.clearClaims();
     this.lastUsed.clear();
@@ -927,7 +931,9 @@ export class Agent {
         if (owner && owner !== state.route || !owner && tab.kind !== "handed") continue;
         visible.push({ tab: tab.tab, claimed: owner === state.route, handed: tab.kind === "handed", interaction_epoch: this.epochs.record(tab.tabId).epoch, ...(tab.site !== undefined && { site: tab.site }) });
       }
-      return { tabs: visible, connection_epoch: state.epoch };
+      // Replies carry the revision both sides know, which hides an extension
+      // newer than the service. Contract 41 also learns the real one here.
+      return { tabs: visible, connection_epoch: state.epoch, ...(this.contract.has(41) && { installed_revision: EXTENSION_REVISION }) };
     }
     if (p.action === "release_focus") {
       for (const held of [...this.focusHolds.values()]) {

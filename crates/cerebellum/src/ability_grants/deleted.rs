@@ -7,6 +7,12 @@ use super::{AbilityGrants, AccessState, CommittedChange, Pair, StoreError};
 use crate::private_content::ReplaceError;
 
 impl AbilityGrants {
+    /// Save nothing for the agents in this set, which the caller can add to.
+    pub(crate) fn with_ended_agents(mut self, ended: crate::deleted_fonso::EndedAgents) -> Self {
+        self.grants.share_ended_agents(ended);
+        self
+    }
+
     /// Every agent that the grant file names.
     pub(crate) fn agents_with_rows(&self) -> Result<BTreeSet<String>, StoreError> {
         let mut state = self.lock()?;

@@ -260,15 +260,19 @@ Use an unpacked extension for development. Branded Chrome 137 and later ignores
 extension can support some actions but not others. For example, returning a single tab
 requires revision 36, while input and navigation require revision 38. From revision 39,
 a click or typing also works on a page that reloads its data whenever it gets focus. If an
-action reports `extension_outdated` or `extension_newer`, install the extension
-that came with this build and reload it in `chrome://extensions`.
+action reports `extension_outdated`, install the extension
+that came with this build and reload it in `chrome://extensions`. A copy from the Chrome
+Web Store updates by itself; **Update** on that page, in Developer mode, does it at once.
+An extension newer than cerebellum keeps to what this cerebellum knows. Only revision 40
+and older can't do that: with an older cerebellum they report `extension_newer`, and
+then cerebellum needs the update.
 
 Only Google Chrome is supported for this feature. The helper does not install
 into Brave, Edge or Arc, modify browser profiles, launch a browser, or install
-binaries. Its unpacked extension key is public: the bridge excludes unsigned
+binaries. The extension's key is public: the bridge excludes unsigned
 local impostors, but does not exclude same-user code that launches its own
-signed Chrome with a lookalike extension. Web Store distribution is a separate
-future boundary.
+signed Chrome with a lookalike extension. That stays so when the extension comes
+from the Chrome Web Store.
 
 ## Isolated real-browser probe
 
@@ -286,7 +290,7 @@ backups, or edit the extension. If a custom Cargo target directory is used, set
 `USER_BROWSER_PROBE=/absolute/path/to/examples/user_browser_probe` when invoking
 the shell helper. The manifest name is `com.cortexkit.cerebellum.json`, type is
 `stdio`, and its sole allowed origin is
-`chrome-extension://bfmlflnlaflnibiellpjjifdbcifciei/`. Redirected (symlinked)
+`chrome-extension://ffbopfgglnaaeofdlccenjbaclhhfemi/`. Redirected (symlinked)
 manifest paths are refused.
 
 The real probe needs **Chrome for Testing 155.0.8059.39, mac-arm64**, the version

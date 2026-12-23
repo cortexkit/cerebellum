@@ -20,6 +20,12 @@
 # The dangerous command is ABSENT here rather than present with the right flag:
 # there is no `codesign --sign -` anywhere in this file, and placement is a
 # plain copy, because a pin is not sticky and any later re-sign replaces it.
+#
+# To let the agent that develops the desktop app drive the app's review copy
+# (crates/cerebellum/src/computer_capability/operator_apps.rs), name that agent:
+#   CEREBELLUM_REVIEW_COPY_DRIVER=agent_<hex digits> scripts/stage.sh
+# Without it the staged build refuses the review copy to every agent, as a
+# public release always does.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -146,7 +152,14 @@ release_build --check-format-floor "$FORMAT_VERSIONS" "${XDG_DATA_HOME:-}"
 # replaced the script's.
 RELEASE_DIR="$stage_tmp/release"
 mkdir -- "$RELEASE_DIR"
-release_build --output-dir "$RELEASE_DIR"
+# release_build drops this variable from the environment, so it is passed on
+# as an argument. No other script does this.
+REVIEW_COPY_DRIVER="${CEREBELLUM_REVIEW_COPY_DRIVER:-}"
+driver_args=()
+if [ -n "$REVIEW_COPY_DRIVER" ]; then
+  driver_args=(--review-copy-driver "$REVIEW_COPY_DRIVER")
+fi
+release_build --output-dir "$RELEASE_DIR" ${driver_args[@]+"${driver_args[@]}"}
 
 # Only the successful release build can populate this invocation's directory.
 for binary in "${BINARIES[@]}"; do
@@ -401,6 +414,7 @@ echo "    sha256:      $(cut -d' ' -f1 "$STAGE/$DEPLOYED_NAME.sha256")  (sidecar
 echo "    lc_uuid:     $(dwarfdump --uuid "$STAGE/$DEPLOYED_NAME" | awk '{print $2}')"
 echo "    requirement: $requirement"
 echo "    reads:       $(cat "$STAGE/format-versions.json")  ($CARD.format-versions.json beside the card)"
+echo "    review copy: ${REVIEW_COPY_DRIVER:-no agent} may drive the desktop app's review copy"
 echo "    extension:   $STAGE/extension  (contract revision ${EXTENSION_REVISION:-unknown})"
 for binary in "$HOST_NAME" ${HELPERS[@]+"${HELPERS[@]}"}; do
   echo "==> staged $FLEET_STAGING/$binary.$SHORT_REV"

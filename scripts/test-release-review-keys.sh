@@ -242,9 +242,9 @@ mkdir "$scratch/format-cargo"
 set -euo pipefail
 if [[ $1 == -vV ]]; then exec "$real_cargo" "$@"; fi
 [[ $# == 9 && $1 == build && $2 == --quiet && $3 == --locked && $4 == --target-dir &&
-   $6 == -p && $7 == cerebellum && $8 == --example && $9 == format_versions ]]
-[[ $5 == "${CARGO_HOME%/*}/target" && $CARGO_BUILD_BUILD_DIR == "$5" && ! -e $5 ]]
-[[ -z ${CARGO_TARGET_DIR+x} && -z ${XDG_DATA_HOME+x} && -z ${FORMAT_VERSIONS_BIN+x} ]]
+   $6 == -p && $7 == cerebellum && $8 == --example && $9 == format_versions ]] || exit 1
+[[ $5 == "${CARGO_HOME%/*}/target" && $CARGO_BUILD_BUILD_DIR == "$5" && ! -e $5 ]] || exit 1
+[[ -z ${CARGO_TARGET_DIR+x} && -z ${XDG_DATA_HOME+x} && -z ${FORMAT_VERSIONS_BIN+x} ]] || exit 1
 example="$5/debug/examples/format_versions"
 mkdir -p "${example%/*}"
 cat > "$example" <<'EXAMPLE'
@@ -372,7 +372,7 @@ edition = "2021"
 EOF
   printf 'fn main() { println!("strip fixture"); }\n' > src/bin/ck-cerebellum.rs
   cp src/bin/ck-cerebellum.rs native-host/src/bin/ck-cerebellum-native-host.rs
-  cp src/bin/ck-cerebellum.rs examples/what_ships.rs
+  printf 'fn main() { println!("review copy driver: none"); }\n' > examples/what_ships.rs
   PATH="$release_path" CARGO_HOME="$scratch/lock-cargo" cargo generate-lockfile --offline
   git add Cargo.toml Cargo.lock src examples native-host
   git commit -qm 'Build the Mach-O strip fixture'
@@ -422,13 +422,21 @@ fi
 EOF
 } > "$scratch/review-cargo/rustc"
 {
-  printf '#!/usr/bin/env bash\nreal_cargo=%q\n' "$(PATH="$release_path" command -v cargo)"
+  printf '#!/usr/bin/env bash\nreal_cargo=%q\nreported_driver=%q\n' \
+    "$(PATH="$release_path" command -v cargo)" "$scratch/reported-driver"
   cat <<'EOF'
 set -euo pipefail
 if [[ $1 == -vV ]]; then exec "$real_cargo" "$@"; fi
-if [[ $1 == run && ${10-} == what_ships ]]; then exit 0; fi
+if [[ $1 == run && ${10-} == what_ships ]]; then
+  if [[ -f $reported_driver ]]; then
+    printf 'review copy driver: %s\n' "$(<"$reported_driver")"
+  else
+    printf 'review copy driver: %s\n' "${CEREBELLUM_REVIEW_COPY_DRIVER:-none}"
+  fi
+  exit 0
+fi
 [[ $# == 9 && $1 == build && $2 == --release && $3 == --locked &&
-   $4 == --target-dir && $6 == -p && $8 == --bin ]]
+   $4 == --target-dir && $6 == -p && $8 == --bin ]] || exit 1
 printf 'release-build-env %s %s %s %s %s\n' "$7" \
   "${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION-<unset>}" \
@@ -502,6 +510,38 @@ git add scripts/release-build.sh
 git commit -qm 'Bind an unrelated Mail address review in the fixture'
 refuses "$mail_address_key (mail-address-review/v1@$later_commit) does not name an ancestor"
 set_macos_exports '' ''
+# Only the argument stage.sh passes names the agent that may drive the desktop
+# app's review copy. The variable alone never reaches the compiler, and a build
+# whose library reports another agent than the one asked for is refused.
+check_driver() {
+  local expected_status=$1 expected=$2 output status=0
+  shift 2
+  checks=$((checks + 1))
+  output=$(PATH="$scratch/review-cargo:$release_path" HOME="$scratch/machine-home" \
+    CEREBELLUM_REVIEW_COPY_DRIVER=agent_5ca1ab1e \
+    release_build --output-dir "$scratch/review-output" "$@" 2>&1) || status=$?
+  if [[ $status != "$expected_status" || $output != *"$expected"* ]]; then
+    printf 'Expected status %s and %q from a release build with arguments [%s], got status %s:\n%s\n' \
+      "$expected_status" "$expected" "$*" "$status" "$output" >&2
+    failures=$((failures + 1))
+  fi
+  rm -f -- "$scratch/review-output/"ck-*
+}
+check_driver 0 'review copy driver: none'
+check_driver 0 'review copy driver: agent_00000001' --review-copy-driver agent_00000001
+check_driver 1 'usage: release-build.sh' --review-copy-driver ''
+printf 'agent_00000002\n' > "$scratch/reported-driver"
+check_driver 1 'the build does not report "review copy driver: none"'
+check_driver 1 'the build does not report "review copy driver: agent_00000001"' \
+  --review-copy-driver agent_00000001
+rm "$scratch/reported-driver"
+checks=$((checks + 1))
+workflows=$here/../.github/workflows
+if [[ ! -f $workflows/release.yml ]] ||
+   grep -rnE -e '--review-copy-driver|CEREBELLUM_REVIEW_COPY_DRIVER' "$workflows"; then
+  echo 'Expected release.yml, and no workflow that names an agent for the review copy' >&2
+  failures=$((failures + 1))
+fi
 
 # Changing only the capture SHA disqualifies the key from the ancestry
 # exception, which is tied to the exact historical name and value.

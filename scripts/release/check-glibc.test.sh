@@ -9,7 +9,7 @@ trap 'fail_closed_exit rm -rf -- "$scratch"' EXIT
 cat > "$scratch/readelf" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$LC_ALL" == C && "$#" == 4 && "$1 $2 $3" == '--wide --version-info --' ]]
+[[ "$LC_ALL" == C && "$#" == 4 && "$1 $2 $3" == '--wide --version-info --' ]] || exit 1
 case "$4" in
   /fixture/module) need=GLIBC_2.28 flags=none ;;
   /fixture/native-host) need=$HOST_NEED flags=$HOST_FLAGS ;;
@@ -45,7 +45,7 @@ refuses() {
 
 output=$(check GLIBC_2.28 none 0)
 [[ "$output" == *'/fixture/module: requires GLIBC_2.28 (limit GLIBC_2.28)'* &&
-   "$output" == *'/fixture/native-host: requires GLIBC_2.28 (limit GLIBC_2.28)'* ]]
+   "$output" == *'/fixture/native-host: requires GLIBC_2.28 (limit GLIBC_2.28)'* ]] || exit 1
 echo 'ok: accepts GLIBC_2.28 needs and ignores newer definitions'
 refuses '/fixture/native-host: requires GLIBC_2.29, exceeds GLIBC_2.28' GLIBC_2.29 none 0
 refuses '/fixture/native-host: requires GLIBC_2.29, exceeds GLIBC_2.28' GLIBC_2.29 WEAK 0

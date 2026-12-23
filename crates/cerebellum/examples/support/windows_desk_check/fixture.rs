@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(super) mod attended;
+pub(super) mod input;
 pub(super) mod lock;
 mod prompt;
 pub(super) use crate::private_directory::require_private_directory;
@@ -21,8 +22,10 @@ pub(super) const FIRST: &str = "CK Desk Fixture A";
 pub(super) const SECOND: &str = "CK Desk Fixture B";
 pub(super) const HANDOFF_TITLE: &str = "Click this window to continue the desk check";
 pub(super) const HANDOFF_BANNER: &str = "CLICK THIS WINDOW'S TITLE BAR";
+const KEYS_TITLE: &str = "Press Alt+Tab to this window to continue the desk check";
+const KEYS_BANNER: &str = "PRESS ALT+TAB TO THIS WINDOW";
 const COVER: &str = "CK Desk Fixture Cover";
-const CLASS: &str = "CerebellumDeskFixture";
+pub(super) const CLASS: &str = "CerebellumDeskFixture";
 pub(super) const CHANGE: u32 = 0x8001;
 pub(super) const STALL: u32 = 0x8002;
 const ACTIVATE_COVER: u32 = 0x8003;
@@ -40,6 +43,14 @@ const BLOCK: i32 = 104;
 const PASSWORD: i32 = 105;
 
 pub(super) struct Process(Child);
+
+/// How a person, or a remote keyboard, is asked to bring the fixture to the
+/// front.
+#[derive(Clone, Copy)]
+pub(super) enum PromptBy {
+    Click = 1,
+    Keys = 2,
+}
 
 impl Process {
     pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
@@ -164,7 +175,7 @@ impl Process {
         &mut self,
         frame: u32,
         sibling: u32,
-        visible: bool,
+        prompt: Option<PromptBy>,
     ) -> io::Result<()> {
         if self.0.try_wait()?.is_some()
             || !window_owner(frame).is_ok_and(|(pid, _)| pid == self.pid())
@@ -180,7 +191,7 @@ impl Process {
             SendMessageTimeoutW(
                 frame as Hwnd,
                 HANDOFF_PROMPT,
-                usize::from(visible),
+                prompt.map_or(0, |by| by as usize),
                 sibling as isize,
                 0x0003,
                 2_000,
@@ -211,9 +222,10 @@ pub(super) fn helper(mode: &str) -> i32 {
     }
     match mode {
         crate::input_cues::MODE => attended::helper(),
-        "--fixture" => i32::from(make_windows(&[FIRST, SECOND], false).is_err()),
-        "--fixture-cover" => i32::from(make_windows(&[COVER], false).is_err()),
-        lock::MODE => i32::from(make_windows(&[FIRST], true).is_err()),
+        "--fixture" => i32::from(make_windows(&[FIRST, SECOND], None).is_err()),
+        "--fixture-cover" => i32::from(make_windows(&[COVER], None).is_err()),
+        lock::MODE => i32::from(make_windows(&[FIRST], Some(lock::start)).is_err()),
+        input::MODE => i32::from(make_windows(&[FIRST, SECOND], Some(input::start)).is_err()),
         "--independent-input" => {
             let mut args = std::env::args().skip(2);
             let Some(number) = args.next().and_then(|arg| arg.parse::<u32>().ok()) else {
@@ -351,6 +363,9 @@ unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: i
     if let Some(result) = lock::observe(window, message, w) {
         return result;
     }
+    if let Some(result) = input::observe(window, message, w, l) {
+        return result;
+    }
     if message == WM_NCDESTROY {
         for property in [BLOCK_POSTS, BLOCK_COMPLETED, STALL_COMPLETED] {
             // SAFETY: clean up our own properties on the window being destroyed.
@@ -386,7 +401,12 @@ unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: i
         return 0;
     }
     if message == HANDOFF_PROMPT {
-        return isize::from(prompt::present(window, l as u32, w != 0));
+        let texts = match w {
+            0 => None,
+            w if w == PromptBy::Keys as usize => Some((KEYS_TITLE, KEYS_BANNER)),
+            _ => Some((HANDOFF_TITLE, HANDOFF_BANNER)),
+        };
+        return isize::from(prompt::present(window, l as u32, texts));
     }
     let mut completed = None;
     let text = match (message, (w & 0xffff) as i32) {
@@ -423,9 +443,9 @@ unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: i
     0
 }
 
-/// Show one fixture window per title. With `lock`, they count what the
-/// lock-screen phase checks.
-fn make_windows(titles: &[&str], lock: bool) -> io::Result<()> {
+/// Show one fixture window per title. `extra` prepares each window for a phase
+/// that needs more than the shared controls.
+fn make_windows(titles: &[&str], extra: Option<fn(Hwnd) -> io::Result<()>>) -> io::Result<()> {
     let class = wide(CLASS);
     // SAFETY: all string pointers are terminated and live for the calls; the
     // null module name selects this executable, and the window proc is static.
@@ -499,8 +519,8 @@ fn make_windows(titles: &[&str], lock: bool) -> io::Result<()> {
                     return Err(io::Error::last_os_error());
                 }
             }
-            if lock {
-                lock::start(frame)?;
+            if let Some(extra) = extra {
+                extra(frame)?;
             }
             ShowWindow(frame, 4); // SW_SHOWNOACTIVATE
         }

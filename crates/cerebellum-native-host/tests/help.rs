@@ -62,7 +62,7 @@ fn chrome_style_trailing_flags_still_start_the_relay() {
     // command-line options and must keep reaching the relay instead of the
     // usage error. Without a Chrome parent the relay is refused silently.
     let output = run(&[
-        "chrome-extension://bfmlflnlaflnibiellpjjifdbcifciei/",
+        "chrome-extension://ffbopfgglnaaeofdlccenjbaclhhfemi/",
         "--parent-window=1234",
     ]);
     assert!(!output.status.success(), "{output:?}");

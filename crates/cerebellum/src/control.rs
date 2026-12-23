@@ -536,6 +536,9 @@ pub(super) fn health_report(
         if let Some(message) = left.filter(|_| cfg!(mail_reviewed)) {
             degrade_health(&mut report, message);
         }
+        if planes.deleted_fonsos.has_browser_left() {
+            degrade_health(&mut report, crate::deleted_fonso::BROWSER_LEFT_MESSAGE);
+        }
     }
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),

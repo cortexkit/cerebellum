@@ -9,9 +9,10 @@ other browser targets must not authorize these plans.
 
 ## Native connection and action lifecycle
 
-Native host name: **`com.cortexkit.cerebellum`**. The fixed unpacked extension id is
-`bfmlflnlaflnibiellpjjifdbcifciei`; the public manifest key is pinned by
-`cerebellum-bridge-protocol`. The native host, not the extension, constructs and
+Native host name: **`com.cortexkit.cerebellum`**. The extension id is
+`ffbopfgglnaaeofdlccenjbaclhhfemi`, which the Chrome Web Store assigned. The store's
+public key stands in `manifest.json`, so a copy loaded from a folder has the same id,
+and `cerebellum-bridge-protocol` pins both. The native host, not the extension, constructs and
 attests `host_hello`. Chrome's native messaging API performs stdio length framing;
 the extension never writes length prefixes itself.
 
@@ -19,12 +20,19 @@ The host forwards the shared socket frame objects unchanged through native
 messaging: `{type:"host_accepted", protocol:1, epoch:<positive safe integer>}`,
 `{type:"host_refused", reason:<string>}`, and `{type:"relay", message:<message>}`.
 The extension sends only `relay` frames. A fresh port needs `host_accepted` before
-any invocation. `tests/native-host-wire.json` holds a first `open_tab` exchange in
+any invocation. Straight after it, cerebellum names its contract revision in a
+relay message with id 0, before anything else:
+`{id:0, epoch, body:{type:"contract", revision:<integer from 40>}}`. This is not a
+member of `host_accepted`, because a native host of another version refuses that
+frame if it has a member the host doesn't know, and then nobody connects. Every
+native host passes relay messages on unread. "Versions that differ" below says
+what the extension does with it. `tests/native-host-wire.json` holds a first `open_tab` exchange in
 this exact shape; the extension's and the native host's tests both check it. Server-assigned ids/epochs must be JavaScript-safe integers
 (1 through 9007199254740991); unsupported larger values are not rounded.
 
-Messages are `{id, epoch, body}`. Invocation ids are positive; the bridge's route-wide
-Goodbye uses `id:0`. Bodies follow `user_browser_bridge.rs`:
+Messages are `{id, epoch, body}`. Invocation ids are positive; Goodbye, which is
+about a whole route, and `contract` use `id:0`. The extension ignores an `id:0` body of
+a type it doesn't know, and members of `contract` it doesn't know. Bodies follow `user_browser_bridge.rs`:
 
 1. `attach`: `{type:"attach", route:{channel,epoch}, command:<plan>}`.
    Route channel is u16; route epoch is u32. The extension validates the **whole**
@@ -32,7 +40,7 @@ Goodbye uses `id:0`. Bodies follow `user_browser_bridge.rs`:
    recorded Fonso groups, and attaches a debugger for CDP plans only. It
    does not run any CDP commands or input in this phase.
 2. `attached`: `{type:"attached", extension_revision:<positive integer>}` as
-   of revision 20. For a guarded plan or `release_tab`, cerebellum cancels and waits for cleanup
+   of revision 20, the lower of both sides' revisions. For a guarded plan or `release_tab`, cerebellum cancels and waits for cleanup
    instead of sending `dispatch` if the revision is absent or incompatible.
 3. `dispatch`: `{type:"dispatch"}`. Exactly one dispatch is accepted.
 4. `dispatched`: `{type:"dispatched", input_dispatched:false}` immediately
@@ -114,26 +122,73 @@ are omitted, not null.
 Every `attached` acknowledgement and `completed` result (including a chunked one) carries
 `extension_revision:<positive integer>` beside the fields below, and every
 `refused` reason JSON carries it beside `reason` and `remedy`. The value is
-`EXTENSION_REVISION` in `revision.mjs`; cerebellum checks it before decoding
+`EXTENSION_REVISION` in `revision.mjs`, or cerebellum's revision if that is
+lower; cerebellum checks it before decoding
 anything else. Revision 8 runs native option selection and confirmation in an
 isolated world so it reads the browser's selection, not page-supplied properties.
 Native option selection requires revision 8; other operations still accept revision 4. A missing or
-unsupported lower revision refuses as `extension_outdated` and a higher one as
-`extension_newer`, both with a remedy
-asking the person to reload the extension in `chrome://extensions`. Guarded plans
+unsupported lower revision refuses as `extension_outdated`, with a remedy that
+says how the person gets the new version. A higher one refuses as
+`extension_newer`; only revision 40 and earlier, which know no other side's
+revision, can still send that, or a broken extension. Guarded plans
 require revision 38 at Attach, before Dispatch; `release_tab` requires revision
 36, and `focus_hold` and `release_focus` require revision 39. Raise both
 constants together whenever a plan, reply
 or refusal shape in this document changes, or a fix must reach the person's
-Chrome; a test compares them. `scripts/extension-revision-check.sh` fails when
+Chrome ("Changing the contract" below); a test compares them. `scripts/extension-revision-check.sh` fails when
 the files Chrome runs change without a raise. The manifest
 `version` is not this revision: Chrome keeps running whichever unpacked copy it
 loaded, and that copy's `version` says nothing about the reply shapes it sends.
 The result tables below omit `extension_revision`.
 
+### Versions that differ
+
+Google updates the extension days before or after the person updates cerebellum,
+so either can be the newer one. **The extension speaks cerebellum's contract, not
+its own.**
+
+- **Which contract:** the revision in the `contract` message. Without that message
+  it is 40, the first version in the Chrome Web Store, because services of
+  contract 40 don't send it. The first message or the first `attach` settles it
+  for the connection; each new connection starts at 40 again, since the person can
+  go back to an older cerebellum. A `contract` message whose `revision` is not an
+  integer of at least 40 closes the connection.
+- **An extension newer than cerebellum** takes the plans and gives the replies of
+  cerebellum's contract, and stamps that revision. It never stamps more than its
+  own: cerebellum lets a revision do what that revision guards.
+- **An extension older than cerebellum** stamps its own revision. Cerebellum names
+  the revision each operation needs and refuses the operation from an older one.
+- **A revision never switches a check off,** on either side. In cerebellum a
+  revision that is too low gets the operation refused. (Below revision 39 a click
+  makes the same checks with one attachment per plan, because holds don't exist.)
+  In the extension a check may depend on the contract only if the older contract
+  has no field for it; then it uses the strictest reading of the plan it got.
+- **The installed revision:** from contract 41, `status` also carries
+  `installed_revision`, the extension's own. Cerebellum shows it to the agent
+  as `extension_revision`, and bases no check on it.
+
+### Changing the contract
+
+For a new or changed plan, reply or refusal, or a behaviour cerebellum relies on:
+
+1. In the extension, put the difference behind `contract.has(<new revision>)`
+   (`ServiceContract` in `contract.mjs`; `Agent` and `NativeBridge` hold the
+   connection's). That is the one place that knows what cerebellum speaks. A
+   difference that both contracts can bear, such as a fix, needs no question.
+2. Raise `EXTENSION_REVISION` by one in `revision.mjs` and `user_browser/revision.rs`,
+   say there what it brings, and add the digest line that
+   `scripts/extension-revision-check.sh` prints.
+3. In cerebellum, use the new behaviour only after `require_revision` (or a minimum in
+   `invoke` and the bridge's Attach check) has found the new revision.
+4. The recorded contracts in `tests/contracts` must replay unchanged. Its README says
+   how to add the new one.
+5. Ship the extension first. When Google has approved it and Chrome has had time
+   to update it, ship the cerebellum that uses it. A review takes days, so make a
+   fix in cerebellum alone wherever that is possible.
+
 | action | fields besides version/action | result |
 | --- | --- | --- |
-| `status` | none | `{tabs:[{tab, claimed, handed, interaction_epoch, site?:string or null}], connection_epoch}` |
+| `status` | none | `{tabs:[{tab, claimed, handed, interaction_epoch, site?:string or null}], connection_epoch, installed_revision?:integer}` |
 | `open_tab` | optional `url` (HTTP(S), default `about:blank`), optional `opener_tab` (claimed handle from this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `claim_tab` | required `tab` (unclaimed handed handle, or already claimed by this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `release_tab` | required nonempty `tab` (handed handle claimed by this route) | `{tab, connection_epoch}` |

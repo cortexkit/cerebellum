@@ -6,6 +6,14 @@
 //! title bar when the fixtures ask, then leave input alone again. The default
 //! does not request a handoff.
 //!
+//! With `--front-by-keys`, nobody has to click. The rows that need the Win32
+//! fixture in front write the line `FRONT waiting-for-key` and wait up to 90
+//! seconds for real key presses that bring it there, for example Alt+Tab sent
+//! with `prlctl send-key-event`. Send it again until `FRONT in-front` appears,
+//! then leave input alone. A row that has lost the front later asks in the same
+//! way. Keys that a program inside the machine sends don't count. Windows must
+//! still put Edge in front by itself for the Edge row.
+//!
 //! In the guest (e.g. through `prlctl exec`), run
 //! `powershell -NoProfile -File windows-desk-run.ps1 -Binary C:\staging\windows_desk_check.exe -Approved`.
 //! The runner starts the probe unelevated as the console user and returns the
@@ -45,6 +53,14 @@ mod readback;
 #[cfg(all(feature = "desk-probe", any(windows, test)))]
 #[path = "support/windows_desk_check/input_cues.rs"]
 mod input_cues;
+
+#[cfg(all(feature = "desk-probe", any(windows, test)))]
+#[path = "support/windows_desk_check/front_keys.rs"]
+mod front_keys;
+
+#[cfg(all(feature = "desk-probe", any(windows, test)))]
+#[path = "support/windows_desk_check/input_rules.rs"]
+mod input_rules;
 
 #[cfg(all(feature = "desk-probe", any(windows, test)))]
 #[path = "support/windows_desk_check/lock_order.rs"]

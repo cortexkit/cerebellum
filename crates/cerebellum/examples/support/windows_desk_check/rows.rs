@@ -1,5 +1,6 @@
 use super::{
     fixture::{self, Process},
+    front_by_keys,
     handoff::{self, Foreground},
     *,
 };
@@ -58,7 +59,7 @@ pub(super) async fn check(run: &mut Run) -> Result<()> {
             )?;
         }
     }
-    withheld(run, &probe).await
+    input_rows::check(run, &probe).await
 }
 
 fn system_program(relative: &str) -> Result<PathBuf> {
@@ -714,19 +715,25 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
         format_args!("expected_a={a} actual_a={observed_a:?} expected_b={b} actual_b={observed_b:?} zoom={az} outcome={}", zoom["outcome"]),
     )?;
     actions(run, probe, target, az, a).await?;
-    let handoff_permitted =
-        !run.operator_handoff || handoff::operator(run, &mut child, a, b).await?;
+    let row = "E.blocking_foreground_refusal";
+    let handoff_permitted = if run.front_by_keys {
+        front_by_keys::fixture_in_front(run, row, &mut child, a, b).await?
+    } else {
+        !run.operator_handoff || handoff::operator(run, &mut child, a, b).await?
+    };
     let front = Foreground::observe();
     if handoff_permitted && front.matches(a, child.pid()) {
         blocking_foreground_refusal(run, probe, &child, target, az, a).await?;
     } else {
         run.row(
-            "E.blocking_foreground_refusal",
+            row,
             FIXTURE,
             false,
-            format_args!("foreground setup required owned hwnd={a} pid={}; {}; no read or dispatch attempted; use --operator-handoff", child.pid(), front.describe()),
+            format_args!("foreground setup required owned hwnd={a} pid={}; {}; no read or dispatch attempted; use --operator-handoff or {}", child.pid(), front.describe(), front_by_keys::FLAG),
         )?;
     }
+    // One missed key press doesn't end the later rows: each asks again.
+    let handoff_permitted = handoff_permitted || run.front_by_keys;
 
     let cover_binary = run.scratch.join("windows-desk-cover.exe");
     fs::copy(env::current_exe()?, &cover_binary)?;
@@ -747,6 +754,10 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
     ), COMMIT, FIXTURE))?;
     stale_actions(run, probe, &mut child, target, bz, a, b).await?;
     stall_recovery(run, probe, &mut child, target, a).await?;
+    if run.front_by_keys {
+        front_by_keys::cover_in_front(run, "C.covered", &mut child, a, &mut cover, covering)
+            .await?;
+    }
     let cover_owner = (covering, cover.pid());
     capture(
         run,
@@ -1202,7 +1213,7 @@ pub(super) async fn establish_cover_foreground(
     }
 }
 
-async fn wait_for_bracket_setup(cover: u32, cover_pid: u32) -> Option<u64> {
+pub(super) async fn wait_for_bracket_setup(cover: u32, cover_pid: u32) -> Option<u64> {
     let deadline = Instant::now() + BRACKET_SETUP_BOUND;
     loop {
         let remaining = deadline.checked_duration_since(Instant::now())?;
@@ -1234,7 +1245,7 @@ async fn fronting(
         // owns foreground changes. Run the row that triggers it last.
         ("F.expiry", 650),
     ] {
-        if !establish_cover_foreground(child, target, cover, previous).await? {
+        if !front_by_keys::cover_in_front(run, row, child, target, cover, previous).await? {
             run.row(
                 row,
                 FIXTURE,
@@ -1245,7 +1256,9 @@ async fn fronting(
         }
         // Wait out recent input from the handoff while the cover is foreground.
         // The bracket still checks idle and input coverage for itself.
-        let Some(idle_ms) = wait_for_bracket_setup(previous, cover.pid()).await else {
+        let Some(idle_ms) =
+            front_by_keys::bracket_setup(run, row, child, target, cover, previous).await?
+        else {
             run.row(
                 row,
                 FIXTURE,
@@ -1354,26 +1367,6 @@ async fn fronting(
         }
         run.row(row, FIXTURE, pass, format_args!("native view bracket (not advertised app-use fronting) decision={decision} before={previous} expected={target} during={during_detail} after={after:?} initial_console_idle_ms={idle_ms} bound_ms={bound_ms} person_simulated_by_independent_SendInput={independent:?} simulated_loss={} route_reply={report}", row == "F.coverage"))?;
         run.trace_lines()?;
-    }
-    Ok(())
-}
-
-async fn withheld(run: &mut Run, probe: &Probe) -> Result<()> {
-    for (row, name) in [
-        ("I", "computer.type"),
-        ("I", "computer.keys"),
-        ("T", "computer.takeover_move"),
-        ("T", "computer.takeover_click"),
-        ("T", "computer.takeover_drag"),
-        ("T", "computer.takeover_scroll"),
-    ] {
-        let reply = probe.call(run, row, name, json!({}), false).await?;
-        run.row(
-            row,
-            "Windows native advertisement",
-            reply["code"] == cerebellum::CapabilityWithheld::NotAdmitted.reason_code(),
-            format_args!("capability={name} exact_probe_reply={reply}"),
-        )?;
     }
     Ok(())
 }

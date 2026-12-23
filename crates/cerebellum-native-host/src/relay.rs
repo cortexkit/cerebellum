@@ -530,6 +530,32 @@ mod tests {
         assert!(matches!(s.relay.join().unwrap(), RelayEnd::SocketClosed));
     }
 
+    /// A new service can meet a host of an earlier version. That host refuses a
+    /// `host_accepted` with a member it doesn't know, so the service names its
+    /// contract in a relay message, which every host passes on unread.
+    #[test]
+    fn an_old_host_passes_a_new_services_contract_message_on_unchanged() {
+        let mut s = session(23);
+        assert_eq!(chrome_frame(&mut s.chrome_reader)["type"], "host_accepted");
+        let message =
+            r#"{"id":0, "epoch":23,"body":{"type":"contract","revision":41,"later":[1.50]}}"#;
+        write_raw_relay(
+            &mut s.server,
+            &RawValue::from_string(message.into()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_native_frame(&mut s.chrome_reader).unwrap().unwrap(),
+            chrome_relay(message)
+        );
+        drop(s.server);
+        assert!(matches!(s.relay.join().unwrap(), RelayEnd::SocketClosed));
+
+        let named_in_the_frame =
+            br#"{"type":"host_accepted","protocol":1,"epoch":23,"contract":41}"#;
+        assert!(cerebellum_bridge_protocol::decode_body(named_in_the_frame).is_err());
+    }
+
     #[test]
     fn shared_host_hello_decodes_through_the_host_control_path() {
         let hello = Frame::HostHello {

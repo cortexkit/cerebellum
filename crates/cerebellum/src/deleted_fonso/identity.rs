@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
 
 use crate::ability_catalog::{
-    reader::{CatalogReadRoute, CHECK_READ_BUDGET},
+    reader::{CallError, CatalogReadRoute, CHECK_READ_BUDGET},
     route::CatalogOpener,
 };
 
@@ -52,13 +52,19 @@ struct Resolved {
     merged_into: Option<String>,
 }
 
-/// The ids that the whole list, or as much of it as could be read, has as gone.
-pub(super) async fn listed_as_gone(opener: &dyn CatalogOpener) -> BTreeSet<String> {
+/// What the whole list, or as much of it as could be read, says. An id that it
+/// has as both is only in `live`.
+#[derive(Default)]
+pub(super) struct Lists {
+    pub(super) live: BTreeSet<String>,
+    pub(super) gone: BTreeSet<String>,
+}
+
+pub(super) async fn list(opener: &dyn CatalogOpener) -> Lists {
     let deadline = Instant::now() + CHECK_READ_BUDGET;
-    let mut live = BTreeSet::new();
-    let mut gone = BTreeSet::new();
+    let Lists { mut live, mut gone } = Lists::default();
     let Ok(Ok(mut route)) = timeout_at(deadline, opener.open()).await else {
-        return gone;
+        return Lists { live, gone };
     };
     let mut cursors = BTreeSet::new();
     let mut cursor = None;
@@ -77,7 +83,7 @@ pub(super) async fn listed_as_gone(opener: &dyn CatalogOpener) -> BTreeSet<Strin
         }
     }
     gone.retain(|agent| !live.contains(agent));
-    gone
+    Lists { live, gone }
 }
 
 async fn read_page(
@@ -93,28 +99,43 @@ async fn read_page(
     serde_json::from_value(reply.ok()?.ok()?).ok()
 }
 
-/// Whether exactly this Fonso was deleted or merged into another.
-pub(super) async fn is_gone(opener: &dyn CatalogOpener, agent: &str) -> bool {
+/// What Agents and Projects says about exactly one Fonso.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fate {
+    /// It was deleted or merged into another.
+    Gone,
+    Live,
+    /// A refusal, or anything that isn't plainly one of the two.
+    Unclear,
+    /// No reply came.
+    NoAnswer,
+}
+
+pub(super) async fn fate(opener: &dyn CatalogOpener, agent: &str) -> Fate {
     let deadline = Instant::now() + CHECK_READ_BUDGET;
     let Ok(Ok(mut route)) = timeout_at(deadline, opener.open()).await else {
-        return false;
+        return Fate::NoAnswer;
     };
     let params = json!({ "agent_id": agent });
     match timeout_at(deadline, route.call(RESOLVE, params)).await {
-        Ok(Ok(reply)) => says_gone(agent, reply),
-        _ => false,
+        Ok(Ok(reply)) => fate_in(agent, reply),
+        Ok(Err(CallError::Refused(..))) => Fate::Unclear,
+        _ => Fate::NoAnswer,
     }
 }
 
-pub(super) fn says_gone(agent: &str, reply: Value) -> bool {
+pub(super) fn fate_in(agent: &str, reply: Value) -> Fate {
     let Ok(resolved) = serde_json::from_value::<Resolved>(reply) else {
-        return false;
+        return Fate::Unclear;
     };
+    if resolved.agent_id != agent {
+        return Fate::Unclear;
+    }
     let reason = resolved.gone.as_ref().map(|gone| gone.reason.as_str());
-    resolved.agent_id == agent
-        && match (resolved.status.as_str(), reason, &resolved.merged_into) {
-            ("retired", Some("deleted"), None) => true,
-            ("merged", Some("merged"), Some(into)) => into != agent,
-            _ => false,
-        }
+    match (resolved.status.as_str(), reason, &resolved.merged_into) {
+        ("retired", Some("deleted"), None) => Fate::Gone,
+        ("merged", Some("merged"), Some(into)) if into != agent => Fate::Gone,
+        ("live", None, None) => Fate::Live,
+        _ => Fate::Unclear,
+    }
 }

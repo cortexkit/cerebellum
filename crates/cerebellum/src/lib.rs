@@ -173,6 +173,9 @@ mod open_app_history;
 pub mod outlook_guard;
 mod permission_cards;
 mod permission_files;
+#[cfg(any(test, all(target_os = "macos", permission_notice_reviewed)))]
+#[cfg_attr(test, allow(dead_code, reason = "no test watches the real Mac"))]
+mod permission_notice;
 mod permission_scope;
 mod permission_setup;
 #[cfg(target_os = "macos")]
@@ -650,8 +653,11 @@ fn declaration_gate_passes(
         return false;
     }
     let id = declaration.capability_id.as_str();
+    // `windows_desktop::declare` holds each Windows row to its Windows reviews.
+    // The rows that send real input also stay behind the reviews below, which
+    // cover that surface on every system but Linux.
     #[cfg(windows)]
-    if windows_desktop::is_row(id) {
+    if windows_desktop::is_row(id) && !windows_desktop::is_input_row(id) {
         return gate_passes(outcomes, "release_signing_topology_revision");
     }
     #[cfg(target_os = "linux")]
@@ -855,7 +861,7 @@ fn computer_tool(id: &str) -> Option<subc_protocol::manifest::Tool> {
     let description = if id == "computer.takeover_scroll" {
         format!(
             "Computer-plane capability {id}. {}",
-            flat_tools::TAKEOVER_SCROLL_NOTE
+            flat_tools::takeover_scroll_note(false, flat_tools::System::THIS)
         )
     } else {
         format!("Computer-plane capability {id}.")
@@ -1123,7 +1129,8 @@ fn browser_build_admits() -> bool {
 const WINDOWS_AGENT_BROWSER_REVIEW: Option<&str> =
     option_env!("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION");
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod windows_desktop;
 #[cfg(windows)]
 mod windows_withheld;
@@ -1149,21 +1156,15 @@ pub use management_dispatch::dispatchable_management_operation;
 /// conversation.
 ///
 /// Each works on state that belongs to the machine or the operator rather than
-/// to a conversation: the browser profile root, a browser launch record that
-/// module startup kept because it could not prove that browser gone, and the
-/// durable "always allow" app grants. None of them
+/// to a conversation: the browser profile root, and a browser launch record that
+/// module startup kept because it could not prove that browser gone. Neither
 /// needs a conversation's grants, so running them with no conversation costs
 /// the operator nothing. Every other operation asks for, reads or acts under a
 /// conversation's permissions, and is a session-bound call.
 fn is_operator_operation(name: &str) -> bool {
     matches!(
         name,
-        management::REBIND_PROFILE_ROOT
-            | management::CLEAR_LAUNCH_RECOVERY
-            | management::LIST_APP_GRANTS
-            | management::REVOKE_APP_GRANT
-            | management::REVOKE_GRANT
-            | management::LIST_GRANTS
+        management::REBIND_PROFILE_ROOT | management::CLEAR_LAUNCH_RECOVERY
     )
 }
 
@@ -3101,6 +3102,8 @@ pub struct Planes {
     deleted_fonsos: Arc<deleted_fonso::Ended>,
     permission_setup: Arc<permission_setup::Signals>,
     mail_address: Option<Arc<mail_address::MailWorker>>,
+    #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+    permission_notices: Arc<permission_notice::PermissionNotices>,
     #[cfg(test)]
     route_test_handler: Option<RouteTestHandler>,
     /// A cursor coordinator for the frame loop's end signals, on every

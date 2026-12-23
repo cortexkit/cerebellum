@@ -39,7 +39,7 @@ impl AgentGrants {
         let _active = lock(&self.active);
         let mut state = self.state.write();
         // An answer that is waiting for this lock must not add a row afterwards.
-        lock(&self.ended).insert(agent.to_owned());
+        self.ended.insert(agent);
         self.recover_for_write(&mut state)?;
         let mut next = state.stored().as_ref().map_err(Clone::clone)?.clone();
         let before = next.grants.len();
@@ -60,9 +60,8 @@ impl AgentGrants {
 
     /// Whether `next` has a new row for an agent that no longer exists.
     pub(super) fn adds_ended_agent(&self, state: &GrantState, next: &AgentGrantStoreState) -> bool {
-        let ended = lock(&self.ended);
         next.grants.iter().any(|row| {
-            ended.contains(row.holder.agent_id())
+            self.ended.contains(row.holder.agent_id())
                 && !state
                     .stored()
                     .as_ref()

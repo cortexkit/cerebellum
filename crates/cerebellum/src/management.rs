@@ -8,9 +8,8 @@
 //! grant (see [`crate::computer_grants`]). A computer action asks for the grant
 //! it needs itself and waits for the answer, so no separate opening call is
 //! required before acting; `computer.open_target` remains for an operator who
-//! wants to settle an application's grant ahead of time, and the grant
-//! listing and revoking operations live here because they are the operator's,
-//! never a model's.
+//! wants to settle an application's grant ahead of time. Listing and revoking
+//! the grants of every agent is Approvals' work, see [`crate::permissions`].
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -47,10 +46,6 @@ use crate::CancelHandle;
 
 /// Settle an application's app grant ahead of any action on it.
 pub const OPEN_TARGET: &str = "computer.open_target";
-/// List the durable "always allow" app grants. Operator-only.
-pub const LIST_APP_GRANTS: &str = "computer.list_app_grants";
-/// Remove a durable "always allow" app grant. Operator-only.
-pub const REVOKE_APP_GRANT: &str = "computer.revoke_app_grant";
 /// Ask a person to issue a hazard-scoped browser action grant.
 pub const OPEN_GRANT: &str = "browser.open_grant";
 /// Copy persistent encrypted login rows from the person's matching browser.
@@ -74,17 +69,12 @@ pub const WOULD_ASK: &str = "grants.would_ask";
 /// Remove the calling agent's own standing browser access, all of it or one
 /// origin's. Only ever narrows, so it asks nobody.
 pub const REVOKE_ACCESS: &str = "browser.revoke_access";
-/// Remove a named agent's standing browser access. Operator-only.
-pub const REVOKE_GRANT: &str = "browser.revoke_grant";
-/// List a named agent's standing browser access and always-allow app grants.
-/// Operator-only.
-pub const LIST_GRANTS: &str = "grants.list";
 /// The supervising module reports that a head session's turn ended, so that
 /// session's agent cursor badge comes off the screen now. The supervisor
 /// only. Interim: to be replaced by a subscription to the harness module's
 /// turn-ended event, after which core's direct call goes away.
 pub const SESSION_TURN_ENDED: &str = "session.turn_ended";
-pub const OPERATIONS: [&str; 29] = [
+pub const OPERATIONS: [&str; 25] = [
     cortexkit_role_tool_display::DISPLAY_READ,
     crate::management_dispatch::ability_access::CHOICES,
     crate::management_dispatch::ability_access::GRANT,
@@ -95,8 +85,6 @@ pub const OPERATIONS: [&str; 29] = [
     crate::management_dispatch::ability_access::AUTOMATIONS,
     WOULD_ASK,
     OPEN_TARGET,
-    LIST_APP_GRANTS,
-    REVOKE_APP_GRANT,
     OPEN_GRANT,
     IMPORT_LOGIN,
     PRESENT,
@@ -106,8 +94,6 @@ pub const OPERATIONS: [&str; 29] = [
     CLEAR_LAUNCH_RECOVERY,
     DETECT_BROWSER,
     REVOKE_ACCESS,
-    REVOKE_GRANT,
-    LIST_GRANTS,
     crate::permissions::LIST,
     crate::permissions::REVOKE,
     crate::private_content::QUERY,
@@ -187,7 +173,9 @@ pub trait TargetResolver: Send + Sync {
         ) {
             Ok(())
         } else {
-            Err(crate::computer_capability::windows_identity::unreadable())
+            Err(crate::computer_capability::windows_identity::unreadable(
+                "the app is no longer the expected process",
+            ))
         }
     }
 
@@ -581,7 +569,9 @@ impl TargetResolver for PlatformResolver {
     #[cfg(windows)]
     fn prove_exact_process(&self, expected: &ProcessGrant) -> Result<(), Value> {
         if !Self::HAS_APP_IDENTITY_READER {
-            return Err(crate::computer_capability::windows_identity::unreadable());
+            return Err(crate::computer_capability::windows_identity::unreadable(
+                "this build has no reader for app identities",
+            ));
         }
         crate::computer_capability::windows_identity::prove_exact_process(expected)
     }
@@ -1427,7 +1417,9 @@ impl ManagementPlane {
         #[cfg(windows)]
         if exact.is_some() && !admission.is_process_bound() {
             return Err(AppRefusal::Resolution(
-                crate::computer_capability::windows_identity::unreadable(),
+                crate::computer_capability::windows_identity::unreadable(
+                    "the approval isn't bound to this process",
+                ),
             ));
         }
         let grant = if admission.waited {

@@ -14,7 +14,7 @@ logging, page-text persistence or background debugger attachment.
    using cerebellum's native-host installation command when available (the installer
    is not included in this directory). Its name must be
    `com.cortexkit.cerebellum`, allowed origin
-   `chrome-extension://bfmlflnlaflnibiellpjjifdbcifciei/`.
+   `chrome-extension://ffbopfgglnaaeofdlccenjbaclhhfemi/`.
 2. In normal Chrome 137+, open `chrome://extensions`, enable **Developer mode**,
    choose **Load unpacked**, and select this `extension/` directory. Branded Chrome
    ignores `--load-extension`; only the approved scratch-profile Chrome for Testing
