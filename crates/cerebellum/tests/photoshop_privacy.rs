@@ -37,7 +37,11 @@ async fn photoshop_and_mail_each_need_only_their_own_key() {
     let f = Fixture::new(person.path(), &OPEN);
     f.turn_on_mail_and_photoshop();
     let export = json!({"document": OPEN[0].0, "format": "png"});
-    let draft = json!({"to": ["test@example.com"], "subject": "Subject", "body": "Body"});
+    // The pretended Mail has several addresses, and this is one of them.
+    let draft = json!({
+        "from": "From@example.net", "to": ["test@example.com"],
+        "subject": "Subject", "body": "Body",
+    });
     for (ability, action, input, offered) in [
         (PHOTOSHOP, "documents", &json!({}), photoshop),
         (PHOTOSHOP, "export", &export, photoshop),
