@@ -47,11 +47,16 @@ follow each other: each request has the cursor of the reply before it, except
 | `check.mail-unavailable` | Mail is closed. The other reasons are `not_permitted` and `timeout`. |
 | `check.mail-address-off` | The person turned the ability off. |
 
-The automation's route declared that it reads `tool-result/v1`, so the result is
-in `structuredContent`. A route that doesn't declare this gets that object alone.
-`mail_unavailable` and `mail_address_off` are expected answers although the
-envelope has `isError` and `errorCode` for them: decide by `outcome` in
-`structuredContent`.
+The automation's route doesn't declare that it reads `tool-result/v1`, so each
+reply is the result alone. `mail_unavailable` and `mail_address_off` are expected
+answers, not failures: decide by `outcome`. A route that declares `tool-result/v1`
+gets the same object in `structuredContent`, with `isError` and `errorCode` for
+these two outcomes.
+
+A check answers within 10 seconds, waiting for Mail and for other Mail actions
+included. If that isn't enough, it answers `mail_unavailable` with the reason
+`timeout`. The row's `reply.max_ms` is far longer because it also covers a full
+disk queue and a blocked connection.
 
 ## Checking and recording
 
