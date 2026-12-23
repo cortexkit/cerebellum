@@ -17,9 +17,11 @@ pub const INVALID: &str = "Enter one email address, such as billing@example.com.
 /// `mail_address_new`.
 pub const NEW_MAIL_TOOL: &str = "Whether new mail arrived for the address you chose for this Fonso, without its sender, subject or text.";
 
-/// What the person can do when Mail can't be read, one sentence per reason.
-pub const NOT_RUNNING: &str = "Open Mail on this computer and try again.";
+/// What the Fonso is told when Mail can't be read. One sentence per reason: what
+/// happened, then what the person can do about it.
+pub const NOT_RUNNING: &str =
+    "Mail is closed on this computer: ask the person to open it, then try again.";
 /// For a person macOS hasn't asked yet and for one who refused.
 pub const NOT_PERMITTED: &str =
-    "Allow Alfonso to control Mail when macOS asks or in System Settings if you refused before.";
-pub const TIMEOUT: &str = "Try again once Mail is responding on this computer.";
+    "macOS doesn't let Alfonso control Mail: ask the person to allow it when macOS asks, or in System Settings if they refused before.";
+pub const TIMEOUT: &str = "Mail didn't answer in time: try again, and if that fails too, ask the person to check Mail on this computer.";

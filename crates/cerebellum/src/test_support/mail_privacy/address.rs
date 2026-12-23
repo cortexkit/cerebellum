@@ -59,8 +59,8 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    /// None in a build without the ability's release key, which serves none of
-    /// this.
+    /// None if this build was compiled without the ability's release key: then
+    /// it serves neither the ability nor the tool.
     pub fn new() -> Option<Self> {
         if !tool::served(Platform::MacOs) {
             return None;

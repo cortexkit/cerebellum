@@ -1,0 +1,70 @@
+# Mail to one address v1
+
+What the settings pages, Automations and Agent Coordination get for the ability
+`@cortexkit/ability-mail-address`, recorded from Cerebellum's real handlers with
+isolated stores and a stand-in for Mail. All addresses and Fonsos (the person's named agents) are made up.
+The wording is provisional until Ufuk approves it.
+
+Each `.request.json`, `.confirm.json` and `.reply.json` holds one frame body
+without the frame header. The final newline isn't sent. `SHA256SUMS` hashes the
+complete files, with that newline.
+
+## Settings
+
+| File | What it shows |
+| --- | --- |
+| `choices.request` | The request behind all five `choices` replies below. |
+| `choices.no-address` | No address is saved. The section has `input`, so it is a text field: at most `max_bytes` bytes, with `hint` below it. |
+| `choices.saved` | The saved address, in `picks` and as the only option. |
+| `choices.not-running`, `choices.not-permitted` | The same with `source_state`: Mail is closed, or macOS doesn't let Alfonso control it, because the person refused or was never asked. Without `source_state` nothing is known to be wrong. |
+| `grant` | A save. `grant.confirm` is what the person confirms; it names the address. |
+| `grant.items` | The same in one save with Calendar. |
+| `address-invalid` | A name in front of the address. Nobody is asked to confirm. `message` is the text for the person, and the address in it is a fixed example. |
+| `address-taken`, `address-taken.items` | Another Fonso has the address, here in another spelling of upper and lower case. `detail.agent_id` says which one. In a save with `items`, `detail` also names the ability, and nothing of that save is made. |
+| `get`, `list` | The ability while it is on. `list` is that of a macOS build that doesn't offer Mail Drafts. |
+
+## What Agent Coordination reads
+
+`automations.request` has three replies. `automations.listed` has one row for each
+Fonso with a saved address. `automations.none` says that no Fonso has one.
+`automations.incomplete` says that it isn't known, here because the saved
+permissions can't be read; nothing may be switched off because of it.
+
+## The tool `mail_address_new`
+
+`catalog-row.json` is the tool's row in the reply to `tool.catalog`. The checks
+follow each other: each request has the cursor of the reply before it, except
+`check.mail-address-off`, which has that of `check.reset`.
+
+| File | What it shows |
+| --- | --- |
+| `check.first` | No cursor yet. Mail that is already there is never counted. |
+| `check.nothing-new` | A count of 0. |
+| `check.two-new` | Two new mails. |
+| `check.more` | 51 new mails came. One check counts at most 50 of them, and `more` says that this pass over the inboxes isn't finished. `more` can also come with a count of 0. |
+| `check.rest` | The next check goes on from there and finds the last one. |
+| `check.reset` | The person chose another address, so the cursor and everything counted with it are of no use any more. |
+| `check.mail-unavailable` | Mail is closed. The other reasons are `not_permitted` and `timeout`. |
+| `check.mail-address-off` | The person turned the ability off. |
+
+The automation's route declared that it reads `tool-result/v1`, so the result is
+in `structuredContent`. A route that doesn't declare this gets that object alone.
+`mail_unavailable` and `mail_address_off` are expected answers although the
+envelope has `isError` and `errorCode` for them: decide by `outcome` in
+`structuredContent`.
+
+## Checking and recording
+
+The recording tests need a build with the ability's release key; any value will
+do for a test. They compare every body byte for byte:
+
+    CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=test \
+      cargo test --locked -p cerebellum --lib match_the_recorded_samples
+
+To record, also set `CEREBELLUM_RECORD_MAIL_ADDRESS_SAMPLES` to the absolute path
+of a folder. The tests then write the files there instead. Copy them here, look
+at what changed, and write `SHA256SUMS` again in this folder:
+
+    shasum -a 256 README.md *.json > SHA256SUMS
+
+The checksums are checked in every build, with and without the key.

@@ -189,20 +189,53 @@ pub(super) async fn scan(log: &Log) {
 
 /// Each line about the ability says how one call ended and nothing else.
 fn check_journal(journal: &str) {
+    const SAID: [&str; 10] = [
+        "ability",
+        "count",
+        "duration_ms",
+        "event",
+        "host_calls",
+        "more",
+        "operation",
+        "outcome",
+        // Which build of the ability ran, the same for every Fonso.
+        "package_digest",
+        "version",
+    ];
     let mut ended = Vec::new();
     for line in journal.lines() {
         let detail = serde_json::from_str::<Value>(line).unwrap()["detail"].take();
         if detail["ability"] != MAIL_ADDRESS {
             continue;
         }
-        eprintln!("{detail}");
+        let members = detail.as_object().unwrap().keys();
+        let other: Vec<_> = members
+            .filter(|key| !SAID.contains(&key.as_str()))
+            .collect();
+        assert!(other.is_empty(), "{other:?} in {detail}");
         assert!(detail["duration_ms"].is_u64(), "{detail}");
-        ended.push((
-            text(&detail["event"]),
-            detail["operation"].as_str().map(str::to_owned),
-            text(&detail["outcome"]),
-            detail["count"].as_u64(),
-        ));
+        let operation = detail["operation"].as_str().unwrap_or("check");
+        let count = match detail["count"].as_u64() {
+            Some(count) => format!(" {count}"),
+            None => String::new(),
+        };
+        ended.push(format!("{operation}: {}{count}", text(&detail["outcome"])));
     }
-    panic!("{ended:#?}");
+    assert_eq!(
+        ended,
+        [
+            "check: ok 0",
+            "check: ok 2",
+            "check: ability_args_invalid",
+            "messages.list: ok",
+            "messages.get: ok",
+            "messages.get: mail_not_found",
+            "messages.get: ability_input_invalid",
+            "messages.list: ability_args_invalid",
+            "check: ok 0",
+            "check: mail_unavailable",
+            "messages.list: mail_unavailable",
+            "check: mail_address_off",
+        ]
+    );
 }

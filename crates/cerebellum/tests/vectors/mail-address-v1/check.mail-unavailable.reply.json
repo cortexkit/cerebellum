@@ -1,0 +1,1 @@
+{"content":[{"type":"text","text":"Mail unavailable.\nReason: not running."}],"structuredContent":{"message":"Mail is closed on this computer: ask the person to open it, then try again.","outcome":"mail_unavailable","reason":"not_running"},"isError":true,"errorCode":"mail_unavailable"}

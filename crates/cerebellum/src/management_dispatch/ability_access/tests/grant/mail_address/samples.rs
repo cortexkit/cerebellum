@@ -7,7 +7,8 @@ use crate::{
     test_support::mail_address_samples::sample,
 };
 
-const MIRA: &str = "fonso-mira";
+/// The one Fonso the fixture knows by name.
+const MIRA: &str = AGENT;
 const LIN: &str = "fonso-lin";
 const MIRAS: &str = "mira.billing@example.com";
 const LINS: &str = "orders@example.com";
@@ -96,7 +97,8 @@ async fn settings_and_automations_match_the_recorded_samples() {
     }
     let get = json!({"method": GET, "params": named});
     assert_eq!(exchange(&f, "get", "get", get).await, granted);
-    // A build with the key of Mail Drafts lists that ability too.
+    // The recorded list is that of a build compiled without the release key of
+    // Mail Drafts. With it, the reply has one more ability.
     if hidden_builtin(Platform::MacOs, MAIL_DRAFTS) {
         let list = json!({"method": LIST, "params": {"agent_id": MIRA}});
         exchange(&f, "list", "list", list).await;
