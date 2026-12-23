@@ -1891,6 +1891,28 @@ where
             return unposted(reply);
         }
 
+        // Foreground mode brought the application forward before its focus was
+        // read, and the badge has been on its way since. An application that
+        // first comes forward and then opens its password field, as a password
+        // manager does, has done it by now.
+        #[cfg(not(windows))]
+        if check_focus && foreground.is_some_and(|front| front.fronting.fronted) {
+            let source = self.app_state_source.clone();
+            let focus_grant = grant.clone();
+            let focus_work = work.clone();
+            let focus = tokio::task::spawn_blocking(move || {
+                let _ax = focus_work.bound_ax();
+                keystrokes::read_target_focus(source.as_ref(), &focus_grant).map(|_| ())
+            })
+            .await
+            .unwrap_or(Err(keystrokes::FocusRefusal::Unreadable));
+            if let Err(refusal) = focus {
+                let mut reply = refusal.reply();
+                admission.decorate(&mut reply);
+                return unposted(reply);
+            }
+        }
+
         // Both temporary chord routes need exclusive focus ownership and a
         // restore owner before activation, but retain distinct authorization.
         let mut chord_hooks = None;
@@ -2069,6 +2091,10 @@ where
                     second.unless_focus_is_secure(self.app_state_source.clone(), grant.clone());
             }
             hooks.allow_second_front(second);
+            #[cfg(not(windows))]
+            if check_focus {
+                hooks.check_focus_in_front(self.app_state_source.clone(), grant.clone());
+            }
         }
         if let Some(replacement) = replacement.as_ref() {
             let source = self.app_state_source.clone();
@@ -2278,11 +2304,19 @@ where
                 // posts_returned: see `post_call_made` for why the two differ.
                 unposted_refusal =
                     keystrokes::post_call_made(&refusal, bracket.as_ref()) == Some(false);
-                let mut refused = self.keyboard_dispatch_reply(
-                    &refusal,
-                    bracket.as_ref(),
-                    chord_names.as_deref(),
-                );
+                // The focus that refuses in front refuses in the same words as
+                // the one that is read before the front.
+                let focus_refusal = chord_hooks
+                    .as_ref()
+                    .and_then(fronting::CellHooks::focus_refusal);
+                let mut refused = match focus_refusal {
+                    Some(focus) => focus.reply(),
+                    None => self.keyboard_dispatch_reply(
+                        &refusal,
+                        bracket.as_ref(),
+                        chord_names.as_deref(),
+                    ),
+                };
                 // A bracket that stopped part-way may already have posted
                 // earlier chunks. Saying how many keeps a caller from retrying
                 // text that partly landed as though none of it had.

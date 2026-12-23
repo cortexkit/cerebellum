@@ -457,6 +457,9 @@ use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy
 mod background_pictures;
 #[cfg(target_os = "macos")]
 mod dock_samples;
+// The Windows driver reads the focus in front itself.
+#[cfg(not(windows))]
+mod focus_in_front;
 mod menu_commands;
 mod screen_lock;
 mod second_front;
@@ -528,8 +531,9 @@ struct ScreenState {
     /// These elements of the desk read enabled while the target is
     /// fronted, and disabled again once another application is.
     enable_on_front: Vec<u64>,
-    /// The target's focused element can't be read any more once it is in front.
-    focus_unreadable_on_front: bool,
+    /// The target has this focus from when it is brought forward for the given
+    /// time, counted from 1.
+    focus_on_front: Option<(usize, support::DeskFocus)>,
     /// A chord's post stays in flight, with its keys down, until this call's
     /// terminal is chosen, and then fails with them possibly held.
     hold_until_stopped: Option<Arc<crate::TerminalArbiter>>,
@@ -621,7 +625,7 @@ impl Screen {
                 panic_during_release: false,
                 release_ok: true,
                 enable_on_front: Vec::new(),
-                focus_unreadable_on_front: false,
+                focus_on_front: None,
                 hold_until_stopped: None,
                 posting: None,
                 releasing: None,
@@ -656,28 +660,26 @@ impl Screen {
     }
 
     fn front(&self, who: &str, pid: u32) -> bool {
-        let (comes_forward, enable, focus_unreadable) = {
+        let (comes_forward, enable) = {
             let mut state = self.state();
-            state.log.push(format!("{who}:{pid}"));
+            let request = format!("{who}:{pid}");
+            state.log.push(request.clone());
             if pid == TARGET {
+                let fronts = state.log.iter().filter(|line| **line == request).count();
+                if let Some((_, focus)) = state.focus_on_front.filter(|(nth, _)| *nth == fronts) {
+                    self.desk.state().focus = focus;
+                }
                 state.locked |= state.lock_on_front;
                 if let Some(delay) = state.front_delay_ms {
                     state.pending_front_at = Some(state.now + delay);
                     return true;
                 }
             }
-            (
-                state.comes_forward,
-                state.enable_on_front.clone(),
-                state.focus_unreadable_on_front && pid == TARGET,
-            )
+            (state.comes_forward, state.enable_on_front.clone())
         };
         if comes_forward {
             let mut desk = self.desk.state();
             desk.frontmost = Some(pid);
-            if focus_unreadable {
-                desk.focus = support::DeskFocus::Unreadable;
-            }
             for token in enable {
                 if let Some(element) = desk.elements.get_mut(&token) {
                     element.enabled = Some(pid == TARGET);
@@ -4215,7 +4217,7 @@ async fn a_front_then_an_early_refusal_writes_its_own_fronted_row() {
     // The keystrokes are refused once the front is done, when the focused
     // element they would go to cannot be read. Unreadable from the start, it
     // would end the call on Windows before anything is fronted.
-    rig.screen.state().focus_unreadable_on_front = true;
+    rig.screen.state().focus_on_front = Some((1, support::DeskFocus::Unreadable));
     let before = journal_results(&rig).len();
     let reply = rig
         .call(
