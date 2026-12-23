@@ -8,8 +8,9 @@ Contacts or Reminders data is involved.
 
 Each file is an array of samples. `case` says what the sample shows; it is not
 sent. `request` and `reply` are the frame bodies. A `confirmation` is the text
-the person was asked to confirm before the reply. A save without it was refused
-before anyone was asked. All text for people is provisional.
+the person was asked to confirm before the reply. A save without it asked
+nobody: it was refused before the question, or it only takes something away. All
+text for people is provisional.
 
 ## `settings-list.json`
 
@@ -28,16 +29,22 @@ When it is absent, the save is for reading only.
 
 - A saved reply says in `changes` what holds now. In the last sample `true` was
   asked for, but only the access could be saved, so the reply says `false`.
+- A save that only turns changes off, or drops picks while changes are on, asks
+  for no confirmation. The same holds for a batch in which every item is such a
+  save. If one item isn't, the person confirms the text for the whole batch. The
+  person is also asked if the saved permissions to make changes can't be read.
 - An older client doesn't send `changes`. While changes are on, its save is
-  refused with `ability_changed` and `detail.reason: "changes_required"`, and
-  nothing changes.
+  refused with `ability_changes_required`, and nothing changes. Choosing again
+  doesn't help: the app has to be updated. In a batch, `detail.ability` names
+  the ability.
 - `save_unconfirmed` means that the result isn't known. Read the list again.
 
 ## `permissions.json`
 
 A standing approval for one kind of change in one place is a row with
 `scope: "ability_change"`. Its id starts with `change-rule-`; the samples use a
-fixed one. `scope_label` names the action, the place and its account.
+fixed one. `subject_label` names the action, and `scope_label` only the place
+with its account.
 
 - When the approvals can't be read, the list still has every other permission
   and `incomplete: ["ability_changes"]`. None of the missing approvals is in

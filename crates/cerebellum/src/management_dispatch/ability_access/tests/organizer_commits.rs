@@ -3,7 +3,7 @@
 
 use super::grant_items::{notices, NOTES, REMINDERS};
 use super::organizer_saves::{
-    batch, confirmed, item, rig, saved, saved_grant, saved_items, single, Rig, CALENDAR,
+    batch, confirmed, item, rig, saved, saved_grant, saved_items, single, unasked, Rig, CALENDAR,
 };
 use super::*;
 use crate::ability_changes::{
@@ -206,7 +206,7 @@ async fn turning_changes_off_and_on_brings_back_neither_a_rule_nor_an_attempt() 
     let old = r.generation(CALENDAR).unwrap();
     let waiting = r.begin_attempt(CALENDAR);
     let off = single(item(CALENDAR, &["live"], Some(false)));
-    assert_eq!(confirmed(&r, &off, CALENDAR_OFF, || ()).await, saved(false));
+    assert_eq!(unasked(&r, &off).await, saved(false));
     assert_eq!(r.calendar_on(), Ok(false));
     assert!(!r.has_opt_in(StoredAbility::Calendar));
     let on = single(item(CALENDAR, &["live"], Some(true)));
@@ -241,7 +241,11 @@ async fn a_failed_removal_saves_nothing_and_refuses_changes_until_a_later_one() 
             } else {
                 (single(off), CALENDAR_OFF)
             };
-            let reply = confirmed(&r, &params, summary, || ()).await;
+            let reply = if in_batch {
+                confirmed(&r, &params, summary, || ()).await
+            } else {
+                unasked(&r, &params).await
+            };
             assert_unknown(&reply);
             assert_eq!(r.both_files().0, grants);
             assert_eq!(r.store().save_count(), 0);
@@ -256,6 +260,8 @@ async fn a_failed_removal_saves_nothing_and_refuses_changes_until_a_later_one() 
 
             r.changes.fail_at(&[]);
             assert_ne!(r.calendar_on(), Ok(true), "{step:?}");
+            // Changes no longer count as on, so the repeat is an ordinary save,
+            // which asks.
             assert!(confirmed(&r, &params, summary, || ()).await["result"].is_object());
             assert_eq!(r.calendar_on(), Ok(false));
         }
@@ -408,15 +414,19 @@ async fn a_change_already_handed_over_only_makes_the_reply_unconfirmed() {
     let off = single(item(CALENDAR, &["live"], Some(false)));
     let other_picks = single(item(CALENDAR, &["other"], Some(true)));
     for (end, confirms) in [(HandoffEnd::Done, true), (HandoffEnd::Uncertain, false)] {
-        for (params, summary, on) in [
-            (&off, CALENDAR_OFF, false),
-            (&other_picks, CALENDAR_ON, true),
-        ] {
+        for (params, on) in [(&off, false), (&other_picks, true)] {
             let r = rig(&[(CALENDAR, &["live"], true)]);
             let old = r.generation(CALENDAR);
             let handoff = r.hand_over(CALENDAR);
+            let save = async {
+                if on {
+                    confirmed(&r, params, CALENDAR_ON, || ()).await
+                } else {
+                    unasked(&r, params).await
+                }
+            };
             let (reply, ()) = tokio::join!(
-                confirmed(&r, params, summary, || ()),
+                save,
                 end_after(handoff, end, || {
                     r.store().save_count() == 1 && r.generation(CALENDAR).is_some() == on
                 })
@@ -441,10 +451,7 @@ async fn a_change_already_handed_over_only_makes_the_reply_unconfirmed() {
     // One that is still running after the wait.
     let r = rig(&[(CALENDAR, &["live"], true)]);
     let _running = r.hand_over(CALENDAR);
-    assert_eq!(
-        confirmed(&r, &off, CALENDAR_OFF, || ()).await,
-        unconfirmed()
-    );
+    assert_eq!(unasked(&r, &off).await, unconfirmed());
     assert_eq!(r.calendar_on(), Ok(false));
 }
 

@@ -13,7 +13,7 @@
           "id": "change-rule-0000000000000000000000000000000000000000000000000000000000000001",
           "module": "cerebellum",
           "scope": "ability_change",
-          "scope_label": "Edit events in the calendar “A calendar” (An account)",
+          "scope_label": "The calendar “A calendar” (An account)",
           "subject_label": "Edit events"
         }
       ]
@@ -104,7 +104,7 @@
           "id": "change-rule-0000000000000000000000000000000000000000000000000000000000000001",
           "module": "cerebellum",
           "scope": "ability_change",
-          "scope_label": "Edit events in the calendar “A calendar” (An account)",
+          "scope_label": "The calendar “A calendar” (An account)",
           "subject_label": "Edit events"
         }
       ]
