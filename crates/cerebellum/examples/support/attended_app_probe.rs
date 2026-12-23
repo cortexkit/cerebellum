@@ -596,6 +596,24 @@ fn take_timing(pid: u32) -> Option<cerebellum::desk_probe::FrontingTiming> {
     take_timings(pid).pop()
 }
 
+/// What each sequence since the last call left in the idle history. A gesture
+/// that posted records its own posts instead and does not appear here.
+fn marker_ends() -> Vec<Value> {
+    cerebellum::computer::dispatch::marker_probe::take()
+        .into_iter()
+        .map(|end| {
+            json!({
+                "carried": end.cleared_by.is_none(),
+                "cleared_by": end.cleared_by.map(|why| format!("{why:?}")),
+                "marker_after_idle_read_ms": millis(end.marker_at.saturating_duration_since(end.reading_began)),
+                "decided_after_marker_ms": millis(end.decided_at.saturating_duration_since(end.marker_at)),
+                "tap_live": end.evidence.observer_live,
+                "deliberate_idle": format!("{:?}", end.evidence.deliberate_idle),
+            })
+        })
+        .collect()
+}
+
 fn confirmed_at(timing: &cerebellum::desk_probe::FrontingTiming) -> Option<Instant> {
     Some(timing.front_requested_at? + Duration::from_secs_f64(timing.confirmed_front_ms? / 1000.0))
 }
@@ -610,6 +628,7 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         return 2;
     }
     let _ = take_timing(pid);
+    let _ = marker_ends();
     let started = Instant::now();
     let cold = call("computer.takeover_click", image.click()).await;
     let cold_call_ms = millis(started.elapsed());
@@ -645,6 +664,7 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         )
         .await;
         let front_timing = take_timing(pid);
+        let own_front_marker = marker_ends();
         let Some(at) = front_timing.as_ref().and_then(confirmed_at) else {
             println!(
                 "RECORD takeover_after_front {}",
@@ -666,17 +686,20 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         }
         let click_ms = millis(at.elapsed());
         let click = call("computer.takeover_click", image.click()).await;
+        let click_marker = marker_ends();
         println!(
             "RECORD takeover_after_front {}",
             json!({
                 "scheduled_ms": delay_ms, "click_started_ms": click_ms,
                 "own_front": reply_evidence(&front), "click": reply_evidence(&click),
                 "not_idle": click["outcome"] == "not_idle",
+                "own_front_marker": own_front_marker, "click_marker": click_marker,
             })
         );
         measured += usize::from(click_ms <= delay_ms as f64 + 50.0);
         tokio::time::sleep(QUIET).await;
         let _ = take_timing(pid);
+        let _ = marker_ends();
     }
     println!(
         "RECORD takeover_summary confirmed_cold={} timed_clicks={measured}/3",

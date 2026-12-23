@@ -340,12 +340,6 @@ impl Planes {
         let _ = calls.display.set(Arc::downgrade(&routes.display));
         let egress_deadlines = Arc::new(ConnectionDeadlines::default());
         egress_deadlines.install_display(Arc::clone(&routes.display));
-        #[cfg(target_os = "macos")]
-        let global_dispatch_review_revision =
-            compiled_release_inputs().global_dispatch_review_revision;
-        #[cfg(target_os = "macos")]
-        let takeover_dispatch_review_revision =
-            compiled_release_inputs().takeover_dispatch_review_revision;
         #[cfg(target_os = "linux")]
         let computer_context = default_computer_context();
         #[cfg(target_os = "macos")]
@@ -407,13 +401,15 @@ impl Planes {
             approvals: Arc::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             computer: computer_capability::computer_audit(journal).map(|audit| {
-                // One idle estimator for the plane's lifetime: it exists to
-                // remember the previous sequence's posts, which a per-dispatch
-                // driver cannot do.
                 #[cfg(target_os = "macos")]
-                let user_idle = Arc::new(std::sync::Mutex::new(
-                    cerebellum_computer::dispatch::UserIdleEstimator::new(),
-                ));
+                let make_driver = computer_capability::mac_driver::mac_driver_factory(
+                    computer_capability::mac_driver::MacDriverReviews::of_this_build(),
+                );
+                #[cfg(target_os = "windows")]
+                let make_driver = || {
+                    computer_capability::NativeComputerPlatformDriver::default()
+                        .without_expected_post_condition()
+                };
                 Arc::new(
                     computer_capability::ComputerPlane::with_synthetic_driver(
                         audit,
@@ -421,28 +417,7 @@ impl Planes {
                         // accessibility trees, and a stale cache may name a process
                         // generation that is gone. Synthetic requests declare no
                         // post-condition, so their effects remain indeterminate.
-                        move || {
-                            let driver =
-                                computer_capability::NativeComputerPlatformDriver::default()
-                                    .without_expected_post_condition();
-                            #[cfg(target_os = "macos")]
-                            let driver = driver
-                                .with_global_dispatch_review_revision(
-                                    global_dispatch_review_revision.clone(),
-                                )
-                                .with_takeover_dispatch_review_revision(
-                                    takeover_dispatch_review_revision.clone(),
-                                )
-                                .with_takeover_pointer_fronting_review_revision(
-                                    compiled_release_inputs()
-                                        .takeover_pointer_fronting_review_revision,
-                                )
-                                .with_keyboard_layout_reader(
-                                    computer_capability::keyboard_layout::keyboard_layout_reader(),
-                                )
-                                .with_shared_user_idle(user_idle.clone());
-                            driver
-                        },
+                        make_driver,
                     )
                     .with_launch_history(match journal {
                         JournalPersistence::Durable => {

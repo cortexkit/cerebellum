@@ -132,6 +132,8 @@ pub use latency::UNIT_POST_COST_MAX_AGE;
 pub(crate) use latency::UnitPostCosts;
 #[cfg(target_os = "macos")]
 pub(crate) use latency::{measured_unit_post_cost_ms, record_unit_post_cost_ms};
+#[cfg(feature = "desk-probe")]
+pub use marker_idle::probe as marker_probe;
 pub use marker_idle::*;
 pub use press::*;
 pub use reason::*;

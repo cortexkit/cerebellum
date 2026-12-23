@@ -1307,6 +1307,7 @@ mod desk {
 
     use cerebellum::cingulate_client::desk::ConsentDesk;
     use cerebellum::cingulate_client::live_call::{LiveCall, NotLive};
+    use cerebellum::computer_capability::mac_driver::{mac_driver_factory, MacDriverReviews};
     use cerebellum::computer_capability::{
         computer_audit, servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
     };
@@ -1316,7 +1317,7 @@ mod desk {
     use cerebellum::management::{ManagementPlane, PlatformResolver, TargetResolver};
     use cerebellum::{HealthState, JournalPersistence};
     use cerebellum_computer::platform::native::NativeCaptureBackend;
-    use cerebellum_computer::platform::{MacOs26PlatformDriver, ProcessGrant, TargetResolution};
+    use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
     use cerebellum_core::clock::SystemClock;
     use cerebellum_core::dispatch::{DispatchTimingState, InFlightGuard};
     use cerebellum_core::identity::SessionKind;
@@ -3170,14 +3171,11 @@ mod desk {
         let plane = Arc::new(ComputerPlane::<NativeCaptureBackend, _, _, _, _>::with_synthetic_driver_and_result_schema_enforcement(
             audit,
             ResultSchemaEnforcement::Withhold,
-            move || {
-                MacOs26PlatformDriver::default()
-                    .without_expected_post_condition()
-                    .with_keyboard_layout_reader(cerebellum::keyboard_layout_reader())
-                    .with_takeover_dispatch_review_revision(review.clone())
-                    .with_global_dispatch_review_revision(pointer_review.clone())
-                    .with_takeover_pointer_fronting_review_revision(pointer_review.clone())
-            },
+            mac_driver_factory(MacDriverReviews {
+                global_dispatch: pointer_review.clone(),
+                takeover_dispatch: review,
+                takeover_pointer_fronting: pointer_review,
+            }),
         )
         .with_fronting_bracket_admitted(true)
         .with_takeover_pointer_fronting_admitted(pointer_arm)

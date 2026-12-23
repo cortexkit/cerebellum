@@ -119,6 +119,8 @@ pub(crate) mod fronting;
 mod fronting_tests;
 pub mod image_freshness;
 pub(crate) mod image_withholding;
+#[cfg(target_os = "macos")]
+pub mod mac_driver;
 #[cfg(test)]
 mod menu_settle_tests;
 pub(crate) mod operator_confirm;
