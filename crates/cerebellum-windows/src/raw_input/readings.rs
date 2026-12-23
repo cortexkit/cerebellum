@@ -102,6 +102,9 @@ pub(super) struct Atomics {
     /// The keys that untagged input holds down, one bit per virtual key. It
     /// says which keys are down now and keeps no record of what was typed.
     untagged_down: [AtomicU64; 4],
+    /// The number of the last unlock while no key press has followed it, else
+    /// 0. A gap in which a press could have been missed counts as one.
+    unlock_without_press: AtomicU64,
     last_untagged: AtomicU64,
     /// One more than the `GetTickCount` value, so that 0 means "never".
     last_untagged_ms: AtomicU64,
@@ -126,6 +129,7 @@ impl Atomics {
     pub(super) const fn new() -> Self {
         Self {
             untagged_down: [const { AtomicU64::new(0) }; 4],
+            unlock_without_press: AtomicU64::new(0),
             last_untagged: AtomicU64::new(0),
             last_untagged_ms: AtomicU64::new(0),
             echo_marker: AtomicU32::new(0),
@@ -144,6 +148,7 @@ impl Atomics {
 
     pub(super) fn reset(&self) {
         for counter in [
+            &self.unlock_without_press,
             &self.last_untagged,
             &self.last_untagged_ms,
             &self.echo_tick,
@@ -165,6 +170,9 @@ impl Atomics {
 
     /// Record that `packet`'s input moved `key`.
     pub(super) fn record_key(&self, packet: Packet, key: u8, up: bool) {
+        if !up {
+            self.unlock_without_press.store(0, Release);
+        }
         if packet != Packet::Untagged {
             return;
         }
@@ -174,6 +182,11 @@ impl Atomics {
         } else {
             word.fetch_or(bit, AcqRel);
         }
+    }
+
+    /// The number of the last unlock, if no key press followed it.
+    pub(super) fn unlock_without_press(&self) -> Option<u64> {
+        Some(self.unlock_without_press.load(Acquire)).filter(|unlock| *unlock != 0)
     }
 
     pub(super) fn untagged_key_down(&self, key: u8) -> bool {
@@ -204,6 +217,7 @@ impl Atomics {
     }
 
     pub(super) fn record_read_failure(&self) {
+        self.unlock_without_press.store(0, Release);
         self.forget_untagged_keys();
         self.read_failures.fetch_add(1, Release);
     }
@@ -212,17 +226,23 @@ impl Atomics {
         self.probe_key_downs.fetch_add(1, Release);
     }
 
+    /// A switch leaves the last unlock as it is: the switch from the lock
+    /// screen to the person's desktop can be reported after the unlock.
     pub(super) fn record_desktop_switch(&self) {
         self.forget_untagged_keys();
         self.desktop_switches.fetch_add(1, Release);
     }
 
     pub(super) fn record_session_change(&self, code: usize) {
-        match code {
-            WTS_SESSION_LOCK => self.session_locks.fetch_add(1, Release),
-            WTS_SESSION_UNLOCK => self.session_unlocks.fetch_add(1, Release),
+        let unlock = match code {
+            WTS_SESSION_LOCK => {
+                self.session_locks.fetch_add(1, Release);
+                0
+            }
+            WTS_SESSION_UNLOCK => self.session_unlocks.fetch_add(1, Release) + 1,
             _ => 0,
         };
+        self.unlock_without_press.store(unlock, Release);
         self.forget_untagged_keys();
         self.session_changes.fetch_add(1, Release);
     }
@@ -238,6 +258,7 @@ impl Atomics {
             }
             Some(_) => return,
         };
+        self.unlock_without_press.store(0, Release);
         self.forget_untagged_keys();
         counter.fetch_add(1, Release);
     }
@@ -406,6 +427,37 @@ mod tests {
         atomics.record_key(Packet::Untagged, LEFT_CTRL, false);
         atomics.record_foreground(Some((false, MEDIUM_INTEGRITY_RID)));
         assert!(atomics.untagged_key_down(LEFT_CTRL));
+    }
+
+    #[test]
+    fn raw_input_keeps_an_unlock_only_until_a_key_press_can_have_followed_it() {
+        let atomics = Atomics::new();
+        assert_eq!(atomics.unlock_without_press(), None);
+        for (unlock, ends) in [
+            (|atomics| atomics.record_key(Packet::Untagged, 0x41, false)) as fn(&Atomics),
+            // Our own press: a key we leave down is then no leftover from
+            // before the unlock.
+            |atomics| atomics.record_key(Packet::Ours, 0x41, false),
+            Atomics::record_read_failure,
+            |atomics| atomics.record_session_change(WTS_SESSION_LOCK),
+            |atomics| atomics.record_foreground(None),
+            Atomics::reset,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            atomics.record_session_change(WTS_SESSION_LOCK);
+            assert_eq!(atomics.unlock_without_press(), None);
+            atomics.record_session_change(WTS_SESSION_UNLOCK);
+            // The Enter that finished the PIN goes up, and the mouse moves.
+            atomics.record_key(Packet::Untagged, 0x0D, true);
+            atomics.record(Packet::Untagged, 1, 1);
+            atomics.record_desktop_switch();
+            atomics.record_foreground(Some((false, MEDIUM_INTEGRITY_RID)));
+            assert_eq!(atomics.unlock_without_press(), Some(unlock as u64 + 1));
+            ends(&atomics);
+            assert_eq!(atomics.unlock_without_press(), None);
+        }
     }
 
     #[test]
