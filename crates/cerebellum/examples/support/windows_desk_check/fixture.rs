@@ -529,6 +529,7 @@ fn make_windows(titles: &[&str], extra: Option<fn(Hwnd) -> io::Result<()>>) -> i
             match GetMessageW(&mut message, null_mut(), 0, 0) {
                 -1 => return Err(io::Error::last_os_error()),
                 0 => return Ok(()),
+                _ if input::dialog_message(&message) => {}
                 _ => {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);

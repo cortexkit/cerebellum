@@ -63,13 +63,11 @@ pub(super) fn stall_recovered(reply: &Value) -> bool {
         && reply["truncation"].is_null()
 }
 
-pub(super) fn foreground_block_refused(reply: &Value, posts: Option<usize>) -> bool {
-    reply["outcome"] == "observer_unavailable"
-        && reply["reason"] == "hardware_input_observer_unavailable"
-        && reply["remedy"]
-            .as_str()
-            .is_some_and(|remedy| remedy.contains("Nothing was sent."))
-        && posts == Some(0)
+/// A press on the app in front is delivered once and answered, although the app
+/// is busy with it for a while. The product serves it since it watches the
+/// keyboard and mouse for the person.
+pub(super) fn foreground_press_delivered(reply: &Value, posts: Option<usize>) -> bool {
+    reply["outcome"] == "completed" && posts == Some(1)
 }
 
 fn numbered_line(line: &str) -> Option<(&str, &str)> {
@@ -198,21 +196,18 @@ mod tests {
     }
 
     #[test]
-    fn windows_desk_foreground_refusal_requires_zero_observed_posts() {
-        let reply = json!({
-            "outcome":"observer_unavailable",
-            "reason":"hardware_input_observer_unavailable",
-            "remedy":"Nothing was sent. Call read_state again."
+    fn windows_desk_foreground_press_needs_its_reply_and_exactly_one_delivery() {
+        let done = json!({"outcome": "completed"});
+        assert!(foreground_press_delivered(&done, Some(1)));
+        for posts in [None, Some(0), Some(2)] {
+            assert!(!foreground_press_delivered(&done, posts));
+        }
+        let refused = json!({
+            "outcome": "observer_unavailable",
+            "reason": "hardware_input_observer_unavailable",
         });
-        assert!(foreground_block_refused(&reply, Some(0)));
-        assert!(!foreground_block_refused(&reply, None));
-        assert!(!foreground_block_refused(&reply, Some(1)));
-        let mut unknown = reply.clone();
-        unknown["outcome"] = json!("dispatch_outcome_unknown");
-        assert!(!foreground_block_refused(&unknown, Some(0)));
-        let mut no_delivery_claim = reply;
-        no_delivery_claim["remedy"] = json!("Call read_state again.");
-        assert!(!foreground_block_refused(&no_delivery_claim, Some(0)));
+        assert!(!foreground_press_delivered(&refused, Some(0)));
+        assert!(!foreground_press_delivered(&refused, Some(1)));
     }
 
     #[test]

@@ -1,15 +1,18 @@
 //! Raw input observations and posts. The caller supplies the hook disposition.
 
+use crate::message_pump::{self, Stop};
 use std::cell::RefCell;
 use std::io;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    System::SystemInformation::GetTickCount,
+    System::{
+        SystemInformation::GetTickCount,
+        Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL},
+    },
     UI::{
         Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
         Input::KeyboardAndMouse::{
@@ -19,10 +22,9 @@ use windows_sys::Win32::{
             MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+            CallNextHookEx, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
             EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND, HC_ACTION, KBDLLHOOKSTRUCT, MSG,
-            MSLLHOOKSTRUCT, PM_NOREMOVE, PM_REMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-            WINEVENT_OUTOFCONTEXT,
+            MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
         },
     },
 };
@@ -43,6 +45,8 @@ pub enum RawInputEvent {
         tag: usize,
         message: u32,
         point: (i32, i32),
+        /// `mouseData`: the wheel amount or the side button, in the high word.
+        data: u32,
         flags: u32,
         injected: bool,
         event_tick: u32,
@@ -97,6 +101,7 @@ unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRE
             tag: event.dwExtraInfo,
             message: message as u32,
             point: (event.pt.x, event.pt.y),
+            data: event.mouseData,
             flags: event.flags,
             injected: event.flags & 1 != 0,
             event_tick: event.time,
@@ -125,7 +130,7 @@ unsafe extern "system" fn window_event(
 }
 
 pub struct InputHooks {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -140,12 +145,18 @@ impl InputHooks {
         callback: impl Fn(RawInputEvent) -> bool + Send + 'static,
     ) -> io::Result<Self> {
         let (started, ready) = mpsc::sync_channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Stop::new()?;
         let stopping = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("windows-input-events".into())
             .spawn(move || {
                 subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
+                // Every key press and mouse move of the session waits for this
+                // thread, and it does almost nothing with each. On a busy
+                // machine it has to run before the programs that keep the
+                // machine busy. Without the priority it is only slower.
+                // SAFETY: The pseudo handle names this very thread.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
                 INPUT_CALLBACK.replace(Some(Box::new(callback)));
                 // SAFETY: All callbacks have the system ABI. LL hooks execute
                 // on this thread, with callbacks in the current executable.
@@ -177,13 +188,7 @@ impl InputHooks {
                         && !mouse.is_null()
                         && (focus_pid.is_none() || events.iter().all(|hook| !hook.is_null()));
                     if started.send(installed).is_ok() && installed {
-                        while !stopping.load(Ordering::Acquire) {
-                            if PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                                DispatchMessageW(&message);
-                            } else {
-                                thread::sleep(Duration::from_millis(1));
-                            }
-                        }
+                        message_pump::run(&stopping);
                     }
                     for hook in events.into_iter().filter(|hook| !hook.is_null()) {
                         UnhookWinEvent(hook);
@@ -207,7 +212,7 @@ impl InputHooks {
 
 impl Drop for InputHooks {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.set();
         // Do not wait on a stalled pump. Once resumed it only unhooks; callers
         // must deactivate any swallowing callback before dropping this handle.
         drop(self.thread.take());

@@ -267,6 +267,25 @@ fn windows_touch_between_pieces_stops_them_like_the_persons_own_input() {
 }
 
 #[test]
+fn windows_person_is_named_although_their_input_also_made_the_observer_miss_an_echo() {
+    crate::fronting_clock::FakeClock::frozen().run(|| {
+        let observer = NativeObserver::keyboard_only_probe_for_test(Arc::default());
+        observer.probe();
+        let reason = |observer| {
+            stop_between_pieces(observer, &|| false).map(|stop| match stop {
+                BracketStop::PostFailed(failure) => failure.refusal,
+                stop => panic!("{stop:?}"),
+            })
+        };
+        let refusal = |reason| Some(super::super::pieces::failure(reason).refusal);
+        assert!(observer.lost());
+        assert_eq!(reason(&observer), refusal("observer_lost"));
+        observer.person_types_for_test();
+        assert_eq!(reason(&observer), refusal("person_active"));
+    });
+}
+
+#[test]
 fn windows_each_piece_fronts_only_after_the_previous_piece_restored() {
     let (report, writes) = scripted_pieces(false, false);
     assert_eq!(
@@ -333,6 +352,114 @@ fn windows_refused_focus_in_front_sends_nothing_and_puts_the_window_back() {
             ));
         });
     }
+}
+
+/// What one piece costs while its app is in front, in milliseconds.
+#[derive(Clone, Copy)]
+struct Costs {
+    focus: u64,
+    read: u64,
+    send: u64,
+}
+
+/// Send three pieces, each with the reads and checks of a real one, on a
+/// machine with these `costs`. Returns the report, how many pieces went out and
+/// how long the app was in front for each.
+fn timed_pieces(costs: Costs, bound: u64) -> (BracketReport, usize, Vec<u64>) {
+    crate::fronting_clock::FakeClock::frozen().run(|| {
+        let desk = Arc::new(Desk {
+            screen: Mutex::new(Screen::default()),
+            start: crate::fronting_clock::now(),
+        });
+        let observer = Arc::new(Echo::default());
+        let sent = std::cell::Cell::new(0);
+        let mut stays = Vec::new();
+        let report = run_pieces(
+            3,
+            &mut Hooks::default(),
+            || None,
+            |_, hooks| {
+                let piece = run(
+                    Arc::clone(&desk),
+                    || Ok(TARGET),
+                    Some(observer.clone()),
+                    BracketPlan {
+                        target_pid: desk.pid(&TARGET),
+                        units: 1,
+                        maximum_interval_ms: bound,
+                        maximum_seize_detection_latency_ms: 50,
+                    },
+                    hooks,
+                    &|| false,
+                    Work::Dispatch(&mut |_, observed| {
+                        let gate = observed.cutoff.expect("a front has a bound");
+                        let read_and_check = |ms| {
+                            desk.pause(ms);
+                            !gate.closed()
+                        };
+                        // The focus, then the field, the same field, its caret.
+                        desk.pause(costs.focus);
+                        if ![costs.read; 3].into_iter().all(read_and_check) {
+                            return Err(super::super::pieces::failure("focus_unreadable"));
+                        }
+                        assert!(gate.begin_post(true));
+                        sent.set(sent.get() + 1);
+                        desk.pause(costs.send);
+                        if gate.closed() || !read_and_check(costs.read) {
+                            return Err(SequencePostFailure {
+                                posts_returned: 65,
+                                ..super::super::pieces::failure("piece_uncertain")
+                            });
+                        }
+                        Ok(UnitPosted {
+                            posts_returned: 65,
+                            generation_verifications: 65,
+                        })
+                    }),
+                )?;
+                stays.push(piece.longest_fronted_interval_ms);
+                Ok(piece)
+            },
+        )
+        .unwrap();
+        assert_eq!(desk.screen.lock().unwrap().front, Some(ORIGINAL));
+        (report, sent.get(), stays)
+    })
+}
+
+#[test]
+fn windows_piece_has_time_on_a_slow_machine_and_takes_none_on_a_fast_one() {
+    let (slow, fast) = (
+        Costs {
+            focus: 100,
+            read: 25,
+            send: 30,
+        },
+        Costs {
+            focus: 4,
+            read: 12,
+            send: 5,
+        },
+    );
+    let (report, sent, stays) = timed_pieces(slow, 500);
+    assert_eq!((report.stop, sent), (None, 3));
+    assert_eq!(stays, [230; 3]);
+    // The same piece doesn't fit into a bound of 200 ms.
+    let (report, sent, _) = timed_pieces(slow, 200);
+    assert!(report.stop.is_some());
+    assert_eq!(sent, 0);
+    // The app goes back as soon as its piece is done, whatever the bound.
+    for bound in [200, 500] {
+        let (report, sent, stays) = timed_pieces(fast, bound);
+        assert_eq!((report.stop, sent), (None, 3));
+        assert_eq!(stays, [57; 3], "bound {bound}");
+    }
+    // Past the bound nothing is sent and no further piece begins.
+    let (report, sent, stays) = timed_pieces(Costs { read: 200, ..slow }, 500);
+    assert!(report.stop.is_some());
+    assert_eq!((sent, stays.len()), (0, 1));
+    assert_eq!(report.posts_returned, 0);
+    assert_eq!(report.restore, RestoreStatus::Restored);
 }
 
 #[test]

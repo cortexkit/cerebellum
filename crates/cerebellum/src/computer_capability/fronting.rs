@@ -51,7 +51,8 @@ use crate::terminal_arbiter::{
 
 /// How fast the observer must report input that is not ours while a front is
 /// prepared, in milliseconds: the bound the fronted image read uses.
-pub(crate) const FRONT_SEIZE_LATENCY_MS: u32 = 50;
+pub(crate) const FRONT_SEIZE_LATENCY_MS: u32 =
+    cerebellum_computer::dispatch::FRONT_SEIZE_LATENCY_MS;
 
 /// The fronting lock. One per process in a running module, so no two calls,
 /// from any conversation, front applications over each other, and none
@@ -1575,6 +1576,10 @@ where
         }
         #[cfg(not(target_os = "linux"))]
         let _ = capability;
+        #[cfg(windows)]
+        if D::uses_windows_input_bracket() {
+            return crate::budgets::WINDOWS_INPUT_FRONTING_BRACKET_MS;
+        }
         crate::budgets::FRONTING_BRACKET_MS
     }
 
