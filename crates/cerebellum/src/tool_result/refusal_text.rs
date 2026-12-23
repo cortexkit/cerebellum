@@ -99,6 +99,7 @@ const TEXTS: &[(&str, &str)] = &[
     ("invalid_message", RELOAD_EXTENSION),
     ("invalid_frame", RELOAD_EXTENSION),
     ("invalid_handshake", RELOAD_EXTENSION),
+    ("invalid_contract", RELOAD_EXTENSION),
     ("extension_outdated", crate::user_browser::EXTENSION_OUTDATED_REMEDY),
     ("extension_newer", "The Alfonso extension in Chrome is newer than this tool. Ask the person to update Browser and Computer Use, then call status."),
     ("extension_error", "The Alfonso extension in Chrome hit an unexpected error. Take a snapshot to see what the tab shows. If this happens again, ask the person to reload the extension in chrome://extensions."),
