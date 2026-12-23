@@ -7,6 +7,8 @@ use cerebellum_ability::app_command::CommandArgs;
 
 use super::*;
 use crate::ability_use::host_command::TestAdapter;
+#[cfg(mail_address_reviewed)]
+use crate::ability_use::host_command::TestReplyAdapter;
 
 use Step::*;
 
@@ -14,6 +16,9 @@ use Step::*;
 pub(crate) enum Step {
     Accounts,
     Make,
+    /// Make the reply to a received mail.
+    #[cfg(mail_address_reviewed)]
+    MakeReply,
     SetSender,
     SetSubject,
     AddTo,
@@ -54,6 +59,10 @@ pub(crate) const TEXT: [Step; 7] = [
 impl Step {
     /// Whether the event names the outgoing message.
     pub(crate) fn names_the_message(self) -> bool {
+        #[cfg(mail_address_reviewed)]
+        if self == MakeReply {
+            return false;
+        }
         !matches!(
             self,
             Accounts
@@ -97,6 +106,8 @@ pub(crate) enum Change {
     /// The message names no signature.
     NoSignature,
     Subject,
+    /// Mail keeps the sender it chose itself, without an error.
+    KeepsSender,
     SenderDisplayName,
     LostReply,
     /// The native call gave up waiting for Mail.
@@ -127,6 +138,9 @@ pub(crate) struct Fake {
     ids: Arc<AtomicUsize>,
     single_address: bool,
     sender: Arc<Mutex<Option<String>>>,
+    /// The number of each received mail that a reply was made to.
+    #[cfg(mail_address_reviewed)]
+    replied_to: Arc<Mutex<Vec<u64>>>,
     pub(crate) hook: Option<Hook>,
     #[cfg(test)]
     pub(crate) checks: TestChecks,
@@ -146,6 +160,17 @@ impl Fake {
         }
     }
 
+    /// The person has a message open, which Mail gave the first number.
+    #[cfg(all(test, mail_address_reviewed))]
+    pub(crate) fn open_the_persons_message(&self) {
+        self.ids.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(all(test, mail_address_reviewed))]
+    pub(crate) fn replied_to(&self) -> Vec<u64> {
+        self.replied_to.lock().unwrap().clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn sender(&self) -> Option<String> {
         self.sender.lock().unwrap().clone()
@@ -161,16 +186,8 @@ impl Fake {
     ) -> TestAdapter {
         let fake = self.clone();
         Arc::new(move |mut context, args| {
-            fake.contexts
-                .lock()
-                .unwrap()
-                .push(Arc::clone(&context.terminal));
-            #[cfg(test)]
-            {
-                context.test_checks = fake.checks.clone();
-            }
+            let driver = fake.drive(&mut context);
             setup(&mut context);
-            let driver = Driver::new(&fake);
             match args {
                 CommandArgs::MailCreateDraft(draft) => {
                     Box::pin(create_draft(context, draft, driver))
@@ -178,6 +195,27 @@ impl Fake {
                 CommandArgs::MailSend(draft) => Box::pin(send::run(context, draft, driver)),
             }
         })
+    }
+
+    #[cfg(mail_address_reviewed)]
+    pub(crate) fn reply_driver(&self) -> TestReplyAdapter {
+        let fake = self.clone();
+        Arc::new(move |mut context, request| {
+            let driver = fake.drive(&mut context);
+            Box::pin(send::run(context, request, driver))
+        })
+    }
+
+    fn drive(&self, context: &mut Context) -> Driver {
+        self.contexts
+            .lock()
+            .unwrap()
+            .push(Arc::clone(&context.terminal));
+        #[cfg(test)]
+        {
+            context.test_checks = self.checks.clone();
+        }
+        Driver::new(self)
     }
 
     /// Removes temporary signatures outside a call, as the module does.
@@ -287,6 +325,10 @@ struct Driver {
     lists: usize,
     names: usize,
 }
+
+/// Who wrote the received mail that a reply in a test answers.
+#[cfg(mail_address_reviewed)]
+pub(crate) const WRITER: &str = "writer@example.com";
 
 struct Message {
     id: usize,
@@ -426,7 +468,26 @@ impl Adapter for Driver {
                 bcc_count: 0,
                 attachment_count: 0,
                 subject: String::new(),
-                content: String::new(),
+                content: Some(String::new()),
+            },
+        })
+    }
+
+    #[cfg(mail_address_reviewed)]
+    fn reply(&mut self, time: &mut Window, original: u64) -> Result<Message, MailError> {
+        failure(self.event(MakeReply, time, None)?)?;
+        self.fake.replied_to.lock().unwrap().push(original);
+        Ok(Message {
+            id: self.fake.ids.fetch_add(1, Ordering::SeqCst),
+            signature: None,
+            data: super::ReadBack {
+                sender: "chosen-by-mail@example.net".into(),
+                to: vec![WRITER.into()],
+                cc_count: 0,
+                bcc_count: 0,
+                attachment_count: 0,
+                subject: "AW: chosen by Mail".into(),
+                content: None,
             },
         })
     }
@@ -439,9 +500,12 @@ impl Adapter for Driver {
     ) -> Result<(), MailError> {
         let step = match field {
             Set::Sender(value) => {
+                let change = self.event(SetSender, time, Some(target.id))?;
                 *self.fake.sender.lock().unwrap() = Some(value.into());
-                target.data.sender = value.into();
-                SetSender
+                if !matches!(change, Some(Change::KeepsSender)) {
+                    target.data.sender = value.into();
+                }
+                return failure(change);
             }
             Set::Subject(value) => {
                 target.data.subject = value.into();
@@ -575,7 +639,7 @@ impl Adapter for Driver {
         };
         match change {
             Some(Change::Sender) => read.sender = "someone@example.net".into(),
-            Some(Change::Content) => read.content.push('x'),
+            Some(Change::Content) => read.content = Some("x".into()),
             Some(Change::ExtraTo) => read.to.push("extra@example.net".into()),
             Some(Change::ReorderTo) => read.to.reverse(),
             Some(Change::Cc) => read.cc_count = 1,

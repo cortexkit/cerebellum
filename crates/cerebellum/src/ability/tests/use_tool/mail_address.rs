@@ -29,6 +29,8 @@ use subc_protocol::call_mode::CallMode;
 
 mod guide;
 mod notice;
+#[cfg(mail_address_reviewed)]
+mod reply;
 
 const ADDRESS: &str = "invoices@example.com";
 const NEW_ADDRESS: &str = "orders@example.com";

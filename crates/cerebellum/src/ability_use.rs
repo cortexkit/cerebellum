@@ -10,7 +10,7 @@ pub(crate) use release::{send_replay, DeliveryGrant};
 
 use std::sync::{atomic::AtomicBool, Arc};
 
-use cerebellum_ability::{app_command::AppCommand, package::Package};
+use cerebellum_ability::package::Package;
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::Instant};
 
@@ -510,8 +510,14 @@ impl Call<'_> {
             .commands()
             .iter()
             .find(|command| command.operation() == action);
-        let prepared = if let Some(command) = command {
-            audit.command = Some(command.command());
+        // A reply is a command to Mail like any other: its result says only
+        // whether the email went out, and must reach the Fonso in any case.
+        let replies = version.reach.mail_address && action == values::REPLY;
+        let prepared = if command.is_some() || replies {
+            audit.command = Some(match command {
+                Some(command) => command.command().spec().command,
+                None => "reply",
+            });
             self.gate.note_host_command();
             if let Some(point) = self.ingress.commit_point {
                 point.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -521,7 +527,16 @@ impl Call<'_> {
                 .original
                 .filter(|_| self.arbitrated)
                 .ok_or_else(|| refusal("internal_error"))?;
-            values::prepare_host_command(command, original, self.ingress.key, self.deadline)?
+            let key = self.ingress.key;
+            match command {
+                Some(command) => {
+                    values::prepare_host_command(command, original, key, self.deadline)?
+                }
+                None => {
+                    let input = request.input;
+                    values::prepare_reply(package, operation, input, original, key, self.deadline)?
+                }
+            }
         } else {
             values::prepare(package, operation, request.input, self.deadline)?
         };
@@ -541,7 +556,7 @@ impl Call<'_> {
         audit.grant = Some(KeptGrant {
             ability: version.ability.clone(),
             stamp,
-            command: command.is_some(),
+            command: audit.command.is_some(),
             progress: Progress::default(),
         });
         let guard = InvocationGuard::bind(
@@ -560,7 +575,7 @@ impl Call<'_> {
             }
         }
         let result = Box::pin(self.invoke(prepared, operation, selected, &guard, audit)).await?;
-        if command.is_none() {
+        if audit.command.is_none() {
             values::check_output(package, action, &result, self.deadline)?;
             return Ok(
                 json!({"ability": version.ability, "version": manifest["version"], "action": action, "result": result}),
@@ -706,6 +721,10 @@ impl Call<'_> {
             values::PreparedInput::HostCommand(command, args) => {
                 Box::pin(host_command::invoke(self, command, args, guard, audit)).await
             }
+            #[cfg(mail_address_reviewed)]
+            values::PreparedInput::MailReply { id, text } => {
+                Box::pin(host_command::reply(self, id, text, guard, audit)).await
+            }
             values::PreparedInput::MailAddress(request) => {
                 Box::pin(mail_address::read(self, request, guard, audit)).await
             }
@@ -829,13 +848,16 @@ struct Audit {
     _copy_hold: Option<Arc<crate::ability_catalog::copy_store::LoadedCopy>>,
     resolved: Option<Value>,
     operation: Option<String>,
-    command: Option<AppCommand>,
+    /// The command to another app that this call is, by its name.
+    command: Option<&'static str>,
     worker_owns: bool,
     progress: Progress,
     /// Set once a covering grant is found and the ability is about to run.
     grant: Option<KeptGrant>,
     residual_message: bool,
     review_id: Option<String>,
+    /// What the card told the person about an email that is being answered.
+    card_note: Option<&'static str>,
     setup_feature: Option<crate::permission_setup::Feature>,
     /// Set once Mail is about to be asked for one address.
     asked_mail: bool,
@@ -871,10 +893,13 @@ impl Audit {
             detail["operation"] = json!(operation);
         }
         if let Some(command) = self.command {
-            detail["command"] = json!(command.spec().command);
+            detail["command"] = json!(command);
         }
         if let Some(review_id) = &self.review_id {
             detail["review_id"] = json!(review_id);
+        }
+        if let Some(note) = self.card_note {
+            detail["card_note"] = json!(note);
         }
         if self.residual_message {
             detail["residual_message"] = json!(true);

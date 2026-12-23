@@ -13,7 +13,6 @@ use crate::cingulate_client::{
 use super::{MailDraft, Refusal};
 
 const MAX_PREVIEW_BYTES: usize = 81_920;
-const MAX_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const AWAIT_MS: u64 = 1_000;
 
 pub(super) fn preview(sender: &str, draft: &MailDraft) -> Result<String, Refusal> {
@@ -33,6 +32,44 @@ fn complete_preview(text: String) -> Result<String, Refusal> {
     }
 }
 
+/// What the card says besides the email itself. None of it may come from the
+/// Fonso or from an email: Approvals keeps it, unlike the preview.
+pub(in super::super) struct Card {
+    pub(in super::super) title: &'static str,
+    pub(in super::super) prompt: &'static str,
+    pub(in super::super) operation: &'static str,
+    pub(in super::super) send: &'static str,
+    pub(in super::super) decline: &'static str,
+    /// The end of the call can come first.
+    pub(in super::super) lifetime: Duration,
+    /// It stands in front of the other facts, so that a small screen shows it.
+    pub(in super::super) note: Option<Note>,
+    /// Labels and values.
+    pub(in super::super) facts: Vec<(&'static str, &'static str)>,
+}
+
+/// Something the person should know before they answer.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Note {
+    /// The journal's word for it.
+    pub(in super::super) code: &'static str,
+    pub(in super::super) label: &'static str,
+    pub(in super::super) text: &'static str,
+}
+
+impl Card {
+    pub(in super::super) const SEND: Self = Self {
+        title: "Send email with Apple Mail",
+        prompt: "Send this email with Apple Mail?",
+        operation: "mail.send",
+        send: "Send",
+        decline: "Don't send",
+        lifetime: Duration::from_secs(10 * 60),
+        note: None,
+        facts: Vec::new(),
+    };
+}
+
 /// The card names no Fonso in its own text. Browser and Computer Use knows
 /// only the Fonso's internal id, and the apps already name the asking Fonso
 /// in the card's header from the verified subject Approvals serves.
@@ -42,22 +79,32 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    fn render(self, expires_in_ms: u64) -> Value {
-        json!({
+    fn render(self, card: &Card, expires_in_ms: u64) -> Value {
+        let mut request = json!({
             "kind": "consent",
-            "title": "Send email with Apple Mail",
-            "prompt": "Send this email with Apple Mail?",
+            "title": card.title,
+            "prompt": card.prompt,
             "target": {"kind": "app", "label": "Apple Mail"},
-            "scope": {"operation": "mail.send"},
+            "scope": {"operation": card.operation},
             "options": [
-                {"id": "approve", "label": "Send", "effect": "grant", "once": true},
-                {"id": "deny", "label": "Don't send", "effect": "decline"},
+                {"id": "approve", "label": card.send, "effect": "grant", "once": true},
+                {"id": "deny", "label": card.decline, "effect": "decline"},
             ],
             "default": "deny", "on_expiry": "deny", "urgency": "high",
             "material_damage": true, "late_execution": "notify_only",
             "requester_ref": self.review_id, "expires_in_ms": expires_in_ms,
             "transient_preview": {"label": "Email", "complete": true, "text": self.text},
-        })
+        });
+        let note = card.note.map(|note| (note.label, note.text));
+        let facts: Vec<_> = note
+            .iter()
+            .chain(&card.facts)
+            .map(|(label, value)| json!({"label": label, "value": value}))
+            .collect();
+        if !facts.is_empty() {
+            request["facts"] = json!(facts);
+        }
+        request
     }
 }
 
@@ -79,11 +126,12 @@ type Decision = oneshot::Receiver<Result<oneshot::Sender<()>, Refusal>>;
 
 pub(super) fn file(
     mut route: Box<dyn CingulateRoute>,
+    card: Card,
     preview: Preview,
     cutoff: Instant,
 ) -> Result<(Decision, Instant), Refusal> {
     let now = Instant::now();
-    let remaining = cutoff.saturating_duration_since(now).min(MAX_LIFETIME);
+    let remaining = cutoff.saturating_duration_since(now).min(card.lifetime);
     let millis = remaining.as_millis() as u64;
     if millis == 0 {
         return Err(Refusal::new("expired"));
@@ -100,7 +148,7 @@ pub(super) fn file(
         }
         let review_id = preview.review_id.clone();
         let filed = route
-            .call(wire::CONSENT_REQUEST, preview.render(millis))
+            .call(wire::CONSENT_REQUEST, preview.render(&card, millis))
             .await;
         let id = match filed {
             Ok(value) => match value["elicitation_id"].as_str().filter(|id| !id.is_empty()) {
@@ -211,7 +259,7 @@ fn send_card_names_mail_without_the_fonso_id_or_the_answering_device() {
         review_id: "review".into(),
         text: "message".into(),
     }
-    .render(10_000);
+    .render(&Card::SEND, 10_000);
 
     assert_eq!(card["title"], "Send email with Apple Mail");
     assert_eq!(card["prompt"], "Send this email with Apple Mail?");

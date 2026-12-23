@@ -72,6 +72,7 @@ fn main() {
 
 fn bind_host_builtin_reviews() {
     println!("cargo:rustc-check-cfg=cfg(mail_address_reviewed)");
+    println!("cargo:rustc-check-cfg=cfg(mail_reviewed)");
     let reviewed = host_builtins::HOST_BUILTINS
         .iter()
         .filter_map(|builtin| {
@@ -82,6 +83,7 @@ fn bind_host_builtin_reviews() {
                 .then(|| {
                     if builtin.name == host_builtins::MAIL_ADDRESS {
                         println!("cargo:rustc-cfg=mail_address_reviewed");
+                        bind_mail_worker();
                     }
                     key
                 })
@@ -124,7 +126,13 @@ fn bind_app_commands_review(revisions: &MacReviewRevisions) {
     }
     if bound != Revision::Unbound {
         println!("cargo:rustc-cfg=app_commands_reviewed");
+        bind_mail_worker();
     }
+}
+
+/// Either Mail ability that hands an email to Mail brings the worker for it.
+fn bind_mail_worker() {
+    println!("cargo:rustc-cfg=mail_reviewed");
 }
 
 /// The rules are those of the readers key: the reviewed commit must be an

@@ -140,7 +140,7 @@ impl GrantCell {
     }
 
     /// The state if no one holds it and no holder panicked. Never waits.
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, ProcessState>> {
         self.process.try_lock().ok()
     }

@@ -26,7 +26,7 @@ use self::{
 };
 use super::{
     page::{Direction, Entry, Page, PageQuery},
-    Details, FullMail, InboxMail, Lookup, MailKey, MailSource, SourceError, State,
+    Details, FullMail, InboxMail, Lookup, MailKey, MailSource, Original, SourceError, State,
 };
 
 #[cfg(target_os = "macos")]
@@ -61,6 +61,16 @@ const DETAILS: &[Fact] = &[
     Fact::Subject,
     Fact::Read,
     Fact::AttachmentNames,
+];
+/// What a reply can't do without. Its other facts only decide what the person is
+/// told about the mail.
+const ORIGINAL: &[Fact] = &[
+    Fact::Junk,
+    Fact::MessageId,
+    Fact::ToAddresses,
+    Fact::CcAddresses,
+    Fact::Sender,
+    Fact::Subject,
 ];
 /// What Mail calls an attachment that has no name.
 const UNNAMED_ATTACHMENT: &str = "Mail Attachment";
@@ -351,14 +361,16 @@ impl<R: RawMail> AppleMail<R> {
 }
 
 impl<R: RawMail> AppleMail<R> {
-    fn read_one(
+    /// The mail that the lookup names, if it is in the inbox now: that inbox and
+    /// the mail's key, still without its Message-ID.
+    fn locate(
         &mut self,
         asking: &Asking<'_, R>,
-        lookup: Lookup,
-    ) -> Result<Option<FullMail>, SourceError> {
-        let (Lookup::Number { account, .. } | Lookup::MessageId { account, .. }) = &lookup;
+        lookup: &Lookup,
+    ) -> Result<Option<(&Inbox, MailKey)>, SourceError> {
+        let (Lookup::Number { account, .. } | Lookup::MessageId { account, .. }) = lookup;
         self.refresh(asking, |listed| listed == account)?;
-        let found = match &lookup {
+        let found = match lookup {
             Lookup::Number { number, .. } => self
                 .find(account, *number)
                 .map(|(inbox, second)| (inbox, *number, second)),
@@ -370,15 +382,74 @@ impl<R: RawMail> AppleMail<R> {
                 .find_by_message_id(asking, account, message_id, *received_second)?
                 .map(|(inbox, number)| (inbox, number, *received_second)),
         };
-        let Some((inbox, number, received_second)) = found else {
+        Ok(found.map(|(inbox, number, received_second)| {
+            let key = MailKey {
+                account: account.clone(),
+                number,
+                received_second,
+                message_id: None,
+            };
+            (inbox, key)
+        }))
+    }
+
+    fn read_original(
+        &mut self,
+        asking: &Asking<'_, R>,
+        lookup: Lookup,
+    ) -> Result<Option<Original>, SourceError> {
+        let Some((inbox, key)) = self.locate(asking, &lookup)? else {
             return Ok(None);
         };
-        let key = MailKey {
-            account: account.clone(),
-            number,
-            received_second,
-            message_id: None,
+        let wanted = [ORIGINAL, &[Fact::Headers], &[Fact::WasRepliedTo]].map(|facts| Wanted {
+            inbox,
+            number: key.number,
+            facts,
+        });
+        let answers: [Option<Facts>; 3] = asking
+            .facts(&wanted)?
+            .try_into()
+            .map_err(|_| SourceError::Deadline)?;
+        let [required, headers, replied_to] = answers;
+        let read = required.and_then(|mut facts| {
+            let fixed = Fixed::take(&mut facts)?;
+            Some(Original {
+                mail: InboxMail {
+                    to: without_names(&fixed.to),
+                    cc: without_names(&fixed.cc),
+                    junk: facts.flag(Fact::Junk)?,
+                    key: MailKey {
+                        message_id: fixed.message_id,
+                        ..key.clone()
+                    },
+                },
+                sender: facts.text(Fact::Sender)?,
+                subject: facts.text(Fact::Subject)?,
+                headers: headers.and_then(|mut facts| facts.text(Fact::Headers)?),
+                replied_to: replied_to.and_then(|mut facts| facts.flag(Fact::WasRepliedTo)),
+                server: None,
+                quoted: true,
+            })
+        });
+        let Some(original) = read else {
+            return Ok(None);
         };
+        Ok(Some(Original {
+            server: asking.server(&key.account)?,
+            quoted: asking.quotes_original()?,
+            ..original
+        }))
+    }
+
+    fn read_one(
+        &mut self,
+        asking: &Asking<'_, R>,
+        lookup: Lookup,
+    ) -> Result<Option<FullMail>, SourceError> {
+        let Some((inbox, key)) = self.locate(asking, &lookup)? else {
+            return Ok(None);
+        };
+        let number = key.number;
         let Some(mut facts) = asking.facts_of(inbox, number, DETAILS)? else {
             return Ok(None);
         };
@@ -418,6 +489,17 @@ impl<R: RawMail> MailSource for AppleMail<R> {
     fn one(&mut self, lookup: Lookup, deadline: Instant) -> Result<Option<FullMail>, SourceError> {
         self.page.clear();
         self.question(deadline, |source, asking| source.read_one(asking, lookup))
+    }
+
+    fn original(
+        &mut self,
+        lookup: Lookup,
+        deadline: Instant,
+    ) -> Result<Option<Original>, SourceError> {
+        self.page.clear();
+        self.question(deadline, |source, asking| {
+            source.read_original(asking, lookup)
+        })
     }
 }
 

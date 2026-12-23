@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 
 use crate::mail_handoffs::{Drain, Settlement};
 use crate::mail_leftovers::Leftovers;
+use crate::mail_replies::MailReplies;
 
 mod computer;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
@@ -19,7 +20,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) use computer::computer_self_on;
 pub(crate) use computer::{computer_self, ComputerReader};
 pub(crate) use scope::{ComputerId, RecipientScope, ScopeError};
@@ -211,6 +212,11 @@ pub(crate) struct Store {
     state: Mutex<State>,
     pub(crate) handoffs: std::sync::Arc<crate::mail_handoffs::Registry>,
     pub(crate) leftovers: std::sync::Arc<Leftovers>,
+    #[cfg_attr(
+        not(all(mail_address_reviewed, any(test, mail_command_worker))),
+        allow(dead_code, reason = "only a build with the review key can reply")
+    )]
+    pub(crate) replies: std::sync::Arc<MailReplies>,
 }
 
 impl Default for Store {
@@ -221,16 +227,20 @@ impl Default for Store {
 
 impl Store {
     fn new(storage: Storage) -> Self {
-        let leftovers = match &storage {
-            Storage::Memory => Leftovers::default(),
-            Storage::Filesystem { path, floor, .. } => Leftovers::beside(path, floor.clone()),
-            Storage::Unavailable => Leftovers::unavailable(),
+        let (leftovers, replies) = match &storage {
+            Storage::Memory => (Leftovers::default(), MailReplies::default()),
+            Storage::Filesystem { path, floor, .. } => (
+                Leftovers::beside(path, floor.clone()),
+                MailReplies::beside(path, floor.clone()),
+            ),
+            Storage::Unavailable => (Leftovers::unavailable(), MailReplies::unavailable()),
         };
         Self {
             storage,
             state: Mutex::default(),
             handoffs: Default::default(),
             leftovers: std::sync::Arc::new(leftovers),
+            replies: std::sync::Arc::new(replies),
         }
     }
 

@@ -3,7 +3,7 @@
 //! All of it is provisional until Ufuk approves it. The other texts of this
 //! ability are in the two files beside this one: the title and what each
 //! operation does in `mail_address.json`, and the Fonso's guide in
-//! `mail_address.md`.
+//! `mail_address.md`. A reply shares the texts of a sent email where they fit.
 
 /// The settings field, and the noun for asking to fill it in.
 pub const LABEL: &str = "Email address";
@@ -25,3 +25,31 @@ pub const NOT_RUNNING: &str =
 pub const NOT_PERMITTED: &str =
     "macOS doesn't let Alfonso control Mail: ask the person to allow it when macOS asks, or in System Settings if they refused before.";
 pub const TIMEOUT: &str = "Mail didn't answer in time: try again, and if that fails too, ask the person to check Mail on this computer.";
+
+/// The card for one reply. The complete reply stands on it as its preview.
+pub const REPLY_TITLE: &str = "Reply to this email?";
+pub const REPLY_PROMPT: &str = "Send this reply with Apple Mail?";
+pub const REPLY_SEND: &str = "Reply";
+pub const REPLY_DECLINE: &str = "Don't reply";
+/// Facts on that card, each a label and a value. At most one of the notes is
+/// shown.
+pub const REPLY_NOTE: &str = "Note";
+pub const NOTE_UNCHECKED: &str = "This email couldn't be checked.";
+pub const NOTE_NOT_PROVEN: &str = "This sender isn't proven.";
+pub const NOTE_AUTOMATIC: &str = "This looks like an automatic email.";
+pub const NOTE_ANSWERED: &str = "This email was already answered.";
+pub const REPLY_ORIGINAL: &str = "Original email";
+pub const REPLY_ORIGINAL_BELOW: &str = "Mail adds it below the reply.";
+
+/// What the Fonso is told when a reply wasn't sent.
+pub const RECIPIENT_UNCLEAR: &str =
+    "This email doesn't name one clear sender, so it can't be answered. Nothing was sent.";
+/// The sender is clear, but not every address that exists can be sent to.
+pub const RECIPIENT_UNSUPPORTED: &str = "This sender's address has characters that Alfonso can't send to. Nothing was sent. Tell the person, who can answer in Mail.";
+pub const SENDER_UNAVAILABLE: &str = "Mail on this computer can't send from this address. Nothing was sent. Tell the person, who can add the address to the account in Mail's settings.";
+pub const ORIGINAL_CHANGED: &str =
+    "The original email changed or was moved meanwhile. Nothing was sent. Read it again.";
+/// The note that a reply was sent has to be saved before it leaves.
+pub const REPLY_NOT_NOTED: &str = "Nothing was sent, because Alfonso couldn't save a file that it needs first. Try again. If that fails too, tell the person that the disk may be full.";
+/// Follows one of the texts above once Mail began the reply.
+pub const DRAFT_MAY_BE_LEFT: &str = "A draft of it may be in Drafts in Apple Mail.";

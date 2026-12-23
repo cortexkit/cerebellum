@@ -2,8 +2,8 @@
 //!
 //! The person's rule is that a withdrawal is confirmed only after a draft or
 //! email in its final step has been handed to Apple Mail. The rule covers the
-//! Save of `create_draft` and the Send of `send`, the events that carry out what
-//! the person allowed. Each holds a [`Token`] from its last permission check until its native call
+//! Save of `create_draft` and the Send of `send` and of a reply, the events that
+//! carry out what the person allowed. Each holds a [`Token`] from its last permission check until its native call
 //! returns. A withdrawal waits for those tokens for a bounded time. If one is
 //! still held then, the withdrawal is saved and refuses new calls, but nothing
 //! may report it as complete, because that event can still go out.
@@ -78,14 +78,14 @@ pub(crate) fn unconfirmed_rule_removal() -> Value {
 #[derive(Clone)]
 pub(crate) struct Signal(watch::Sender<bool>);
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 impl Default for Signal {
     fn default() -> Self {
         Self(watch::channel(false).0)
     }
 }
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 impl Signal {
     pub(crate) fn is_unknown(&self) -> bool {
         *self.0.borrow()
@@ -103,13 +103,15 @@ enum NativeCall {
     TimedOut,
     /// It returned with an answer or any other error.
     #[cfg_attr(
-        not(any(mail_command_worker, all(test, app_commands_reviewed))),
+        not(any(mail_command_worker, all(test, mail_reviewed))),
         allow(dead_code, reason = "only a build that can call Mail ends a call")
     )]
     Returned,
 }
 
 struct Entry {
+    /// The ability whose permission let the call go ahead.
+    ability: String,
     signal: Signal,
     /// Leaves `Outstanding` only when the native call has returned.
     call: watch::Sender<NativeCall>,
@@ -122,10 +124,10 @@ struct Entry {
 
 /// A token belongs to the blocking Apple Event sender, not the async task
 /// waiting for its reply. Dropping the async task cannot end the handoff.
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) struct Token(Arc<Entry>);
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 impl Token {
     /// End the handoff of a native call whose own result was a timeout.
     pub(crate) fn timed_out(self) {
@@ -133,7 +135,7 @@ impl Token {
     }
 }
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 impl Drop for Token {
     fn drop(&mut self) {
         self.0.call.send_if_modified(|call| {
@@ -156,9 +158,16 @@ impl Entry {
 pub(crate) struct Registry(Mutex<HashMap<String, Vec<Weak<Entry>>>>);
 
 impl Registry {
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
-    pub(crate) fn register(&self, agent: &str, signal: Signal, send: Option<SendHandoff>) -> Token {
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) fn register_for(
+        &self,
+        ability: &str,
+        agent: &str,
+        signal: Signal,
+        send: Option<SendHandoff>,
+    ) -> Token {
         let entry = Arc::new(Entry {
+            ability: ability.into(),
             signal,
             call: watch::channel(NativeCall::Outstanding).0,
             send,
@@ -176,13 +185,34 @@ impl Registry {
         Token(entry)
     }
 
+    /// Register a call of the Mail commands.
+    #[cfg(any(
+        all(test, any(mail_command_worker, mail_reviewed)),
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
+    pub(crate) fn register(&self, agent: &str, signal: Signal, send: Option<SendHandoff>) -> Token {
+        self.register_for(crate::ability::MAIL_DRAFTS, agent, signal, send)
+    }
+
+    #[cfg(all(test, any(mail_command_worker, mail_reviewed)))]
     pub(crate) fn for_agent(&self, agent: &str) -> Drain {
         self.snapshot(Some(agent), |_| true)
     }
 
-    /// Whether a Save or Send for this agent hasn't returned yet.
+    /// The calls that a withdrawal of this ability from the agent waits for.
+    pub(crate) fn for_ability(&self, agent: &str, ability: &str) -> Drain {
+        self.snapshot(Some(agent), |entry| entry.ability == ability)
+    }
+
+    #[cfg(all(test, app_commands_reviewed))]
     pub(crate) fn outstanding(&self, agent: &str) -> bool {
         !self.for_agent(agent).entries.is_empty()
+    }
+
+    /// Whether a Save or Send that this ability let the agent do hasn't returned
+    /// yet.
+    pub(crate) fn outstanding_for(&self, agent: &str, ability: &str) -> bool {
+        !self.for_ability(agent, ability).entries.is_empty()
     }
 
     pub(crate) fn for_allow(&self, rule_id: &str) -> Drain {

@@ -1,11 +1,13 @@
 //! Which mail exists for a Fonso that may read the mail for one address.
 
-use std::time::Instant;
+use std::{future::Future, time::Instant};
 
 use cerebellum_ability::mail_address::same_mail_address;
 use serde_json::{json, Value};
 
-use super::{id::MailId, Details, FullMail, InboxMail, MailKey, MailWorker, SourceError};
+use super::{
+    id::MailId, Details, FullMail, InboxMail, Lookup, MailKey, MailWorker, Original, SourceError,
+};
 
 /// The source only answers with mail from an account's inbox, and leaves out
 /// a mail when it can't read one of these facts. This must run on the complete
@@ -82,22 +84,50 @@ pub(crate) async fn read(
     id: &str,
     deadline: Instant,
 ) -> Result<Visible<FullMail>, ReadError> {
+    let ask = |lookup| worker.one(lookup, deadline);
+    find(address, id, ask, |mail| &mail.details.mail).await
+}
+
+/// The same mail as [`read`] finds, with what a reply needs of it.
+#[cfg_attr(
+    not(mail_address_reviewed),
+    allow(dead_code, reason = "only a build with the review key can reply")
+)]
+pub(crate) async fn original(
+    worker: &MailWorker,
+    address: &str,
+    id: &str,
+    deadline: Instant,
+) -> Result<Original, ReadError> {
+    let ask = |lookup| worker.original(lookup, deadline);
+    let found = find(address, id, ask, |original: &Original| &original.mail).await?;
+    Ok(found.mail)
+}
+
+async fn find<T, F>(
+    address: &str,
+    id: &str,
+    ask: impl Fn(Lookup) -> F,
+    facts: impl Fn(&T) -> &InboxMail,
+) -> Result<Visible<T>, ReadError>
+where
+    F: Future<Output = Result<Option<T>, SourceError>>,
+{
     let id = MailId::parse(id).ok_or(ReadError::NotFound)?;
-    let is_named = |mail: &FullMail| id.is(&mail.details.mail.key);
-    let mut found = worker
-        .one(id.by_number(), deadline)
+    let is_named = |mail: &T| id.is(&facts(mail).key);
+    let mut found = ask(id.by_number())
         .await?
-        .filter(|mail| id.has_number(&mail.details.mail.key) && is_named(mail));
+        .filter(|mail| id.has_number(&facts(mail).key) && is_named(mail));
     if found.is_none() {
         if let Some(lookup) = id.by_message_id() {
-            found = worker.one(lookup, deadline).await?.filter(is_named);
+            found = ask(lookup).await?.filter(is_named);
         }
     }
     let mail = found
-        .filter(|mail| is_visible(&mail.details.mail, address))
+        .filter(|mail| is_visible(facts(mail), address))
         .ok_or(ReadError::NotFound)?;
     Ok(Visible {
-        id: MailId::mint(&mail.details.mail.key).ok_or(ReadError::NotFound)?,
+        id: MailId::mint(&facts(&mail).key).ok_or(ReadError::NotFound)?,
         mail,
     })
 }

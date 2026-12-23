@@ -1,0 +1,293 @@
+//! The reply to one email that came to the address the person gave the Fonso.
+//!
+//! The Fonso chooses the email and writes the text. Everything else comes from
+//! the email itself, and the person sees every reply before it leaves. The
+//! email is read again after the person's answer, because it can have moved or
+//! been replaced while they looked at the card.
+
+use std::{sync::Arc, time::Duration};
+
+use cerebellum_ability::{
+    app_command::address_parts,
+    mail_reply::{self, Sign},
+    package::mail_address_texts as texts,
+};
+use tokio::time::Instant;
+
+use super::{
+    kind::{Kind, Request},
+    send::{Card, Note},
+    Adapter, Context, MailDraft, MailError, Refusal, Window,
+};
+use crate::{
+    ability_grants::{GuardRefusal, InvocationGuard},
+    mail_address::{
+        cursor::GrantDigest,
+        reads::{Limits, Reader},
+        visible::{self, ReadError},
+        MailWorker, Original, SourceError, MAIL_UNAVAILABLE,
+    },
+    mail_replies::{Answered, MailReplies, Noted},
+};
+
+/// Mail answers within a second even with a very full inbox, but other questions
+/// can wait in front of this one.
+const LOOK_AGAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One `messages.reply`, with what its permission lets it use.
+pub(crate) struct ReplyRequest {
+    pub(crate) worker: Arc<MailWorker>,
+    pub(crate) replies: Arc<MailReplies>,
+    /// The address the permission names. Only mail to it can be answered, and
+    /// the reply comes from it.
+    pub(crate) address: String,
+    pub(crate) id: String,
+    pub(crate) text: String,
+}
+
+/// A reply whose recipient is known.
+pub(super) struct Reply {
+    request: ReplyRequest,
+    guard: Arc<InvocationGuard>,
+    /// The email as it was when the card was made, with the number Mail uses
+    /// for it now.
+    original: Original,
+    recipient: String,
+    sign: Option<Sign>,
+    noted: Option<Noted>,
+}
+
+impl Request for ReplyRequest {
+    type Kind = Reply;
+
+    async fn prepare(self, context: &Context) -> Result<(MailDraft, Reply), Refusal> {
+        if !context.send.as_ref().is_some_and(|send| send.can_ask()) {
+            return Err(Refusal::new("review_unavailable"));
+        }
+        let guard = Arc::clone(&context.guard);
+        let reader = Reader {
+            worker: &self.worker,
+            address: &self.address,
+            grant: GrantDigest::new(guard.agent_id(), &self.address, guard.granted_at_ms()),
+            call_end: context.deadline.map(Instant::into_std),
+            limits: Limits::default(),
+        };
+        let original = while_permitted(&guard, reader.original(&self.id)).await?;
+        let recipient = recipient(&original, &self.address)
+            .ok_or_else(|| Refusal::told("reply_recipient_unclear", texts::RECIPIENT_UNCLEAR))?;
+        // The rules and the last look at the message compare addresses by this
+        // grammar. Outside it a "Don't allow" would match nobody.
+        if address_parts(&recipient).is_none() {
+            let told = texts::RECIPIENT_UNSUPPORTED;
+            return Err(Refusal::told("reply_recipient_unclear", told));
+        }
+        if address_parts(&self.address).is_none() {
+            return Err(sender_unavailable());
+        }
+        let subject = mail_reply::subject(original.subject.as_deref().unwrap_or_default());
+        let draft = MailDraft::new(
+            Some(&self.address),
+            &[recipient.as_str()],
+            &subject,
+            &self.text,
+        )
+        .map_err(|_| Refusal::new("internal_error"))?;
+        let sign = mail_reply::sign(
+            original.headers.as_deref(),
+            original.server.as_deref().unwrap_or_default(),
+            &recipient,
+            self.was_answered(&original),
+        );
+        let reply = Reply {
+            request: self,
+            guard,
+            original,
+            recipient,
+            sign,
+            noted: None,
+        };
+        Ok((draft, reply))
+    }
+}
+
+impl ReplyRequest {
+    /// Either Mail or this program can know of an answer. That there is none is
+    /// only known when both say so.
+    fn was_answered(&self, original: &Original) -> Option<bool> {
+        if original.replied_to == Some(true) {
+            return Some(true);
+        }
+        match self.replies.answered(named(original)) {
+            Some(false) => original.replied_to,
+            answered => answered,
+        }
+    }
+}
+
+impl Kind for Reply {
+    const ADDS_RECIPIENTS: bool = false;
+    const ALLOWS_COUNT: bool = false;
+    const LOOK_AGAIN_TIMEOUT: Duration = LOOK_AGAIN_TIMEOUT;
+
+    fn make<A: Adapter>(
+        &self,
+        adapter: &mut A,
+        time: &mut Window,
+    ) -> Result<A::Message, MailError> {
+        adapter.reply(time, self.original.mail.key.number)
+    }
+
+    fn card(&self) -> Card {
+        let note = self.sign.map(|sign| {
+            let (code, text) = match sign {
+                Sign::Unchecked => ("unchecked", texts::NOTE_UNCHECKED),
+                Sign::NotProven => ("not_proven", texts::NOTE_NOT_PROVEN),
+                Sign::Automatic => ("automatic", texts::NOTE_AUTOMATIC),
+                Sign::Answered => ("answered", texts::NOTE_ANSWERED),
+            };
+            Note {
+                code,
+                label: texts::REPLY_NOTE,
+                text,
+            }
+        });
+        let quoted = (texts::REPLY_ORIGINAL, texts::REPLY_ORIGINAL_BELOW);
+        Card {
+            title: texts::REPLY_TITLE,
+            prompt: texts::REPLY_PROMPT,
+            operation: "mail.reply",
+            send: texts::REPLY_SEND,
+            decline: texts::REPLY_DECLINE,
+            lifetime: Duration::from_secs(30 * 60),
+            note,
+            facts: self.original.quoted.then_some(quoted).into_iter().collect(),
+        }
+    }
+
+    async fn look_again(&mut self, cutoff: Instant) -> Result<(), Refusal> {
+        // Asked here first, so that a reply that can't be noted leaves no draft.
+        if !self.request.replies.can_note() {
+            return Err(not_noted());
+        }
+        let end = cutoff.min(Instant::now() + LOOK_AGAIN_TIMEOUT);
+        let ReplyRequest {
+            worker,
+            address,
+            id,
+            ..
+        } = &self.request;
+        let found = visible::original(worker, address, id, end.into_std());
+        let changed = || Refusal::told("original_changed", texts::ORIGINAL_CHANGED);
+        let now = match while_permitted(&self.guard, found).await {
+            Err(refusal) if refusal.code == NOT_FOUND => return Err(changed()),
+            now => now?,
+        };
+        let same = now.mail.key.message_id == self.original.mail.key.message_id
+            && recipient(&now, address).as_ref() == Some(&self.recipient);
+        if !same {
+            return Err(changed());
+        }
+        // Mail can have given the same email another number.
+        self.original.mail.key.number = now.mail.key.number;
+        Ok(())
+    }
+
+    fn note_leaving(&mut self) -> Result<(), Refusal> {
+        let email = named(&self.original);
+        let noted = self.request.replies.note(email, crate::wall_clock_ms());
+        self.noted = Some(noted.map_err(|_| not_noted())?);
+        Ok(())
+    }
+
+    fn never_left(&mut self) {
+        if let Some(noted) = self.noted.take() {
+            self.request.replies.never_left(noted);
+        }
+    }
+
+    fn refused(refusal: Refusal) -> Refusal {
+        match (refusal.code, refusal.cause) {
+            // Mail keeps its own sender, without an error, when it doesn't know
+            // the one that was set. Only the read-back shows it.
+            ("sender_not_configured", _) | ("content_mismatch", Some("sender")) => Refusal {
+                residual: refusal.residual,
+                ..sender_unavailable()
+            },
+            _ => refusal,
+        }
+    }
+}
+
+const NOT_FOUND: &str = "mail_not_found";
+
+impl Refusal {
+    fn told(code: &'static str, told: &'static str) -> Self {
+        Self {
+            told: Some(told),
+            ..Self::new(code)
+        }
+    }
+}
+
+impl From<SourceError> for Refusal {
+    fn from(error: SourceError) -> Self {
+        match error.unavailable() {
+            Some(unavailable) => Self {
+                reason: Some(unavailable.reason()),
+                ..Self::told(MAIL_UNAVAILABLE, unavailable.message())
+            },
+            None => Self::new("internal_error"),
+        }
+    }
+}
+
+impl From<ReadError> for Refusal {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Source(error) => error.into(),
+            ReadError::NotFound | ReadError::InvalidCursor => Self::new(NOT_FOUND),
+        }
+    }
+}
+
+fn sender_unavailable() -> Refusal {
+    Refusal::told("reply_sender_unavailable", texts::SENDER_UNAVAILABLE)
+}
+
+fn not_noted() -> Refusal {
+    Refusal::told("mail_failed", texts::REPLY_NOT_NOTED)
+}
+
+/// The one address that a reply to this email goes to, or None if the email
+/// doesn't say it clearly.
+fn recipient(original: &Original, own: &str) -> Option<String> {
+    let shown = original.sender.as_deref()?;
+    mail_reply::recipient(original.headers.as_deref()?, shown, own).ok()
+}
+
+fn named(original: &Original) -> Answered<'_> {
+    let key = &original.mail.key;
+    Answered {
+        account: &key.account,
+        message_id: key.message_id.as_deref(),
+        number: key.number,
+        received_second: key.received_second,
+    }
+}
+
+/// Mail is asked only while the permission is there. Dropping the question also
+/// gives up its place in front of Mail.
+async fn while_permitted<T>(
+    guard: &InvocationGuard,
+    question: impl std::future::Future<Output = Result<T, ReadError>>,
+) -> Result<T, Refusal> {
+    tokio::select! {
+        biased;
+        reason = guard.wait_for_refusal() => Err(Refusal::new(match reason {
+            GuardRefusal::Deadline => "expired",
+            GuardRefusal::Ended(code) if code == "cancelled" => code,
+            _ => "withdrawn",
+        })),
+        answer = question => answer.map_err(Refusal::from),
+    }
+}

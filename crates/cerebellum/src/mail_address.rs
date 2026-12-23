@@ -88,6 +88,8 @@ pub(crate) enum Unavailable {
     Timeout,
 }
 
+pub(crate) const MAIL_UNAVAILABLE: &str = "mail_unavailable";
+
 impl Unavailable {
     pub(crate) fn reason(self) -> &'static str {
         match self {
@@ -97,7 +99,7 @@ impl Unavailable {
         }
     }
 
-    fn message(self) -> &'static str {
+    pub(crate) fn message(self) -> &'static str {
         match self {
             Self::NotRunning => texts::NOT_RUNNING,
             Self::NotPermitted => texts::NOT_PERMITTED,
@@ -107,18 +109,25 @@ impl Unavailable {
 }
 
 impl SourceError {
+    /// What the Fonso is told, or None for an error on this side.
+    pub(crate) fn unavailable(self) -> Option<Unavailable> {
+        match self {
+            Self::NotRunning => Some(Unavailable::NotRunning),
+            Self::OsStatus(-1743 | -1744) => Some(Unavailable::NotPermitted),
+            Self::Deadline | Self::Restarted | Self::OsStatus(-1712) => Some(Unavailable::Timeout),
+            Self::OsStatus(_) | Self::Internal => None,
+        }
+    }
+
     pub(crate) fn reply(self) -> Value {
-        let unavailable = match self {
-            Self::NotRunning => Unavailable::NotRunning,
-            Self::OsStatus(-1743 | -1744) => Unavailable::NotPermitted,
-            Self::Deadline | Self::Restarted | Self::OsStatus(-1712) => Unavailable::Timeout,
-            Self::OsStatus(_) | Self::Internal => return json!({"outcome": "internal_error"}),
-        };
-        json!({
-            "outcome": "mail_unavailable",
-            "reason": unavailable.reason(),
-            "message": unavailable.message(),
-        })
+        match self.unavailable() {
+            Some(unavailable) => json!({
+                "outcome": MAIL_UNAVAILABLE,
+                "reason": unavailable.reason(),
+                "message": unavailable.message(),
+            }),
+            None => json!({"outcome": "internal_error"}),
+        }
     }
 }
 
@@ -166,6 +175,24 @@ pub(crate) struct FullMail {
     pub attachment_names: Vec<String>,
 }
 
+/// What a reply needs of the mail it answers. The text isn't read again.
+#[derive(Clone)]
+pub(crate) struct Original {
+    /// Current inbox and eligibility facts.
+    pub mail: InboxMail,
+    /// The sender as Mail shows it.
+    pub sender: Option<String>,
+    pub subject: Option<String>,
+    /// All headers as received. None if they can't be read.
+    pub headers: Option<String>,
+    /// Whether Mail knows of an answer. None if it doesn't say.
+    pub replied_to: Option<bool>,
+    /// The server name in the settings of the account that holds the mail.
+    pub server: Option<String>,
+    /// Whether Mail puts the original below a reply.
+    pub quoted: bool,
+}
+
 pub(crate) enum Lookup {
     Number {
         account: String,
@@ -178,7 +205,7 @@ pub(crate) enum Lookup {
     },
 }
 
-/// The four blocking questions the worker can ask. None may launch Mail or
+/// The five blocking questions the worker can ask. None may launch Mail or
 /// change read state, flags, selection, windows, or sync. Respect the deadline
 /// across the entire question, including when it spans several accounts.
 pub(crate) trait MailSource: Send + 'static {
@@ -195,4 +222,10 @@ pub(crate) trait MailSource: Send + 'static {
     /// Search only the named account's inbox. A Message-ID lookup must find
     /// exactly one mail with both the requested Message-ID and received second.
     fn one(&mut self, lookup: Lookup, deadline: Instant) -> Result<Option<FullMail>, SourceError>;
+    /// The same mail as `one` finds, with what a reply needs of it.
+    fn original(
+        &mut self,
+        lookup: Lookup,
+        deadline: Instant,
+    ) -> Result<Option<Original>, SourceError>;
 }

@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::mail_leftovers::Leftovers;
 
-use super::{Adapter, MailError, Outcome, Refusal, Work};
+use super::{Adapter, Kind, MailError, Outcome, Refusal, Work};
 
 /// Event time from the clean-up of old signatures until Mail has said that this
 /// one is gone.
@@ -115,7 +115,7 @@ impl Temporary {
     }
 }
 
-impl<A: Adapter> Work<A> {
+impl<A: Adapter, K: Kind> Work<A, K> {
     pub(super) fn put_text(
         &mut self,
         check_before_write: &impl Fn() -> Result<(), Refusal>,

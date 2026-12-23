@@ -14,7 +14,7 @@ use tokio::{
 
 use super::{
     permission::{MailPermission, Question},
-    Details, FullMail, Lookup, MailKey, MailSource, Page, PageQuery, SourceError, State,
+    Details, FullMail, Lookup, MailKey, MailSource, Original, Page, PageQuery, SourceError, State,
 };
 
 type Work = Box<dyn FnOnce(&mut dyn MailSource) + Send>;
@@ -182,6 +182,17 @@ impl MailWorker {
     ) -> Result<Option<FullMail>, SourceError> {
         self.run(deadline, true, move |source, deadline| {
             source.one(lookup, deadline)
+        })
+        .await
+    }
+
+    pub(crate) async fn original(
+        &self,
+        lookup: Lookup,
+        deadline: Instant,
+    ) -> Result<Option<Original>, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            source.original(lookup, deadline)
         })
         .await
     }

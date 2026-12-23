@@ -350,7 +350,7 @@ impl Released {
     }
 
     /// Another hold for work started by a call that is still counted.
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(super) fn extend(self: &Arc<Self>, agents: Vec<String>) -> Hold {
         self.count(&mut self.inner.lock().unwrap(), agents)
     }

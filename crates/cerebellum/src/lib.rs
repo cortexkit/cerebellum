@@ -154,6 +154,7 @@ mod mail_address;
 mod mail_handoffs;
 #[allow(dead_code, reason = "the Mail commands run on macOS and in tests")]
 mod mail_leftovers;
+mod mail_replies;
 pub mod management;
 mod management_bounds;
 pub mod manifest;

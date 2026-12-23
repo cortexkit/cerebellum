@@ -983,16 +983,19 @@ fn stale_handles_and_exhausted_windows_do_not_reach_the_issue_notification() {
             started: 11,
         },
         id: FIRST,
+        is_reply: false,
         gone: false,
     };
     let mut gone = OutgoingMessage {
         process: mail,
         id: SECOND,
+        is_reply: false,
         gone: true,
     };
     let mut expired = OutgoingMessage {
         process: mail,
         id: FIRST,
+        is_reply: false,
         gone: false,
     };
     let mut window = EventWindow::new(Instant::now(), Duration::from_secs(1));
@@ -1071,6 +1074,7 @@ fn received_mail_is_asked_for_by_inbox_and_number_only() {
         (Source, b"raso", None),
         (Content, b"ctnt", None),
         (Headers, b"alhe", None),
+        (WasRepliedTo, b"isrp", None),
         (ToAddresses, b"radd", Some(b"trcp")),
         (ToNames, b"pnam", Some(b"trcp")),
         (CcAddresses, b"radd", Some(b"crcp")),
@@ -1089,6 +1093,34 @@ fn received_mail_is_asked_for_by_inbox_and_number_only() {
         let plain = event.get(code(b"rtyp"));
         assert_eq!(plain.is_ok(), field == Content);
     }
+}
+
+#[test]
+fn a_reply_names_the_mail_by_its_number_and_opens_no_window_and_answers_only_the_sender() {
+    let event = inbox::reply_event(PID, FIRST).unwrap();
+    assert_event(&event, b"emal", b"rpms");
+    let mail = direct_object(&event);
+    let number = assert_selector(&mail, b"mssg", b"ID  ");
+    assert_eq!(number.as_i32(), Some(FIRST));
+    let unified = assert_property(&mail.get(code(b"from")).unwrap(), b"inmb");
+    assert_eq!(unified.kind(), code(b"null"));
+    for option in [b"ropw", b"rpal"] {
+        assert_eq!(event.get(code(option)).unwrap().as_bool(), Some(false));
+    }
+}
+
+#[test]
+fn an_accounts_server_and_the_setting_for_quotes_are_plain_reads() {
+    let server = inbox::server_event(PID, "account-id").unwrap();
+    assert_event(&server, b"core", b"getd");
+    let account = assert_property(&direct_object(&server), b"host");
+    let id = assert_selector(&account, b"mact", b"ID  ");
+    assert_eq!(id.as_text().as_deref(), Some("account-id"));
+
+    let quotes = inbox::quotes_event(PID).unwrap();
+    assert_event(&quotes, b"core", b"getd");
+    let application = assert_property(&direct_object(&quotes), b"inom");
+    assert_eq!(application.kind(), code(b"null"));
 }
 
 #[test]
@@ -1114,10 +1146,12 @@ fn received_values_keep_missing_ones_apart_from_unreadable_ones() {
         Some(ReceivedValue::Text(Some(_)))
     ));
     let flag = Desc::boolean(true).unwrap();
-    assert!(matches!(
-        value(&flag, Junk),
-        Some(ReceivedValue::Flag(true))
-    ));
+    for field in [Junk, WasRepliedTo] {
+        assert!(matches!(
+            value(&flag, field),
+            Some(ReceivedValue::Flag(true))
+        ));
+    }
     for (reply, field) in [
         (&flag, Subject),
         (&names, Subject),

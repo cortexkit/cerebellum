@@ -118,6 +118,7 @@ impl RawMail for Native {
             Fact::Source => ReceivedField::Source,
             Fact::Content => ReceivedField::Content,
             Fact::Headers => ReceivedField::Headers,
+            Fact::WasRepliedTo => ReceivedField::WasRepliedTo,
         };
         let number = number.try_into().map_err(|_| EventError::Gone)?;
         Ok(match mail.received(place(inbox)?, number, field, limit)? {
@@ -126,6 +127,19 @@ impl RawMail for Native {
             ReceivedValue::Text(text) => Value::Text(text),
             ReceivedValue::Texts(texts) => Value::Texts(texts),
         })
+    }
+
+    fn server(
+        &self,
+        mail: MailProcess,
+        account: &str,
+        limit: Duration,
+    ) -> Result<Option<String>, EventError> {
+        Ok(mail.account_server(account, limit)?)
+    }
+
+    fn quotes_original(&self, mail: MailProcess, limit: Duration) -> Result<bool, EventError> {
+        Ok(mail.quotes_original(limit)?)
     }
 }
 

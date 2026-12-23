@@ -211,13 +211,13 @@ impl Participant {
     /// Keep counting an admitted call whose native work can outlive its reply.
     /// Take this while the call still has its own hold: it isn't checked
     /// against the released agents again.
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(crate) fn extend_call(&self, facts: &AcceptedBindFacts) -> released::Hold {
         self.released.extend(released::call_agents(facts))
     }
 
     /// Resolves when a release of `agent` would stop waiting for its calls.
-    #[cfg(all(test, app_commands_reviewed))]
+    #[cfg(all(test, mail_reviewed))]
     pub(crate) async fn calls_ended_for_test(&self, agent: &str) {
         self.released.drained(&[agent.to_owned()]).await;
     }

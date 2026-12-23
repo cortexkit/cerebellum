@@ -90,10 +90,10 @@ pub(crate) enum MutationDenied {
 
 /// A checked attempt belongs to one arbiter and may take the mark only once.
 /// The caller can discard it if a blocking check outlasts its cleanup cutoff.
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) struct CheckedMutation(Arc<TerminalArbiter>, Result<(), MutationDenied>);
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 impl CheckedMutation {
     pub(crate) fn begin_mutation_checked(
         self,
@@ -186,7 +186,7 @@ impl DispatchGate {
         }
     }
 
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(crate) fn ordinary_grants_live(&self) -> bool {
         let grants = self.1.lock().unwrap().clone();
         grants.is_none_or(|grants| grants.ordinary_grants_live())
@@ -1696,17 +1696,17 @@ impl TerminalArbiter {
         self.host_command.store(true, Ordering::Release);
     }
 
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(crate) fn stop_cause(&self) -> Option<TerminalCause> {
         self.state.lock().unwrap().cause
     }
 
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(crate) fn request_identity(&self) -> (u16, u32, u64) {
         request_id(&self.request)
     }
 
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(crate) fn check_mutation(self: Arc<Self>, cutoff: tokio::time::Instant) -> CheckedMutation {
         let result = self.gate.check_mutation(Some(cutoff));
         CheckedMutation(self, result)

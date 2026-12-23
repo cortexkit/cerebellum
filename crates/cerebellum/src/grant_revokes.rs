@@ -45,7 +45,7 @@ tokio::task_local! {
 /// Ability access is withdrawn separately from Settings, not via permissions.revoke.
 pub(crate) struct FirstDrain(watch::Sender<DrainState>);
 
-#[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) struct ReadyForMail<'a> {
     _state: watch::Ref<'a, DrainState>,
 }
@@ -73,7 +73,7 @@ impl FirstDrain {
         check(*state == DrainState::Ready)
     }
 
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(crate) fn hold_ready_for_mail(&self) -> Option<ReadyForMail<'_>> {
         let state = self.0.borrow();
         (*state == DrainState::Ready).then_some(ReadyForMail { _state: state })

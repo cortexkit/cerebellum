@@ -455,6 +455,12 @@ fn state(row: Option<&GrantRow>) -> AccessState {
     }
 }
 
+/// Whether an agent's call under this ability can leave an email or a draft with
+/// Apple Mail. A withdrawal waits for those.
+fn hands_over_to_mail(ability: &str) -> bool {
+    [crate::ability::MAIL_DRAFTS, crate::ability::MAIL_ADDRESS].contains(&ability)
+}
+
 /// Mark a Mail row that reads "none" while Apple Mail may still finish a draft
 /// or email handed to it before the withdrawal. A call needs a grant to start,
 /// so an outstanding one means that access was withdrawn. The caller has
@@ -468,8 +474,12 @@ fn mark_withdrawal(
     reply: &mut Value,
 ) {
     if row.is_none()
-        && ability == crate::ability::MAIL_DRAFTS
-        && planes.management.email_rules.handoffs.outstanding(agent_id)
+        && hands_over_to_mail(ability)
+        && planes
+            .management
+            .email_rules
+            .handoffs
+            .outstanding_for(agent_id, ability)
     {
         reply["withdrawal"] = json!("unconfirmed");
         reply["message"] = json!(crate::mail_handoffs::ACCESS_IS_OFF);
@@ -637,12 +647,12 @@ async fn dispatch(
     let invalidate_external = |_: &str| Default::default();
     if method == REVOKE {
         let capture_mail = || {
-            (params.ability == crate::ability::MAIL_DRAFTS).then(|| {
+            hands_over_to_mail(params.ability).then(|| {
                 planes
                     .management
                     .email_rules
                     .handoffs
-                    .for_agent(params.agent_id)
+                    .for_ability(params.agent_id, params.ability)
             })
         };
         let (owed, drain) = {
@@ -677,7 +687,7 @@ async fn dispatch(
                 )?
             }
         };
-        if params.ability == crate::ability::MAIL_DRAFTS {
+        if hands_over_to_mail(params.ability) {
             // The text of an email must not stay in Mail's list of signatures
             // when no later call would remove it. The reply doesn't wait.
             planes.management.email_rules.leftovers.try_now();
@@ -853,6 +863,8 @@ pub(crate) struct Fixtures {
     #[cfg(test)]
     before_grant_commit: Option<crate::RouteTestHandler>,
     pub(crate) invoke_app_command: Option<crate::ability_use::host_command::TestAdapter>,
+    #[cfg(mail_address_reviewed)]
+    pub(crate) reply_to_mail: Option<crate::ability_use::host_command::TestReplyAdapter>,
     #[cfg(test)]
     pub(crate) fail_app_command_spawn: bool,
     /// Runs once an `ability_use` call's journal entry is written, before the

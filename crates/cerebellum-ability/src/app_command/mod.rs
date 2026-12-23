@@ -4,7 +4,7 @@ mod draft;
 mod draft_error;
 pub mod raw;
 
-pub use draft::{address_eq, address_parts, valid_domain, MailDraft};
+pub use draft::{address_eq, address_parts, check_body, valid_domain, MailDraft};
 pub use draft_error::{DraftError, DraftReason};
 
 /// A checked argument value selected by the host registry.
