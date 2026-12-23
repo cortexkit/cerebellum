@@ -1029,6 +1029,14 @@ pub(crate) fn type_field_remedy(reason: &str, input_type: &str, user_browser: bo
         "payment_field" => "the field looks like a payment field; ",
         _ => "",
     };
+    // The page writes the type, and can write a whole sentence there. A browser
+    // treats every type outside this list as text.
+    let input_type = match input_type {
+        "none" | "button" | "checkbox" | "color" | "date" | "datetime-local" | "email" | "file"
+        | "hidden" | "image" | "month" | "number" | "password" | "radio" | "range" | "reset"
+        | "search" | "submit" | "tel" | "text" | "time" | "url" | "week" => input_type,
+        _ => "unknown",
+    };
     format!("input type {input_type:?}: {meaning}{action}")
 }
 

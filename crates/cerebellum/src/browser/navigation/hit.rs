@@ -10,8 +10,103 @@ pub(crate) fn checkable_label_from_capture(
     DomClassificationBatch::new(&nodes).checkable_label(backend)
 }
 
+/// ARIA roles that say what kind of element a person would see.
+const KNOWN_ROLES: &[&str] = &[
+    "alert",
+    "alertdialog",
+    "article",
+    "banner",
+    "button",
+    "cell",
+    "checkbox",
+    "columnheader",
+    "combobox",
+    "complementary",
+    "contentinfo",
+    "dialog",
+    "document",
+    "feed",
+    "figure",
+    "form",
+    "grid",
+    "gridcell",
+    "group",
+    "heading",
+    "image",
+    "img",
+    "link",
+    "list",
+    "listbox",
+    "listitem",
+    "main",
+    "menu",
+    "menubar",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "navigation",
+    "option",
+    "progressbar",
+    "radio",
+    "radiogroup",
+    "region",
+    "row",
+    "rowheader",
+    "scrollbar",
+    "search",
+    "searchbox",
+    "separator",
+    "slider",
+    "spinbutton",
+    "status",
+    "switch",
+    "tab",
+    "table",
+    "tablist",
+    "tabpanel",
+    "textbox",
+    "timer",
+    "toolbar",
+    "tooltip",
+    "tree",
+    "treegrid",
+    "treeitem",
+];
+
+/// HTML elements. A custom element's name is the page's own choice and is
+/// never one of these.
+const KNOWN_TAGS: &[&str] = &[
+    "a", "article", "aside", "audio", "body", "button", "canvas", "dialog", "div", "embed",
+    "fieldset", "figure", "footer", "form", "header", "html", "iframe", "img", "input", "label",
+    "li", "main", "nav", "object", "ol", "option", "p", "section", "select", "span", "summary",
+    "svg", "table", "td", "textarea", "th", "tr", "ul", "video",
+];
+
+enum Kind {
+    Role(&'static str),
+    Tag(&'static str),
+}
+
+/// What kind of element this is, in a word from our own lists. A refusal
+/// speaks to the agent as this tool, so it must not repeat anything the page
+/// wrote: a page can put a whole sentence in `role` or in an element's name.
+fn element_kind(role: Option<&str>, tag: &str) -> Option<Kind> {
+    let known = |list: &'static [&'static str], word: &str| {
+        list.iter()
+            .copied()
+            .find(|known| known.eq_ignore_ascii_case(word))
+    };
+    // `role` can list several, of which a browser uses the first it knows.
+    role.unwrap_or_default()
+        .split_ascii_whitespace()
+        .find_map(|word| known(KNOWN_ROLES, word))
+        .map(Kind::Role)
+        .or_else(|| known(KNOWN_TAGS, tag).map(Kind::Tag))
+}
+
 pub(crate) struct ClickHit {
     row_ancestors: Option<Vec<u64>>,
+    /// The start of a sentence, such as "A dialog", without any page text.
     pub description: String,
 }
 
@@ -33,23 +128,14 @@ impl ClickHit {
     ) -> Option<Self> {
         let nodes = parse_flattened_dom_nodes(capture).ok()?;
         let hit = nodes.iter().find(|node| node.backend_node_id == hit)?;
-        let role = hit
-            .attributes
-            .get("role")
-            .map_or(hit.local_name.as_str(), String::as_str);
-        let label = hit
-            .attributes
-            .get("aria-label")
-            .or_else(|| hit.attributes.get("title"));
-        let clean = |text: &str| {
-            text.chars()
-                .filter(|ch| !ch.is_control())
-                .take(100)
-                .collect::<String>()
-        };
-        let description = match label.filter(|label| !label.trim().is_empty()) {
-            Some(label) => format!("{} {:?}", clean(role), clean(label)),
-            None => format!("<{}>", clean(&hit.local_name)),
+        let role = hit.attributes.get("role").map(String::as_str);
+        let description = match element_kind(role, &hit.local_name) {
+            Some(Kind::Role(role)) if role.starts_with(['a', 'e', 'i', 'o', 'u']) => {
+                format!("An {role}")
+            }
+            Some(Kind::Role(role)) => format!("A {role}"),
+            Some(Kind::Tag(tag)) => format!("A <{tag}>"),
+            None => "Another element".into(),
         };
         // The classifier falls back to the exact hit if no activation boundary
         // exists. Allow only known passive descendants in that case, never a
@@ -179,15 +265,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         let node = ax
             .as_ref()
             .and_then(|result| result.get("nodes")?.as_array()?.first());
-        let role = node.and_then(|node| node.pointer("/role/value")).cloned();
-        let name = node.and_then(|node| node.pointer("/name/value"));
-        let role = role
-            .filter(|role| {
-                role.as_str()
-                    .is_some_and(|role| !matches!(role, "" | "none"))
-            })
-            .or_else(|| {
-                self.command_response(
+        let role = node
+            .and_then(|node| node.pointer("/role/value"))
+            .and_then(Value::as_str);
+        let kind = element_kind(role, "").or_else(|| {
+            let described = self
+                .command_response(
                     "DOM.describeNode",
                     Some(Map::from_iter([(
                         "backendNodeId".into(),
@@ -200,15 +283,17 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                     clock,
                 )
                 .ok()?
-                .result?
-                .get("node")?
-                .get("localName")
-                .cloned()
-            });
+                .result?;
+            element_kind(None, described.get("node")?.get("localName")?.as_str()?)
+        });
+        // The element's accessible name is page text, so it isn't reported.
         ClickDriveError::Intercepted(serde_json::json!({
             "hit_backend_node_id":backend,
-            "hit_role":role,
-            "hit_name":name,
+            "hit_role":match kind {
+                Some(Kind::Role(word) | Kind::Tag(word)) => word,
+                None => "another element",
+            },
+            "hit_name":null,
             "hit_inside_target":false,
         }))
     }

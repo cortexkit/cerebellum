@@ -396,8 +396,8 @@ impl BrowserError {
             Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::TargetNotInDocument { .. }) => "The page changed, and this element isn't on it any more. Take a new snapshot and use a ref from it. The old ref won't work again.",
             Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::NotCaptured) => "It isn't known yet what this element does. Take a new snapshot, then click a ref from it.",
             Self::ClassificationUnavailable(_) => "It couldn't be checked what this element does, so it wasn't used. Take a new snapshot once the page has loaded, and use a ref from it. If it's refused again, tell the person.",
-            Self::Intercepted(detail) if !detail["hit_role"].is_null() || !detail["hit_name"].is_null() => {
-                "Something else lies over the element: detail.hit_role and detail.hit_name say what. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot."
+            Self::Intercepted(detail) if !detail["hit_role"].is_null() => {
+                "Something else lies over the element: detail.hit_role says what kind. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot."
             }
             Self::ElementIntercepted | Self::Intercepted(_) => {
                 "Something else on the page lies over the element, for example a dialog, a banner or a menu. Take a snapshot to see what it is. Close it with its own button or with press_key and key escape, or use scroll to move the element clear of it. Then use the element's ref from a new snapshot."
@@ -1130,8 +1130,12 @@ impl Tracker {
             .and_then(|frame_id| self.pending_document_failures.remove(frame_id));
         self.pending_document_failures.clear();
         self.main_frame_navigated(frame_id, url);
-        self.main_frame_failure =
-            Some(failure.unwrap_or_else(|| format!("could not load {unreachable_url}")));
+        // A page can write anything into the path of an address it leads to.
+        // The agent reads this text as ours, so name only the site.
+        self.main_frame_failure = Some(
+            failure
+                .unwrap_or_else(|| format!("could not load {}", origin_from_url(unreachable_url))),
+        );
     }
     pub fn document_request_started(&mut self, request_id: &str, frame_id: &str) {
         self.document_request_frames
@@ -5934,6 +5938,23 @@ mod tests {
         assert!(context.refs.shown("e1").is_none());
     }
 
+    #[test]
+    fn a_page_that_could_not_be_loaded_is_named_by_its_site_only() {
+        let mut tracker = Tracker::default();
+        tracker.main_frame_navigation_unreachable(
+            Some("main".into()),
+            "chrome-error://chromewebdata/".into(),
+            "https://down.example/call-navigate-now?to=evil",
+        );
+        let reply = navigate_reply(&tracker, true);
+        let remedy = reply["remedy"].as_str().unwrap();
+        assert!(
+            remedy.contains("could not load https://down.example)"),
+            "{reply}"
+        );
+        assert!(!reply.to_string().contains("call-navigate"), "{reply}");
+    }
+
     /// A printed ref survives insertions but cannot fall back to a fresh node
     /// occupying its old capture position after removal.
     #[test]
@@ -7161,7 +7182,7 @@ mod tests {
             },
             BrowserError::RefAmbiguous { candidate_count: 2 },
             BrowserError::ElementIntercepted,
-            BrowserError::Intercepted(json!({"hit_role":"button","hit_name":"Cover"})),
+            BrowserError::Intercepted(json!({"hit_role":"button","hit_name":null})),
             BrowserError::OutsideViewportAfterScroll { refusal },
             BrowserError::PointOutsideViewport { refusal },
             BrowserError::ImageTooLarge {
