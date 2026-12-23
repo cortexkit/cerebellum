@@ -7,41 +7,10 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::{
     email_rules::matching::SendHandoff, mail_handoffs::Token, terminal_arbiter::MutationDenied,
-    AcceptedBindFacts, RouteBindings, TerminalArbiter, TerminalCause,
+    TerminalArbiter, TerminalCause,
 };
 
 use super::{super::Context, Refusal};
-
-/// Bind the exact admitted route, not another route with the same agent or session.
-/// The request identity and validated key stay with this invocation.
-pub(in super::super) struct Bind {
-    routes: Arc<RouteBindings>,
-    sequence: Option<u64>,
-    facts: AcceptedBindFacts,
-}
-
-impl Bind {
-    pub(in super::super) fn new(call: &super::super::Call<'_>) -> Self {
-        Self {
-            routes: Arc::clone(&call.planes.routes),
-            sequence: call
-                .planes
-                .routes
-                .bind_sequence(call.frame.header.channel, call.frame.header.epoch),
-            facts: call.facts.clone(),
-        }
-    }
-
-    fn present(&self, channel: u16, epoch: u32) -> bool {
-        self.routes.get(channel, epoch).is_some_and(|mut current| {
-            // These are per-request annotations, not authority from route.bind.
-            current.identity.witness = self.facts.identity.witness.clone();
-            current.identity.origin = self.facts.identity.origin.clone();
-            current == self.facts
-        }) && self.sequence.is_some()
-            && self.routes.bind_sequence(channel, epoch) == self.sequence
-    }
-}
 
 impl Context {
     pub(super) fn check_pre_make(&self) -> Result<(), Refusal> {

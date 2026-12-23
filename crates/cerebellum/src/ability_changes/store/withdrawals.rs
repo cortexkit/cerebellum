@@ -232,6 +232,18 @@ impl Attempt {
             .wait_for(|stage| *stage == Stage::Withdrawn)
             .await;
     }
+
+    pub(crate) fn is_withdrawn(&self) -> bool {
+        *self.0.stage.borrow() == Stage::Withdrawn
+    }
+
+    /// The standing rule that allows the change, for the journal.
+    pub(crate) fn rule_id(&self) -> Option<String> {
+        let relied_on = self.0.relied_on();
+        relied_on
+            .as_ref()
+            .map(|relied_on| relied_on.rule.id.clone())
+    }
 }
 
 /// A change that was handed to the helper. The change turn ends it when the

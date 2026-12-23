@@ -21,8 +21,9 @@ use crate::{
         store::Store,
     },
     ability_helper::{
-        change_turn::ApplyOutcome, read_frame, write_frame, Channel, HelperFuture, Launcher,
-        PermissionStatus, Process, Reply as HelperReply, TokenStatus, REPLY_MAX, REQUEST_MAX,
+        change_turn::ApplyOutcome, read_frame, write_frame, Channel, ErrorCode, HelperFuture,
+        Launcher, PermissionStatus, Process, Reply as HelperReply, TokenStatus, REPLY_MAX,
+        REQUEST_MAX,
     },
     ability_use::{
         host_command::Outcome,
@@ -50,7 +51,26 @@ struct Helper {
     inspect: Mutex<Value>,
     /// Runs while an `inspect` is waiting for its reply.
     during_inspect: Mutex<Option<Box<dyn Fn() + Send>>>,
+    on_apply: Mutex<OnApply>,
+    /// The requests of all helper processes.
     frames: Mutex<Vec<Value>>,
+    starts: AtomicUsize,
+}
+
+/// What the helper does with an `apply`.
+#[derive(Clone)]
+enum OnApply {
+    Reply(Value),
+    /// The dispatcher's own error, as when its worker is still saving.
+    Error,
+    Malformed,
+    Exits,
+}
+
+impl Default for OnApply {
+    fn default() -> Self {
+        Self::Reply(json!({"status": "done", "id": "task", "revision": "2"}))
+    }
 }
 
 struct HelperLauncher(Arc<Helper>);
@@ -62,6 +82,7 @@ impl Launcher for HelperLauncher {
         _: &'a Path,
     ) -> HelperFuture<'a, io::Result<Box<dyn Process>>> {
         Box::pin(async {
+            self.0.starts.fetch_add(1, Ordering::SeqCst);
             let (host, helper) = tokio::io::duplex(4096);
             tokio::spawn(serve(helper, self.0.clone()));
             Ok(Box::new(HelperProcess(Some(host))) as Box<dyn Process>)
@@ -115,6 +136,20 @@ async fn serve(mut channel: DuplexStream, helper: Arc<Helper>) {
                     value: helper.inspect.lock().unwrap().clone(),
                 }
             }
+            "apply" => {
+                let on_apply = helper.on_apply.lock().unwrap().clone();
+                match on_apply {
+                    OnApply::Reply(value) => HelperReply::Result { value },
+                    OnApply::Error => HelperReply::Error {
+                        code: ErrorCode::AbilitySourceTimeout,
+                    },
+                    OnApply::Malformed => HelperReply::Prompting,
+                    OnApply::Exits => {
+                        helper.frames.lock().unwrap().push(request);
+                        return;
+                    }
+                }
+            }
             method => panic!("unexpected {method}"),
         };
         helper.frames.lock().unwrap().push(request);
@@ -153,7 +188,8 @@ impl Rig {
         });
         let mut rig = Self { f, home, helper };
         let launcher = Arc::new(HelperLauncher(rig.helper.clone()));
-        rig.management().abilities.helpers = Some(Helpers::new("build".into(), launcher));
+        rig.management().abilities.helpers =
+            Some(Helpers::new("build".into(), launcher).past_startup());
         rig.management().ability_access_fixture.serve_changes = true;
         // A store that knows about changes takes grants only from a save.
         rig.management().ability_grants = Some(Arc::new(rig.grants_on_disk()));
@@ -683,7 +719,7 @@ async fn a_create_whose_worker_fails_is_uncertain_only_after_its_commit() {
 }
 
 #[tokio::test]
-async fn an_admitted_change_is_refused_for_now_and_audited_once_without_content() {
+async fn a_refused_change_is_audited_once_without_content() {
     let rig = rig();
     rig.list(&[reminder("1", &[])]).await;
     rig.inspect_replies(inspected_task("1"));
@@ -696,7 +732,8 @@ async fn an_admitted_change_is_refused_for_now_and_audited_once_without_content(
             Some("admitted"),
         )
         .await;
-    assert_eq!(reply["outcome"], "changes_unavailable", "{reply}");
+    // This Approvals service doesn't show complete texts.
+    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
     // The item changed between the read and the inspection.
     rig.inspect_replies(inspected_task("2"));
     rig.assert_refused("1", "item_changed").await;
@@ -718,7 +755,7 @@ async fn an_admitted_change_is_refused_for_now_and_audited_once_without_content(
         .filter(|detail| detail["event"] == "ability_use" && detail["operation"] == COMPLETE)
         .collect();
     assert_eq!(rows.len(), 2);
-    for (row, outcome) in rows.iter().zip(["changes_unavailable", "item_changed"]) {
+    for (row, outcome) in rows.iter().zip(["consent_unavailable", "item_changed"]) {
         assert_eq!(row["outcome"], outcome);
         assert_eq!(row["ability"], REMINDERS);
     }

@@ -1,6 +1,6 @@
 //! The card for one change, its answers and the standing approval that an
-//! answer can add. Approvals and the `apply` are scripted, everything between
-//! them is the real flow.
+//! answer can add. Approvals and the steps after the answer are scripted. The
+//! tests in [`sent`] and [`samples`] use the real steps.
 
 use std::future::Future;
 
@@ -13,6 +13,9 @@ use crate::{
     ability_changes::{Phase, Step},
     ability_use::organizer::replies::Refusal,
 };
+
+mod samples;
+mod sent;
 
 const REQUEST: &str = wire::CONSENT_REQUEST;
 const AWAIT: &str = wire::CONSENT_AWAIT;
@@ -150,14 +153,15 @@ impl Rig {
         self.service
             .then(REQUEST, Reply::Result(json!({"elicitation_id": "el_1"})))
             .then(AWAIT, Reply::Controlled { called, reply });
-        let person = async {
-            waiting.await.unwrap();
-            let card = self.cards().pop().unwrap();
-            send.send(answer(&card)).unwrap();
-            card
-        };
-        let (reply, card) = tokio::join!(change, person);
-        (card, reply)
+        tokio::pin!(change);
+        tokio::select! {
+            biased;
+            reply = &mut change => panic!("it ended without a card: {reply}"),
+            called = waiting => called.unwrap(),
+        }
+        let card = self.cards().pop().unwrap();
+        send.send(answer(&card)).unwrap();
+        (card, change.await)
     }
 
     async fn complete_answered(&self, revision: &str, choice: &str) -> (Value, Value) {

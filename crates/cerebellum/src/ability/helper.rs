@@ -65,6 +65,15 @@ impl Helpers {
         )
     }
 
+    /// As on a host that has been running long enough for its first change.
+    #[cfg(test)]
+    pub(super) fn past_startup(self) -> Self {
+        Self {
+            change_turns: Arc::new(ChangeTurns::past_startup(self.pim.clone())),
+            ..self
+        }
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn at_startup(verified_launcher_enabled: bool) -> Self {
         let directory = installed_directory();

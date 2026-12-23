@@ -29,7 +29,6 @@ use tokio::time::Instant;
 use crate::{mail_handoffs::Token, mail_leftovers::Expected};
 
 use super::{Context, Outcome};
-pub(super) use authority::Bind;
 pub(super) use authority::Commit;
 #[cfg(all(test, app_commands_reviewed))]
 pub(crate) use authority::TestChecks;

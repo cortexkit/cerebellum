@@ -24,10 +24,6 @@ pub use cerebellum_ability::helper_server::{
 };
 
 #[cfg(any(test, organizer_changes_reviewed))]
-#[allow(
-    dead_code,
-    reason = "The host flow for one organizer change will use the turn"
-)]
 pub(crate) mod change_turn;
 
 // The macOS launcher module is also compiled into a standalone signing test

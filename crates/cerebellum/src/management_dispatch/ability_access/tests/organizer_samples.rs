@@ -8,11 +8,8 @@ use super::organizer_rules::permissions;
 use super::organizer_saves::{batch, item, rig_on, single, Rig, CALENDAR};
 use super::*;
 use crate::ability_changes::{image::Rule, Phase, Step};
-use crate::test_support::mail_vectors::check_sums;
-use std::path::{Path, PathBuf};
+use crate::test_support::organizer_vectors::check;
 
-const RECORD: &str = "CEREBELLUM_ORGANIZER_RECORDING_OUTPUT";
-const SET: &str = "ability-changes-v1";
 const CONTACTS: &str = "@cortexkit/ability-contacts";
 const REMINDERS: &str = super::grant_items::REMINDERS;
 
@@ -26,34 +23,6 @@ fn computer(grants: &[(&str, &[&str], bool)]) -> Rig {
     };
     let f = Fixture::on(Platform::MacOs, vec![choice("live"), choice("other")]);
     rig_on(f, Platform::MacOs, grants)
-}
-
-/// Record the samples or compare them with the recorded ones. Only a macOS build
-/// with both review keys of the README lists the change operations, so only that
-/// build records, and only it compares `operations`.
-fn check(name: &str, mut samples: Value) {
-    let json = |value: &Value| serde_json::to_string_pretty(value).unwrap() + "\n";
-    if let Some(output) = std::env::var_os(RECORD) {
-        if !cfg!(organizer_changes_reviewed) {
-            panic!("this build doesn't list the change operations, so it can't record");
-        }
-        fs::write(PathBuf::from(output).join(name), json(&samples)).unwrap();
-        return;
-    }
-    let vectors = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors");
-    let mut expected: Value =
-        serde_json::from_slice(&fs::read(vectors.join(SET).join(name)).unwrap()).unwrap();
-    if !cfg!(organizer_changes_reviewed) {
-        for samples in [&mut samples, &mut expected] {
-            for sample in samples.as_array_mut().unwrap() {
-                let rows = sample.pointer_mut("/reply/result/abilities");
-                for row in rows.and_then(Value::as_array_mut).into_iter().flatten() {
-                    row.as_object_mut().unwrap().remove("operations").unwrap();
-                }
-            }
-        }
-    }
-    assert_eq!(json(&samples), json(&expected), "{name}");
 }
 
 fn sample(case: &str, method: &str, params: Value, reply: Value) -> Value {
@@ -176,9 +145,4 @@ async fn permissions_match_the_recorded_samples() {
         permission(&r, "the list until that change ends", LIST, list(), &rule).await,
     ]);
     check("permissions.json", json!(samples));
-}
-
-#[test]
-fn the_sample_checksums_match() {
-    check_sums(SET, None);
 }

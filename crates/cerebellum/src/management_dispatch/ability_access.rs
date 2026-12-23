@@ -888,9 +888,16 @@ pub(crate) struct Fixtures {
     /// manifests may not declare them.
     #[cfg(test)]
     pub(crate) serve_changes: bool,
-    /// Takes an admitted change instead of refusing it.
+    /// Takes an admitted change in place of the steps that send it.
     #[cfg(test)]
     pub(crate) finish_change: Option<crate::ability_use::organizer::TestFinish>,
+    /// Runs under the store locks, between the journal row of a change and
+    /// its handoff to the helper.
+    #[cfg(test)]
+    pub(crate) after_change_commit: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// The computer's name and time zone on the card for a change.
+    #[cfg(test)]
+    pub(crate) computer: Option<(&'static str, &'static str)>,
 }
 
 #[cfg(test)]

@@ -264,6 +264,15 @@ impl ChangeTurns {
         }
     }
 
+    /// A host that has been running long enough for its first change.
+    #[cfg(test)]
+    pub(crate) fn past_startup(helper: Arc<Manager>) -> Self {
+        Self {
+            opens_at: Instant::now(),
+            ..Self::new(helper)
+        }
+    }
+
     /// Read the item for a card. This shares the session with reads and needs
     /// no turn.
     pub(crate) async fn inspect(
