@@ -158,7 +158,8 @@ pub(super) async fn invoke(
     // The worker can outlive the call, which must still count as running when
     // the Fonso is moved to another computer.
     let running = call.planes.agent_data.extend_call(call.facts);
-    host_command::run_worker(call, &guard, audit, None, async move {
+    let lost = Outcome::ChangeUncertain(change.operation());
+    host_command::run_worker(call, &guard, audit, None, lost, async move {
         let _running = running;
         match admission.decide(change).await {
             Ok(admitted) => finish(admitted),
@@ -270,7 +271,7 @@ impl Permission {
 /// started under, so turning changes off and on again refuses it.
 pub(crate) struct Admission {
     management: Arc<ManagementPlane>,
-    terminal: Arc<TerminalArbiter>,
+    pub(crate) terminal: Arc<TerminalArbiter>,
     turns: Arc<ChangeTurns>,
     action: String,
     /// The decoded input as the Fonso sent it, for the helper's own decoding.

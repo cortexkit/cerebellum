@@ -4,8 +4,11 @@ use serde_json::{json, Value};
 
 use crate::{
     caps::{ENTRY_BYTES, FREE_TEXT_BYTES},
-    changes::{organizer_actions, Operation},
-    ids::MAX_ID_BYTES,
+    changes::{
+        organizer_actions,
+        reply::{id, object, output, revision},
+        Operation,
+    },
     Token,
 };
 
@@ -89,9 +92,8 @@ fn operation(token: Token, action: &str, op: Operation) -> Value {
         properties["fields"] = fields;
         required.push("fields");
     }
-    let deletion = matches!(op, RemindersDelete | EventsDelete | ContactsDelete);
     json!({"name": action, "title": title, "summary": summary, "acts": false, "changes": true,
-        "input": object(properties, &required), "output": output(deletion)})
+        "input": object(properties, &required), "output": output(op)})
 }
 
 fn fields(op: Operation) -> Option<Value> {
@@ -144,57 +146,8 @@ fn contact_fields() -> Value {
         "phones": entries(&labeled), "emails": entries(&labeled), "addresses": entries(&address)})
 }
 
-fn output(deletion: bool) -> Value {
-    let mut done = json!({"status": literal("done"), "id": id()});
-    let mut done_required = vec!["status", "id"];
-    if !deletion {
-        done["revision"] = revision();
-        done_required.push("revision");
-    }
-    let result = |properties, required| {
-        object(
-            json!({"result": object(properties, required), "message": {"type": "string"}}),
-            &["result"],
-        )
-    };
-    let refusal = object(
-        json!({"outcome": {"type": "string", "enum": [
-        "writes_not_allowed", "changes_unavailable", "call_key_required", "read_required", "read_incomplete",
-        "item_changed", "item_not_found", "item_unverifiable", "place_unavailable", "item_recurring",
-        "not_organizer", "kind_mismatch", "contact_out_of_scope", "content_would_be_lost", "preview_too_large",
-        "approval_changed", "declined", "expired", "withdrawn", "cancelled", "consent_unavailable",
-        "helper_unavailable", "not_saved"
-    ]}, "message": {"type": "string"}}),
-        &["outcome"],
-    );
-    json!({"anyOf": [
-        result(done, &done_required),
-        object(json!({
-            "result": object(json!({"status": literal("uncertain")}), &["status"]),
-            "effect_status": literal("effect_indeterminate"), "message": {"type": "string"}
-        }), &["result", "effect_status"]),
-        refusal
-    ]})
-}
-
-fn object(properties: Value, required: &[&str]) -> Value {
-    json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
-}
-
-fn id() -> Value {
-    json!({"type": "string", "minLength": 1, "maxLength": MAX_ID_BYTES, "x-maxUtf8Bytes": MAX_ID_BYTES})
-}
-
-fn revision() -> Value {
-    json!({"type": "string", "minLength": 1, "maxLength": 128, "x-maxUtf8Bytes": 128})
-}
-
 fn text(max: usize, nonempty: bool) -> Value {
     json!({"type": "string", "minLength": usize::from(nonempty), "maxLength": max, "x-maxSerializedBytes": max})
-}
-
-fn literal(word: &str) -> Value {
-    json!({"type": "string", "enum": [word]})
 }
 
 fn nullable(schema: Value) -> Value {
