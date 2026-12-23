@@ -84,7 +84,7 @@ const WORDING: &[Wording] = &[
         summary: "Other accounts on this computer could change saved permissions here. That is closed now. Look through the permissions in Alfonso Desktop, because another account may have changed them.",
         step: None,
     },
-    // The person hasn't approved this wording yet.
+    // Provisional wording: the product owner hasn't approved it yet.
     Wording {
         id: MAIL_TEXT_LEFT,
         summary: "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Open Mail and run `ck module restart cerebellum`, or delete it in Mail's settings under Signatures.",

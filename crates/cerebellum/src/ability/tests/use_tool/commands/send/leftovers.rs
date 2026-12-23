@@ -11,7 +11,7 @@ use cortexkit_test_support::ScratchDir;
 use std::path::PathBuf;
 
 const COMMANDS: [&str; 2] = ["create_draft", "send"];
-/// Another run of the module left it.
+/// The name of a signature that an earlier run of the module left.
 const OLD: &str = "Alfonso temporary text 0f1e2d3c-4b5a-4678-9a0b-c1d2e3f40516";
 const NOTE: &str = r#"{"version":1}"#;
 
@@ -472,8 +472,8 @@ async fn no_signature_or_still_the_deleted_one_is_what_was_approved() {
     }
 }
 
-/// Without this, a call that waits between the note and its signature would
-/// lose the note when another call ends.
+/// If the end of one call removed the note, a second call that has written it
+/// but not made its signature yet would go on without one.
 #[tokio::test(start_paused = true)]
 async fn the_note_stays_while_another_call_may_still_make_a_signature() {
     let fake = Fake::default();

@@ -452,6 +452,7 @@ impl Store {
             state.withdraw_reviews(&removed);
             self.keep_listed(&mut state, &removed);
             if removed.effect == Effect::Allow {
+                // Perhaps no later call removes the text of an earlier email.
                 self.leftovers.try_now();
             }
         }
