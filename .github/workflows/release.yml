@@ -836,6 +836,7 @@ jobs:
       - name: Verify packaged assets, then upload as a draft
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
           TEXT_FILE: ${{ steps.release-text.outputs.text-file }}
           TITLE: ${{ steps.release-text.outputs.title }}
         shell: bash
@@ -843,12 +844,15 @@ jobs:
           cp manifest/release-manifest.json assets/
           bash cerebellum/scripts/release/verify-assets.sh --module-page assets cerebellum/docs/module/cerebellum.md
           bash cerebellum/scripts/release/verify-assets.sh assets manifest/release-manifest.json
+          # The tag may have moved since this commit was tested.
+          [[ $(bash cerebellum/scripts/release/verify-assets.sh --tag-revision "$GITHUB_REF_NAME") == "$RELEASE_COMMIT" ]]
           gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" \
             --draft --verify-tag --title "$TITLE" --notes-file "$TEXT_FILE"
 
       - name: Verify the bytes stored on the draft, then publish
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
         shell: bash
         run: |
           draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
@@ -858,4 +862,5 @@ jobs:
           for asset in assets/*; do
             cmp "$asset" "draft-assets/${asset##*/}"
           done
+          [[ $(bash cerebellum/scripts/release/verify-assets.sh --tag-revision "$GITHUB_REF_NAME") == "$RELEASE_COMMIT" ]]
           gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
