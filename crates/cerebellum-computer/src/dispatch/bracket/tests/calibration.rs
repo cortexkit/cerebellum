@@ -27,19 +27,27 @@ fn empty_restore_history_does_not_deadlock_needs_front_shortcuts() {
     let predictor = RestorePredictor::open(None);
 
     let first = shortcut(&mut desk, &predictor).report;
-    assert_eq!(first.stop, Some(BracketStop::BoundExceeded));
-    assert_eq!(first.posts_returned, 0);
-    assert!(desk.posted.is_empty());
-    assert_eq!(desk.front_requests, [TARGET, PREVIOUS]);
+    assert_eq!(first.stop, None);
+    assert_eq!(first.units_posted, 1);
+    assert_eq!(desk.posted, [0]);
+    assert_eq!(desk.frontmost_at_post, [Some(TARGET)]);
+    assert_eq!(desk.front_requests, [TARGET, PREVIOUS, TARGET, PREVIOUS]);
+    assert_eq!(first.chunks, 2);
     assert_eq!(first.restore, RestoreStatus::Restored);
-    assert_eq!(first.longest_fronted_interval_ms, 12);
+    // The longer of the two fronts, not their sum: measuring took 12 ms and
+    // the front with the 4 ms post took 16 ms.
+    assert_eq!(first.longest_fronted_interval_ms, 16);
     assert!(first.restore_calibrated);
+    assert!(!first.only_measured());
+    assert!(first.held(BOUND));
     // The fake desk restores in 6 ms; a kept sample is never below the floor.
     assert_eq!(predictor.maximum(), Some(MIN_RESTORE_SAMPLE_MS));
 
-    let retry = shortcut(&mut desk, &predictor).report;
-    assert_eq!(retry.units_posted, 1, "retry after first use: {retry:?}");
-    assert!(retry.held(BOUND));
+    let next = shortcut(&mut desk, &predictor).report;
+    assert_eq!(next.units_posted, 1, "the call after it: {next:?}");
+    assert_eq!(next.chunks, 1);
+    assert!(!next.restore_calibrated);
+    assert!(next.held(BOUND));
 }
 
 #[test]
@@ -51,19 +59,16 @@ fn a_recent_slow_restore_does_not_deadlock_needs_front_shortcuts() {
     predictor.record(250, None, Instant::now());
 
     let refresh = shortcut(&mut desk, &predictor).report;
-    assert_eq!(refresh.stop, Some(BracketStop::BoundExceeded));
+    assert_eq!(refresh.units_posted, 1, "{refresh:?}");
     assert!(refresh.restore_calibrated);
-    assert!(desk.posted.is_empty());
+    assert!(refresh.held(BOUND));
+    assert_eq!(desk.front_requests, [TARGET, PREVIOUS, TARGET, PREVIOUS]);
     assert_eq!(predictor.maximum(), Some(95), "retain in-budget history");
     assert_eq!(
         home.start().maximum(),
         Some(95),
         "don't reload the stale peak"
     );
-
-    let retry = shortcut(&mut desk, &predictor).report;
-    assert_eq!(retry.units_posted, 1, "retry after refreshing: {retry:?}");
-    assert!(retry.held(BOUND));
 
     // The fresh slow restore came from a real shortcut, not a fabricated
     // reserve. It must count again even though an earlier refresh succeeded.
@@ -184,6 +189,7 @@ fn an_over_budget_calibration_finishes_cleanup_and_remembers_a_timeout_as_the_fu
     let fronted_at = desk.front_request_times[0];
     assert!(desk.front_request_times[1] - fronted_at <= BOUND);
     assert!(slow.longest_fronted_interval_ms > BOUND);
+    assert_eq!(slow.chunks, 1);
     assert_eq!(slow.longest_fronted_interval_ms, 256);
     assert_eq!(predictor.maximum(), Some(250));
     assert!(desk.posted.is_empty());
@@ -267,7 +273,6 @@ fn a_malformed_history_loads_empty_and_can_be_replaced_by_calibration() {
     assert_eq!(predictor.maximum(), None);
     let mut desk = FakeDesk::new();
     assert!(shortcut(&mut desk, &predictor).report.restore_calibrated);
-    assert!(desk.posted.is_empty());
     assert_eq!(home.start().maximum(), Some(MIN_RESTORE_SAMPLE_MS));
 }
 

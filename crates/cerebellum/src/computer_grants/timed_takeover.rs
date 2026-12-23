@@ -20,7 +20,7 @@ struct ApprovalKey {
     generation: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Approval {
     key: ApprovalKey,
     id: String,

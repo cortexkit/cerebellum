@@ -816,7 +816,7 @@ pub(crate) fn dispatch_refusal_reply(
     let mut reply = super::synthetic_dispatch_refusal(refusal);
     let remedy = match refusal {
         DispatchError::FrontingBoundExceeded
-            if bracket.is_some_and(|bracket| bracket.restore_calibrated) =>
+            if bracket.is_some_and(BracketReport::only_measured) =>
         {
             Some(
                 "the application was brought forward only to measure restoring the person's app, \
@@ -831,6 +831,15 @@ pub(crate) fn dispatch_refusal_reply(
                 "the measured restore and send costs are unknown or cannot fit the fronting \
                  allowance. No keys or clicks were sent and nothing was brought forward; \
                  retrying is safe. Use write_text on a settable element when possible",
+            )
+        }
+        DispatchError::FrontingFailed
+            if bracket.is_some_and(|bracket| bracket.restore_calibrated) =>
+        {
+            Some(
+                "the application came to the front once, to measure restoring the person's app, \
+                 but not in time the second time. No keys or clicks were sent; retry, or use \
+                 write_text on a settable element",
             )
         }
         DispatchError::FrontingFailed => Some(
@@ -1297,6 +1306,33 @@ mod tests {
             remedy.contains("No keys or clicks were sent; retry the shortcut"),
             "{reply}"
         );
+    }
+
+    /// A call that went on after measuring did more than measure, and its
+    /// application did come to the front, so neither text may be used.
+    #[test]
+    fn a_shortcut_that_went_on_after_measuring_does_not_say_it_only_measured() {
+        let mut bracket = bracket_stopped_before_front(2, 0);
+        bracket.restore = RestoreStatus::Restored;
+        bracket.restore_calibrated = true;
+        for (stop, refusal, said) in [
+            (
+                BracketStop::BoundExceeded,
+                DispatchError::FrontingBoundExceeded,
+                "would have stayed in front longer than allowed",
+            ),
+            (
+                BracketStop::FrontFailed,
+                DispatchError::FrontingFailed,
+                "came to the front once, to measure restoring the person's app, but not in time",
+            ),
+        ] {
+            bracket.stop = Some(stop);
+            let reply = dispatch_refusal_reply(&refusal, Some(&bracket));
+            let remedy = reply["remedy"].as_str().unwrap();
+            assert!(remedy.contains(said), "{remedy}");
+            assert!(!remedy.contains("only to measure"), "{remedy}");
+        }
     }
 
     /// A shortcut refused before anything was brought forward may still

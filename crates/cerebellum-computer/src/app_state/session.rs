@@ -41,6 +41,8 @@ use super::source::{ElementHandle, RawAppState, RawElement};
 use crate::platform::ProcessGrant;
 
 mod menu_press;
+#[cfg(feature = "desk-probe")]
+pub use menu_press::BesideDifference;
 pub use menu_press::{menu_item_line, MenuPress, MenuPressRead};
 
 /// The most elements one session numbers. Past it, new elements go

@@ -424,6 +424,42 @@ fn report_end(reply: &Value) -> Option<&str> {
     Some(&text[start..])
 }
 
+/// The ids a report names as removed.
+fn removed_ids(reply: &Value) -> Vec<&str> {
+    reply["state_text"]
+        .as_str()
+        .into_iter()
+        .flat_map(str::lines)
+        .find_map(|line| line.strip_prefix("Removed element IDs: "))
+        .into_iter()
+        .flat_map(|ids| ids.split(", "))
+        .collect()
+}
+
+/// The line that shows element `id` in an outline, without its indentation.
+fn element_line<'a>(outline: &'a str, id: &str) -> Option<&'a str> {
+    outline.lines().map(str::trim_start).find(|line| {
+        line.strip_prefix(id)
+            .is_some_and(|rest| rest.starts_with(' '))
+    })
+}
+
+/// One look of the wait after the press, with what differed from the read
+/// before the press. The text is the scratch document's own.
+fn look_record(look: &cerebellum::desk_probe::MenuLook, pressed: Instant) -> Value {
+    json!({
+        "at_ms": millis(look.began.saturating_duration_since(pressed)),
+        "took_ms": millis(look.took),
+        "differs": look.differs, "same_as_look_before": look.same_as_before,
+        "ended_wait": look.ended, "elements": look.lines, "menu_open": look.menu_open,
+        "item_before": look.item_before, "item_now": look.item_line,
+        "differences": look.differences.iter().map(|difference| json!({
+            "id": difference.id, "before": difference.before, "now": difference.now,
+            "in_menu": difference.menu, "refusing": difference.refusing,
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// Whether a report tells the agent to read again: the application was still
 /// changing, or the read after the press did not show what the press changed.
 fn says_more_may_follow(reply: &Value) -> bool {
@@ -466,6 +502,7 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
         return 2;
     }
     let _ = cerebellum::desk_probe::take_fronting_timings();
+    cerebellum::desk_probe::begin_menu_looks();
     let pressed = tokio::time::Instant::now();
     let press = call(
         "computer.press_element",
@@ -473,6 +510,13 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
     )
     .await;
     let press_call_ms = millis(pressed.elapsed());
+    for (index, look) in cerebellum::desk_probe::take_menu_looks().iter().enumerate() {
+        println!(
+            "RECORD fronted_press look {} {}",
+            index + 1,
+            look_record(look, pressed.into_std())
+        );
+    }
     let first_seen = ruler_first_seen(pressed, &press, &safe_to_start, &call).await;
     tokio::time::sleep(QUIET).await;
     let front = take_timing(pid);
@@ -483,6 +527,27 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
         return 2;
     }
     let after = call("computer.read_state", json!({"target": TARGET})).await;
+    // An id that is back here was gone only while the application was in
+    // front, so the front removed it and not the command.
+    for id in removed_ids(&press) {
+        println!(
+            "RECORD fronted_press removed {}",
+            json!({
+                "id": id,
+                "line_before_press": read_state_outline(&before).and_then(|text| element_line(text, id)),
+                "line_after_return": read_state_outline(&after).and_then(|text| element_line(text, id)),
+            })
+        );
+    }
+    let item_after = read_ruler_menu(&safe_to_start, &call).await;
+    println!(
+        "RECORD fronted_press item {}",
+        json!({
+            "pressed_id": id,
+            "id_after_return": item_after.as_ref().map(|(id, _)| id),
+            "title_after_return": item_after.as_ref().map(|(_, shown)| if *shown { "Hide Ruler" } else { "Show Ruler" }),
+        })
+    );
     let front_ms = front.as_ref().and_then(|timing| timing.confirmed_front_ms);
     let full_effect = whole_read(&after) && ruler_element(&after).is_some();
     let ruler_in_report = ruler_element(&press).is_some();
@@ -518,10 +583,35 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
     }
 }
 
+/// Every front of the scratch app since the last call, in order. A call may
+/// front once only to measure the restore, and then once more to act.
+fn take_timings(pid: u32) -> Vec<cerebellum::desk_probe::FrontingTiming> {
+    let mut timings = cerebellum::desk_probe::take_fronting_timings();
+    timings.retain(|timing| timing.target_pid == pid);
+    timings
+}
+
+/// The last front, which is the one that acted.
 fn take_timing(pid: u32) -> Option<cerebellum::desk_probe::FrontingTiming> {
-    cerebellum::desk_probe::take_fronting_timings()
+    take_timings(pid).pop()
+}
+
+/// What each sequence since the last call left in the idle history. A gesture
+/// that posted records its own posts instead and does not appear here.
+fn marker_ends() -> Vec<Value> {
+    cerebellum::computer::dispatch::marker_probe::take()
         .into_iter()
-        .find(|timing| timing.target_pid == pid)
+        .map(|end| {
+            json!({
+                "carried": end.cleared_by.is_none(),
+                "cleared_by": end.cleared_by.map(|why| format!("{why:?}")),
+                "marker_after_idle_read_ms": millis(end.marker_at.saturating_duration_since(end.reading_began)),
+                "decided_after_marker_ms": millis(end.decided_at.saturating_duration_since(end.marker_at)),
+                "tap_live": end.evidence.observer_live,
+                "deliberate_idle": format!("{:?}", end.evidence.deliberate_idle),
+            })
+        })
+        .collect()
 }
 
 fn confirmed_at(timing: &cerebellum::desk_probe::FrontingTiming) -> Option<Instant> {
@@ -538,11 +628,17 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         return 2;
     }
     let _ = take_timing(pid);
+    let _ = marker_ends();
     let started = Instant::now();
     let cold = call("computer.takeover_click", image.click()).await;
     let cold_call_ms = millis(started.elapsed());
     tokio::time::sleep(QUIET).await;
-    let cold_front = take_timing(pid);
+    let mut cold_fronts = take_timings(pid);
+    let fronts_confirmed_ms: Vec<_> = cold_fronts
+        .iter()
+        .map(|timing| timing.confirmed_front_ms)
+        .collect();
+    let cold_front = cold_fronts.pop();
     let front_ms = cold_front
         .as_ref()
         .and_then(|timing| timing.confirmed_front_ms.or(timing.late_landing_ms));
@@ -551,7 +647,7 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         json!({
             "call_ms": cold_call_ms, "confirmed_front_ms": cold_front.as_ref().and_then(|timing| timing.confirmed_front_ms),
             "late_landing_ms": cold_front.as_ref().and_then(|timing| timing.late_landing_ms),
-            "over_300_ms": front_ms.map(|ms| ms > 300.0), "reply": reply_evidence(&cold),
+            "fronts_confirmed_ms": fronts_confirmed_ms, "over_300_ms": front_ms.map(|ms| ms > 300.0), "reply": reply_evidence(&cold),
         })
     );
     let mut measured = 0;
@@ -568,6 +664,7 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         )
         .await;
         let front_timing = take_timing(pid);
+        let own_front_marker = marker_ends();
         let Some(at) = front_timing.as_ref().and_then(confirmed_at) else {
             println!(
                 "RECORD takeover_after_front {}",
@@ -589,17 +686,20 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         }
         let click_ms = millis(at.elapsed());
         let click = call("computer.takeover_click", image.click()).await;
+        let click_marker = marker_ends();
         println!(
             "RECORD takeover_after_front {}",
             json!({
                 "scheduled_ms": delay_ms, "click_started_ms": click_ms,
                 "own_front": reply_evidence(&front), "click": reply_evidence(&click),
                 "not_idle": click["outcome"] == "not_idle",
+                "own_front_marker": own_front_marker, "click_marker": click_marker,
             })
         );
         measured += usize::from(click_ms <= delay_ms as f64 + 50.0);
         tokio::time::sleep(QUIET).await;
         let _ = take_timing(pid);
+        let _ = marker_ends();
     }
     println!(
         "RECORD takeover_summary confirmed_cold={} timed_clicks={measured}/3",
@@ -632,6 +732,7 @@ pub(super) async fn first_chord<F: Future<Output = Value>>(
         eprintln!("UNMEASURABLE: need an owned TextEdit with the find bar closed");
         return 2;
     }
+    let _ = cerebellum::desk_probe::take_fronting_timings();
     // Command-F must open the Find bar, not replace the selection through accessibility.
     let first = call(
         "computer.keys",
@@ -645,25 +746,25 @@ pub(super) async fn first_chord<F: Future<Output = Value>>(
     let after = call("computer.read_state", json!({"target": TARGET})).await;
     let sent = first["posts_returned"].as_u64();
     let effect = find_bar(&after);
+    let fronts = cerebellum::desk_probe::take_fronting_timings().len();
     println!(
         "RECORD first_chord {}",
         json!({
-            "restart": restarted, "reply": reply_evidence(&first), "find_bar_in_followup": effect,
+            "restart": restarted, "fronts": fronts, "reply": reply_evidence(&first), "find_bar_in_followup": effect,
             "find_bar_readable": after["outcome"] == "completed",
         })
     );
     if first["fronting"]["purpose"] != "needs_front" || after["outcome"] != "completed" {
         eprintln!("UNMEASURABLE: did not exercise a readable needs-front chord");
         2
-    } else if (restarted
+    // Both send in this one call. Without a history the app is fronted once
+    // more before that, to measure the restore; a restart has the history.
+    } else if fronts == if restarted { 1 } else { 2 }
         // A reply names its posts only when a send ended early.
         && sent != Some(0)
         && first["effect_status"] != "not_dispatched"
-        && effect)
-        || (!restarted
-            && sent.unwrap_or(0) == 0
-            && !effect
-            && first["fronting"]["restore"] == "restored")
+        && first["fronting"]["restore"] == "restored"
+        && effect
     {
         println!("PASS first-chord observation matched the expected history condition");
         0
@@ -767,6 +868,17 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn removed_ids_are_looked_up_as_whole_ids() {
+        let reply = json!({"state_text":
+            "Done: the app changed (see below).\nRemoved element IDs: uv5, uv372\nfocused: uv3"});
+        assert_eq!(removed_ids(&reply), ["uv5", "uv372"]);
+        assert!(removed_ids(&json!({"state_text": "+ uv5 ruler"})).is_empty());
+        let outline = "uv1 window\n  uv53 group\n    uv5 scroll bar\n";
+        assert_eq!(element_line(outline, "uv5"), Some("uv5 scroll bar"));
+        assert_eq!(element_line(outline, "uv372"), None);
     }
 
     #[test]

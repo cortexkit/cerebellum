@@ -606,14 +606,30 @@ impl RestoreCell {
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     pub(crate) fn picture_restore_is_quiescent(&self) -> bool {
         use cerebellum_computer::dispatch::RestoreStatus;
+        self.quiescent_after(|restore| match restore {
+            RestoreStatus::Restored => true,
+            RestoreStatus::NotNeeded => self.switched_nothing(),
+            RestoreStatus::Failed { .. } | RestoreStatus::SkippedPerson { .. } => false,
+        })
+    }
+
+    /// Whether the previous application was put back without the person's
+    /// input and nothing of this obligation is still to come: no late watch
+    /// or restore, no picture read, and the fronting lock released. Only then
+    /// may the same call bring the application forward again.
+    pub(crate) fn restored_with_nothing_pending(&self) -> bool {
+        self.quiescent_after(|restore| {
+            restore == cerebellum_computer::dispatch::RestoreStatus::Restored
+        })
+    }
+
+    fn quiescent_after(
+        &self,
+        settled: impl Fn(cerebellum_computer::dispatch::RestoreStatus) -> bool,
+    ) -> bool {
         self.inner.try_lock().is_ok_and(|inner| {
             inner.decided.is_some_and(|decision| {
-                let settled = match decision.restore {
-                    RestoreStatus::Restored => true,
-                    RestoreStatus::NotNeeded => self.switched_nothing(),
-                    RestoreStatus::Failed { .. } | RestoreStatus::SkippedPerson { .. } => false,
-                };
-                settled && !decision.person_input_during_fronting
+                settled(decision.restore) && !decision.person_input_during_fronting
             }) && inner.deciding.is_none()
                 && inner.pending_since.is_none()
                 && !inner.handoff_owed
@@ -1900,8 +1916,8 @@ impl TerminalArbiter {
     ///
     /// Refused when the terminal reply is already chosen: the obligation is
     /// dropped, releasing its fronting lock, and the worker must not front.
-    /// A call fronts once, so a second registration is refused too while the
-    /// first one's decision has not completed.
+    /// A call owes one restore at a time, so a second registration is refused
+    /// too while the first one's decision has not completed.
     pub fn register_restore(
         &self,
         obligation: RestoreObligation,

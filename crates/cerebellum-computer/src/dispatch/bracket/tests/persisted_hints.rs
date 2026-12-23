@@ -52,8 +52,8 @@ fn dated(samples: &[(u64, u64)]) -> String {
     format!("{{\"version\":2,\"samples\":[{}]}}", samples.join(","))
 }
 
-/// The first shortcut after loading `document` must not send: the file
-/// leaves the predictor cold, so the call fronts once to calibrate.
+/// The first shortcut after loading `document` must not send in its first
+/// front: the file leaves the predictor cold, so that front only calibrates.
 fn assert_loads_cold(document: &str) {
     let home = Home::with_samples(document);
     let predictor = RestorePredictor::open(Some(&home.0));
@@ -71,9 +71,9 @@ fn assert_loads_cold(document: &str) {
         Some(&predictor),
     )
     .report;
-    assert!(desk.posted.is_empty(), "sent on {document}: {first:?}");
-    assert_eq!(first.stop, Some(BracketStop::BoundExceeded));
-    assert!(first.restore_calibrated, "{first:?}");
+    assert!(first.restore_calibrated, "sent on {document}: {first:?}");
+    assert_eq!(first.chunks, 2, "{first:?}");
+    assert_eq!(desk.posted, [0], "{first:?}");
 }
 
 #[test]

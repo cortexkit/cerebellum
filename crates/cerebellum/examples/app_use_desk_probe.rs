@@ -1307,6 +1307,7 @@ mod desk {
 
     use cerebellum::cingulate_client::desk::ConsentDesk;
     use cerebellum::cingulate_client::live_call::{LiveCall, NotLive};
+    use cerebellum::computer_capability::mac_driver::{mac_driver_factory, MacDriverReviews};
     use cerebellum::computer_capability::{
         computer_audit, servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
     };
@@ -1316,7 +1317,7 @@ mod desk {
     use cerebellum::management::{ManagementPlane, PlatformResolver, TargetResolver};
     use cerebellum::{HealthState, JournalPersistence};
     use cerebellum_computer::platform::native::NativeCaptureBackend;
-    use cerebellum_computer::platform::{MacOs26PlatformDriver, ProcessGrant, TargetResolution};
+    use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
     use cerebellum_core::clock::SystemClock;
     use cerebellum_core::dispatch::{DispatchTimingState, InFlightGuard};
     use cerebellum_core::identity::SessionKind;
@@ -2968,9 +2969,11 @@ mod desk {
             let mut stamps = take_picture_timing_for_probe();
             stamps.sort_by_key(|&(_, at)| at);
             let timings = take_fronting_timings();
+            // The last: a call may front once before only to measure the
+            // restore, and the picture is taken in the front after it.
             let timing = timings
                 .iter()
-                .find(|timing| timing.target_pid == scratch.pid());
+                .rfind(|timing| timing.target_pid == scratch.pid());
             let front_confirmed_ms = timing.and_then(|t| t.confirmed_front_ms);
             let kind = attempt_kind(&bracket, front_confirmed_ms.is_some());
             attempts.record(kind);
@@ -3006,6 +3009,7 @@ mod desk {
                     "bracket_stop": bracket.bracket.as_ref().and_then(|b| b.stop.as_ref().map(|s| format!("{s:?}"))),
                     "waiting_out_slow_restore": bracket.bracket.as_ref().map(|b| b.waiting_out_slow_restore),
                     "restore_calibrated": bracket.bracket.as_ref().map(|b| b.restore_calibrated),
+                    "fronts": bracket.bracket.as_ref().map(|b| b.chunks),
                     "restore_started_by_cutoff": bracket.bracket.as_ref().map(|b| b.restore_started_by_cutoff),
                     "slowest_restore_ms": bracket.bracket.as_ref().map(|b| b.slowest_restore_ms),
                     "before_capture": bracket.before_capture,
@@ -3167,14 +3171,11 @@ mod desk {
         let plane = Arc::new(ComputerPlane::<NativeCaptureBackend, _, _, _, _>::with_synthetic_driver_and_result_schema_enforcement(
             audit,
             ResultSchemaEnforcement::Withhold,
-            move || {
-                MacOs26PlatformDriver::default()
-                    .without_expected_post_condition()
-                    .with_keyboard_layout_reader(cerebellum::keyboard_layout_reader())
-                    .with_takeover_dispatch_review_revision(review.clone())
-                    .with_global_dispatch_review_revision(pointer_review.clone())
-                    .with_takeover_pointer_fronting_review_revision(pointer_review.clone())
-            },
+            mac_driver_factory(MacDriverReviews {
+                global_dispatch: pointer_review.clone(),
+                takeover_dispatch: review,
+                takeover_pointer_fronting: pointer_review,
+            }),
         )
         .with_fronting_bracket_admitted(true)
         .with_takeover_pointer_fronting_admitted(pointer_arm)
@@ -3607,7 +3608,21 @@ mod desk {
                 activate_first,
                 ..AttemptTiming::default()
             };
-            match timings.as_slice() {
+            // The last one sent the chord. One before it only measured the
+            // restore; its steps are printed, not counted.
+            let timings = match timings.as_slice() {
+                [measuring, sending] if measuring.target_pid == sending.target_pid => {
+                    println!(
+                        "RECORD needs-front attempt {attempt}: the call measured a restore first:"
+                    );
+                    for line in measuring.record_lines(attempt) {
+                        println!("{line}");
+                    }
+                    std::slice::from_ref(sending)
+                }
+                timings => timings,
+            };
+            match timings {
                 [timing] if timing.target_pid == scratch.pid() => {
                     measured.first_restore =
                         timing

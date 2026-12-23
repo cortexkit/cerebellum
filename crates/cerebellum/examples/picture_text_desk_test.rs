@@ -270,9 +270,11 @@ mod desk {
                 let mut stamps = take_picture_timing_for_probe();
                 stamps.sort_by_key(|&(_, at)| at);
                 let timings = take_fronting_timings();
+                // The last: a call may front once before only to measure the
+                // restore, and the picture is taken in the front after it.
                 let fronting = timings
                     .iter()
-                    .find(|timing| timing.target_pid == launch.ready.pid);
+                    .rfind(|timing| timing.target_pid == launch.ready.pid);
                 let report = bracket.bracket.as_ref();
                 let line = super::timing::PictureTiming {
                     origin,

@@ -94,6 +94,11 @@ impl FrontingLock {
         }
     }
 
+    /// Take the lock only if no call holds it now.
+    pub(crate) fn try_take(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.0).try_lock_owned().ok()
+    }
+
     /// Whether some call holds the lock now.
     #[cfg(test)]
     pub(crate) fn held(&self) -> bool {
@@ -916,6 +921,33 @@ impl ObligationParts {
     }
 }
 
+/// What a call hands its hooks so that a front which only measured the
+/// restore can be followed by the one that carries out the action.
+pub(crate) struct SecondFront {
+    /// Hold the fronting lock again, without waiting: `None` when another
+    /// call took it since the first restore released it.
+    pub(crate) relock: Box<dyn FnMut() -> Option<FrontingLockGuard> + Send>,
+    /// Check everything that admitted the first front and can have ended
+    /// since: the call itself, its grant and, for takeover, its approval.
+    pub(crate) approved: Box<dyn FnMut() -> bool + Send>,
+}
+
+impl SecondFront {
+    /// For a front whose restore releases `lock`.
+    pub(crate) fn retaking(
+        lock: FrontingLock,
+        approved: impl FnMut() -> bool + Send + 'static,
+    ) -> Self {
+        Self {
+            relock: Box::new(move || {
+                lock.try_take()
+                    .map(|guard| Box::new(guard) as FrontingLockGuard)
+            }),
+            approved: Box::new(approved),
+        }
+    }
+}
+
 #[derive(Default)]
 struct HooksState {
     /// The hooks serve a picture read; see [`CellHooks::picture`].
@@ -932,6 +964,12 @@ struct HooksState {
     refusal: Option<FrontingStop>,
     decided: Option<RestoreDecided>,
     finished: Option<(Option<DeferredRestore>, bool)>,
+    /// Present while the call may still go on after a front that only
+    /// measured. Taken by the first attempt, so there is never a third front.
+    second_front: Option<SecondFront>,
+    /// The decision of such a first front, once its obligation was replaced
+    /// or a new one was refused.
+    measured: Option<RestoreDecided>,
     /// The bracket's gate for this front, once registered.
     cutoff: Option<Arc<cerebellum_computer::dispatch::CutoffGate>>,
     #[cfg(windows)]
@@ -964,6 +1002,10 @@ impl Drop for ForgoFrontOnUnwind<'_> {
 
 /// What the call learns from its hooks once the bracket returned.
 pub(crate) struct HookedEnd {
+    /// The restore of a first front that only measured, when the call then
+    /// asked for the front that carries out the action. The other fields
+    /// describe the last obligation registered.
+    pub(crate) measured: Option<RestoreDecided>,
     pub(crate) report: Option<cerebellum_computer::dispatch::BracketReport>,
     /// The registered obligation, when one was registered.
     pub(crate) cell: Option<Arc<RestoreCell>>,
@@ -1018,6 +1060,12 @@ impl CellHooks {
         self.state().input_progress
     }
 
+    /// Let the bracket go on after a front that only measured the restore.
+    /// Without this, or when `second` refuses, it stops there.
+    pub(crate) fn allow_second_front(&self, second: SecondFront) {
+        self.state().second_front = Some(second);
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, HooksState> {
         self.0
             .lock()
@@ -1028,7 +1076,9 @@ impl CellHooks {
     pub(crate) fn end(&self) -> HookedEnd {
         let mut state = self.state();
         state.parts.take();
+        state.second_front.take();
         HookedEnd {
+            measured: state.measured,
             report: state.report.clone(),
             cell: state.cell.clone(),
             refusal: state.refusal,
@@ -1128,6 +1178,7 @@ impl CellHooks {
     pub(crate) fn peek(&self) -> HookedEnd {
         let state = self.state();
         HookedEnd {
+            measured: state.measured,
             report: state.report.clone(),
             cell: state.cell.clone(),
             refusal: state.refusal,
@@ -1201,13 +1252,13 @@ impl FrontedDispatchHooks for CellHooks {
         let registered = parts.register(previous, target, host, Some(Arc::clone(gate)));
         match registered {
             Some((cell, bound)) => {
-                state.cell = Some(cell);
-                state.cutoff = Some(Arc::clone(gate));
-                #[cfg(windows)]
-                if replace.is_some() {
+                // A new obligation replaces a finished one, whose decision
+                // says nothing about this front.
+                if state.cell.replace(cell).is_some() {
                     state.decided = None;
                     state.finished = None;
                 }
+                state.cutoff = Some(Arc::clone(gate));
                 if !bound {
                     state.refusal = Some(FrontingStop::PreviousUnknown);
                 }
@@ -1218,6 +1269,34 @@ impl FrontedDispatchHooks for CellHooks {
                 false
             }
         }
+    }
+
+    fn prepare_second_front(&mut self) -> bool {
+        let (second, cell) = {
+            let mut state = self.state();
+            (state.second_front.take(), state.cell.clone())
+        };
+        let (Some(mut second), Some(cell)) = (second, cell) else {
+            return false;
+        };
+        if !cell.restored_with_nothing_pending() {
+            return false;
+        }
+        let Some(lock) = (second.relock)() else {
+            return false;
+        };
+        // Last, so that nothing but the observers' readings and the front
+        // request follow it. Refused, the lock is released here.
+        if !(second.approved)() {
+            return false;
+        }
+        let mut state = self.state();
+        state.measured = state.decided;
+        let Some(parts) = state.parts.as_mut() else {
+            return false;
+        };
+        parts.lock = Some(lock);
+        true
     }
 
     fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool {
@@ -1943,6 +2022,25 @@ where
 /// The reply's `fronting` for a temporary front run through `hooks`, once
 /// it ended. `purpose` is what it was for.
 pub(crate) fn hooked_fronting(mode: AppUse, purpose: Purpose, end: &HookedEnd) -> Fronting {
+    let last = last_front(mode, purpose, end);
+    match end.measured {
+        // The application was in front once, whatever became of the second
+        // front.
+        Some(measured) if !last.fronted => Fronting::temporary(
+            mode,
+            purpose,
+            match last.restore {
+                Restore::NotNeeded => measured.restore,
+                _ => end.decided.map_or(measured.restore, |last| last.restore),
+            },
+            last.person_input_during_fronting,
+        ),
+        _ => last,
+    }
+}
+
+/// [`hooked_fronting`] for the last obligation registered.
+fn last_front(mode: AppUse, purpose: Purpose, end: &HookedEnd) -> Fronting {
     if let Some(stop) = end.refusal {
         return Fronting::stopped(mode, purpose, stop);
     }

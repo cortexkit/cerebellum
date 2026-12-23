@@ -897,7 +897,16 @@ where
                 input_follows: false,
             };
             match self.prepare_image_front(call, &admission).await {
-                Ok(parts) => image_hooks = Some(fronting::CellHooks::picture(parts)),
+                Ok(parts) => {
+                    let hooks = fronting::CellHooks::picture(parts);
+                    let gate = work.gate();
+                    let admission = admission.clone();
+                    hooks.allow_second_front(fronting::SecondFront::retaking(
+                        self.fronting_lock.clone(),
+                        move || gate.begin_mutation() && admission.commit(),
+                    ));
+                    image_hooks = Some(hooks);
+                }
                 Err(prepared) => {
                     if let Some(change) = prepared.change {
                         let mut refusal =
