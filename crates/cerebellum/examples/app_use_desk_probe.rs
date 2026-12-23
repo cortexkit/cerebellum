@@ -100,7 +100,8 @@
 //! scratch TextEdit only while it is the unique new pid, its start time is
 //! unchanged, and its main window's AXDocument identifies the private scratch
 //! file. Otherwise it leaves the process running and reports UNMEASURABLE.
-//! The scratch directory is removed at exit. The helper ends with the plane.
+//! The scratch directory is removed at exit. The helper ends with the probe:
+//! its input closes, however the probe ends.
 //! The process exits 0 when every check passes, 1 when one fails and 2 when
 //! the desk cannot be measured (`UNMEASURABLE`).
 
@@ -202,6 +203,8 @@ impl DeskArm {
         ("--menu-keys", Self::MenuKeys, "run-menu-keys.log"),
     ];
 
+    /// A pointer action asks the cursor helper which window a press at that
+    /// point would go to, so these arms need it although they draw no cursor.
     fn uses_pointer(self) -> bool {
         matches!(self, Self::CancelDrag | Self::TakeoverTiming)
     }
@@ -608,6 +611,19 @@ fn desk_preflight(operation: impl FnOnce() -> i32) -> i32 {
 /// Standalone examples stay in `<profile>/examples/` when Cargo moves test binaries.
 fn helper_binary(executable: &Path) -> Option<PathBuf> {
     Some(executable.parent()?.parent()?.join(HELPER_BINARY))
+}
+
+/// The helper to pin for a run of the probe at `executable`, or why there is
+/// none.
+fn helper_to_pin(executable: &Path) -> Result<PathBuf, String> {
+    helper_binary(executable)
+        .filter(|helper| helper.is_file())
+        .ok_or_else(|| {
+            format!(
+                "this run needs the helper {HELPER_BINARY}, and it is not in the folder above \
+                 this program's"
+            )
+        })
 }
 
 /// A unique new pid is only a candidate: its document must also prove ownership.
@@ -1307,6 +1323,7 @@ mod desk {
 
     use cerebellum::cingulate_client::desk::ConsentDesk;
     use cerebellum::cingulate_client::live_call::{LiveCall, NotLive};
+    use cerebellum::computer_capability::cursor::{pin_helper_for_probe, HelperExecutableGuard};
     use cerebellum::computer_capability::mac_driver::{mac_driver_factory, MacDriverReviews};
     use cerebellum::computer_capability::{
         computer_audit, servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
@@ -1570,6 +1587,39 @@ mod desk {
     /// Ctrl-C needs the document proof as well as the process identity.
     static SCRATCH_PID: Mutex<Option<ScratchIdentity>> = Mutex::new(None);
 
+    /// The helper's executable, held for the whole run as a private hard link,
+    /// so that every start of the helper runs the same file. Ctrl-C exits
+    /// without unwinding, so its handler removes the link too.
+    static HELPER_PIN: Mutex<Option<HelperExecutableGuard>> = Mutex::new(None);
+
+    /// While it lives, pointer queries can start the helper. Dropping it stops
+    /// the helper and removes the link to its executable.
+    struct PinnedHelper;
+
+    impl PinnedHelper {
+        fn pin(executable: &Path) -> Result<Self, String> {
+            let helper = helper_to_pin(executable)?;
+            let pin = pin_helper_for_probe(&helper)
+                .map_err(|error| format!("cannot pin the cursor helper: {error}"))?;
+            *HELPER_PIN.lock().unwrap() = Some(pin);
+            Ok(Self)
+        }
+    }
+
+    impl Drop for PinnedHelper {
+        fn drop(&mut self) {
+            release_helper();
+        }
+    }
+
+    fn release_helper() {
+        let pin = HELPER_PIN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(pin);
+    }
+
     fn install_interrupt_handler() {
         std::thread::spawn(|| {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -1595,6 +1645,7 @@ mod desk {
                             code = 2;
                         }
                     }
+                    release_helper();
                     std::process::exit(code);
                 }
             });
@@ -2695,26 +2746,13 @@ mod desk {
             eprintln!("UNMEASURABLE: this executable's path cannot be read");
             return 2;
         };
-        let helper = helper_binary(&executable).filter(|helper| helper.is_file());
-        let cursor_enabled = !baseline && !focused_arm;
-        if cursor_enabled && helper.is_none() {
-            eprintln!(
-                "UNMEASURABLE: no {HELPER_BINARY} beside this example's build directory; build it \
-                 first with: cargo build -p cerebellum --bin {HELPER_BINARY} --example \
-                 app_use_desk_probe"
-            );
-            return 2;
-        }
-        let _helper_pin = if let Some(helper) = helper.filter(|_| cursor_enabled) {
-            match cerebellum::computer_capability::cursor::pin_helper_for_probe(&helper) {
-                Ok(pin) => Some(pin),
-                Err(error) => {
-                    eprintln!("UNMEASURABLE: cannot pin the cursor helper: {error}");
-                    return 2;
-                }
+        let needs_helper = !baseline && arm.is_none_or(|(arm, _)| arm.uses_pointer());
+        let _helper = match needs_helper.then(|| PinnedHelper::pin(&executable)) {
+            Some(Err(reason)) => {
+                eprintln!("UNMEASURABLE: {reason}");
+                return 2;
             }
-        } else {
-            None
+            pinned => pinned,
         };
         match cerebellum_computer::platform::native::resolve_target(
             TEXTEDIT_BUNDLE,
@@ -3932,6 +3970,22 @@ mod tests {
             helper_binary(Path::new("/w/target/debug/examples/app_use_desk_probe")),
             Some(PathBuf::from("/w/target/debug/ck-cerebellum"))
         );
+    }
+
+    #[test]
+    fn a_missing_helper_is_said_in_one_sentence() {
+        let bundle =
+            std::env::temp_dir().join(format!("ck-desk-helper-test-{}", std::process::id()));
+        std::fs::create_dir(&bundle).unwrap();
+        let probe = bundle.join("examples/app_use_desk_probe");
+        let reason = helper_to_pin(&probe).unwrap_err();
+        assert!(reason.contains("ck-cerebellum"), "{reason}");
+        assert_eq!(reason.lines().count(), 1);
+        let helper = bundle.join("ck-cerebellum");
+        std::fs::write(&helper, b"").unwrap();
+        let found = helper_to_pin(&probe);
+        std::fs::remove_dir_all(&bundle).unwrap();
+        assert_eq!(found, Ok(helper));
     }
 
     #[test]

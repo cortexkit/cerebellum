@@ -704,13 +704,7 @@ where
             now_ms: _,
         } = context;
 
-        if !linux_pointer
-            && self.pointer_fronting_for_takeover()
-            && matches!(
-                capability,
-                ComputerCapability::TakeoverMove | ComputerCapability::TakeoverScroll
-            )
-        {
+        if !linux_pointer && self.pointer_fronting_for_takeover() {
             let work = super::quarantine::CallWork::current();
             let deadline = crate::call_context::CALL_DEADLINE
                 .try_with(|end| end.into_std().min(work.deadline()))

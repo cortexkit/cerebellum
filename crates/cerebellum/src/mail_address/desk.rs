@@ -21,6 +21,10 @@ use crate::budgets::{BROWSER_ENVELOPE_MS, MAIL_ADDRESS_NEW_ENVELOPE_MS};
 pub struct Answer {
     /// What the caller of the operation would get.
     pub reply: Value,
+    #[cfg_attr(
+        test,
+        allow(dead_code, reason = "only the check with the real Mail shows it")
+    )]
     pub took: Duration,
     /// How often Mail was left alone since the start because it didn't answer.
     pub pauses: u64,
