@@ -483,6 +483,12 @@ fn run<D: Desktop>(
     Ok(outcome.report)
 }
 
+/// How long the focus of an app that is already in front may take to read. The
+/// app doesn't come forward for it and nothing of the person's waits, so it has
+/// nothing to do with the bracket's bound. On a busy machine one such read took
+/// longer than 200 ms.
+const FOCUS_READ_IN_FRONT: Duration = Duration::from_secs(1);
+
 pub(in crate::platform::windows) enum NativeWork<'a> {
     Read(&'a mut dyn FnMut()),
     Dispatch(&'a crate::platform::synthetic::SyntheticAction),
@@ -633,7 +639,11 @@ pub(in crate::platform::windows) fn run_native(
                     let input = if behind {
                         super::pieces::Input::behind(plan, hooks.known_input_fields())
                     } else {
-                        super::pieces::Input::in_front(plan, &binding, end)?
+                        super::pieces::Input::in_front(
+                            plan,
+                            &binding,
+                            Instant::now() + FOCUS_READ_IN_FRONT,
+                        )?
                     };
                     Ok((pieces, input))
                 });
@@ -733,7 +743,9 @@ pub(in crate::platform::windows) fn run_native(
         confirmed: sent.map_or(0, |sequence| sequence.confirmed),
         unverified: sent.map_or(0, |sequence| sequence.unverified),
         uncertain: sent.and_then(|sequence| sequence.uncertain),
-        person_input_swallowed: observer.person() && !observer.lost(),
+        // What the hooks saw of the person they kept from the app, also when
+        // they may have missed something else.
+        person_input_swallowed: observer.person(),
     });
     Ok(report)
 }
@@ -746,10 +758,10 @@ fn stop_between_pieces(
     let failed = |reason| Some(BracketStop::PostFailed(super::pieces::failure(reason)));
     if cancelled() {
         Some(BracketStop::Cancelled)
-    } else if observer.lost() {
-        failed("observer_lost")
     } else if observer.person() || observer.touched() {
         failed("person_active")
+    } else if observer.lost() {
+        failed("observer_lost")
     } else {
         None
     }

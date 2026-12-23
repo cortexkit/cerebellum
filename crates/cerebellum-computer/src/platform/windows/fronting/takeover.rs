@@ -453,10 +453,10 @@ impl Native<'_> {
 /// mouse nor screen since it started. An app that handles touch itself gives
 /// the hooks no mouse event for it, so the touch is asked for separately.
 fn left_alone(observer: &NativeObserver) -> Result<(), Stop> {
-    if observer.lost() {
-        Err(Stop::Observer)
-    } else if observer.person() || observer.held() || observer.touched() {
+    if observer.person() || observer.held() || observer.touched() {
         Err(Stop::Person)
+    } else if observer.lost() {
+        Err(Stop::Observer)
     } else {
         Ok(())
     }
@@ -523,10 +523,12 @@ impl Transport for Native<'_> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         let until = now_ms().saturating_add(left.as_millis() as u64);
         let fenced = self.observer.fence(before, 1, until);
-        let result = if !fenced || self.observer.lost() {
-            Err(Stop::Observer)
-        } else if !release && self.observer.person() {
+        // The person comes first: their input also keeps our echoes from
+        // coming, and it is the reason that the reply has to name.
+        let result = if !release && self.observer.person() {
             Err(Stop::Person)
+        } else if !fenced || self.observer.lost() {
+            Err(Stop::Observer)
         } else if !self.observer.pointer_passed()
             || (!release && self.observer.route_changed())
             || cursor_position().ok() != Some(echo.point)

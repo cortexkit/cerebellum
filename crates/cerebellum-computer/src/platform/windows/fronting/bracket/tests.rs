@@ -267,6 +267,25 @@ fn windows_touch_between_pieces_stops_them_like_the_persons_own_input() {
 }
 
 #[test]
+fn windows_person_is_named_although_their_input_also_made_the_observer_miss_an_echo() {
+    crate::fronting_clock::FakeClock::frozen().run(|| {
+        let observer = NativeObserver::keyboard_only_probe_for_test(Arc::default());
+        observer.probe();
+        let reason = |observer| {
+            stop_between_pieces(observer, &|| false).map(|stop| match stop {
+                BracketStop::PostFailed(failure) => failure.refusal,
+                stop => panic!("{stop:?}"),
+            })
+        };
+        let refusal = |reason| Some(super::super::pieces::failure(reason).refusal);
+        assert!(observer.lost());
+        assert_eq!(reason(&observer), refusal("observer_lost"));
+        observer.person_types_for_test();
+        assert_eq!(reason(&observer), refusal("person_active"));
+    });
+}
+
+#[test]
 fn windows_each_piece_fronts_only_after_the_previous_piece_restored() {
     let (report, writes) = scripted_pieces(false, false);
     assert_eq!(

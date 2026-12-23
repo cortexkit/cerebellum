@@ -743,10 +743,12 @@ impl Sequence {
             held_state,
             ..failure(reason)
         };
-        let result = if !fenced {
-            Err(uncertain("observer_lost"))
-        } else if observer.person() {
+        // The person comes first: their input also keeps our echoes from
+        // coming, and it is the reason that the reply has to name.
+        let result = if observer.person() {
             Err(uncertain("person_active"))
+        } else if !fenced {
+            Err(uncertain("observer_lost"))
         } else if sent != events.len()
             || held_state == HeldStateDisposition::Unknown
             || observer.route_changed()
