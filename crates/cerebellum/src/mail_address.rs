@@ -1,14 +1,22 @@
 //! Read-only Mail source and blocking worker for the one-address ability.
 
-// No source that asks the real Mail exists yet.
-#![allow(dead_code, reason = "nothing outside tests starts a worker yet")]
+// Every other build compiles this for its tests.
+#![cfg_attr(
+    not(all(target_os = "macos", mail_address_reviewed)),
+    allow(
+        dead_code,
+        reason = "only a macOS build with the review key starts a worker"
+    )
+)]
 
+mod apple;
 pub(crate) mod cursor;
 mod id;
 mod list;
 mod notice;
 mod notice_cursor;
 pub(crate) mod page;
+pub(crate) mod permission;
 pub(crate) mod reads;
 pub(crate) mod tool;
 pub(crate) mod visible;

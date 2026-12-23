@@ -520,6 +520,15 @@ pub(super) fn health_report(
             json!(planes.map_or("not_opened", |planes| planes.private_content.health())),
         );
     }
+    if let Some(worker) = planes.and_then(|planes| planes.mail_address.as_ref()) {
+        if let ModuleControlResponse::HealthCheck {
+            metrics: Some(Value::Object(metrics)),
+            ..
+        } = &mut report
+        {
+            metrics.insert("mailAddressPauses".into(), json!(worker.pauses()));
+        }
+    }
     if let Some(planes) = planes {
         report = planes.call_record_workers.health_report(report);
     }

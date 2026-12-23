@@ -27,7 +27,7 @@ pub(super) async fn list(
     let mut after = cursor
         .map(|cursor| cursor::decode(&reader.grant, cursor).ok_or(ReadError::InvalidCursor))
         .transpose()?;
-    reader.check_state().await?;
+    reader.check_state_or_ask().await?;
     let mut items = Items::new(limit);
     let mut looked_at = 0;
     loop {

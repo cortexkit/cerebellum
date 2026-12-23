@@ -1,0 +1,780 @@
+//! The source against a stand-in for Mail that answers each event.
+
+use std::{
+    collections::BTreeSet,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
+
+use cerebellum_ability::items::BodyState;
+
+use super::{
+    super::page::{Direction, Position},
+    raw::Value,
+    *,
+};
+use crate::test_support::HANG_GUARD;
+
+const ADDRESS: &str = "billing@example.com";
+
+#[derive(Clone)]
+struct Letter {
+    account: &'static str,
+    number: u64,
+    date: Option<i64>,
+    message_id: &'static str,
+    junk: bool,
+    to: Vec<(&'static str, Option<&'static str>)>,
+    attachments: Vec<&'static str>,
+    size: i64,
+    source: Option<&'static str>,
+    content: Option<&'static str>,
+    headers: &'static str,
+}
+
+fn letter(account: &'static str, number: u64, date: i64) -> Letter {
+    Letter {
+        account,
+        number,
+        date: Some(date),
+        message_id: "",
+        junk: false,
+        to: vec![(ADDRESS, None)],
+        attachments: vec![],
+        size: 100,
+        source: Some("Subject: Hello\n\nText"),
+        content: Some("Shown"),
+        headers: "Content-Type: text/plain",
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Event {
+    Inboxes,
+    Numbers(String),
+    Dates(String),
+    Fact(u64, Fact),
+}
+
+type Hook = Box<dyn FnMut(&Event, &mut Mail) -> Option<EventError> + Send>;
+
+struct Mail {
+    process: u32,
+    accounts: Vec<&'static str>,
+    letters: Vec<Letter>,
+    events: Vec<Event>,
+    /// Sees each event before it is answered, can change the mail and can let
+    /// the event fail.
+    hook: Option<Hook>,
+}
+
+struct Fake {
+    mail: Mutex<Mail>,
+    running: AtomicUsize,
+    most: AtomicUsize,
+    limits: Mutex<Vec<(Event, Duration)>>,
+}
+
+struct Rig {
+    raw: Arc<Fake>,
+    source: AppleMail<Fake>,
+    pauses: Arc<AtomicU64>,
+}
+
+fn rig(letters: Vec<Letter>) -> Rig {
+    let accounts: BTreeSet<_> = letters.iter().map(|letter| letter.account).collect();
+    let raw = Arc::new(Fake {
+        mail: Mutex::new(Mail {
+            process: 1,
+            accounts: accounts.into_iter().collect(),
+            letters,
+            events: vec![],
+            hook: None,
+        }),
+        running: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+        limits: Mutex::default(),
+    });
+    let pauses = Arc::default();
+    Rig {
+        source: AppleMail::new(Arc::clone(&raw), Arc::clone(&pauses)),
+        raw,
+        pauses,
+    }
+}
+
+impl Fake {
+    fn ask<T>(
+        &self,
+        process: u32,
+        limit: Duration,
+        event: Event,
+        answer: impl FnOnce(&Mail) -> Option<T>,
+    ) -> Result<T, EventError> {
+        let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(running, Ordering::SeqCst);
+        if matches!(event, Event::Fact(..)) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut mail = self.mail.lock().unwrap();
+        let mail = &mut *mail;
+        mail.events.push(event.clone());
+        self.limits.lock().unwrap().push((event.clone(), limit));
+        let mut hook = mail.hook.take();
+        let failure = hook.as_mut().and_then(|hook| hook(&event, mail));
+        mail.hook = hook;
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if mail.process != process {
+            return Err(EventError::Restarted);
+        }
+        answer(mail).ok_or(EventError::Gone)
+    }
+
+    fn column<T>(mail: &Mail, inbox: &Inbox, read: impl Fn(&Letter) -> T) -> Option<Vec<T>> {
+        let account = mail.accounts.get(inbox.place as usize - 1)?;
+        let letters = mail.letters.iter().filter(|it| it.account == *account);
+        Some(letters.map(read).collect())
+    }
+}
+
+fn some_text(text: &str) -> Value {
+    Value::Text(Some(text.to_owned()))
+}
+
+impl RawMail for Fake {
+    type Process = u32;
+
+    fn state(&self, _: Instant) -> State {
+        State::Ready
+    }
+
+    fn process(&self, _: Instant) -> Result<u32, EventError> {
+        match self.mail.lock().unwrap().process {
+            0 => Err(EventError::NotRunning),
+            process => Ok(process),
+        }
+    }
+
+    fn inboxes(&self, mail: u32, limit: Duration) -> Result<Vec<Inbox>, EventError> {
+        self.ask(mail, limit, Event::Inboxes, |mail| {
+            let inbox = |(place, account): (u32, &&str)| Inbox {
+                account: (*account).into(),
+                place,
+            };
+            Some((1..).zip(&mail.accounts).map(inbox).collect())
+        })
+    }
+
+    fn numbers(&self, mail: u32, inbox: &Inbox, limit: Duration) -> Result<Vec<u64>, EventError> {
+        let event = Event::Numbers(inbox.account.clone());
+        self.ask(mail, limit, event, |mail| {
+            Self::column(mail, inbox, |letter| letter.number)
+        })
+    }
+
+    fn dates(
+        &self,
+        mail: u32,
+        inbox: &Inbox,
+        limit: Duration,
+    ) -> Result<Vec<Option<i64>>, EventError> {
+        let event = Event::Dates(inbox.account.clone());
+        self.ask(mail, limit, event, |mail| {
+            Self::column(mail, inbox, |letter| letter.date)
+        })
+    }
+
+    fn fact(
+        &self,
+        mail: u32,
+        _: &Inbox,
+        number: u64,
+        fact: Fact,
+        limit: Duration,
+    ) -> Result<Value, EventError> {
+        self.ask(mail, limit, Event::Fact(number, fact), |mail| {
+            // Like the real Mail, this doesn't look at the inbox.
+            let mail = mail.letters.iter().find(|it| it.number == number)?;
+            let texts = |texts: Vec<Option<&str>>| {
+                Value::Texts(texts.into_iter().map(|it| it.map(str::to_owned)).collect())
+            };
+            Some(match fact {
+                Fact::MessageId => some_text(mail.message_id),
+                Fact::Junk => Value::Flag(mail.junk),
+                Fact::ToAddresses => texts(mail.to.iter().map(|it| Some(it.0)).collect()),
+                Fact::ToNames => texts(mail.to.iter().map(|it| it.1).collect()),
+                Fact::CcAddresses | Fact::CcNames => texts(vec![]),
+                Fact::Sender => some_text("Ada <ada@example.com>"),
+                Fact::Subject => some_text("Hello"),
+                Fact::Read => Value::Flag(true),
+                Fact::AttachmentNames => {
+                    texts(mail.attachments.iter().copied().map(Some).collect())
+                }
+                Fact::Size => Value::Number(mail.size),
+                Fact::Source => Value::Text(mail.source.map(str::to_owned)),
+                Fact::Content => Value::Text(mail.content.map(str::to_owned)),
+                Fact::Headers => some_text(mail.headers),
+            })
+        })
+    }
+}
+
+fn soon() -> Instant {
+    Instant::now() + HANG_GUARD
+}
+
+fn query(direction: Direction, limit: usize) -> PageQuery {
+    PageQuery {
+        direction,
+        oldest_second: None,
+        newest_second: None,
+        after: None,
+        limit,
+    }
+}
+
+/// The numbers on a page. An unreadable mail has none.
+fn numbers(page: &Page) -> Vec<Option<u64>> {
+    let number = |entry: &Entry| match entry {
+        Entry::Readable(mail) => Some(mail.key.number),
+        Entry::Unreadable(_) => None,
+    };
+    page.entries().iter().map(number).collect()
+}
+
+impl Rig {
+    fn page(&mut self, query: PageQuery) -> Result<Page, SourceError> {
+        self.source.page(query, soon())
+    }
+
+    fn newest(&mut self, limit: usize) -> Result<Page, SourceError> {
+        self.page(query(Direction::NewestFirst, limit))
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Mail)) {
+        change(&mut self.raw.mail.lock().unwrap());
+    }
+
+    fn hook(&self, hook: impl FnMut(&Event, &mut Mail) -> Option<EventError> + Send + 'static) {
+        self.change(|mail| mail.hook = Some(Box::new(hook)));
+    }
+
+    /// The events since the last call.
+    fn events(&self) -> Vec<Event> {
+        std::mem::take(&mut self.raw.mail.lock().unwrap().events)
+    }
+
+    fn lists(&self) -> Vec<Event> {
+        let mut events = self.events();
+        events.retain(|event| !matches!(event, Event::Fact(..)));
+        events
+    }
+
+    fn keys(&mut self) -> Vec<MailKey> {
+        let page = self.newest(50).unwrap();
+        page.entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Readable(mail) => Some(mail.key.clone()),
+                Entry::Unreadable(_) => None,
+            })
+            .collect()
+    }
+
+    fn one(&mut self, number: u64) -> Option<FullMail> {
+        let lookup = Lookup::Number {
+            account: "a".into(),
+            number,
+        };
+        self.source.one(lookup, soon()).unwrap()
+    }
+}
+
+fn numbered(account: &str) -> Event {
+    Event::Numbers(account.into())
+}
+
+fn dated(account: &str) -> Event {
+    Event::Dates(account.into())
+}
+
+#[test]
+fn pages_in_both_directions_are_cut_from_all_inboxes() {
+    let mut rig = rig(vec![
+        letter("a", 1, 30),
+        letter("a", 2, 10),
+        letter("b", 3, 40),
+        letter("b", 4, 20),
+        letter("b", 5, 20),
+    ]);
+    let mut same_second = [4, 5];
+    same_second.sort_by_key(|&number| {
+        Position::new(&MailKey {
+            account: "b".into(),
+            number,
+            received_second: 20,
+            message_id: None,
+        })
+    });
+    let [first, second] = same_second;
+    let oldest_first = [2, first, second, 1, 3];
+    let mut newest_first = oldest_first;
+    newest_first.reverse();
+    for (direction, expected) in [
+        (Direction::OldestFirst, oldest_first),
+        (Direction::NewestFirst, newest_first),
+    ] {
+        let mut found = vec![];
+        let mut after = None;
+        loop {
+            let page = rig
+                .page(PageQuery {
+                    after,
+                    ..query(direction, 2)
+                })
+                .unwrap();
+            found.extend(numbers(&page).into_iter().flatten());
+            let progress = page.progress(page.looked_at()).unwrap();
+            after = progress.position;
+            if progress.end {
+                break;
+            }
+        }
+        assert_eq!(found, expected);
+    }
+    let bounded = PageQuery {
+        oldest_second: Some(11),
+        newest_second: Some(30),
+        ..query(Direction::OldestFirst, 9)
+    };
+    let page = rig.page(bounded).unwrap();
+    assert_eq!(numbers(&page), [Some(first), Some(second), Some(1)]);
+    assert!(rig.raw.most.load(Ordering::SeqCst) <= 4);
+}
+
+#[test]
+fn an_unchanged_inbox_costs_one_event_and_a_changed_one_is_paired_again() {
+    let mut rig = rig(vec![letter("a", 1, 10), letter("b", 2, 20)]);
+    rig.newest(9).unwrap();
+    let [inboxes, a, b] = [Event::Inboxes, numbered("a"), numbered("b")];
+    assert_eq!(
+        rig.lists(),
+        [&inboxes, &a, &dated("a"), &a, &b, &dated("b"), &b, &inboxes].map(Event::clone)
+    );
+    rig.newest(9).unwrap();
+    assert_eq!(rig.lists(), [&inboxes, &a, &b, &inboxes].map(Event::clone));
+    rig.change(|mail| mail.letters.push(letter("b", 3, 30)));
+    let page = rig.newest(9).unwrap();
+    assert_eq!(numbers(&page), [Some(3), Some(2), Some(1)]);
+    assert_eq!(
+        rig.lists(),
+        [&inboxes, &a, &b, &dated("b"), &b, &inboxes].map(Event::clone)
+    );
+    // Another run of Mail may use the same numbers for other mail.
+    rig.change(|mail| {
+        mail.process = 2;
+        mail.letters[0].date = Some(99);
+    });
+    let page = rig.newest(1).unwrap();
+    assert_eq!(numbers(&page), [Some(1)]);
+}
+
+#[test]
+fn numbers_and_dates_are_paired_only_if_no_mail_came_between_them() {
+    for (arrivals, paired) in [(1, true), (2, false)] {
+        let mut rig = rig(vec![letter("a", 1, 10)]);
+        let mut left = arrivals;
+        rig.hook(move |event, mail| {
+            // A mail that arrives in front would give each date to its
+            // neighbour.
+            if matches!(event, Event::Dates(_)) && left > 0 {
+                left -= 1;
+                let arrived = letter("a", 10 + left, 50 + left as i64);
+                mail.letters.insert(0, arrived);
+            }
+            None
+        });
+        match rig.newest(9) {
+            Ok(page) => {
+                assert!(paired);
+                assert_eq!(numbers(&page), [Some(10), Some(1)]);
+                assert_eq!(page.entries()[1].position().unwrap().received_second, 10);
+            }
+            Err(error) => {
+                assert!(!paired);
+                assert_eq!(error, SourceError::Restarted);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_list_read_while_the_accounts_changed_is_not_used() {
+    let mut rig = rig(vec![letter("a", 1, 10), letter("b", 2, 20)]);
+    let mut changed = false;
+    rig.hook(move |event, mail| {
+        // Both inboxes trade places behind the list of accounts, so the inbox
+        // of "b" answers for "a".
+        if *event == numbered("a") && !changed {
+            mail.accounts.reverse();
+            changed = true;
+        }
+        None
+    });
+    assert_eq!(rig.newest(9).err(), Some(SourceError::Restarted));
+    let page = rig.newest(9).unwrap();
+    let accounts: Vec<_> = page
+        .entries()
+        .iter()
+        .map(|entry| match entry {
+            Entry::Readable(mail) => (mail.key.account.as_str(), mail.key.number),
+            Entry::Unreadable(_) => panic!("both mails can be read"),
+        })
+        .collect();
+    assert_eq!(accounts, [("b", 2), ("a", 1)]);
+
+    rig.change(|mail| mail.accounts = vec!["a"]);
+    assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
+}
+
+#[test]
+fn a_mail_that_is_gone_or_unreadable_keeps_its_place_and_a_dateless_one_has_none() {
+    let mut dateless = letter("a", 4, 0);
+    dateless.date = None;
+    let mut rig = rig(vec![
+        letter("a", 1, 10),
+        letter("a", 2, 20),
+        letter("a", 3, 30),
+        dateless,
+    ]);
+    rig.hook(|event, _| match event {
+        Event::Fact(1, Fact::Junk) => Some(EventError::Gone),
+        Event::Fact(3, Fact::CcAddresses) => Some(EventError::Unreadable),
+        _ => None,
+    });
+    let page = rig.newest(9).unwrap();
+    assert_eq!(numbers(&page), [None, Some(2), None]);
+    let seconds = page.entries().iter().map(|entry| entry.position().unwrap());
+    let seconds: Vec<_> = seconds.map(|position| position.received_second).collect();
+    assert_eq!(seconds, [30, 20, 10]);
+}
+
+#[test]
+fn details_check_the_list_again_and_reuse_only_what_never_changes() {
+    let mut rig = rig(vec![
+        letter("a", 1, 10),
+        letter("a", 2, 20),
+        letter("a", 3, 30),
+    ]);
+    let keys = rig.keys();
+    rig.events();
+    rig.change(|mail| {
+        mail.letters[0].junk = true;
+        // Moved to another mailbox. Mail still answers for its number.
+        mail.letters[1].account = "elsewhere";
+        mail.letters[2].to = vec![("changed@example.com", Some("Bill"))];
+        mail.letters[2].attachments = vec!["a.pdf", "Mail Attachment"];
+    });
+    let found = rig.source.details(&keys, soon()).unwrap();
+    let [Some(third), None, Some(first)] = &found[..] else {
+        panic!("only the moved mail is absent")
+    };
+    assert!(first.mail.junk);
+    // The number still names the same mail, so its address can't have changed.
+    assert_eq!(third.mail.to[0].address, ADDRESS);
+    assert_eq!(third.mail.to[0].name.as_deref(), Some("Bill"));
+    assert_eq!(third.attachments, 2);
+    let from = third.from.as_ref().unwrap();
+    assert_eq!(
+        (from.name.as_deref(), from.address.as_str()),
+        (Some("Ada"), "ada@example.com")
+    );
+    let events = rig.events();
+    assert!(events.contains(&numbered("a")));
+    assert!(events.contains(&Event::Fact(3, Fact::Junk)));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, Event::Fact(2, _) | Event::Fact(_, Fact::ToAddresses))));
+
+    // Any other question in between ends the reuse.
+    rig.source.state(soon()).unwrap();
+    let found = rig.source.details(&keys, soon()).unwrap();
+    assert_eq!(
+        found[0].as_ref().unwrap().mail.to[0].address,
+        "changed@example.com"
+    );
+    // The number now names a mail with another time.
+    rig.change(|mail| {
+        mail.process = 2;
+        mail.letters[2].date = Some(31);
+    });
+    assert!(rig.source.details(&keys, soon()).unwrap()[0].is_none());
+}
+
+#[test]
+fn a_renumbered_mail_is_found_by_its_second_and_message_id() {
+    let named = |number, date, message_id| Letter {
+        message_id,
+        ..letter("a", number, date)
+    };
+    let mut rig = rig(vec![
+        named(1, 10, "x"),
+        named(2, 10, "y"),
+        named(3, 11, "x"),
+        letter("b", 4, 10),
+    ]);
+    let lookup = |rig: &mut Rig, message_id: &str| {
+        let lookup = Lookup::MessageId {
+            account: "a".into(),
+            message_id: message_id.into(),
+            received_second: 10,
+        };
+        let found = rig.source.one(lookup, soon()).unwrap();
+        found.map(|mail| mail.details.mail.key.number)
+    };
+    assert_eq!(lookup(&mut rig, "x"), Some(1));
+    let asked: Vec<_> = rig
+        .events()
+        .into_iter()
+        .filter(|event| matches!(event, Event::Fact(3 | 4, _)))
+        .collect();
+    assert_eq!(asked, []);
+    assert_eq!(lookup(&mut rig, "z"), None);
+    // A copy, or one that can't be read and could be a copy.
+    rig.change(|mail| mail.letters.push(named(5, 10, "x")));
+    assert_eq!(lookup(&mut rig, "x"), None);
+    assert_eq!(lookup(&mut rig, "y"), Some(2));
+    rig.hook(|event, _| {
+        (*event == Event::Fact(5, Fact::MessageId)).then_some(EventError::Unreadable)
+    });
+    assert_eq!(lookup(&mut rig, "y"), None);
+
+    // Up to ten mails of the same second are asked for their Message-ID.
+    rig.change(|mail| {
+        mail.hook = None;
+        mail.letters = (1..=10).map(|number| named(number, 10, "")).collect();
+        mail.letters[9].message_id = "x";
+    });
+    assert_eq!(lookup(&mut rig, "x"), Some(10));
+    rig.change(|mail| mail.letters.push(named(11, 10, "")));
+    rig.events();
+    assert_eq!(lookup(&mut rig, "x"), None);
+    assert!(!rig
+        .events()
+        .iter()
+        .any(|event| matches!(event, Event::Fact(..))));
+}
+
+#[test]
+fn a_text_comes_from_the_source_and_otherwise_from_what_mail_shows() {
+    const PARTS: &str = "Content-Type: multipart/mixed; boundary=x\n\n--x\nContent-Type: \
+        text/plain; charset=utf-8\n\nGr\u{c3}\u{bc}n\n--x\nContent-Type: text/plain; name=b.txt\n\n\n--x\n\
+        Content-Type: application/pdf; name=a.pdf\n\n\n--x--\n";
+    let mut parts = letter("a", 1, 10);
+    parts.source = Some(PARTS);
+    parts.attachments = vec!["a.pdf", "Mail Attachment", "b.txt"];
+    let mut html = letter("a", 2, 10);
+    html.source = Some("Content-Type: text/html\n\n<p>One &amp; two</p>");
+    let mut large = letter("a", 3, 10);
+    large.size = 4 * 1024 * 1024 + 1;
+    large.headers = "Content-Type: text/html; charset=utf-8";
+    let mut wide = letter("a", 4, 10);
+    wide.source = Some("\n\n\u{20ac}");
+    let mut broken = letter("a", 5, 10);
+    broken.source = Some("Content-Type: multipart/mixed; boundary=x\n\nno part");
+    broken.headers = "Content-Type: multipart/mixed; boundary=x";
+    let mut unknown = letter("a", 6, 10);
+    unknown.source = Some("Content-Type: text/plain; charset=utf-7\n\nx");
+    let mut empty = letter("a", 7, 10);
+    empty.source = None;
+    empty.content = Some(" \n");
+    let mut nothing = letter("a", 8, 10);
+    nothing.source = None;
+    nothing.content = None;
+    let mut rig = rig(vec![
+        parts, html, large, wide, broken, unknown, empty, nothing,
+    ]);
+
+    let mail = rig.one(1).unwrap();
+    assert_eq!(mail.body.as_deref(), Some("Grün"));
+    assert_eq!(mail.body_state, BodyState::Ok);
+    assert_eq!(mail.details.attachments, 3);
+    assert_eq!(mail.attachment_names, ["b.txt", "a.pdf"]);
+    let asked = rig.events();
+    assert!(!asked.contains(&Event::Fact(1, Fact::Content)));
+
+    for (number, body, state) in [
+        (2, Some("One & two"), BodyState::Html),
+        (3, Some("Shown"), BodyState::Html),
+        (4, Some("Shown"), BodyState::Ok),
+        (5, Some("Shown"), BodyState::Ok),
+        (6, Some("Shown"), BodyState::Ok),
+        (7, None, BodyState::NoText),
+        (8, None, BodyState::Undecodable),
+    ] {
+        let mail = rig.one(number).unwrap();
+        assert_eq!((mail.body.as_deref(), mail.body_state), (body, state));
+    }
+    assert!(!rig.events().contains(&Event::Fact(3, Fact::Source)));
+    assert!(rig.one(9).is_none());
+    // In the mailbox of another account, or moved out of this one's inbox.
+    rig.change(|mail| mail.letters[0].account = "elsewhere");
+    assert!(rig.one(1).is_none());
+}
+
+#[test]
+fn one_unanswered_event_leaves_mail_alone_for_every_question() {
+    let mut rig = rig((1..=9).map(|number| letter("a", number, 10)).collect());
+    let mut before = 6;
+    rig.hook(move |event, _| {
+        let Event::Fact(..) = event else { return None };
+        if before == 0 {
+            return Some(EventError::TimedOut);
+        }
+        before -= 1;
+        None
+    });
+    assert_eq!(rig.newest(9).err(), Some(SourceError::OsStatus(-1712)));
+    let sent = rig.events();
+    let facts = sent.iter().filter(|event| matches!(event, Event::Fact(..)));
+    // At most the three others that were already on their way follow it.
+    assert!((7..=10).contains(&facts.count()));
+    assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
+
+    rig.change(|mail| mail.hook = None);
+    assert_eq!(rig.newest(9).err(), Some(SourceError::Deadline));
+    let key = MailKey {
+        account: "a".into(),
+        number: 1,
+        received_second: 10,
+        message_id: None,
+    };
+    let details = rig.source.details(&[key], soon());
+    assert_eq!(details.err(), Some(SourceError::Deadline));
+    assert_eq!(rig.events(), []);
+    assert_eq!(rig.source.state(soon()), Ok(State::Ready));
+
+    rig.source.pause.end_now();
+    assert_eq!(rig.newest(9).unwrap().looked_at(), 9);
+    assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn events_get_their_own_limit_and_none_is_sent_without_time_for_it() {
+    let mut rig = rig((1..=9).map(|number| letter("a", number, 10)).collect());
+    rig.newest(9).unwrap();
+    for (event, limit) in rig.raw.limits.lock().unwrap().iter() {
+        let most = match event {
+            Event::Numbers(_) | Event::Dates(_) => 5,
+            Event::Inboxes | Event::Fact(..) => 2,
+        };
+        assert_eq!(*limit, Duration::from_secs(most), "{event:?}");
+    }
+    rig.events();
+    let all = query(Direction::NewestFirst, 9);
+    let result = rig
+        .source
+        .page(all, Instant::now() + Duration::from_millis(400));
+    assert_eq!(result.err(), Some(SourceError::Deadline));
+    assert_eq!(rig.events(), []);
+    // Enough for a small event, but not for one about the whole inbox.
+    let result = rig
+        .source
+        .page(all, Instant::now() + Duration::from_millis(1_500));
+    assert_eq!(result.err(), Some(SourceError::Deadline));
+    assert_eq!(rig.events(), [Event::Inboxes]);
+    assert_eq!(rig.pauses.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_page_without_time_for_all_its_mail_ends_earlier_and_goes_on() {
+    let mut rig = rig((1..=9).map(|number| letter("a", number, 10)).collect());
+    rig.newest(9).unwrap();
+    // With each event this slow, the time ends in the middle of the page.
+    rig.hook(|event, _| {
+        if matches!(event, Event::Fact(..)) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        None
+    });
+    let deadline = Instant::now() + Duration::from_millis(2_600);
+    let all = query(Direction::NewestFirst, 9);
+    let page = rig.source.page(all, deadline).unwrap();
+    assert!((1..9).contains(&page.looked_at()), "{}", page.looked_at());
+    let progress = page.progress(page.looked_at()).unwrap();
+    assert!(!progress.end);
+    let last = page.entries().last().unwrap().position();
+    assert_eq!(progress.position, last);
+}
+
+#[test]
+fn errors_of_a_whole_question_keep_their_meaning() {
+    for (error, expected) in [
+        (EventError::Os(-1743), SourceError::OsStatus(-1743)),
+        (EventError::Os(-1744), SourceError::OsStatus(-1744)),
+        (EventError::Os(-609), SourceError::OsStatus(-609)),
+        (EventError::Unreadable, SourceError::Internal),
+        (EventError::Restarted, SourceError::Restarted),
+    ] {
+        let mut rig = rig(vec![letter("a", 1, 10), letter("b", 2, 10)]);
+        // The first account has answered by then.
+        rig.hook(move |event, _| (*event == numbered("b")).then_some(error));
+        assert_eq!(rig.newest(9).err(), Some(expected));
+        assert_eq!(rig.pauses.load(Ordering::Relaxed), 0);
+    }
+
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    rig.change(|mail| mail.process = 0);
+    assert_eq!(rig.newest(9).err(), Some(SourceError::NotRunning));
+    assert_eq!(rig.events(), []);
+}
+
+#[test]
+fn a_mail_that_quits_while_it_is_asked_is_no_reason_for_a_pause() {
+    for error in [EventError::TimedOut, EventError::Os(-609)] {
+        let mut rig = rig(vec![letter("a", 1, 10)]);
+        rig.hook(move |event, mail| {
+            (*event == numbered("a") && mail.process == 1).then(|| {
+                mail.process = 2;
+                error
+            })
+        });
+        assert_eq!(rig.newest(9).err(), Some(SourceError::Restarted));
+        assert_eq!(rig.pauses.load(Ordering::Relaxed), 0);
+        assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
+    }
+}
+
+#[test]
+fn a_sender_is_split_at_its_last_bracket() {
+    for (text, name, address) in [
+        (
+            "Ada Sample <ada@example.com>",
+            Some("Ada Sample"),
+            "ada@example.com",
+        ),
+        ("ada@example.com", None, "ada@example.com"),
+        ("<ada@example.com>", None, "ada@example.com"),
+        (
+            "\"Sample, Ada\" <ada@example.com>",
+            Some("Sample, Ada"),
+            "ada@example.com",
+        ),
+        (
+            "you <billing@example.com> <ada@example.com>",
+            Some("you <billing@example.com>"),
+            "ada@example.com",
+        ),
+    ] {
+        let address_found = sender(text.into()).unwrap();
+        assert_eq!(address_found.name.as_deref(), name, "{text}");
+        assert_eq!(address_found.address, address, "{text}");
+    }
+    assert!(sender("  ".into()).is_none());
+}

@@ -25,6 +25,7 @@ pub(super) const NOT_FOUND: i32 = -1701;
 
 const WILDCARD: Code = code(b"****");
 const UTF8: Code = code(b"utf8");
+const LONG_DATE: Code = code(b"ldt ");
 const BOOLEAN: Code = code(b"bool");
 const LIST: Code = code(b"list");
 
@@ -70,6 +71,15 @@ extern "C" {
         dispose_inputs: u8,
         out: *mut RawDesc,
     ) -> i16;
+    fn AEDeterminePermissionToAutomateTarget(
+        target: *const RawDesc,
+        class: Code,
+        event: Code,
+        ask: u8,
+    ) -> i32;
+    fn UCConvertLongDateTimeToCFAbsoluteTime(long: i64, absolute: *mut f64) -> i32;
+    #[cfg(test)]
+    fn UCConvertCFAbsoluteTimeToLongDateTime(absolute: f64, long: *mut i64) -> i32;
     fn AESendMessage(event: *const RawDesc, reply: *mut RawDesc, mode: i32, ticks: c_long) -> i32;
     #[cfg(feature = "desk-probe")]
     fn CreateRangeDescriptor(
@@ -109,6 +119,27 @@ pub(super) fn open_events() {
 
 pub(super) fn events_open() -> bool {
     EVENTS_OPEN.load(Ordering::Acquire)
+}
+
+/// Whether macOS may ask the person for the permission to control Mail, if it
+/// never did. Without the question an event fails with -1744.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Prompt {
+    Allowed,
+    Never,
+}
+
+/// macOS's status for sending the process any event: 0 for allowed, -1743 for
+/// refused, -1744 for never asked and -600 for a process that is gone. This
+/// sends no event. With `Prompt::Allowed` it waits for the person's answer.
+pub(super) fn permission(pid: i32, prompt: Prompt) -> Result<i32, MailError> {
+    if !events_open() {
+        return Err(MailError::EventsClosed);
+    }
+    let target = Desc::process(pid).map_err(|_| MailError::BuildFailed)?;
+    let ask = u8::from(prompt == Prompt::Allowed);
+    // SAFETY: the target is a live address descriptor, which is only read.
+    Ok(unsafe { AEDeterminePermissionToAutomateTarget(&target.0, WILDCARD, WILDCARD, ask) })
 }
 
 pub(super) struct Desc(RawDesc);
@@ -194,8 +225,12 @@ impl Desc {
         Self::output(|out| unsafe { AEGetAttributeDesc(&self.0, key, WILDCARD, out) })
     }
 
+    fn process(pid: i32) -> Result<Self, i32> {
+        Self::data(code(b"kpid"), &pid.to_ne_bytes())
+    }
+
     pub(super) fn event(pid: i32, class: Code, kind: Code) -> Result<Self, i32> {
-        let target = Self::data(code(b"kpid"), &pid.to_ne_bytes())?;
+        let target = Self::process(pid)?;
         // SAFETY: target is live; -1 selects an automatic return id; out receives ownership.
         Self::output(|out| unsafe { AECreateAppleEvent(class, kind, &target.0, -1, 0, out) })
     }
@@ -259,19 +294,25 @@ impl Desc {
     pub(super) fn send<T>(
         &self,
         timeout: Ticks,
+        prompt: Prompt,
         on_issue: impl FnOnce() -> Result<T, MailError>,
     ) -> Result<Self, MailError> {
         // Wait for a reply, without requesting interaction, switching layers, reconnecting,
         // or recording the event in a script recorder.
         const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
+        const DO_NOT_PROMPT: i32 = 0x0002_0000;
         if !events_open() {
             return Err(MailError::EventsClosed);
         }
+        let mode = match prompt {
+            Prompt::Allowed => MODE,
+            Prompt::Never => MODE | DO_NOT_PROMPT,
+        };
         let mut reply = Self::empty();
         let handoff = on_issue()?;
         // SAFETY: the event is already constructed and the reply is initialized. The mode
         // asks for a synchronous reply and timeout cannot be zero or an unbounded sentinel.
-        let result = unsafe { AESendMessage(&self.0, &mut reply.0, MODE, timeout.0) };
+        let result = unsafe { AESendMessage(&self.0, &mut reply.0, mode, timeout.0) };
         drop(handoff);
         status(result).map_err(|status| {
             if status == -1728 {
@@ -293,16 +334,51 @@ impl Desc {
     }
 
     pub(super) fn as_text(&self) -> Option<String> {
-        const MAX_TEXT_BYTES: usize = 512 * 1024;
+        self.text_within(512 * 1024)
+    }
+
+    /// The text if it has at most this many bytes in UTF-8.
+    pub(super) fn text_within(&self, limit: usize) -> Option<String> {
         match self.kind() {
-            UTF8 => String::from_utf8(self.bytes(MAX_TEXT_BYTES)?).ok(),
+            UTF8 => String::from_utf8(self.bytes(limit)?).ok(),
             kind if [code(b"utxt"), code(b"ut16"), code(b"TEXT")].contains(&kind) => {
                 // Coerce only text encodings, never a specifier or an unrelated scalar.
                 let utf8 = self.coerce(UTF8).ok()?;
-                String::from_utf8(utf8.bytes(MAX_TEXT_BYTES)?).ok()
+                String::from_utf8(utf8.bytes(limit)?).ok()
             }
             _ => None,
         }
+    }
+
+    /// The `missing value` of AppleScript: there is no such text or date.
+    pub(super) fn is_missing(&self) -> bool {
+        self.kind() == NULL || self.as_code(TYPE) == Some(code(b"msng"))
+    }
+
+    /// A date as whole seconds since 1970.
+    ///
+    /// Mail sends the time that a clock in this computer's time zone showed.
+    /// This is macOS's own way back. In the hour that such a clock shows twice
+    /// when summer time ends, the result can be one hour off, but it is the
+    /// same for the same mail.
+    pub(super) fn as_unix_second(&self) -> Option<i64> {
+        const UNIX_SECOND_2001: i64 = 978_307_200;
+        let long = i64::from_ne_bytes(self.fixed_data(LONG_DATE)?);
+        let mut absolute = 0.0;
+        // SAFETY: the output is a live f64.
+        let status = unsafe { UCConvertLongDateTimeToCFAbsoluteTime(long, &mut absolute) };
+        let second = (status == 0 && absolute.is_finite()).then(|| absolute.floor() as i64)?;
+        second.checked_add(UNIX_SECOND_2001)
+    }
+
+    #[cfg(test)]
+    pub(super) fn date_of_unix_second(second: i64) -> Result<Self, i32> {
+        let mut long = 0;
+        // SAFETY: the output is a live i64.
+        status(unsafe {
+            UCConvertCFAbsoluteTimeToLongDateTime((second - 978_307_200) as f64, &mut long)
+        })?;
+        Self::data(LONG_DATE, &long.to_ne_bytes())
     }
 
     pub(super) fn as_code(&self, kind: Code) -> Option<Code> {

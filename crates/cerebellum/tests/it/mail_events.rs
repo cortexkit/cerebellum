@@ -31,6 +31,7 @@ const INBOX_PROBE: &str = "crates/cerebellum/examples/mail_inbox_probe/run.rs";
 const OPENER_TESTS: &[&str] = &[
     "crates/cerebellum-macos/src/apple_mail/tests.rs",
     "crates/cerebellum/src/ability_use/host_command/mail/native.rs",
+    "crates/cerebellum/src/mail_address/apple/native.rs",
 ];
 
 /// Names that every other way to reach Mail has to use: the script runner, the
@@ -194,6 +195,40 @@ fn one_call_sends_mail_events_and_it_refuses_while_they_are_closed() {
     assert!(code.contains("static EVENTS_OPEN: AtomicBool = AtomicBool::new(false);"));
 }
 
+/// macOS asks the person about Mail only where the program lets it: in the
+/// question itself, and for the Mail commands, which the person approves one by
+/// one.
+#[test]
+fn reading_mail_never_makes_macos_ask_and_no_test_reaches_the_question() {
+    // The declaration and one call.
+    let asks = "AEDeterminePermissionToAutomateTarget";
+    assert_eq!(uses(asks), [(SENDER.to_owned(), 2)]);
+    let sender = code(SENDER);
+    let permission = function_body(&sender, "pub(super) fn permission(");
+    let checked = permission.find("if !events_open()").expect("the check");
+    assert!(checked < permission.find(asks).expect("the call"));
+
+    let inbox = code("crates/cerebellum-macos/src/apple_mail/inbox.rs");
+    assert_eq!(inbox.matches("Prompt::Allowed").count(), 1);
+    let ask = function_body(&inbox, "pub fn ask_permission(");
+    assert!(ask.contains("Prompt::Allowed"));
+    let read = function_body(&inbox, "fn read_received(");
+    assert!(read.contains("Prompt::Never"));
+    assert!(!inbox.contains("exchange("));
+    // The question itself, the worker's way to it, and the save in settings.
+    assert_eq!(
+        users("ask_permission"),
+        [
+            "crates/cerebellum-macos/src/apple_mail/inbox.rs",
+            "crates/cerebellum-macos/src/apple_mail/tests.rs",
+            "crates/cerebellum/src/mail_address/apple/native.rs",
+            "crates/cerebellum/src/mail_address/reads_tests.rs",
+            "crates/cerebellum/src/mail_address/worker.rs",
+            "crates/cerebellum/src/management_dispatch/ability_access/grant.rs",
+        ]
+    );
+}
+
 /// How often each file has one of [`OTHER_ROUTES`], inside longer names, macros
 /// and text too. Only whole-line Rust comments don't count.
 fn other_routes(file: &Path) -> Vec<(&'static str, usize)> {
@@ -250,10 +285,11 @@ fn only_the_production_entry_and_the_attended_programs_open_mail_events() {
     // Without this call Mail would not work in a release.
     let production = function_body(&entry, "pub async fn run_entry()");
     assert!(production.contains("open_events_for_module();"));
-    // A build without the review key must not even compile the call.
+    // A build without a review key of either Mail ability must not even compile
+    // the call.
     let source = std::fs::read_to_string(workspace().join(ENTRY)).expect("read source");
     assert!(source.contains(
-        "#[cfg(all(target_os = \"macos\", app_commands_reviewed))]\n    \
+        "#[cfg(all(target_os = \"macos\", any(app_commands_reviewed, mail_address_reviewed)))]\n    \
          cerebellum_macos::apple_mail::open_events_for_module();"
     ));
     assert_eq!(

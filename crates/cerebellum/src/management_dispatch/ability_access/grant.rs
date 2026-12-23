@@ -1,6 +1,6 @@
 use super::{
-    catalog_refusal, invalid, mail_address, pick_refusal, refusal, resolve_local, resolve_named,
-    GrantItem, GrantParams, RequestedPicks, ResolvedPackage,
+    catalog_refusal, desktop_operator, invalid, mail_address, pick_refusal, refusal, resolve_local,
+    resolve_named, GrantItem, GrantParams, RequestedPicks, ResolvedPackage,
 };
 use crate::ability_catalog::reconcile::{self, CatalogIdentity, Reconciler, SelectionError};
 use crate::ability_grants::{
@@ -251,6 +251,18 @@ impl Call<'_> {
         self.planes.routes.get(route.channel, route.epoch).is_some() && !self.gate.gate.stopped()
     }
 
+    /// A saved mail address is of no use until macOS lets this program control
+    /// Mail. The person at this computer expects that question now. From a
+    /// phone or another computer nobody may be here to answer it. See
+    /// `mail_address::permission::Question` for the whole rule.
+    fn ask_for_mail(&self, picks: &Picks) {
+        if picks.mail_address.is_some() && desktop_operator(self.facts) {
+            if let Some(worker) = &self.planes.mail_address {
+                worker.ask_permission();
+            }
+        }
+    }
+
     /// Recheck a confirmed request, then save its row and publish the change.
     /// `Ok(None)` means the request stopped; [`TerminalArbiter`] sends the
     /// only reply.
@@ -269,7 +281,7 @@ impl Call<'_> {
         };
         #[cfg(test)]
         self.hold_before_commit().await;
-        let row = grant_row(agent_id, current, checked.picks);
+        let row = grant_row(agent_id, current, checked.picks.clone());
         let ability = row.ability.clone();
         let catalog = reconcile::catalog(self.planes, &ability)?;
         let _commit = catalog.map(Reconciler::serving).transpose()?;
@@ -298,6 +310,7 @@ impl Call<'_> {
                     let _ = catalog.granted(agent_id, identity);
                 }
                 self.planes.calls.events.ability_access_changed(change);
+                self.ask_for_mail(&checked.picks);
                 Ok(Some(json!({"result": {"state": state}})))
             }
             GrantCommit::Stale => Ok(Some(refusal("ability_changed"))),
@@ -478,6 +491,9 @@ impl Call<'_> {
         }
         // One queue entry, so a full queue can't announce only part of the save.
         self.planes.calls.events.ability_access_batch(&changes);
+        for item in &items {
+            self.ask_for_mail(&item.checked.picks);
+        }
         let results: Vec<_> = changes
             .iter()
             .map(|change| json!({"ability": change.ability, "state": change.state.as_str()}))
