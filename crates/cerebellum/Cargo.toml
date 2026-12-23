@@ -202,6 +202,14 @@ name = "mail_desk_check"
 path = "examples/mail_desk_check.rs"
 required-features = ["desk-probe"]
 
+# Its made-up documents and what their pictures must show are tested on every
+# host. Only the part that asks Photoshop needs macOS.
+[[example]]
+name = "photoshop_desk_check"
+path = "examples/photoshop_desk_check.rs"
+required-features = ["desk-probe"]
+test = true
+
 # Its reply decoding, statistics and id comparison are pure and tested on every
 # host. Only the part that asks Mail needs macOS.
 [[example]]

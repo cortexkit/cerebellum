@@ -284,6 +284,10 @@ impl Desc {
         // Wait for a reply without asking the app to interact with the user or
         // giving it permission to come to the front. Do not reconnect or record the event.
         const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
+        #[cfg(feature = "desk-probe")]
+        let mode = MODE | super::no_question_mode();
+        #[cfg(not(feature = "desk-probe"))]
+        let mode = MODE;
         if !events_open() {
             return Err(SendError::Closed.into());
         }
@@ -291,7 +295,7 @@ impl Desc {
         let handoff = on_issue()?;
         // SAFETY: the event is already constructed and the reply is initialized. The mode
         // asks for a synchronous reply and timeout cannot be zero or an unbounded sentinel.
-        let result = unsafe { AESendMessage(&self.0, &mut reply.0, MODE, timeout.0) };
+        let result = unsafe { AESendMessage(&self.0, &mut reply.0, mode, timeout.0) };
         drop(handoff);
         send_status(result)?;
         Ok(reply)

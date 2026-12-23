@@ -757,7 +757,7 @@ mod native {
     }
 
     pub(crate) async fn export(context: Context, request: PhotoshopExport) -> Answer {
-        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        let Some(home) = home() else {
             return Answer::Refused(AppCommand::PhotoshopExport, FileRefusal::NotSaved.into());
         };
         let surroundings = Surroundings {
@@ -769,6 +769,14 @@ mod native {
             watch: None,
         };
         super::export(context, request, surroundings, find).await
+    }
+
+    fn home() -> Option<PathBuf> {
+        #[cfg(feature = "desk-probe")]
+        if let Some(home) = super::super::desk::PICTURES_HOME.get() {
+            return Some(home.clone());
+        }
+        std::env::var_os("HOME").map(PathBuf::from)
     }
 
     /// If this fails, the next export does the same.

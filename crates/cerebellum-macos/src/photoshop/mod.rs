@@ -12,7 +12,11 @@ use std::time::{Duration, Instant};
 
 pub use crate::apple_events::automation::AutomationState;
 use crate::apple_events::native::{Desc, SendError, Ticks};
+#[cfg(feature = "desk-probe")]
+pub use crate::apple_events::send_without_question_for_attended_check;
 use crate::apple_events::{automation, ProcessError, RunningProcess};
+#[cfg(feature = "desk-probe")]
+pub use replies::{take_recorded_ends, RecordedEnd};
 use requests::Request;
 
 const BUNDLE: &str = "com.adobe.Photoshop";
@@ -172,6 +176,12 @@ impl PhotoshopProcess {
         )?))
     }
 
+    /// Lets the attended check see whether Photoshop came to the front.
+    #[cfg(feature = "desk-probe")]
+    pub fn pid(&self) -> i32 {
+        self.0.pid()
+    }
+
     /// macOS's Automation state for this copy, read without asking the person.
     /// The only error is that the copy is gone or was replaced.
     pub fn automation(&self, deadline: Instant) -> Result<AutomationState, PhotoshopError> {
@@ -314,9 +324,10 @@ fn send<T>(
         .map_err(|_| PhotoshopError::not_sent(Reason::Failed(None)))?;
     let ticks = Ticks::within(limit.saturating_duration_since(Instant::now()))
         .ok_or(PhotoshopError::not_sent(Reason::Expired))?;
-    let reply = event
-        .send(ticks, || Ok::<(), SendError>(()))
-        .map_err(replies::send_error)?;
+    let sent = event.send(ticks, || Ok::<(), SendError>(()));
+    #[cfg(feature = "desk-probe")]
+    replies::record_end(request, sent.as_ref().map_err(|error| *error));
+    let reply = sent.map_err(replies::send_error)?;
     replies::answer(&reply, decode)
 }
 

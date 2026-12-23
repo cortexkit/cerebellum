@@ -6,7 +6,8 @@ use crate::apple_events::native::{reply_status, Desc, ReplyError, SendError, DIR
 /// The table of error numbers, from a reply or from sending. No answer of
 /// Photoshop has been recorded yet, so every row is an assumption from the
 /// general meaning that macOS's headers give the number. A person has to run
-/// each case with the real Photoshop before anyone can rely on this table.
+/// each case with the real Photoshop before anyone can rely on this table. The
+/// attended check `photoshop_desk_check` of the `cerebellum` crate does that.
 fn reason(number: i32) -> Reason {
     match number {
         // Assumption: errAENoSuchObject, no document has this number or none is open.
@@ -86,4 +87,91 @@ fn document_number(value: &Desc) -> Option<i32> {
 
 pub(super) fn text(reply: &Desc) -> Option<String> {
     reply.get(DIRECT).ok()?.as_text()
+}
+
+#[cfg(all(test, feature = "desk-probe"))]
+pub(super) use recorded::end;
+#[cfg(feature = "desk-probe")]
+pub(super) use recorded::record_end;
+#[cfg(feature = "desk-probe")]
+pub use recorded::{take_recorded_ends, RecordedEnd};
+
+/// How each request really ended, before the table above gives it a meaning.
+/// The attended check compares the two. No text of Photoshop is recorded.
+#[cfg(feature = "desk-probe")]
+mod recorded {
+    use std::sync::{Mutex, PoisonError};
+
+    use super::super::requests::Request;
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum RecordedEnd {
+        /// Apple Events are closed in this program, so nothing was sent.
+        Closed,
+        /// The send's own time ran out without a reply.
+        TimedOut,
+        /// Sending failed with this number, without a reply.
+        SendError(i32),
+        /// Photoshop replied with this error number.
+        ReplyError(i32),
+        /// The type of the result, and for a list how many items of which
+        /// types it has.
+        Result(String),
+    }
+
+    static ENDS: Mutex<Vec<(&'static str, RecordedEnd)>> = Mutex::new(Vec::new());
+
+    /// The ends of all requests since the last call, each with the name of its
+    /// request, in the order they ended.
+    pub fn take_recorded_ends() -> Vec<(&'static str, RecordedEnd)> {
+        std::mem::take(&mut *ENDS.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub(in super::super) fn record_end(request: &Request, sent: Result<&Desc, SendError>) {
+        let request = match request {
+            Request::DocumentNumbers => "document numbers",
+            Request::CurrentDocument => "current document",
+            Request::Name { .. } => "document name",
+            Request::Export { .. } => "export",
+        };
+        ENDS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((request, end(sent)));
+    }
+
+    pub(in super::super) fn end(sent: Result<&Desc, SendError>) -> RecordedEnd {
+        let reply = match sent {
+            Ok(reply) => reply,
+            Err(SendError::Closed) => return RecordedEnd::Closed,
+            Err(SendError::TimedOut) => return RecordedEnd::TimedOut,
+            Err(SendError::Status(number)) => return RecordedEnd::SendError(number),
+        };
+        match reply_status(reply) {
+            Err(ReplyError::Status(number)) => RecordedEnd::ReplyError(number),
+            Err(ReplyError::Malformed) => RecordedEnd::Result("not a readable reply".to_owned()),
+            Ok(()) => RecordedEnd::Result(match reply.get(DIRECT) {
+                Err(number) => format!("no result ({number})"),
+                Ok(value) => shape(&value),
+            }),
+        }
+    }
+
+    fn shape(value: &Desc) -> String {
+        let Some(items) = value.items() else {
+            return kind(value);
+        };
+        let kinds: Vec<_> = items
+            .map(|item| item.as_ref().map_or("unreadable".to_owned(), kind))
+            .collect();
+        let count = kinds.len();
+        let mut different = kinds;
+        different.sort();
+        different.dedup();
+        format!("list of {count} ({})", different.join(", "))
+    }
+
+    fn kind(value: &Desc) -> String {
+        value.kind().to_be_bytes().escape_ascii().to_string()
+    }
 }
