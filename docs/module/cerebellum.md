@@ -30,7 +30,7 @@ Other modules it works with:
 
 ### Let a Fonso browse in its own browser
 
-1. In Settings, choose **Automatic** under **Fonso browser** and restart Browser and Computer Use if you changed the setting. Install Google Chrome Stable if it isn't already installed.
+1. Install Google Chrome Stable if it isn't already installed. Setup has turned the Fonso's browser on. If you turned it off, choose **Automatic** under **Fonso browser** in Settings and restart Browser and Computer Use.
 2. Ask your Fonso to do something on a site. When it needs your approval for that site, an approval card appears in the Alfonso apps.
 3. Choose how long the approval lasts, or decline.
 
@@ -54,13 +54,15 @@ If you click or type in a shared tab, your Fonso must read the page again before
 
 ### Install the Alfonso extension
 
-The Alfonso extension works with Google Chrome only. It isn't in the Chrome Web Store yet, so you load it as an unpacked extension. Each release for a platform where "Your Chrome" is available (see the platform table below) includes it as `ck-cerebellum-extension-<platform>.zip`.
+The Alfonso extension works with Google Chrome only, on the platforms where "Your Chrome" is available (see the platform table below). It isn't in the Chrome Web Store yet, so you load it from a folder on your computer. Setup has already put it there: `cerebellum-extension` in CortexKit's data folder, which is `~/.local/share/cortexkit` on macOS.
 
-1. Unzip the extension into a folder you will keep.
-2. Register the connection between Chrome and CortexKit by running `ck-cerebellum-native-host --register` (see Commands).
-3. Open `chrome://extensions` in Chrome.
-4. Turn on **Developer mode**, click **Load unpacked**, and choose the folder from step 1. Chrome lists the extension as **Alfonso**.
-5. After installing a newer copy, click the extension's reload button on the same page.
+1. Open `chrome://extensions` in Chrome.
+2. Turn on **Developer mode**, click **Load unpacked**, and choose the folder `~/.local/share/cortexkit/cerebellum-extension`. In the macOS file dialog, press Command-Shift-G to type the path, because the folder is hidden. Chrome lists the extension as **Alfonso**.
+3. If you installed Chrome after CortexKit, register the connection between the two once: run `~/.local/share/cortexkit/bin/ck-cerebellum-native-host --register` in a terminal.
+
+After an update of Browser and Computer Use, click the extension's reload button on the same page.
+
+If you didn't install with `ck setup`, unzip `ck-cerebellum-extension-<platform>.zip` from the release into a folder you will keep, choose that folder in step 2, and always do step 3.
 
 Chrome 137 and later ignores the `--load-extension` command-line switch, so don't use it to install the extension.
 
