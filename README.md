@@ -8,9 +8,9 @@
 Browser and desktop control for Fonsos, your AI partners in Alfonso.
 
 Cerebellum lets a Fonso use a web browser and desktop applications on your
-computer, under approvals you give. It runs as a module of the CortexKit daemon
-(`ck-subc`), talks only over the daemon's wire, and holds no credentials of its
-own. A Fonso sees two tools: `browser_use` and `computer_use`.
+computer, under approvals you give. It runs as a module of the CortexKit service
+(`ck-subc`), talks only to that service, and holds no credentials of its own. A
+Fonso sees two tools: `browser_use` and `computer_use`.
 
 ## What it does
 
@@ -177,7 +177,7 @@ CortexKit is building.
 
 ## Installing
 
-Cerebellum is installed with the CortexKit daemon by `ck setup`. It needs a
+Cerebellum is installed with the CortexKit service by `ck setup`. It needs a
 Chrome-family browser installed, and the Alfonso apps to answer approval
 cards. To let Fonsos use your own Chrome, also install the CortexKit Chrome
 extension.

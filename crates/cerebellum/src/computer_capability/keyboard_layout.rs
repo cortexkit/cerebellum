@@ -10,13 +10,13 @@
 use std::{
     ffi::OsString,
     io::{self, ErrorKind, Read, Write},
-    os::unix::net::UnixStream,
     path::Path,
     process::{self, ExitCode},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
+use cerebellum_ability::helper_server::{Transport, UnixTransport};
 use cerebellum_computer::platform::key_layout::{KeyboardLayout, KeyboardLayouts};
 use cerebellum_computer::platform::macos::KeyboardLayoutReader;
 use cerebellum_macos::{executed_image_identity, installed_image_identity, ExecutedImageIdentity};
@@ -101,8 +101,9 @@ pub fn keyboard_layouts_from_copy(
     deadline: Instant,
 ) -> Option<KeyboardLayouts> {
     let argument = identifier.map_or_else(|| ARG.into(), |name| format!("{ARG}={name}").into());
-    let (child, mut output) =
+    let (child, output) =
         cerebellum_macos::spawn_barred_stdout_until(executable, argument, deadline).ok()?;
+    let mut output = UnixTransport::new(output).ok()?;
     // The file can be replaced after it was compared. The copy runs its first
     // instruction only after this comparison.
     if executed_image_identity(child.generation().pid)
@@ -118,6 +119,7 @@ pub fn keyboard_layouts_from_copy(
         return None;
     }
     // The copy has ended, so whatever it wrote after its answer is here now.
+    let mut output = output.stream();
     output.set_nonblocking(true).ok()?;
     let ended = match output.read(&mut [0]) {
         Ok(length) => length == 0,
@@ -129,33 +131,34 @@ pub fn keyboard_layouts_from_copy(
 /// Read as many bytes as the beginning of the answer announces, and no more
 /// than the largest one has. The copy may still be writing: an answer with
 /// several layouts is longer than the stream's buffer.
-fn read_answer(output: &mut UnixStream, deadline: Instant) -> Option<Vec<u8>> {
-    output.set_nonblocking(false).ok()?;
-    let mut fill = |mut free: &mut [u8]| {
-        while !free.is_empty() {
-            let left = deadline.checked_duration_since(Instant::now())?;
-            // Zero would mean no limit.
-            output
-                .set_read_timeout(Some(left.max(Duration::from_millis(1))))
-                .ok()?;
-            match output.read(free) {
-                Ok(0) => return None,
-                Ok(length) => free = &mut free[length..],
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return None,
-            }
-        }
-        Some(())
-    };
+fn read_answer(output: &mut UnixTransport, deadline: Instant) -> Option<Vec<u8>> {
     let mut answer = vec![0; KeyboardLayouts::START_LENGTH];
-    fill(&mut answer)?;
+    read_exactly(output, &mut answer, deadline)?;
     answer.resize(KeyboardLayouts::encoded_length(&answer)?, 0);
-    fill(&mut answer[KeyboardLayouts::START_LENGTH..])?;
+    read_exactly(
+        output,
+        &mut answer[KeyboardLayouts::START_LENGTH..],
+        deadline,
+    )?;
     Some(answer)
+}
+
+fn read_exactly(output: &mut UnixTransport, mut free: &mut [u8], deadline: Instant) -> Option<()> {
+    while !free.is_empty() {
+        match output.read(free, deadline) {
+            Ok(0) => return None,
+            Ok(length) => free = &mut free[length..],
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{os::unix::net::UnixStream, time::Duration};
+
     use super::*;
 
     fn layout(first: u16) -> KeyboardLayout {
@@ -209,6 +212,21 @@ mod tests {
         assert!(output.is_empty());
     }
 
+    /// The copy is often gone before its answer is read.
+    #[test]
+    fn an_answer_is_read_after_the_copy_has_ended() {
+        let bytes = some_layouts().encode();
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(&bytes[..4096]).unwrap();
+        drop(writer);
+        let mut reader = UnixTransport::new(reader).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut free = vec![0; 4096];
+        read_exactly(&mut reader, &mut free, deadline).expect("all of it is there");
+        assert_eq!(free, bytes[..4096]);
+        assert_eq!(read_exactly(&mut reader, &mut [0], deadline), None);
+    }
+
     /// An answer longer than the stream's buffer arrives while the copy still
     /// writes it, and one that never ends or never comes stops at the deadline.
     #[test]
@@ -216,12 +234,16 @@ mod tests {
         let largest: Vec<_> = (0..16).map(layout).collect();
         let layouts = KeyboardLayouts::new(layout(3), largest, None).unwrap();
         let answer = |written: Vec<u8>, close: bool| {
-            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            let mut reader = UnixTransport::new(reader).unwrap();
             let writing = std::thread::spawn(move || {
                 let _ = writer.write_all(&written);
                 (!close).then_some(writer)
             });
-            let read = read_answer(&mut reader, Instant::now() + Duration::from_millis(500));
+            // Only a copy that never closes its end is waited for in vain. A
+            // busy computer may need long for all the others.
+            let limit = Duration::from_millis(if close { 30_000 } else { 200 });
+            let read = read_answer(&mut reader, Instant::now() + limit);
             drop(reader);
             writing.join().unwrap();
             read
