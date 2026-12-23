@@ -13,8 +13,8 @@ use super::super::input_trail::InputTrail;
 use super::super::observer_heartbeat::Window;
 use super::super::observer_pointer_echo::{PointerSlot, Untagged, WM_MOUSEMOVE};
 use super::super::person_input::{
-    count_touches, is_person_input_heartbeat, note_swallowed_foreign_input, post_own,
-    process_input_tag, PUMP_LAG,
+    count_touches, is_person_input_heartbeat, note_swallowed_foreign_input, persons_last_input,
+    post_own, process_input_tag, PUMP_LAG,
 };
 use super::super::*;
 use super::{now_ms, Observer, UserIdleHistory};
@@ -490,7 +490,9 @@ impl NativeObserver {
         }
         record.armed.store(true, Release);
         let last_input = last_input_tick();
-        let idle = persons_idle(user_idle, idle_since(last_input));
+        // The check before an action in the app in front has just sent a marker
+        // of its own, and that isn't the person.
+        let idle = persons_idle(user_idle, idle_since(persons_last_input(last_input)));
         // Mouse buttons use virtual keys 1–6. Reserved keys read as up.
         let held_at_start = (1..=254).any(async_key_down);
         Some(Arc::new(Self {

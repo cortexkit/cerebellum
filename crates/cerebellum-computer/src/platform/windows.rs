@@ -37,6 +37,9 @@ mod observer_pointer_echo;
 #[cfg(windows)]
 mod person_input;
 #[cfg(any(windows, test))]
+#[path = "windows/person_input/own_marker.rs"]
+mod person_input_own_marker;
+#[cfg(any(windows, test))]
 #[path = "windows/person_input/reading.rs"]
 mod person_input_reading;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]

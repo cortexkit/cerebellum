@@ -5,6 +5,7 @@
 //! compared with it as well.
 
 use super::super::windows_input_coverage::Coverage;
+use super::person_input_own_marker::OwnMarker;
 use super::person_input_reading::{
     coverage_generation, echo_after_post, instant_at, read_coverage, GapCounters, InputTimes,
     UnseenInput,
@@ -30,6 +31,7 @@ const START_WAIT: Duration = Duration::from_millis(150);
 pub(super) const PUMP_LAG: Duration = ECHO_WAIT;
 static ACTIVE_MARKER: AtomicU32 = AtomicU32::new(0);
 static UNSEEN: UnseenInput = UnseenInput::new();
+static OWN_MARKER: OwnMarker = OwnMarker::new();
 
 struct WindowsTimes;
 
@@ -74,6 +76,12 @@ pub(super) fn count_touches(wait: Duration) -> u64 {
 /// before it has to be found now.
 pub(super) fn post_own(post: impl FnOnce() -> usize) -> usize {
     UNSEEN.post_own(&WindowsTimes, post)
+}
+
+/// When someone else than our own marker last used the computer. `last_input` is
+/// Windows' last-input time, read just now.
+pub(super) fn persons_last_input(last_input: Option<u32>) -> Option<u32> {
+    OWN_MARKER.persons_last(last_input, &WindowsTimes, &UNSEEN)
 }
 
 pub(super) fn process_input_tag() -> u32 {
@@ -228,7 +236,10 @@ impl PersonInputWatch {
             up: true,
             extended: false,
         };
-        if UNSEEN.account_for_post(&WindowsTimes, || post_input(marker as usize, &[key_up])) != 1 {
+        if OWN_MARKER.send(&WindowsTimes, &UNSEEN, || {
+            post_input(marker as usize, &[key_up])
+        }) != 1
+        {
             return None;
         }
         loop {
@@ -239,6 +250,7 @@ impl PersonInputWatch {
                 if !echo_after_post(tick, posted) {
                     return None;
                 }
+                OWN_MARKER.echoed();
                 let echo = self.instant(tick)?;
                 return foreground_on_default().then_some(echo);
             }
