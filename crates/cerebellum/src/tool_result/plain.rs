@@ -150,10 +150,10 @@ fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
         {
             return None
         }
-        // The message names the site and what went wrong with it, which the
-        // remedy after it relies on.
-        "capture_launch_failed" if text(object, "stage") == Some("navigate") => {
-            text(object, "message").unwrap_or("Capture launch failed.").into()
+        // The message says what went wrong, which the remedy after it relies
+        // on.
+        "capture_launch_failed" => {
+            sentence(text(object, "message").unwrap_or("Capture launch failed."))
         }
         "consent_pending" => match text(object, "ask_id") {
             Some(ask) => format!("Waiting for the person to answer a consent question (ask_id {ask})."),

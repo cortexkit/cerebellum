@@ -62,14 +62,20 @@ fn checked_root(root: &Path) -> io::Result<HeldManagedRoot> {
     open_checked_root(root, false)
 }
 
+/// Keep the kind Windows gave a failed read or write, because a refused
+/// capture tells a full disk from a missing permission by it. The other
+/// variants describe what is at the path (a link, a file, another kind of
+/// volume), and none of them is a missing permission.
+fn root_error(error: RootError) -> io::Error {
+    match error {
+        RootError::Io(error) => error,
+        other => io::Error::other(other),
+    }
+}
+
 fn open_checked_root(root: &Path, create_missing: bool) -> io::Result<HeldManagedRoot> {
-    let held =
-        HeldManagedRoot::open_windows_for_security_read(root, create_missing).map_err(|error| {
-            match error {
-                RootError::Io(error) => error,
-                _ => io::Error::new(io::ErrorKind::PermissionDenied, error),
-            }
-        })?;
+    let held = HeldManagedRoot::open_windows_for_security_read(root, create_missing)
+        .map_err(root_error)?;
     let actual = held.windows_owner_and_dacl().map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -102,7 +108,7 @@ impl CaptureFs for WindowsCaptureFs {
         }
         let temp = root.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let temp = HeldManagedRoot::open_windows(temp, false)
-            .map_err(|error| at("open the temporary parent", io::Error::other(error)))?;
+            .map_err(|error| at("open the temporary parent", root_error(error)))?;
         let root = temp
             .canonical_path()
             .join(root.file_name().ok_or(io::ErrorKind::InvalidInput)?);
@@ -301,7 +307,7 @@ impl CaptureLauncher for ProductionLaunchService {
         placement: &CapturePlacement,
     ) -> Result<Box<dyn CaptureBrowser>, CaptureLaunchRefusal> {
         self.start_capture(accepted, attempt, placement, None)
-            .map_err(capture_launch_refusal)
+            .map_err(|refusal| CaptureLaunchRefusal::from_launch(&refusal))
     }
 }
 
@@ -340,7 +346,7 @@ impl CaptureLauncher for ChosenLaunchService {
                 } else {
                     CaptureScratch::Dispose
                 };
-                (capture_launch_refusal(refusal), scratch)
+                (CaptureLaunchRefusal::from_launch(&refusal), scratch)
             })
     }
 
@@ -353,17 +359,6 @@ impl CaptureLauncher for ChosenLaunchService {
         } else {
             CaptureScratch::Dispose
         }
-    }
-}
-
-fn capture_launch_refusal(refusal: Value) -> CaptureLaunchRefusal {
-    CaptureLaunchRefusal {
-        stage: refusal
-            .get("stage")
-            .or_else(|| refusal.get("outcome"))
-            .and_then(Value::as_str)
-            .unwrap_or("launch")
-            .to_owned(),
     }
 }
 
@@ -444,7 +439,7 @@ impl ProductionLaunchService {
 }
 
 fn drive<T>(result: Result<T, NavigationDriveError>) -> Result<T, CaptureDriveError> {
-    result.map_err(|_| CaptureDriveError)
+    result.map_err(Into::into)
 }
 
 struct WindowsCaptureBrowser {
@@ -455,7 +450,7 @@ struct WindowsCaptureBrowser {
 
 impl WindowsCaptureBrowser {
     fn process(&mut self) -> Result<&mut LiveProcess, CaptureDriveError> {
-        self.process.as_mut().ok_or(CaptureDriveError)
+        self.process.as_mut().ok_or(CaptureDriveError::BrowserEnded)
     }
 }
 
@@ -481,7 +476,9 @@ impl CaptureBrowser for WindowsCaptureBrowser {
                 WindowPresentationError::ForegroundDenied => {
                     CapturePresentError::WindowsForegroundDenied
                 }
-                WindowPresentationError::Navigation(_) => CapturePresentError::Unavailable,
+                WindowPresentationError::Navigation(error) => {
+                    CapturePresentError::Drive(error.into())
+                }
             })
     }
 
@@ -542,19 +539,23 @@ impl CaptureBrowser for WindowsCaptureBrowser {
             return if self.cleanup.is_none() {
                 Ok(())
             } else {
-                Err(CaptureDriveError)
+                Err(CaptureDriveError::StepFailed)
             };
         };
         if let Ok(remaining) = process.request_graceful_termination_with_budget(self.grace) {
             let _ = process.wait_for_exit(remaining);
         }
-        process.wait_until_reaped().map_err(|_| CaptureDriveError)?;
+        process
+            .wait_until_reaped()
+            .map_err(|_| CaptureDriveError::StepFailed)?;
         // The capture itself is the sole CDP owner. Closing both pipe ends
         // here is its completion boundary, before releasing the profile.
         drop(process);
-        let cleanup = self.cleanup.as_mut().ok_or(CaptureDriveError)?;
+        let cleanup = self.cleanup.as_mut().ok_or(CaptureDriveError::StepFailed)?;
         cleanup.set_terminal_outcome(BrowserSessionTerminalOutcome::Closed);
-        cleanup.after_reap().map_err(|_| CaptureDriveError)?;
+        cleanup
+            .after_reap()
+            .map_err(|_| CaptureDriveError::StepFailed)?;
         self.cleanup = None;
         Ok(())
     }

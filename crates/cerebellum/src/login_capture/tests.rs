@@ -23,7 +23,11 @@ use crate::computer_grants::{AlwaysOpenRoute, LoginCapability, QuestionCarrier};
 
 #[cfg(unix)]
 mod cleanup_tests;
+mod failure_tests;
+mod launch_refusal_tests;
 mod navigate_tests;
+#[cfg(any(target_os = "linux", all(windows, windows_agent_browser_reviewed)))]
+pub(crate) mod real_browser_tests;
 
 fn accepted() -> AcceptedBindFacts {
     AcceptedBindFacts::from_bind(
@@ -195,14 +199,29 @@ pub(crate) async fn run_approved_for_launch_test(
         fetch_url: "https://example.test/fixture".into(),
         login_url: "https://example.test/fixture".into(),
     };
+    run_approved(module, accepted, &request, cancelled).await
+}
+
+/// Run one capture on `module` whose card the person approves.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, windows_agent_browser_reviewed)
+))]
+async fn run_approved(
+    module: &CaptureModule,
+    accepted: &AcceptedBindFacts,
+    request: &CaptureRequest,
+    cancelled: impl Fn() -> bool,
+) -> CaptureOutcome {
     let grants = Arc::new(ComputerGrants::in_memory());
     module
         .run(
-            &request,
+            request,
             CaptureCall {
                 accepted,
                 grants: &grants,
-                consent: consent(&allow().script(), &request, true),
+                consent: consent(&allow().script(), request, true),
                 cancelled,
             },
         )
@@ -2209,7 +2228,9 @@ async fn zero_cookies_for_the_fetch_url_writes_nothing() {
 async fn a_refused_launch_deletes_the_profile_directory() {
     let fixture = fixture();
     *fixture.launcher.script.lock().unwrap() = BrowserScript {
-        launch_refusal: Some("executable_identity".to_string()),
+        launch_refusal: Some(
+            json!({"outcome": "internal_failure", "stage": "executable_identity"}),
+        ),
         ..BrowserScript::default()
     };
     let (outcome, _) = capture(&fixture, &ollama(), allow()).await;
