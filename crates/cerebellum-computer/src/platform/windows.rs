@@ -43,6 +43,10 @@ use crate::capture::{
 use std::collections::BTreeMap;
 
 pub const WINDOWS_ACTUATION_UNREVIEWED: &str = "windows_actuation_unreviewed";
+/// Why a wheel turn is refused over a control that another program owns, such as
+/// an embedded web view.
+pub const WHEEL_RECIPIENT_FOREIGN: &str =
+    "the pointer is over a part of the window that another program draws";
 const UIA_ROLE_PREFIX: &str = "uia_control_type:";
 
 #[cfg(any(windows, test))]
