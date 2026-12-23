@@ -1,0 +1,24 @@
+{
+  "reply": {
+    "ability": "@cortexkit/ability-photoshop-export",
+    "action": "export",
+    "effect_status": "effect_indeterminate",
+    "message": "The picture may be in Pictures › Alfonso. Look there before exporting again.",
+    "result": {
+      "status": "uncertain"
+    },
+    "version": "1.0.0"
+  },
+  "request": {
+    "arguments": {
+      "ability": "@cortexkit/ability-photoshop-export",
+      "action": "export",
+      "input": {
+        "document": 734205118,
+        "format": "png"
+      }
+    },
+    "call_key": "sample-call",
+    "name": "ability_use"
+  }
+}

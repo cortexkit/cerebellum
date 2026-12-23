@@ -178,10 +178,10 @@ mod recorded {
                 .finish(),
         )
         .expect("this binary owns its global subscriber");
-        let mut panics = log.clone();
+        let panics = log.clone();
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = writeln!(panics, "{info}");
+            let _ = writeln!(panics.clone(), "{info}");
             print(info);
         }));
         log
@@ -210,7 +210,7 @@ mod recorded {
         async fn sample(&self, action: &str, input: &Value) -> Value {
             let request = request(PHOTOSHOP, action, input, Some(KEY));
             let mut reply = call(&self.f, request.clone()).await;
-            if let Some(file) = reply["result"].get_mut("file") {
+            if let Some(file) = reply.pointer_mut("/result/file") {
                 let home = self.person.join("home");
                 let path = file.as_str().unwrap();
                 let path = path.strip_prefix(home.to_str().unwrap()).unwrap();
@@ -282,10 +282,9 @@ mod recorded {
         let mut cards = cards
             .into_iter()
             .filter(|(method, _)| method == wire::CONSENT_REQUEST);
-        let (method, mut card) = cards.next().unwrap();
+        let (method, card) = cards.next().unwrap();
         assert!(cards.next().is_none(), "one card");
         run.excludes("turn-on card", card.to_string().as_bytes());
-        normalize(&mut card);
         recording(
             "turn-on-card.json",
             &json!({"method": method, "params": card}),
@@ -368,15 +367,5 @@ mod recorded {
         }
         excludes("diagnostics", &log, &PRIVATE);
         excludes("diagnostics", &log, &["photoshop-recordings"]);
-    }
-
-    /// Replace what differs in every run.
-    fn normalize(card: &mut Value) {
-        let id = card["requester_ref"].as_str().unwrap();
-        assert!(id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        card["requester_ref"] = json!("00000000000000000000000000000001");
-        let expiry = card["expires_in_ms"].as_u64().unwrap();
-        assert!(expiry > 1_000 && expiry <= 600_000);
-        card["expires_in_ms"] = json!(30_000);
     }
 }

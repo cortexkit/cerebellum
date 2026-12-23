@@ -12,6 +12,11 @@
 //! which decides against a withdrawal, the end of the time and a lost worker.
 //! Only after the mark does the picture get its final name.
 
+#![cfg_attr(
+    not(any(test, target_os = "macos")),
+    allow(dead_code, reason = "a pretend Photoshop doesn't fail in every way")
+)]
+
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},

@@ -1,0 +1,58 @@
+{
+  "method": "consent.request",
+  "params": {
+    "card_picks": {
+      "sections": [
+        {
+          "item_noun": "command",
+          "key": "app_commands",
+          "kind": "ability.app_commands",
+          "label": "Photoshop commands",
+          "max": 2,
+          "min": 2,
+          "options": [
+            {
+              "id": "documents",
+              "label": "See the names of documents open in Photoshop"
+            },
+            {
+              "id": "export",
+              "label": "Export an open Photoshop document to Pictures › Alfonso"
+            }
+          ]
+        }
+      ]
+    },
+    "dedup_key": "[\"ability_turn_on\",\"fixture-alfonso\",\"@cortexkit/ability-photoshop-export\",\"sha256:7e895fc2d8ebb0171d985b98e43b86c3be5ebae2bebb35e34a8684c09650eaab\",true]",
+    "default": "decline",
+    "expires_in_ms": 1800000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "decline",
+        "label": "Decline"
+      }
+    ],
+    "picks_digest": "sha256:d8581bb813b8605070a47dfd64c7fe93f59631426719d0dec9bfa4d58be76c9a",
+    "prompt": "@cortexkit · version 1.0.0\nSaves an open Photoshop document as a picture in Pictures › Alfonso.\nmacOS asks once whether Browser and Computer Use may control Photoshop.",
+    "require_presence": true,
+    "scope": {
+      "ability": "@cortexkit/ability-photoshop-export"
+    },
+    "target": {
+      "kind": "ability",
+      "label": "Photoshop export"
+    },
+    "title": "Allow Photoshop export?",
+    "urgency": "normal"
+  }
+}

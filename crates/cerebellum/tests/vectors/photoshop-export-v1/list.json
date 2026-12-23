@@ -1,0 +1,34 @@
+{
+  "request": {
+    "method": "ability_access.list",
+    "params": {
+      "agent_id": "fixture-alfonso"
+    }
+  },
+  "turned_off": {
+    "ability": "@cortexkit/ability-photoshop-export",
+    "acts": true,
+    "durable": false,
+    "namespace": "photoshop_export",
+    "operations": [
+      "documents",
+      "export"
+    ],
+    "state": "none",
+    "title": "Photoshop export",
+    "version": "1.0.0"
+  },
+  "turned_on": {
+    "ability": "@cortexkit/ability-photoshop-export",
+    "acts": true,
+    "durable": false,
+    "namespace": "photoshop_export",
+    "operations": [
+      "documents",
+      "export"
+    ],
+    "state": "granted",
+    "title": "Photoshop export",
+    "version": "1.0.0"
+  }
+}
