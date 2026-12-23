@@ -23,15 +23,15 @@ if [[ ${1:-} == --readers-bound || ${1:-} == --app-commands-bound ]]; then
   echo no; printf '%s\n' "$RELEASE_SUCCESS_MARKER"; exit
 fi
 if [[ $# == 3 && $1 == --check-format-floor ]]; then
-  [[ -z ${FORMAT_VERSIONS_BIN+x} && $3 == /*/data ]]
+  [[ -z ${FORMAT_VERSIONS_BIN+x} && $3 == /*/data ]] || exit 1
   printf '{"supported":{"fixture":1},"floor_paths":{"fixture":"%s/format-floor.json"}}\n' "$3" |
     bash scripts/lib/format-floor-gate.sh "$2"
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit
 fi
 if [[ $# == 0 ]]; then exit; fi
-[[ $# == 2 || ($# == 4 && $3 == --review-copy-driver) ]]
-[[ $1 == --output-dir && -d $2 && -z ${CEREBELLUM_REVIEW_COPY_DRIVER+x} ]]
+[[ $# == 2 || ($# == 4 && $3 == --review-copy-driver) ]] || exit 1
+[[ $1 == --output-dir && -d $2 && -z ${CEREBELLUM_REVIEW_COPY_DRIVER+x} ]] || exit 1
 printf 'review copy driver argument: %s\n' "${4-none}"
 for binary in ck-cerebellum ck-cerebellum-native-host; do
   printf '#!/bin/sh\n# fresh release output for %s\n' "$binary" > "$2/$binary"

@@ -1,6 +1,7 @@
 //! Every file lives in a folder of its own, and Agents and Projects is a script
 //! of its recorded replies.
 
+mod ended;
 mod formats;
 mod replies;
 
@@ -122,10 +123,13 @@ impl Home {
             },
         )
         .unwrap();
+        planes.deleted_fonsos = Arc::new(Ended::open(journal.join(ENDED_FILE)));
+        let ended = || planes.deleted_fonsos.agents();
         let grants = AgentGrants::open_filesystem(
             FilesystemAgentGrantStorage::new(journal.join("agent-grants.json")),
             Some(MACHINE.into()),
         )
+        .with_ended_agents(ended())
         .with_plane_clock(&planes);
         let mut management = ManagementPlane::with_profile_lifecycle(
             Arc::new(PlatformResolver::new()),
@@ -133,12 +137,13 @@ impl Home {
         )
         .with_isolated_storage(true)
         .with_agent_grants(Arc::new(grants));
-        management.ability_grants = Some(Arc::new(AbilityGrants::at_data_home(
-            &self.0.join("abilities"),
-            Some(MACHINE.into()),
-        )));
+        management.ability_grants = Some(Arc::new(
+            AbilityGrants::at_data_home(&self.0.join("abilities"), Some(MACHINE.into()))
+                .with_ended_agents(ended()),
+        ));
         management.email_rules =
-            email_rules::Store::isolated_disk(journal.join("email-rules.json"));
+            email_rules::Store::isolated_disk(journal.join("email-rules.json"))
+                .with_ended_agents(ended());
         planes.management = Arc::new(management);
         planes.signed_in = Arc::new(SignedInDomains::open(
             self.0.join("browser/signed-in-domains.json"),
@@ -163,14 +168,16 @@ impl Home {
         files
     }
 
-    /// The names of the files in which the Fonso has something.
+    /// The names of the files in which the Fonso has something. The file that
+    /// remembers deleted Fonsos names them on purpose and doesn't count.
     fn files_naming(&self, agent: &str) -> Vec<String> {
         self.files()
             .into_iter()
-            .filter(|(_, bytes)| {
-                bytes
-                    .windows(agent.len())
-                    .any(|text| text == agent.as_bytes())
+            .filter(|(path, bytes)| {
+                !path.ends_with(ENDED_FILE)
+                    && bytes
+                        .windows(agent.len())
+                        .any(|text| text == agent.as_bytes())
             })
             .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect()
@@ -199,6 +206,9 @@ impl Home {
         }
         let mut found = Vec::new();
         for (path, bytes) in self.files() {
+            if path.ends_with(ENDED_FILE) {
+                continue;
+            }
             if path
                 .extension()
                 .is_some_and(|extension| extension == "json")
@@ -427,7 +437,7 @@ async fn fonso_that_is_not_plainly_gone_loses_nothing() {
         assert_eq!(home.files(), before, "list: {case}");
     }
     assert_eq!(journal_rows(&planes).await, Vec::<Value>::new());
-    assert!(planes.deleted_fonsos.state().agents.is_empty());
+    assert!(!planes.deleted_fonsos.has_ended(GONE));
 }
 
 #[tokio::test(start_paused = true)]
@@ -447,15 +457,19 @@ async fn list_that_breaks_off_is_used_as_far_as_it_came() {
     }
 }
 
+/// Without the person's data nothing is saved, but a session that outlives its
+/// Fonso is still told no in this run.
 #[tokio::test]
-async fn nothing_is_asked_when_no_file_names_a_fonso() {
+async fn deleted_fonso_is_known_although_no_file_names_one() {
+    let planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
     let entorhinal = Entorhinal::with_gone(false);
-    sweep(
-        &crate::isolated_test_planes(&Arc::new(HealthState::new())),
-        &entorhinal,
-    )
-    .await;
-    assert_eq!(entorhinal.routes(), (0, 0));
+    for _ in 0..2 {
+        sweep(&planes, &entorhinal).await;
+        assert!(planes.deleted_fonsos.has_ended(GONE));
+        assert!(!planes.deleted_fonsos.has_ended(OTHER));
+    }
+    assert_eq!(entorhinal.count("agent.list"), 2);
+    assert_eq!(entorhinal.count("agent.resolve"), 1);
 }
 
 #[tokio::test]
@@ -489,10 +503,13 @@ async fn browser_that_cannot_be_closed_keeps_its_profile_until_a_later_start() {
         journal_rows(&planes).await,
         [gone_row(permissions_removed())]
     );
+    assert!(health_says_browser_left(&planes));
 
     locks.release_exact(&claim).unwrap();
     let planes = home.start();
+    assert!(!health_says_browser_left(&planes));
     sweep(&planes, &entorhinal).await;
+    assert!(!health_says_browser_left(&planes));
     assert_eq!(home.files_naming(GONE), Vec::<String>::new());
     assert_eq!(home.all_of(OTHER), others);
     assert_eq!(
@@ -501,6 +518,56 @@ async fn browser_that_cannot_be_closed_keeps_its_profile_until_a_later_start() {
             json!({"browser_profiles": 1, "signed_in_profiles": 1})
         )]
     );
+}
+
+fn health_says_browser_left(planes: &Planes) -> bool {
+    let report = crate::control::health_report(&HealthState::new(), &planes.routes, Some(planes));
+    let subc_protocol::session::ModuleControlResponse::HealthCheck { status, detail, .. } = report
+    else {
+        panic!("not a health report")
+    };
+    let said = detail.is_some_and(|detail| {
+        assert!(!detail.contains(GONE), "{detail}");
+        detail.contains(BROWSER_LEFT_MESSAGE)
+    });
+    assert!(!said || status == subc_protocol::session::HealthStatus::Degraded);
+    said
+}
+
+/// The module was killed while it held the profile, for a launch that started
+/// nothing or for the deletion itself.
+#[tokio::test]
+async fn holder_that_died_does_not_keep_the_browser() {
+    let home = Home::new().await;
+    let others = home.all_of(OTHER);
+    let mut dead = crate::profile_custody::current_supervisor_generation().unwrap();
+    dead.start_time -= 1;
+    let root = home.0.join("browser");
+    let custody = root.join(".ck-browser-profile-custody");
+    // Makes the custody folder as production does.
+    drop(ProfileCustodyLocks::open_filesystem(&root).unwrap());
+    let mut locks = ProfileCustodyLocks::open(
+        &root,
+        dead,
+        crate::profile_custody::FilesystemProfileCustodyJournal::open(&custody).unwrap(),
+        crate::profile_custody::KernelSupervisorLiveness,
+    )
+    .unwrap();
+    let holder = locks.mint_holder().unwrap();
+    let ProfileCustodyAcquisition::Acquired(_) = locks
+        .acquire(ProfileCustodyKey::durable(GONE), holder)
+        .unwrap()
+    else {
+        panic!("the profile was already held")
+    };
+    drop(locks);
+    let planes = home.start();
+
+    sweep(&planes, &Entorhinal::with_gone(false)).await;
+
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    assert_eq!(home.all_of(OTHER), others);
+    assert!(!health_says_browser_left(&planes));
 }
 
 #[tokio::test]
@@ -518,6 +585,7 @@ async fn permission_file_that_cannot_be_read_is_left_alone_and_the_browser_waits
     let mut removed = permissions_removed();
     removed.as_object_mut().unwrap().remove("email_rules");
     assert_eq!(journal_rows(&planes).await, [gone_row(removed)]);
+    assert!(health_says_browser_left(&planes));
 
     fs::write(&rules, saved).unwrap();
     sweep(&home.start(), &entorhinal).await;

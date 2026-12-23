@@ -295,7 +295,7 @@ pub struct AgentGrants {
     /// The files from before `agent-grants.json`, beside it.
     legacy: Option<LegacyGrantStores>,
     /// Agents that no longer exist. Taken after `state`; no row is added for them.
-    ended: Mutex<BTreeSet<String>>,
+    ended: crate::deleted_fonso::EndedAgents,
 }
 
 type LiveGrant = (AgentGrant, Option<Arc<WebsiteDeadline>>);
@@ -327,7 +327,7 @@ impl AgentGrants {
             active: Mutex::new(Vec::new()),
             revoke_drain: Default::default(),
             legacy: None,
-            ended: Mutex::default(),
+            ended: Default::default(),
         }
     }
 
@@ -348,6 +348,12 @@ impl AgentGrants {
         grants.app_approval_exceptions = Mutex::new(exceptions);
         grants.legacy = Some(legacy);
         grants
+    }
+
+    /// Save nothing for the agents in this set, which the caller can add to.
+    pub(crate) fn with_ended_agents(mut self, ended: crate::deleted_fonso::EndedAgents) -> Self {
+        self.ended = ended;
+        self
     }
 
     pub fn store_error(&self) -> Option<AgentGrantStoreError> {

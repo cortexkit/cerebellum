@@ -219,12 +219,18 @@ impl Planes {
         // A synthetic machine identity keeps isolated answers recordable
         // without reading the operator's identity or grant stores.
         let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());
+        // Every store knows the deleted Fonsos before the first call can come.
+        let deleted_fonsos = Arc::new(match journal {
+            JournalPersistence::Durable => deleted_fonso::Ended::production(),
+            JournalPersistence::Isolated => deleted_fonso::Ended::default(),
+        });
         let (computer_grants, agent_grants) = match journal {
             JournalPersistence::Durable => {
                 let machine_uuid = computer_grants::this_machine_uuid();
                 let grants = Arc::new(
                     agent_grants::AgentGrants::open_durable(machine_uuid.clone())
                         .unwrap_or_else(agent_grants::AgentGrants::unavailable)
+                        .with_ended_agents(deleted_fonsos.agents())
                         .with_lease_clock(lease_clock.clone()),
                 );
                 grants.note_durable_store_health();
@@ -240,6 +246,7 @@ impl Planes {
                 Arc::new(computer_grants::ComputerGrants::in_memory()),
                 Some(Arc::new(
                     agent_grants::AgentGrants::in_memory(Some("isolated-plane".into()))
+                        .with_ended_agents(deleted_fonsos.agents())
                         .with_lease_clock(lease_clock.clone()),
                 )),
             ),
@@ -262,10 +269,11 @@ impl Planes {
         .with_standing_browser_grants(standing)
         .with_signed_in_domains(Arc::clone(&signed_in));
         if journal.is_durable() {
-            management.email_rules = crate::email_rules::Store::production();
+            management.email_rules =
+                crate::email_rules::Store::production().with_ended_agents(deleted_fonsos.agents());
             management.ability_grants = crate::ability_grants::AbilityGrants::production()
                 .ok()
-                .map(Arc::new);
+                .map(|grants| Arc::new(grants.with_ended_agents(deleted_fonsos.agents())));
         }
         let management = Arc::new(match agent_grants {
             Some(grants) => management.with_agent_grants(grants),
@@ -371,7 +379,7 @@ impl Planes {
         let planes = Self {
             health,
             catalog: None,
-            deleted_fonsos: Arc::default(),
+            deleted_fonsos,
             permission_setup: Arc::default(),
             agent_data: Arc::new(match journal {
                 JournalPersistence::Durable => crate::agent_data::Participant::production(),

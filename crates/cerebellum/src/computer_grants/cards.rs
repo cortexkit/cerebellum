@@ -3,7 +3,9 @@
 use super::*;
 use crate::agent_grants::{GrantHolder, GrantSubject};
 use crate::consent_card::{ConsentOption, Fact};
-use cerebellum_ability::label::{clean_app_identifier, clean_publisher};
+use cerebellum_ability::label::{
+    clean_app_description, clean_app_identifier, clean_publisher, MAX_APP_IDENTIFIER_BYTES,
+};
 
 /// What an app's card says about it that the app can't choose for itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -11,7 +13,9 @@ pub struct AppProvenance {
     /// Who published the app, taken from a verified signature or package
     /// record only. `None` is shown as unknown.
     pub publisher: Option<String>,
-    /// Which program it is. `None` shows the identity the grant is kept under.
+    /// Which program it is, as a line that the card can show unchanged, such as
+    /// one from [`clean_app_identifier`]. `None` shows the identity the grant is
+    /// kept under.
     pub identifier: Option<String>,
 }
 
@@ -30,7 +34,16 @@ impl AppProvenance {
         let app = self
             .identifier
             .as_deref()
-            .and_then(clean_app_identifier)
+            .and_then(|line| {
+                // Cleaning a finished line again would take its digest for text.
+                let finished = line.len() <= MAX_APP_IDENTIFIER_BYTES
+                    && clean_app_description(line).as_deref() == Some(line);
+                if finished {
+                    Some(line.to_owned())
+                } else {
+                    clean_app_identifier(line)
+                }
+            })
             .or_else(|| clean_app_identifier(identity))
             .unwrap_or_else(|| "unknown".into());
         [Fact::new("Publisher", publisher), Fact::new("App", app)]

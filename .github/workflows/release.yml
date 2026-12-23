@@ -754,17 +754,17 @@ jobs:
           rehearsal_keys='{}'
           for dir in platform-assets/*; do
             platform=${dir#"platform-assets/platform-$GITHUB_RUN_ATTEMPT-"}
-            [[ -d "$dir" && "$platform" != "$dir" ]]
+            [[ -d "$dir" && "$platform" != "$dir" ]] || exit 1
             for item in "$dir"/*; do
               name=${item##*/}
-              [[ -f "$item" && ! -L "$item" && ! -e "candidate/assets/$name" ]]
+              [[ -f "$item" && ! -L "$item" && ! -e "candidate/assets/$name" ]] || exit 1
               if [[ "$name" == bridge-rehearsal-keys.json && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
                 keys=$(jq -ce 'select(keys == ["key_list", "root"] and all(.[]; type == "string"))' "$item")
                 jq -e --arg os "${platform%%-*}" 'has($os)' <<< "$OPEN_PLATFORMS" >/dev/null
                 rehearsal_keys=$(jq -c --arg platform "$platform" --argjson keys "$keys" '.[$platform] = $keys' <<< "$rehearsal_keys")
                 continue
               fi
-              [[ "$name" == *-"$platform".zip || "$name" == *-"$platform".zip.sha256 ]]
+              [[ "$name" == *-"$platform".zip || "$name" == *-"$platform".zip.sha256 ]] || exit 1
               mv -- "$item" "candidate/assets/$name"
             done
           done
@@ -808,7 +808,10 @@ jobs:
   publish:
     name: Verify draft and publish release
     needs: [gate, verify, preflight, build]
-    if: github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}'
+    # Without a Linux or Windows bridge key the signing-preflight job above
+    # `build` is skipped, and a skipped ancestor skips every job below it unless
+    # the job tests its own needs.
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.verify.result == 'success' && needs.preflight.result == 'success' && needs.build.result == 'success' && github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -856,7 +859,7 @@ jobs:
           bash cerebellum/scripts/release/verify-assets.sh --module-page assets cerebellum/docs/module/cerebellum.md
           bash cerebellum/scripts/release/verify-assets.sh assets manifest/release-manifest.json
           # The tag may have moved since this commit was tested.
-          [[ $(bash cerebellum/scripts/release/verify-assets.sh --tag-revision "$GITHUB_REF_NAME") == "$RELEASE_COMMIT" ]]
+          [[ $(bash cerebellum/scripts/release/verify-assets.sh --tag-revision "$GITHUB_REF_NAME") == "$RELEASE_COMMIT" ]] || exit 1
           gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" \
             --draft --verify-tag --title "$TITLE" --notes-file "$TEXT_FILE"
 
@@ -873,5 +876,5 @@ jobs:
           for asset in assets/*; do
             cmp "$asset" "draft-assets/${asset##*/}"
           done
-          [[ $(bash cerebellum/scripts/release/verify-assets.sh --tag-revision "$GITHUB_REF_NAME") == "$RELEASE_COMMIT" ]]
+          [[ $(bash cerebellum/scripts/release/verify-assets.sh --tag-revision "$GITHUB_REF_NAME") == "$RELEASE_COMMIT" ]] || exit 1
           gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest

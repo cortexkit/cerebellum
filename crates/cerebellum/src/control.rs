@@ -526,6 +526,9 @@ pub(super) fn health_report(
         if cfg!(app_commands_reviewed) && planes.management.email_rules.leftovers.left_behind() {
             degrade_health(&mut report, crate::mail_leftovers::HEALTH_MESSAGE);
         }
+        if planes.deleted_fonsos.has_browser_left() {
+            degrade_health(&mut report, crate::deleted_fonso::BROWSER_LEFT_MESSAGE);
+        }
     }
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),

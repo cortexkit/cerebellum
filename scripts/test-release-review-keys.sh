@@ -241,9 +241,9 @@ mkdir "$scratch/format-cargo"
 set -euo pipefail
 if [[ $1 == -vV ]]; then exec "$real_cargo" "$@"; fi
 [[ $# == 9 && $1 == build && $2 == --quiet && $3 == --locked && $4 == --target-dir &&
-   $6 == -p && $7 == cerebellum && $8 == --example && $9 == format_versions ]]
-[[ $5 == "${CARGO_HOME%/*}/target" && $CARGO_BUILD_BUILD_DIR == "$5" && ! -e $5 ]]
-[[ -z ${CARGO_TARGET_DIR+x} && -z ${XDG_DATA_HOME+x} && -z ${FORMAT_VERSIONS_BIN+x} ]]
+   $6 == -p && $7 == cerebellum && $8 == --example && $9 == format_versions ]] || exit 1
+[[ $5 == "${CARGO_HOME%/*}/target" && $CARGO_BUILD_BUILD_DIR == "$5" && ! -e $5 ]] || exit 1
+[[ -z ${CARGO_TARGET_DIR+x} && -z ${XDG_DATA_HOME+x} && -z ${FORMAT_VERSIONS_BIN+x} ]] || exit 1
 example="$5/debug/examples/format_versions"
 mkdir -p "${example%/*}"
 cat > "$example" <<'EXAMPLE'
@@ -435,7 +435,7 @@ if [[ $1 == run && ${10-} == what_ships ]]; then
   exit 0
 fi
 [[ $# == 9 && $1 == build && $2 == --release && $3 == --locked &&
-   $4 == --target-dir && $6 == -p && $8 == --bin ]]
+   $4 == --target-dir && $6 == -p && $8 == --bin ]] || exit 1
 printf 'release-build-env %s %s %s %s\n' "$7" \
   "${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION-<unset>}" \

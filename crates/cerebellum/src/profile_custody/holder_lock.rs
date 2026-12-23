@@ -827,6 +827,26 @@ where
         })
     }
 
+    /// Acquire, and take over the lock of a holder that died when `at_rest` says
+    /// that the registry's record of this profile names no browser.
+    ///
+    /// The launch journal isn't needed for that. A launch attaches its browser
+    /// to the record before it writes its intent and before it starts anything,
+    /// and lets go of the record only after the browser was proven gone. So a
+    /// dead holder of a profile at rest has left no browser behind.
+    #[cfg(windows)]
+    pub(crate) fn acquire_windows_at_rest(
+        &mut self,
+        key: ProfileCustodyKey,
+        holder_id: HolderId,
+        at_rest: impl FnOnce() -> bool,
+    ) -> Result<ProfileCustodyAcquisition, ProfileCustodyLockError> {
+        self.acquire_with_probe(key, holder_id, |_, still_gone| {
+            Ok((at_rest() && still_gone())
+                .then_some(crate::browser_launch::WindowsRecoveryBasis::NoIntentHolderGone))
+        })
+    }
+
     #[cfg(all(windows, windows_agent_browser_reviewed))]
     pub(crate) fn acquire_windows_recovering(
         &mut self,
