@@ -186,7 +186,9 @@ pub trait TargetResolver: Send + Sync {
         ) {
             Ok(())
         } else {
-            Err(crate::computer_capability::windows_identity::unreadable())
+            Err(crate::computer_capability::windows_identity::unreadable(
+                "the app is no longer the expected process",
+            ))
         }
     }
 
@@ -580,7 +582,9 @@ impl TargetResolver for PlatformResolver {
     #[cfg(windows)]
     fn prove_exact_process(&self, expected: &ProcessGrant) -> Result<(), Value> {
         if !Self::HAS_APP_IDENTITY_READER {
-            return Err(crate::computer_capability::windows_identity::unreadable());
+            return Err(crate::computer_capability::windows_identity::unreadable(
+                "this build has no reader for app identities",
+            ));
         }
         crate::computer_capability::windows_identity::prove_exact_process(expected)
     }
@@ -1426,7 +1430,9 @@ impl ManagementPlane {
         #[cfg(windows)]
         if exact.is_some() && !admission.is_process_bound() {
             return Err(AppRefusal::Resolution(
-                crate::computer_capability::windows_identity::unreadable(),
+                crate::computer_capability::windows_identity::unreadable(
+                    "the approval isn't bound to this process",
+                ),
             ));
         }
         let grant = if admission.waited {

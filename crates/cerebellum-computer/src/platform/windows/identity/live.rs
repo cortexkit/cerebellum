@@ -954,65 +954,22 @@ fn read_inventory(
     } else {
         Recheck::AtEnd
     });
-    let mut windows = BTreeMap::<u32, Vec<WindowIdentityFacts>>::new();
-    let numbers = read_fact(desk_step!(
-        "running.EnumDesktopWindows",
-        desktop_window_numbers()
-    ))?;
+    let list = || {
+        read_fact(desk_step!(
+            "running.EnumDesktopWindows",
+            desktop_window_numbers()
+        ))
+    };
+    // The trace checks every owner's package, which takes much longer than
+    // reading the windows. It gets a list of its own, because windows close
+    // while it runs.
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     if exact_pid.is_none() {
-        package::trace_window_owners(&numbers, deadline);
+        package::trace_window_owners(&list()?, deadline);
     }
-    for number in numbers {
-        remaining(deadline)?;
-        let root = desk_step!(
-            "running.window_identity_facts",
-            window_root(
-                exact_pid,
-                || window_owner(number),
-                || window_identity_facts(number)
-            )
-        );
-        let root = match root {
-            Ok(Some(root)) => root,
-            Ok(None) => continue,
-            Err(_) => {
-                inventory.unattributed_windows += 1;
-                #[cfg(all(feature = "desk-probe", debug_assertions))]
-                if let Ok((pid, _)) = window_owner(number) {
-                    trace_unreadable_owner(pid, None, "window facts unreadable");
-                }
-                continue;
-            }
-        };
-        match desk_step!("running.eligible_state", eligible_state(&root)) {
-            Ok(Some(_)) => (),
-            Ok(None) => continue,
-            Err(_) => {
-                inventory.unattributed_windows += 1;
-                #[cfg(all(feature = "desk-probe", debug_assertions))]
-                trace_unreadable_owner(root.pid, None, "window eligibility unreadable");
-                continue;
-            }
-        }
-        let Ok(pid) = desk_step!("running.frame_target_pid", listed_frame_target_pid(&root)) else {
-            // An exact read looks only for the target's windows: a host frame
-            // whose content cannot be attributed is not provably the target's.
-            if exact_pid.is_some_and(|exact| exact != root.pid)
-                && root.class == packaged::FRAME_CLASS
-            {
-                continue;
-            }
-            inventory.unattributed_windows += 1;
-            #[cfg(all(feature = "desk-probe", debug_assertions))]
-            trace_unreadable_owner(root.pid, None, "frame owner unproven");
-            continue;
-        };
-        if exact_pid.is_some_and(|exact| exact != pid) {
-            continue;
-        }
-        windows.entry(pid).or_default().push(root);
-    }
+    let windows;
+    (windows, inventory.unattributed_windows) =
+        attributed_windows(deadline, list, |number| attribute_window(number, exact_pid))?;
     let foreground = if let Some(list) = listing {
         *list.lock().map_err(|_| IdentityError::ReadingUnavailable)? = Some(Vec::new());
         cerebellum_windows::foreground_window_number()
@@ -1127,7 +1084,117 @@ fn read_inventory(
         logon.finish(ConsoleLogon::recheck)
     )?;
     remaining(deadline)?;
+    if inventory.unattributed_windows > 0 {
+        desk_note!(
+            "running.inventory",
+            "incomplete: unattributed_windows={}",
+            inventory.unattributed_windows
+        );
+    }
     Ok(inventory)
+}
+
+/// How many times one inventory takes the list of windows, at most. A window
+/// that closes before it is read leaves its list unusable as evidence.
+const WINDOW_LISTS: usize = 3;
+
+/// `GetLastError` for a window number that names no window.
+const ERROR_INVALID_WINDOW_HANDLE: i32 = 1400;
+
+/// What one number in a list of windows turned out to be.
+enum ListedWindow {
+    /// Not a window an app can be used through, or not the wanted process's.
+    Ignored,
+    Shown(u32, WindowIdentityFacts),
+    Unattributed,
+    /// The window no longer exists.
+    Closed,
+}
+
+/// The windows of one list, by the process that each one shows, and how many
+/// of them couldn't be attributed to a process.
+///
+/// Any window can close between the list and its reading: a tooltip or a hidden
+/// helper window of an unrelated program does so all the time. Its owner may
+/// have opened another window that this list doesn't have, so the closed window
+/// isn't skipped. The whole list is taken again, and only a list whose every
+/// window was attributed counts as complete.
+fn attributed_windows(
+    deadline: Instant,
+    mut list: impl FnMut() -> Result<Vec<u32>, IdentityError>,
+    mut attribute: impl FnMut(u32) -> ListedWindow,
+) -> Result<(BTreeMap<u32, Vec<WindowIdentityFacts>>, usize), IdentityError> {
+    let mut lists = 0;
+    loop {
+        lists += 1;
+        let mut windows = BTreeMap::<_, Vec<_>>::new();
+        let mut unattributed = 0;
+        let mut closed = 0;
+        for number in list()? {
+            remaining(deadline)?;
+            match attribute(number) {
+                ListedWindow::Ignored => (),
+                ListedWindow::Shown(pid, root) => windows.entry(pid).or_default().push(root),
+                ListedWindow::Unattributed => unattributed += 1,
+                ListedWindow::Closed => closed += 1,
+            }
+        }
+        if closed == 0 || lists == WINDOW_LISTS {
+            return Ok((windows, unattributed + closed));
+        }
+        desk_note!(
+            "running.window_list",
+            "list {lists} of at most {WINDOW_LISTS}: {closed} windows closed before they were read; taking the list again"
+        );
+    }
+}
+
+fn attribute_window(number: u32, exact_pid: Option<u32>) -> ListedWindow {
+    let unread = |_pid: Option<u32>, _cause: &'static str| {
+        if window_owner(number)
+            .is_err_and(|error| error.raw_os_error() == Some(ERROR_INVALID_WINDOW_HANDLE))
+        {
+            return ListedWindow::Closed;
+        }
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        match _pid.or_else(|| window_owner(number).ok().map(|(pid, _)| pid)) {
+            Some(pid) => trace_unreadable_owner(pid, None, _cause),
+            None => desk_note!(
+                "running.unreadable_owner",
+                "hwnd={number} pid=unreadable cause={_cause:?}"
+            ),
+        }
+        ListedWindow::Unattributed
+    };
+    let root = match desk_step!(
+        "running.window_identity_facts",
+        window_root(
+            exact_pid,
+            || window_owner(number),
+            || window_identity_facts(number)
+        )
+    ) {
+        Ok(Some(root)) => root,
+        Ok(None) => return ListedWindow::Ignored,
+        Err(_) => return unread(None, "window facts unreadable"),
+    };
+    match desk_step!("running.eligible_state", eligible_state(&root)) {
+        Ok(Some(_)) => (),
+        Ok(None) => return ListedWindow::Ignored,
+        Err(_) => return unread(Some(root.pid), "window eligibility unreadable"),
+    }
+    let Ok(pid) = desk_step!("running.frame_target_pid", listed_frame_target_pid(&root)) else {
+        // An exact read looks only for the target's windows: a host frame
+        // whose content cannot be attributed is not provably the target's.
+        if exact_pid.is_some_and(|exact| exact != root.pid) && root.class == packaged::FRAME_CLASS {
+            return ListedWindow::Ignored;
+        }
+        return unread(Some(root.pid), "frame owner unproven");
+    };
+    if exact_pid.is_some_and(|exact| exact != pid) {
+        return ListedWindow::Ignored;
+    }
+    ListedWindow::Shown(pid, root)
 }
 
 /// The window is still the same top-level window, and still shows content
@@ -1424,6 +1491,74 @@ mod tests {
 
     fn unreadable_window() -> std::io::Result<WindowIdentityFacts> {
         Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn listed(number: u32, pid: u32) -> ListedWindow {
+        ListedWindow::Shown(
+            pid,
+            WindowIdentityFacts {
+                number,
+                pid,
+                tid: 1,
+                class: "Fixture".into(),
+                title: String::new(),
+                visible_style: true,
+            },
+        )
+    }
+
+    #[test]
+    fn windows_identity_list_is_taken_again_when_a_window_closes_before_it_is_read() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut lists = [vec![10, 11], vec![10, 12]].into_iter();
+        let (windows, unattributed) = attributed_windows(
+            deadline,
+            || Ok(lists.next().expect("the second list was complete")),
+            |number| match number {
+                10 => listed(10, 100),
+                // The closed window's program had another one by the second list.
+                11 => ListedWindow::Closed,
+                _ => listed(12, 101),
+            },
+        )
+        .unwrap();
+        assert_eq!(unattributed, 0);
+        assert_eq!(windows.into_keys().collect::<Vec<_>>(), [100, 101]);
+    }
+
+    #[test]
+    fn windows_identity_list_stays_incomplete_while_windows_keep_closing_or_unread() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for (attributed, expected_lists) in [
+            (
+                (|| ListedWindow::Closed) as fn() -> ListedWindow,
+                WINDOW_LISTS,
+            ),
+            (|| ListedWindow::Unattributed, 1),
+        ] {
+            let mut lists = 0;
+            let (_, unattributed) = attributed_windows(
+                deadline,
+                || {
+                    lists += 1;
+                    Ok(vec![10, 11])
+                },
+                |number| match number {
+                    10 => listed(10, 100),
+                    _ => attributed(),
+                },
+            )
+            .unwrap();
+            assert_eq!(unattributed, 1, "the list must not count as complete");
+            assert_eq!(lists, expected_lists);
+        }
+    }
+
+    #[test]
+    fn windows_identity_list_tells_a_closed_window_from_an_unread_one() {
+        // Zero never names a window.
+        assert!(matches!(attribute_window(0, None), ListedWindow::Closed));
+        assert!(matches!(attribute_window(0, Some(1)), ListedWindow::Closed));
     }
 
     #[test]
