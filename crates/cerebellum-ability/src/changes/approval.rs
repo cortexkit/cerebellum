@@ -321,6 +321,15 @@ fn operation_allows_standing(operation: Operation) -> bool {
 }
 
 impl Pending {
+    /// The version of the standing rule that allows this change. `None` for a
+    /// change that needs an answer.
+    pub fn rule_version(&self) -> Option<RuleVersion> {
+        match &self.mode {
+            Mode::Standing { rule_version, .. } => Some(*rule_version),
+            Mode::Prompted(_) => None,
+        }
+    }
+
     /// Finalizes a prompted decision against the answer for this exact attempt.
     /// Always is never downgraded to Once.
     pub fn finalize_answer(
@@ -559,6 +568,7 @@ mod tests {
             panic!("expected a prompt, got {decision:?}");
         };
         assert_eq!(always_offerable, expected_always_offerable);
+        assert!(pending.rule_version().is_none());
         pending
     }
 
@@ -637,6 +647,7 @@ mod tests {
             RuleLookup::Readable(&rows),
             attempt(),
         ));
+        assert!(pending.rule_version() == Some(RuleVersion(23)));
         let outcome = pending.finalize_standing(
             &candidate,
             &facts,

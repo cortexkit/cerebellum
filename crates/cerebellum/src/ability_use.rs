@@ -3,6 +3,8 @@
 #[cfg(any(test, organizer_changes_reviewed))]
 mod change_replay;
 pub(crate) mod host_command;
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) mod organizer;
 #[cfg(test)]
 mod tests;
 mod values;
@@ -209,7 +211,7 @@ pub(super) async fn handle(
             )
             .await
     };
-    let suppress = if audit.command.is_some() {
+    let suppress = if audit.host_work() {
         call.gate.has_chosen()
     } else {
         call.gate.gate.stopped()
@@ -244,7 +246,7 @@ pub(super) async fn handle(
         .grant
         .take()
         .filter(|grant| !refused || !reconcile::builtin(&grant.ability));
-    let key = if audit.command.is_some() {
+    let key = if audit.host_work() {
         call.ingress.key.map(str::to_owned)
     } else {
         crate::call_context::current_call_key()
@@ -416,6 +418,11 @@ impl Call<'_> {
         let selected = resolved.selected();
         audit.resolved(package);
         let manifest = package.manifest();
+        #[cfg(any(test, organizer_changes_reviewed))]
+        if organizer::serves(self.planes, package, request.action) {
+            let done = Box::pin(organizer::invoke(self, package, request.action, audit));
+            return Ok(name_reply(done.await?, package, request.action));
+        }
         let operation = operations(package)
             .iter()
             .find(|op| op["name"] == request.action)
@@ -427,31 +434,13 @@ impl Call<'_> {
             .as_str()
             .expect("validated operation name");
         audit.operation = Some(action.to_owned());
-        #[cfg(organizer_changes_reviewed)]
-        if operation["changes"] == true {
-            // Until the organizer flow can authorize a write, stop here rather
-            // than treating a change as a read or soliciting a read grant.
-            return Err(refusal(if self.ingress.key.is_none() {
-                "call_key_required"
-            } else {
-                "changes_unavailable"
-            }));
-        }
         let command = package
             .commands()
             .iter()
             .find(|command| command.operation() == action);
         let prepared = if let Some(command) = command {
             audit.command = Some(command.command());
-            self.gate.note_host_command();
-            if let Some(point) = self.ingress.commit_point {
-                point.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            let original = self
-                .ingress
-                .original
-                .filter(|_| self.arbitrated)
-                .ok_or_else(|| refusal("internal_error"))?;
+            let original = self.begin_host_work()?;
             values::prepare_host_command(command, original, self.ingress.key, self.deadline)?
         } else {
             values::prepare(package, operation, request.input, self.deadline)?
@@ -494,18 +483,35 @@ impl Call<'_> {
                 audit.setup_feature = Some(call.setup_feature());
             }
         }
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let reads = organizer::reads::Reads::begin(&self.planes.management, &self.gate, &row);
         let result = Box::pin(self.invoke(prepared, operation, selected, &guard, audit)).await?;
         if command.is_none() {
             values::check_output(package, action, &result, self.deadline)?;
+            #[cfg(any(test, organizer_changes_reviewed))]
+            if let Some(reads) = reads {
+                reads.record_reply(&result);
+            }
             return Ok(
                 json!({"ability": version.ability, "version": manifest["version"], "action": action, "result": result}),
             );
         }
-        let mut reply = result;
-        reply["ability"] = json!(version.ability);
-        reply["version"] = manifest["version"].clone();
-        reply["action"] = json!(action);
-        Ok(reply)
+        Ok(name_reply(result, package, action))
+    }
+
+    /// Mark the call as work the host does itself. Such work records the moment
+    /// just before it changes anything, so without that record the call is
+    /// known to have changed nothing. Returns the request's original bytes,
+    /// which still show a repeated member that parsing would hide.
+    fn begin_host_work(&self) -> Result<&[u8], Failure> {
+        self.gate.note_host_command();
+        if let Some(point) = self.ingress.commit_point {
+            point.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.ingress
+            .original
+            .filter(|_| self.arbitrated)
+            .ok_or_else(|| refusal("internal_error"))
     }
 
     fn unknown_ability(
@@ -730,6 +736,15 @@ fn desk_failure(ending: Ending) -> Failure {
     }
 }
 
+/// Add what was called to the result of work the host did itself.
+fn name_reply(mut reply: Value, package: &Package, action: &str) -> Value {
+    let manifest = package.manifest();
+    reply["ability"] = manifest["name"].clone();
+    reply["version"] = manifest["version"].clone();
+    reply["action"] = json!(action);
+    reply
+}
+
 fn operations(package: &Package) -> &[Value] {
     package.manifest()["operations"]
         .as_array()
@@ -750,6 +765,9 @@ struct Audit {
     resolved: Option<Value>,
     operation: Option<String>,
     command: Option<AppCommand>,
+    /// The call is a change to Calendar, Reminders or Contacts.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    change: bool,
     worker_owns: bool,
     progress: Progress,
     /// Set once a covering grant is found and the ability is about to run.
@@ -767,6 +785,15 @@ fn audit_identity(facts: &AcceptedBindFacts) -> JournalIdentity {
 }
 
 impl Audit {
+    /// Whether the host does the work itself instead of only reading.
+    fn host_work(&self) -> bool {
+        #[cfg(any(test, organizer_changes_reviewed))]
+        if self.change {
+            return true;
+        }
+        self.command.is_some()
+    }
+
     fn resolved(&mut self, package: &Package) {
         self.resolved = Some(json!({
             "ability": package.manifest()["name"], "version": package.manifest()["version"],

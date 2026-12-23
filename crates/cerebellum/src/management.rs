@@ -539,10 +539,6 @@ pub struct ManagementPlane {
     pub(crate) abilities: crate::ability::AbilityPlane,
     pub(crate) ability_grants: Option<Arc<crate::ability_grants::AbilityGrants>>,
     #[cfg(any(test, organizer_changes_reviewed))]
-    #[allow(
-        dead_code,
-        reason = "Organizer settings and change calls will use the startup store"
-    )]
     pub(crate) ability_changes: Option<Arc<crate::ability_changes::store::Store>>,
     pub(crate) email_rules: crate::email_rules::Store,
     pub(crate) email_computer: OnceLock<crate::email_rules::ComputerReader>,

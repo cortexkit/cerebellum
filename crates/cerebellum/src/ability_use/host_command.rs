@@ -1,6 +1,10 @@
-//! Owns the guarded worker and audit lifetime for a host application command.
+//! Owns the guarded worker and audit lifetime for work the host does itself:
+//! an application command, or a change to Calendar, Reminders or Contacts.
 
-use std::sync::Arc;
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+};
 
 use cerebellum_ability::{app_command::CommandArgs, package::CheckedCommand};
 use serde_json::{json, Value};
@@ -67,6 +71,8 @@ pub(crate) enum Outcome {
     SendUncertain,
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     MailRefused(mail::Refusal),
+    #[cfg(any(test, organizer_changes_reviewed))]
+    ChangeRefused(super::organizer::replies::Refusal),
 }
 
 impl Outcome {
@@ -80,6 +86,8 @@ impl Outcome {
             Self::DraftUncertain | Self::SendUncertain => "uncertain",
             #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
             Self::MailRefused(refusal) => refusal.code,
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeRefused(refusal) => refusal.code(),
         }
     }
 
@@ -112,6 +120,8 @@ impl Outcome {
             ),
             #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
             Self::MailRefused(refusal) => (refusal.reply(), true),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            Self::ChangeRefused(refusal) => (refusal.reply(), true),
         };
         if !recorded {
             reply["recorded"] = json!(false);
@@ -148,10 +158,6 @@ pub(super) async fn invoke(
         return Err(refusal("ability_out_of_reach"));
     }
 
-    let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
-        guard.end("internal_error");
-        refusal("internal_error")
-    })?;
     #[cfg(any(test, app_commands_test_support))]
     let fixture = &call.planes.management.ability_access_fixture;
     #[cfg(test)]
@@ -167,6 +173,8 @@ pub(super) async fn invoke(
     let send = matches!(&args, CommandArgs::MailSend(_)).then(|| mail::SendServices::new(call));
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     let review_id = send.as_ref().map(|send| Arc::clone(&send.review_id));
+    #[cfg(not(any(mail_command_worker, all(test, app_commands_reviewed))))]
+    let review_id = None;
     let context = Context {
         key: call.ingress.key.map(str::to_owned),
         deadline: call.deadline,
@@ -190,6 +198,30 @@ pub(super) async fn invoke(
         #[cfg(all(test, app_commands_reviewed))]
         test_checks: Default::default(),
     };
+    run_worker(call, guard, audit, review_id, async move {
+        #[cfg(any(test, app_commands_test_support))]
+        if let Some(adapter) = adapter {
+            return adapter(context, args).await;
+        }
+        run_adapter(context, args).await
+    })
+    .await
+}
+
+/// Run `work` on a task of its own, which ends the guard and writes the audit
+/// row even if the call has already been answered. `review_id` is read once the
+/// work has ended.
+pub(super) async fn run_worker(
+    call: &Call<'_>,
+    guard: &Arc<InvocationGuard>,
+    audit: &mut Audit,
+    review_id: Option<Arc<OnceLock<String>>>,
+    work: impl Future<Output = Outcome> + Send + 'static,
+) -> Result<Value, Failure> {
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+        guard.end("internal_error");
+        refusal("internal_error")
+    })?;
     let browser = Arc::clone(&call.planes.browser);
     let identity = audit_identity(call.facts);
     let started = call.started;
@@ -198,6 +230,8 @@ pub(super) async fn invoke(
     // the join handle then leaves the worker responsible for ending and auditing.
     let handler_audit = Audit {
         command: audit.command,
+        #[cfg(any(test, organizer_changes_reviewed))]
+        change: audit.change,
         worker_owns: true,
         grant: audit.grant.clone(),
         ..Audit::default()
@@ -205,17 +239,10 @@ pub(super) async fn invoke(
     let worker_audit = std::mem::replace(audit, handler_audit);
     let reply = runtime
         .spawn(async move {
-            #[cfg(any(test, app_commands_test_support))]
-            let outcome = match adapter {
-                Some(adapter) => adapter(context, args).await,
-                None => run_adapter(context, args).await,
-            };
-            #[cfg(not(any(test, app_commands_test_support)))]
-            let outcome = run_adapter(context, args).await;
+            let outcome = work.await;
             guard.end(outcome.code());
             let worker_audit = Audit {
                 residual_message: outcome.residual_message(),
-                #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
                 review_id: review_id.and_then(|id| id.get().cloned()),
                 ..worker_audit
             };

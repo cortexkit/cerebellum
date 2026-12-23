@@ -26,10 +26,6 @@ impl KeptGrant {
     /// The grant and opt-in a change runs under. Bind it to the call record
     /// before the change is handed over: a stop can choose the reply while the
     /// change is still running. A refusal is repeated even if this is bound.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "The host flow for a change will bind it")
-    )]
     pub(crate) fn for_change(ability: String, stamp: Stamp, generation: GrantGeneration) -> Self {
         Self {
             ability,

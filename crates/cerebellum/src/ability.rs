@@ -42,6 +42,14 @@ pub(crate) const fn app_commands_reviewed(platform: Platform) -> bool {
     cfg!(app_commands_reviewed) && matches!(platform, Platform::MacOs)
 }
 
+/// Whether this build may change items in Calendar, Reminders and Contacts on
+/// `platform`. The build script sets the flag only when the build names a
+/// completed security review for the readers and another for the changes.
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) const fn organizer_changes_reviewed(platform: Platform) -> bool {
+    cfg!(organizer_changes_reviewed) && matches!(platform, Platform::MacOs)
+}
+
 /// Whether this build knows `name` as a built-in ability but doesn't offer it
 /// on `platform`. A name that doesn't resolve is otherwise an uninstalled
 /// package, whose saved permissions are deleted for every agent. A hidden
@@ -299,10 +307,6 @@ impl AbilityPlane {
     /// The one turn that organizer changes on this computer share. Absent on
     /// a platform without helpers.
     #[cfg(any(test, organizer_changes_reviewed))]
-    #[allow(
-        dead_code,
-        reason = "The host flow for one organizer change will use the turn"
-    )]
     pub(crate) fn change_turns(
         &self,
     ) -> Option<&Arc<crate::ability_helper::change_turn::ChangeTurns>> {

@@ -19,6 +19,7 @@ mod automations_discovery;
 #[cfg(app_commands_reviewed)]
 mod commands;
 mod native;
+mod organizer_changes;
 mod organizer_resends;
 mod packaged;
 mod runner;

@@ -879,6 +879,13 @@ pub(crate) struct Fixtures {
     pub(crate) invoke_app_command: Option<crate::ability_use::host_command::TestAdapter>,
     #[cfg(test)]
     pub(crate) fail_app_command_spawn: bool,
+    /// Serve changes to Calendar, Reminders and Contacts although this build's
+    /// manifests may not declare them.
+    #[cfg(test)]
+    pub(crate) serve_changes: bool,
+    /// Takes an admitted change instead of refusing it.
+    #[cfg(test)]
+    pub(crate) finish_change: Option<crate::ability_use::organizer::TestFinish>,
 }
 
 #[cfg(test)]
