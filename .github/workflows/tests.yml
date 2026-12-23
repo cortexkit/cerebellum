@@ -124,7 +124,8 @@ jobs:
       - name: Permission notice tests (review key bound)
         env:
           CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION: permission-notice-ci
-        run: cargo test --locked -p cerebellum --lib -- permission_notice settings:: module_runtime lifecycle
+        run: |
+          cargo test --locked -p cerebellum --lib -- permission_notice permission_windows settings:: module_runtime lifecycle
 
       # Installed-ability code compiles only with its review key, so the gate's
       # unkeyed build never runs it. The `-ci` value is refused by release builds.
