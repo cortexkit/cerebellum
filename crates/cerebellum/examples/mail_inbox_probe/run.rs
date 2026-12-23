@@ -932,14 +932,22 @@ impl Probe {
         let (mut last, mut since) = (usize::MAX, Instant::now());
         while started.elapsed() < limit {
             let count = self.inbox_count()?;
-            let busy = decode::int(&self.get(Question::BackgroundActivities)?) != Some(0);
-            if count != last || busy {
+            // After a new start Mail can answer this one question with an
+            // error for a long time, while it answers all others.
+            let working = match self.get(Question::BackgroundActivities) {
+                Ok(count) => Some(decode::int(&count) != Some(0)),
+                Err(Stop::Failed(_)) => None,
+                Err(stop) => return Err(stop),
+            };
+            if count != last || working == Some(true) {
                 (last, since) = (count, Instant::now());
             }
             let quiet = since.elapsed();
             let close = !exactly && count <= expected && count * 100 >= expected * 95;
-            if (count == expected && quiet >= Duration::from_secs(6))
-                || (close && quiet >= Duration::from_secs(60))
+            // Without that answer only a count that stays put says that Mail
+            // has nothing more to do, so look for longer.
+            let enough = Duration::from_secs(if working.is_none() { 20 } else { 6 });
+            if (count == expected && quiet >= enough) || (close && quiet >= Duration::from_secs(60))
             {
                 return self.line(format!(
                     "Mail shows {count} of {expected} mails and was quiet after {:.0} s",
