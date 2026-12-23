@@ -6,14 +6,15 @@ use std::{path::PathBuf, time::Duration};
 
 use crate::actions::read_numbers;
 
-/// The fixed scripts. Each does what the file of the same name says.
+/// The fixed scripts that are about the check's documents or the Actions. Each
+/// does what the file of the same name says. The one that keeps Photoshop busy
+/// isn't among them, because it runs on a thread of its own.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Script {
     Make,
     Open,
     State,
     Front,
-    Busy,
     Close,
     CountActions,
     FindActions,

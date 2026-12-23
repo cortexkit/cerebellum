@@ -113,7 +113,8 @@ pub fn run() -> ExitCode {
 fn perform(step: Step, scratch: PathBuf, report: Report) -> io::Result<bool> {
     let mut check = match Check::start(scratch, report) {
         Ok(check) => check,
-        Err((mut report, stop)) => {
+        Err(ended) => {
+            let (mut report, stop) = *ended;
             report.row(false, "the check can start", &stop.why)?;
             return report.end();
         }
@@ -197,7 +198,6 @@ impl Photoshop for Sender<'_> {
             Script::Open => DeskScript::Open,
             Script::State => DeskScript::State,
             Script::Front => DeskScript::Front,
-            Script::Busy => DeskScript::Busy,
             Script::Close => DeskScript::Close,
             Script::CountActions => DeskScript::CountActions,
             Script::FindActions => DeskScript::FindActions,
@@ -226,7 +226,7 @@ impl Photoshop for Sender<'_> {
 }
 
 impl Check {
-    fn start(scratch: PathBuf, report: Report) -> Result<Self, (Report, Stop)> {
+    fn start(scratch: PathBuf, report: Report) -> Result<Self, Box<(Report, Stop)>> {
         // `run` has checked the person's approval before it calls this.
         open_events_for_attended_check();
         let prepared = (|| {
@@ -252,7 +252,7 @@ impl Check {
             Ok((app, runtime, scratch))
         })();
         match prepared {
-            Err(why) => Err((report, why)),
+            Err(why) => Err(Box::new((report, why))),
             Ok((app, runtime, scratch)) => {
                 let host = {
                     let _entered = runtime.enter();
