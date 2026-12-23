@@ -99,7 +99,7 @@ pub fn keyboard_layout_reader() -> KeyboardLayoutReader {
         if installed_image_identity(&executable).as_ref() != Some(&running) {
             return None;
         }
-        keyboard_layouts_from_copy(&executable, &running, identifier, deadline)
+        keyboard_layouts_from_copy(&executable, &running, identifier, deadline, &mut |_| {})
     }))
 }
 
@@ -116,19 +116,27 @@ enum CopyFailure {
 
 /// Start `executable` if it still is `expected`, and read the layouts it prints.
 /// A copy that fails before it answers is followed by one more, if there still
-/// is time before `deadline`.
+/// is time before `deadline`. `part_ended` hears the name of each part of a
+/// start as it ends, so that a test can measure them apart.
 #[doc(hidden)]
 pub fn keyboard_layouts_from_copy(
     executable: &Path,
     expected: &ExecutedImageIdentity,
     identifier: Option<&str>,
     deadline: Instant,
+    part_ended: &mut dyn FnMut(&'static str),
 ) -> Option<KeyboardLayouts> {
     layouts_from_copies(
         || Instant::now() < deadline,
         || {
-            let (mut child, output) = start_copy(executable, expected, identifier, deadline)?;
-            layouts_from(output, deadline, || child.exit_status_until(deadline))
+            let (mut child, output) =
+                start_copy(executable, expected, identifier, deadline, part_ended)?;
+            layouts_from(output, deadline, || {
+                part_ended("answer");
+                let status = child.exit_status_until(deadline);
+                part_ended("exit");
+                status
+            })
         },
     )
 }
@@ -151,21 +159,25 @@ fn start_copy(
     expected: &ExecutedImageIdentity,
     identifier: Option<&str>,
     deadline: Instant,
+    part_ended: &mut dyn FnMut(&'static str),
 ) -> Result<(ReleasedChild, UnixStream), CopyFailure> {
     let argument = identifier.map_or_else(|| ARG.into(), |name| format!("{ARG}={name}").into());
     let (child, output) =
         cerebellum_macos::spawn_barred_stdout_until(executable, argument, deadline)
             .map_err(|_| CopyFailure::NoAnswer)?;
+    part_ended("creation");
     // The file can be replaced after it was compared. The copy runs its first
     // instruction only after this comparison.
-    match executed_image_identity(child.generation().pid) {
+    let identity = executed_image_identity(child.generation().pid);
+    part_ended("signature check");
+    match identity {
         Ok(identity) if identity == *expected => {}
         Ok(_) => return Err(CopyFailure::Refused),
         Err(_) => return Err(CopyFailure::NoAnswer),
     }
-    let child = child
-        .release_until(deadline)
-        .map_err(|_| CopyFailure::NoAnswer)?;
+    let released = child.release_until(deadline);
+    part_ended("guardian");
+    let child = released.map_err(|_| CopyFailure::NoAnswer)?;
     Ok((child, output))
 }
 
