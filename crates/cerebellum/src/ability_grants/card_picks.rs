@@ -1,10 +1,14 @@
 //! One offer and one id mapping for the consent card and settings page.
 
-use std::{collections::BTreeMap, future::Future, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::Arc,
+};
 
 use cerebellum_ability::{
-    app_command::AppCommand, canonical::canonical_json_bytes, label::is_label, page::ScopeChoice,
-    scope::MAX_BOUND_IDS, Platform, Token,
+    address::canonical_pick, app_command::AppCommand, canonical::canonical_json_bytes,
+    label::is_label, page::ScopeChoice, scope::MAX_BOUND_IDS, Platform, Token,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -147,29 +151,36 @@ impl OfferedPicks {
             })
     }
 
-    /// The store picks of a saved grant as an offer, without reading any store.
-    /// An option id depends only on the store and the saved id, so these ids are
-    /// the ones a live offer gives the same places. The options have no labels:
-    /// this offer maps a request and is never shown. `None` when the grant
-    /// has no store picks to offer.
-    #[cfg(any(test, organizer_changes_reviewed))]
+    /// What can be offered without reading any store: the apps, sites and
+    /// commands of a saved grant's reach, whether picked or not, and its store
+    /// picks. An option id depends only on the reach or on the store and the
+    /// saved id, so these ids are the ones a live offer gives the same choices.
+    /// The store options have no labels: this offer maps a request and is never
+    /// shown. `None` when there is nothing to offer.
     pub(crate) fn from_saved(row: &GrantRow, platform: Platform) -> Option<Self> {
         let mut sections = Sections::default();
+        sections.add_apps_and_sites(&row.reach, platform, |_| None);
         for (name, ids) in &row.picks.stores {
             let token = Token::parse(name)?;
-            let entries = ids.iter().map(|id| {
+            // A live offer spells each address one way, also one that was
+            // saved in an older spelling.
+            let ids: BTreeSet<_> = match token.info().scope_check.covering_id() {
+                Some(_) => ids.iter().map(|id| canonical_pick(id)).collect(),
+                None => ids.iter().cloned().collect(),
+            };
+            let entries = ids.into_iter().map(|id| {
                 let option = PickOption {
-                    id: store_option_id(token, platform, id),
+                    id: store_option_id(token, platform, &id),
                     label: String::new(),
                     detail: None,
                 };
-                let id = id.clone();
                 (option, Target::Store { token, id })
             });
             if !sections.add(SectionKind::Store(token), SectionShape::default(), entries) {
                 return None;
             }
         }
+        sections.add_app_commands(&row.reach, platform).ok()?;
         sections.finish().ok()
     }
 
@@ -400,6 +411,97 @@ impl Sections {
         true
     }
 
+    fn add_apps_and_sites(
+        &mut self,
+        reach: &Reach,
+        platform: Platform,
+        mut installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
+    ) {
+        // Enumerate before filtering for the system: the reach digest sorts the
+        // whole apps array, including entries without an identity for this host.
+        let mut apps: Vec<_> = reach.apps.iter().collect();
+        apps.sort_unstable_by(|a, b| a.title.cmp(&b.title));
+        self.add(
+            SectionKind::Apps,
+            SectionShape::default(),
+            apps.into_iter().enumerate().filter_map(|(index, app)| {
+                use card_text::AppIdentity::*;
+                let identity = match platform {
+                    Platform::MacOs => app.macos.as_ref().map(MacOs),
+                    Platform::Windows => app.windows.as_ref().map(Windows),
+                    Platform::Linux => app.linux.as_ref().map(Linux),
+                }?;
+                let name = installed_name(identity);
+                let label = card_text::app_option(identity, name.as_deref());
+                // An identity or origin is what the person agrees to, so one that
+                // can't be shown whole is left out rather than cut.
+                is_label(&label).then(|| {
+                    (
+                        PickOption {
+                            id: index.to_string(),
+                            label,
+                            detail: None,
+                        },
+                        Target::App(app.title.clone()),
+                    )
+                })
+            }),
+        );
+        let mut sites: Vec<_> = reach.sites.iter().collect();
+        sites.sort_unstable();
+        self.add(
+            SectionKind::Sites,
+            SectionShape::default(),
+            sites
+                .into_iter()
+                .enumerate()
+                .filter(|(_, site)| is_label(site))
+                .map(|(index, site)| {
+                    (
+                        PickOption {
+                            id: index.to_string(),
+                            label: site.clone(),
+                            detail: None,
+                        },
+                        Target::Site(site.clone()),
+                    )
+                }),
+        );
+    }
+
+    fn add_app_commands(&mut self, reach: &Reach, platform: Platform) -> Result<(), PickError> {
+        let mut commands = Vec::new();
+        for declaration in &reach.app_commands {
+            let Some(command) = AppCommand::ALL
+                .into_iter()
+                .find(|&command| platform == Platform::MacOs && declaration.matches(command))
+            else {
+                return Err(PickError::NothingToPick);
+            };
+            let label = match command {
+                AppCommand::MailCreateDraft => "Create a draft email in Mail",
+                AppCommand::MailSend => "Send an email in Mail",
+            };
+            commands.push((
+                PickOption {
+                    id: command.spec().command.into(),
+                    label: label.into(),
+                    detail: None,
+                },
+                Target::AppCommand(declaration.clone()),
+            ));
+        }
+        // Commands are granted all or none: a saved row records the whole reach.
+        let shape = SectionShape {
+            min: commands.len(),
+            ..SectionShape::default()
+        };
+        if !self.add(SectionKind::AppCommands, shape, commands.into_iter()) {
+            return Err(PickError::NothingToPick);
+        }
+        Ok(())
+    }
+
     fn finish(self) -> Result<OfferedPicks, PickError> {
         if self.sections.is_empty() {
             return Err(PickError::NothingToPick);
@@ -440,7 +542,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
     reach: &Reach,
     platform: Platform,
     surface: Surface,
-    mut installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
+    installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
     mut store_choices: impl FnMut(Token) -> F,
 ) -> Result<OfferedPicks, PickError> {
     let mut stores: Vec<_> = reach.stores.iter().collect();
@@ -452,56 +554,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
         listings.push((token, store_choices(token).await?));
     }
     let mut sections = Sections::default();
-    // Enumerate before filtering for the system: the reach digest sorts the
-    // whole apps array, including entries without an identity for this host.
-    let mut apps: Vec<_> = reach.apps.iter().collect();
-    apps.sort_unstable_by(|a, b| a.title.cmp(&b.title));
-    sections.add(
-        SectionKind::Apps,
-        SectionShape::default(),
-        apps.into_iter().enumerate().filter_map(|(index, app)| {
-            use card_text::AppIdentity::*;
-            let identity = match platform {
-                Platform::MacOs => app.macos.as_ref().map(MacOs),
-                Platform::Windows => app.windows.as_ref().map(Windows),
-                Platform::Linux => app.linux.as_ref().map(Linux),
-            }?;
-            let name = installed_name(identity);
-            let label = card_text::app_option(identity, name.as_deref());
-            // An identity or origin is what the person agrees to, so one that
-            // can't be shown whole is left out rather than cut.
-            is_label(&label).then(|| {
-                (
-                    PickOption {
-                        id: index.to_string(),
-                        label,
-                        detail: None,
-                    },
-                    Target::App(app.title.clone()),
-                )
-            })
-        }),
-    );
-    let mut sites: Vec<_> = reach.sites.iter().collect();
-    sites.sort_unstable();
-    sections.add(
-        SectionKind::Sites,
-        SectionShape::default(),
-        sites
-            .into_iter()
-            .enumerate()
-            .filter(|(_, site)| is_label(site))
-            .map(|(index, site)| {
-                (
-                    PickOption {
-                        id: index.to_string(),
-                        label: site.clone(),
-                        detail: None,
-                    },
-                    Target::Site(site.clone()),
-                )
-            }),
-    );
+    sections.add_apps_and_sites(reach, platform, installed_name);
     for (token, listed) in listings {
         let mut shape = SectionShape::default();
         let mut choices: Vec<_> = listed
@@ -563,35 +616,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             ));
         }
     }
-    let mut commands = Vec::new();
-    for declaration in &reach.app_commands {
-        let Some(command) = AppCommand::ALL
-            .into_iter()
-            .find(|&command| platform == Platform::MacOs && declaration.matches(command))
-        else {
-            return Err(PickError::NothingToPick);
-        };
-        let label = match command {
-            AppCommand::MailCreateDraft => "Create a draft email in Mail",
-            AppCommand::MailSend => "Send an email in Mail",
-        };
-        commands.push((
-            PickOption {
-                id: command.spec().command.into(),
-                label: label.into(),
-                detail: None,
-            },
-            Target::AppCommand(declaration.clone()),
-        ));
-    }
-    // Commands are granted all or none: a saved row records the whole reach.
-    let shape = SectionShape {
-        min: commands.len(),
-        ..SectionShape::default()
-    };
-    if !sections.add(SectionKind::AppCommands, shape, commands.into_iter()) {
-        return Err(PickError::NothingToPick);
-    }
+    sections.add_app_commands(reach, platform)?;
     sections.finish()
 }
 

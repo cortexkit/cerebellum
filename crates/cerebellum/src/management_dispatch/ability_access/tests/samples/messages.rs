@@ -206,13 +206,14 @@ async fn messages_address_picks_match_the_recorded_samples() {
     for (name, summary, picks, saved) in [
         (
             "grant.all",
-            "Turn on Messages for this Fonso (all chats)",
+            Some("Turn on Messages for this Fonso (all chats)"),
             json!([all]),
             vec!["all"],
         ),
         (
             "grant.people",
-            "Turn on Messages for this Fonso",
+            // Every chat was allowed, so three addresses only take access away.
+            None,
             json!(three),
             vec![
                 "h:+15550100007",
@@ -226,8 +227,10 @@ async fn messages_address_picks_match_the_recorded_samples() {
         crate::handle_frame(frame(&request), &writer, &f.planes)
             .await
             .unwrap();
-        let corr = grant::confirmation(&mut outgoing, summary).await;
-        grant::allow(&f, corr);
+        if let Some(summary) = summary {
+            let corr = grant::confirmation(&mut outgoing, summary).await;
+            grant::allow(&f, corr);
+        }
         let body = response(&mut outgoing).await;
         record.file(&format!("{name}.reply"), &body);
         assert_eq!(saved_picks(&f), saved, "{name}");
@@ -536,8 +539,7 @@ async fn a_saved_messages_grant_never_defaults_to_all_chats_and_keeps_what_survi
     )
     .await
     .unwrap();
-    let corr = grant::confirmation(&mut outgoing, "Turn on Messages for this Fonso").await;
-    grant::allow(&f, corr);
+    // That only drops the other one, so nobody is asked.
     response(&mut outgoing).await;
     assert_eq!(saved_picks(&f), [ada]);
 

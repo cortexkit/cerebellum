@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cerebellum_ability::Token;
+use cerebellum_ability::{address::same_pick, Token};
 
 use super::{scope_keys, AppCommandReach, AppReach, GrantRow, Picks, Reach};
 
@@ -157,5 +157,35 @@ impl GrantRow {
                 .cloned()
                 .collect(),
         }
+    }
+}
+
+impl Picks {
+    /// Whether the `saved` picks of the same reach already allow all of these.
+    ///
+    /// The id covering a whole store allows every place in it, because its
+    /// reader then lets everything through, and only a filtered part of that
+    /// for single places. Saved next to other ids it allows nothing, because the
+    /// reader refuses that mix. A single place never allows the whole store.
+    pub(crate) fn within(&self, saved: &Self) -> bool {
+        let stores_within = self.stores.iter().all(|(store, ids)| {
+            let covering =
+                Token::parse(store).and_then(|token| token.info().scope_check.covering_id());
+            let Some(saved) = saved.stores.get(store) else {
+                return ids.is_empty();
+            };
+            if covering.is_some_and(|all| saved.iter().any(|id| id == all)) {
+                return saved.len() == 1;
+            }
+            ids.iter().all(|id| {
+                // An address may be saved in an older spelling.
+                saved.contains(id)
+                    || covering.is_some() && saved.iter().any(|saved| same_pick(saved, id))
+            })
+        });
+        stores_within
+            && self.apps.iter().all(|app| saved.apps.contains(app))
+            && self.sites.iter().all(|site| saved.sites.contains(site))
+            && self.mail_address == saved.mail_address
     }
 }

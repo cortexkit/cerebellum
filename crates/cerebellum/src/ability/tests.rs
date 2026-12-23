@@ -233,6 +233,11 @@ impl AbilityPlane {
             true,
         )
     }
+
+    /// A plane whose stores are set up but can't be read.
+    pub(crate) fn unreadable_for_access_tests(platform: Platform) -> Self {
+        Self::new(platform, Arc::new(FakeStatus::default()), true)
+    }
 }
 
 fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Planes {

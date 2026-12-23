@@ -10,6 +10,7 @@ mod organizer_samples;
 mod organizer_saves;
 mod paired_devices;
 mod samples;
+mod withdrawals;
 
 use std::{
     fs,

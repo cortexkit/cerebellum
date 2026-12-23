@@ -29,10 +29,11 @@ When it is absent, the save is for reading only.
 
 - A saved reply says in `changes` what holds now. In the last sample `true` was
   asked for, but only the access could be saved, so the reply says `false`.
-- A save that only turns changes off, or drops picks while changes are on, asks
-  for no confirmation. The same holds for a batch in which every item is such a
-  save. If one item isn't, the person confirms the text for the whole batch. The
-  person is also asked if the saved permissions to make changes can't be read.
+- A save that gives nothing asks for no confirmation: it turns changes off or
+  leaves them as they are, and picks nothing that isn't already saved. The same
+  holds for a batch in which every item is such a save. If one item isn't, the
+  person confirms the text for the whole batch. The person is also asked if the
+  saved permissions to make changes can't be read.
 - An older client doesn't send `changes`. While changes are on, its save is
   refused with `ability_changes_required`, and nothing changes. Choosing again
   doesn't help: the app has to be updated. In a batch, `detail.ability` names

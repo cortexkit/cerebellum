@@ -180,7 +180,7 @@ async fn nothing_is_written_when_nothing_changes_or_nothing_has_to_be_removed() 
     let files = r.both_files();
     let writes = r.changes.write_count();
     let same = single(item(CALENDAR, &["live"], Some(true)));
-    assert_eq!(confirmed(&r, &same, CALENDAR_ON, || ()).await, saved(true));
+    assert_eq!(unasked(&r, &same).await, saved(true));
     assert_eq!(r.both_files(), files);
     assert_eq!(
         (r.changes.write_count(), r.store().save_count()),
@@ -232,14 +232,12 @@ async fn a_failed_removal_saves_nothing_and_refuses_changes_until_a_later_one() 
             r.changes
                 .fail_at(&[(step, phase), (Step::Recheck, Phase::Sync)]);
             let off = item(CALENDAR, &["live"], Some(false));
-            let (params, summary) = if in_batch {
-                let off = [off, item(REMINDERS, &["other"], Some(true))];
-                (
-                    batch(&off),
-                    "Turn on Calendar (read only) and Reminders (read and change) for this Fonso",
-                )
+            let summary =
+                "Turn on Calendar (read only) and Reminders (read and change) for this Fonso";
+            let params = if in_batch {
+                batch(&[off, item(REMINDERS, &["other"], Some(true))])
             } else {
-                (single(off), CALENDAR_OFF)
+                single(off)
             };
             let reply = if in_batch {
                 confirmed(&r, &params, summary, || ()).await
@@ -260,9 +258,12 @@ async fn a_failed_removal_saves_nothing_and_refuses_changes_until_a_later_one() 
 
             r.changes.fail_at(&[]);
             assert_ne!(r.calendar_on(), Ok(true), "{step:?}");
-            // Changes no longer count as on, so the repeat is an ordinary save,
-            // which asks.
-            assert!(confirmed(&r, &params, summary, || ()).await["result"].is_object());
+            let repeated = if in_batch {
+                confirmed(&r, &params, summary, || ()).await
+            } else {
+                unasked(&r, &params).await
+            };
+            assert!(repeated["result"].is_object());
             assert_eq!(r.calendar_on(), Ok(false));
         }
     }
@@ -316,13 +317,13 @@ async fn a_store_still_recovering_refuses_a_save_like_a_failed_removal() {
     fs::write(pending, &primary).unwrap();
     r.changes.fail_at(&[(Step::Recovery, Phase::Before)]);
     let off = single(item(CALENDAR, &["live"], Some(false)));
-    assert_unknown(&confirmed(&r, &off, CALENDAR_OFF, || ()).await);
+    assert_unknown(&unasked(&r, &off).await);
     assert_eq!(r.store().save_count(), 0);
 
     // The finished recovery still holds the opt-in this save had to remove.
     r.changes.fail_at(&[]);
     assert_eq!(r.calendar_on(), Err(SaveError::Unavailable));
-    assert_eq!(confirmed(&r, &off, CALENDAR_OFF, || ()).await, saved(false));
+    assert_eq!(unasked(&r, &off).await, saved(false));
     assert_eq!(r.calendar_on(), Ok(false));
 }
 

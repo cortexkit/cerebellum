@@ -500,9 +500,8 @@ async fn an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_s
     mark_withdrawn(&catalog, AGENT);
     fail_marker_writes(&catalog);
     let params = items(&f, &picks).await;
+    // The same choices once more need no confirmation.
     start(&f, &writer, 9, &params).await;
-    let check = confirmation(&mut outgoing, summary).await;
-    allow(&f, check);
     assert_eq!(reply(&mut outgoing, 9).await, granted_reply);
     assert_eq!(rows(&f, &order), [true; 3]);
     assert_eq!(notices(&f), order.map(granted));

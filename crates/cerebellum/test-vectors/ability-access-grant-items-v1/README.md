@@ -1,7 +1,8 @@
 # Ability access grant items v1
 
 These samples show `ability_access.grant` with `params.items`: up to 16
-abilities turned on for one agent under a single operator confirmation. The
+abilities turned on for one agent under a single operator confirmation. A batch
+in which no item gives anything new asks for none. The
 manifest advertises support through `ability-access-grant-items/v1`. Callers
 on a paired device detect the items form from `grant_items` on the
 `ability_access.list` result. Its `max` is the maximum batch size; older builds
