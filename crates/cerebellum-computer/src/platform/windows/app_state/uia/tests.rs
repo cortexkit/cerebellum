@@ -545,3 +545,73 @@ fn virtual_focus_trace_distinguishes_unreadable_children_from_the_tree_budget() 
         );
     }
 }
+
+/// Look for `wanted` in this tree, where `refused` can't be read:
+///
+/// ```text
+/// 0 ─┬─ 1 ─── 2
+///    └─ 3 ─── 4
+/// ```
+fn search_beside(
+    refused: u32,
+    error: ReadError,
+    wanted: u32,
+    budget: usize,
+) -> (ReadResult<u32>, Vec<u32>) {
+    let read = RefCell::new(Vec::new());
+    let mut budget = budget;
+    let found = Search {
+        wanted: |element: &u32| {
+            read.borrow_mut().push(*element);
+            if *element == refused {
+                return Err(error);
+            }
+            Ok(*element == wanted)
+        },
+        child: |element: &u32| {
+            Ok(match element {
+                0 => Some(1),
+                1 => Some(2),
+                3 => Some(4),
+                _ => None,
+            })
+        },
+        sibling: |element: &u32| Ok((*element == 1).then_some(3)),
+        skipped: None,
+    }
+    .run(0, &mut budget);
+    (found, read.into_inner())
+}
+
+#[test]
+fn windows_element_search_goes_on_beside_a_subtree_of_another_process() {
+    let unreadable = ReadError::Unreadable;
+    let (found, read) = search_beside(1, unreadable, 4, 16);
+    assert_eq!(found, Ok(4));
+    assert_eq!(read, [0, 1, 3, 4], "nothing below the refused element");
+
+    let (hidden, _) = search_beside(1, unreadable, 2, 16);
+    assert_eq!(
+        hidden,
+        Err(unreadable),
+        "an element that may be in the part left out isn't gone"
+    );
+    let (absent, _) = search_beside(9, unreadable, 7, 16);
+    assert_eq!(absent, Err(ReadError::Gone));
+}
+
+#[test]
+fn windows_element_search_ends_at_the_errors_that_end_every_read() {
+    for error in [
+        ReadError::Deadline,
+        ReadError::Replaced,
+        ReadError::Permission,
+        ReadError::Bound,
+    ] {
+        let (found, read) = search_beside(1, error, 4, 16);
+        assert_eq!(found, Err(error));
+        assert_eq!(read, [0, 1]);
+    }
+    let (found, _) = search_beside(1, ReadError::Unreadable, 4, 3);
+    assert_eq!(found, Err(ReadError::Bound));
+}
