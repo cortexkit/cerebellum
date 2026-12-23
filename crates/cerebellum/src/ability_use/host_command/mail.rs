@@ -32,7 +32,7 @@ use cerebellum_ability::{
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-use crate::{mail_handoffs::Token, mail_leftovers::Expected};
+use crate::mail_handoffs::Token;
 
 use super::{Context, Outcome};
 pub(super) use authority::Bind;
@@ -43,6 +43,7 @@ use kind::{Kind, NewEmail};
 #[cfg(mail_address_reviewed)]
 pub(crate) use reply::ReplyRequest;
 pub(super) use send::Services as SendServices;
+use text::hold;
 pub(super) use text::Temporary;
 
 const ADAPTER_BUDGET: Duration = Duration::from_secs(30);
@@ -71,9 +72,10 @@ impl Command {
     }
 }
 
-// Provisional wording: the product owner hasn't approved the texts of this
-// constant and of `add_text_may_remain` yet.
+// Provisional wording: the product owner hasn't approved the texts of these two
+// constants and of `add_text_may_remain` yet.
 const NOTE_NOT_WRITTEN: &str = "No draft was created and no email was sent in Apple Mail, because Alfonso couldn't save a file that it needs first. Try again. If that fails too, tell the person that the disk may be full.";
+const NOT_CLEANED_UP: &str = "No draft was created and no email was sent in Apple Mail, because Alfonso couldn't make sure that Mail's list of signatures holds no text of an earlier email. Mail could have put that text into this email. Try again in a minute.";
 
 /// Say that the text of the email may still be in the person's signatures under
 /// the name `signature`, or without a name, that the text of an earlier one may.
@@ -361,9 +363,9 @@ trait Adapter: Send + 'static {
     /// The Save or Send that carries out what the person allowed.
     const COMMIT_TIMEOUT: Duration;
 
-    /// Held from the clean-up of old temporary signatures until this call's own
-    /// is deleted, and while they are removed outside a call. Everything that
-    /// uses the same Mail shares it.
+    /// Held from before the clean-up of old temporary signatures until this
+    /// call's own is deleted and Mail was asked again, and while they are
+    /// removed outside a call. Everything that uses the same Mail shares it.
     fn text_lock(&self) -> Arc<Mutex<()>>;
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError>;
@@ -495,8 +497,6 @@ struct Work<A: Adapter, K = NewEmail> {
     make_issued: bool,
     message: Option<A::Message>,
     temporary: Arc<Temporary>,
-    /// Set from before Make until the temporary signature was deleted.
-    expected: Option<Expected>,
 }
 
 impl<A: Adapter> Work<A> {
@@ -532,7 +532,6 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             make_issued: false,
             message: None,
             temporary,
-            expected: None,
         }
     }
 
@@ -546,32 +545,45 @@ impl<A: Adapter, K: Kind> Work<A, K> {
     }
 
     fn construct(&mut self, context: &Context, sender: &Sender) -> Result<Vec<Account>, Refusal> {
-        context.check_pre_make()?;
-        self.make_and_set(sender, || context.check_before_write())?;
+        let check_before_make = || {
+            context.check_pre_make()?;
+            context.check_before_write()
+        };
+        self.make_and_set(sender, check_before_make, || context.check_before_write())?;
         context.check_running()?;
         self.read_back(sender)?;
         context.check_running()?;
         self.reread_accounts()
     }
 
+    /// Mail may give a new message any signature of the list by itself, and the
+    /// text of a signature stays in the message when the signature is deleted.
+    /// So one call at a time goes from the clean-up of old temporary signatures
+    /// to the deletion of its own, and it makes the message only when the list
+    /// holds no text of another email.
     fn make_and_set(
         &mut self,
         sender: &Sender,
+        check_before_make: impl Fn() -> Result<(), Refusal>,
         check_before_write: impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
-        check_before_write()?;
+        check_before_make()?;
+        let lock = self.adapter.text_lock();
+        // When this ends, too little time is left for making the message.
+        let cutoff = self.budget.cutoff(Self::COMMIT_RESERVE + A::MAKE_TIMEOUT);
+        let _held = hold(&lock, cutoff, &check_before_make)?;
+        check_before_make()?;
         // Before the message is made, because Mail can't be made to forget it.
         let expected = self.temporary.leftovers.expect().map_err(|_| Refusal {
             note_not_written: true,
             ..Refusal::new("mail_failed")
         })?;
-        self.expected = Some(expected);
         // The disk may have been slow.
-        check_before_write()?;
-        // A Make that is stopped early would leave a draft for nothing.
-        if self.budget.available(Self::COMMIT_RESERVE) <= A::MAKE_TIMEOUT {
-            return Err(Refusal::new("expired"));
-        }
+        check_before_make()?;
+        self.check_time_for_make()?;
+        self.delete_leftovers(&check_before_make)?;
+        check_before_make()?;
+        self.check_time_for_make()?;
         let made = self
             .budget
             .event(|time| self.kind.make(&mut self.adapter, time));
@@ -604,7 +616,16 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         }
         // After the sender, because Mail may put in the signature of the
         // sender's account when the sender changes.
-        self.put_text(&check_before_write)
+        self.put_text(expected, &check_before_write)
+    }
+
+    /// A Make that is stopped early would leave a draft for nothing.
+    fn check_time_for_make(&self) -> Result<(), Refusal> {
+        if self.budget.available(Self::COMMIT_RESERVE) > A::MAKE_TIMEOUT {
+            Ok(())
+        } else {
+            Err(Refusal::new("expired"))
+        }
     }
 
     fn reread_accounts(&mut self) -> Result<Vec<Account>, Refusal> {

@@ -1,9 +1,10 @@
-# Shared by the scripts that try out Apple Mail (run-mail-speed.sh, run-mail-reply.sh,
-# run-mail-source.sh and run-mail-answers.sh): the checks, the made-up server,
-# starting and ending Mail, the report and the cleanup. Source it from a script that
-# has set `kit` to its own folder and `keep_account` to yes or no. A script that must
-# put something right while Mail and the server still run defines `before_cleanup`.
-# Runs on macOS's own bash 3.2.
+# Shared by the scripts that try out Apple Mail (run-mail-speed.sh,
+# run-mail-reply.sh, run-mail-source.sh, run-mail-answers.sh and
+# run-mail-signatures.sh): the checks, the made-up server, starting and ending Mail,
+# the report and the cleanup. Source it from a script that has set `kit` to its own
+# folder and `keep_account` to yes or no. A script that must put something right
+# while Mail and the server still run defines `before_cleanup`. Runs on macOS's own
+# bash 3.2.
 # shellcheck shell=bash disable=SC2154
 
 root=/tmp/cereb-desk

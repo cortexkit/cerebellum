@@ -241,7 +241,8 @@ fn doctor_says_that_an_emails_text_may_be_in_mails_signatures_while_the_note_exi
         fixture.write(note, unreadable_too);
         let found = fixture.only(MAIL_TEXT_LEFT, Mode::Quick);
         assert_eq!(found.severity(), Severity::Warning);
-        assert_eq!(found.fix().class(), FixClass::None);
+        assert_eq!(found.fix().class(), FixClass::Risky);
+        assert!(!found.fix().needs_stop());
         assert_eq!(
             evidence(&found, "path"),
             data_path(fixture.path(note)).value()
@@ -290,6 +291,75 @@ fn a_folder_that_cant_be_opened_is_no_note_about_an_emails_text() {
     fixture.absent(MAIL_TEXT_LEFT, Mode::Quick);
 }
 
+/// The entries of the module's folder, without those of the browser.
+#[cfg(unix)]
+fn journal_entries(fixture: &Fixture) -> Vec<String> {
+    let entries = fs::read_dir(fixture.path("journal")).unwrap();
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+#[test]
+fn the_confirmed_fix_removes_only_the_note_about_an_emails_text() {
+    let fixture = Fixture::new();
+    let note = "journal/mail-temporary-signature.json";
+    fixture.write("journal/ability-grants.json", br#"{"format":1,"rows":[]}"#);
+    fixture.write(note, br#"{"version":1}"#);
+    let confirmed = fixture.only(MAIL_TEXT_LEFT, Mode::Quick);
+    let step = &confirmed.fix().plan().unwrap().steps()[0];
+    assert_eq!(step, stop_mail_warning(cfg!(mail_reviewed)));
+    let without = "Stop this warning. Do this only if Mail's settings show no signature named \
+        \"Alfonso temporary text\".";
+    assert_eq!(stop_mail_warning(false), without);
+    assert_eq!(
+        stop_mail_warning(true),
+        format!("{without} The next email Alfonso writes in Mail removes such a text by itself.")
+    );
+    let shown = format!("CortexKit cerebellum: {} Fix: {step}", confirmed.summary());
+    assert!(shown.chars().count() <= 400);
+    assert_eq!(fixture.doctor.preflight(&confirmed), Ok(()));
+    let fixed = FixOutcome::fixed(Vec::new()).unwrap();
+    assert_eq!(fixture.doctor.fix(confirmed.clone()), fixed);
+    assert_eq!(journal_entries(&fixture), ["ability-grants.json"]);
+    fixture.absent(MAIL_TEXT_LEFT, Mode::Quick);
+    let gone = FixOutcome::refused(FixRefusal::PlanChanged);
+    assert_eq!(fixture.doctor.fix(confirmed), gone);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_fix_for_an_emails_text_removes_no_link_and_no_folder() {
+    let fixture = Fixture::new();
+    let note = fixture.path("journal/mail-temporary-signature.json");
+    fs::create_dir_all(&note).unwrap();
+    fs::write(note.join("inside"), b"").unwrap();
+    let failed = FixOutcome::failed("mail_note_not_removed", Vec::new()).unwrap();
+    let confirmed = fixture.only(MAIL_TEXT_LEFT, Mode::Quick);
+    assert_eq!(fixture.doctor.fix(confirmed.clone()), failed);
+    assert!(note.join("inside").exists());
+    fs::remove_dir_all(&note).unwrap();
+
+    let elsewhere = fixture.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let target = elsewhere.join("mail-temporary-signature.json");
+    fs::write(&target, b"another file").unwrap();
+    std::os::unix::fs::symlink(&target, &note).unwrap();
+    assert_eq!(fixture.doctor.fix(confirmed.clone()), failed);
+    assert!(fs::symlink_metadata(&note).unwrap().is_symlink());
+    fs::remove_file(&note).unwrap();
+
+    // Now the folder is the link.
+    fs::remove_dir(fixture.path("journal")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, fixture.path("journal")).unwrap();
+    let changed = FixOutcome::refused(FixRefusal::PlanChanged);
+    assert_eq!(fixture.doctor.fix(confirmed), changed);
+    assert_eq!(fs::read(&target).unwrap(), b"another file");
+}
+
 #[test]
 fn only_a_build_with_the_mail_commands_says_that_it_removes_an_emails_text() {
     assert_eq!(
@@ -298,7 +368,8 @@ fn only_a_build_with_the_mail_commands_says_that_it_removes_an_emails_text() {
     );
     let settings = "elete it in Mail's settings under Signatures.";
     assert!(mail_text_left(true).contains("Alfonso removes it"));
-    assert!(mail_text_left(true).ends_with(settings));
+    assert!(mail_text_left(true).contains("Privacy & Security → Automation"));
+    assert!(mail_text_left(true).ends_with("Or delete it in Mail's settings."));
     assert!(!mail_text_left(false).contains("removes"));
     assert!(mail_text_left(false).ends_with(settings));
     assert!(mail_text_left(true).chars().count() <= 200);

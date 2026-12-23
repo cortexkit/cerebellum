@@ -48,7 +48,15 @@ fn left(mut reply: Value) -> Value {
 
 /// All steps until the draft is complete, for a message to two recipients.
 fn built() -> Vec<Step> {
-    let mut steps = vec![Accounts, Make, SetSender, SetSubject, AddTo, AddTo];
+    let mut steps = vec![
+        Accounts,
+        ListSignatures,
+        Make,
+        SetSender,
+        SetSubject,
+        AddTo,
+        AddTo,
+    ];
     steps.extend(TEXT);
     steps.extend([ReadBack, ReReadAccounts]);
     steps
@@ -151,7 +159,10 @@ async fn omitted_from_refuses_an_alias_added_before_save() {
         left(json!({"outcome":"sender_unresolved"}))
     );
     let steps = fake.steps();
-    assert!(steps.starts_with(&[Accounts, Make, SetSender]), "{steps:?}");
+    assert!(
+        steps.starts_with(&[Accounts, ListSignatures, Make, SetSender]),
+        "{steps:?}"
+    );
     assert!(steps.ends_with(&[ReadBack, ReReadAccounts]), "{steps:?}");
     assert_evidence(&fake, false, false);
 }

@@ -16,6 +16,7 @@ import imaplib
 import json
 import os
 import pathlib
+import re
 import shutil
 import smtplib
 import socket
@@ -46,7 +47,10 @@ SENT = {"result": {"status": "sent"}}
 
 def text_of(mail):
     body = mail.get_body(("plain", "html"))
-    return body.get_content() if body else ""
+    if body is None or body.get_content_subtype() == "plain":
+        return body.get_content() if body else ""
+    # What a page shows, for the simple pages of these mails.
+    return html.unescape(re.sub(r"<[^>]*>", "", body.get_content().replace("</p>", "\n")))
 
 
 def reply_to(original, text):
@@ -292,6 +296,42 @@ class JudgeTest(unittest.TestCase):
         self.mail.answer("plain")
         self.check("plain", FAILED, "2 emails arrived")
 
+    def test_a_line_that_is_neither_ours_nor_the_originals_fails_the_case(self):
+        for added in ("Greetings from the own signature A", "SECRET TEXT OF ANOTHER EMAIL"):
+
+            def plain(old, new, added=added):
+                def change(reply):
+                    part = reply.get_body(("plain",))
+                    content = part.get_content()
+                    self.assertIn(old, content)
+                    part.set_content(content.replace(old, new % added, 1))
+
+                return change
+
+            def page(old, new, added=added):
+                def change(reply):
+                    part = reply.get_body(("html",))
+                    content = part.get_content()
+                    self.assertIn(old, content)
+                    part.set_content(content.replace(old, new % added, 1), subtype="html")
+
+                return change
+
+            for change, kind in (
+                (plain("\n> On Monday", "\n%s\n> On Monday"), "plain"),
+                (plain("\n> Hello,", "\n> %s\n> Hello,"), "plain"),
+                (page("<div><blockquote", "<div>%s</div><div><blockquote"), "HTML"),
+                (page("</div></blockquote>", "<br>%s</div></blockquote>"), "HTML"),
+                (page("</body>", "%s</body>"), "HTML"),
+            ):
+                for name in ("plain", "long"):
+                    with self.subTest(added=added, kind=kind, name=name):
+                        self.changed(name, change)
+                        why = self.check(name, FAILED)
+                        self.assertEqual(
+                            why, "additional text, %s: \u201c%s\u201d" % (kind, added)
+                        )
+
     def test_a_page_that_names_a_picture_without_it_is_only_mentioned(self):
         def change(reply):
             page = reply.get_body(("html",))
@@ -527,6 +567,11 @@ def stand_in(args):
 
 
 class ScriptTest(unittest.TestCase):
+    SCRIPT = "run-mail-answers.sh"
+    FILES = ("mail_lab.py", "mail_answers.py", SCRIPT)
+    # The file whose `stand_in` the script starts in place of the probe.
+    TESTS = pathlib.Path(__file__).resolve()
+
     def setUp(self):
         for port in (mail_lab.IMAP_PORT, mail_lab.SMTP_PORT):
             with socket.socket() as probe:
@@ -539,7 +584,7 @@ class ScriptTest(unittest.TestCase):
         self.desk = self.folder / "desk"
         for folder in (self.kit, self.folder / "bin"):
             folder.mkdir()
-        for name in ("mail_lab.py", "mail_answers.py", "run-mail-answers.sh"):
+        for name in self.FILES:
             shutil.copy(HERE / name, self.kit)
         kit = (HERE / "mail-kit.sh").read_text(encoding="utf-8")
         self.assertEqual(kit.count("\nroot=/tmp/cereb-desk\n"), 1)
@@ -548,8 +593,7 @@ class ScriptTest(unittest.TestCase):
         for name, code in STUBS.items():
             self.program(self.folder / "bin" / name, code)
         self.program(self.kit / "disclaim_launch", 'exec "$@"')
-        here = pathlib.Path(__file__).resolve()
-        probe = "exec '%s' '%s' stand-in \"$@\"" % (sys.executable, here)
+        probe = "exec '%s' '%s' stand-in \"$@\"" % (sys.executable, self.TESTS)
         self.program(self.kit / "mail_inbox_probe", probe)
 
     @staticmethod
@@ -563,7 +607,7 @@ class ScriptTest(unittest.TestCase):
         # Into a file, because the script's time limit can outlive it with a pipe.
         with open(self.folder / "screen", "w+", encoding="utf-8") as screen:
             done = subprocess.run(
-                ["/bin/bash", str(self.kit / "run-mail-answers.sh"), *args],
+                ["/bin/bash", str(self.kit / self.SCRIPT), *args],
                 env=environment, stdout=screen, stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL, timeout=600, check=False,
             )

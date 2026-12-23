@@ -3,7 +3,9 @@
 //! the commands `create_draft` and `send` get a text there unchanged. It also lets
 //! the reader for one mail address read, for `scripts/desk/mail-speed/mail_source.py`
 //! to compare with what the made-up server sent, and `messages.reply` answer, for
-//! `mail_answers.py` next to it to compare with what that server got.
+//! `mail_answers.py` next to it to compare with what that server got. For
+//! `mail_signatures.py` it chooses signatures in Mail's settings and makes messages
+//! without the commands, to see which signature Mail adds by itself.
 //!
 //! It runs only on a test Mac that is a virtual machine, and only while the
 //! made-up account of `scripts/desk/mail-speed/mail_lab.py` is the only account
@@ -13,7 +15,8 @@
 //!
 //! `scripts/desk-build-mail-speed.sh` builds and signs it, and
 //! `scripts/desk/mail-speed/run-mail-speed.sh`, and `run-mail-reply.sh`,
-//! `run-mail-source.sh` and `run-mail-answers.sh` next to it, start it for each step.
+//! `run-mail-source.sh`, `run-mail-answers.sh` and `run-mail-signatures.sh` next to
+//! it, start it for each step.
 //! Workers build it but never run it.
 //!
 //! Requires CK_DESK_PROBE_APPROVED=1 and a private XDG_DATA_HOME under
@@ -57,6 +60,9 @@ mod reply;
 #[cfg(target_os = "macos")]
 #[path = "mail_inbox_probe/run.rs"]
 mod run;
+#[cfg(target_os = "macos")]
+#[path = "mail_inbox_probe/signatures.rs"]
+mod signatures;
 #[cfg(target_os = "macos")]
 #[path = "mail_inbox_probe/soak.rs"]
 mod soak;

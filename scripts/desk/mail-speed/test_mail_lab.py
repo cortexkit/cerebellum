@@ -471,6 +471,17 @@ class LabTest(unittest.TestCase):
         self.assertEqual((row["arrived"], row["quoted"], row["thread"]), ("yes", "no", "yes"))
         self.steer("clear-sent")
 
+        self.send(name, ["ada@example.com"],
+                  (NORMAL % {"name": name, "extra": extra}).replace("\r\n--edge--", "Own A\r\n--edge--"))
+        lines, row = self.keep_row(name)
+        self.assertIn("additional text: 1 lines\n      HTML: \u201cOwn A\u201d", lines)
+        table = [line for line in mail_lab.text_table(self.folder) if line.startswith(name)]
+        self.assertIn("FAILED: 1 lines of additional text; sent", table[0])
+        self.steer("clear-sent")
+        self.send(name, ["ada@example.com"], NORMAL % {"name": name, "extra": extra})
+        self.keep_row(name)
+        self.steer("clear-sent")
+
         self.seen("word", ended="stopped", why="make the element: Reply(-1708)")
         self.keep_row("word")
         pathlib.Path(self.folder, "case-running").write_text("character", encoding="utf-8")
@@ -545,6 +556,30 @@ class TextTest(unittest.TestCase):
             self.verdict("product", "--edge\r\n".join((head, quoted_plain, page))),
             ("yes", "plain only"),
         )
+
+    def more(self, name, text):
+        mail = email.message_from_bytes(text.encode())
+        return [line for _, line in mail_lab.more_text(name, mail)]
+
+    def test_only_ours_and_the_answered_mail_are_no_additional_text(self):
+        values = {"name": "reply-word", "extra": ""}
+        self.assertEqual(self.more("reply-word", NORMAL % values), [])
+        self.assertEqual(self.more("reply-word", QUOTED % values), [])
+        # A new message answers nothing, so it can't quote anything.
+        old = "".join("> %s\r\n" % line for line in mail_lab.original_lines("reply-word"))
+        by = "On 22 Dec 2026, at 18:40, Ada Sample <ada@example.com> wrote:"
+        head = "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        text = head + "\r\n".join(mail_lab.text_lines("reply-word")) + "\r\n\r\n"
+        self.assertEqual(self.more("reply-word", text + "> %s\r\n>\r\n" % by + old), [])
+        self.assertEqual(self.more("reply-word", text + by + "\r\n\r\n" + old), [])
+        added = "Greetings from the own signature A"
+        for mail in (text + added + "\r\n" + old, text + old + "> %s\r\n" % added):
+            self.assertEqual(self.more("reply-word", mail), [added])
+        other = by.replace("Ada Sample", "Carol Sample")
+        self.assertEqual(self.more("reply-word", text + other + "\r\n" + old), [other])
+        self.assertEqual(self.more("reply-word", text + by + "\r\n" + by + "\r\n"), [by])
+        new = text.replace("reply-word", "word")
+        self.assertIn(by, self.more("word", new + by + "\r\n" + old))
 
     def test_a_missing_text_is_not_a_quote(self):
         head = "Subject: Hi\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
@@ -638,6 +673,49 @@ class ProductTest(unittest.TestCase):
             ["HTML: 1 lines missing", "HTML: wrapped as shared content"],
         )
 
+    def test_every_additional_line_is_reported_in_either_part(self):
+        own = "Greetings from the own signature A"
+        other = "SECRET TEXT OF ANOTHER EMAIL"
+        for case in mail_lab.PRODUCT_CASES + mail_lab.PRODUCT_DRAFTS:
+            text = mail_lab.product_text(case)
+            right = product_mail(case).decode()
+            for added in (own, other):
+                mail = product_mail(case, plain=text + "\n\n" + added)
+                wanted = "additional text, plain: \u201c%s\u201d" % added
+                self.assertEqual(product_problems(case, mail), [wanted], case)
+                for place in ("<body>", "</body>"):
+                    page = "<div>%s</div>" % added
+                    page = place + page if place == "<body>" else page + place
+                    mail = right.replace(place, page).encode()
+                    wanted = "additional text, HTML: \u201c%s\u201d" % added
+                    self.assertEqual(product_problems(case, mail), [wanted], case)
+
+    def test_additional_text_is_found_wherever_it_hides(self):
+        case, text = "new-tab", mail_lab.product_text("new-tab")
+        # The same line twice, a line behind a quote mark, and one that only a
+        # wrong reading of the soft breaks would hide in the quoted one before it.
+        for plain, added, flowed in (
+            (text + "\nInvoice 7\t42", ["Invoice 7 42"], False),
+            (text + "\n> Quoted by nobody", ["Quoted by nobody"], False),
+            (text + "\n> One \nTwo", ["Two", "One"], True),
+        ):
+            problems = product_problems(case, product_mail(case, plain, flowed=flowed))
+            shown = ["additional text, plain: \u201c%s\u201d" % line for line in added]
+            self.assertEqual(problems, shown)
+        page = "<div>%s</div>" % text.replace("\n", "</div><div>")
+        page = page.replace("\t", '<span style="white-space: pre;">\t</span>')
+        quoted = page + '<blockquote type="cite">Quoted by nobody</blockquote>'
+        self.assertEqual(
+            product_problems(case, product_mail(case, page=quoted)),
+            ["additional text, HTML: \u201cQuoted by nobody\u201d"],
+        )
+        # A part of its own, and one of another type.
+        for kind in ("text/plain", "text/html", "text/rtf"):
+            more = "--edge\r\nContent-Type: %s\r\n\r\nA part more\r\n--edge--" % kind
+            mail = product_mail(case).decode().replace("--edge--", more).encode()
+            (problem,) = product_problems(case, mail)
+            self.assertIn("A part more", problem)
+
     def test_a_flowed_text_is_read_without_its_soft_breaks(self):
         # Mail wraps long lines this way and marks lines that begin with `>`.
         plain = "You \r\nwrote:\r\n > Please check  \r\nthe amount.\r\nIt is right.\r\n"
@@ -658,7 +736,7 @@ class ProductTest(unittest.TestCase):
                     '{"why": "", "signature": "none", "left": 0}'
                 )
             table = mail_lab.product_table(folder)
-            self.assertEqual(table[0], "20 of 20 texts arrived as normal text and unchanged.")
+            self.assertEqual(table[0], "20 of 20 texts arrived as normal text, unchanged and alone.")
             self.assertIn("not looked", table[1])
 
             pathlib.Path(folder, "sent", "new-tab.eml").unlink()
@@ -676,7 +754,7 @@ class ProductTest(unittest.TestCase):
             left = pathlib.Path(folder, "product-left.json")
             left.write_text(json.dumps(["Invoice for new-euro"]))
             table = mail_lab.product_table(folder)
-            self.assertEqual(table[0], "14 of 20 texts arrived as normal text and unchanged.")
+            self.assertEqual(table[0], "14 of 20 texts arrived as normal text, unchanged and alone.")
             self.assertTrue(table[1].endswith("the last one: 1\n  Invoice for new-euro"))
             rows = {line.split()[0]: line for line in table if line.startswith("new-")}
             self.assertEqual(len(rows), 20)

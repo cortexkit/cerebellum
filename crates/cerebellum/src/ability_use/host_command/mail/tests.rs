@@ -25,6 +25,8 @@ pub(crate) enum Step {
     ListSignatures,
     MakeSignature,
     ReadSignature,
+    /// Ask which signature Mail itself gave the message.
+    NameBefore,
     /// Give the message the signature.
     SetSignature,
     /// Read the name of the message's signature.
@@ -44,12 +46,12 @@ pub(crate) enum Step {
     Id,
 }
 
-/// Put the text in, when no old signature is there.
+/// Put the text in. The call has listed the signatures before Make.
 #[cfg(test)]
 pub(crate) const TEXT: [Step; 7] = [
-    ListSignatures,
     MakeSignature,
     ReadSignature,
+    NameBefore,
     SetSignature,
     NameSignature,
     DeleteSignature,
@@ -103,6 +105,8 @@ pub(crate) enum Change {
     SecondSpace,
     /// The message has another signature.
     OtherSignature,
+    /// The message has the temporary signature of another email.
+    ForeignText,
     /// The message names no signature.
     NoSignature,
     /// Mail lists no signatures, because it hasn't loaded them yet.
@@ -140,6 +144,11 @@ pub(crate) struct Fake {
     signatures: Arc<Mutex<Vec<(String, String)>>>,
     /// What each message got as its text.
     texts: Arc<Mutex<Vec<String>>>,
+    /// Mail gives every new message a signature by itself, here the last one in
+    /// the list.
+    pub(crate) chooses_signatures: bool,
+    /// The text of each signature that Mail gave a new message by itself.
+    chosen: Arc<Mutex<Vec<String>>>,
     text_lock: Arc<Mutex<()>>,
     contexts: Arc<Mutex<Vec<Arc<crate::TerminalArbiter>>>>,
     ids: Arc<AtomicUsize>,
@@ -153,6 +162,9 @@ pub(crate) struct Fake {
     #[cfg(mail_address_reviewed)]
     pub(crate) correspondents: Option<(&'static str, &'static str)>,
     pub(crate) hook: Option<Hook>,
+    /// How long each call has from when it reaches Mail.
+    #[cfg(test)]
+    pub(crate) time_for_a_call: Option<Duration>,
     #[cfg(test)]
     pub(crate) checks: TestChecks,
     /// Runs once the handoff is registered, before the event is recorded.
@@ -160,6 +172,11 @@ pub(crate) struct Fake {
     pub(crate) before_event: Option<Hook>,
     #[cfg(test)]
     pub(crate) after_issue: Option<Hook>,
+}
+
+#[cfg(test)]
+pub(crate) struct OtherCall<'a> {
+    _held: std::sync::MutexGuard<'a, ()>,
 }
 
 impl Fake {
@@ -225,6 +242,9 @@ impl Fake {
         #[cfg(test)]
         {
             context.test_checks = self.checks.clone();
+            if let Some(time) = self.time_for_a_call {
+                context.deadline = Some(Instant::now() + time);
+            }
         }
         Driver::new(self)
     }
@@ -278,6 +298,19 @@ impl Fake {
     #[cfg(test)]
     pub(crate) fn texts(&self) -> Vec<String> {
         self.texts.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chosen(&self) -> Vec<String> {
+        self.chosen.lock().unwrap().clone()
+    }
+
+    /// Another call has the text's lock for as long as this lives.
+    #[cfg(test)]
+    pub(crate) fn other_call(&self) -> OtherCall<'_> {
+        OtherCall {
+            _held: self.text_lock.lock().unwrap(),
+        }
     }
 
     #[cfg(test)]
@@ -355,6 +388,10 @@ struct Driver {
 #[cfg(mail_address_reviewed)]
 pub(crate) const WRITER: &str = "writer@example.com";
 
+/// The temporary signature of an email of another call.
+pub(crate) const OTHER_CALLS_SIGNATURE: &str =
+    "Alfonso temporary text 1a2b3c4d-5e6f-4708-9a1b-2c3d4e5f6071";
+
 struct Message {
     id: usize,
     signature: Option<String>,
@@ -397,6 +434,16 @@ impl Driver {
 }
 
 impl Driver {
+    fn chosen_signature(&self) -> Option<String> {
+        if !self.fake.chooses_signatures {
+            return None;
+        }
+        let signatures = self.fake.signatures.lock().unwrap();
+        let (name, text) = signatures.last()?;
+        self.fake.chosen.lock().unwrap().push(text.clone());
+        Some(name.clone())
+    }
+
     fn stored_text(&self, name: &str) -> Result<String, MailError> {
         let signatures = self.fake.signatures.lock().unwrap();
         let found = signatures.iter().find(|(other, _)| other == name);
@@ -493,7 +540,7 @@ impl Adapter for Driver {
         failure(self.event(Make, time, None)?)?;
         Ok(Message {
             id: self.fake.ids.fetch_add(1, Ordering::SeqCst),
-            signature: None,
+            signature: self.chosen_signature(),
             data: super::ReadBack {
                 sender: String::new(),
                 to: Vec::new(),
@@ -513,7 +560,7 @@ impl Adapter for Driver {
         let writer = self.fake.correspondents.map(|(_, writer)| writer);
         Ok(Message {
             id: self.fake.ids.fetch_add(1, Ordering::SeqCst),
-            signature: None,
+            signature: self.chosen_signature(),
             data: super::ReadBack {
                 sender: "chosen-by-mail@example.net".into(),
                 to: vec![writer.unwrap_or(WRITER).into()],
@@ -631,16 +678,17 @@ impl Adapter for Driver {
         time: &mut Window,
         target: &mut Message,
     ) -> Result<Option<String>, MailError> {
-        let step = if self.names == 0 {
-            NameSignature
-        } else {
-            FinalSignature
+        let step = match self.names {
+            0 => NameBefore,
+            1 => NameSignature,
+            _ => FinalSignature,
         };
         self.names += 1;
         let change = self.event(step, time, Some(target.id))?;
         failure(change)?;
         Ok(match change {
             Some(Change::OtherSignature) => Some("Work".into()),
+            Some(Change::ForeignText) => Some(OTHER_CALLS_SIGNATURE.into()),
             Some(Change::NoSignature) => None,
             _ => target.signature.clone(),
         })

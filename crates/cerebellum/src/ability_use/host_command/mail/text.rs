@@ -3,7 +3,8 @@
 //! macOS 27 sends a text that a program sets as the message's content as a
 //! quote. A text that was set as the message's signature arrives as normal text,
 //! and it stays in the message when the signature is deleted. For that moment the
-//! signature is in the person's own list, so nothing here may touch another one.
+//! signature is in the person's own list, so nothing here may touch another one,
+//! and Mail may give it to any message that is made meanwhile.
 //! [`Leftovers`] remembers it until Mail no longer names it.
 
 use std::{
@@ -13,13 +14,17 @@ use std::{
 
 use tokio::time::Instant;
 
-use crate::mail_leftovers::{Leftovers, Remains};
+use crate::mail_leftovers::{Expected, Leftovers, Remains};
 
-use super::{Adapter, Kind, MailError, Outcome, Refusal, Work};
+use super::{Adapter, Kind, MailError, Outcome, Refusal, Work, NOT_CLEANED_UP};
 
-/// Event time from the clean-up of old signatures until Mail has said that this
-/// one is gone.
-pub(super) const TEXT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Event time for deleting old temporary signatures and asking whether they are
+/// gone, before the message is made.
+pub(super) const CLEAN_UP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Kept for asking whether the deletions worked, however many there were.
+const ASK_AGAIN_RESERVE: Duration = Duration::from_millis(500);
+/// Event time for the text, until Mail has said that its signature is gone.
+pub(super) const TEXT_TIMEOUT: Duration = Duration::from_millis(4_500);
 /// The person can see this name for a moment, or until it is removed when that
 /// failed at first.
 pub(super) const PREFIX: &str = "Alfonso temporary text ";
@@ -42,6 +47,14 @@ pub(super) fn leftovers_in(mut names: Vec<String>) -> Vec<String> {
     names
 }
 
+/// Nothing was made in Mail yet.
+fn not_cleaned_up() -> Refusal {
+    Refusal {
+        told: Some(NOT_CLEANED_UP),
+        ..Refusal::new("mail_failed")
+    }
+}
+
 fn temporary_name() -> Result<String, Refusal> {
     let mut id = [0_u8; 16];
     getrandom::getrandom(&mut id).map_err(|_| Refusal::new("internal_error"))?;
@@ -59,7 +72,8 @@ fn temporary_name() -> Result<String, Refusal> {
     ))
 }
 
-/// Wait for the other calls. Each holds the lock for a few seconds at most.
+/// Wait for the other calls and tries. A call holds the lock for the time of its
+/// events from the clean-up to the end of the text, about 17 seconds at most.
 pub(super) fn hold<'a>(
     lock: &'a Mutex<()>,
     cutoff: Instant,
@@ -118,15 +132,12 @@ impl Temporary {
 impl<A: Adapter, K: Kind> Work<A, K> {
     pub(super) fn put_text(
         &mut self,
+        expected: Expected,
         check_before_write: &impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
-        let lock = self.adapter.text_lock();
-        let _held = hold(&lock, self.commit_cutoff(), check_before_write)?;
         check_before_write()?;
         let name = temporary_name()?;
         let mut left = TEXT_TIMEOUT;
-        self.delete_leftovers(&mut left);
-        check_before_write()?;
         let text = self.draft.body();
         self.temporary.making(&name);
         let made = self
@@ -147,12 +158,13 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         let _ = self.budget.event_in(&mut left, A::EVENT_TIMEOUT, |time| {
             self.adapter.delete_signature(time, &name)
         });
-        self.expected = None;
+        drop(expected);
         let names = self.budget.event_in(&mut left, Duration::ZERO, |time| {
             self.adapter.signature_names(time)
         });
         if let Ok(names) = names {
-            self.temporary.leftovers.confirm(&leftovers_in(names));
+            let left = leftovers_in(names);
+            self.temporary.leftovers.named_in_call(&left);
         }
         set
     }
@@ -160,19 +172,46 @@ impl<A: Adapter, K: Kind> Work<A, K> {
     /// The deletion, and the question whether it worked.
     const REMOVAL_RESERVE: Duration = A::EVENT_TIMEOUT.saturating_mul(2);
 
-    /// Delete what a crashed call left. A failure is no reason to stop, and all
-    /// of it gets the time of one event, so the text always has enough.
-    fn delete_leftovers(&mut self, left: &mut Duration) {
-        let mut cleaning = A::EVENT_TIMEOUT;
-        let names = self.budget.event_in(&mut cleaning, Duration::ZERO, |time| {
-            self.adapter.signature_names(time)
-        });
-        for name in names.iter().flatten().filter(|name| is_leftover(name)) {
-            let _ = self.budget.event_in(&mut cleaning, Duration::ZERO, |time| {
+    /// Delete what a crashed call left. Unless Mail then names no temporary
+    /// signature, nothing may be made: Mail could give the message one of them.
+    pub(super) fn delete_leftovers(
+        &mut self,
+        check_before_make: &impl Fn() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let mut left = CLEAN_UP_TIMEOUT;
+        let found = self.old_signatures(&mut left)?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        for name in &found {
+            check_before_make()?;
+            // What Mail names afterwards decides.
+            let _ = self.budget.event_in(&mut left, ASK_AGAIN_RESERVE, |time| {
                 self.adapter.delete_signature(time, name)
             });
         }
-        *left = left.saturating_sub(A::EVENT_TIMEOUT - cleaning);
+        check_before_make()?;
+        if self.old_signatures(&mut left)?.is_empty() {
+            Ok(())
+        } else {
+            Err(not_cleaned_up())
+        }
+    }
+
+    /// A leftover that Mail names here is also in the reply, if the call ends
+    /// before Mail has named none.
+    fn old_signatures(&mut self, left: &mut Duration) -> Result<Vec<String>, Refusal> {
+        let names = self.budget.event_in(left, Duration::ZERO, |time| {
+            self.adapter.signature_names(time)
+        });
+        let names = names.map(leftovers_in).map_err(|error| match error {
+            MailError::NotRunning | MailError::IdentityChanged | MailError::AutomationDenied => {
+                error.refusal()
+            }
+            _ => not_cleaned_up(),
+        })?;
+        self.temporary.leftovers.named_in_call(&names);
+        Ok(names)
     }
 
     /// Nothing can read the text out of the finished message, so what the
@@ -198,6 +237,19 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             return Err(Refusal::mismatch("content"));
         }
         let target = self.message.as_mut().expect("constructed message");
+        check_before_write()?;
+        // The person's own signature may be there, because the temporary one
+        // replaces it. The text of another email may not, whoever put it into
+        // the list since the clean-up: nobody has measured that it goes, too.
+        let before = self
+            .budget
+            .event_in(left, reserve, |time| {
+                self.adapter.message_signature(time, target)
+            })
+            .map_err(MailError::refusal)?;
+        if before.is_some_and(|before| before.starts_with(PREFIX) && before != name) {
+            return Err(Refusal::mismatch("content"));
+        }
         check_before_write()?;
         self.budget
             .event_in(left, reserve, |time| {

@@ -87,6 +87,8 @@ pub enum OutgoingField {
     To,
     Cc,
     Bcc,
+    /// The name of the message's signature.
+    Signature,
     /// All properties at once, as a record.
     Everything,
 }
@@ -156,6 +158,8 @@ pub enum Reading<'a> {
     Frontmost,
     EveryWindow(WindowField),
     EveryOutgoingId,
+    /// The names of all signatures in the person's list.
+    EverySignature,
     Outgoing(i32, OutgoingField),
     HeaderCount(i32),
     Original(i32, OriginalField),
@@ -209,6 +213,13 @@ pub enum Change<'a> {
     EmptyOutbox,
     /// Mail's setting for the format of new messages.
     DefaultFormat(MessageFormat),
+    /// Which signature Mail gives a new message: the name of one, or `none`,
+    /// `randomly` or `sequentially`.
+    SelectedSignature(&'a str),
+    /// A new signature in the list, with this name and text.
+    MakeSignature(&'a str, &'a str),
+    /// Delete the first signature with this name.
+    DeleteSignature(&'a str),
 }
 
 /// Why an event gave no value, with the text Mail put into its reply.
@@ -369,6 +380,7 @@ pub(super) fn reading_event(pid: i32, reading: Reading<'_>) -> Result<Desc, i32>
         Reading::EveryOutgoingId => {
             wire::property(wire::all(wire::root()?, wire::OUTGOING)?, wire::ID)
         }
+        Reading::EverySignature => wire::property(wire::all(wire::root()?, wire::SIGNATURE)?, NAME),
         Reading::Outgoing(id, field) => {
             let message = wire::message(id)?;
             match field {
@@ -384,6 +396,9 @@ pub(super) fn reading_event(pid: i32, reading: Reading<'_>) -> Result<Desc, i32>
                 OutgoingField::To => wire::property(wire::all(message, wire::TO)?, wire::ADDRESS),
                 OutgoingField::Cc => wire::property(wire::all(message, wire::CC)?, wire::ADDRESS),
                 OutgoingField::Bcc => wire::property(wire::all(message, wire::BCC)?, wire::ADDRESS),
+                OutgoingField::Signature => {
+                    wire::property(wire::property(message, wire::MESSAGE_SIGNATURE)?, NAME)
+                }
                 OutgoingField::Everything => wire::property(message, code(b"pALL")),
             }
         }
@@ -520,6 +535,12 @@ pub(super) fn change_event(pid: i32, change: Change<'_>) -> Result<Desc, i32> {
             let setting = wire::property(wire::root()?, Setting::DefaultFormat.code())?;
             set(pid, setting, &Desc::tagged(ENUM, format)?)
         }
+        Change::SelectedSignature(name) => {
+            let setting = wire::property(wire::root()?, Setting::SelectedSignature.code())?;
+            set(pid, setting, &Desc::text(name)?)
+        }
+        Change::MakeSignature(name, text) => wire::make_signature(pid, name, text),
+        Change::DeleteSignature(name) => wire::delete_signature(pid, name),
         Change::EmptyOutbox => {
             let every = wire::all(Mailbox::Outbox.object()?, MESSAGE)?;
             command(pid, wire::DELETE.0, wire::DELETE.1, every)

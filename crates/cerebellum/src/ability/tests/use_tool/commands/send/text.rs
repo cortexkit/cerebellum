@@ -146,6 +146,7 @@ async fn a_timeout_at_each_event_says_what_is_true() {
             ListSignatures,
             MakeSignature,
             ReadSignature,
+            NameBefore,
             SetSignature,
             NameSignature,
             DeleteSignature,
@@ -178,11 +179,14 @@ async fn a_timeout_at_each_event_says_what_is_true() {
                         "message": "No draft was created and no email was sent in Apple Mail.",
                     })
                 ),
-                ListSignatures | DeleteSignature | ListAgain => {
+                ListSignatures => assert_eq!(
+                    reply,
+                    json!({"outcome": "mail_failed", "message": order::NOT_CLEANED_UP})
+                ),
+                DeleteSignature | ListAgain => {
                     assert_eq!(reply["result"]["status"], finished(action), "{stage:?}");
-                    // Only the last two leave open whether the text is gone.
-                    let said = reply["message"].is_string();
-                    assert_eq!(said, stage != ListSignatures, "{stage:?}");
+                    // Whether the text is gone stays open.
+                    assert!(reply["message"].is_string(), "{stage:?}");
                 }
                 Save | Send | Id => {
                     assert_eq!(reply["result"]["status"], "uncertain", "{stage:?}");
@@ -191,10 +195,7 @@ async fn a_timeout_at_each_event_says_what_is_true() {
             }
             let left = usize::from(stage == DeleteSignature);
             assert_eq!(fake.signatures().len(), left, "{action}, {stage:?}");
-            let committed = matches!(
-                stage,
-                ListSignatures | DeleteSignature | ListAgain | Save | Send | Id
-            );
+            let committed = matches!(stage, DeleteSignature | ListAgain | Save | Send | Id);
             assert_eq!(
                 fake.terminal().witness_committed.load(Ordering::SeqCst),
                 committed,
@@ -204,15 +205,21 @@ async fn a_timeout_at_each_event_says_what_is_true() {
     }
 }
 
-async fn both_messages_complete(fake: &Fake) {
+/// Start a second call, and wait until it waits for the first one. It has its
+/// copy of Mail and of the lock then.
+async fn begin_second(f: &Fixture, fake: &Fake, action: &str) -> mpsc::Receiver<Frame> {
+    let users = fake.lock_users();
+    let outgoing = begin(f, action, 8).await;
     tokio::time::timeout(HANG_GUARD, async {
-        let added = |step: &&Step| **step == AddTo;
-        while fake.steps().iter().filter(added).count() < 4 {
+        while fake.lock_users() < users + 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
+    // Long enough for a call that doesn't wait to go on.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    outgoing
 }
 
 fn text_steps(fake: &Fake) -> Vec<Step> {
@@ -229,11 +236,10 @@ async fn two_calls_put_their_texts_in_one_after_the_other() {
     tokio::time::timeout(HANG_GUARD, entered.notified())
         .await
         .unwrap();
-    let mut second = begin(&f, "create_draft", 8).await;
-    both_messages_complete(&fake).await;
-    // Long enough for a call that doesn't wait to go on.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(text_steps(&fake), TEXT[..2]);
+    let steps = fake.steps();
+    let mut second = begin_second(&f, &fake, "create_draft").await;
+    // The second one has only looked up its sender.
+    assert_eq!(fake.steps(), [&steps[..], &[Accounts]].concat());
     release.send(()).unwrap();
     release.send(()).unwrap();
     assert_eq!(receive(&mut first).await.1["result"]["status"], "sent");
@@ -250,16 +256,16 @@ async fn a_withdrawal_reaches_a_call_that_waits_for_another_calls_text() {
     tokio::time::timeout(HANG_GUARD, entered.notified())
         .await
         .unwrap();
-    let mut second = begin(&f, "create_draft", 8).await;
-    both_messages_complete(&fake).await;
+    let steps = fake.steps();
+    let mut second = begin_second(&f, &fake, "create_draft").await;
     f.store().revoke(AGENT, MAIL_DRAFTS).unwrap().unwrap();
     let reply = receive(&mut second).await.1;
-    assert_given_up(&reply, "create_draft", "withdrawn", "waiting");
-    assert_eq!(text_steps(&fake), TEXT[..2]);
+    assert_eq!(reply, json!({"outcome": "withdrawn"}));
+    assert_eq!(fake.steps(), [&steps[..], &[Accounts]].concat());
     release.send(()).unwrap();
     let reply = receive(&mut first).await.1;
     assert_given_up(&reply, "send", "withdrawn", "making the signature");
-    let expected = [ListSignatures, MakeSignature, DeleteSignature, ListAgain];
+    let expected = [MakeSignature, DeleteSignature, ListAgain];
     assert_eq!(text_steps(&fake), expected);
     assert_eq!(fake.signatures(), Vec::<String>::new());
 }

@@ -16,8 +16,8 @@ const OLD: &str = "Alfonso temporary text 0f1e2d3c-4b5a-4678-9a0b-c1d2e3f40516";
 const NOTE: &str = r#"{"version":1}"#;
 
 /// A module whose files are on disk, so that it can start again.
-struct Module {
-    f: Fixture,
+pub(super) struct Module {
+    pub(super) f: Fixture,
     home: ScratchDir,
 }
 
@@ -34,7 +34,7 @@ impl Module {
     }
 
     /// The next run of a module that ended while its text was in Mail.
-    async fn after_a_crash(fake: &Fake) -> Self {
+    pub(super) async fn after_a_crash(fake: &Fake) -> Self {
         let ended = Self::new(fake).await;
         ended.crashed(fake);
         let mut f = rig_for(fake, false);
@@ -54,32 +54,42 @@ impl Module {
         std::fs::write(self.journal().join(FILE), NOTE).unwrap();
     }
 
-    fn leftovers(&self) -> &Arc<Leftovers> {
+    pub(super) fn leftovers(&self) -> &Arc<Leftovers> {
         &self.f.planes.management.email_rules.leftovers
     }
 
-    /// Whether `ck health` says that a text may be left.
-    fn health_says_so(&self) -> bool {
+    /// What `ck health` says.
+    fn health(&self) -> String {
         let planes = &self.f.planes;
         let crate::ModuleControlResponse::HealthCheck { status, detail, .. } =
             crate::control::health_report(&planes.health, &planes.routes, Some(planes))
         else {
             panic!("expected a health report");
         };
-        let sentence =
-            "An email's text may be left in Mail's signatures as \"Alfonso temporary text\".";
-        let said = detail.is_some_and(|detail| detail.contains(sentence));
-        if said {
+        let detail = detail.unwrap_or_default();
+        if detail.contains("Mail's signatures") {
             assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
         }
-        said
+        detail
     }
 
-    fn journal(&self) -> PathBuf {
+    /// Whether `ck health` says that a text may be left.
+    pub(super) fn health_says_so(&self) -> bool {
+        self.health().contains(
+            "An email's text may be left in Mail's signatures as \"Alfonso temporary text\".",
+        )
+    }
+
+    /// Whether it also says that the permission to remove it is missing.
+    fn health_names_the_permission(&self) -> bool {
+        self.health().contains(NOT_PERMITTED)
+    }
+
+    pub(super) fn journal(&self) -> PathBuf {
         self.home.join("journal")
     }
 
-    fn note(&self) -> Option<String> {
+    pub(super) fn note(&self) -> Option<String> {
         std::fs::read_to_string(self.journal().join(FILE)).ok()
     }
 
@@ -90,7 +100,7 @@ impl Module {
         Arc::clone(&store.leftovers)
     }
 
-    async fn call(&self, action: &str) -> Value {
+    pub(super) async fn call(&self, action: &str) -> Value {
         self.call_with_key(action, "leftovers").await
     }
 
@@ -146,6 +156,11 @@ fn tail(name: &str) -> String {
          Signatures."
     )
 }
+
+const NOT_PERMITTED: &str = "An email's text may be left in Mail's signatures as \"Alfonso \
+    temporary text\", and Alfonso isn't allowed to control Mail, so it can't remove it. Allow that \
+    in System Settings → Privacy & Security → Automation, or delete the text in Mail's settings \
+    under Signatures.";
 
 /// What a reply says about the text of an earlier call.
 const EARLIER: &str = "The text of an earlier email may still be in Mail's list of signatures, \
@@ -279,7 +294,12 @@ async fn the_tries_after_a_call_go_on_until_the_text_is_gone() {
         let still = Arc::clone(&failing);
         fake.hook = Some(Arc::new(move |step| {
             if step == ListSignatures {
-                seen.lock().unwrap().push(Instant::now());
+                let mut seen = seen.lock().unwrap();
+                seen.push(Instant::now());
+                // Without an answer to this one, the call makes nothing.
+                if seen.len() == 1 {
+                    return None;
+                }
             }
             (still.load(Ordering::SeqCst) && fails.contains(&step)).then_some(Change::NotRunning)
         }));
@@ -330,10 +350,38 @@ async fn when_macos_allows_control_of_mail_again_the_text_goes_without_a_restart
     );
     assert_eq!(fake.signatures().len(), 1);
     assert!(module.note().is_some());
+    assert!(module.health_names_the_permission());
+
+    // A closed Mail wasn't asked, so nothing new is known about the permission.
+    fake.closed.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(2 * 60 + 10)).await;
+    assert!(module.health_names_the_permission());
+    fake.closed.store(false, Ordering::SeqCst);
 
     refused.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(2 * 60 + 10)).await;
     assert_eq!(fake.signatures(), Vec::<String>::new());
+    assert_eq!(module.note(), None);
+    assert!(!module.health().contains("signatures"));
+}
+
+/// `ck doctor` removes the note after the person has said that no text is left.
+/// Nobody tells the running module.
+#[tokio::test(start_paused = true)]
+async fn when_the_note_is_removed_the_warning_ends_within_one_round_without_the_permission() {
+    let fake = fake_while(ListSignatures, Change::Permission, || true);
+    let module = Module::after_a_crash(&fake).await;
+    module.leftovers().try_now();
+    tokio::time::sleep(Duration::from_secs(30 * 24 * 3_600)).await;
+    assert!(module.health_names_the_permission());
+    assert!(module.leftovers().watches());
+
+    let asked = fake.steps().len();
+    std::fs::remove_file(module.journal().join(FILE)).unwrap();
+    tokio::time::sleep(Duration::from_secs(2 * 60 + 1)).await;
+    assert!(!module.health().contains("signatures"));
+    assert!(!module.leftovers().watches());
+    assert_eq!(fake.steps().len(), asked, "Mail isn't asked for this");
     assert_eq!(module.note(), None);
 }
 
@@ -654,29 +702,30 @@ async fn without_a_note_there_is_no_timer() {
     tokio::time::sleep(Duration::from_secs(24 * 3_600)).await;
     assert_eq!((fake.steps().len(), fake.looks()), (events, 0));
 
-    // With a note there is one, and a call that removes the note ends it.
+    // With a note there is one, also after a call that removes the text: Mail
+    // has named none only once then.
     module.crashed(&fake);
     module.leftovers().try_now();
     assert!(module.leftovers().watches());
     fake.closed.store(false, Ordering::SeqCst);
     assert_done(&module.call_with_key("send", "second").await, "sent");
+    assert_eq!(fake.signatures(), Vec::<String>::new());
+    assert!(module.note().is_some());
+    assert!(module.leftovers().watches());
+    tokio::time::sleep(Duration::from_millis(10_100)).await;
     assert_eq!(module.note(), None);
     assert!(!module.leftovers().watches());
 }
 
 /// The call has its text in Mail when the person withdraws the permission.
+/// Meanwhile an older text comes back, as from another device of the person.
 #[tokio::test(start_paused = true)]
 async fn a_try_waits_for_a_running_call_and_removes_an_older_text_after_it() {
-    let (mut fake, entered, release) = pause_at(ReadSignature);
-    let (pause, first) = (fake.hook.take().unwrap(), first_only());
-    // The clean-up at the start of the call doesn't get rid of the old text.
-    fake.hook = Some(Arc::new(move |step| {
-        let kept = step == DeleteSignature && first();
-        pause(step).or(kept.then_some(Change::LostReply))
-    }));
+    let (fake, entered, release) = pause_at(ReadSignature);
     let module = Module::after_a_crash(&fake).await;
     let withdrawal = async {
         entered.notified().await;
+        fake.add_signature(OLD);
         let (events, users) = (fake.steps().len(), fake.lock_users());
         let reply = withdraw_mail_ability(&module.f, AGENT, 60).await;
         assert_eq!(reply, json!({"result": {"state": "none"}}));
@@ -715,10 +764,12 @@ async fn the_next_reply_says_that_an_earlier_text_may_be_left_but_only_while_it_
     );
     assert!(module.health_says_so());
 
-    // This call removes the old text before it makes its own.
+    // This call removes the old text before it makes its own. The note goes when
+    // Mail has named none twice more.
     fake.closed.store(false, Ordering::SeqCst);
     assert_done(&module.call_with_key("send", "open").await, "sent");
     assert_eq!(fake.signatures(), Vec::<String>::new());
+    tokio::time::sleep(Duration::from_millis(10_100)).await;
     assert!(!module.health_says_so());
     fake.closed.store(true, Ordering::SeqCst);
     let reply = module.call_with_key("send", "again").await;
