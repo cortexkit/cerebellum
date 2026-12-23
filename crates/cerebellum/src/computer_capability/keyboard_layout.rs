@@ -30,16 +30,24 @@ pub fn keyboard_layout_entry(args: &[OsString]) -> Option<ExitCode> {
         args,
         |identifier| {
             let current = cerebellum_macos::keyboard_layout_characters(identifier)?;
+            let layouts = |characters: Vec<Vec<u16>>| -> Option<Vec<_>> {
+                characters
+                    .into_iter()
+                    .map(KeyboardLayout::from_characters)
+                    .collect()
+            };
             let enabled =
                 cerebellum_macos::enabled_keyboard_layout_characters(KeyboardLayouts::MAXIMUM)?;
             KeyboardLayouts::new(
                 KeyboardLayout::from_characters(current)?,
-                enabled
-                    .into_iter()
-                    .map(KeyboardLayout::from_characters)
-                    .collect::<Option<_>>()?,
+                layouts(enabled)?,
                 cerebellum_macos::input_source_follows_document(),
-            )
+            )?
+            .with_input_methods(cerebellum_macos::input_method_is_enabled(), || {
+                layouts(cerebellum_macos::input_method_layout_characters(
+                    KeyboardLayouts::INPUT_METHOD_MAXIMUM,
+                )?)
+            })
         },
         io::stdout().lock(),
     )
@@ -166,7 +174,9 @@ mod tests {
     }
 
     fn some_layouts() -> KeyboardLayouts {
-        KeyboardLayouts::new(layout(1), vec![layout(0), layout(1)], Some(false)).unwrap()
+        KeyboardLayouts::new(layout(1), vec![layout(0), layout(1)], Some(false))
+            .and_then(|menu| menu.with_input_methods(Some(true), || Some(vec![layout(2)])))
+            .unwrap()
     }
 
     #[test]
@@ -232,7 +242,10 @@ mod tests {
     #[test]
     fn an_answer_is_read_as_far_as_it_announces() {
         let largest: Vec<_> = (0..16).map(layout).collect();
-        let layouts = KeyboardLayouts::new(layout(3), largest, None).unwrap();
+        let input_methods = (100..100 + KeyboardLayouts::INPUT_METHOD_MAXIMUM as u16).map(layout);
+        let layouts = KeyboardLayouts::new(layout(3), largest, None)
+            .and_then(|menu| menu.with_input_methods(None, || Some(input_methods.collect())))
+            .unwrap();
         let answer = |written: Vec<u8>, close: bool| {
             let (reader, mut writer) = UnixStream::pair().unwrap();
             let mut reader = UnixTransport::new(reader).unwrap();
@@ -249,6 +262,7 @@ mod tests {
             read
         };
         let bytes = layouts.encode();
+        assert_eq!(bytes.len(), KeyboardLayouts::START_LENGTH + 64 * 4096);
         assert_eq!(answer(bytes.clone(), true), Some(bytes.clone()));
         let longer = [bytes.clone(), vec![0; 100_000]].concat();
         assert_eq!(answer(longer, true), Some(bytes.clone()));
@@ -256,6 +270,6 @@ mod tests {
         assert_eq!(answer(cut.clone(), true), None);
         assert_eq!(answer(cut, false), None);
         assert_eq!(answer(Vec::new(), false), None);
-        assert_eq!(answer(vec![b'x'; 200_000], true), None);
+        assert_eq!(answer(vec![b'x'; 300_000], true), None);
     }
 }

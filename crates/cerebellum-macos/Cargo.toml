@@ -60,6 +60,14 @@ path = "tests/cursor_motion.rs"
 harness = false
 required-features = ["computer-use"]
 
+# No standard harness: macOS answers questions about input sources only on a
+# process's main thread.
+[[test]]
+name = "input_method_layouts"
+path = "tests/input_method_layouts.rs"
+harness = false
+required-features = ["computer-use"]
+
 # Cargo defaults an example target to test = false, which builds the example's
 # #[cfg(test)] module but never runs it. This probe's pure decision rules carry
 # host-neutral tests, so the target must opt in to running them.
