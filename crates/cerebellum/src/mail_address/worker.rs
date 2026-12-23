@@ -1,5 +1,8 @@
 use std::{
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
     thread,
     time::Instant,
 };
@@ -9,7 +12,10 @@ use tokio::{
     time::timeout_at,
 };
 
-use super::{Details, FullMail, Lookup, MailKey, MailSource, Page, PageQuery, SourceError, State};
+use super::{
+    permission::{MailPermission, Question},
+    Details, FullMail, Lookup, MailKey, MailSource, Page, PageQuery, SourceError, State,
+};
 
 type Work = Box<dyn FnOnce(&mut dyn MailSource) + Send>;
 
@@ -18,6 +24,9 @@ type Work = Box<dyn FnOnce(&mut dyn MailSource) + Send>;
 pub(crate) struct MailWorker {
     sender: mpsc::Sender<Work>,
     slot: Arc<Semaphore>,
+    /// None in tests that don't ask macOS for the permission.
+    permission: Option<Question>,
+    pauses: Arc<AtomicU64>,
     /// How many questions have queued so far, answered ones included.
     #[cfg(test)]
     pub(super) queued: std::sync::atomic::AtomicUsize,
@@ -37,9 +46,70 @@ impl MailWorker {
         Ok(Self {
             sender,
             slot: Arc::new(Semaphore::new(1)),
+            permission: None,
+            pauses: Arc::default(),
             #[cfg(test)]
             queued: Default::default(),
         })
+    }
+
+    /// Reads the Mail that runs on this computer.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn for_apple_mail() -> Result<Self, SourceError> {
+        use super::apple::{AppleMail, Native};
+
+        let pauses = Arc::<AtomicU64>::default();
+        let source = AppleMail::new(Arc::new(Native), Arc::clone(&pauses));
+        Ok(Self::start(source)?
+            .asking_with(Arc::new(Native))
+            .counting(pauses))
+    }
+
+    /// Lets reads and the save of an address ask for the permission.
+    pub(crate) fn asking_with(mut self, permission: Arc<dyn MailPermission>) -> Self {
+        self.permission = Some(Question::new(permission));
+        self
+    }
+
+    /// `pauses` is where the source counts its pauses.
+    pub(super) fn counting(mut self, pauses: Arc<AtomicU64>) -> Self {
+        self.pauses = pauses;
+        self
+    }
+
+    /// How often Mail was left alone for a while because it didn't answer.
+    pub(crate) fn pauses(&self) -> u64 {
+        self.pauses.load(Ordering::Relaxed)
+    }
+
+    /// Makes macOS ask the person whether this program may control Mail, if it
+    /// never did and Mail runs. Returns at once. Only the actions named at
+    /// [`Question`] may call this or `ask_permission_and_wait`.
+    pub(crate) fn ask_permission(&self) {
+        if let Some(permission) = &self.permission {
+            permission.ask_if_needed();
+        }
+    }
+
+    /// The same, and waits for the answer. False without one before `end`.
+    pub(super) async fn ask_permission_and_wait(&self, end: Option<Instant>) -> bool {
+        match &self.permission {
+            Some(permission) => permission.ask_and_wait(end).await,
+            None => false,
+        }
+    }
+
+    /// Wait until macOS isn't asking and nothing is about to make it ask.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_no_question(&self) {
+        let ended = self.permission.as_ref().unwrap().ended();
+        tokio::time::timeout(crate::test_support::HANG_GUARD, ended)
+            .await
+            .expect("the question must end");
+    }
+
+    fn permission_is_open(&self) -> bool {
+        self.permission.as_ref().is_some_and(Question::is_open)
     }
 
     /// Wait until `count` questions have queued since the start.
@@ -59,12 +129,18 @@ impl MailWorker {
 
     /// Settings never queue behind other Mail questions.
     pub(crate) async fn try_state(&self, deadline: Instant) -> Option<State> {
+        if self.permission_is_open() {
+            return Some(State::NotAskedYet);
+        }
         self.run(deadline, false, |source, deadline| source.state(deadline))
             .await
             .ok()
     }
 
     pub(crate) async fn state(&self, deadline: Instant) -> Result<State, SourceError> {
+        if self.permission_is_open() {
+            return Ok(State::NotAskedYet);
+        }
         self.run(deadline, true, |source, deadline| source.state(deadline))
             .await
     }

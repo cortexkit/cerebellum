@@ -71,6 +71,7 @@ fn main() {
 }
 
 fn bind_host_builtin_reviews() {
+    println!("cargo:rustc-check-cfg=cfg(mail_address_reviewed)");
     let reviewed = host_builtins::HOST_BUILTINS
         .iter()
         .filter_map(|builtin| {
@@ -78,7 +79,12 @@ fn bind_host_builtin_reviews() {
             println!("cargo:rerun-if-env-changed={key}");
             std::env::var(key)
                 .is_ok_and(|revision| !revision.trim().is_empty())
-                .then_some(key)
+                .then(|| {
+                    if builtin.name == host_builtins::MAIL_ADDRESS {
+                        println!("cargo:rustc-cfg=mail_address_reviewed");
+                    }
+                    key
+                })
         })
         .collect::<Vec<_>>();
     println!(

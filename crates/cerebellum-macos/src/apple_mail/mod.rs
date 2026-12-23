@@ -2,6 +2,7 @@
 //! belong on a blocking worker. The caller owns consent, the comparison of what
 //! was read, the temporary signature and the decision to save or send.
 
+mod inbox;
 #[cfg(feature = "desk-probe")]
 pub mod inbox_probe;
 mod native;
@@ -17,7 +18,8 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2_foundation::{NSArray, NSString};
 
-use native::{Code, Desc, Ticks, DIRECT};
+pub use inbox::{ReceivedField, ReceivedValue};
+use native::{Code, Desc, Prompt, Ticks, DIRECT};
 
 const BUNDLE: &str = "com.apple.mail";
 const REQUIREMENT: &str = "identifier \"com.apple.mail\" and anchor apple";
@@ -572,6 +574,25 @@ impl MailProcess {
         event: Result<Desc, i32>,
         prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<Desc, MailError> {
+        self.exchange_with(
+            window,
+            timeout,
+            needs_full_timeout,
+            Prompt::Allowed,
+            event,
+            prepare,
+        )
+    }
+
+    fn exchange_with<T, I: FnOnce() -> Result<T, MailError>>(
+        &self,
+        window: &mut EventWindow,
+        timeout: Duration,
+        needs_full_timeout: bool,
+        prompt: Prompt,
+        event: Result<Desc, i32>,
+        prepare: impl FnOnce() -> Result<I, MailError>,
+    ) -> Result<Desc, MailError> {
         let event = event.map_err(|_| MailError::BuildFailed)?;
         if window.available().is_zero() {
             return Err(MailError::Expired);
@@ -585,7 +606,7 @@ impl MailProcess {
             return Err(MailError::Expired);
         }
         let ticks = Ticks::within(available.min(timeout)).ok_or(MailError::Expired)?;
-        let reply = event.send(ticks, prepare()?);
+        let reply = event.send(ticks, prompt, prepare()?);
         window.spent += started.elapsed();
         let reply = reply?;
         wire::reply_status(&reply)?;

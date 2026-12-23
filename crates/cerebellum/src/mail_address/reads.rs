@@ -53,7 +53,7 @@ impl Request {
         match self {
             Self::List { cursor, limit } => list(reader, cursor.as_deref(), limit).await,
             Self::Get { id } => {
-                reader.check_state().await?;
+                reader.check_state_or_ask().await?;
                 let deadline = reader.next_question();
                 let found = read(reader.worker, reader.address, &id, deadline).await?;
                 Ok(json!({"item": full_item(found)}))
@@ -121,10 +121,27 @@ impl Reader<'_> {
             .is_none_or(|end| Instant::now() + self.limits.question * questions <= end)
     }
 
-    /// The state question sends Mail nothing. Asking it first keeps a read from
-    /// causing the macOS question whether this program may control Mail.
+    /// The state question sends Mail nothing and never makes macOS ask the
+    /// person whether this program may control Mail.
     pub(super) async fn check_state(&self) -> Result<(), SourceError> {
-        match self.worker.state(self.next_question()).await? {
+        Self::ready(self.worker.state(self.next_question()).await?)
+    }
+
+    /// The same for a read by the Fonso, which makes macOS ask if it never did.
+    /// The read then waits for the person as long as its call lasts.
+    pub(super) async fn check_state_or_ask(&self) -> Result<(), SourceError> {
+        let mut state = self.worker.state(self.next_question()).await?;
+        if state == State::NotAskedYet {
+            let end = self.last_question_end();
+            if self.worker.ask_permission_and_wait(end).await {
+                state = self.worker.state(self.next_question()).await?;
+            }
+        }
+        Self::ready(state)
+    }
+
+    fn ready(state: State) -> Result<(), SourceError> {
+        match state {
             State::Ready | State::Unknown => Ok(()),
             State::NotRunning => Err(SourceError::NotRunning),
             State::Refused => Err(SourceError::OsStatus(-1743)),

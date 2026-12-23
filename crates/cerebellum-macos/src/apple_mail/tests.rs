@@ -2,6 +2,7 @@
 //! Manager record layout. All events are built or decoded locally, never sent.
 
 use super::native::{code, Desc, Ticks};
+use super::wire::{ID, RECEIVED};
 use super::*;
 
 const PID: i32 = 172;
@@ -1006,7 +1007,136 @@ fn a_test_build_cannot_open_mail_events_or_issue_one() {
     let hook = || -> Result<(), MailError> { panic!("a closed event reached its issue hook") };
     let ticks = Ticks::within(Duration::from_secs(1)).unwrap();
     assert!(matches!(
-        event.send(ticks, hook),
+        event.send(ticks, Prompt::Allowed, hook),
         Err(MailError::EventsClosed)
     ));
+}
+
+fn assert_inbox(object: &Desc, place: i32) {
+    let position = assert_selector(object, b"mbxp", b"indx");
+    assert_eq!(position.as_i32(), Some(place));
+    let unified = object.get(code(b"from")).unwrap();
+    let root = assert_property(&unified, b"inmb");
+    assert_eq!(root.kind(), code(b"null"));
+}
+
+#[test]
+fn received_mail_is_asked_for_by_inbox_and_number_only() {
+    use inbox::{accounts_event, every_event, received_event, ReceivedField::*};
+
+    let accounts = accounts_event(PID).unwrap();
+    assert_event(&accounts, b"core", b"getd");
+    let account = assert_property(&direct_object(&accounts), b"ID  ");
+    let inboxes = assert_property(&account, b"mact");
+    let unified = assert_all(&inboxes, b"mbxp");
+    assert_property(&unified, b"inmb");
+
+    for (property, name) in [(ID, b"ID  "), (RECEIVED, b"rdrc")] {
+        let event = every_event(PID, 2, property).unwrap();
+        assert_event(&event, b"core", b"getd");
+        let mails = assert_property(&direct_object(&event), name);
+        assert_inbox(&assert_all(&mails, b"mssg"), 2);
+    }
+
+    for (field, name, of) in [
+        (MessageId, b"meid", None),
+        (Junk, b"isjk", None),
+        (Sender, b"sndr", None),
+        (Subject, b"subj", None),
+        (Read, b"isrd", None),
+        (Size, b"msze", None),
+        (Source, b"raso", None),
+        (Content, b"ctnt", None),
+        (Headers, b"alhe", None),
+        (ToAddresses, b"radd", Some(b"trcp")),
+        (ToNames, b"pnam", Some(b"trcp")),
+        (CcAddresses, b"radd", Some(b"crcp")),
+        (CcNames, b"pnam", Some(b"crcp")),
+        (AttachmentNames, b"pnam", Some(b"attc")),
+    ] {
+        let event = received_event(PID, 1, FIRST, field).unwrap();
+        assert_event(&event, b"core", b"getd");
+        let mut mail = assert_property(&direct_object(&event), name);
+        if let Some(class) = of {
+            mail = assert_all(&mail, class);
+        }
+        let number = assert_selector(&mail, b"mssg", b"ID  ");
+        assert_eq!(number.as_i32(), Some(FIRST));
+        assert_inbox(&mail.get(code(b"from")).unwrap(), 1);
+        let plain = event.get(code(b"rtyp"));
+        assert_eq!(plain.is_ok(), field == Content);
+    }
+}
+
+#[test]
+fn received_values_keep_missing_ones_apart_from_unreadable_ones() {
+    use inbox::{value, ReceivedField::*, ReceivedValue};
+
+    let missing = || Desc::tagged(code(b"type"), code(b"msng")).unwrap();
+    let names = Desc::list(&[Desc::text("Ada").unwrap(), missing()]).unwrap();
+    let Some(ReceivedValue::Texts(found)) = value(&names, ToNames) else {
+        panic!("a list of names")
+    };
+    assert_eq!(found, [Some("Ada".to_owned()), None]);
+    let none = Desc::list(&[]).unwrap();
+    assert!(matches!(value(&none, ToNames), Some(ReceivedValue::Texts(found)) if found.is_empty()));
+    assert!(matches!(
+        value(&missing(), Subject),
+        Some(ReceivedValue::Text(None))
+    ));
+    // Longer than the texts of a Mail command may be.
+    let long = Desc::text(&"x".repeat(600 * 1024)).unwrap();
+    assert!(matches!(
+        value(&long, Source),
+        Some(ReceivedValue::Text(Some(_)))
+    ));
+    let flag = Desc::boolean(true).unwrap();
+    assert!(matches!(
+        value(&flag, Junk),
+        Some(ReceivedValue::Flag(true))
+    ));
+    for (reply, field) in [
+        (&flag, Subject),
+        (&names, Subject),
+        (&missing(), Junk),
+        (&flag, ToNames),
+        (
+            &Desc::list(&[Desc::boolean(true).unwrap()]).unwrap(),
+            ToNames,
+        ),
+    ] {
+        assert!(value(reply, field).is_none(), "{field:?}");
+    }
+}
+
+#[test]
+fn dates_come_back_as_the_same_second() {
+    // Summer and winter, and a time before 1970.
+    for second in [1_798_000_000, 1_782_000_000, 1, -86_400] {
+        let date = Desc::date_of_unix_second(second).unwrap();
+        assert_eq!(date.as_unix_second(), Some(second));
+    }
+    assert_eq!(Desc::boolean(true).unwrap().as_unix_second(), None);
+}
+
+/// Mail answers with one entry for each mail, and a call has seconds.
+#[test]
+fn a_list_of_many_mails_is_read_in_a_moment() {
+    let number = |number: i32| Desc::data(code(b"long"), &number.to_ne_bytes()).unwrap();
+    let list = Desc::list(&(0..30_000).map(number).collect::<Vec<_>>()).unwrap();
+    let started = Instant::now();
+    let numbers: Option<Vec<i32>> = list.items().unwrap().map(|item| item?.as_i32()).collect();
+    assert_eq!(numbers.unwrap().len(), 30_000);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_test_build_cannot_read_or_ask_for_the_permission() {
+    open_events_for_module();
+    let mail = MailProcess {
+        pid: std::process::id() as i32,
+        started: 0,
+    };
+    assert_eq!(mail.permission(), Err(MailError::EventsClosed));
+    assert_eq!(mail.ask_permission(), Err(MailError::EventsClosed));
 }

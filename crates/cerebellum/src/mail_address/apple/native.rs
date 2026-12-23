@@ -1,0 +1,180 @@
+//! Sends the questions to the Mail that runs on this computer.
+
+use std::time::{Duration, Instant};
+
+use cerebellum_macos::apple_mail::{MailError, MailProcess, ReceivedField, ReceivedValue};
+
+use super::{
+    super::{permission::MailPermission, State},
+    raw::{EventError, Fact, Inbox, RawMail, Value},
+};
+
+pub(in crate::mail_address) struct Native;
+
+/// For finding Mail outside a question with a deadline of its own.
+const FIND_LIMIT: Duration = Duration::from_secs(2);
+
+impl From<MailError> for EventError {
+    fn from(error: MailError) -> Self {
+        match error {
+            MailError::NotRunning => Self::NotRunning,
+            MailError::IdentityChanged => Self::Restarted,
+            MailError::Expired | MailError::Transport(-1712) | MailError::Reply(-1712) => {
+                Self::TimedOut
+            }
+            MailError::ObjectGone => Self::Gone,
+            MailError::Transport(status) | MailError::Reply(status @ (-1743 | -1744)) => {
+                Self::Os(status)
+            }
+            MailError::Reply(_) | MailError::BadReply => Self::Unreadable,
+            // Nothing was sent, for a reason that has nothing to do with Mail.
+            MailError::BuildFailed | MailError::IssueRefused | MailError::EventsClosed => {
+                Self::Os(0)
+            }
+        }
+    }
+}
+
+fn state(deadline: Instant) -> State {
+    let status = MailProcess::running(deadline).and_then(|mail| mail.permission());
+    match status {
+        Ok(0) => State::Ready,
+        Ok(-1743) => State::Refused,
+        Ok(-1744) => State::NotAskedYet,
+        // Mail quit in between.
+        Ok(-600) | Err(MailError::NotRunning) => State::NotRunning,
+        Ok(_) | Err(_) => State::Unknown,
+    }
+}
+
+fn place(inbox: &Inbox) -> Result<i32, EventError> {
+    inbox.place.try_into().map_err(|_| EventError::Gone)
+}
+
+impl RawMail for Native {
+    type Process = MailProcess;
+
+    fn state(&self, deadline: Instant) -> State {
+        state(deadline)
+    }
+
+    fn process(&self, deadline: Instant) -> Result<MailProcess, EventError> {
+        Ok(MailProcess::running(deadline)?)
+    }
+
+    fn inboxes(&self, mail: MailProcess, limit: Duration) -> Result<Vec<Inbox>, EventError> {
+        let accounts = mail.inbox_accounts(limit)?;
+        // An inbox that belongs to no account has no id that would find it
+        // again.
+        let inboxes = (1..).zip(accounts).filter_map(|(place, account)| {
+            Some(Inbox {
+                account: account?,
+                place,
+            })
+        });
+        Ok(inboxes.collect())
+    }
+
+    fn numbers(
+        &self,
+        mail: MailProcess,
+        inbox: &Inbox,
+        limit: Duration,
+    ) -> Result<Vec<u64>, EventError> {
+        let numbers = mail.inbox_numbers(place(inbox)?, limit)?;
+        let numbers = numbers.into_iter().map(|number| u64::try_from(number).ok());
+        numbers.collect::<Option<_>>().ok_or(EventError::Unreadable)
+    }
+
+    fn dates(
+        &self,
+        mail: MailProcess,
+        inbox: &Inbox,
+        limit: Duration,
+    ) -> Result<Vec<Option<i64>>, EventError> {
+        Ok(mail.inbox_dates(place(inbox)?, limit)?)
+    }
+
+    fn fact(
+        &self,
+        mail: MailProcess,
+        inbox: &Inbox,
+        number: u64,
+        fact: Fact,
+        limit: Duration,
+    ) -> Result<Value, EventError> {
+        let field = match fact {
+            Fact::MessageId => ReceivedField::MessageId,
+            Fact::Junk => ReceivedField::Junk,
+            Fact::ToAddresses => ReceivedField::ToAddresses,
+            Fact::ToNames => ReceivedField::ToNames,
+            Fact::CcAddresses => ReceivedField::CcAddresses,
+            Fact::CcNames => ReceivedField::CcNames,
+            Fact::Sender => ReceivedField::Sender,
+            Fact::Subject => ReceivedField::Subject,
+            Fact::Read => ReceivedField::Read,
+            Fact::AttachmentNames => ReceivedField::AttachmentNames,
+            Fact::Size => ReceivedField::Size,
+            Fact::Source => ReceivedField::Source,
+            Fact::Content => ReceivedField::Content,
+            Fact::Headers => ReceivedField::Headers,
+        };
+        let number = number.try_into().map_err(|_| EventError::Gone)?;
+        Ok(match mail.received(place(inbox)?, number, field, limit)? {
+            ReceivedValue::Flag(flag) => Value::Flag(flag),
+            ReceivedValue::Number(number) => Value::Number(number),
+            ReceivedValue::Text(text) => Value::Text(text),
+            ReceivedValue::Texts(texts) => Value::Texts(texts),
+        })
+    }
+}
+
+impl MailPermission for Native {
+    fn state(&self) -> State {
+        state(Instant::now() + FIND_LIMIT)
+    }
+
+    fn ask(&self) {
+        if let Ok(mail) = MailProcess::running(Instant::now() + FIND_LIMIT) {
+            // Only the person's answer matters, and macOS keeps it.
+            let _ = mail.ask_permission();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_of_the_real_mail_become_the_fixed_ones() {
+        for (error, expected) in [
+            (MailError::NotRunning, EventError::NotRunning),
+            (MailError::IdentityChanged, EventError::Restarted),
+            (MailError::Expired, EventError::TimedOut),
+            (MailError::Transport(-1712), EventError::TimedOut),
+            (MailError::Reply(-1712), EventError::TimedOut),
+            (MailError::ObjectGone, EventError::Gone),
+            (MailError::BadReply, EventError::Unreadable),
+            (MailError::Reply(-10_000), EventError::Unreadable),
+            (MailError::Transport(-609), EventError::Os(-609)),
+            (MailError::Transport(-1743), EventError::Os(-1743)),
+            (MailError::Reply(-1744), EventError::Os(-1744)),
+        ] {
+            assert_eq!(EventError::from(error), expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_test_build_reaches_neither_mail_nor_the_macos_question() {
+        cerebellum_macos::apple_mail::open_events_for_module();
+        let deadline = Instant::now() + FIND_LIMIT;
+        assert!(matches!(
+            RawMail::process(&Native, deadline),
+            Err(EventError::Os(0))
+        ));
+        assert_eq!(MailPermission::state(&Native), State::Unknown);
+        // This returns at once, because it stops in front of the question.
+        Native.ask();
+    }
+}

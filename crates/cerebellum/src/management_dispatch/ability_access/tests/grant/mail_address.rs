@@ -1,7 +1,7 @@
 use super::*;
 use crate::ability::MAIL_ADDRESS;
 use crate::mail_address::{
-    fake::{FakeMail, Message, Question},
+    fake::{FakeMail, FakePermission, Message, Question},
     page::{Direction, PageQuery},
     MailWorker, SourceError, State,
 };
@@ -527,4 +527,65 @@ async fn only_one_confirmed_save_owns_an_address_and_revoke_frees_it() {
             json!({"result":{"state":"granted"}})
         );
     }
+}
+
+#[tokio::test]
+async fn only_a_save_in_this_computers_app_makes_macos_ask_about_mail() {
+    let Some(mut f) = fixture() else { return };
+    let source = FakeMail::new(vec![]);
+    source.set_state(State::NotAskedYet);
+    let (permission, answer) = FakePermission::new(&source);
+    let worker = MailWorker::start(source.clone())
+        .unwrap()
+        .asking_with(permission.clone());
+    f.planes.mail_address = Some(Arc::new(worker));
+    let offer = choices(&f, MAIL_ADDRESS).await;
+    let summary = format!("Turn on {TITLE} for this Fonso: {ADDRESS}");
+    let granted = json!({"result":{"state":"granted"}});
+
+    for device in [PairedDevice::ProductionPhone, PairedDevice::App] {
+        f.planes.routes.insert(19, 1, paired(device));
+        let reply = confirmed(&f, params(&offer, AGENT, ADDRESS), &summary).await;
+        assert_eq!(reply, granted, "{device:?}");
+        let shown = choices(&f, MAIL_ADDRESS).await;
+        assert_eq!(shown["source_state"]["reason"], "not_permitted");
+    }
+    f.planes.routes.insert(19, 1, desktop());
+    choices(&f, MAIL_ADDRESS).await;
+    // A refused save changes nothing, so there is nothing to ask for.
+    let bad = params(&offer, AGENT, "no address");
+    assert_eq!(
+        call(&f.planes, GRANT, bad).await["outcome"],
+        "invalid_request"
+    );
+
+    // The question stays open until the test answers it, so this reply can't
+    // have waited for it.
+    let reply = confirmed(&f, params(&offer, AGENT, ADDRESS), &summary).await;
+    assert_eq!(reply, granted);
+    permission.wait_for_question(1).await;
+    assert_eq!(permission.counts(), (1, 1), "no earlier step looked");
+    let calendar = choices(&f, ABILITY).await;
+    let title = calendar["title"].as_str().unwrap();
+    let batch = json!({"agent_id":AGENT,"items":[
+        item(grant_params(&calendar, first_pick(&calendar))),
+        item(params(&offer, AGENT, ADDRESS)),
+    ]});
+    let summary = format!("Turn on {title} and {TITLE}: {ADDRESS} for this Fonso");
+    confirmed(&f, batch.clone(), &summary).await;
+    let shown = choices(&f, MAIL_ADDRESS).await;
+    assert_eq!(shown["source_state"]["reason"], "not_permitted");
+    assert_eq!(permission.counts(), (1, 1), "one question at a time");
+
+    // The person closed it without an answer. A batch asks as well.
+    answer.send(State::NotAskedYet).unwrap();
+    let worker = f.planes.mail_address.as_ref().unwrap();
+    worker.wait_for_no_question().await;
+    let reply = confirmed(&f, batch, &summary).await;
+    assert_eq!(reply["result"]["items"][1]["state"], "granted");
+    permission.wait_for_question(2).await;
+    answer.send(State::Ready).unwrap();
+    worker.wait_for_no_question().await;
+    let shown = choices(&f, MAIL_ADDRESS).await;
+    assert!(shown.get("source_state").is_none());
 }

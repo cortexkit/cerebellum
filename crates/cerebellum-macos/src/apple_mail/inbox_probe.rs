@@ -8,19 +8,16 @@
 use std::time::{Duration, Instant};
 
 use super::native::{code, Code, Desc, OBJECT};
+use super::wire::{INBOX, MESSAGE, MESSAGE_ID, RECEIVED};
 use super::{direct, wire, EventWindow, MailError, MailProcess};
 
-const INBOX: Code = code(b"inmb");
-const MESSAGE: Code = code(b"mssg");
 const NAME: Code = code(b"pnam");
 const BACKGROUND: Code = code(b"bthc");
-const RECEIVED: Code = code(b"rdrc");
 const LONG_DATE: Code = code(b"ldt ");
 const LIST: Code = code(b"list");
 const GREATER: Code = code(b">   ");
 const EQUAL: Code = code(b"=   ");
 const CONTAINS: Code = code(b"cont");
-const MESSAGE_ID: Code = code(b"meid");
 
 /// More than a mail with a large text needs. A longer value is reported empty.
 const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
@@ -376,9 +373,9 @@ pub(super) fn question_event(pid: i32, question: Question<'_>) -> Result<Desc, i
                 MailField::Id => (mails, wire::ID),
                 MailField::MessageId => (mails, MESSAGE_ID),
                 MailField::Received => (mails, RECEIVED),
-                MailField::Junk => (mails, code(b"isjk")),
+                MailField::Junk => (mails, wire::JUNK),
                 MailField::Deleted => (mails, code(b"isdl")),
-                MailField::Headers => (mails, code(b"alhe")),
+                MailField::Headers => (mails, wire::HEADERS),
                 MailField::Text => (mails, wire::CONTENT),
                 MailField::To => (wire::all(mails, wire::TO)?, wire::ADDRESS),
                 MailField::Cc => (wire::all(mails, wire::CC)?, wire::ADDRESS),

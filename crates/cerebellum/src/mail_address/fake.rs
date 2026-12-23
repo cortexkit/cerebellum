@@ -7,10 +7,11 @@ use std::{
 };
 
 use cerebellum_ability::items::{Address, BodyState};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::{
     page::{Direction, Entry},
+    permission::MailPermission,
     *,
 };
 
@@ -165,6 +166,56 @@ impl FakeMail {
         if let Some(hold) = hold {
             let _ = hold.started.send((thread::current().id(), deadline));
             let _ = hold.release.recv_timeout(crate::test_support::HANG_GUARD);
+        }
+    }
+}
+
+/// Stands in for macOS's permission to control the fake Mail.
+pub(crate) struct FakePermission {
+    mail: FakeMail,
+    /// How often the permission was read, and how often macOS asked.
+    counts: watch::Sender<(usize, usize)>,
+    answers: Mutex<mpsc::Receiver<State>>,
+}
+
+impl FakePermission {
+    /// Each question stays open until the sender gives the state it leads to.
+    pub(crate) fn new(mail: &FakeMail) -> (Arc<Self>, mpsc::Sender<State>) {
+        let (answer, answers) = mpsc::channel();
+        let permission = Self {
+            mail: mail.clone(),
+            counts: watch::Sender::new((0, 0)),
+            answers: Mutex::new(answers),
+        };
+        (Arc::new(permission), answer)
+    }
+
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        *self.counts.borrow()
+    }
+
+    /// Wait until macOS has asked `count` times.
+    pub(crate) async fn wait_for_question(&self, count: usize) {
+        let mut counts = self.counts.subscribe();
+        let asked = counts.wait_for(|(_, asked)| *asked >= count);
+        tokio::time::timeout(crate::test_support::HANG_GUARD, asked)
+            .await
+            .expect("macOS must ask")
+            .unwrap();
+    }
+}
+
+impl MailPermission for FakePermission {
+    fn state(&self) -> State {
+        self.counts.send_modify(|(read, _)| *read += 1);
+        self.mail.0.lock().unwrap().state
+    }
+
+    fn ask(&self) {
+        self.counts.send_modify(|(_, asked)| *asked += 1);
+        let answers = self.answers.lock().unwrap();
+        if let Ok(state) = answers.recv_timeout(crate::test_support::HANG_GUARD) {
+            self.mail.set_state(state);
         }
     }
 }

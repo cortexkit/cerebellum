@@ -29,6 +29,8 @@ pub struct Part {
     pub parent: Option<usize>,
     pub mime_type: String,
     pub excluded: bool,
+    /// The file name the part gives itself, decoded.
+    pub file_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -194,6 +196,14 @@ pub const CHARSET_NAMES: &[&str] = &[
 /// Structural failures refuse the message. A bad first eligible plain-text body
 /// is `undecodable`, rather than a reason to substitute a later MIME part.
 pub fn parse(input: &[u8]) -> Result<Message, ParseError> {
+    let mut message = parse_uncut(input)?;
+    normalize(&mut message);
+    Ok(message)
+}
+
+/// Like `parse`, but without the limits on the length of the decoded texts, for
+/// a caller that applies them itself. `truncated` is empty.
+pub fn parse_uncut(input: &[u8]) -> Result<Message, ParseError> {
     if input.len() > MAX_MESSAGE_BYTES {
         return Err(ParseError::InputTooLarge);
     }
@@ -253,6 +263,11 @@ pub fn parse(input: &[u8]) -> Result<Message, ParseError> {
             parent,
             mime_type: ctype.mimetype.clone(),
             excluded,
+            file_name: disposition
+                .params
+                .get("filename")
+                .or_else(|| ctype.params.get("name"))
+                .cloned(),
         });
         if parent.is_none() {
             result.from = addresses(&headers, "From").into_iter().next();
@@ -310,7 +325,6 @@ pub fn parse(input: &[u8]) -> Result<Message, ParseError> {
             }
         }
     }
-    normalize(&mut result);
     Ok(result)
 }
 
@@ -513,6 +527,30 @@ mod tests {
                 Some("naïve")
             );
         }
+    }
+
+    #[test]
+    fn parts_keep_their_file_names_and_uncut_texts_keep_their_length() {
+        let long = "x".repeat(caps::BODY_BYTES + 1);
+        let raw = multipart(&[
+            &format!("Content-Type: text/plain\r\n\r\n{long}"),
+            "Content-Type: text/plain; name=b.txt\r\n\r\n",
+            "Content-Type: text/plain\r\nContent-Disposition: attachment; filename*=utf-8''%C3%BC.txt\r\n\r\n",
+            "Content-Type: text/plain; name=\"=?utf-8?Q?=C3=A4.txt?=\"\r\n\r\n",
+        ]);
+        let uncut = parse_uncut(raw.as_bytes()).unwrap();
+        let names: Vec<_> = uncut
+            .parts
+            .iter()
+            .map(|part| part.file_name.as_deref())
+            .collect();
+        assert_eq!(
+            names,
+            [None, None, Some("b.txt"), Some("ü.txt"), Some("ä.txt")]
+        );
+        assert_eq!(uncut.body.as_deref(), Some(long.as_str()));
+        assert!(uncut.truncated.is_empty());
+        assert_eq!(parse(raw.as_bytes()).unwrap().truncated, ["body"]);
     }
 
     #[test]

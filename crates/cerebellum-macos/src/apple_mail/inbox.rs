@@ -1,0 +1,196 @@
+//! Events that read received mail. None of them changes anything in Mail or
+//! makes macOS ask for the permission to control it.
+
+use std::time::{Duration, Instant};
+
+use super::native::{self, code, Code, Desc, Prompt, INTEGER};
+use super::{direct, wire, EventWindow, MailError, MailProcess};
+
+const ATTACHMENT: Code = code(b"attc");
+const READ: Code = code(b"isrd");
+const SIZE: Code = code(b"msze");
+const SOURCE: Code = code(b"raso");
+/// More than any text that is asked for. A longer one can't be read.
+const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceivedField {
+    MessageId,
+    Junk,
+    ToAddresses,
+    ToNames,
+    CcAddresses,
+    CcNames,
+    Sender,
+    Subject,
+    Read,
+    AttachmentNames,
+    Size,
+    Source,
+    Content,
+    Headers,
+}
+
+/// A text is None where Mail answers with a missing value.
+pub enum ReceivedValue {
+    Flag(bool),
+    Number(i64),
+    Text(Option<String>),
+    Texts(Vec<Option<String>>),
+}
+
+impl MailProcess {
+    /// macOS's status for sending this Mail events: 0 for allowed, -1743 for
+    /// refused, -1744 for never asked and -600 if this Mail is gone. This never
+    /// makes macOS ask.
+    pub fn permission(&self) -> Result<i32, MailError> {
+        native::permission(self.pid, Prompt::Never)
+    }
+
+    /// The same, but if macOS never asked, it asks the person now, and this
+    /// waits for the answer.
+    pub fn ask_permission(&self) -> Result<i32, MailError> {
+        native::permission(self.pid, Prompt::Allowed)
+    }
+
+    /// The id of the account of each inbox, in Mail's order.
+    pub fn inbox_accounts(&self, limit: Duration) -> Result<Vec<Option<String>>, MailError> {
+        let reply = self.read_received(accounts_event(self.pid), limit)?;
+        texts(&reply).ok_or(MailError::BadReply)
+    }
+
+    /// Mail's number of every mail in the inbox at `place`, counted from 1.
+    pub fn inbox_numbers(&self, place: i32, limit: Duration) -> Result<Vec<i32>, MailError> {
+        self.every(place, wire::ID, limit, Desc::as_i32)
+    }
+
+    /// When each of these mails was received, in seconds since 1970.
+    pub fn inbox_dates(&self, place: i32, limit: Duration) -> Result<Vec<Option<i64>>, MailError> {
+        self.every(place, wire::RECEIVED, limit, |date| {
+            let second = date.as_unix_second();
+            (second.is_some() || date.is_missing()).then_some(second)
+        })
+    }
+
+    fn every<T>(
+        &self,
+        place: i32,
+        property: Code,
+        limit: Duration,
+        read: impl Fn(&Desc) -> Option<T>,
+    ) -> Result<Vec<T>, MailError> {
+        let reply = match self.read_received(every_event(self.pid, place, property), limit) {
+            // Mail answers for an empty inbox with an empty list. For a list
+            // of objects it can't find, it may also say so.
+            Err(MailError::ObjectGone) => return Ok(Vec::new()),
+            reply => reply?,
+        };
+        reply
+            .items()
+            .and_then(|items| items.map(|item| read(&item?)).collect())
+            .ok_or(MailError::BadReply)
+    }
+
+    /// One fact of one mail. Mail also answers when the mail isn't in the inbox
+    /// at `place` any more.
+    pub fn received(
+        &self,
+        place: i32,
+        number: i32,
+        field: ReceivedField,
+        limit: Duration,
+    ) -> Result<ReceivedValue, MailError> {
+        let event = received_event(self.pid, place, number, field);
+        let reply = self.read_received(event, limit)?;
+        value(&reply, field).ok_or(MailError::BadReply)
+    }
+
+    fn read_received(&self, event: Result<Desc, i32>, limit: Duration) -> Result<Desc, MailError> {
+        let mut window = EventWindow::new(Instant::now() + limit, limit);
+        let reply = self.exchange_with(&mut window, limit, false, Prompt::Never, event, || {
+            Ok(|| Ok(()))
+        })?;
+        direct(&reply)
+    }
+}
+
+fn unified() -> Result<Desc, i32> {
+    wire::property(wire::root()?, wire::INBOX)
+}
+
+fn inbox(place: i32) -> Result<Desc, i32> {
+    let place = Desc::data(INTEGER, &place.to_ne_bytes())?;
+    Desc::object(wire::MAILBOX, unified()?, code(b"indx"), place)
+}
+
+pub(super) fn accounts_event(pid: i32) -> Result<Desc, i32> {
+    let inboxes = wire::all(unified()?, wire::MAILBOX)?;
+    let accounts = wire::property(inboxes, wire::ACCOUNT)?;
+    wire::read(pid, wire::property(accounts, wire::ID)?)
+}
+
+pub(super) fn every_event(pid: i32, place: i32, property: Code) -> Result<Desc, i32> {
+    let mails = wire::all(inbox(place)?, wire::MESSAGE)?;
+    wire::read(pid, wire::property(mails, property)?)
+}
+
+pub(super) fn received_event(
+    pid: i32,
+    place: i32,
+    number: i32,
+    field: ReceivedField,
+) -> Result<Desc, i32> {
+    use ReceivedField::*;
+
+    let number = Desc::data(INTEGER, &number.to_ne_bytes())?;
+    let mail = Desc::object(wire::MESSAGE, inbox(place)?, wire::ID, number)?;
+    let (subject, property) = match field {
+        MessageId => (mail, wire::MESSAGE_ID),
+        Junk => (mail, wire::JUNK),
+        ToAddresses => (wire::all(mail, wire::TO)?, wire::ADDRESS),
+        ToNames => (wire::all(mail, wire::TO)?, wire::NAME),
+        CcAddresses => (wire::all(mail, wire::CC)?, wire::ADDRESS),
+        CcNames => (wire::all(mail, wire::CC)?, wire::NAME),
+        Sender => (mail, wire::SENDER),
+        Subject => (mail, wire::SUBJECT),
+        Read => (mail, READ),
+        AttachmentNames => (wire::all(mail, ATTACHMENT)?, wire::NAME),
+        Size => (mail, SIZE),
+        Source => (mail, SOURCE),
+        Content => (mail, wire::CONTENT),
+        Headers => (mail, wire::HEADERS),
+    };
+    let subject = wire::property(subject, property)?;
+    // Without the asked-for type, Mail may answer with styled text.
+    if field == Content {
+        wire::read_text(pid, subject)
+    } else {
+        wire::read(pid, subject)
+    }
+}
+
+pub(super) fn value(reply: &Desc, field: ReceivedField) -> Option<ReceivedValue> {
+    use ReceivedField::*;
+
+    Some(match field {
+        Junk | Read => ReceivedValue::Flag(reply.as_bool()?),
+        Size => ReceivedValue::Number(reply.as_i32()?.into()),
+        MessageId | Sender | Subject | Source | Content | Headers => {
+            ReceivedValue::Text(text(reply)?)
+        }
+        ToAddresses | ToNames | CcAddresses | CcNames | AttachmentNames => {
+            ReceivedValue::Texts(texts(reply)?)
+        }
+    })
+}
+
+fn text(value: &Desc) -> Option<Option<String>> {
+    if value.is_missing() {
+        return Some(None);
+    }
+    value.text_within(MAX_TEXT_BYTES).map(Some)
+}
+
+fn texts(list: &Desc) -> Option<Vec<Option<String>>> {
+    list.items()?.map(|item| text(&item?)).collect()
+}

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::{
     cursor::GrantDigest,
-    fake::{FakeMail, Message, Question},
+    fake::{FakeMail, FakePermission, Message, Question},
     reads::{Limits, Reader, Request},
     visible::ReadError,
     *,
@@ -171,4 +171,103 @@ async fn a_call_leaves_time_to_reply_before_it_ends() {
         fake.questions().is_empty(),
         "no time is left for a question"
     );
+}
+
+/// A Mail that macOS never asked about, and the answer to its question.
+fn never_asked() -> (
+    FakeMail,
+    MailWorker,
+    std::sync::Arc<FakePermission>,
+    std::sync::mpsc::Sender<State>,
+) {
+    let fake = FakeMail::new(vec![mail(1, 10)]);
+    fake.set_state(State::NotAskedYet);
+    let (permission, answer) = FakePermission::new(&fake);
+    let worker = MailWorker::start(fake.clone())
+        .unwrap()
+        .asking_with(permission.clone());
+    (fake, worker, permission, answer)
+}
+
+#[tokio::test]
+async fn a_read_makes_macos_ask_once_and_goes_on_after_yes() {
+    let (_, worker, permission, answer) = never_asked();
+    let answers = async {
+        permission.wait_for_question(1).await;
+        answer.send(State::Ready).unwrap();
+    };
+    let (list_reply, other, ()) = tokio::join!(
+        run(&worker, list(50)),
+        run(&worker, get(&json!("made-up"))),
+        answers,
+    );
+    assert_eq!(dates(&list_reply.unwrap()), [10_000]);
+    assert_eq!(other, Err(ReadError::NotFound));
+    assert_eq!(permission.counts().1, 1, "both reads share one question");
+    run(&worker, list(50)).await.unwrap();
+    assert_eq!(permission.counts().1, 1);
+}
+
+#[tokio::test]
+async fn after_no_a_read_is_not_permitted_and_nothing_asks_again() {
+    let (fake, worker, permission, answer) = never_asked();
+    answer.send(State::Refused).unwrap();
+    for _ in 0..2 {
+        let reply = run(&worker, list(50)).await.unwrap_err().reply();
+        assert_eq!(reply["outcome"], "mail_unavailable");
+        assert_eq!(reply["reason"], "not_permitted");
+    }
+    assert_eq!(permission.counts(), (1, 1));
+    assert!(!fake.questions().contains(&Question::Page));
+
+    // The person allowed it later in System Settings.
+    fake.set_state(State::Ready);
+    assert!(run(&worker, list(50)).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_read_waits_for_the_answer_only_as_long_as_its_call() {
+    let (fake, worker, permission, answer) = never_asked();
+    for _ in 0..2 {
+        let reader = Reader {
+            call_end: Some(Instant::now() + Duration::from_millis(900)),
+            ..reader(&worker)
+        };
+        let error = list(50).run(&reader).await.unwrap_err();
+        assert_eq!(error, ReadError::Source(SourceError::OsStatus(-1744)));
+        assert_eq!(error.reply()["reason"], "not_permitted");
+    }
+    assert_eq!(
+        permission.counts(),
+        (1, 1),
+        "the first question is still open"
+    );
+    // Neither a settings page nor an automation's check reads the permission
+    // while macOS waits for the answer.
+    let asked = fake.questions();
+    let soon = Instant::now() + crate::test_support::HANG_GUARD;
+    assert_eq!(worker.try_state(soon).await, Some(State::NotAskedYet));
+    let check = reader(&worker).check_state().await;
+    assert_eq!(check, Err(SourceError::OsStatus(-1744)));
+    assert_eq!(fake.questions(), asked);
+
+    answer.send(State::Ready).unwrap();
+    assert!(run(&worker, list(50)).await.is_ok());
+    assert_eq!(permission.counts().1, 1);
+}
+
+#[tokio::test]
+async fn a_closed_mail_and_an_automations_check_never_make_macos_ask() {
+    let (fake, worker, permission, _answer) = never_asked();
+    let check = reader(&worker).check_state().await;
+    assert_eq!(check, Err(SourceError::OsStatus(-1744)));
+    fake.set_state(State::NotRunning);
+    let reply = run(&worker, list(50)).await.unwrap_err().reply();
+    assert_eq!(reply["reason"], "not_running");
+    assert_eq!(permission.counts(), (0, 0));
+
+    // Mail was closed between the read's own look and the question's.
+    worker.ask_permission();
+    assert!(worker.ask_permission_and_wait(None).await);
+    assert_eq!(permission.counts().1, 0);
 }

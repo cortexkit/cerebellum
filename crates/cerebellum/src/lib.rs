@@ -1988,9 +1988,9 @@ pub async fn run_entry() -> Result<(), ModuleError> {
         ModuleError::Message("an absolute module data home is required for startup".into())
     })?;
     module_liveness::hold_until_exit(&data_home)?;
-    // Without the review key nothing here sends Mail an event, so keep the
-    // events closed as well.
-    #[cfg(all(target_os = "macos", app_commands_reviewed))]
+    // Without a review key of one of the two Mail abilities nothing here sends
+    // Mail an event, so keep the events closed as well.
+    #[cfg(all(target_os = "macos", any(app_commands_reviewed, mail_address_reviewed)))]
     cerebellum_macos::apple_mail::open_events_for_module();
     record_private_state_tightening();
     record_engram_catalog_write();
@@ -2270,6 +2270,12 @@ fn prepare_module(
         planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(
             config, &planes,
         )));
+        #[cfg(all(target_os = "macos", mail_address_reviewed))]
+        {
+            planes.mail_address = mail_address::MailWorker::for_apple_mail()
+                .ok()
+                .map(Arc::new);
+        }
     }
     // Captures deposit into the vault over a connection of their own, opened
     // with the same connection file as this one. Set before `prepare`, so a

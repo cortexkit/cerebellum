@@ -33,6 +33,16 @@ pub(super) const SAVE: (Code, Code) = (code(b"core"), code(b"save"));
 pub(super) const SEND: (Code, Code) = (code(b"emsg"), code(b"send"));
 pub(super) const DELETE: (Code, Code) = (code(b"core"), code(b"delo"));
 
+/// The unified inbox. The accounts' own inboxes are the mailboxes in it.
+pub(super) const INBOX: Code = code(b"inmb");
+pub(super) const MAILBOX: Code = code(b"mbxp");
+/// A received message.
+pub(super) const MESSAGE: Code = code(b"mssg");
+pub(super) const MESSAGE_ID: Code = code(b"meid");
+pub(super) const RECEIVED: Code = code(b"rdrc");
+pub(super) const JUNK: Code = code(b"isjk");
+pub(super) const HEADERS: Code = code(b"alhe");
+
 const CORE: Code = code(b"core");
 const CREATE: Code = code(b"crel");
 const GET: Code = code(b"getd");
