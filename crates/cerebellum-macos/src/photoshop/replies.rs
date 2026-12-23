@@ -4,8 +4,9 @@ use super::{requests::DIALOGS, Dialogs, Ended, PhotoshopError, Reason};
 use crate::apple_events::native::{reply_status, Desc, ReplyError, SendError, DIRECT, ENUM};
 
 /// The table of error numbers, from a reply or from sending. The numbers without
-/// "assumption" are what Photoshop 2026 answered on 23 December 2026. The attended
-/// check `photoshop_desk_check` of the `cerebellum` crate asks for them again.
+/// "assumption" are what Photoshop 2026 answered on 23 December 2026. The program
+/// `photoshop_desk_check` of the `cerebellum` crate, which a person starts on a Mac
+/// with the real Photoshop, asks for them again.
 fn reason(number: i32) -> Reason {
     match number {
         // Only the document in front inside Photoshop can be exported.
@@ -100,8 +101,8 @@ pub(super) fn text(reply: &Desc) -> Option<String> {
 /// A value that isn't in the table couldn't be put back later, so it is an
 /// unreadable reply.
 pub(super) fn dialogs(reply: &Desc) -> Option<Dialogs> {
-    let value = reply.get(DIRECT).ok()?.as_code(ENUM)?;
-    let known = DIALOGS.iter().find(|(_, code)| *code == value);
+    let answered = reply.get(DIRECT).ok()?.as_code(ENUM)?;
+    let known = DIALOGS.iter().find(|(_, value)| *value == answered);
     known.map(|(dialogs, _)| *dialogs)
 }
 

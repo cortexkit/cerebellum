@@ -2,11 +2,11 @@
 //! real adapter: it asks before each request and gives up at the request's time
 //! limit. No Apple Event is sent, and no program is looked for or started.
 //!
-//! It answers as Photoshop 2026 did in the attended run of 23 December 2026
-//! (`crates/cerebellum-macos/src/photoshop/dictionary.md`). Two things weren't
-//! measured and are assumed: with `never`, a document that isn't open is refused
-//! as the current one like an Action that doesn't exist, and an export of a
-//! document that isn't open is refused in the same way.
+//! It answers as the real Photoshop 2026 did, which is written down under
+//! "Measured" in `crates/cerebellum-macos/src/photoshop/dictionary.md`. Two things
+//! weren't measured and are assumed: while Photoshop may show no windows, bringing
+//! a document to the front that isn't open is refused like running an Action that
+//! doesn't exist, and so is exporting such a document.
 #![cfg_attr(
     not(test),
     allow(dead_code, reason = "the library's own tests use more of it")

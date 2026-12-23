@@ -2,8 +2,10 @@
 
 Read from the scripting dictionary of Adobe Photoshop 2026, version 27.11.0
 (`Contents/Resources/Photoshop.sdef`), on 22 and 23 December 2026. Only the codes
-this module needs are listed. What Photoshop itself answered in an attended run on
-23 December is under "Measured".
+this module needs are listed. What Photoshop itself answered is under "Measured".
+It comes from the attended check: a person starts it on a Mac where Photoshop is
+running, and it asks that Photoshop. The program is
+`crates/cerebellum/examples/photoshop_desk_check.rs`.
 
 The application: identifier `com.adobe.Photoshop`, signed for the team
 `JQ525L2MZD`, code requirement `anchor apple generic` with that team.
@@ -67,9 +69,9 @@ The defaults matter: GIF, eight-bit PNG and no colour profile. So `web format`,
 includes `ruler units` (`Pr25`). `display dialogs` is the one setting that an export
 changes and puts back.
 
-The attended check is the only exception. `desk.rs` sends the first two, and only
-a build with the feature `desk-probe` has that file. Its scripts are the files in
-the folder `desk`. They take their arguments from `JArg`, a list of text. An
+Only the attended check sends the first two. `desk.rs` does that, and only a build
+with the feature `desk-probe` has that file. Its scripts are the files in the
+folder `desk`. They take their arguments from `JArg`, a list of text. An
 Action's name is the direct parameter, and its set is the parameter `from`.
 
 ## Measured
@@ -98,8 +100,7 @@ Photoshop 2026 answered this on 23 December 2026. Unless it says otherwise,
 
 ## Not known yet
 
-The program for the attended run is
-`crates/cerebellum/examples/photoshop_desk_check.rs`. It still has to find out:
+The attended check still has to find out:
 
 - what an export answers with `never` for a read-only folder and a full disk, and
   what setting the current document answers for a number that isn't open;
