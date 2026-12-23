@@ -452,3 +452,17 @@ fn writing_changes_leaves_a_historical_calendar_grant_and_its_floor_untouched() 
     assert_eq!(fs::read(grant_path).unwrap(), historical);
     assert_eq!(fs::read(floor).unwrap(), floor_bytes);
 }
+
+/// The refusal of an unknown name lists every kind that exists, so a new one
+/// fails here until it is added to `ALL`.
+#[test]
+fn all_abilities_are_the_ones_the_file_can_name() {
+    let refused = serde_json::from_str::<StoredAbility>("\"none\"")
+        .err()
+        .unwrap();
+    let refused = refused.to_string();
+    let quoted: Vec<&str> = refused.split('`').skip(1).step_by(2).collect();
+    assert_eq!(quoted[0], "none");
+    let all = StoredAbility::ALL.map(|ability| json!(ability));
+    assert_eq!(json!(quoted[1..]), json!(all));
+}
