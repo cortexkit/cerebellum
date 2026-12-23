@@ -243,12 +243,12 @@ async fn one_card_shows_the_whole_change_and_nothing_personal_is_stored() {
         json!([
             {"id": "once", "label": "Allow once", "effect": "grant", "once": true},
             {"id": "always", "effect": "grant",
-                "label": "Allow this and always allow marking reminders as done in this list"},
+                "label": "Always allow marking reminders as done in this list"},
             {"id": "deny", "label": "Don't allow", "effect": "decline"},
         ])
     );
     let prompt = card["prompt"].as_str().unwrap();
-    assert!(prompt.contains("approves this change and also saves a standing approval"));
+    assert!(prompt.contains("“Always allow” also approves this change."));
     for (member, value) in [
         ("kind", json!("consent")),
         ("default", json!("deny")),
@@ -524,7 +524,10 @@ async fn a_list_that_is_now_known_as_shared_asks_again_despite_a_rule() {
     rig.inspect_replies(shared);
     let (card, reply) = rig.complete_answered("1", "deny").await;
     let text = card["transient_preview"]["text"].as_str().unwrap();
-    assert!(text.contains("which is shared with others"), "{text}");
+    assert!(
+        text.contains("(“private-account”), shared with others\n"),
+        "{text}"
+    );
     assert_eq!(reply["outcome"], "declined", "{reply}");
     assert_eq!(last.applies(), 0);
 }

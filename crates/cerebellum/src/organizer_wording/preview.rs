@@ -7,12 +7,12 @@
 //! Text from the person's data stands in quotation marks, and its line breaks
 //! are indented. No line of the card can therefore come from an item's notes.
 
-use std::{collections::BTreeMap, fmt::Write};
+use std::{cell::Cell, collections::BTreeMap, fmt::Write};
 
 use cerebellum_ability::{
     changes::{
         target::{ContactLocation, Destination, Sharing, SharingBinding, TargetDetails},
-        Ability, Change,
+        Ability, Change, Operation,
     },
     helper_server::pim_changes::{
         Address, Alert, AlertProximity, CompletionDate, ContactValues, EventTiming, EventValues,
@@ -32,6 +32,7 @@ mod tests;
 const MAX_BYTES: usize = 81_920;
 
 const UNTITLED: &str = "Untitled";
+const DONE: &str = "Done";
 const NO_ALERT_ADDED: &str = "No alert is added for the due time.";
 const MAY_BE_NOTIFIED: &str = "The invitees may be notified.";
 
@@ -51,17 +52,24 @@ pub(crate) struct Preview<'a> {
     /// Every place the validated change affects.
     pub(crate) sharing: &'a SharingBinding,
     pub(crate) computer: Option<&'a str>,
-    /// The computer's own time zone. Times carry their offset from UTC, because
-    /// the person may read the card on a device in another zone.
+    /// The computer's own time zone. The card names it if it shows a time,
+    /// because the person may read it on a device in another zone.
     pub(crate) zone: Option<SourceTimeZone>,
+    /// Set while the text is written. Starts false.
+    pub(crate) shows_a_time: Cell<bool>,
+}
+
+/// A place that the change affects, and who else sees it.
+struct Affected {
+    kind: &'static str,
+    name: String,
+    seen: &'static str,
 }
 
 /// One thing the card says about an item.
 struct Field {
     label: &'static str,
     value: Value,
-    /// Left out of a whole item when it is empty.
-    optional: bool,
 }
 
 #[derive(PartialEq)]
@@ -73,22 +81,11 @@ enum Value {
 
 impl Field {
     fn new(label: &'static str, value: Value) -> Self {
-        Self {
-            label,
-            value,
-            optional: false,
-        }
+        Self { label, value }
     }
 
     fn text(label: &'static str, text: &Text) -> Self {
         Self::new(label, Value::text(text))
-    }
-
-    fn optional(label: &'static str, text: &Text) -> Self {
-        Self {
-            optional: true,
-            ..Self::text(label, text)
-        }
     }
 
     fn list(label: &'static str, entries: Vec<String>) -> Self {
@@ -126,13 +123,19 @@ impl Preview<'_> {
     pub(crate) fn text(&self) -> Shown<String> {
         let item_noun = item_noun(self.change.ability())?;
         let place = &self.inspection.place;
+        let affected = self.affected()?;
+        let seen = match affected.as_slice() {
+            [only] => only.seen,
+            // Each place then says it in the list at the end.
+            _ => "",
+        };
         let mut head = vec![
             self.computer.and_then(clean_label).map_or_else(
                 || "Computer: this computer".into(),
                 |name| format!("Computer: {}", quoted(&name)),
             ),
             format!(
-                "{}: {}",
+                "{}: {}{seen}",
                 capitalized(self.place_kind()?),
                 place_name(&place.name, Some(&place.account))
             ),
@@ -148,21 +151,21 @@ impl Preview<'_> {
         let mut body = Vec::new();
         match (before, after) {
             (Some(before), Some(after)) => {
-                head.extend(self.identity(before)?);
+                head.extend(self.identity(before, after)?);
                 body = self.differences(before, after)?;
-                if body.is_empty() {
+                if body.is_empty() && !(self.title_says_done() && before != after) {
                     body.push(format!("Nothing in this {item_noun} would be different."));
                 }
                 body.extend(invitees(before, true));
             }
             (None, Some(item)) => {
-                body.push(self.whole(item)?);
+                body.push(self.whole(item, item_noun)?);
                 if matches!(item, ItemValues::Reminder(new) if new.due != ReminderDue::None) {
                     body.push(NO_ALERT_ADDED.into());
                 }
             }
             (Some(item), None) => {
-                body.push(self.whole(item)?);
+                body.push(self.whole(item, item_noun)?);
                 body.extend(invitees(item, false));
                 if let ItemValues::Contact(_) = item {
                     body.push(
@@ -182,7 +185,19 @@ impl Preview<'_> {
             .title;
         let mut sections = vec![title.to_owned(), head.join("\n")];
         sections.extend(body);
-        sections.push(self.places()?);
+        if affected.len() > 1 {
+            let places = affected
+                .iter()
+                .map(|place| format!("- The {} {}{}", place.kind, place.name, place.seen));
+            let lines: Vec<_> = ["This affects:".to_owned()]
+                .into_iter()
+                .chain(places)
+                .collect();
+            sections.push(lines.join("\n"));
+        }
+        if let (true, Some(zone)) = (self.shows_a_time.get(), self.zone) {
+            sections.push(format!("Time zone: {}", zone.name().replace('_', " ")));
+        }
         let text = sections.join("\n\n");
         if text.len() > MAX_BYTES {
             return Err(PreviewError::TooLarge);
@@ -190,39 +205,61 @@ impl Preview<'_> {
         Ok(text)
     }
 
-    /// The item as it is now, so that the person knows which one it is.
-    fn identity(&self, item: &ItemValues) -> Shown<Vec<String>> {
-        Ok(match item {
-            ItemValues::Reminder(item) => {
-                let mut lines = vec![Value::text(&item.title).after("Reminder")];
-                if item.due != ReminderDue::None {
-                    lines.push(self.due(&item.due)?.after("Due"));
+    /// The item as it is now, so that the person knows which one it is. Its
+    /// time is left out if the change moves it, because that says both times.
+    fn identity(&self, before: &ItemValues, after: &ItemValues) -> Shown<Vec<String>> {
+        Ok(match (before, after) {
+            (ItemValues::Reminder(before), ItemValues::Reminder(after)) => {
+                let mut lines = vec![Value::text(&before.title).after("Reminder")];
+                let due = self.due(&before.due)?;
+                if due != Value::None && due == self.due(&after.due)? {
+                    lines.push(due.after("Due"));
                 }
                 lines
             }
-            ItemValues::Event(item) => vec![
-                Value::text(&item.title).after("Event"),
-                format!("Time: {}", self.span(&item.span)?),
-            ],
-            ItemValues::Contact(item) => vec![Value::text(&contact_name(item)).after("Contact")],
+            (ItemValues::Event(before), ItemValues::Event(after)) => {
+                let mut lines = vec![Value::text(&before.title).after("Event")];
+                let time = self.span(&before.span)?;
+                if time == self.span(&after.span)? {
+                    lines.push(format!("Time: {time}"));
+                }
+                lines
+            }
+            (ItemValues::Contact(before), _) => {
+                vec![Value::text(&contact_name(before)).after("Contact")]
+            }
+            _ => return Err(PreviewError::Unknown),
         })
     }
 
-    fn whole(&self, item: &ItemValues) -> Shown<String> {
+    /// Everything the item has. What it doesn't have isn't mentioned.
+    fn whole(&self, item: &ItemValues, item_noun: &str) -> Shown<String> {
         let lines: Vec<_> = self
             .fields(item)?
             .iter()
-            .filter(|field| !field.optional || field.value != Value::None)
+            .filter(|field| field.value != Value::None)
             .map(|field| field.value.after(field.label))
             .collect();
-        Ok(lines.join("\n"))
+        Ok(if lines.is_empty() {
+            format!("The {item_noun} is empty.")
+        } else {
+            lines.join("\n")
+        })
+    }
+
+    /// Whether the change only marks a reminder, as the title of the card says.
+    fn title_says_done(&self) -> bool {
+        matches!(
+            self.change.operation(),
+            Operation::RemindersComplete | Operation::RemindersReopen
+        )
     }
 
     /// Each changed field before and after, with what else the change does to it.
     fn differences(&self, before: &ItemValues, after: &ItemValues) -> Shown<Vec<String>> {
         let mut sections = Vec::new();
         for (old, new) in self.fields(before)?.iter().zip(&self.fields(after)?) {
-            if old.value == new.value {
+            if old.value == new.value || (old.label == DONE && self.title_says_done()) {
                 continue;
             }
             match (before, after) {
@@ -277,7 +314,9 @@ impl Preview<'_> {
                 &Value::list(self.alerts(result)?),
             ));
         }
-        sections.push(Value::list(self.alerts(staying)?).after("Other alerts, which stay"));
+        if !staying.is_empty() {
+            sections.push(Value::list(self.alerts(staying)?).after("Other alerts, which stay"));
+        }
         Ok(sections)
     }
 
@@ -290,7 +329,7 @@ impl Preview<'_> {
                 Field::text("Notes", &item.notes),
                 Field::new("Due", self.due(&item.due)?),
                 Field::list("Alerts", self.alerts(&item.alerts)?),
-                Field::new("Done", Value::One(self.done(item)?)),
+                Field::new(DONE, self.done(item)?),
             ],
             ItemValues::Event(item) => vec![
                 Field::text("Title", &item.title),
@@ -304,14 +343,15 @@ impl Preview<'_> {
         })
     }
 
-    fn done(&self, item: &ReminderValues) -> Shown<String> {
+    fn done(&self, item: &ReminderValues) -> Shown<Value> {
         Ok(match (item.done, &item.completion) {
-            (false, _) => "no".into(),
-            (true, CompletionDate::None) => "yes".into(),
+            (false, _) => Value::None,
             (true, CompletionDate::At { completed_ms }) => {
-                format!("yes, since {}", self.moment(*completed_ms)?)
+                Value::One(format!("yes, since {}", self.moment(*completed_ms)?))
             }
-            (true, CompletionDate::AssignedBySave) => "yes, since the moment this is saved".into(),
+            (true, CompletionDate::None | CompletionDate::AssignedBySave) => {
+                Value::One("yes".into())
+            }
         })
     }
 
@@ -337,9 +377,8 @@ impl Preview<'_> {
         Ok(match span {
             EventTiming::Timed { start_ms, end_ms } => {
                 let (start, end) = (self.moment(*start_ms)?, self.moment(*end_ms)?);
-                if (&start.day, &start.offset) == (&end.day, &end.offset) {
-                    let Moment { day, clock, offset } = start;
-                    format!("{day}, {clock} to {} ({offset})", end.clock)
+                if start.day == end.day {
+                    format!("{start} to {}", end.time)
                 } else {
                     format!("{start} to {end}")
                 }
@@ -383,18 +422,23 @@ impl Preview<'_> {
     }
 
     fn moment(&self, at: WholeSecondMs) -> Shown<Moment> {
-        let local = self
-            .zone
-            .and_then(|zone| zone.local_datetime_at_ms(at.get()).ok())
-            .ok_or(PreviewError::Unknown)?;
-        let offset = local.and_utc().timestamp() - at.get().div_euclid(1000);
-        let (sign, size) = (if offset < 0 { '-' } else { '+' }, offset.abs());
-        let (hours, minutes, seconds) = (size / 3600, size / 60 % 60, size % 60);
-        let clock_offset = clock(format!("{hours:02}:{minutes:02}:{seconds:02}"));
+        let zone = self.zone.ok_or(PreviewError::Unknown)?;
+        let local = zone
+            .local_datetime_at_ms(at.get())
+            .map_err(|_| PreviewError::Unknown)?;
+        self.shows_a_time.set(true);
+        let mut time = clock(local.format("%H:%M:%S").to_string());
+        // Without this, two different times would look the same.
+        if zone.happens_twice(local) {
+            let offset = local.and_utc().timestamp() - at.get().div_euclid(1000);
+            let (sign, size) = (if offset < 0 { '-' } else { '+' }, offset.abs());
+            let (hours, minutes, seconds) = (size / 3600, size / 60 % 60, size % 60);
+            let offset = clock(format!("{hours:02}:{minutes:02}:{seconds:02}"));
+            let _ = write!(time, " (UTC{sign}{offset})");
+        }
         Ok(Moment {
             day: day(local.date()),
-            clock: clock(local.format("%H:%M:%S").to_string()),
-            offset: format!("UTC{sign}{clock_offset}"),
+            time,
         })
     }
 
@@ -429,7 +473,7 @@ impl Preview<'_> {
 
     /// Every place the change affects. For a contact that is its account and all
     /// its groups, also when the request names only one of them.
-    fn places(&self) -> Shown<String> {
+    fn affected(&self) -> Shown<Vec<Affected>> {
         let place = &self.inspection.place;
         let requested = self.change.place();
         let mut groups = BTreeMap::new();
@@ -468,16 +512,17 @@ impl Preview<'_> {
         {
             return Err(PreviewError::Unknown);
         }
-        let mut text = String::from("This affects:");
-        for (id, kind, name) in affected {
-            let seen = match self.sharing.get(id).ok_or(PreviewError::Unknown)? {
-                Sharing::VerifiedShared(_) => ", which is shared with others",
-                Sharing::Unknown => ", which may be shared with others",
-                Sharing::VerifiedPrivate(_) => "",
-            };
-            let _ = write!(text, "\n- The {kind} {name}{seen}");
-        }
-        Ok(text)
+        affected
+            .into_iter()
+            .map(|(id, kind, name)| {
+                let seen = match self.sharing.get(id).ok_or(PreviewError::Unknown)? {
+                    Sharing::VerifiedShared(_) => ", shared with others",
+                    Sharing::Unknown => ", may be shared with others",
+                    Sharing::VerifiedPrivate(_) => "",
+                };
+                Ok(Affected { kind, name, seen })
+            })
+            .collect()
     }
 }
 
@@ -552,18 +597,18 @@ fn contact_name(contact: &ContactValues) -> Text {
 
 fn contact_fields(item: &ContactValues) -> Vec<Field> {
     vec![
-        Field::optional("Prefix", &item.name_prefix),
+        Field::text("Prefix", &item.name_prefix),
         Field::text("First name", &item.given_name),
-        Field::optional("Middle name", &item.middle_name),
+        Field::text("Middle name", &item.middle_name),
         Field::text("Last name", &item.family_name),
-        Field::optional("Previous last name", &item.previous_family_name),
-        Field::optional("Suffix", &item.name_suffix),
-        Field::optional("Nickname", &item.nickname),
-        Field::optional("Phonetic first name", &item.phonetic_given_name),
-        Field::optional("Phonetic middle name", &item.phonetic_middle_name),
-        Field::optional("Phonetic last name", &item.phonetic_family_name),
+        Field::text("Previous last name", &item.previous_family_name),
+        Field::text("Suffix", &item.name_suffix),
+        Field::text("Nickname", &item.nickname),
+        Field::text("Phonetic first name", &item.phonetic_given_name),
+        Field::text("Phonetic middle name", &item.phonetic_middle_name),
+        Field::text("Phonetic last name", &item.phonetic_family_name),
         Field::text("Organization", &item.organization),
-        Field::optional("Phonetic organization", &item.phonetic_organization),
+        Field::text("Phonetic organization", &item.phonetic_organization),
         Field::list("Phones", labeled(&item.phones)),
         Field::list("Emails", labeled(&item.emails)),
         Field::list(
@@ -669,13 +714,12 @@ fn capitalized(word: &str) -> String {
 
 struct Moment {
     day: String,
-    clock: String,
-    offset: String,
+    time: String,
 }
 
 impl std::fmt::Display for Moment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}, {} ({})", self.day, self.clock, self.offset)
+        write!(f, "{}, {}", self.day, self.time)
     }
 }
 

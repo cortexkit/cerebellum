@@ -54,9 +54,9 @@ pub(crate) fn words(operation: Operation) -> Option<Words> {
     Some(Words {
         app,
         title,
-        always: format!("Allow this and always allow {always} in {place}"),
+        always: format!("Always allow {always} in {place}"),
         about_always: format!(
-            "“Always allow” approves this change and also saves a standing approval for {always} in {place}. This Fonso then does that without asking, until you remove the approval in Permissions."
+            "“Always allow” also approves this change. This Fonso can then go on {always} in {place} without asking, until you remove that in Permissions."
         ),
     })
 }
