@@ -372,8 +372,6 @@ impl Planes {
             health,
             catalog: None,
             permission_setup: Arc::default(),
-            #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
-            permission_notices: Arc::default(),
             agent_data: Arc::new(match journal {
                 JournalPersistence::Durable => crate::agent_data::Participant::production(),
                 JournalPersistence::Isolated => crate::agent_data::Participant::in_memory(),
@@ -494,6 +492,8 @@ impl Planes {
             scopes: Arc::new(scope_watch::ScopeRevocation::default()),
             #[cfg(test)]
             consent_test: None,
+            #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+            permission_notices: Arc::default(),
         };
         // Queries count the labels activated moves made effective, which the
         // move checkpoint holds: read them before the first query. If the
